@@ -82,7 +82,7 @@ failed, with a list or without. With a relay killed halfway, a list changed
 nothing either: taking turns, 128 of 923 calls failed with one and 128 of 895
 without, and 2 of 840 with a list and `"local-first"` (one run each; see the
 table of lost exits and relays below). [When a call may go to another
-exit](exit-groups-lost-relay.md) is a proposal for that case.
+exit](exit-groups-lost-relay.md) says why, and what helps.
 
 ## Which exit a call goes to
 
@@ -129,6 +129,10 @@ relay takes it off, and no caller, exit or service sees it or can set it. A
 relay believes it for one second, and only from the exit's present owner. An
 older relay says nothing. Its exits then get one call at a time from a relay
 whose own exits are overloaded, or more when those are full.
+
+With `cluster.tolerated_unreachable_peers` above 0, both ways pass over an exit
+whose relay is [known to be gone](exit-groups-lost-relay.md), until that relay
+answers again.
 
 The counts decide only the order. Grants, owners and limits are checked as
 with `"even"`. A call is sent once, and an open response never moves.

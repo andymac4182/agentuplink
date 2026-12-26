@@ -3,6 +3,7 @@
 //! call that waited reads everything afresh.
 
 use super::*;
+use crate::peer_runtime::peer_readiness::PeerProbeState;
 
 /// An ingress whose exit, at another relay, is in a group. It reads groups
 /// together.
@@ -342,4 +343,164 @@ async fn a_withdrawn_caller_holds_no_place_while_its_calls_are_refused() {
     assert!(other.open_within(QUIET).await.is_none(), "nothing was sent");
     assert_eq!(ingress.scoped.tracked_scopes().await, 0);
     ingress.relays.shutdown().await;
+}
+
+/// Two exits of a group: one here, one at the other relay. The ingress knows
+/// whether that relay answers, and a third one that always does.
+struct Watched {
+    ingress: ProxyIngress,
+    selector: String,
+    readiness: Arc<PeerReadiness>,
+    other: PeerRouteTarget,
+    here: Exit,
+    there: Exit,
+}
+
+impl Watched {
+    async fn start(label: &str, limits: crate::RelayLimits, tolerated: usize) -> Self {
+        let readiness = PeerReadiness::new(1)
+            .expect("a table")
+            .tolerating(tolerated);
+        let readiness = Arc::new(readiness);
+        let wait = Duration::from_secs(5);
+        let watching = Some(Arc::clone(&readiness));
+        let mut ingress = ProxyIngress::build_watching(label, wait, 1, limits, watching).await;
+        let [group, near, far] = [(); 3].map(|()| Uuid::new_v4());
+        let relay = ingress.relays.ingress.clone();
+        let here = ingress.exit_at(&relay, near, group).await;
+        let there = ingress.second_exit(far, group).await;
+        ingress.gate.read_groups_together();
+        ingress.slots.clear();
+
+        let runtime = &ingress.relays.fixture.runtime;
+        let exit = OwnerScope::new(tenant_id(), far);
+        let route = runtime.resolve_fresh(exit, Utc::now()).await;
+        let Ok(OwnerRoute::Remote {
+            peer: Some(binding),
+            ..
+        }) = route
+        else {
+            panic!("the exit is at the other relay");
+        };
+        let other = PeerRouteTarget::from_verified_binding(&binding);
+        let third = other.clone().named("a-third-relay");
+        let routes = [other.clone(), third.clone()];
+        let known = readiness.replace_required_routes(routes).await;
+        known.expect("the routes");
+        readiness.set_available_capacity(1).await;
+        readiness.set_listener_state(PeerListenerState::Bound);
+        let watched = Self {
+            ingress,
+            selector: format!("x-exit-node-group-id: {group}"),
+            readiness,
+            other,
+            here,
+            there,
+        };
+        watched.probed(&third, PeerProbeState::Reachable).await;
+        watched.answers(true).await;
+        watched
+    }
+
+    async fn probed(&self, relay: &PeerRouteTarget, state: PeerProbeState) {
+        let recorded = self.readiness.record_probe(relay, state).await;
+        recorded.expect("a known route");
+    }
+
+    /// What the other relay's last probe says.
+    async fn answers(&self, yes: bool) {
+        let state = if yes {
+            PeerProbeState::Reachable
+        } else {
+            PeerProbeState::Unreachable
+        };
+        self.probed(&self.other, state).await;
+        assert!(self.readiness.is_ready());
+    }
+
+    /// Where so many calls to the group went: here, and to the other relay.
+    async fn spread(&mut self, calls: usize) -> (usize, usize) {
+        let (mut here, mut there) = (0, 0);
+        for _ in 0..calls {
+            let call = answer(self.ingress.send(&self.selector, 0).await);
+            tokio::select! {
+                _ = self.here.answer_open() => here += 1,
+                _ = self.there.answer_open() => there += 1,
+            }
+            assert_refused(&call.await.expect("an answer"), 503, "DEVICE_REJECTED", "");
+        }
+        (here, there)
+    }
+}
+
+/// Also with a kept list: it says who is in the group, not who can be reached.
+#[tokio::test]
+async fn calls_pass_over_an_exit_while_its_relay_does_not_answer() {
+    for (name, exit_group_list) in [
+        ("peer-group-lost", Duration::ZERO),
+        ("peer-group-lost-list", crate::config::MAX_EXIT_GROUP_LIST),
+    ] {
+        let limits = crate::RelayLimits {
+            exit_group_list,
+            ..crate::RelayLimits::default()
+        };
+        let mut group = Watched::start(name, limits, 1).await;
+        assert_eq!(group.spread(4).await, (2, 2), "in turn");
+        group.answers(false).await;
+        assert_eq!(group.spread(4).await, (4, 0), "nothing goes there");
+        group.answers(true).await;
+        let (here, there) = group.spread(4).await;
+        assert_eq!((here, there), (2, 2), "in turn again at once");
+        group.ingress.relays.shutdown().await;
+    }
+}
+
+/// A full exit here is worth waiting for. One that can't be reached is not.
+#[tokio::test]
+async fn a_call_waits_for_an_exit_here_and_not_for_one_at_a_lost_relay() {
+    let mut group = Watched::start("peer-group-lost-wait", crate::RelayLimits::default(), 1).await;
+    group.answers(false).await;
+    let device = group.here.key.device_id;
+    let place = hold_slots(&group.ingress.scoped, device, 1).await;
+    let call = answer(group.ingress.send(&group.selector, 1).await);
+    drop(place);
+    group.here.answer_open().await;
+    assert_refused(&call.await.expect("an answer"), 503, "DEVICE_REJECTED", "");
+    assert!(group.there.open_within(QUIET).await.is_none());
+    group.ingress.finish(WaitOutcome::Admitted).await;
+}
+
+/// With no other exit left the caller hears what it heard before, and so does
+/// one that names the exit.
+#[tokio::test]
+async fn a_group_with_only_lost_relays_answers_that_its_relay_is_gone() {
+    let limits = crate::RelayLimits::default();
+    let mut group = Watched::start("peer-group-all-lost", limits, 1).await;
+    group.answers(false).await;
+    let near = group.here.key.device_id;
+    let named = format!("x-exit-node-id: {}", group.there.key.device_id);
+    let relay = group.ingress.relays.ingress.clone();
+    assert!(relay.disconnect_control(group.here.key.clone()).await);
+    let catalog = &group.ingress.relays.fixture.catalog;
+    until(|| async {
+        let owner = catalog.current_owner(tenant_id(), near, Utc::now()).await;
+        owner.expect("read the claim").is_none()
+    })
+    .await;
+    for selector in [&group.selector, &named] {
+        let reply = answer(group.ingress.send(selector, 0).await).await;
+        let reply = reply.expect("an answer");
+        assert_refused(
+            &reply,
+            503,
+            "PEER_UNAVAILABLE",
+            "owner relay is not running",
+        );
+        assert_eq!(reply.1["retryable"], true, "{}", reply.1);
+    }
+    assert!(
+        group.there.open_within(QUIET).await.is_none(),
+        "nothing was sent"
+    );
+    group.ingress.relays.shutdown().await;
 }

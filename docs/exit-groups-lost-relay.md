@@ -1,6 +1,7 @@
 # When a group call may go to another exit
 
-A proposal. Nothing here is built, except where it says so.
+The first of three steps is built. The second is off unless switched on, and
+the third is an idea.
 
 A call to an exit group can meet a member whose relay has just died. May it
 then go to the next member, without any chance that a service gets it twice?
@@ -27,7 +28,7 @@ calls in the 4 s after that:
 - With 1, silence is noticed after a second (M7-C237). Each later call that
   picks the dead relay's exit is refused at once, and says `not_dispatched`.
   That goes on until the relay's claim on the exit ends, up to 30 s after the
-  kill, so the count in the third column would go on growing after these 4 s.
+  kill: 517 in the 12 s after it in one longer run. The first step ends this.
 - One of the four runs also lost a call that had no answer after 5.5 s.
 - `"local-first"` had no failure in this run, and 2 in each of two others with
   the default. Its callers have a local exit. Where they don't, it is exposed
@@ -48,17 +49,34 @@ The envelope holds nothing of the request, and an exit without a head has
 nothing to call the service with (`serve` in `tunnel-http-bridge`'s
 `device.rs` starts the handler from the decoded head only).
 
+Relays never send each other a plain HTTP/1.1 request. The carriers named
+`http1` and `http1-plain` are one long WebSocket with TLS and HTTP/2 inside, so
+every call is a stream of HTTP/3 or HTTP/2.
+
 ## When it is certain that no service got the call
 
 | Case | Why |
 | --- | --- |
 | **A. The open failed**, for whatever reason: the relay is known to be gone, no free connection or stream, a dial that failed or timed out, a stream or an envelope that could not be sent | Step 3 starts only after steps 1 and 2 reported success (`open_exchange`, then `forward_remote`). |
 | **B. Only the envelope went**, and the owner has not answered | The request is still here. If the owner did get the envelope, it may have opened a stream at the exit, which ends without a head. |
-| **C. The owner said that nothing ran**: not ready, changed, frozen for a rotation, no room, or its HTTP/3 "request rejected" | Our relays say so only before any handler sees the request. |
+| **C. The owner relay said that nothing ran**: not ready, changed, frozen for a rotation, no room | It says so in the head of its *own* answer on the stream between the relays, under a header of its own, before it opens anything at the exit. What an exit or a service answers never gets there: it travels as records inside the body of an accepted stream, so a service's `503` can't be taken for this. |
 
 B exists today only for calls that waited for a place: these send the request
 after the owner's answer (`RequestStart::Admitted`). All others are in the
 next table after step 2.
+
+C is what a call may follow its exit to another relay after today (M7-C238),
+and the second step below adds nothing to it. A stream that is refused below
+the relays' own answer (`H3_REQUEST_REJECTED`, `REFUSED_STREAM`, a GOAWAY) is
+certain by its protocol, but once the request has begun to go out this page
+doesn't use it: the caller gets a refusal.
+
+**A and B hold only without early data** (0-RTT). Early data can reach the owner
+before the handshake that then fails, and anyone on the path can send it a
+second time. No link between relays has it: both sides turn off session
+tickets, without which there is none, and early data itself.
+`no_link_between_relays_can_carry_early_data` fails when either comes back.
+Whoever wants it on must take those links out of "move once" first.
 
 A must be decided by *where* the failure happened, not by its kind. The same
 `Timeout` can come from a dial, when nothing was sent, or from waiting for an
@@ -79,22 +97,33 @@ These calls keep today's answer: `503 PEER_UNAVAILABLE`, `execution: unknown`.
 
 ## Proposal
 
-**1. Pass over an exit whose relay is known to be gone.** The relay's own
-table already says so when the call opens the link. If the choice looks there
-first, the call never goes that way. Nothing is retried, because nothing was
-tried. It covers nearly all of the "never sent" column.
+**1. Pass over an exit whose relay is known to be gone** (built). The relay's
+own table already says so when a call opens the link. The choice now looks
+there first, for each call and also with a kept list, so the call never goes
+that way. Nothing is retried, because nothing was tried. The exit is back in
+turn with the first probe that its relay answers. Such an exit is still chosen
+when there is no other that is connected, so that the caller hears the same
+answer as before. A call waits for a full exit that can be reached rather than
+go to one that can't.
 
-**2. Move once in case A.** For the few calls that find out while they open:
+The same run with it: 0 never sent, and 64 to 67 that may have arrived, all
+within 1.5 s of the kill (four runs, one of them 12 s longer and one with a kept
+list). One run lost one more call halfway through its answer.
+
+**2. Move once in cases A and B.** For the few calls that find out while they
+open:
 
 - Only a call to a group. A call that names an exit stays with it.
-- Once. If the second exit can't take it, the caller gets the first refusal.
+- Once. If no other exit has a place, the caller gets the first refusal. If the
+  second open fails too, the caller gets that one.
 - The next exit must have a free place now, and the call holds its old place
   until it has the new one. No limit is passed over.
 - Grant, membership, service, token and owner are read again before the
   second open, as for calls that move today (`check_again`).
 - The call's deadline stays. Time spent on the first exit counts.
 - Never after an answer about permission or trust: unauthorized, forbidden, a
-  peer that is not who it should be, or a relay that is itself not ready.
+  peer that is not who it should be, or a relay that is itself not ready. Only
+  a short list of failures lets a call move, and anything new is not on it.
 
 **3. Hold the request back while a link is in doubt.** When a peer has owed an
 answer for more than 250 ms, a new call on that link sends the envelope alone
@@ -104,7 +133,7 @@ for the "may have arrived" column: only calls from the first 250 to 500 ms
 should stay there, by my estimate 15 to 30 instead of about 60. It needs a
 look at the link before each call, which must cost next to nothing.
 
-Order: 1 and 2 first, as one change. 3 only if a measurement confirms the
+3 only if a measurement confirms the
 estimate, since it touches the path of every call between relays.
 
 None of this helps while `tolerated_unreachable_peers` is 0, because then no

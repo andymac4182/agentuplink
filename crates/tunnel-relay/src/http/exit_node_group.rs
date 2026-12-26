@@ -31,7 +31,10 @@ use super::{
     peer_failure_response,
 };
 use crate::actor::HttpGroupAvailability;
-use crate::{peer_runtime::peer_readiness::PeerRouteTarget, routing::AuthorityReadStart};
+use crate::{
+    peer_runtime::peer_readiness::{PeerRouteTarget, RouteRefusal},
+    routing::AuthorityReadStart,
+};
 
 /// Limit the authority work any one admitted request can cause. Never choose
 /// from a truncated group. The catalog also bounds its filtered list.
@@ -325,11 +328,15 @@ fn unavailable() -> Response {
 #[derive(Clone, Copy)]
 struct Found {
     state: HttpGroupAvailability,
+    /// It is at a relay that is known not to answer, so a call to it would be
+    /// refused here.
+    relay_gone: bool,
     place: Option<(bool, u64)>,
 }
 
 const OFFLINE: Found = Found {
     state: HttpGroupAvailability::Offline,
+    relay_gone: false,
     place: None,
 };
 
@@ -356,10 +363,8 @@ async fn availability(
                 owner,
             }) => {
                 let target = PeerRouteTarget::from_verified_binding(&binding);
-                let state = if peer
-                    .peer_readiness()
-                    .is_some_and(|r| r.route_excused(&target))
-                {
+                let readiness = peer.peer_readiness();
+                let state = if readiness.as_ref().is_some_and(|r| r.route_excused(&target)) {
                     HttpGroupAvailability::Offline
                 } else {
                     // A remote lease gives no visibility into a short local
@@ -368,6 +373,8 @@ async fn availability(
                 };
                 return Ok(Found {
                     state,
+                    relay_gone: readiness
+                        .is_some_and(|r| r.route_refusal(&target) == Some(RouteRefusal::Gone)),
                     place: counts.then_some((false, owner.token.epoch)),
                 });
             }
@@ -394,6 +401,7 @@ async fn availability(
         .map_err(|_| unavailable())?;
     Ok(Found {
         state,
+        relay_gone: false,
         place: counts.then_some((true, epoch)),
     })
 }
@@ -413,6 +421,9 @@ struct Candidates {
     /// A member waiting for rotation or journal space. The flag allows
     /// the negotiated proxy to hold overflow when ready exits are full.
     deferred: Vec<(Uuid, bool)>,
+    /// Members whose relay does not answer. They get a call only when there is
+    /// no other member, so that its caller hears why it fails.
+    unreachable: Vec<Uuid>,
     /// Where those are that can take a call.
     places: Vec<Member>,
 }
@@ -466,7 +477,15 @@ impl Candidates {
         Ok(authorized)
     }
 
-    fn observe(&mut self, device: Uuid, Found { state, place }: Found) {
+    fn observe(
+        &mut self,
+        device: Uuid,
+        Found {
+            state,
+            relay_gone,
+            place,
+        }: Found,
+    ) {
         if let Some((here, epoch)) = place
             && state != HttpGroupAvailability::Offline
         {
@@ -477,6 +496,7 @@ impl Candidates {
             });
         }
         match state {
+            HttpGroupAvailability::Ready if relay_gone => self.unreachable.push(device),
             HttpGroupAvailability::Ready => self.ready.push(device),
             HttpGroupAvailability::ScheduledFreeze => self.deferred.push((device, false)),
             HttpGroupAvailability::ProxyHold => self.deferred.push((device, true)),
@@ -488,6 +508,9 @@ impl Candidates {
         // Prefer ready siblings over a freeze or a full exit journal.
         // If ready siblings run out of permits, only matched proxy profiles
         // support bounded overflow. A call waits only when both tiers are full.
+        if self.ready.is_empty() && self.deferred.is_empty() {
+            return [self.unreachable, Vec::new()];
+        }
         let no_ready = self.ready.is_empty();
         let held = self
             .deferred
@@ -829,7 +852,7 @@ pub(super) async fn still_available(
     device: Uuid,
 ) -> Result<bool, Response> {
     let found = inspect_member(state, consumer, scope, device, None).await?;
-    Ok(found.is_some_and(|found| found.state != HttpGroupAvailability::Offline))
+    Ok(found.is_some_and(|it| it.state != HttpGroupAvailability::Offline && !it.relay_gone))
 }
 
 /// One deadline covers all group work, including a listing that Redis
@@ -1015,6 +1038,28 @@ mod tests {
                 candidates.observe(key, at(state));
             }
             assert_eq!(candidates.tiers(), [expected, vec![]]);
+        }
+    }
+
+    #[test]
+    fn a_member_at_a_lost_relay_is_chosen_only_when_there_is_no_other() {
+        use HttpGroupAvailability::{Offline, ProxyHold, Ready, ScheduledFreeze as Frozen};
+        let lost = Found {
+            relay_gone: true,
+            ..at(Ready)
+        };
+        for (second, third, expected) in [
+            (at(Ready), at(Offline), [vec![id(2)], vec![]]),
+            (at(Ready), at(ProxyHold), [vec![id(2)], vec![id(3)]]),
+            (at(Offline), at(Frozen), [vec![id(3)], vec![]]),
+            (lost, at(Ready), [vec![id(3)], vec![]]),
+            (lost, at(Offline), [vec![id(1), id(2)], vec![]]),
+        ] {
+            let mut candidates = Candidates::default();
+            for (key, found) in [(1, lost), (2, second), (3, third)] {
+                candidates.observe(id(key), found);
+            }
+            assert_eq!(candidates.tiers(), expected);
         }
     }
 
