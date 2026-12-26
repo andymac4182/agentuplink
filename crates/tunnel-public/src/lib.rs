@@ -52,7 +52,7 @@ mod unread;
 mod visit;
 
 pub use adapter::{Adapter, Opened};
-pub use cluster::Whereabouts;
+pub use cluster::{Whereabouts, process_name};
 pub use config::{ConfigError, Connect, HttpForward, ServiceConfig};
 pub use keys::{KeysError, State};
 pub use operator::Operator;

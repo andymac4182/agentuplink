@@ -106,21 +106,30 @@ impl BodyBudget {
 
     /// Reserve the full input before copying any segmented data. Clones
     /// share one reservation. Empty frames need no accounting metadata.
-    pub fn receive(self: &Arc<Self>, mut input: impl Buf) -> Result<Chunk, LimitExceeded> {
+    pub fn receive(self: &Arc<Self>, input: impl Buf) -> Result<Chunk, LimitExceeded> {
+        self.receive_owned(input).map(ReceivedChunk::into_shared)
+    }
+
+    /// Receive one frame with the reservation stored inline until handoff.
+    /// As with [`Self::receive`], reserve before consuming any input.
+    pub fn receive_owned(
+        self: &Arc<Self>,
+        mut input: impl Buf,
+    ) -> Result<ReceivedChunk, LimitExceeded> {
         let length = input.remaining();
         if length == 0 {
-            return Ok(Chunk {
+            return Ok(ReceivedChunk {
                 bytes: Bytes::new(),
-                _charge: None,
+                charge: None,
             });
         }
         let charge = self.reserve(length)?;
         // A short QUIC view can own an entire packet slab. Keep only the
         // bytes charged here, reusing an exact, uniquely owned allocation.
         let bytes = collector::detach(input.copy_to_bytes(length));
-        Ok(Chunk {
+        Ok(ReceivedChunk {
             bytes: Bytes::from(bytes),
-            _charge: Some(Arc::new(charge)),
+            charge: Some(charge),
         })
     }
 
@@ -142,6 +151,37 @@ impl BodyBudget {
             budget: self.clone(),
             length,
         })
+    }
+}
+
+/// A single-owner receive buffer. Both budgets stay charged while it is
+/// held, without allocating a shared reservation for an immediate handoff.
+pub struct ReceivedChunk {
+    bytes: Bytes,
+    charge: Option<BodyCharge>,
+}
+
+impl ReceivedChunk {
+    /// Release the transport reservation. The caller assumes accounting
+    /// responsibility for the returned bytes, as with [`Chunk::into_bytes`].
+    #[must_use]
+    pub fn into_bytes(self) -> Bytes {
+        self.bytes
+    }
+
+    /// Keep the reservation until the last clone is dropped.
+    #[must_use]
+    pub fn into_shared(self) -> Chunk {
+        Chunk {
+            bytes: self.bytes,
+            _charge: self.charge.map(Arc::new),
+        }
+    }
+}
+
+impl AsRef<[u8]> for ReceivedChunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -234,6 +274,67 @@ fn reserve_counter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_receive_keeps_both_reservations_until_handoff_or_drop() {
+        let budget = BodyBudget::new(Arc::default(), 4, 4, 4);
+        let data = Bytes::from(vec![7; 4]);
+        let start = data.as_ptr();
+        let received = budget.receive_owned(data).unwrap();
+        assert_eq!(received.as_ref(), &[7; 4]);
+        assert_eq!(budget.stream_bytes(), 4);
+        assert_eq!(budget.connection_bytes(), 4);
+        assert!(budget.reserve(1).is_err());
+        let bytes = received.into_bytes();
+        assert_eq!(bytes.as_ptr(), start);
+        assert_eq!(budget.stream_bytes(), 0);
+        assert_eq!(budget.connection_bytes(), 0);
+
+        let parent = Bytes::from(vec![5; 65536]);
+        let short = budget.receive_owned(parent.slice(100..102)).unwrap();
+        assert!(parent.is_unique());
+        assert_eq!(short.as_ref(), &[5; 2]);
+        drop(short);
+        assert_eq!(budget.stream_bytes(), 0);
+        assert_eq!(budget.connection_bytes(), 0);
+        assert_eq!(bytes.as_ref(), &[7; 4]);
+    }
+
+    #[test]
+    fn owned_receive_refuses_before_copy_and_rolls_back_connection_pressure() {
+        let counter = Arc::default();
+        let a = BodyBudget::new(Arc::clone(&counter), 4, 4, 4);
+        let b = BodyBudget::new(counter, 4, 4, 4);
+        let held = a.receive(Bytes::from_static(b"x")).unwrap();
+        let mut input = Bytes::from_static(b"ab").chain(Bytes::from_static(b"cd"));
+        assert!(matches!(
+            b.receive_owned(&mut input),
+            Err(LimitExceeded::Body {
+                observed: 5,
+                maximum: 4
+            })
+        ));
+        assert_eq!(input.remaining(), 4);
+        assert_eq!(b.stream_bytes(), 0);
+        assert_eq!(b.connection_bytes(), 1);
+        drop(held);
+        let mut large = Bytes::from_static(b"abcde");
+        assert!(matches!(
+            b.receive_owned(&mut large),
+            Err(LimitExceeded::Chunk {
+                observed: 5,
+                maximum: 4
+            })
+        ));
+        assert_eq!(large.remaining(), 5);
+        let received = b.receive_owned(input).unwrap();
+        let empty = b.receive_owned(Bytes::new()).unwrap();
+        assert!(empty.charge.is_none());
+        assert!(empty.into_bytes().is_empty());
+        assert_eq!(b.connection_bytes(), 4);
+        assert_eq!(received.into_bytes(), &b"abcd"[..]);
+        assert_eq!(b.connection_bytes(), 0);
+    }
 
     #[test]
     fn received_slices_do_not_retain_unbudgeted_parents() {
