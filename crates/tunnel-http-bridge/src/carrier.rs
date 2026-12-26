@@ -178,16 +178,6 @@ pub enum OutboundEnd {
     CarrierClosed,
 }
 
-enum Step {
-    Frame(Option<(Frame, crate::stream::Envelope)>),
-    ResetBeforeFin(ResetDetail),
-}
-
-enum Write {
-    Done(Result<(), CarrierClosed>),
-    ResetBeforeFin(ResetDetail),
-}
-
 /// Move the bridge's outbound frames onto a carrier until the direction is
 /// terminal.  A RESET the bridge raises before its FIN preempts an
 /// outstanding DATA write, so exhausted carrier credit cannot delay it; a
@@ -197,26 +187,22 @@ pub async fn pump_outbound<W: CarrierWriter>(
     mut from_bridge: FrameReceiver,
     mut writer: W,
 ) -> OutboundEnd {
-    let mut signal = from_bridge.reset_signal();
+    let signal = from_bridge.reset_signal();
     let mut fin_sent = false;
     let ready_data_limit = writer.ready_data_limit().min(HANDOFF_CAPACITY);
     loop {
-        let step = if fin_sent {
-            Step::Frame(from_bridge.recv_credited().await)
+        let frame = if fin_sent {
+            from_bridge.recv_credited().await
         } else {
-            tokio::select! {
-                biased;
-                detail = signal.wait_before_fin() => Step::ResetBeforeFin(detail),
-                frame = from_bridge.recv_credited() => Step::Frame(frame),
+            match signal.until_reset(from_bridge.recv_credited()).await {
+                Ok(frame) => frame,
+                Err(detail) => {
+                    writer.reset(detail).await;
+                    return OutboundEnd::Reset(detail);
+                }
             }
         };
-        let (frame, credit) = match step {
-            Step::ResetBeforeFin(detail) => {
-                writer.reset(detail).await;
-                return OutboundEnd::Reset(detail);
-            }
-            Step::Frame(frame) => frame.unzip(),
-        };
+        let (frame, credit) = frame.unzip();
         match frame {
             None if fin_sent => return OutboundEnd::Finished,
             None => {
@@ -249,20 +235,12 @@ pub async fn pump_outbound<W: CarrierWriter>(
                     fin_sent = true;
                     continue;
                 }
-                let write = {
-                    let pending = writer.data(data);
-                    tokio::pin!(pending);
-                    tokio::select! {
-                        biased;
-                        detail = signal.wait_before_fin() => Write::ResetBeforeFin(detail),
-                        result = &mut pending => Write::Done(result),
-                    }
-                };
+                let write = signal.until_reset(writer.data(data)).await;
                 drop(credit);
                 match write {
-                    Write::Done(Ok(())) => {}
-                    Write::Done(Err(CarrierClosed)) => return OutboundEnd::CarrierClosed,
-                    Write::ResetBeforeFin(detail) => {
+                    Ok(Ok(())) => {}
+                    Ok(Err(CarrierClosed)) => return OutboundEnd::CarrierClosed,
+                    Err(detail) => {
                         writer.reset(detail).await;
                         return OutboundEnd::Reset(detail);
                     }

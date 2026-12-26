@@ -67,7 +67,7 @@ use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
 use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
-use crate::body_zstd::{HopOutcome, RefusedCall, exchange_label, log_refused_call};
+use crate::body_zstd::{AskBodyZstd, HopOutcome, RefusedCall, exchange_label, log_refused_call};
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
@@ -1396,10 +1396,14 @@ impl PeerHop {
             reader_task,
         } = self;
         let mut writer_task = writer_task;
-        if tokio::time::timeout(grace, &mut writer_task).await.is_err() {
+        let ended = tokio::time::timeout(grace, &mut writer_task).await;
+        shared.stop.cancel();
+        // Told to stop, a writer that has sent its FIN still finishes its
+        // stream.  An abort resets it, and with it goes what the peer has not
+        // read yet.
+        if ended.is_err() && tokio::time::timeout(grace, &mut writer_task).await.is_err() {
             writer_task.abort();
         }
-        shared.stop.cancel();
         let _ = reader_task.await;
     }
 }
@@ -4142,7 +4146,7 @@ struct PendingAnswer {
     given_up: ResetSignal,
     handle: RelayHandle,
     fault: PeerFaultObserver,
-    asked_body_zstd: bool,
+    asked_body_zstd: AskBodyZstd,
     request_id: String,
     /// Told before any response bytes are read.
     body_zstd: BodyZstdAnswer,
@@ -5493,6 +5497,56 @@ mod tests {
         assert!(!selected.has_interposer());
         let manifest = include_str!("../../Cargo.toml");
         assert!(!manifest.contains("test-fixtures"), "the feature is gone");
+    }
+
+    /// A peer whose own terminal never comes, and a stream that says how it was
+    /// ended.
+    struct Unanswered {
+        ended: Arc<std::sync::OnceLock<HopWriterEnd>>,
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    impl PeerSendHalf for Unanswered {
+        fn send_record<'a>(
+            &'a mut self,
+            _: &'a [&'a [u8]],
+        ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
+            async { Ok(()) }
+        }
+
+        fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_ {
+            async {
+                let _ = self.ended.set(HopWriterEnd::Finish);
+                Ok(())
+            }
+        }
+
+        fn cancel(&mut self) {
+            let _ = self.ended.set(HopWriterEnd::Cancel);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_direction_is_finished_though_its_peer_never_ends_the_other() {
+        for whole in [true, false] {
+            let ended = Arc::default();
+            let send = Unanswered {
+                ended: Arc::clone(&ended),
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+            let (mut writer, _reader, hop) =
+                spawn_peer_hop(send, Stalled, deadline, unshared_aggregate());
+            if whole {
+                writer.finish().await.expect("fin");
+                drop(writer);
+            } else {
+                // Still held by whoever writes, and not done.
+                std::mem::forget(writer);
+            }
+            hop.finish(RELAY_TERMINAL_GRACE).await;
+            let expected = [HopWriterEnd::Cancel, HopWriterEnd::Finish][usize::from(whole)];
+            assert_eq!(ended.get(), Some(&expected));
+        }
     }
 
     /// An in-memory peer request direction.  The "network" is unbounded:

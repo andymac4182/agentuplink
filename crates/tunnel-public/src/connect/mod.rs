@@ -445,6 +445,9 @@ pub(crate) async fn serve(
             Form::Capsules if open.protocol == Protocol::Tcp => {
                 open.carry(CapsuleIo::new(client)).await;
             }
+            Form::Classic if version == Version::HTTP_2 => {
+                open.carry(carry::Whole::new(client)).await;
+            }
             // UDP is in capsules already, which the device reads itself.
             _ => open.carry(client).await,
         }
