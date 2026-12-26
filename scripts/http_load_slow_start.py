@@ -17,7 +17,7 @@ from typing import NamedTuple
 from http_load_packet_plan import SOURCES
 from http_load_packet_probe import CALLER_PORT, PORT, require
 from http_load_slow_start_plan import (
-    ARMS, FAR, FLOW_PORT, LEFT_OUT, LINKS, LOW_SSTHRESH, REACHED_SHARE, REFUSED_LIMIT, SHORT_LINKS,
+    ARMS, FAR, FLOW_PORT, LEFT_OUT, LINKS, LOW_SSTHRESH, REACHED_LIMIT, REACHED_SHARE, REFUSED_LIMIT, SHORT_LINKS,
     SLOW_START_SOURCES, STAGES, STARTED, TRANSPORTS, load_for, trials,
 )
 
@@ -191,10 +191,18 @@ def saw_reno(result):
             or any((end or {}).get("reno") for end in (result["calls"]["tcpStart"] or {}).values()))
 
 
+def slow(trial, result):
+    """True if a cold start stayed slow. Calls that wait for a slot hide this from the refused calls."""
+    if trial["link"] != FAR or trial["seconds"] <= REACHED_LIMIT or broken(trial, result):
+        return False
+    second = reached(result["calls"]["answeredPerSecond"], load_for(FAR).rate)
+    return second is None or second > REACHED_LIMIT
+
+
 def failed(trial, result):
     """Doubt counts against the setting. A broken trial with `system` is no evidence for it."""
     refused = (result["calls"] or {}).get("refused", 0)
-    return refused > REFUSED_LIMIT or bool(trial["arm"] == "until-loss" and broken(trial, result))
+    return refused > REFUSED_LIMIT or slow(trial, result) or bool(trial["arm"] == "until-loss" and broken(trial, result))
 
 
 class Arm(NamedTuple):
@@ -373,6 +381,7 @@ def report(directory):
              + "; ".join(f"{arm}: {tally(Counter(reason for trial, reason in voids if trial['arm'] == arm))}"
                          for arm in ARMS) + ".",
              f"A trial fails when it refuses more than {REFUSED_LIMIT:,} calls. With until-loss a broken trial fails too.",
+             f"On {FAR} it also fails when it needs more than {REACHED_LIMIT} seconds to reach {REACHED_SHARE:.0%} of the asked rate.",
              "Low ssthresh is counted on its own.",
              "Figures are medians over trials unless a row says otherwise.", ""]
     cases = list(dict.fromkeys((t["link"], t["transport"]) for t in manifest["trials"]))

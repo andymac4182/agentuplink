@@ -14,6 +14,7 @@ SLOW_START_SOURCES = ("scripts/http_load_slow_start_plan.py", "scripts/http_load
 
 # Rules fixed before any run.
 REFUSED_LIMIT = 1000  # A trial fails when it refuses more calls than this.
+REACHED_LIMIT = 10  # A cold start fails when it needs more seconds than this to reach REACHED_SHARE of the rate.
 LOW_SSTHRESH = 2000  # Reported on its own. It is the mechanism, not the failure.
 REACHED_SHARE = .95
 LEFT_OUT = 2  # A harm case may lose this many pairs to a broken trial with `system`.
