@@ -1,0 +1,22 @@
+# An experiment, apart from the workspace: nothing here is built, tested or
+# shipped with Agent Uplink.  See README.md.
+[workspace]
+resolver = "3"
+members = ["core", "wasm", "tools"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+[profile.wasm]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

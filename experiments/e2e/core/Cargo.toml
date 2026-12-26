@@ -1,0 +1,15 @@
+[package]
+name = "e2e-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = "1"
+h2 = "0.4"
+http = "1"
+ml-kem = { version = "0.3", features = ["getrandom"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "ring"] }
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

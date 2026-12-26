@@ -1,0 +1,135 @@
+<!doctype html><title>bench</title>
+<script type="module">
+import init, { connect } from "/page/e2e_wasm.js";
+const now = () => performance.now();
+const median = (values) => values.toSorted((a, b) => a - b)[values.length >> 1];
+const MARKER = "MARKER-only-the-two-ends-may-read-this";
+const check = (ok, what) => { if (!ok) throw new Error(what); };
+
+const today = {
+  async open() { return today; },
+  async get(path) {
+    const answer = await fetch(path, { cache: "no-store" });
+    const body = new Uint8Array(await answer.arrayBuffer());
+    check(answer.ok, `${path}: ${answer.status}`);
+    return body;
+  },
+  async post(path, body) {
+    const answer = await fetch(path, { method: "POST", body });
+    check(answer.ok, `${path}: ${answer.status}`);
+    return await answer.text();
+  },
+  async socket(path) {
+    const socket = new WebSocket(new URL(path, location.href.replace("http", "ws")));
+    socket.binaryType = "arraybuffer";
+    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
+    return {
+      send: async (bytes) => socket.send(bytes),
+      next: () => new Promise((resolve) => { socket.onmessage = ({ data }) => resolve(new Uint8Array(data)); }),
+    };
+  },
+};
+const sealed = (url, pin) => ({
+  async open() {
+    const machine = await connect(url, pin);
+    // Large transfers have a connection of their own, or a small request
+    // waits for what is ahead of it.
+    const large = window.one ? Promise.resolve(machine) : connect(url, pin);
+    return {
+      settled: () => large,
+      async get(path) {
+        const [status, body] = await (path.startsWith("/bytes") ? await large : machine).fetch("GET", path);
+        check(status === 200, `${path}: ${status}`);
+        return body;
+      },
+      async post(path, body) {
+        const [status, answer] = await (await large).fetch("POST", path, body);
+        check(status === 200, `${path}: ${status}`);
+        return new TextDecoder().decode(answer);
+      },
+      socket: (path) => machine.websocket(path),
+    };
+  },
+});
+
+async function timed(what) { const start = now(); await what(); return now() - start; }
+
+/** One pass; `big` is how many bytes the large transfers have. */
+async function measure(way, big) {
+  const out = {};
+  let there;
+  // What T3 Code does before it shows anything: requests and its WebSocket.
+  let socket;
+  out.ready = await timed(async () => {
+    there = await way.open();
+    await Promise.all([
+      there.get("/small").then((body) => check(new TextDecoder().decode(body).includes(MARKER), "wrong answer")),
+      there.socket("/echo").then(async (opened) => {
+        socket = opened;
+        await socket.send(new Uint8Array(200));
+        check((await socket.next()).length === 200, "echo");
+      }),
+    ]);
+  });
+  const step = (name) => console.log(`${name} ${Math.round(now())}`);
+  await there.settled?.();
+  step("ready");
+  const small = [];
+  for (let turn = 0; turn < 8; turn += 1) small.push(await timed(() => there.get("/small")));
+  out.small = median(small);
+  out.many = await timed(() => Promise.all(Array.from({ length: 24 }, () => there.get("/small"))));
+  step("many");
+  const said = [];
+  for (let turn = 0; turn < 10; turn += 1) {
+    said.push(await timed(async () => {
+      await socket.send(new Uint8Array(200));
+      check((await socket.next()).length === 200, "echo");
+    }));
+  }
+  out.echo = median(said);
+  step("echo");
+  let over = false;
+  const beside = [];
+  const others = (async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    while (!over) beside.push(await timed(() => there.get("/small")));
+  })();
+  out.down = await timed(async () => check((await there.get(`/bytes/${big}`)).length === big, "short"));
+  over = true;
+  await others;
+  out.beside = median(beside);
+  step("down");
+  const body = new Uint8Array(big);
+  for (let at = 0; at < big; at += 65_536) crypto.getRandomValues(body.subarray(at, Math.min(at + 65_536, big)));
+  out.up = await timed(async () => check(await there.post("/upload", body) === String(big), "lost"));
+  return out;
+}
+window.run = async (name, url, pin, big) => {
+  if (name === "today") return await measure(today, big);
+  await init();
+  return await measure(sealed(url, Uint8Array.from(pin)), big);
+};
+/** One sealed WebSocket for longer than a tunnel's socket lives. */
+window.last = async (url, pin, seconds) => {
+  await init();
+  const machine = await (await connect(url, Uint8Array.from(pin)));
+  const socket = await machine.websocket("/echo");
+  const end = now() + seconds * 1000;
+  let slowest = 0, count = 0;
+  while (now() < end) {
+    slowest = Math.max(slowest, await timed(async () => {
+      await socket.send(new Uint8Array(20_000).fill(count % 251));
+      const back = await socket.next();
+      check(back.length === 20_000 && back.every((byte) => byte === count % 251), "changed");
+    }));
+    count += 1;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return { seconds, count, slowest: Math.round(slowest) };
+};
+window.refused = async (url, pin) => {
+  await init();
+  try { await (await sealed(url, Uint8Array.from(pin)).open()).get("/small"); return "let in"; } catch (error) { return String(error); }
+};
+window.ready = true;
+</script>
