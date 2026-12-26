@@ -966,7 +966,8 @@ async fn the_log_names_the_peer_whose_link_stopped_and_came_back() {
     assert_eq!(back.len(), 1, "{text}");
     for line in [lost[0], back[0]] {
         assert!(line.contains(fixture.target.node_id()), "{line}");
-        assert!(line.contains(fixture.target.peer_endpoint()), "{line}");
+        // Private addresses stay out of the logs (`verify-m7-c11-diagnostics`).
+        assert!(!line.contains(fixture.target.peer_endpoint()), "{line}");
     }
     assert!(lost[0].contains("peer stopped answering"), "{text}");
     fixture.shutdown().await;

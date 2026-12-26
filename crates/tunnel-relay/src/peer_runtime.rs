@@ -1253,7 +1253,6 @@ fn log_answer_again(state: Option<PeerProbeState>, target: &PeerRouteTarget) {
         ),
         Some(PeerProbeState::Unreachable) => tracing::info!(
             node_id = %target.node_id(),
-            peer_endpoint = %target.peer_endpoint(),
             "the link to a relay peer works again"
         ),
         _ => {}
@@ -1267,7 +1266,6 @@ fn log_lost_route(target: &PeerRouteTarget, error: &(dyn Error + Sync)) {
         .map_or_else(|| error.to_string(), ToString::to_string);
     tracing::warn!(
         node_id = %target.node_id(),
-        peer_endpoint = %target.peer_endpoint(),
         %error,
         "the link to a relay peer does not work"
     );
