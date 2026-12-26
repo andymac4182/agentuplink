@@ -1850,6 +1850,54 @@ impl PeerRuntime {
         self.bind_observed_route(scope, route, observed_at).await
     }
 
+    /// [`Self::resolve`] for a consumer's request, which has not left this
+    /// relay yet and so may still go anywhere.  A remembered route says that
+    /// the device is here for seconds after it went to another relay, so
+    /// `holds` is asked first.  A device that just left its relay is about to
+    /// come to another: the request waits for that, for as long as
+    /// [`crate::routing::MAX_MOVE_WAIT`] after the device left.
+    pub(crate) async fn resolve_for_request<F>(
+        &self,
+        scope: OwnerScope,
+        holds: impl Fn(tunnel_catalog::OwnerToken) -> F,
+    ) -> Result<OwnerRoute, PeerRuntimeError>
+    where
+        F: Future<Output = bool>,
+    {
+        let mut route = self.resolve(scope, Utc::now()).await;
+        let mut read = false;
+        let mut pause = Duration::from_millis(50);
+        loop {
+            let gone = match &route {
+                Ok(OwnerRoute::Local { owner }) => !holds(owner.token.clone()).await,
+                Ok(OwnerRoute::Remote { .. }) => false,
+                Err(PeerRuntimeError::Routing(OwnerRoutingError::NoLiveOwner(_))) => {
+                    read = true;
+                    true
+                }
+                Err(_) => false,
+            };
+            if !gone {
+                return route;
+            }
+            if read {
+                let until = self.router.moving_until(scope, Utc::now()).await;
+                if until.is_none_or(|until| until < std::time::Instant::now() + pause) {
+                    return route;
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_millis(400));
+            }
+            route = self.resolve_fresh(scope, Utc::now()).await;
+            read = true;
+        }
+    }
+
+    /// See [`OwnerRouter::moved_until`].
+    pub(crate) async fn moved_until(&self, scope: OwnerScope) -> Option<std::time::Instant> {
+        self.router.moved_until(scope).await
+    }
+
     /// Recheck the directory before a device attachment or a new filesystem
     /// session. A handover can supersede the ingress's cached local or remote
     /// epoch even if the cached claim has time left.

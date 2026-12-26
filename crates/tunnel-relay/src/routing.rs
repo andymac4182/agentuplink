@@ -28,6 +28,10 @@ use crate::owner_task::OwnerTask;
 /// The maximum time a route observation may be reused.
 pub const MAX_OWNER_ROUTE_CACHE: Duration = Duration::from_secs(5);
 
+/// How long after a device left its relay a request waits for it to come to
+/// another.  A device that moves needs about a third of a second.
+pub(crate) const MAX_MOVE_WAIT: Duration = Duration::from_secs(2);
+
 /// A deliberately finite cache bound.  The owner route cache is an admission
 /// optimisation, not durable state; an entry that is evicted is reread from
 /// the authoritative catalog.
@@ -370,6 +374,10 @@ struct CachedOwner {
     /// `None` is used for a local route.  Remote cache entries always carry
     /// the expiry of the verified membership/key evidence used to admit them.
     trust_expires_at: Option<DateTime<Utc>>,
+    /// When a request first found that this owner no longer has the device.
+    left: Option<Instant>,
+    /// When this owner was seen to have taken the device over from another.
+    came: Option<Instant>,
 }
 
 /// Direct owner resolver with a bounded, non-authoritative route cache.
@@ -402,8 +410,20 @@ enum RouteCacheCommand {
     /// replaces, is dropped, or evicts the entry.
     Store {
         scope: OwnerScope,
-        entry: CachedOwner,
+        entry: Box<CachedOwner>,
         now: DateTime<Utc>,
+    },
+    /// The device was found at no relay.  Answers since when, if this router
+    /// knew who had it.
+    Left {
+        scope: OwnerScope,
+        now: DateTime<Utc>,
+        reply: oneshot::Sender<Option<Instant>>,
+    },
+    /// When the device last left a relay or came to one, if this router saw it.
+    Moved {
+        scope: OwnerScope,
+        reply: oneshot::Sender<Option<Instant>>,
     },
     Invalidate(OwnerScope),
     Clear,
@@ -445,7 +465,18 @@ impl RouteCache {
                     let _ = reply.send(entry);
                 }
                 RouteCacheCommand::Store { scope, entry, now } => {
-                    store_route(&mut cache, scope, entry, now);
+                    store_route(&mut cache, scope, *entry, now);
+                }
+                RouteCacheCommand::Left { scope, now, reply } => {
+                    let known = cache
+                        .get_mut(&scope)
+                        .filter(|entry| entry.owner.lease_expires_at > now);
+                    let since = known.map(|it| *it.left.get_or_insert_with(Instant::now));
+                    let _ = reply.send(since);
+                }
+                RouteCacheCommand::Moved { scope, reply } => {
+                    let entry = cache.get(&scope);
+                    let _ = reply.send(entry.and_then(|it| it.left.max(it.came)));
                 }
                 RouteCacheCommand::Invalidate(scope) => {
                     cache.remove(&scope);
@@ -470,6 +501,7 @@ impl RouteCache {
     }
 
     async fn store(&self, scope: OwnerScope, entry: CachedOwner, now: DateTime<Utc>) {
+        let entry = Box::new(entry);
         self.send(RouteCacheCommand::Store { scope, entry, now })
             .await;
     }
@@ -497,7 +529,7 @@ impl RouteCache {
 fn store_route(
     cache: &mut HashMap<OwnerScope, CachedOwner>,
     scope: OwnerScope,
-    entry: CachedOwner,
+    mut entry: CachedOwner,
     now: DateTime<Utc>,
 ) {
     // Catalog reads can complete out of order during a handover.  Never
@@ -515,6 +547,12 @@ fn store_route(
         {
             cache.remove(&scope);
             return;
+        } else if existing.owner.token == entry.owner.token {
+            // Its claim can outlast its session for a moment.
+            entry.left = existing.left;
+            entry.came = existing.came;
+        } else {
+            entry.came = Some(Instant::now());
         }
     }
     if !cache.contains_key(&scope)
@@ -689,6 +727,39 @@ where
         self.cache.send(RouteCacheCommand::Invalidate(scope)).await;
     }
 
+    /// The device was just found at no relay: until when a request may wait
+    /// for it to come to one.  `None` where this router did not know the
+    /// device a moment ago, or it has been gone for longer.
+    pub(crate) async fn moving_until(
+        &self,
+        scope: OwnerScope,
+        now: DateTime<Utc>,
+    ) -> Option<Instant> {
+        let since = self
+            .cache
+            .owner
+            .request(ROUTE_CACHE_COMMANDS, RouteCache::run, |reply| {
+                RouteCacheCommand::Left { scope, now, reply }
+            })
+            .await
+            .flatten()?;
+        Some(since + MAX_MOVE_WAIT).filter(|until| *until > Instant::now())
+    }
+
+    /// Until when a request that its device could not take yet may be tried
+    /// again, because the device is on its way from one relay to another.
+    pub(crate) async fn moved_until(&self, scope: OwnerScope) -> Option<Instant> {
+        let moved = self
+            .cache
+            .owner
+            .request(ROUTE_CACHE_COMMANDS, RouteCache::run, |reply| {
+                RouteCacheCommand::Moved { scope, reply }
+            })
+            .await
+            .flatten()?;
+        Some(moved + MAX_MOVE_WAIT)
+    }
+
     /// The owner epoch this router currently caches for `scope`, if any.
     #[cfg(test)]
     pub(crate) async fn cached_owner_epoch(&self, scope: OwnerScope) -> Option<u64> {
@@ -796,6 +867,8 @@ where
                     owner,
                     expires_at,
                     trust_expires_at,
+                    left: None,
+                    came: None,
                 },
                 now,
             )
@@ -1328,6 +1401,8 @@ pub(crate) mod tests {
                     ),
                     expires_at: Instant::now() - Duration::from_secs(1),
                     trust_expires_at: None,
+                    left: None,
+                    came: None,
                 },
                 now,
             )
@@ -1523,5 +1598,31 @@ pub(crate) mod tests {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { Ok(self.owner.borrow().clone()) })
         }
+    }
+
+    /// A device that left is waited for once: from when that was first seen,
+    /// also while its old claim can still be read.
+    #[tokio::test]
+    async fn a_device_that_left_is_waited_for_only_so_long() {
+        let now = Utc::now();
+        let scope = OwnerScope::new(Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut cache = HashMap::new();
+        let later = now + ChronoDuration::seconds(30);
+        let entry = |node, epoch| CachedOwner {
+            owner: owner_with_epoch(node, "boot-a", epoch, later),
+            expires_at: Instant::now(),
+            trust_expires_at: None,
+            left: None,
+            came: None,
+        };
+        store_route(&mut cache, scope, entry("node-a", 1), now);
+        let left = Instant::now();
+        cache.get_mut(&scope).expect("an entry").left = Some(left);
+        store_route(&mut cache, scope, entry("node-a", 1), now);
+        assert_eq!(cache[&scope].left, Some(left));
+        assert_eq!(cache[&scope].came, None);
+        store_route(&mut cache, scope, entry("node-b", 2), now);
+        assert_eq!(cache[&scope].left, None);
+        assert!(cache[&scope].came.is_some_and(|came| came >= left));
     }
 }

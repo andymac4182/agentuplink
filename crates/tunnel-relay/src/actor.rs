@@ -5304,6 +5304,11 @@ enum Command {
         owner: OwnerToken,
         response: oneshot::Sender<HttpGroupAvailability>,
     },
+    /// Ask whether the session behind this claim is still open here.
+    HoldsSession {
+        owner: OwnerToken,
+        response: oneshot::Sender<bool>,
+    },
     /// Ask for the signal that this device can take an OPEN again.
     HttpOpenReady {
         scope: DeviceScope,
@@ -5374,6 +5379,7 @@ impl Command {
             | Self::MetricsSnapshot { .. }
             | Self::RecordConsumerResponseTimeout { .. }
             | Self::HttpGroupMemberAvailability { .. }
+            | Self::HoldsSession { .. }
             | Self::HttpOpenReady { .. } => HttpMaintenanceScope::None,
             #[cfg(test)]
             Self::TestMutate(_) => HttpMaintenanceScope::None,
@@ -6825,6 +6831,14 @@ impl RelayHandle {
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
     }
 
+    /// Whether the session behind `owner` is still open here.  A relay that
+    /// stops does not know, and its next step says so.
+    pub(crate) async fn holds_session(&self, owner: OwnerToken) -> bool {
+        let (response, receiver) = oneshot::channel();
+        let command = Command::HoldsSession { owner, response };
+        self.tx.send(command).await.is_err() || self.reply(receiver).await.unwrap_or(true)
+    }
+
     /// Wait until this device can take an OPEN again, or has no session here.
     /// False if that did not happen before `deadline`. This reserves nothing,
     /// so the next OPEN can still be refused.
@@ -7973,6 +7987,12 @@ impl RelayActor {
             }
             Command::HttpGroupMemberAvailability { owner, response } => {
                 let _ = response.send(self.http_group_availability(&owner));
+            }
+            Command::HoldsSession { owner, response } => {
+                let scope = DeviceScope::new(owner.tenant_id, owner.device_id);
+                let session = self.sessions.get(&scope);
+                let held = session.is_some_and(|it| !it.closed && it.owner == owner);
+                let _ = response.send(held);
             }
             Command::HttpOpenReady { scope, response } => {
                 let _ = response.send(self.freeze_hold.when_ready(scope));

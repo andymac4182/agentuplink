@@ -21,7 +21,7 @@ use crate::{
     addresses::{add_home, join},
     beside::OWN_LISTENERS,
     cloudfront,
-    cluster::Pair,
+    cluster::Relays,
     sign_in,
     support::{Connector, DOMAIN, Deployment, Host, Tenant, free_port},
 };
@@ -621,7 +621,7 @@ async fn a_device_on_one_relay_is_connected_to_through_another() {
     let port = greeter().await;
     let mut deployment = Deployment::connecting_directly(OWN_LISTENERS).await;
     add_home(&deployment).await;
-    let pair = Pair::start(&mut deployment).await;
+    let pair = Relays::start(&mut deployment, 2).await;
     deployment.until_status("home", StatusCode::OK).await;
     let laptop = Laptop::of(deployment, 0, "owner", &[format!("tcp:{port}")]).await;
     let mut open = Vec::new();

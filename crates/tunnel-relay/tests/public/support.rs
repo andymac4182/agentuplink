@@ -97,12 +97,21 @@ pub fn free_port() -> u16 {
 
 /// A proxy that leads to each port in turn, as a load balancer does.
 pub async fn start_proxy(to: Vec<u16>) -> String {
+    let mut ports = to.into_iter().cycle();
+    proxy_to(move || ports.next().expect("a port")).await
+}
+
+/// A proxy that leads to the port that is wanted when a connection comes.
+pub async fn start_steered_proxy(to: watch::Receiver<u16>) -> String {
+    proxy_to(move || *to.borrow()).await
+}
+
+async fn proxy_to(mut to: impl FnMut() -> u16 + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
     tokio::spawn(async move {
-        let mut ports = to.into_iter().cycle();
         while let Ok((mut client, _)) = listener.accept().await {
-            let to = ports.next().expect("a port");
+            let to = to();
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
