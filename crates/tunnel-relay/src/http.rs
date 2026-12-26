@@ -538,6 +538,7 @@ use crate::{
         forwarded_consumer_bearer,
     },
     peer_transport_diagnostics::{PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole},
+    round_trip::PingClock,
     routing::{OwnerRoute, OwnerRoutingError, OwnerScope, ServiceResolutionError, ServiceTarget},
     runtime::StreamTerminalCause,
     wire::{self, MAX_BODY_BYTES, MAX_CONTROL_BYTES},
@@ -4611,7 +4612,18 @@ async fn handle_peer_device_control(
     // relay's h3 client raises as a CONNECTION-level `H3_FRAME_UNEXPECTED`,
     // tearing down the whole peer connection to this owner along with every
     // other forwarded device carrier multiplexed on it.
-    let registration = match handle.register_forwarded_control(device, spki, hello).await {
+    //
+    // As for a device of this relay, one that gives up while it waits is not
+    // admitted: the ingress resets the request then.
+    let mut early = None;
+    let registration = tokio::select! {
+        biased;
+        registration = Box::pin(handle.register_forwarded_control(device, spki, hello)) => registration,
+        () = peer_device_leaves(&mut recv, &mut early) => {
+            Err(RelayError::Overloaded("the device left while it waited"))
+        }
+    };
+    let registration = match registration {
         Ok(registration) => registration,
         Err(error) => {
             // A duplicate exact-scope owner keeps its own status, because the
@@ -4639,14 +4651,13 @@ async fn handle_peer_device_control(
             // A ticker or owner output must not restart the peer's receive
             // timeout. Keep one absolute deadline until a peer frame arrives.
             let deadline = last_peer_inbound + peer_idle_timeout;
-            match next_peer_control_event(
-                recv.recv_message_until(deadline),
-                outbound.recv(),
-                &mut pings,
-                deadline,
-            )
-            .await
-            {
+            let next = async {
+                match early.take() {
+                    Some(record) => Ok(Some(record)),
+                    None => recv.recv_message_until(deadline).await,
+                }
+            };
+            match next_peer_control_event(next, outbound.recv(), &mut pings, deadline).await {
                 PeerControlEvent::Inbound(inbound) => {
                     let Some(record) = inbound? else {
                         break;
@@ -4717,6 +4728,19 @@ async fn handle_peer_device_control(
     match result {
         Ok(()) => send.finish().await,
         Err(error) => Err(error),
+    }
+}
+
+/// As [`device_leaves`], for a device whose socket ends at another relay. The
+/// ingress is silent until it is answered, so its silence ends nothing here.
+async fn peer_device_leaves(
+    recv: &mut crate::peer_runtime::InboundPeerRecv,
+    early: &mut Option<tunnel_cluster::peer_frame::PeerRecord>,
+) {
+    let far = tokio::time::Instant::now() + Duration::from_secs(3_600);
+    if let Ok(Some(record)) = recv.recv_message_until(far).await {
+        *early = Some(record);
+        std::future::pending::<()>().await;
     }
 }
 
@@ -5448,7 +5472,15 @@ async fn handle_control(
         barrier.wait_before_control_attach(operation_timeout).await;
     }
     let device = identity.role_id().to_owned();
-    let registration = match Box::pin(handle.register_control(identity, hello)).await {
+    // A device that gives up while it waits must not be admitted: it would
+    // find its own abandoned session in its way when it comes back (M6-C893).
+    let mut early = None;
+    let registration = tokio::select! {
+        biased;
+        registration = Box::pin(handle.register_control(identity, hello)) => registration,
+        () = device_leaves(&mut socket, &mut early) => return,
+    };
+    let registration = match registration {
         Ok(value) => value,
         Err(error) => {
             // M6-C32: `register_control` answers `Unauthorized` only for an
@@ -5473,6 +5505,8 @@ async fn handle_control(
         return;
     }
     let mut rx = registration.rx;
+    let round_trip = registration.round_trip;
+    let mut ping_clock = PingClock::default();
     // EC-061: the closure cause for this task body.  Every exit from the loop
     // below sets it before breaking, so the tuple names the structural reason
     // the socket stopped rather than being reconstructed afterwards.  It is
@@ -5503,7 +5537,7 @@ async fn handle_control(
         // session but its own.
         tokio::select! {
             biased;
-            inbound = socket.next() => {
+            inbound = next_after(&mut early, &mut socket) => {
                 liveness.observe_inbound(tokio::time::Instant::now());
                 match inbound {
                     Some(Ok(Message::Text(text))) if text.len() <= MAX_CONTROL_BYTES => {
@@ -5515,9 +5549,13 @@ async fn handle_control(
                         } else { closure_cause = TaskClosureCause::ProtocolError; break; }
                     }
                     Some(Ok(Message::Ping(payload))) => { if !send_device_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
-                    // The answer to the relay's own liveness Ping.  Its only
-                    // effect is the `observe_inbound` above.
-                    Some(Ok(Message::Pong(_))) => {}
+                    // The answer to the relay's own liveness Ping.  Beside the
+                    // `observe_inbound` above it only says how far the exit is.
+                    Some(Ok(Message::Pong(payload))) => {
+                        if let Some(sample) = ping_clock.pong(&payload, tokio::time::Instant::now()) {
+                            round_trip.observe(sample);
+                        }
+                    }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { closure_cause = TaskClosureCause::PeerClosed; break; }
                     // The guarded text arm above already took every in-window
                     // control frame, so this arm is exactly the over-window
@@ -5539,7 +5577,8 @@ async fn handle_control(
                 }
             }
             _ = pings.tick() => {
-                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
+                let ping = ping_clock.ping(tokio::time::Instant::now());
+                if !send_device_socket(&mut socket, Message::Ping(ping.to_vec().into())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
             }
             () = tokio::time::sleep_until(idle_deadline) => {
                 tracing::info!(
@@ -5932,6 +5971,37 @@ fn log_device_refusal(stage: &'static str, refusal: &'static str, certificate_de
 
 async fn send_socket(socket: &mut WebSocket, message: Message) -> bool {
     send_socket_outcome(socket, message).await.is_sent()
+}
+
+/// Wait until the device closes its socket. The first message it sends before
+/// it is admitted is kept in `early`, and nothing after that is read.
+async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut Option<Message>) {
+    loop {
+        match socket.next().await {
+            None | Some(Err(_) | Ok(Message::Close(_))) => return,
+            Some(Ok(Message::Ping(payload))) => {
+                if !send_device_socket(socket, Message::Pong(payload)).await {
+                    return;
+                }
+            }
+            Some(Ok(Message::Pong(_))) => {}
+            Some(Ok(message)) => {
+                *early = Some(message);
+                return std::future::pending().await;
+            }
+        }
+    }
+}
+
+/// The message kept by [`device_leaves`], then those of the socket.
+async fn next_after(
+    early: &mut Option<Message>,
+    socket: &mut masque::DeviceSocket,
+) -> Option<Result<Message, ()>> {
+    match early.take() {
+        Some(message) => Some(Ok(message)),
+        None => socket.next().await,
+    }
 }
 
 async fn send_device_socket(socket: &mut masque::DeviceSocket, message: Message) -> bool {
@@ -8370,3 +8440,5 @@ mod exit_wait_retry_tests;
 mod exit_wait_tests;
 #[cfg(test)]
 mod gated_catalog;
+#[cfg(test)]
+mod leaving_device_tests;

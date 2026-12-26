@@ -875,7 +875,7 @@ impl HttpFixture {
         self.allow_body_zstd = allow;
     }
 
-    fn body_zstd_streams(&self) -> [u64; 3] {
+    fn body_zstd_streams(&self) -> [u64; 4] {
         self.actor
             .http_forward_diagnostics
             .body_zstd()
@@ -891,7 +891,7 @@ async fn an_open_names_body_zstd_only_when_the_session_and_the_service_allow_it(
     use crate::actor::HttpOpening;
     let mut fixture = HttpFixture::new(1).await;
     // The fixture's own first stream is not allowed.
-    assert_eq!(fixture.body_zstd_streams(), [0, 1, 0]);
+    assert_eq!(fixture.body_zstd_streams(), [0, 1, 0, 0]);
     let mut index = 1;
     for opening in [HttpOpening::Proxy, HttpOpening::Ordinary] {
         for (session, allow) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -909,18 +909,60 @@ async fn an_open_names_body_zstd_only_when_the_session_and_the_service_allow_it(
             assert_eq!(body_zstd_marker(&open), on.then_some("v1"));
             assert_eq!(registration.body_zstd, on);
             let after = fixture.body_zstd_streams();
-            let counted = [0, 1, 2].map(|at| after[at] - before[at]);
+            let counted = [0, 1, 2, 3].map(|at| after[at] - before[at]);
             assert_eq!(
                 counted,
                 [
                     u64::from(on),
                     u64::from(!allow),
-                    u64::from(allow && !session)
+                    u64::from(allow && !session),
+                    0
                 ]
             );
             fixture.registrations.push(*registration);
             index += 1;
         }
+    }
+}
+
+/// Compressing for an exit in the same data centre costs more time than it
+/// saves. An exit nobody has measured yet is not one of those.
+#[tokio::test]
+async fn an_open_to_a_near_exit_does_not_name_body_zstd() {
+    let mut fixture = HttpFixture::new(1).await;
+    fixture.select_body_zstd(true, true);
+    let limit = crate::config::DEFAULT_HTTP_BODY_ZSTD_MIN_RTT;
+    let none = std::time::Duration::ZERO;
+    for (index, sample, min_rtt, on) in [
+        (1, None, limit, true),
+        (2, Some(limit), limit, true),
+        (3, Some(limit / 2), limit, false),
+        // A busy exit answers late. It is no farther away.
+        (4, Some(limit * 50), limit, false),
+        // The operator compresses at any distance.
+        (5, None, none, true),
+    ] {
+        fixture.actor.options.limits.http_body_zstd_min_rtt = min_rtt;
+        if let Some(sample) = sample {
+            let session = fixture.actor.session_mut(&fixture.key).unwrap();
+            session.round_trip.observe(sample);
+        }
+        let before = fixture.body_zstd_streams();
+        let Ok(HttpAdmission::Admitted(registration)) = fixture
+            .start_http_request(index, crate::actor::HttpOpening::Proxy)
+            .await
+        else {
+            panic!("the stream has room");
+        };
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("expected OPEN");
+        };
+        assert_eq!(body_zstd_marker(&open), on.then_some("v1"), "{index}");
+        assert_eq!(registration.body_zstd, on);
+        let after = fixture.body_zstd_streams();
+        assert_eq!(after[0] - before[0], u64::from(on));
+        assert_eq!(after[3] - before[3], u64::from(!on));
+        fixture.registrations.push(*registration);
     }
 }
 
@@ -955,7 +997,7 @@ async fn a_filesystem_open_never_names_body_zstd() {
         panic!("expected OPEN");
     };
     assert_eq!(body_zstd_marker(&open), None);
-    assert_eq!(fixture.body_zstd_streams(), [0; 3]);
+    assert_eq!(fixture.body_zstd_streams(), [0; 4]);
 }
 
 /// The answer after a wait for capacity comes from the retried request, so it

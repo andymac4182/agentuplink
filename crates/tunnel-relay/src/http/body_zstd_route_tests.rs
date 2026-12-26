@@ -39,7 +39,7 @@ const RECORD_BODY_ZSTD: u8 = RecordKind::BodyZstd.code();
 /// `Plain`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Service {
-    /// An HTTP proxy service that opted in.
+    /// An HTTP proxy service whose record allows it.
     Opted,
     /// An HTTP proxy service that did not.
     Plain,
@@ -73,9 +73,7 @@ impl Service {
     fn capabilities(self) -> serde_json::Value {
         let mut value =
             serde_json::json!({crate::HTTP_FORWARD_PROFILE_CAPABILITY: self.profile_id()});
-        if self != Self::Plain {
-            value["http_body_zstd"] = true.into();
-        }
+        value["http_body_zstd"] = (self != Self::Plain).into();
         value
     }
 }
@@ -776,7 +774,7 @@ async fn exchange(bench: &mut Bench, route: Route, service: Service, compressed:
 }
 
 #[tokio::test]
-async fn bodies_are_compressed_only_for_a_service_that_opted_in() {
+async fn bodies_stay_plain_for_a_service_whose_record_refuses() {
     let mut bench = Bench::start(ALL_ON).await;
     for route in [Route::Local, Route::Forwarded] {
         for service in Service::ALL {
