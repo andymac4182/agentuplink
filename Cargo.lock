@@ -4649,6 +4649,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "foldhash",
  "futures-util",
  "h3",
  "h3-quinn",

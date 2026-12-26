@@ -557,7 +557,7 @@ struct MaintenanceBacklog {
     // tick. Order across epochs, with the exact key breaking timestamp ties.
     due: BinaryHeap<Reverse<(Instant, SessionKey)>>,
     rechecks: VecDeque<SessionKey>,
-    entries: HashMap<SessionKey, MaintenanceBacklogEntry>,
+    entries: IssuedMap<SessionKey, MaintenanceBacklogEntry>,
     promoted: bool,
 }
 
@@ -3082,11 +3082,26 @@ impl From<WireError> for RelayError {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct DeviceScope {
     pub(crate) tenant_id: Uuid,
     pub(crate) device_id: Uuid,
 }
+
+impl std::hash::Hash for DeviceScope {
+    /// Whole numbers, where the derived one hashes two slices of bytes.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u128(self.tenant_id.as_u128());
+        state.write_u128(self.device_id.as_u128());
+    }
+}
+
+/// A map by keys that the relay or its catalog issued: devices, sessions and
+/// streams. Every frame looks up several, so they get a short hash with a
+/// random seed. A map by anything that a caller or an exit chooses keeps the
+/// standard hash, which holds against made-up keys that all collide.
+type IssuedMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+type IssuedSet<K> = HashSet<K, foldhash::fast::RandomState>;
 
 impl DeviceScope {
     fn new(tenant_id: Uuid, device_id: Uuid) -> Self {
@@ -3123,12 +3138,21 @@ struct PendingRegistrationKey {
     spki: String,
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct SessionKey {
     pub(crate) tenant_id: Uuid,
     pub(crate) device_id: Uuid,
     pub(crate) session_id: String,
     pub(crate) epoch: u64,
+}
+
+impl std::hash::Hash for SessionKey {
+    /// A device's epochs never repeat, so its session's text needs no hash.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u128(self.tenant_id.as_u128());
+        state.write_u128(self.device_id.as_u128());
+        state.write_u64(self.epoch);
+    }
 }
 
 impl SessionKey {
@@ -5166,14 +5190,14 @@ struct DeviceSession {
     /// [`OwnerFencing::on_owner_fenced`].
     owner_fencing: OwnerFencing,
     next_stream_id: u64,
-    pending: HashMap<u64, PendingEcho>,
+    pending: IssuedMap<u64, PendingEcho>,
     /// Finished unary echoes awaiting their owner `STREAM_FORGET`
     /// (M7-C92).  Bounded with `pending` by the retained-stream factor at
     /// admission; see [`UnaryTombstone`].
-    unary_tombstones: HashMap<u64, UnaryTombstone>,
+    unary_tombstones: IssuedMap<u64, UnaryTombstone>,
     /// M7-C160: this session's own budget of `connector rejected` lines.
     connector_rejected_log: connector_rejected::RejectedLogWindow,
-    streams: HashMap<u64, M2Stream>,
+    streams: IssuedMap<u64, M2Stream>,
     /// The streams in `streams` whose `terminal` is set: the only ones that
     /// can be ready for their FORGET, which every frame looks for.
     ended: BTreeSet<u64>,
@@ -6303,14 +6327,14 @@ impl RelayHandle {
             draining: Vec::new(),
             fault: fault.clone(),
             terminal_cleanup_notify: terminal_cleanup.notify.clone(),
-            sessions: HashMap::new(),
+            sessions: IssuedMap::default(),
             active_sessions_by_user: HashMap::new(),
             connector_rejected_tenants: Default::default(),
-            registering: HashSet::new(),
+            registering: IssuedSet::default(),
             pending_registering: BTreeSet::new(),
             tickets: HashMap::new(),
-            owner_forgets: HashMap::new(),
-            principal_watches: HashMap::new(),
+            owner_forgets: IssuedMap::default(),
+            principal_watches: IssuedMap::default(),
             lifetime_application_dispatches: 0,
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
@@ -7663,7 +7687,7 @@ struct RelayActor {
     /// stop. It ends `draining` too.
     fault: CancellationToken,
     terminal_cleanup_notify: Arc<Notify>,
-    sessions: HashMap<DeviceScope, DeviceSession>,
+    sessions: IssuedMap<DeviceScope, DeviceSession>,
     /// Exact active-session counts keyed by tenant and device owner user.
     /// This is actor-owned admission state; it avoids scanning `sessions` for
     /// every registration while preserving the existing per-user limit.
@@ -7672,7 +7696,7 @@ struct RelayActor {
     connector_rejected_tenants: connector_rejected::TenantRejectedLogs,
     /// Registrations that have already resolved a catalog tenant and are
     /// being admitted through the peer path.
-    registering: HashSet<DeviceScope>,
+    registering: IssuedSet<DeviceScope>,
     /// Local TLS registration starts with only a device role and SPKI.  The
     /// tenant is learned from the catalog asynchronously, so this bounded
     /// pre-resolution set is keyed by the complete observed credential rather
@@ -7682,12 +7706,12 @@ struct RelayActor {
     /// Owner-originated STREAM_FORGETs waiting for bounded control-queue
     /// capacity. The complete SessionKey fences a retry from a successor
     /// owner, and the per-session map is bounded by the retained stream table.
-    owner_forgets: HashMap<SessionKey, BTreeMap<u64, PendingOwnerForget>>,
+    owner_forgets: IssuedMap<SessionKey, BTreeMap<u64, PendingOwnerForget>>,
     /// M3-16: consumers whose authorization this owner re-checks so it can
     /// end their protocol sessions on the device when it is revoked, by
     /// device session and then by `(service, principal)`.  Bounded per
     /// session by [`MAX_PRINCIPAL_WATCHES_PER_SESSION`].
-    principal_watches: HashMap<SessionKey, BTreeMap<(Uuid, Uuid), PrincipalWatch>>,
+    principal_watches: IssuedMap<SessionKey, BTreeMap<(Uuid, Uuid), PrincipalWatch>>,
     /// Monotonic actor lifetime count of application records accepted for
     /// outbound data dispatch.  It intentionally survives session cleanup;
     /// control frames and replay bookkeeping are not counted.
@@ -9451,10 +9475,10 @@ impl RelayActor {
                 profile,
                 owner_fencing,
                 next_stream_id: 1,
-                pending: HashMap::new(),
-                unary_tombstones: HashMap::new(),
+                pending: IssuedMap::default(),
+                unary_tombstones: IssuedMap::default(),
                 connector_rejected_log: connector_rejected::RejectedLogWindow::default(),
-                streams: HashMap::new(),
+                streams: IssuedMap::default(),
                 ended: std::collections::BTreeSet::new(),
                 owner_id: std::sync::OnceLock::new(),
                 forgotten_stream_through: 0,
@@ -26212,11 +26236,11 @@ mod stream_identity_tests {
     use super::{
         AUTHORITY_UNAVAILABLE, CarrierKey, ChallengeAuthorizationResult, ControlOutbound,
         ControlRegistration, DataCarrier, DataOutbound, DataRegistration, DeviceChallenge,
-        DeviceScope, DeviceSession, DispatchRequest, M2Stream, MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT,
-        MAX_OWNER_UNREGISTER_EVENTS, MAX_ROTATION_TOMBSTONES, MaintenanceAuthorityCategory,
-        MaintenanceAuthorityFailure, MaintenanceAuthorityOperation, MaintenanceBacklog,
-        OwnerUnregisterKind, PeerFaultCause, QueueBudget, RecoveryRuntime, RelayActor, RelayError,
-        RelayHandle, RotationJournalDecision, RotationRuntime, SessionKey,
+        DeviceScope, DeviceSession, DispatchRequest, IssuedMap, M2Stream,
+        MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT, MAX_OWNER_UNREGISTER_EVENTS, MAX_ROTATION_TOMBSTONES,
+        MaintenanceAuthorityCategory, MaintenanceAuthorityFailure, MaintenanceAuthorityOperation,
+        MaintenanceBacklog, OwnerUnregisterKind, PeerFaultCause, QueueBudget, RecoveryRuntime,
+        RelayActor, RelayError, RelayHandle, RotationJournalDecision, RotationRuntime, SessionKey,
         TerminalCleanupDispatcher, UserSessionScope, allocate_stream_id,
         maintenance_authority_category,
     };
@@ -27092,10 +27116,10 @@ mod stream_identity_tests {
             profile: super::RuntimeProfile::M1,
             owner_fencing: super::OwnerFencing::NotRequired,
             next_stream_id: 1,
-            pending: HashMap::new(),
-            unary_tombstones: HashMap::new(),
+            pending: IssuedMap::default(),
+            unary_tombstones: IssuedMap::default(),
             connector_rejected_log: Default::default(),
-            streams: HashMap::new(),
+            streams: IssuedMap::default(),
             ended: std::collections::BTreeSet::new(),
             owner_id: std::sync::OnceLock::new(),
             forgotten_stream_through: 0,
@@ -27140,7 +27164,7 @@ mod stream_identity_tests {
         let (command_tx, command_rx) = mpsc::channel(4);
         let (terminal_tx, terminal_cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(terminal_tx);
-        let mut sessions = HashMap::new();
+        let mut sessions = IssuedMap::default();
         sessions.insert(key.scope(), session);
         let mut active_sessions_by_user = HashMap::new();
         for session in sessions.values().filter(|session| !session.closed) {
@@ -29304,10 +29328,10 @@ mod stream_identity_tests {
                     profile: super::RuntimeProfile::M1,
                     owner_fencing: super::OwnerFencing::NotRequired,
                     next_stream_id: 1,
-                    pending: HashMap::new(),
-                    unary_tombstones: HashMap::new(),
+                    pending: IssuedMap::default(),
+                    unary_tombstones: IssuedMap::default(),
                     connector_rejected_log: Default::default(),
-                    streams: HashMap::new(),
+                    streams: IssuedMap::default(),
                     ended: std::collections::BTreeSet::new(),
                     owner_id: std::sync::OnceLock::new(),
                     forgotten_stream_through: 0,
@@ -33668,10 +33692,10 @@ mod stream_identity_tests {
             profile: super::RuntimeProfile::M1,
             owner_fencing: super::OwnerFencing::NotRequired,
             next_stream_id: 1,
-            pending: HashMap::new(),
-            unary_tombstones: HashMap::new(),
+            pending: IssuedMap::default(),
+            unary_tombstones: IssuedMap::default(),
             connector_rejected_log: Default::default(),
-            streams: HashMap::new(),
+            streams: IssuedMap::default(),
             ended: std::collections::BTreeSet::new(),
             owner_id: std::sync::OnceLock::new(),
             forgotten_stream_through: 0,
