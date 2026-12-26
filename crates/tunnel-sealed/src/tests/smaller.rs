@@ -94,6 +94,27 @@ async fn nobody_else_says_what_is_packed() {
         assert_eq!(answer.status(), status, "{way}");
     }
     ask(&mut http, "and it goes on").await.unwrap();
+    // Nor a length that a service could read as another one.
+    let before = home.requests();
+    for lengths in [
+        &["+5"][..],
+        &["5, 5"],
+        &[" 5"],
+        &["0x5"],
+        &[""],
+        &["5", "6"],
+    ] {
+        let mut request =
+            Request::post(format!("https://{HOST}/")).header("x-agent-uplink-packed", "zstd");
+        for length in lengths {
+            request = request.header("x-agent-uplink-length", *length);
+        }
+        http.http.ready().await.unwrap();
+        let request = request.body(body("12345")).unwrap();
+        let answer = http.http.send_request(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{lengths:?}");
+    }
+    assert_eq!(home.requests(), before, "the service saw none of them");
 }
 
 /// The app's first TLS bytes come with its request, and the machine's answer

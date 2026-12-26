@@ -72,13 +72,15 @@ fn is_packed_type(headers: &HeaderMap) -> bool {
         .any(|end| kind.strip_prefix("application/") == Some(end))
 }
 
+/// A length as HTTP has it: digits, and nothing else.
+fn plain_number(value: &HeaderValue) -> Option<u64> {
+    let text = value.to_str().ok()?;
+    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| text.parse().ok()).flatten()
+}
+
 fn length(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(header::CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()
+    plain_number(headers.get(header::CONTENT_LENGTH)?)
 }
 
 /// Whether a body with these headers, to or from `path`, is better packed.
@@ -119,14 +121,18 @@ pub(crate) fn mark(headers: &mut HeaderMap) {
 /// Whether the body is packed, and its headers as they were.
 ///
 /// # Errors
-/// A way of packing that nobody here knows.
+/// A way of packing that nobody here knows, or a length that is not one.
 pub(crate) fn unmark(headers: &mut HeaderMap) -> io::Result<bool> {
+    let lengths = headers.get_all(LENGTH).iter().count();
     let length = headers.remove(LENGTH);
     let Some(way) = headers.remove(PACKED) else {
         return Ok(false);
     };
     if way != ZSTD {
         return Err(io::ErrorKind::Unsupported.into());
+    }
+    if lengths > 1 || length.as_ref().is_some_and(|it| plain_number(it).is_none()) {
+        return Err(io::ErrorKind::InvalidData.into());
     }
     headers.remove(header::CONTENT_LENGTH);
     if let Some(length) = length {

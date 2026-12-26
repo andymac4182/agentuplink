@@ -123,9 +123,22 @@ the request for the WebSocket, in the header `X-Sealed-Hello`. A machine that re
 otherwise the app sends it again. Nothing of the app's own is in it. Its key and its first request follow once
 the machine has proved its key, so nothing that a relay could repeat ever changes anything.
 
+**A crowd of strangers doesn't push an app out.** Anyone can open a connection, and an app far away needs some
+round trips to show who it is. So its request also carries `X-Sealed-Pass`: base64url of
+`HMAC-SHA256(k, "agentuplink-sealed-pass-0\0" || first TLS message)`. `k` is the fingerprint of the app's key, or
+for a new link the SHA-256 of its secret as text. Both only travel encrypted, so strangers can't make a pass, and
+to the relay each one looks new. A pass gives a place to finish the handshake in. It lets nobody in, and one that
+somebody read and repeats never costs an app a connection it has. An app has a key of its own for each machine,
+because a machine that knew it could make passes for another one.
+
+The relay carries only 48 streams to one machine at once, for everybody. It takes a stranger's back as soon as the
+machine has ended it, even if the stranger ignores that. Someone with enough addresses can still fill those 48
+faster than they are given back, as they can for any address of the relay's.
+
 | Limit | Value |
 | --- | --- |
-| Connections that haven't shown who they are | 128. One more, and the longest there leaves |
+| Connections of strangers | 16. One more, and the longest there leaves |
+| Connections that came with one app's or link's pass, before the handshake is done | 32. One more, and the longest there leaves |
 | Connections of one app | 32. One more, and its oldest leaves |
 | Time for each step before `welcome` | 15 seconds |
 | The first bytes of a stream from the relay | 30 seconds |
@@ -358,7 +371,8 @@ These run with the project's checks, in `crates/tunnel-sealed` and `crates/tunne
 | Splits or joins records, waits, or chatters in between | Everything works |
 | Cuts a first link at any of 174 places | The same link works again for the same app, and for no other |
 | Cuts an upload short | The service can tell |
-| Lets a crowd of strangers in who say nothing, or never says that an app left | An app that is known still gets in |
+| Lets a crowd of strangers in, or never says that an app left | An app or a new link still gets in: 12 of 12 each from 170 ms away, against 7,000 strangers a second. Without the pass 0 of 44 |
+| Pushes a new app out at the moment it is approved | The machine still says that it approved it, after a restart if it has to |
 | Cuts an answer short, or restarts | The app gets an error, not half an answer, and connects again |
 | Still lets in an app that was removed on the machine | The machine doesn't, and ends its open connections |
 | Asks the service itself, or by CONNECT, with `only` | 403 |

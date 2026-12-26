@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod crowd;
+mod review;
 mod smaller;
 mod storm;
 
@@ -212,13 +213,23 @@ async fn open(
     key: &AppKey,
     invite: Option<&Invite>,
 ) -> io::Result<Connection> {
+    let invite = invite.map(|invite| (invite, "Test"));
+    app::connect_websocket(io, HOST, machine, key, invite).await
+}
+
+/// As an app that says nothing about itself with its request.  To the machine
+/// it is a stranger until its handshake is done.
+async fn open_as_stranger(
+    io: DuplexStream,
+    machine: Fingerprint,
+    key: &AppKey,
+) -> io::Result<Connection> {
     let request = format!("ws://{HOST}{PATH}").into_client_request().unwrap();
     let limits = Some(link::limits());
     let (socket, _) = tokio_tungstenite::client_async_with_config(request, io, limits)
         .await
         .map_err(io::Error::other)?;
-    let invite = invite.map(|invite| (invite, "Test"));
-    app::connect(link::stream(socket), machine, key, invite, None).await
+    app::connect(link::stream(socket), machine, key, None, None).await
 }
 
 fn body(text: &str) -> Body {

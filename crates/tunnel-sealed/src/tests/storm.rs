@@ -5,10 +5,14 @@
 use std::collections::{HashMap, VecDeque};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::watch;
-use tokio_tungstenite::{WebSocketStream, tungstenite::Message as Frame};
+use tokio::sync::{Semaphore, watch};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message as Frame, handshake},
+};
 
 use super::*;
+use crate::{FIRST, FIRST_READ, pass::PASS};
 
 /// Enough for each act in each direction some ten times, in a few seconds.
 const TRIALS: u64 = 600;
@@ -225,14 +229,27 @@ impl Way {
     }
 }
 
-/// A relay of its own for one connection: a WebSocket on either side.
+/// A relay of its own for one connection: a WebSocket on either side, and what
+/// the app said with its request goes along.
 async fn relay(app: DuplexStream, machine: DuplexStream, ways: [Way; 2]) {
     let limits = Some(link::limits());
-    let request = format!("ws://{HOST}{PATH}").into_client_request().unwrap();
-    let (Ok(app), Ok((machine, _))) = tokio::join!(
-        tokio_tungstenite::accept_async_with_config(app, limits),
-        tokio_tungstenite::client_async_with_config(request, machine, limits),
-    ) else {
+    let mut request = format!("ws://{HOST}{PATH}").into_client_request().unwrap();
+    let answer = |asked: &handshake::server::Request, mut said: handshake::server::Response| {
+        for name in [FIRST, PASS] {
+            if let Some(value) = asked.headers().get(name) {
+                request.headers_mut().insert(name, value.clone());
+                let read = FIRST_READ.parse().unwrap();
+                said.headers_mut().insert(FIRST, read);
+            }
+        }
+        Ok(said)
+    };
+    let Ok(app) = tokio_tungstenite::accept_hdr_async_with_config(app, answer, limits).await else {
+        return;
+    };
+    let Ok((machine, _)) =
+        tokio_tungstenite::client_async_with_config(request, machine, limits).await
+    else {
         return;
     };
     let (to_app, from_app) = app.split();
@@ -297,7 +314,21 @@ struct Trial {
     answered: usize,
 }
 
-async fn trial(machine: Arc<Machine>, key: Arc<AppKey>, foreign: Seen, seed: u64) -> Trial {
+async fn trial(
+    machine: Arc<Machine>,
+    key: Arc<AppKey>,
+    foreign: Seen,
+    room: Arc<Semaphore>,
+    seed: u64,
+) -> Trial {
+    // Half of them say who they are with their request, and of the others the
+    // machine has room for a few at once.
+    let stranger = seed % 8 >= 4;
+    let _place = if stranger {
+        Some(room.acquire().await.unwrap())
+    } else {
+        None
+    };
     let mut chance = Chance(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let act = ACTS[chance.below(ACTS.len())];
     let from_app = chance.below(2) == 0;
@@ -326,7 +357,12 @@ async fn trial(machine: Arc<Machine>, key: Arc<AppKey>, foreign: Seen, seed: u64
         answered: 0,
     };
     let exchange = async {
-        let mut app = open(app, fingerprint, &key, None).await.ok()?;
+        let app = if stranger {
+            open_as_stranger(app, fingerprint, &key).await
+        } else {
+            open(app, fingerprint, &key, None).await
+        };
+        let mut app = app.ok()?;
         for number in 0..4 {
             let size = [0, 700, 20_000, 90_000][chance.below(4)];
             let body: String = (0..size)
@@ -421,11 +457,19 @@ async fn a_relay_at_its_worst_changes_nothing_unseen() {
     drop(http);
     let _ = (&mut kept).await;
 
+    // Some fewer than there is, for those the machine still has to let go.
+    let room = Arc::new(Semaphore::new(crate::room::STRANGERS - 4));
     let mut running = tokio::task::JoinSet::new();
     let mut all = Vec::new();
     for seed in first..first + trials {
         let key = keys[usize::try_from(seed % 4).unwrap()].clone();
-        running.spawn(trial(machine.clone(), key, foreign.clone(), seed));
+        running.spawn(trial(
+            machine.clone(),
+            key,
+            foreign.clone(),
+            room.clone(),
+            seed,
+        ));
         if running.len() == AT_ONCE {
             all.push(running.join_next().await.unwrap().unwrap());
         }

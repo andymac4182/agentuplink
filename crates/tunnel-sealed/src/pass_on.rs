@@ -222,8 +222,12 @@ impl Service {
             return plain(StatusCode::BAD_REQUEST);
         };
         let asked = request.uri().clone();
-        let Ok(packed) = packed::unmark(request.headers_mut()) else {
-            return plain(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let packed = match packed::unmark(request.headers_mut()) {
+            Ok(packed) => packed,
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                return plain(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            }
+            Err(_) => return plain(StatusCode::BAD_REQUEST),
         };
         self.mark(&asked, request.headers_mut());
         if websocket {

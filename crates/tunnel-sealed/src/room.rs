@@ -7,16 +7,42 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Fingerprint;
 
-/// Those that have not shown who they are.  A crowd has to come faster than
-/// this many in the time one app needs for that, or it changes nothing.
-pub(crate) const STRANGERS: usize = 128;
-/// Of one app.  It has one, and more for a moment when it comes back.
+/// Whose request is not read yet.  A relay has one before it opens a
+/// connection, so that takes no time and these are gone again at once.
+const ARRIVING: usize = 128;
+/// Those that nothing is known of.  An app that the machine knows says so with
+/// its request ([`crate::pass`]) and is none of them, so this is far fewer
+/// than the relay carries to one machine at once: a crowd of them never takes
+/// all of that.
+pub(crate) const STRANGERS: usize = 16;
+/// Of one app.  It has two, and more for a moment when it comes back.
 pub(crate) const OF_ONE_APP: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Who {
+    Arriving,
+    Stranger,
+    /// Came with the pass of this app, or of this invite.  Whoever repeats a
+    /// pass takes places here, and never one of an app that is in.
+    Expected(Fingerprint),
+    /// Has shown that it is this app.
+    App(Fingerprint),
+}
+
+impl Who {
+    const fn most(self) -> usize {
+        match self {
+            Self::Arriving => ARRIVING,
+            Self::Stranger => STRANGERS,
+            Self::Expected(_) | Self::App(_) => OF_ONE_APP,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Place {
     number: u64,
-    app: Option<Fingerprint>,
+    who: Who,
     leave: CancellationToken,
 }
 
@@ -28,14 +54,17 @@ struct Places {
 }
 
 impl Places {
-    /// Make room for one more of `app`, or of the strangers.
-    fn make_room(&mut self, app: Option<Fingerprint>, most: usize) {
-        while self.all.iter().filter(|place| place.app == app).count() >= most {
-            let Some(oldest) = self.all.iter().position(|place| place.app == app) else {
-                return;
+    /// Give `number` a place as `who`, instead of the one it had.  Of those
+    /// like it, the longest there leaves when there is no room.
+    fn put(&mut self, number: u64, who: Who, leave: CancellationToken) {
+        self.all.retain(|place| place.number != number);
+        while self.all.iter().filter(|place| place.who == who).count() >= who.most() {
+            let Some(oldest) = self.all.iter().position(|place| place.who == who) else {
+                break;
             };
             self.all.remove(oldest).leave.cancel();
         }
+        self.all.push(Place { number, who, leave });
     }
 }
 
@@ -47,14 +76,9 @@ impl Room {
         let leave = CancellationToken::new();
         let mut number = 0;
         self.0.send_modify(|places| {
-            places.make_room(None, STRANGERS);
             number = places.next;
             places.next += 1;
-            places.all.push(Place {
-                number,
-                app: None,
-                leave: leave.clone(),
-            });
+            places.put(number, Who::Arriving, leave.clone());
         });
         Guest {
             room: self,
@@ -78,17 +102,23 @@ pub(crate) struct Guest<'a> {
 }
 
 impl Guest<'_> {
-    /// No stranger any longer.
+    /// Its request is read, and came with the pass of an app or an invite, or
+    /// with none.
+    pub(crate) fn came(&self, with: Option<Fingerprint>) {
+        self.put(with.map_or(Who::Stranger, Who::Expected));
+    }
+
+    /// It has shown who it is.
     pub(crate) fn is(&self, app: Fingerprint) {
-        self.room.0.send_modify(|places| {
-            let Some(at) = places.all.iter().position(|it| it.number == self.number) else {
-                return;
-            };
-            let mut place = places.all.remove(at);
-            place.app = Some(app);
-            places.make_room(place.app, OF_ONE_APP);
-            places.all.push(place);
-        });
+        self.put(Who::App(app));
+    }
+
+    fn put(&self, who: Who) {
+        if !self.leave.is_cancelled() {
+            self.room
+                .0
+                .send_modify(|places| places.put(self.number, who, self.leave.clone()));
+        }
     }
 
     /// Once somebody else needs the place.

@@ -20,6 +20,7 @@ mod invite;
 pub mod link;
 mod machine;
 mod packed;
+mod pass;
 mod pass_on;
 mod private;
 mod room;

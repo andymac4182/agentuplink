@@ -20,6 +20,7 @@ use tunnel_connector::LoopbackOrigin;
 use crate::{
     ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Refusal, Store,
     link::{self, Io},
+    pass::PASS,
     pass_on::Service,
     provider, read_frame,
     room::{Guest, Room},
@@ -70,7 +71,7 @@ pub struct Machine {
     fingerprint: Fingerprint,
     origin: LoopbackOrigin,
     pub(crate) room: Room,
-    let_in: Box<dyn Fn(&Approved) + Send + Sync>,
+    let_in: Arc<dyn Fn(&Approved) + Send + Sync>,
 }
 
 impl std::fmt::Debug for Machine {
@@ -86,7 +87,8 @@ impl std::fmt::Debug for Machine {
 impl Machine {
     /// With the key in `store`, made when there is none.  Whoever is let in
     /// reaches `origin`, whatever a relay says.  `let_in` hears of each app
-    /// that used an invite.
+    /// that used an invite, at least once: those that an earlier run let in
+    /// and could not say are said here.
     ///
     /// # Errors
     /// A key or directory that cannot be used.
@@ -111,19 +113,28 @@ impl Machine {
         // Every connection proves both keys anew.
         config.send_tls13_tickets = 0;
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        for app in store.unannounced()? {
+            let_in(&app);
+            store.announced(&app)?;
+        }
         Ok(Self {
             tls: TlsAcceptor::from(Arc::new(config)),
             fingerprint: Fingerprint::of(&key.subject_public_key_info()),
             store,
             origin,
             room: Room::default(),
-            let_in: Box::new(let_in),
+            let_in: Arc::new(let_in),
         })
     }
 
     #[must_use]
     pub const fn fingerprint(&self) -> Fingerprint {
         self.fingerprint
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn origin(&self) -> LoopbackOrigin {
+        self.origin
     }
 
     /// Remember the machine's public name for the invites to come.
@@ -141,12 +152,13 @@ impl Machine {
     /// [`crate::PATH`].
     pub async fn serve_websocket(&self, io: impl Io + 'static, hostname: &str) -> Ended {
         let guest = self.room.enter();
-        let mut first = Vec::new();
+        let (mut first, mut pass) = (Vec::new(), None);
         let accepting = tokio_tungstenite::accept_hdr_async_with_config(
             io,
             |request: &handshake::server::Request, mut answer: handshake::server::Response| {
                 if let Some(read) = request.headers().get(FIRST).and_then(read_first) {
                     first = read;
+                    pass = request.headers().get(PASS).cloned();
                     let said = HeaderValue::from_static(FIRST_READ);
                     answer.headers_mut().insert(FIRST, said);
                 }
@@ -160,6 +172,11 @@ impl Machine {
         };
         match accepted {
             Ok(Ok(socket)) => {
+                let known = match pass {
+                    Some(pass) => self.whose(pass, first.clone()).await,
+                    None => None,
+                };
+                guest.came(known);
                 let (read, write) = tokio::io::split(link::stream(socket));
                 let read = io::Cursor::new(first).chain(read);
                 let io = tokio::io::join(read, write);
@@ -173,7 +190,9 @@ impl Machine {
     /// Serve one connection that begins with TLS, for a relay that passes it
     /// on by its server name alone.
     pub async fn serve_tls(&self, io: impl Io + 'static, hostname: &str) -> Ended {
-        self.serve(io, hostname, &self.room.enter()).await
+        let guest = self.room.enter();
+        guest.came(None);
+        self.serve(io, hostname, &guest).await
     }
 
     async fn serve(&self, io: impl Io + 'static, hostname: &str, guest: &Guest<'_>) -> Ended {
@@ -214,6 +233,15 @@ impl Machine {
         };
         service.end().await;
         ended
+    }
+
+    /// The app or invite that a pass is of, if this machine knows it.
+    async fn whose(&self, pass: HeaderValue, first: Vec<u8>) -> Option<Fingerprint> {
+        let pass = URL_SAFE_NO_PAD.decode(pass).ok()?;
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || crate::pass::whose(&pass, &first, store.expected()))
+            .await
+            .ok()?
     }
 
     async fn until_removed(&self, app: Fingerprint) {
@@ -297,12 +325,20 @@ impl Machine {
             return Err(Refusal::NotApproved);
         };
         let (store, name) = (self.store.clone(), hello.name.unwrap_or_default());
-        let redeemed = tokio::task::spawn_blocking(move || store.redeem(&secret, app, &name)).await;
-        match redeemed {
-            Ok(Ok(Some(approved))) => {
-                (self.let_in)(&approved);
-                Ok(app)
+        let let_in = self.let_in.clone();
+        // It goes on when this connection has to leave, so that no app gets in
+        // without a word.
+        let redeem = move || {
+            let approved = store.redeem(&secret, app, &name)?;
+            if let Some(app) = &approved {
+                let_in(app);
+                // Said twice is better than not said.
+                let _ = store.announced(app);
             }
+            Ok::<_, io::Error>(approved)
+        };
+        match tokio::task::spawn_blocking(redeem).await {
+            Ok(Ok(Some(_))) => Ok(app),
             Ok(Ok(None)) => Err(Refusal::InviteInvalid),
             _ => Err(Refusal::Unavailable),
         }

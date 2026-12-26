@@ -27,6 +27,7 @@ use hyper_util::{
     },
     rt::{TokioExecutor, TokioIo},
 };
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tunnel_connector::TunnelIo;
 use tunnel_http_bridge::PASSED_ERROR;
@@ -37,6 +38,9 @@ use crate::{
     share::Held,
     tunnels::{HttpProxyTarget, TunnelError, Tunnels},
 };
+
+/// For a client to see that its service has ended an upgraded connection.
+const LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// On every request that came through a public address, so that a service
 /// never takes one for a local request.  The second name is T3 Code's own for
@@ -266,13 +270,9 @@ impl Edge {
             };
             let upstream = hyper::upgrade::on(&mut response);
             tokio::spawn(async move {
-                let _held = held;
                 if let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) {
-                    let _ = tokio::io::copy_bidirectional(
-                        &mut TokioIo::new(downstream),
-                        &mut TokioIo::new(upstream),
-                    )
-                    .await;
+                    let (client, service) = (TokioIo::new(downstream), TokioIo::new(upstream));
+                    carry(client, service, held).await;
                 }
             });
             return response;
@@ -320,6 +320,45 @@ impl Edge {
             Err(error) => unavailable(error),
         }
     }
+}
+
+/// The bytes of an upgraded connection, both ways.  Once the service has ended
+/// it, nothing of the client's can reach it, and the place is given back: a
+/// client that ignores the end keeps nobody else out.
+async fn carry(
+    client: impl AsyncRead + AsyncWrite,
+    service: impl AsyncRead + AsyncWrite,
+    held: Held,
+) {
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    {
+        let (mut from_service, mut to_service) = tokio::io::split(service);
+        let up = async {
+            tokio::io::copy(&mut from_client, &mut to_service).await?;
+            to_service.shutdown().await
+        };
+        let down = async {
+            tokio::io::copy(&mut from_service, &mut to_client).await?;
+            to_client.shutdown().await
+        };
+        let (mut up, mut down) = (std::pin::pin!(up), std::pin::pin!(down));
+        let ended = tokio::select! {
+            ended = &mut down => ended,
+            ended = &mut up => match ended {
+                Ok(()) => down.await,
+                broken => broken,
+            },
+        };
+        if ended.is_err() {
+            return;
+        }
+    }
+    drop(held);
+    // Unread bytes would reset the connection, and the end of what the client
+    // was sent could be lost on its way.
+    let mut unread = vec![0; 16 * 1024];
+    let rest = async { while matches!(from_client.read(&mut unread).await, Ok(1..)) {} };
+    let _ = tokio::time::timeout(LINGER, rest).await;
 }
 
 /// A body that is cut off when the tenant's streams end.

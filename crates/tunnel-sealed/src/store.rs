@@ -6,6 +6,9 @@
 //! An invite in use is first renamed to a claim that names the app, then the
 //! app is approved, then the claim goes.  Whatever stops in between, that app
 //! alone can finish with the same invite, for as long as the invite is valid.
+//!
+//! An approval that nobody was told of yet has a mark beside it, made first,
+//! so that a restart in between does not hide it.
 
 use std::{
     io::{Error, ErrorKind, Result, Write},
@@ -122,6 +125,10 @@ impl Store {
     fn claim_at(&self, secret: &str, app: Fingerprint) -> PathBuf {
         let invite = Fingerprint::of(secret.as_bytes());
         self.claims().join(format!("{invite}.{app}.json"))
+    }
+
+    fn unannounced_at(&self, app: Fingerprint) -> PathBuf {
+        self.0.join("unannounced").join(app.to_string())
     }
 
     /// Write a file whole or not at all.  `replace` says what becomes of one
@@ -254,10 +261,39 @@ impl Store {
             name: shown(name),
             since: now(),
         };
+        self.write(&self.unannounced_at(app), b"", true)?;
         self.write(&self.app(app), &serde_json::to_vec(&approved)?, true)?;
         // One that stays lets in nobody but this app, and not for long.
         let _ = std::fs::remove_file(&claim);
         Ok(Some(approved))
+    }
+
+    /// The apps that came in and that nobody was told of.
+    pub(crate) fn unannounced(&self) -> Result<Vec<Approved>> {
+        let mut apps = self.approved()?;
+        apps.retain(|app| app.id.is_some_and(|id| self.unannounced_at(id).exists()));
+        Ok(apps)
+    }
+
+    pub(crate) fn announced(&self, app: &Approved) -> Result<()> {
+        let mark = app
+            .id
+            .map(|id| std::fs::remove_file(self.unannounced_at(id)));
+        mark.map(found).transpose().map(drop)
+    }
+
+    /// Every app and invite that can have made a pass.  Files that cannot be
+    /// used now are nobody's.
+    pub(crate) fn expected(&self) -> Vec<Fingerprint> {
+        [self.apps(), self.0.join("invites"), self.claims()]
+            .iter()
+            .filter_map(|directory| std::fs::read_dir(directory).ok())
+            .flat_map(Iterator::flatten)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                Fingerprint::parse(name.to_str()?.split('.').next()?)
+            })
+            .collect()
     }
 
     pub(crate) fn is_approved(&self, app: Fingerprint) -> Result<bool> {
@@ -307,7 +343,9 @@ impl Store {
                 found(std::fs::remove_file(claim.path()))?;
             }
         }
-        Ok(found(std::fs::remove_file(self.app(app)))?.is_some())
+        let removed = found(std::fs::remove_file(self.app(app)))?.is_some();
+        found(std::fs::remove_file(self.unannounced_at(app)))?;
+        Ok(removed)
     }
 }
 

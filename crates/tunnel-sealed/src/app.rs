@@ -24,14 +24,17 @@ use rustls::{
     crypto::WebPkiSupportedAlgorithms,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use zeroize::Zeroizing;
 
 use crate::{
-    ALPN, Answer, EXPORTER, Fingerprint, Hello, Invite, MAX_FRAME, Refusal,
-    link::Io,
+    ALPN, Answer, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Invite, MAX_FRAME, PATH,
+    Refusal,
+    link::{self, Io},
     packed::{self, Pack, Unpack},
+    pass::{PASS, pass},
     provider, to_sign, write_frame,
 };
 
@@ -224,6 +227,60 @@ pub async fn connect<S: Io + 'static>(
         key.hello(exported, invite)
     })
     .await
+}
+
+/// Connect to `machine` through the relay at `hostname`, over `io`, which
+/// leads there.  How TLS begins goes along with the request, which saves a
+/// round trip, and so does what the machine knows this app by, which keeps a
+/// crowd of strangers from pushing it out.
+///
+/// # Errors
+/// As [`connect`], or a relay that opens no WebSocket.
+pub async fn connect_websocket<S: Io + 'static>(
+    io: S,
+    hostname: &str,
+    machine: Fingerprint,
+    key: &AppKey,
+    invite: Option<(&Invite, &str)>,
+) -> io::Result<Connection> {
+    let mut request = format!("wss://{hostname}{PATH}")
+        .into_client_request()
+        .map_err(io::Error::other)?;
+    let known_by = invite.map_or_else(
+        || key.id(),
+        |(invite, _)| Fingerprint::of(invite.secret().as_bytes()),
+    );
+    let (near, mut far) = tokio::io::duplex(1 << 16);
+    let carried = async {
+        // Whole in one piece, as TLS writes it.
+        let mut first = Vec::with_capacity(1 << 14);
+        far.read_buf(&mut first).await?;
+        for (name, value) in [
+            (FIRST, URL_SAFE_NO_PAD.encode(&first)),
+            (PASS, pass(known_by, &first)),
+        ] {
+            let value = value.parse().map_err(io::Error::other)?;
+            request.headers_mut().insert(name, value);
+        }
+        let (socket, answer) =
+            tokio_tungstenite::client_async_with_config(request, io, Some(link::limits()))
+                .await
+                .map_err(io::Error::other)?;
+        let mut socket = link::stream(socket);
+        if answer
+            .headers()
+            .get(FIRST)
+            .is_none_or(|it| it != FIRST_READ)
+        {
+            socket.write_all(&first).await?;
+            socket.flush().await?;
+        }
+        tokio::spawn(async move { tokio::io::copy_bidirectional(&mut far, &mut socket).await });
+        Ok(())
+    };
+    let connecting = connect(near, machine, key, invite, None);
+    let (connection, ()) = tokio::try_join!(connecting, carried)?;
+    Ok(connection)
 }
 
 pub(crate) async fn connect_with<S: Io + 'static>(

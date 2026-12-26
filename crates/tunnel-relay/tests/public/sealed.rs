@@ -14,7 +14,6 @@ use tunnel_exit_node::connector::{Event, Sealing};
 use tunnel_sealed::{
     Fingerprint, PATH, Refusal, Store,
     app::{self, AppKey, Connection},
-    link,
 };
 
 use crate::{
@@ -72,16 +71,9 @@ async fn open(
     key: &AppKey,
     invite: Option<&tunnel_sealed::Invite>,
 ) -> std::io::Result<Connection> {
-    let request = format!("wss://{name}{PATH}")
-        .into_client_request()
-        .expect("request");
     let stream = deployment.dial(name).await;
-    let limits = Some(link::limits());
-    let (socket, _) = tokio_tungstenite::client_async_with_config(request, stream, limits)
-        .await
-        .map_err(std::io::Error::other)?;
     let invite = invite.map(|invite| (invite, "Test"));
-    app::connect(link::stream(socket), machine, key, invite, None).await
+    app::connect_websocket(stream, name, machine, key, invite).await
 }
 
 /// What the service got.
@@ -164,6 +156,46 @@ async fn an_app_reaches_a_machine_past_the_relay() {
     machine.running.stop().await;
     machine.host.stop();
     deployment.stop().await;
+}
+
+/// The relay carries only so much to one machine at once, for everybody.
+/// Strangers who hold on to it have to leave some for the machine's own apps,
+/// and for what still comes the plain way.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn strangers_do_not_take_all_that_the_relay_carries() {
+    let deployment = Deployment::empty().await;
+    let machine = Machine::start(&deployment, false).await;
+    let key = AppKey::generate().expect("key");
+    let invite = machine
+        .store
+        .invite(INVITE_LASTS)
+        .expect("files")
+        .expect("an invite");
+    let mut crowd = Vec::new();
+    for _ in 0..40 {
+        let request = format!("wss://{}{PATH}", address())
+            .into_client_request()
+            .expect("request");
+        let stream = deployment.dial(&address()).await;
+        crowd.push(tokio_tungstenite::client_async(request, stream).await);
+    }
+    let came = crowd.iter().filter(|it| it.is_ok()).count();
+    assert!(came >= 32, "{came} of them came in");
+    // The relay hears of those that left a moment later.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut inside = Vec::new();
+    for body in ["linked", "back", "and once more"] {
+        let known = inside.is_empty().then_some(&invite);
+        let mut app = open(&deployment, &address(), invite.machine, &key, known)
+            .await
+            .expect("room for an app");
+        assert_eq!(seen(&mut app, body).await.expect("an answer")["body"], body);
+        inside.push(app);
+    }
+    assert_eq!(plainly(&deployment).await.status, StatusCode::OK);
+    machine.running.stop().await;
+    machine.host.stop();
 }
 
 #[tokio::test(flavor = "multi_thread")]

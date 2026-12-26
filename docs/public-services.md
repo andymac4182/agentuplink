@@ -746,7 +746,8 @@ counts against several shares, and one over any of them gets 503:
 | One client, an IPv4 address or an IPv6 /64 | 96 |
 | One client at one device | 32 |
 
-Clients have three quarters of the streams. What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A socket that
+Clients have three quarters of the streams. What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A WebSocket gives its stream back once
+its service has ended it, whether or not the client takes notice. A socket that
 says it is a connector and has not proved a key counts against its network's
 share when a connector has enrolled from there, and against one small share for
 all other networks when none has. Once the key is proved, the socket counts
