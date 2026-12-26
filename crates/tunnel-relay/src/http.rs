@@ -3346,7 +3346,7 @@ async fn data(
         .read_buffer_size(DEVICE_DATA_READ_BYTES)
         .max_message_size(tunnel_protocol::MAX_FRAME_LEN)
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
-        .write_buffer_size(0)
+        .write_buffer_size(masque::WRITE_BATCH_BYTES)
         .max_write_buffer_size(tunnel_protocol::MAX_FRAME_LEN * 2)
         .on_upgrade(move |mut socket| async move {
             // The ticket the upgrade carried is part of a key proof's signed
@@ -5720,6 +5720,8 @@ async fn serve_data(
     let mut pings = data_keepalive_ticker();
     // Set when a limited write was given up, perhaps half way.
     let mut write_abandoned = false;
+    // What followed the last batch in the queue. It goes before the queue.
+    let mut after_batch = None;
     loop {
         tokio::select! {
             // The session is gone. What is still queued was admitted under
@@ -5769,7 +5771,12 @@ async fn serve_data(
                     _ => { closure_cause = TaskClosureCause::UnexpectedMessage; break; }
                 }
             }
-            outbound = rx.recv() => {
+            outbound = async {
+                match after_batch.take() {
+                    Some(item) => Some(item),
+                    None => rx.recv().await,
+                }
+            } => {
                 // Both can be ready at once. Nothing that was queued counts
                 // any more, a barrier least of all: it would vouch for frames
                 // that were never written.
@@ -5781,17 +5788,13 @@ async fn serve_data(
                 }
                 match outbound {
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
-                        let (bytes, mut charge) = bytes.into_parts();
-                        let write = socket.send_data(
-                            Message::Binary(bytes.into()),
-                            &carrier,
-                            &handle,
-                        );
-                        let sent = unless_ended(ended, &mut write_abandoned, write).await;
-                        charge.release();
-                        if let Err(cause) = sent {
-                            closure_cause = cause;
-                            break;
+                        let write = socket.send_queued(bytes, rx, ended, &carrier, &handle);
+                        match unless_ended(ended, &mut write_abandoned, write).await {
+                            Ok(after) => after_batch = after,
+                            Err(cause) => {
+                                closure_cause = cause;
+                                break;
+                            }
                         }
                     }
                     Some(crate::actor::DataOutbound::Barrier(done)) => {
@@ -5859,11 +5862,11 @@ async fn serve_data(
 
 /// Wait for a write to an exit, but no longer than its session lasts. A write
 /// given up may have stopped half way, so nothing may follow it.
-async fn unless_ended(
+async fn unless_ended<T>(
     ended: &tokio_util::sync::CancellationToken,
     write_abandoned: &mut bool,
-    write: impl Future<Output = Result<(), TaskClosureCause>>,
-) -> Result<(), TaskClosureCause> {
+    write: impl Future<Output = Result<T, TaskClosureCause>>,
+) -> Result<T, TaskClosureCause> {
     tokio::select! {
         biased;
         sent = write => sent,

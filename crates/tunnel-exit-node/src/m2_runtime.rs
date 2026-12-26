@@ -3238,6 +3238,40 @@ async fn carrier_reader_loop(
     .await;
 }
 
+/// Send a queued frame, and with it what is queued behind it, up to about one
+/// TLS record: many small frames then cost one write instead of one each. It
+/// takes only what is there already, so a lone frame never waits. The command
+/// that ended the batch comes back, because it must follow the write.
+async fn send_queued<S: futures_util::Sink<Message> + Unpin>(
+    sink: &mut S,
+    mut first: QueuedCarrierFrame,
+    queue: &mut mpsc::Receiver<CarrierCommand>,
+) -> Result<Option<CarrierCommand>, S::Error> {
+    let mut size = first.bytes_len;
+    // Each frame counts as queued until all of them are written.
+    let mut fed = Vec::new();
+    let mut after = None;
+    sink.feed(Message::Binary(std::mem::take(&mut first.bytes).into()))
+        .await?;
+    while size < super::WRITE_BATCH_BYTES {
+        match queue.try_recv() {
+            Ok(CarrierCommand::Frame(mut frame)) => {
+                size += frame.bytes_len;
+                let bytes = std::mem::take(&mut frame.bytes);
+                fed.push(frame);
+                sink.feed(Message::Binary(bytes.into())).await?;
+            }
+            Ok(command) => {
+                after = Some(command);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    sink.flush().await?;
+    Ok(after)
+}
+
 /// Why the writer loop went round.
 enum WriterTurn {
     Cancelled,
@@ -3258,6 +3292,8 @@ async fn carrier_writer_loop(
     mut warm: Option<(WarmWriting, CancellationToken)>,
 ) {
     let mut explicit_close = false;
+    // What followed the last batch in the queue. It goes before the queue.
+    let mut after_batch = None;
     loop {
         let wants_filler = warm
             .as_ref()
@@ -3266,7 +3302,12 @@ async fn carrier_writer_loop(
         let turn = tokio::select! {
             biased;
             _ = cancellation.cancelled() => WriterTurn::Cancelled,
-            command = receiver.recv() => WriterTurn::Command(command),
+            command = async {
+                match after_batch.take() {
+                    Some(command) => Some(command),
+                    None => receiver.recv().await,
+                }
+            } => WriterTurn::Command(command),
             changed = async {
                 match warm.as_mut() {
                     Some((warm, _)) => warm.changed().await,
@@ -3332,17 +3373,16 @@ async fn carrier_writer_loop(
             }
         };
         match command {
-            CarrierCommand::Frame(mut frame) => {
-                let bytes = std::mem::take(&mut frame.bytes);
-                let result = tokio::time::timeout(
-                    M2_WRITER_TIMEOUT,
-                    sink.send(Message::Binary(bytes.into())),
-                )
-                .await;
+            CarrierCommand::Frame(frame) => {
+                let write = send_queued(&mut sink, frame, &mut receiver);
+                let result = tokio::time::timeout(M2_WRITER_TIMEOUT, write).await;
                 match result {
                     // Real traffic uses the socket now, so filler is over for
                     // good and this loop need not watch for it any more.
-                    Ok(Ok(())) => warm = None,
+                    Ok(Ok(after)) => {
+                        warm = None;
+                        after_batch = after;
+                    }
                     _ => {
                         send_writer_failure(
                             key,
@@ -12238,6 +12278,7 @@ mod tests {
     mod replay_pressure;
     mod reserved_openings;
     mod retained_output_accounting;
+    mod writer_batches;
     mod writer_loss;
     use crate::test_hooks;
     use futures_util::{SinkExt, StreamExt};

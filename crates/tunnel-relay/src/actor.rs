@@ -3194,6 +3194,13 @@ pub(crate) struct QueuedBytes {
 }
 
 impl QueuedBytes {
+    /// A queued frame that is charged to `budget`, as `queue_data` does it.
+    #[cfg(test)]
+    pub(crate) fn for_test(bytes: Vec<u8>, budget: &QueueBudget) -> Self {
+        assert!(budget.reserve_data(bytes.len()));
+        Self::new(bytes, budget.clone())
+    }
+
     fn new(bytes: Vec<u8>, budget: QueueBudget) -> Self {
         let length = bytes.len();
         Self {
@@ -3466,6 +3473,11 @@ impl QueueBudget {
     #[cfg(test)]
     pub(crate) fn current(&self) -> usize {
         self.usage.bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(limit: usize) -> Self {
+        Self::new(limit)
     }
 
     fn new(limit: usize) -> Self {

@@ -157,6 +157,8 @@ const PROTOCOL_MAJOR: u16 = 1;
 const PROTOCOL_MINOR: u16 = 0;
 const DATA_CLOSE_AUTH_EXPIRED: u16 = 4_001;
 const DATA_CLOSE_PROTOCOL: u16 = 4_002;
+/// When a batch of queued frames is written: what one TLS record holds.
+const WRITE_BATCH_BYTES: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1444,7 +1446,8 @@ async fn open_socket_noting_refusal(
     let connector = Connector::Rustls(transport.tls());
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     config.read_buffer_size = 4 * 1024;
-    config.write_buffer_size = 0;
+    // Only `feed` leaves anything in it; `send` always writes at once.
+    config.write_buffer_size = WRITE_BATCH_BYTES;
     config.max_write_buffer_size = max_message_size.saturating_mul(2).max(64 * 1024);
     config.max_message_size = Some(max_message_size);
     config.max_frame_size = Some(max_message_size + 16);
