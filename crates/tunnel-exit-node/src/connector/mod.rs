@@ -32,8 +32,8 @@ pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
 pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder, SignIn};
 
 use crate::{
-    ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LocalExport,
-    LocalExportKind, Readiness,
+    ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LimitsConfig,
+    LocalExport, LocalExportKind, Readiness,
     credentials::PinnedCredentials,
     http_forward::{HttpExport, HttpHandlers},
 };
@@ -351,6 +351,7 @@ impl Connector {
             .into_iter()
             .collect(),
             connection,
+            limits: LimitsConfig::distant(),
             ..ConnectConfig::default()
         };
         config.validate().map_err(failed)?;

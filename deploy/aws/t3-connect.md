@@ -144,7 +144,10 @@ and sees that the new port refuses whoever is not CloudFront. It also sets
 tenant can allow a person. With a release from `59c81b64` or later it lets the relay
 come back by itself after [Redis and the relay restarted](../../docs/operator.md#the-restart-witness),
 as after a reboot or a package upgrade. Run it again after such an update, because
-an update alone does not switch that on. Run `agentuplink-check` again.
+an update alone does not switch that on. It also turns on
+[the wide windows](../../docs/public-services.md#the-relay) that far machines
+need, unless the relay's own file sets limits. A machine gets them when its
+connector is new enough too. Run `agentuplink-check` again.
 
 ## 4. Let CloudFront in, from the operator machine
 
@@ -233,7 +236,9 @@ relay's host shows it too.
   between renewals and disable the timer.
 - **Watch** `free -m` and CloudFront's data transfer for the first days. The host
   has 1 GiB of memory for everything on it. A relay with T3 Connect and one
-  linked machine took 50 MB in a local check, all of it included. An idle device
+  linked machine took 50 MB in a local check, all of it included, and 35 MB while
+  one sent it a large file. The wide windows let it hold up to 64 MiB for one
+  machine while a reader is slow; nobody has seen that much. An idle device
   takes about 0.1 MB in the [fleet measurements](../../docs/exit-fleets.md), so
   64 more are no concern. They count against the relay's 1,024 like any other.
 - **Change the client key** by running `t3-origin.sh` again and adding the new pin
