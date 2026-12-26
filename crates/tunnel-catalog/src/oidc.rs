@@ -523,15 +523,11 @@ impl OidcVerifier {
     /// The claims are not an identity yet: [`OidcVerifier::resolve_for_scope`]
     /// or [`OidcVerifier::resolve_for_service`] reads that. The scopes are
     /// judged there too, so a missing one is named only to a known consumer.
+    ///
+    /// A request that waited asks again: a key that was taken back and a token
+    /// that has expired since are refused then.
     pub fn identify(&self, authorization: &str) -> Result<ValidatedClaims, OidcError> {
         self.validate_token_claims(bearer_token(authorization)?)
-    }
-
-    /// Whether the keys that count now still prove who `authorization` is
-    /// from: for a request that waited between [`OidcVerifier::identify`] and
-    /// its place.
-    pub fn still_proves(&self, authorization: &str, claims: &ValidatedClaims) -> bool {
-        self.identify(authorization).is_ok_and(|now| now == *claims)
     }
 
     /// The consumer that [`OidcVerifier::identify`] proved.
@@ -2083,12 +2079,11 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         )
         .expect("refreshable RSA verifier");
         let token = format!("Bearer {}", fixture.sign("old-kid", &claims()));
-        let proven = verifier.identify(&token).expect("a valid token");
-        assert!(verifier.still_proves(&token, &proven));
+        verifier.identify(&token).expect("a valid token");
+        verifier.identify(&token).expect("a remembered one");
         publisher
             .replace(vec![fixture.approved("new-kid")])
             .expect("a new set");
-        assert!(!verifier.still_proves(&token, &proven));
         rejects(verifier.identify(&token), unknown_key);
         rejects(verifier.identify(""), |error| {
             matches!(error, OidcError::MissingBearer)
