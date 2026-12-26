@@ -1019,7 +1019,7 @@ async fn accept_tls<IO>(
     listener: &'static str,
 ) -> Option<TlsStream<IO>>
 where
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let handshake = timeout(
         timeouts.handshake_timeout,

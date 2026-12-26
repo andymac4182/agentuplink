@@ -33,6 +33,7 @@ use tunnel_relay::{
     },
     redis_connection::RedisTlsMaterialPaths,
     startup::{self, ClusterListeners, ClusterRelay},
+    threads,
 };
 
 /// How long `main` waits, after the command has returned, for work still
@@ -71,10 +72,7 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 fn run_on_unix() -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match threads::runtime(threads::processors()) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("tunnel-relay: could not start the async runtime: {error}");
@@ -1249,6 +1247,7 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     // refused: a deploy of the wrong commit is found in the first log line.
     eprintln!("{} starting", tunnel_relay::build_identity::line());
     let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
+    tunnel_rush::threads::start(threads::processors())?;
     if config.embedded.is_some() {
         return Err(
             "this configuration has an [embedded] table: it is for a relay embedded in a host process and opens no public listener; `serve` cannot run it"
@@ -1289,8 +1288,8 @@ async fn start_with(
     let Some(oidc) = oidc else {
         return start_public_alone(config, redis_catalog, continuity).await;
     };
+    #[cfg_attr(not(feature = "public"), allow(unused_mut))]
     let mut options = RelayOptions::new(oidc);
-    options.session_runtime = Some(tunnel_relay::session_threads::handle()?);
     #[cfg(feature = "public")]
     if config.cluster.is_some() && config.public.is_some() {
         options.public_edge = Some(tunnel_relay::public::public_edge(config).map_err(boxed)?);

@@ -46,8 +46,8 @@ pub mod relay_beacon;
 mod round_trip;
 pub mod routing;
 mod runtime;
-pub mod session_threads;
 pub mod startup;
+pub mod threads;
 mod wire;
 
 pub use actor::{

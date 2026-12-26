@@ -22,6 +22,8 @@ use std::{
 
 use tokio::{sync::watch, time::Instant};
 
+pub mod threads;
+
 /// So many start at any moment without a wait.
 const AT_ONCE: u64 = 64;
 /// The time between two handshakes, at first and at least.
@@ -86,7 +88,12 @@ impl Rush {
     /// Wait for the time to start a handshake that came at `came`.  `false`,
     /// mostly at once, when that is more than `patience` away: the caller is
     /// better off asking again than waiting for an answer that comes too late.
-    pub async fn may_start(&self, came: Instant, patience: Duration) -> bool {
+    pub async fn may_start(&'static self, came: Instant, patience: Duration) -> bool {
+        // On the threads that will do it: how late they are is what counts.
+        threads::apart(self.wait_to_start(came, patience)).await
+    }
+
+    async fn wait_to_start(&self, came: Instant, patience: Duration) -> bool {
         let mut due = came;
         loop {
             let now = Instant::now();
@@ -140,7 +147,21 @@ impl Rush {
 
     /// Run one, and learn from it what they cost: the time in which it did not
     /// wait for the other side.
-    pub async fn run<T, E>(&self, handshake: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+    pub async fn run<T, E>(
+        &'static self,
+        handshake: impl Future<Output = Result<T, E>> + Send + 'static,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
+        threads::apart(self.run_and_learn(handshake)).await
+    }
+
+    async fn run_and_learn<T, E>(
+        &self,
+        handshake: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
         let mut handshake = std::pin::pin!(handshake);
         let mut spent = Duration::ZERO;
         let done = std::future::poll_fn(|context| {
@@ -248,10 +269,10 @@ mod tests {
         let rush = Rush::new();
         let began = Instant::now();
         for _ in 0..=AT_ONCE {
-            assert!(rush.may_start(Instant::now(), PATIENCE).await);
+            assert!(rush.wait_to_start(Instant::now(), PATIENCE).await);
         }
         assert!(began.elapsed() <= Duration::from_millis(1));
-        assert!(rush.may_start(Instant::now(), PATIENCE).await);
+        assert!(rush.wait_to_start(Instant::now(), PATIENCE).await);
         assert!(began.elapsed() >= Duration::from_nanos(FIRST / 2));
     }
 
@@ -264,7 +285,7 @@ mod tests {
         let mut all = tokio::task::JoinSet::new();
         for _ in 0..5_000 {
             let rush = Arc::clone(&rush);
-            all.spawn(async move { (rush.may_start(came, PATIENCE).await, came.elapsed()) });
+            all.spawn(async move { (rush.wait_to_start(came, PATIENCE).await, came.elapsed()) });
         }
         let mut started = 0;
         while let Some(result) = all.join_next().await {
@@ -285,7 +306,7 @@ mod tests {
             rush.started();
         }
         let came = Instant::now();
-        assert!(rush.may_start(came, PATIENCE).await);
+        assert!(rush.wait_to_start(came, PATIENCE).await);
         assert!(came.elapsed() > Duration::from_millis(400));
     }
 
@@ -305,13 +326,13 @@ mod tests {
         }
         assert_eq!(rush.longest(), 2_000_000);
         // Whoever fails tells nothing.  The wait for the other side is none.
-        let failed: Result<(), ()> = rush.run(async { Err(()) }).await;
+        let failed: Result<(), ()> = rush.run_and_learn(async { Err(()) }).await;
         assert!(failed.is_err() && rush.costs.load(Relaxed) == 800_000);
         let slow = async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             Ok::<_, ()>(())
         };
-        rush.run(slow).await.unwrap();
+        rush.run_and_learn(slow).await.unwrap();
         assert!(rush.costs.load(Relaxed) < 800_000);
     }
 
@@ -345,6 +366,6 @@ mod tests {
         assert_eq!(rush.between.load(Relaxed), rush.longest());
         // One that came too long ago is not started for nobody.
         let came = Instant::now().checked_sub(PATIENCE * 2).unwrap();
-        assert!(!rush.may_start(came, PATIENCE).await);
+        assert!(!rush.wait_to_start(came, PATIENCE).await);
     }
 }

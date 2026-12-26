@@ -4704,6 +4704,7 @@ dependencies = [
  "tunnel-mcp",
  "tunnel-protocol",
  "tunnel-public",
+ "tunnel-rush",
  "tunnel-sealed",
  "tunnel-tcp-start",
  "tunnel-transport",
@@ -4719,6 +4720,7 @@ dependencies = [
 name = "tunnel-rush"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "tokio",
 ]
 
