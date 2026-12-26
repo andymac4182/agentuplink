@@ -92,6 +92,10 @@ impl fmt::Display for Network {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Share {
+    /// Every place that a client's stream has, whichever kind it is.  What is
+    /// kept for each tenant changes with their number, and those who came
+    /// before keep what they have.
+    Streams,
     /// A place that only this tenant can have.
     Reserved(Uuid),
     /// A place that any tenant can have.
@@ -107,6 +111,8 @@ enum Share {
     Sockets(Option<Network>),
     /// A connector's socket for as long as it lasts.
     Connectors,
+    /// As `Streams`, for those that wait.
+    Waiting,
     WaitingReserved(Uuid),
     WaitingCommon,
     WaitingOfTenant(Uuid),
@@ -117,8 +123,23 @@ enum Share {
 /// One of each, up to so many.
 type Wanted = Vec<(Share, usize)>;
 
-#[derive(Debug, Default)]
+/// Who asks for a place, and what limits it beside the usual shares.
+#[derive(Debug)]
+struct Request {
+    client: Network,
+    tenant: Uuid,
+    account: Arc<str>,
+    tunnel: Uuid,
+    more: Wanted,
+}
+
+#[derive(Debug)]
 struct State {
+    /// Streams for clients.  The rest is for idle connections and for the
+    /// server's own requests to hosts.
+    public: usize,
+    /// How many tenants there are to keep places for.
+    tenants: usize,
     taken: HashMap<Share, usize>,
     /// First come, first served.  None of them fits in what is free: whoever
     /// gives a place back hands it on, so a request that finds one free takes
@@ -130,8 +151,7 @@ struct State {
 #[derive(Debug)]
 struct Waiter {
     number: u64,
-    /// Any of these will do.
-    places: [Wanted; 2],
+    request: Request,
     grant: oneshot::Sender<Held>,
 }
 
@@ -141,12 +161,66 @@ impl State {
         let fits = wanted.iter().find(|wanted| {
             wanted
                 .iter()
-                .all(|(share, most)| self.taken.get(share).is_none_or(|count| count < most))
+                .all(|(share, most)| self.taken.get(share).copied().unwrap_or(0) < *most)
         })?;
         for (share, _) in fits {
             *self.taken.entry(share.clone()).or_default() += 1;
         }
         Some(fits.iter().map(|(share, _)| share.clone()).collect())
+    }
+
+    /// The tenant's own place, or one that any tenant can have.  The limits
+    /// are those of this moment, also for one that has waited.
+    fn places(&self, request: &Request) -> [Wanted; 2] {
+        let Request {
+            client,
+            tenant,
+            ref account,
+            tunnel,
+            ref more,
+        } = *request;
+        let reserved = (self.public / 2 / self.tenants).min(RESERVED_PER_TENANT);
+        let common = self.public - reserved * self.tenants;
+        [(Share::Reserved(tenant), reserved), (Share::Common, common)].map(|place| {
+            let mut wanted = vec![
+                place,
+                (Share::Streams, self.public),
+                (Share::Account(tenant, account.clone()), PER_ACCOUNT),
+                (Share::Tunnel(tunnel), PER_TUNNEL),
+                (Share::Client(client), PER_CLIENT),
+                (Share::ClientOfTunnel(client, tunnel), PER_CLIENT_AND_TUNNEL),
+            ];
+            wanted.extend_from_slice(more);
+            wanted
+        })
+    }
+
+    /// The same for a place in the line.
+    fn room(&self, request: &Request) -> [Wanted; 2] {
+        let tenant = request.tenant;
+        let reserved = (WAITING / 2 / self.tenants).min(WAITING_RESERVED_PER_TENANT);
+        // With many tenants little is kept for each, so none has it all.
+        let of_tenant = if self.tenants == 1 {
+            WAITING
+        } else {
+            WAITING / 2
+        };
+        [
+            (Share::WaitingReserved(tenant), reserved),
+            (Share::WaitingCommon, WAITING - reserved * self.tenants),
+        ]
+        .map(|room| {
+            vec![
+                room,
+                (Share::Waiting, WAITING),
+                (Share::WaitingOfTenant(tenant), of_tenant),
+                (
+                    Share::WaitingOfAccount(tenant, request.account.clone()),
+                    WAITING_PER_ACCOUNT,
+                ),
+                (Share::WaitingOfClient(request.client), WAITING_PER_CLIENT),
+            ]
+        })
     }
 
     fn give_back(&mut self, shares: &[Share]) {
@@ -165,7 +239,7 @@ impl State {
         let mut granted = Vec::new();
         let mut left = VecDeque::with_capacity(self.line.len());
         for waiter in std::mem::take(&mut self.line) {
-            match self.take(&waiter.places) {
+            match self.take(&self.places(&waiter.request)) {
                 Some(shares) => granted.push((waiter.grant, shares)),
                 None => left.push_back(waiter),
             }
@@ -177,6 +251,24 @@ impl State {
 
 #[derive(Debug)]
 struct Counts(watch::Sender<State>);
+
+impl Counts {
+    /// Make a change that may free places, and hand those on.
+    fn change(self: &Arc<Self>, change: impl FnOnce(&mut State)) {
+        let mut granted = Vec::new();
+        self.0.send_modify(|state| {
+            change(state);
+            granted = state.grant();
+        });
+        // Outside, because one that has just left gives its place back here.
+        for (grant, shares) in granted {
+            let _ = grant.send(Held {
+                counts: self.clone(),
+                shares,
+            });
+        }
+    }
+}
 
 /// One place in the line, left when dropped.  Nobody is woken for that.
 struct InLine<'a> {
@@ -215,30 +307,15 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut granted = Vec::new();
-        self.counts.0.send_modify(|state| {
-            state.give_back(&self.shares);
-            granted = state.grant();
-        });
-        // Outside, because one that has just left gives its place back here.
-        for (grant, shares) in granted {
-            let _ = grant.send(Held {
-                counts: self.counts.clone(),
-                shares,
-            });
-        }
+        self.counts.change(|state| state.give_back(&self.shares));
     }
 }
 
 pub struct Shares {
     counts: Arc<Counts>,
-    tenants: watch::Sender<usize>,
     /// Networks with a connector, and when it was last heard of.
     known: watch::Sender<HashMap<Network, Instant>>,
     connectors: usize,
-    /// Streams for clients.  The rest is for idle connections and for the
-    /// server's own requests to hosts.
-    public: usize,
 }
 
 /// A connector's socket: its place for as long as it lasts, and one among
@@ -255,24 +332,28 @@ impl Shares {
     pub fn new(connectors: usize, streams: usize) -> Self {
         let spare = (connectors / CONNECTORS_PER_SPARE).max(LEAST_TO_SPARE);
         Self {
-            public: streams - streams / 4,
             connectors: connectors * SOCKETS_PER_CONNECTOR + spare,
-            counts: Arc::new(Counts(watch::Sender::new(State::default()))),
-            tenants: watch::Sender::new(1),
+            counts: Arc::new(Counts(watch::Sender::new(State {
+                public: streams - streams / 4,
+                tenants: 1,
+                taken: HashMap::new(),
+                line: VecDeque::new(),
+                waiters: 0,
+            }))),
             known: watch::Sender::new(HashMap::new()),
         }
     }
 
     /// How many tenants there are to keep places for.
     pub fn divide_between(&self, tenants: usize) {
-        self.tenants.send_replace(tenants.max(1));
+        self.counts.change(|state| state.tenants = tenants.max(1));
     }
 
     /// Take one of each, of the first of these that fits, or nothing.
-    fn take(&self, wanted: &[Wanted]) -> Option<Held> {
+    fn take<const N: usize>(&self, wanted: impl FnOnce(&State) -> [Wanted; N]) -> Option<Held> {
         let mut shares = None;
         self.counts.0.send_if_modified(|state| {
-            shares = state.take(wanted);
+            shares = state.take(&wanted(state));
             shares.is_some()
         });
         shares.map(|shares| Held {
@@ -300,42 +381,26 @@ impl Shares {
         account: &str,
         tunnel: Uuid,
     ) -> Option<Held> {
-        let places = self.places(client, tenant, account, tunnel, &[]);
-        let tenants = *self.tenants.borrow();
-        let reserved = (WAITING / 2 / tenants).min(WAITING_RESERVED_PER_TENANT);
-        // With many tenants little is kept for each, so none has it all.
-        let of_tenant = if tenants == 1 { WAITING } else { WAITING / 2 };
-        let room = [
-            (Share::WaitingReserved(tenant), reserved),
-            (Share::WaitingCommon, WAITING - reserved * tenants),
-        ]
-        .map(|room| {
-            vec![
-                room,
-                (Share::WaitingOfTenant(tenant), of_tenant),
-                (
-                    Share::WaitingOfAccount(tenant, account.into()),
-                    WAITING_PER_ACCOUNT,
-                ),
-                (
-                    Share::WaitingOfClient(Network::of(client)),
-                    WAITING_PER_CLIENT,
-                ),
-            ]
-        });
+        let request = Request {
+            client: Network::of(client),
+            tenant,
+            account: account.into(),
+            tunnel,
+            more: Vec::new(),
+        };
         let (grant, granted) = oneshot::channel();
         let (mut place, mut line) = (None, None);
         // One step, so that no place comes back between the look and the line.
         self.counts.0.send_modify(|state| {
-            place = state.take(&places);
+            place = state.take(&state.places(&request));
             if place.is_none()
-                && let Some(shares) = state.take(&room)
+                && let Some(shares) = state.take(&state.room(&request))
             {
                 state.waiters += 1;
                 let number = state.waiters;
                 state.line.push_back(Waiter {
                     number,
-                    places,
+                    request,
                     grant,
                 });
                 line = Some(InLine {
@@ -381,40 +446,23 @@ impl Shares {
         tunnel: Uuid,
         more: &[(Share, usize)],
     ) -> Option<Held> {
-        self.take(&self.places(client, tenant, account, tunnel, more))
-    }
-
-    /// The tenant's own place, or one that any tenant can have.
-    fn places(
-        &self,
-        client: IpAddr,
-        tenant: Uuid,
-        account: &str,
-        tunnel: Uuid,
-        more: &[(Share, usize)],
-    ) -> [Wanted; 2] {
-        let client = Network::of(client);
-        let tenants = *self.tenants.borrow();
-        let reserved = (self.public / 2 / tenants).min(RESERVED_PER_TENANT);
-        let common = self.public - reserved * tenants;
-        [(Share::Reserved(tenant), reserved), (Share::Common, common)].map(|place| {
-            let mut wanted = vec![
-                place,
-                (Share::Account(tenant, account.into()), PER_ACCOUNT),
-                (Share::Tunnel(tunnel), PER_TUNNEL),
-                (Share::Client(client), PER_CLIENT),
-                (Share::ClientOfTunnel(client, tunnel), PER_CLIENT_AND_TUNNEL),
-            ];
-            wanted.extend_from_slice(more);
-            wanted
-        })
+        let request = Request {
+            client: Network::of(client),
+            tenant,
+            account: account.into(),
+            tunnel,
+            more: more.to_vec(),
+        };
+        self.take(|state| state.places(&request))
     }
 
     pub fn connection(&self, peer: IpAddr) -> Option<Held> {
-        self.take(&[vec![(
-            Share::Connections(Network::of(peer)),
-            CONNECTIONS_PER_CLIENT,
-        )]])
+        self.take(|_| {
+            [vec![(
+                Share::Connections(Network::of(peer)),
+                CONNECTIONS_PER_CLIENT,
+            )]]
+        })
     }
 
     /// A connector proved its secret from this address.
@@ -442,8 +490,8 @@ impl Shares {
             (Share::Sockets(None), SOCKETS_OF_OTHERS)
         };
         Some(DeviceSocket {
-            place: self.take(&[vec![(Share::Connectors, self.connectors)]])?,
-            unproven: self.take(&[vec![share]])?,
+            place: self.take(|_| [vec![(Share::Connectors, self.connectors)]])?,
+            unproven: self.take(|_| [vec![share]])?,
         })
     }
 }
@@ -451,6 +499,10 @@ impl Shares {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn public(shares: &Shares) -> usize {
+        shares.counts.0.borrow().public
+    }
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
@@ -609,6 +661,57 @@ mod tests {
         }
     }
 
+    /// Another tenant comes while the first one holds and waits for all there
+    /// is.  Neither total grows, and the next place is the new one's.
+    #[tokio::test(start_paused = true)]
+    async fn the_line_follows_the_number_of_tenants() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let accounts: Vec<_> = (0..32).map(|it| format!("account-{it}")).collect();
+        let mut held = Vec::new();
+        let mut line = Vec::new();
+        for (index, account) in accounts.iter().enumerate() {
+            let tunnel = Uuid::new_v4();
+            let client = ip(&format!("203.0.113.{index}"));
+            while let Some(place) = shares.stream(client, first, account, tunnel) {
+                held.push(place);
+            }
+            while let Some(soon) = waits(&shares, client, first, account, tunnel) {
+                line.push(soon);
+            }
+        }
+        assert_eq!((held.len(), line.len()), (public(&shares), WAITING));
+
+        shares.divide_between(2);
+        let client = ip("198.51.100.7");
+        let wait = |tenant| waits(&shares, client, tenant, "bob", Uuid::new_v4());
+        assert!(wait(second).is_none(), "the line is full");
+        drop(line.pop());
+        assert!(wait(first).is_none(), "more than its half");
+        let mut new = Box::pin(wait(second).expect("a place in the line"));
+
+        // Those who came before it wait by the limits of now, not of then.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        // It is one that any tenant can have, and an account that waits had it.
+        drop(held.swap_remove(40));
+        assert_eq!(shares.counts.0.borrow().line.len(), WAITING - 1);
+        let std::task::Poll::Ready(Some(place)) = new.as_mut().poll(&mut context) else {
+            panic!("the place is the new tenant's");
+        };
+
+        // The number changes again while one that has a place does not know it.
+        let next = Box::pin(wait(second).expect("a place in the line"));
+        drop(place);
+        shares.divide_between(1_000);
+        drop(next);
+        shares.divide_between(1);
+        let taken = |share| shares.counts.0.borrow().taken.get(&share).copied();
+        assert_eq!(taken(Share::Streams), Some(public(&shares)));
+        drop((line, held));
+        assert!(shares.counts.0.borrow().taken.is_empty());
+        assert!(shares.counts.0.borrow().line.is_empty());
+    }
+
     /// Several tenants together leave each other one what is kept for it.
     #[tokio::test(start_paused = true)]
     async fn many_tenants_leave_another_its_share_of_the_line() {
@@ -668,12 +771,50 @@ mod tests {
                 Uuid::new_v4(),
             )
         };
-        let held: Vec<_> = (0..shares.public * 2)
+        let held: Vec<_> = (0..public(&shares) * 2)
             .filter_map(|n| open(greedy, n))
             .collect();
-        assert_eq!(held.len(), shares.public - 2 * RESERVED_PER_TENANT);
-        let kept: Vec<_> = (0..shares.public).filter_map(|n| open(modest, n)).collect();
+        assert_eq!(held.len(), public(&shares) - 2 * RESERVED_PER_TENANT);
+        let kept: Vec<_> = (0..public(&shares))
+            .filter_map(|n| open(modest, n))
+            .collect();
         assert_eq!(kept.len(), RESERVED_PER_TENANT);
+    }
+
+    /// With so many tenants nothing is kept for each, and a limit of nothing
+    /// had let one through for each of them.
+    #[test]
+    fn more_tenants_than_places_get_no_place_each() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        shares.divide_between(public(&shares));
+        let open = |n: usize| {
+            let client = IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+            shares.stream(client, Uuid::new_v4(), "ann", Uuid::new_v4())
+        };
+        let held: Vec<_> = (0..public(&shares) * 2).filter_map(open).collect();
+        assert_eq!(held.len(), public(&shares));
+    }
+
+    /// What is kept for a tenant that has just come may be in use still.
+    #[test]
+    fn another_tenant_does_not_add_places() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let open = |tenant, n: usize| {
+            let client = IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+            shares.stream(client, tenant, &format!("account {n}"), Uuid::new_v4())
+        };
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut held: Vec<_> = (0..public(&shares) * 2)
+            .filter_map(|n| open(first, n))
+            .collect();
+        assert_eq!(held.len(), public(&shares));
+        shares.divide_between(2);
+        assert!(open(second, 0).is_none());
+        // The first places that come back are the second tenant's.
+        held.truncate(public(&shares) - 5);
+        assert!(open(first, 0).is_none());
+        let kept: Vec<_> = (0..10).filter_map(|n| open(second, n)).collect();
+        assert_eq!(kept.len(), 5);
     }
 
     #[test]
