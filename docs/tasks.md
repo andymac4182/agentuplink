@@ -1581,6 +1581,14 @@ each names; component tests do not close E1-10.
 | T3C-46 | [x] Make the timeouts and kept connections of public addresses settings. | verified local | Claude | [`[public.http_forward]`](public-services.md#timeouts-and-kept-connections) sets `open_timeout_seconds`, `idle_timeout_seconds` and `idle_connections`, with the former constants as defaults and a range for each. `forwarding.rs` shows what each changes, and fails with the defaults. | 2026-12-26T09:42:24+10:00 |
 | T3C-47 | [x] Recover by itself (M6-C82) when Redis and the relay restart together, and show outside when it cannot. | verified local | Claude | **Found:** on 24 December an update restarted both on the AWS demo; the relay refused the new Redis run (`run_changed`), ended, and was down for two days. A relay that kept running recovered already (M6-C65); one that started afterwards had lost the token. **Done:** the token is [kept on disk too](operator.md#the-restart-witness); a relay with `[public]` waits and answers [503 with the reason](public-services.md#is-the-relay-well). `restart.rs` runs the shipped program against a Redis process: restarts of either and both, kills of both between tokens and of Redis while the relay starts, and older, empty and not durable copies, which are refused. A review found two ways for an old proof to count, after the setting was off and after a full disk; both have a test now. A relay that may not write its `state_dir`, as on AWS, serves without the file and says so. | 2026-12-26T09:42:24+10:00 |
 
+## End-to-end encryption
+
+[end-to-end-encryption.md](end-to-end-encryption.md) is the design.
+
+| ID | Task | Status | Owner | Acceptance or evidence | Completed at |
+|---|---|---|---|---|---|
+| E2EE-01 | [ ] Carry T3 Code's traffic so that the relay cannot read it. | planned | unassigned | Waits for the owner to choose the approach. The design recommends TLS from the app to the machine inside today's connection. A test on the branch `claude/e2e-encryption` ran it in Chromium through a relay and `tunnel-exit-node` from `398ad790`, with a stand-in for CloudFront: the relay could read none of a marker it read 37 times on today's path, a wrong key was refused, and only opening a machine took longer. No app, pairing or attack test exists, and nobody outside has reviewed it. | — |
+
 ## Deployment to Fly.io and AWS
 
 Audit of 2026-12-25 and the work that followed. [deployment.md](deployment.md) is the operator's page.
@@ -5158,3 +5166,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T15:19:19+10:00 | T3C-56 | new scope | Leave an app open past the hour of a sign-in and the 24 hours of a stream. |
 | 2026-12-26T15:28:13+10:00 | M7-C182, M7-C184 | re-verification | Three of their tests slept for part of a 400 ms bound and failed when that took longer than the bound, as one did on GitHub's Mac at `b046b029`. They now make a run under a long bound and judge it by what it took. With every wait 700 ms longer the old ones fail and the new ones pass; without the two resets in the relay the new ones fail. Only tests changed. |
 | 2026-12-26T15:33:45+10:00 | T3C-57 | new scope | Sign the Mac programs of a release with a Developer ID and have Apple notarize them. Found by running a release's connector as a browser download. |
+| 2026-12-26T15:35:46+10:00 | E2EE-01 | new scope | Carry T3 Code's traffic so that the relay cannot read it. A design and a test on a branch; the owner has not chosen the approach. |

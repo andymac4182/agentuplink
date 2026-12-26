@@ -153,7 +153,7 @@ Everything is in the one Redis, under the tenant. The API is in
 
 ## Isolation and privileged operations
 
-The deployment trusts the relay operator in v0: TLS protects both legs, but the relay terminates encryption and can inspect payloads. End-to-end encryption requires a separate audited key-distribution design and changes gateway inspection; it is not claimed here. Local allowlists remain mandatory even with a trusted relay.
+The deployment trusts the relay operator in v0: TLS protects both legs, but the relay terminates encryption and can inspect payloads. End-to-end encryption requires a separate audited key-distribution design and changes gateway inspection; it is not claimed here. [A proposed design](end-to-end-encryption.md) is not built or reviewed. Local allowlists remain mandatory even with a trusted relay.
 
 VFS exports use named roots and read-only defaults. Enforce containment at the filesystem operation using directory handles and platform-specific protections; lexical normalization or `canonicalize` followed by ordinary open is insufficient against races. Test symlinks, hard links, reparse points, case folding, special files, and rename races. Unsupported platform guarantees fail closed. See [integrations.md](integrations.md) for just-bash compatibility tradeoffs.
 
