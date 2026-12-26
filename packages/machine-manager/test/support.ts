@@ -83,8 +83,12 @@ export class World {
     });
   }
 
-  async after(milliseconds: number): Promise<void> {
+  /** The manager was at work all the while, unless `isAway`. */
+  async after(milliseconds: number, isAway = false): Promise<void> {
     this.now += milliseconds;
+    if (!isAway) {
+      await this.store.beat(this.now);
+    }
     this.provider.settle();
     await this.manager.tick();
   }
