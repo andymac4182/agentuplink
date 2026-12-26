@@ -4274,6 +4274,28 @@ mod tests {
         assert!(delay > OWNER_BUSY_RETRY_CEILING, "{delay:?}");
     }
 
+    /// Refused for longer than the window, it asks seldom.  Once it has served
+    /// again, the next refusal is about that session, and it asks often.
+    #[test]
+    fn a_new_session_ends_the_count_of_busy_refusals() {
+        let policy = policy(1_000, 60_000, 0);
+        let start = tokio::time::Instant::now();
+        let mut state = ReconnectState::default();
+        let mut wait = |cause, ready: Option<u64>, after_s| {
+            let at = start + std::time::Duration::from_secs(after_s);
+            let ready = ready.map(std::time::Duration::from_secs);
+            match state.decide(&policy, cause, ready, at, 0) {
+                ReconnectDecision::Retry { delay, .. } => delay,
+                ReconnectDecision::Exit => panic!("a device that has served stays"),
+            }
+        };
+        wait(Cause::TransportError, Some(5), 0);
+        wait(Cause::OwnerBusy, None, 1);
+        assert_eq!(wait(Cause::OwnerBusy, None, 61), policy.max / 2);
+        wait(Cause::TransportError, Some(5), 100);
+        assert!(wait(Cause::OwnerBusy, None, 101) <= OWNER_BUSY_RETRY_CEILING);
+    }
+
     /// A relay that 20,000 exits returned to at once registered some whose
     /// attempt had just run out of time.  They were refused as busy more than
     /// a minute after their session, and ended for good.
