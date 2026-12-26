@@ -269,7 +269,8 @@ async fn handle_incoming(
     } else {
         WindowProfile::Standard
     };
-    let socket = match incoming.accept_with_profile(max_message, profile).await {
+    let accepted = Box::pin(incoming.accept_with_profile(max_message, profile)).await;
+    let socket = match accepted {
         Ok(socket) => socket,
         Err(error) => {
             tracing::debug!(?error, "MASQUE device socket acceptance failed");
@@ -286,10 +287,12 @@ async fn handle_incoming(
     let _permit = permit;
     let socket = DeviceSocket::Masque(socket);
     match role {
-        tunnel_masque::Role::Control => handle_control_ingress(socket, identity, state).await,
+        tunnel_masque::Role::Control => {
+            Box::pin(handle_control_ingress(socket, identity, state)).await;
+        }
         tunnel_masque::Role::Data => {
             let Some(ticket) = ticket else { return };
-            handle_data_ingress(socket, identity, ticket, state).await;
+            Box::pin(handle_data_ingress(socket, identity, ticket, state)).await;
         }
     }
 }

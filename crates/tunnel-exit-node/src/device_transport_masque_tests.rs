@@ -287,7 +287,7 @@ async fn check_carrier_credit(
                         io.get_ref().1.peer_certificates().unwrap(),
                     )
                     .unwrap();
-                    tunnel_masque::serve_h2(io, identity, local, handler)
+                    tunnel_masque::serve_h2(io, identity, local, handler, Box::new(()))
                         .await
                         .unwrap();
                 }),

@@ -6462,6 +6462,7 @@ async fn start_relay(
         http_window_kib: harness.http_window_kib,
         http_open_reservations: false,
         http_window_large_pool: false,
+        http_wide_credit_mib: tunnel_relay::DEFAULT_HTTP_WIDE_CREDIT_MIB,
         http_open_profile: Default::default(),
         http_body_zstd: false,
         rotation: harness.rotation_config(),

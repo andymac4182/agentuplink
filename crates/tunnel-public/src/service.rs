@@ -24,7 +24,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde_json::json;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::Instant,
 };
@@ -32,6 +32,7 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
+use tunnel_identity::OnKeyProven;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -42,7 +43,7 @@ use crate::{
     health, held,
     keys::State,
     registry::{Found, Registry},
-    share::{Held, Shares},
+    share::{DeviceSocket, Held, PROOF_TIME, Shares},
     store::{Store, StoreError},
     tenant::{ClientAddress, Tenant, TraceId},
     tunnels::{DEVICE_SOCKETS, Relay, TunnelError},
@@ -50,6 +51,8 @@ use crate::{
     visit,
 };
 
+/// Connections of clients, and of connectors that have not proved their key.
+/// The sockets of connectors that have are bounded by their own share.
 const MAX_CONNECTIONS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -95,6 +98,8 @@ pub struct RelayAccess {
     pub devices: Router,
     /// How many of the relay's devices may join here.
     pub max_devices: usize,
+    /// How many streams [`Self::consumer`] admits.
+    pub max_streams: usize,
 }
 
 /// What every tenant shares.
@@ -139,7 +144,7 @@ impl Service {
         let direct = match config.connect.and_then(|connect| connect.bind) {
             Some(bind) => {
                 let certificates = self::certificates(&config, Listens::ToConnect)?;
-                Some((bind_to(bind).await?, certificates))
+                Some((bind_to(bind)?, certificates))
             }
             None => None,
         };
@@ -149,8 +154,9 @@ impl Service {
             consumer,
             devices,
             max_devices,
+            max_streams,
         } = relay;
-        let listener = bind(&config).await?;
+        let listener = bind(&config)?;
         let address = listener
             .local_addr()
             .map_err(|error| failed("listener", error))?;
@@ -161,7 +167,7 @@ impl Service {
                 edge_key,
                 open_timeout: config.http_forward.open_timeout(),
             }),
-            shares: Shares::new(max_devices),
+            shares: Shares::new(max_devices, max_streams),
             config,
             state,
         });
@@ -329,14 +335,27 @@ pub(crate) fn certificates(
     Ok(Some((receiver, reload)))
 }
 
-pub(crate) async fn bind(config: &ServiceConfig) -> Result<TcpListener, StartError> {
-    bind_to(config.bind).await
+/// Connections that wait to be accepted: after a restart every connector
+/// returns at once.  Tokio's own number is 1,024, and Linux takes no more than
+/// `net.core.somaxconn`.
+const BACKLOG: u32 = 4_096;
+
+pub(crate) fn bind(config: &ServiceConfig) -> Result<TcpListener, StartError> {
+    bind_to(config.bind)
 }
 
-async fn bind_to(address: SocketAddr) -> Result<TcpListener, StartError> {
-    TcpListener::bind(address)
-        .await
-        .map_err(|error| failed(&address.to_string(), error))
+fn bind_to(address: SocketAddr) -> Result<TcpListener, StartError> {
+    let listen = || {
+        let socket = match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        socket.bind(address)?;
+        socket.listen(BACKLOG)
+    };
+    listen().map_err(|error| failed(&address.to_string(), error))
 }
 
 /// Have the system ask whether a silent client is still there.  Nothing else
@@ -394,20 +413,20 @@ async fn accept(
         if front.service.config.connect.is_some() {
             keep_asking(&socket);
         }
-        let guard = Guard {
-            _permit: permit,
-            _connection: held,
-            socket: Arc::default(),
-        };
+        let places = Arc::new(Places {
+            listener: watch::Sender::new(Some((permit, held))),
+            unproven: watch::Sender::new(None),
+            connector: OnceLock::new(),
+        });
         let front = front.clone();
         let tls = tls.as_ref().map(|tls| tls.borrow().clone());
         let stop = stop.clone();
         tasks.spawn(async move {
             match (listens, tls) {
                 (Listens::ToConnect, Some(tls)) => {
-                    to_connect(socket, peer, tls, front, guard, stop).await;
+                    to_connect(socket, peer, tls, front, places, stop).await;
                 }
-                (_, tls) => connection(socket, peer, tls, front, guard, stop).await,
+                (_, tls) => connection(socket, peer, tls, front, places, stop).await,
             }
         });
     }
@@ -419,7 +438,7 @@ async fn to_connect(
     peer: SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     front: Arc<Front>,
-    guard: Guard,
+    places: Arc<Places>,
     stop: CancellationToken,
 ) {
     let handshake = TlsAcceptor::from(tls).accept(socket);
@@ -440,7 +459,7 @@ async fn to_connect(
     };
     let stream = Guarded {
         stream,
-        _guard: guard,
+        _guard: places,
     };
     if multiplexed {
         serve_http2(stream, service, stop).await;
@@ -459,11 +478,11 @@ async fn connection(
     peer: SocketAddr,
     tls: Option<Arc<rustls::ServerConfig>>,
     front: Arc<Front>,
-    mut guard: Guard,
+    places: Arc<Places>,
     stop: CancellationToken,
 ) {
     let Some(tls) = tls else {
-        return http(socket, peer, None, front, guard, stop).await;
+        return http(socket, peer, None, front, places, stop).await;
     };
     let handshake = TlsAcceptor::from(tls).accept(socket);
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
@@ -477,11 +496,15 @@ async fn connection(
         }
         // Few addresses carry everyone from here on; requests are counted
         // by the viewer's.
-        guard._connection = None;
+        places.listener.send_modify(|listener| {
+            if let Some((_, connection)) = listener {
+                *connection = None;
+            }
+        });
     }
     // CloudFront asks for its own name, and passes no CONNECT on.
     let name = asked_name(&stream).filter(|_| front.service.config.cloudfront.is_none());
-    http(stream, peer, name, front, guard, stop).await;
+    http(stream, peer, name, front, places, stop).await;
 }
 
 pub(crate) fn has_pinned_key(stream: &TlsStream<TcpStream>, pins: &[String]) -> bool {
@@ -499,21 +522,21 @@ async fn http(
     peer: SocketAddr,
     name: Option<AskedName>,
     front: Arc<Front>,
-    guard: Guard,
+    places: Arc<Places>,
     stop: CancellationToken,
 ) {
-    let socket = guard.socket.clone();
+    let held = places.clone();
     let service = move |mut request: Request<Incoming>| {
-        let (front, socket) = (front.clone(), socket.clone());
+        let (front, places) = (front.clone(), places.clone());
         if let Some(name) = &name {
             request.extensions_mut().insert(name.clone());
         }
-        async move { front.serve(peer, lingering(request), &socket).await }
+        async move { front.serve(peer, lingering(request), &places).await }
     };
     serve_http(
         Guarded {
             stream,
-            _guard: guard,
+            _guard: held,
         },
         service,
         stop,
@@ -521,12 +544,26 @@ async fn http(
     .await;
 }
 
-/// What a connection holds for as long as it is open.
-struct Guard {
-    _permit: OwnedSemaphorePermit,
-    _connection: Option<Held>,
+/// What a connection holds.  It gives the rest back when it closes.
+struct Places {
+    /// One of the listener's connections, and one of its client's.  Given
+    /// back once a connector has proved its key: a relay holds two sockets
+    /// for each of its devices, and those are counted by `connector`.
+    listener: watch::Sender<Option<(OwnedSemaphorePermit, Option<Held>)>>,
+    /// A place among the sockets that have not proved a key.
+    unproven: watch::Sender<Option<Held>>,
     /// A connector's place, once this is a connector's socket.
-    socket: Arc<OnceLock<Held>>,
+    connector: OnceLock<Held>,
+}
+
+impl Places {
+    /// The relay's routes have verified this connector's proof.
+    fn proven(&self) {
+        self.unproven.send_replace(None);
+        if self.connector.get().is_some() {
+            self.listener.send_replace(None);
+        }
+    }
 }
 
 /// A stream that takes its guard along.  A connection that is upgraded goes
@@ -673,15 +710,15 @@ impl Front {
         &self,
         peer: SocketAddr,
         request: Request<Body>,
-        socket: &OnceLock<Held>,
+        places: &Arc<Places>,
     ) -> Response {
         let client = self.client_address(peer, &request);
         if self.service.config.address_header().is_none() {
-            return self.route(client, request, socket).await;
+            return self.route(client, request, places).await;
         }
         // The proxy's connections say nothing about who holds how many.
         match self.service.shares.connection(client.0) {
-            Some(held) => held.until_sent(self.route(client, request, socket).await),
+            Some(held) => held.until_sent(self.route(client, request, places).await),
             None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
@@ -690,7 +727,7 @@ impl Front {
         &self,
         client: ClientAddress,
         mut request: Request<Body>,
-        socket: &OnceLock<Held>,
+        places: &Arc<Places>,
     ) -> Response {
         if request.method() == Method::CONNECT {
             // Its URI is the target's and not ours.
@@ -719,7 +756,7 @@ impl Front {
             .trim_end_matches('.')
             .to_ascii_lowercase();
         if host == self.relay_host {
-            return self.connector(client, request, socket).await;
+            return self.connector(client, request, places).await;
         }
         let Some(label) = self.service.config.label_of(&host) else {
             return StatusCode::MISDIRECTED_REQUEST.into_response();
@@ -816,8 +853,8 @@ impl Front {
     async fn connector(
         &self,
         client: ClientAddress,
-        request: Request<Body>,
-        socket: &OnceLock<Held>,
+        mut request: Request<Body>,
+        places: &Arc<Places>,
     ) -> Response {
         if request.uri().path() == health::PATH {
             return health::answer(health::latest(&self.health));
@@ -825,13 +862,30 @@ impl Front {
         if !request.uri().path().starts_with(DEVICE_SOCKETS) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let Some(held) = self.service.shares.device_socket(client.0) else {
+        let Some(socket) = self.service.shares.device_socket(client.0) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
+        let DeviceSocket { place, unproven } = socket;
+        let proving = Arc::downgrade(places);
+        request.extensions_mut().insert(OnKeyProven::new(move || {
+            if let Some(places) = proving.upgrade() {
+                places.proven();
+            }
+        }));
         let response = call(self.devices.clone(), request).await;
         // Anything else leaves an ordinary connection behind.
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let _ = socket.set(held);
+            // The socket is not the relay's before this answer is sent, so
+            // no proof can have been seen yet.
+            let _ = places.connector.set(place);
+            places.unproven.send_replace(Some(unproven));
+            let proving = Arc::downgrade(places);
+            tokio::spawn(async move {
+                tokio::time::sleep(PROOF_TIME).await;
+                if let Some(places) = proving.upgrade() {
+                    places.unproven.send_replace(None);
+                }
+            });
         }
         response
     }

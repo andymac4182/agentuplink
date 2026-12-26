@@ -689,7 +689,7 @@ Per relay instance, with the defaults:
 | Limit | Value | When it is reached |
 |---|---|---|
 | Connections in their HTTP phase (plain requests in flight plus upgrades not yet upgraded) | `2 × listener_max_connections` = 128 | `503` `CONNECTION_LIMIT`, `Retry-After: 1`, not queued. An upgraded socket no longer counts. A plain request holds its permit until its response is complete. |
-| Device sockets | 2 × 1024 steady slots plus 8 shared data slots during overlap. `max_devices` is fixed. | Close `1013 SOCKET_LIMIT` after proof if the role cannot be admitted. The device retries. |
+| Device sockets | 2 × 1024 steady slots plus 8 shared data slots during overlap (one for each 128 of `max_devices`, 8 at least). `max_devices` is fixed. | Close `1013 SOCKET_LIMIT` after proof if the role cannot be admitted. The device retries. |
 | Sockets still in their key proof | 32, each for at most the 10 s proof deadline | `429 SOCKET_LIMIT` before the upgrade; the device retries with backoff. |
 | In-flight consumer operations | 128 per relay, 64 per (tenant, device) (`max_pending_operations_per_owner`) | `429` or `503` with a retry hint; nothing dispatched. |
 | Devices per user | 16 (`max_devices_per_user`) | The device's registration is refused. |

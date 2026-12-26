@@ -1080,6 +1080,42 @@ async fn close_all_releases_more_live_session_owners_than_the_cleanup_queue_hold
     drop(registrations);
 }
 
+/// A network goes and all its devices with it: every transport is dropped
+/// before the actor runs once.  The relay used to have room for 64 of these
+/// events and ended itself, with every other device, on the next.
+#[tokio::test(start_paused = true)]
+async fn more_sockets_than_one_batch_can_end_together() {
+    const LOST: usize = super::TERMINAL_CLEANUP_BATCH * 3;
+    let catalog = HeldCatalog::new();
+    let cancel = CancellationToken::new();
+    let handle = test_handle_with_catalog(
+        cancel.clone(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
+    );
+    let (tenant_id, device_ids, mut registrations) =
+        register_live_sessions(&handle, &catalog, LOST + 1).await;
+    let stays = registrations.pop().expect("one that stays");
+    let guards: Vec<_> = registrations
+        .iter()
+        .map(|lost| handle.control_cleanup_guard(lost.key.clone()))
+        .collect();
+    drop(guards);
+
+    for _ in 0..200 {
+        if still_claimed(&catalog, tenant_id, &device_ids).await == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(still_claimed(&catalog, tenant_id, &device_ids).await, 1);
+    assert!(
+        handle.disconnect_control(stays.key.clone()).await,
+        "the relay still serves the others"
+    );
+    cancel.cancel();
+}
+
 /// **Task row M6-C185, shutdown budget.** The live-session owners past the
 /// cleanup queue are released within `close_all`'s one
 /// `CLEANUP_SHUTDOWN_TIMEOUT`, shared with the worker's drain.  Each release
