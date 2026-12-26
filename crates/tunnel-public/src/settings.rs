@@ -5,7 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{DeserializeOwned, Error as _},
+};
 use tunnel_http_forward::proxy;
 use url::Url;
 
@@ -87,6 +90,30 @@ pub enum HttpProxySettings {
     On(proxy::Options),
 }
 
+/// Read settings.  What is wrong with them is said without repeating a value,
+/// because an operator's screen and the relay's log show it.
+///
+/// # Errors
+/// The setting and what it should be.
+pub fn read_json<T: DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
+    serde_path_to_error::deserialize(value).map_err(|error| {
+        let (path, said) = (error.path().to_string(), error.inner().to_string());
+        // `invalid type: string "a value", expected u32`.  The name of a
+        // setting is no value.
+        let said = match said.rsplit_once(", expected ") {
+            Some((what, expected)) if !what.starts_with("unknown field") => {
+                format!("expected {expected}")
+            }
+            _ => said,
+        };
+        if path == "." {
+            said
+        } else {
+            format!("{path}: {said}")
+        }
+    })
+}
+
 impl Serialize for HttpProxySettings {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -103,7 +130,7 @@ impl<'de> Deserialize<'de> for HttpProxySettings {
             .remove("enabled")
             .map_or(Ok(true), serde_json::from_value)
             .map_err(|_| D::Error::custom("http_proxy.enabled must be true or false"))?;
-        let options = serde_json::from_value(table.into()).map_err(D::Error::custom)?;
+        let options = read_json(table.into()).map_err(D::Error::custom)?;
         Ok(if enabled {
             Self::On(options)
         } else {
@@ -513,6 +540,8 @@ impl AccessSettings {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     const HOME: &str = r#"
@@ -526,6 +555,62 @@ client_secret_file = "home-provider"
 emails = ["Ann@Example.com"]
 email_domains = ["@corp.example"]
 "#;
+
+    #[test]
+    fn what_is_wrong_with_settings_never_repeats_a_value() {
+        let home = serde_json::to_value(TenantSettings::parse(HOME).unwrap()).unwrap();
+        // Also one that reads like the end of an error.
+        let planted = "canary-7f3a, expected canary-7f3a";
+        for (pointer, value, said) in [
+            (
+                "/max_tunnels_per_user",
+                json!(planted),
+                "max_tunnels_per_user: expected u32",
+            ),
+            (
+                "/access",
+                json!({ "emails": planted }),
+                "access.emails: expected a sequence",
+            ),
+            (
+                "/access",
+                json!(planted),
+                "access: expected struct AccessSettings",
+            ),
+            (
+                "/provider/client_auth",
+                json!(planted),
+                "provider.client_auth: expected ",
+            ),
+            (
+                "/http_proxy",
+                json!({ "websockets": planted }),
+                "websockets: expected a boolean",
+            ),
+            (
+                "/http_proxy",
+                json!({ "enabled": planted }),
+                "http_proxy.enabled must be true or false",
+            ),
+            (
+                "/http_body_zstd",
+                json!(planted),
+                "http_body_zstd: expected ",
+            ),
+            (
+                "/planted",
+                json!(planted),
+                "unknown field `planted`, expected one of",
+            ),
+        ] {
+            let mut settings = home.clone();
+            let (table, name) = pointer.rsplit_once('/').unwrap();
+            settings.pointer_mut(table).unwrap()[name] = value;
+            let error = read_json::<TenantSettings>(settings).unwrap_err();
+            assert!(error.contains(said), "{pointer}: {error}");
+            assert!(!error.contains("canary"), "{pointer}: {error}");
+        }
+    }
 
     #[test]
     fn a_short_file_is_a_tenant() {

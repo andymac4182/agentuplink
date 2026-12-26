@@ -19,7 +19,7 @@ use crate::{
     moving::{Moving, MovingAddress},
     passkeys::{self, INVITE_SECONDS, People},
     registry::{Parts, adapter_of},
-    settings::{ManagedDeviceSettings, TenantSettings},
+    settings::{ManagedDeviceSettings, TenantSettings, read_json},
     store::{Directory, Store, TenantEntry, TenantState},
     tunnels,
 };
@@ -203,8 +203,7 @@ impl Operator {
             Ok(())
         })
         .await?;
-        let settings: TenantSettings =
-            serde_json::from_value(entry.settings.clone()).map_err(|error| error.to_string())?;
+        let settings: TenantSettings = read_json(entry.settings.clone())?;
         let generation = settings.key_generation;
         let key = State::load(&self.config.state_dir)
             .and_then(|state| state.tenant_secret(entry.id, generation, entry.moved_key))
@@ -271,8 +270,7 @@ impl Operator {
                 moving.domain, self.config.domain
             ));
         }
-        let settings = serde_json::from_value(moving.settings.clone())
-            .map_err(|error| error.to_string())
+        let settings = read_json(moving.settings.clone())
             .and_then(|settings| Parts::read(settings, &self.adapters, &self.config.secrets_dir()))?
             .settings;
         let (label, id, generation) = (&settings.label, moving.id, moving.key_generation);
@@ -701,8 +699,7 @@ impl Operator {
                 "{label} takes any device: add a [managed_devices] table to its file and update it"
             )
         })?;
-        let settings: ManagedDeviceSettings =
-            serde_json::from_value(settings.clone()).map_err(|error| error.to_string())?;
+        let settings: ManagedDeviceSettings = read_json(settings.clone())?;
         managed::issue(
             &self.store.of_tenant(entry.id),
             names,

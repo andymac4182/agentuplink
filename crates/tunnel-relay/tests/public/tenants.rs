@@ -484,6 +484,11 @@ async fn a_tenant_this_version_cannot_open_is_named() {
             "[adapter.clerk]",
         ),
         (json!({ "planted": 1 }), "planted"),
+        // What a value is does not show, whatever type it has now.
+        (
+            json!({ "web_origins": "canary-7f3a" }),
+            "[adapter]: web_origins: expected a sequence",
+        ),
     ] {
         deployment
             .stored("home", |settings| {
@@ -507,6 +512,7 @@ async fn a_tenant_this_version_cannot_open_is_named() {
         let said = deployment.operator.check_stored().await.unwrap_err();
         assert!(said.contains("1 of 2 tenants"), "{said}");
         assert!(said.ends_with(&left_out[0]), "{said}");
+        assert!(!said.contains("canary"), "{said}");
 
         deployment.restart().await;
         assert_eq!(deployment.left_out(), ["home"]);

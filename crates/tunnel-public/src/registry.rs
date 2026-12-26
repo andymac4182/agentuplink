@@ -22,7 +22,7 @@ use crate::{
     provider::Provider,
     routes,
     service::{Shared, until},
-    settings::{HttpProxySettings, TenantSettings},
+    settings::{HttpProxySettings, TenantSettings, read_json},
     store::{Directory, Store, StoreError, TenantEntry, TenantState},
     tenant::Tenant,
     tunnels::Tunnels,
@@ -105,7 +105,7 @@ impl Parts {
         adapters: &[Arc<dyn Adapter>],
         secrets: &Path,
     ) -> Result<Self, String> {
-        let settings: TenantSettings = serde_json::from_value(settings.clone())
+        let settings: TenantSettings = read_json(settings.clone())
             .map_err(|error| format!("its settings cannot be read: {error}"))?;
         Self::read(settings, adapters, secrets)
     }

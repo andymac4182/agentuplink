@@ -36,6 +36,7 @@ use tunnel_public::{
     Adapter, Opened, Tenant, TenantSettings,
     adapter::{BoxFuture, HttpProxyOptions},
     identity::AccessError,
+    settings::read_json,
     signin::Client,
     store::{HeldRequest, Store, StoreError},
 };
@@ -58,8 +59,7 @@ fn read(table: &Map<String, Value>) -> Result<T3Settings, String> {
     if table.contains_key("clerk") {
         return Err("[adapter.clerk] is not supported any more: remove it, and sign people in with [passkeys] or a [provider]".into());
     }
-    serde_json::from_value(Value::Object(table.clone()))
-        .map_err(|error| format!("[adapter]: {error}"))
+    read_json(Value::Object(table.clone())).map_err(|error| format!("[adapter]: {error}"))
 }
 
 impl Adapter for T3Connect {
