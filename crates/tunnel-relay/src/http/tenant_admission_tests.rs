@@ -376,10 +376,7 @@ impl Stage {
         }
 
         let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
-        let scoped = ScopedAdmission::new(
-            limits.max_pending_operations_per_owner,
-            limits.max_pending_operations,
-        );
+        let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
         let state = HttpState {
             handle: handle.clone(),
             catalog: Some(catalog.clone()),
@@ -584,20 +581,27 @@ async fn one_tenant_at_its_per_owner_bound_cannot_refuse_another_tenant() {
 
 #[tokio::test]
 async fn the_relay_global_admission_bound_still_protects_the_process() {
-    let tenants = [Tenant::new("a", 3, 'c'), Tenant::new("b", 4, 'd')];
-    // Two relay-global permits and a per-owner allowance equal to them: tenant
-    // A exhausts the process bound without reaching a scope bound of its own,
-    // so tenant B's refusal can only come from the relay-global bound.
+    let tenants = [
+        Tenant::new("a", 3, 'c'),
+        Tenant::new("b", 4, 'd'),
+        Tenant::new("c", 7, '1'),
+    ];
+    // Two relay-global permits and a per-owner allowance equal to them: A and
+    // B exhaust the process bound without reaching a scope bound of their own,
+    // so C's refusal can only come from the relay-global bound.
     let stage = Stage::start("c33-global-bound", &tenants, 2, 2, None).await;
 
     let mut held = Vec::new();
-    for attempt_index in 0..2 {
-        let mut accepted = stage.attempt(&tenants, 0).await;
-        assert_eq!(
-            accepted.status, 101,
-            "tenant A attempt {attempt_index} must be admitted"
-        );
+    for index in 0..2 {
+        let mut accepted = stage.attempt(&tenants, index).await;
+        assert_eq!(accepted.status, 101, "tenant {index} must be admitted");
         held.push(accepted.socket.take().expect("accepted socket"));
+        if index == 0 {
+            // One exit does not get the last permit of the relay (LOSS-08).
+            let refused = stage.attempt(&tenants, 0).await;
+            assert_admission_refusal(&refused, "a second stream of tenant A");
+            assert_eq!(stage.admission.available_permits(), 1);
+        }
     }
     assert_eq!(
         stage.admission.available_permits(),
@@ -605,28 +609,28 @@ async fn the_relay_global_admission_bound_still_protects_the_process() {
         "the relay-global bound must be exhausted"
     );
 
-    let refused = stage.attempt(&tenants, 1).await;
-    assert_admission_refusal(&refused, "tenant B beyond the relay-global bound");
+    let refused = stage.attempt(&tenants, 2).await;
+    assert_admission_refusal(&refused, "tenant C beyond the relay-global bound");
     assert_eq!(
-        stage.scoped.in_flight(tenants[1].scope()).await,
+        stage.scoped.in_flight(tenants[2].scope()).await,
         0,
-        "tenant B never reached its own scope bound"
+        "tenant C never reached its own scope bound"
     );
     assert_eq!(
         stage.scoped.tracked_scopes().await,
-        1,
+        2,
         "a refusal at the relay-global bound must not create a scope entry"
     );
 
     drop(held);
-    stage.wait_drained("closed tenant A streams").await;
-    let mut readmitted = stage.attempt(&tenants, 1).await;
+    stage.wait_drained("closed streams of A and B").await;
+    let mut readmitted = stage.attempt(&tenants, 2).await;
     assert_eq!(
         readmitted.status, 101,
-        "tenant B is admitted once the process bound clears"
+        "tenant C is admitted once the process bound clears"
     );
     drop(readmitted.socket.take());
-    stage.wait_drained("closed tenant B stream").await;
+    stage.wait_drained("closed tenant C stream").await;
     stage.shutdown().await;
 }
 

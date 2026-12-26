@@ -364,6 +364,10 @@ slow exit keeps its long calls. By default one busy exit still runs its 64 calls
 and two run about 60 each. Further calls wait like those for a full exit. Raise
 `max_pending_operations` if several busy exits need all their slots.
 
+One busy exit alone runs at most eight ninths of `max_pending_operations`,
+whatever its own limit: 113 of 128, 227 of 256 or 455 of 512. An exit with 256
+slots needs 288 permits to use them all, and one with 512 slots needs 576.
+
 A call whose caller has left gives its permit back, but the relay waits for its
 exit until the deadline. Up to four such calls for each permit are kept that way.
 Each holds 35 to 70 KiB.
@@ -372,6 +376,9 @@ Callers that open a connection for each call can meet
 `listener_max_connections` first, 64 by default. The relay answers those with
 `503 CONNECTION_LIMIT` before it knows which exit they want, so the rule above
 cannot help them. Callers with HTTP/2 share one connection.
+
+Public addresses have permits of their own, and their edge decides who gets a
+stream. It leaves a quarter of them free, so this rule refuses none of its calls.
 
 If an exit disconnects while calls wait for it, each call gets an answer. Calls
 that name the exit get `503 DEVICE_OFFLINE` once they reach the front of the

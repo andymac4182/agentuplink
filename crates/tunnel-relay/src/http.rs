@@ -7302,6 +7302,9 @@ mod tests {
             let (_, last) = run(exits).await;
             assert!(last >= 1, "{exits} full exits leave {last}");
         }
+        // Nothing is kept back from exits that have no call yet.
+        let (many, _) = run(200).await;
+        assert_eq!(many.iter().sum::<usize>(), limits.max_pending_operations);
     }
 
     #[tokio::test]
