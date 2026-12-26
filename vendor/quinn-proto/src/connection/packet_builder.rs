@@ -246,6 +246,9 @@ impl PacketBuilder {
                 conn.permit_idle_reset = false;
             }
             conn.set_loss_detection_timer(now);
+            if ack_eliciting {
+                conn.path.congestion.on_packet_sent(now, size, exact_number);
+            }
             conn.path.pacing.on_transmit(size);
         }
     }

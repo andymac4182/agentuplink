@@ -723,12 +723,13 @@ impl StreamsState {
             }
 
             if stream.is_pending() {
+                let priority = stream.trial_priority();
                 // If the stream still has pending data, reinsert it, possibly with an updated priority value
                 // Fairness with other streams is achieved by implementing round-robin scheduling,
                 // so that the other streams will have a chance to write data
                 // before we touch this stream again.
                 if fair {
-                    self.pending.push_pending(id, stream.priority);
+                    self.pending.push_pending(id, priority);
                 } else {
                     self.pending.reinsert_pending(id, stream.priority);
                 }
@@ -812,7 +813,8 @@ impl StreamsState {
             return;
         }
         if !stream.is_pending() {
-            self.pending.push_pending(frame.id, stream.priority);
+            let priority = stream.trial_priority();
+            self.pending.push_pending(frame.id, priority);
         }
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);

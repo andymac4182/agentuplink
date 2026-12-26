@@ -233,6 +233,7 @@ pub struct Connection {
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
+    trial_lost: VecDeque<(u64, Instant)>,
 
     streams: StreamsState,
     /// Surplus remote CIDs for future use on new paths
@@ -346,6 +347,7 @@ impl Connection {
             pto_count: 0,
 
             app_limited: false,
+            trial_lost: VecDeque::new(),
             receiving_ecn: false,
             total_authed_packets: 0,
 
@@ -618,6 +620,7 @@ impl Connection {
                     if self.path.in_flight.bytes + bytes_to_send >= self.path.congestion.window() {
                         space_idx += 1;
                         congestion_blocked = true;
+                        self.path.congestion.on_cwnd_limited();
                         // We continue instead of breaking here in order to avoid
                         // blocking loss probes queued for higher spaces.
                         trace!("blocked by congestion control");
@@ -626,13 +629,21 @@ impl Connection {
 
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
-                        smoothed_rtt,
-                        bytes_to_send,
-                        self.path.current_mtu(),
-                        self.path.congestion.window(),
-                        now,
-                    ) {
+                    let wait = match self.path.congestion.metrics().paced {
+                        Some(rate) => self
+                            .path
+                            .pacing
+                            .delay_at_rate(rate, bytes_to_send, self.path.current_mtu(), now)
+                            .map(|wait| now + wait),
+                        None => self.path.pacing.delay(
+                            smoothed_rtt,
+                            bytes_to_send,
+                            self.path.current_mtu(),
+                            self.path.congestion.window(),
+                            now,
+                        ),
+                    };
+                    if let Some(delay) = wait {
                         self.timers.set(Timer::Pacing, delay);
                         congestion_blocked = true;
                         // Loss probes should be subject to pacing, even though
@@ -1495,6 +1506,17 @@ impl Connection {
             }
         };
 
+        if space == SpaceId::Data && !self.trial_lost.is_empty() {
+            let keep = self.path.rtt.get() * 3;
+            self.trial_lost.retain(|(_, at)| now - *at < keep);
+            let before = self.trial_lost.len();
+            self.trial_lost
+                .retain(|(packet, _)| !ack.iter().any(|range| range.contains(packet)));
+            if before > 0 && self.trial_lost.is_empty() {
+                self.path.congestion.on_spurious_congestion_event();
+            }
+        }
+
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
@@ -1532,7 +1554,7 @@ impl Connection {
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(packet);
 
-                self.on_packet_acked(now, info);
+                self.on_packet_acked(now, packet, info);
             }
         }
 
@@ -1621,15 +1643,16 @@ impl Connection {
 
     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
     // high-latency handshakes
-    fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
+    fn on_packet_acked(&mut self, now: Instant, number: u64, info: SentPacket) {
         self.remove_in_flight(&info);
         if info.ack_eliciting && self.path.challenge.is_none() {
             // Only pass ACKs to the congestion controller if we are not validating the current
             // path, so as to ignore any ACKs from older paths still coming in.
-            self.path.congestion.on_ack(
+            self.path.congestion.on_ack_of(
                 now,
                 info.time_sent,
                 info.size.into(),
+                number,
                 self.app_limited,
                 &self.path.rtt,
             );
@@ -1800,6 +1823,10 @@ impl Connection {
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
                 self.path.mtud.on_non_probe_lost(packet, info.size);
+                self.path.congestion.on_packet_lost(info.size, packet, now);
+                if pn_space == SpaceId::Data {
+                    self.trial_lost.push_back((packet, now));
+                }
             }
 
             if self.path.mtud.black_hole_detected(now) {
@@ -2519,7 +2546,7 @@ impl Connection {
 
                 let space = &mut self.spaces[SpaceId::Initial];
                 if let Some(info) = space.take(0) {
-                    self.on_packet_acked(now, info);
+                    self.on_packet_acked(now, 0, info);
                 };
 
                 self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials

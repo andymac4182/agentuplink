@@ -152,6 +152,12 @@ impl Send {
         self.pending.offset()
     }
 
+    /// Streams with little to send go before the large ones.
+    pub(super) fn trial_priority(&self) -> i32 {
+        let small = crate::congestion::trial("first") && self.pending.offset() < 64 * 1024;
+        self.priority + i32::from(small)
+    }
+
     pub(super) fn is_pending(&self) -> bool {
         self.pending.has_unsent_data() || self.fin_pending
     }

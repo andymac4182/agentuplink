@@ -412,7 +412,8 @@ impl<'a> SendStream<'a> {
         self.state.buffered_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            let priority = stream.trial_priority();
+            self.state.pending.push_pending(self.id, priority);
         }
         Ok(written)
     }
@@ -443,7 +444,8 @@ impl<'a> SendStream<'a> {
         let was_pending = stream.is_pending();
         stream.finish()?;
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            let priority = stream.trial_priority();
+            self.state.pending.push_pending(self.id, priority);
         }
 
         Ok(())

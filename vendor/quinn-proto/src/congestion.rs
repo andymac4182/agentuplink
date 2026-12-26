@@ -6,8 +6,20 @@ use std::any::Any;
 use std::sync::Arc;
 
 mod bbr;
+mod bbr3;
 mod cubic;
 mod new_reno;
+
+/// A switch of the trial.
+pub(crate) fn trial(name: &str) -> bool {
+    static ON: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| {
+        let text = std::env::var("QTRIAL").unwrap_or_default();
+        text.split('+').map(str::to_owned).collect()
+    })
+    .iter()
+    .any(|it| it == name)
+}
 
 pub use bbr::{Bbr, BbrConfig};
 pub use cubic::{Cubic, CubicConfig};
@@ -59,6 +71,34 @@ pub trait Controller: Send + Sync {
         lost_bytes: u64,
     );
 
+    /// One packet was just sent
+    #[allow(unused_variables)]
+    fn on_packet_sent(&mut self, now: Instant, bytes: u16, pn: u64) {}
+
+    /// The window held something back
+    fn on_cwnd_limited(&mut self) {}
+
+    /// As [`Self::on_ack`], with the packet's number
+    #[allow(unused_variables)]
+    fn on_ack_of(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.on_ack(now, sent, bytes, app_limited, rtt);
+    }
+
+    /// One packet was just lost
+    #[allow(unused_variables)]
+    fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {}
+
+    /// Everything that was deemed lost has arrived after all
+    fn on_spurious_congestion_event(&mut self) {}
+
     /// The known MTU for the current network path has been updated
     fn on_mtu_update(&mut self, new_mtu: u16);
 
@@ -71,6 +111,7 @@ pub trait Controller: Send + Sync {
             congestion_window: self.window(),
             ssthresh: None,
             pacing_rate: None,
+            ..Default::default()
         }
     }
 
@@ -94,6 +135,10 @@ pub struct ControllerMetrics {
     pub ssthresh: Option<u64>,
     /// Pacing rate (bits/s)
     pub pacing_rate: Option<u64>,
+    /// Pacing rate (bytes/s) that the pacer follows
+    pub paced: Option<u64>,
+    /// The largest burst in bytes
+    pub send_quantum: Option<u64>,
 }
 
 /// Constructs controllers on demand

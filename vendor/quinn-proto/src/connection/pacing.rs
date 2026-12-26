@@ -111,7 +111,82 @@ impl Pacer {
         // this is the time at which the pacing window becomes empty
         Some(self.prev + (unscaled_delay / 5) * 4)
     }
+
+    /// Return how long we need to wait before sending `bytes_to_send` when the congestion
+    /// controller dictates an explicit `pacing_rate` in bytes/sec.
+    ///
+    /// Credit accumulates in `tokens` at `pacing_rate` for the time elapsed since the last
+    /// refill, bounded by a burst budget derived from that same rate. If the credit on hand
+    /// is short, the returned delay indicates when the shortfall will have been earned.
+    pub(super) fn delay_at_rate(
+        &mut self,
+        pacing_rate: u64,
+        bytes_to_send: u64,
+        mtu: u16,
+        now: Instant,
+    ) -> Option<Duration> {
+        // An explicit rate is clamped directly. The 1.25 correction in
+        // `rate_limited_window` exists only to cancel out the legacy refill speedup, which
+        // this path does not apply. A rate of zero would divide by zero below.
+        let rate = pacing_rate.max(1);
+
+        let capacity = rate_capacity(rate, mtu);
+        if capacity != self.capacity {
+            self.capacity = capacity;
+            // here we cap the number of bytes sent at once during a burst
+            self.tokens = self.capacity.min(self.tokens);
+        }
+
+        let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
+            warn!("received a timestamp early than a previous recorded time, ignoring");
+            Default::default()
+        });
+        let new_tokens = (rate as f64 * time_elapsed.as_secs_f64()) as u64;
+
+        // Advance `prev` only once whole bytes have been earned, so elapsed time too short to
+        // pay for a single byte is carried over rather than discarded. Without this, a slow
+        // rate polled frequently would never accumulate anything.
+        if new_tokens > 0 {
+            self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
+            self.prev = now;
+        }
+
+        // Capped at the burst budget so that a `bytes_to_send` exceeding the whole bucket is
+        // still released eventually, rather than waiting for a level the bucket never reaches.
+        let target = Ord::min(bytes_to_send, self.capacity);
+        if self.tokens >= target {
+            return None;
+        }
+
+        // Wait for the shortfall only. Deriving the delay from `bytes_to_send` would re-arm
+        // the same interval on every poll and never retire, stalling the connection.
+        let deficit = target - self.tokens;
+        Some(Duration::from_secs_f64(deficit as f64 / rate as f64))
+    }
 }
+
+/// Calculates a pacer capacity for a pacing rate
+///
+/// Burst intervals trade distributing datagrams over time against waking the connection up more
+/// often than user-space timer accuracy can service; overshooting one by more than 25% loses the
+/// tokens for the extra elapsed time.
+fn rate_capacity(pacing_rate: u64, mtu: u16) -> u64 {
+    let mtu = u64::from(mtu);
+    let bytes_in =
+        |interval: Duration| ((pacing_rate as u128 * interval.as_nanos()) / 1_000_000_000) as u64;
+
+    let target_capacity = bytes_in(Duration::from_millis(2));
+    // Never restrict capacity below one MTU.
+    let max_capacity = Ord::max(bytes_in(Duration::from_millis(10)), mtu);
+
+    // Batch the greater of `TARGET_BURST_INTERVAL` or `MIN_BURST_SIZE` worth of traffic at a
+    // time, limited to at most `MAX_BURST_INTERVAL` worth to avoid inducing excessive latency.
+    Ord::min(
+        max_capacity,
+        target_capacity.clamp(MIN_BURST_SIZE * mtu, MAX_BURST_SIZE * mtu),
+    )
+}
+
 
 /// Calculates a pacer capacity for a certain window and RTT
 ///

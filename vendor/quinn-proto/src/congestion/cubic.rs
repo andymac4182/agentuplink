@@ -70,6 +70,49 @@ pub struct Cubic {
     recovery_start_time: Option<Instant>,
     cubic_state: State,
     current_mtu: u64,
+    trial: Trial,
+}
+
+/// What the trial adds.
+#[derive(Debug, Clone, Default)]
+struct Trial {
+    round_end: Option<Instant>,
+    /// The quickest answer of this round and of the one before.
+    round_rtt: Option<Duration>,
+    last_rtt: Option<Duration>,
+    samples: u32,
+    recent: [Duration; 8],
+    /// Conservative slow start of HyStart++ (RFC 9406): its base, and the rounds in it.
+    css: Option<(Duration, u32)>,
+    min_rtt: Duration,
+    acked: u64,
+    lost: u64,
+    /// Lost share of what was sent, over the last rounds.
+    loss: f64,
+    undo: Option<(u64, u64, Option<Instant>, State)>,
+    /// Bytes on their way when a loss was found, and acknowledged since.
+    recovering: Option<(u64, u64)>,
+    in_flight: u64,
+}
+
+impl Trial {
+    /// Nothing queues on the path, and it loses little: the loss says nothing
+    /// about how much others send.
+    fn idle_path(&self) -> bool {
+        let rtt = if super::trial("last") {
+            // The last packets to arrive before the loss passed the queue
+            // together with what was lost.
+            self.recent.iter().copied().min()
+        } else {
+            self.round_rtt.into_iter().chain(self.last_rtt).min()
+        };
+        let slack = (self.min_rtt / 50).max(Duration::from_millis(1));
+        self.samples_seen() && rtt.is_some_and(|rtt| rtt < self.min_rtt + slack) && self.loss < 0.05
+    }
+
+    fn samples_seen(&self) -> bool {
+        self.last_rtt.is_some()
+    }
 }
 
 impl Cubic {
@@ -82,7 +125,52 @@ impl Cubic {
             config,
             cubic_state: Default::default(),
             current_mtu: current_mtu as u64,
+            trial: Trial::default(),
         }
+    }
+
+    /// True once slow start has to end.
+    fn on_round(&mut self, now: Instant, sent: Instant, bytes: u64, rtt: &RttEstimator) -> bool {
+        let it = &mut self.trial;
+        it.min_rtt = rtt.min();
+        it.acked += bytes;
+        if it.round_end.is_none_or(|end| sent >= end) {
+            it.round_end = Some(now);
+            it.last_rtt = it.round_rtt.take();
+            it.samples = 0;
+            let share = it.lost as f64 / (it.lost + it.acked).max(1) as f64;
+            // About ten rounds, or fewer where a round has many packets.
+            let weight = ((it.lost + it.acked) as f64 / 150_000.0).clamp(0.05, 0.5);
+            it.loss += (share - it.loss) * weight;
+            (it.acked, it.lost) = (0, 0);
+            if let Some((_, rounds)) = &mut it.css {
+                *rounds += 1;
+                if *rounds >= 5 {
+                    it.css = None;
+                    return true;
+                }
+            }
+        }
+        let sample = now - sent;
+        it.recent.rotate_left(1);
+        it.recent[7] = sample;
+        it.round_rtt = Some(it.round_rtt.map_or(sample, |rtt| rtt.min(sample)));
+        it.samples += 1;
+        if let (Some(this), Some(last)) = (it.round_rtt, it.last_rtt)
+            && it.samples >= 8
+        {
+            match it.css {
+                None => {
+                    let limit = (last / 8).clamp(Duration::from_millis(4), Duration::from_millis(16));
+                    if this >= last + limit {
+                        it.css = Some((this, 0));
+                    }
+                }
+                Some((base, _)) if this < base => it.css = None,
+                Some(_) => {}
+            }
+        }
+        false
     }
 
     fn minimum_window(&self) -> u64 {
@@ -99,6 +187,10 @@ impl Controller for Cubic {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
+        let brake = self.on_round(now, sent, bytes, rtt);
+        if let Some((_, acked)) = &mut self.trial.recovering {
+            *acked += bytes;
+        }
         if app_limited
             || self
                 .recovery_start_time
@@ -110,7 +202,11 @@ impl Controller for Cubic {
 
         if self.window < self.ssthresh {
             // Slow start
-            self.window += bytes;
+            let slower = super::trial("hystart") && self.trial.css.is_some();
+            self.window += if slower { bytes / 4 } else { bytes };
+            if brake && super::trial("hystart") {
+                self.ssthresh = self.window;
+            }
         } else {
             // Congestion avoidance.
             let ca_start_time;
@@ -169,7 +265,7 @@ impl Controller for Cubic {
         now: Instant,
         sent: Instant,
         is_persistent_congestion: bool,
-        _lost_bytes: u64,
+        lost_bytes: u64,
     ) {
         if self
             .recovery_start_time
@@ -179,6 +275,14 @@ impl Controller for Cubic {
             return;
         }
 
+        self.trial.lost += lost_bytes;
+        if super::trial("gate") && !is_persistent_congestion && self.trial.idle_path() {
+            return;
+        }
+        self.trial.undo = (!is_persistent_congestion).then(|| {
+            (self.window, self.ssthresh, self.recovery_start_time, self.cubic_state.clone())
+        });
+        self.trial.recovering = Some((self.window.min(self.trial.in_flight), 0));
         self.recovery_start_time = Some(now);
         let window = self.window as f64;
 
@@ -220,7 +324,34 @@ impl Controller for Cubic {
     }
 
     fn window(&self) -> u64 {
-        self.window
+        match self.trial.recovering {
+            // Proportional rate reduction (RFC 9937): 0.7 packets for each
+            // that has arrived, in place of a pause of a third of a round trip.
+            Some((start, acked)) if super::trial("prr") => {
+                self.window.max(start.saturating_sub(acked * 3 / 10))
+            }
+            _ => self.window,
+        }
+    }
+
+    fn on_end_acks(&mut self, _: Instant, in_flight: u64, _: bool, _: Option<u64>) {
+        self.trial.in_flight = in_flight;
+        if let Some((start, acked)) = self.trial.recovering
+            && acked >= start
+        {
+            self.trial.recovering = None;
+        }
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        if let Some((window, ssthresh, since, state)) = self.trial.undo.take()
+            && super::trial("undo")
+        {
+            self.window = self.window.max(window);
+            self.ssthresh = ssthresh;
+            self.recovery_start_time = since;
+            self.cubic_state = state;
+        }
     }
 
     fn metrics(&self) -> super::ControllerMetrics {
@@ -228,6 +359,7 @@ impl Controller for Cubic {
             congestion_window: self.window(),
             ssthresh: Some(self.ssthresh),
             pacing_rate: None,
+            ..Default::default()
         }
     }
 
@@ -270,6 +402,10 @@ impl Default for CubicConfig {
 
 impl ControllerFactory for CubicConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        if super::trial("bbr3") {
+            let config = Arc::new(super::bbr3::Bbr3Config::default());
+            return config.build(now, current_mtu);
+        }
         Box::new(Cubic::new(self, now, current_mtu))
     }
 }
