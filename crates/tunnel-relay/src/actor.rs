@@ -476,7 +476,10 @@ impl MaintenanceAuthorityOperation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MaintenanceAuthorityCategory {
     Timeout,
+    /// The connection was refused or lost.
     RedisIo,
+    /// Redis is up and still reads its data after a restart.
+    RedisLoading,
     RedisBackend,
     WrongType,
     Serialization,
@@ -496,6 +499,7 @@ impl MaintenanceAuthorityCategory {
         match self {
             Self::Timeout => "timeout",
             Self::RedisIo => "redis_io",
+            Self::RedisLoading => "redis_loading",
             Self::RedisBackend => "redis_backend",
             Self::WrongType => "wrongtype",
             Self::Serialization => "serialization",
@@ -506,6 +510,14 @@ impl MaintenanceAuthorityCategory {
             Self::RevisionOverflow => "revision_overflow",
             Self::OutcomeUnknown => "outcome_unknown",
         }
+    }
+
+    /// Redis said nothing, neither yes nor no, so asking again may tell
+    /// (T3C-60). What proved to be another Redis, or is not understood, is not
+    /// among these. A write that failed so was never sent: one that was sent
+    /// and lost its answer is `OutcomeUnknown`.
+    fn is_silence(self) -> bool {
+        matches!(self, Self::Timeout | Self::RedisIo | Self::RedisLoading)
     }
 }
 
@@ -738,10 +750,17 @@ fn maintenance_authority_category(error: &CatalogError) -> MaintenanceAuthorityC
                 || error.category() == "type error"
             {
                 MaintenanceAuthorityCategory::WrongType
-            } else if error.is_io_error() {
-                MaintenanceAuthorityCategory::RedisIo
+            } else if error.code() == Some("LOADING") {
+                MaintenanceAuthorityCategory::RedisLoading
             } else {
-                MaintenanceAuthorityCategory::RedisBackend
+                use tunnel_catalog::CatalogConnectionFailure as Failure;
+                match Failure::classify_redis(error) {
+                    Failure::Io | Failure::Refused | Failure::Dns => {
+                        MaintenanceAuthorityCategory::RedisIo
+                    }
+                    // A certificate that is not accepted among them.
+                    _ => MaintenanceAuthorityCategory::RedisBackend,
+                }
             }
         }
         CatalogError::WriteOutcomeUnknown(_) => MaintenanceAuthorityCategory::OutcomeUnknown,
@@ -21393,11 +21412,18 @@ impl RelayActor {
         let mut keys = Vec::new();
         let mut maintenance_epoch = Vec::with_capacity(self.sessions.len());
         let mut oldest_confirmed_lease_age = Duration::ZERO;
+        let mut lease_ended = Vec::new();
         for session in self.sessions.values() {
             if !session.lease_maintenance.is_outcome_unknown() {
                 let age = now.saturating_duration_since(session.last_lease_renewal);
                 if age > oldest_confirmed_lease_age {
                     oldest_confirmed_lease_age = age;
+                }
+                // Its renewal got no turn in all that time. One that is under
+                // way tells by itself what became of the lease.
+                if age >= self.options.owner_lease && !session.lease_maintenance.is_in_flight() {
+                    lease_ended.push(session.key.clone());
+                    continue;
                 }
             }
             if session
@@ -21419,6 +21445,18 @@ impl RelayActor {
             } else {
                 keys.push(session.key.clone());
             }
+        }
+        for key in lease_ended {
+            tracing::warn!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                reason = AUTHORITY_UNAVAILABLE,
+                phase = "owner_lease_ran_out",
+            );
+            self.actor_load
+                .record_maintenance_authority_session_closure();
+            self.close_session(&key, AUTHORITY_UNAVAILABLE).await;
         }
         // E1-34: the due scheduled rotations this relay's readiness lets
         // start, with when each became due; started under the cap, longest
@@ -22084,15 +22122,21 @@ impl RelayActor {
         identity: Option<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>,
     ) {
         self.maintenance_round_returned();
-        // A renewal that timed out before it was sent changed nothing, and the
+        // A renewal that could not be sent changed nothing, and the
         // lease of the last one stands (M6-C894).  One whose reply was lost
         // has its own state, and a refusal ends the session below.
         let renewal_not_sent = matches!(
             &renewed,
-            Some((_, Err(error))) if error.category == MaintenanceAuthorityCategory::Timeout
+            Some((_, Err(error))) if error.category.is_silence()
+        );
+        // The checks of a held session read the owner too, so they also tell
+        // what became of a renewal that was sent.
+        let renewal_lost = matches!(
+            &renewed,
+            Some((_, Err(error))) if error.category == MaintenanceAuthorityCategory::OutcomeUnknown
         );
         if let Some(Err(error)) = &identity
-            && (renewal_not_sent || matches!(renewed, None | Some((_, Ok(true)))))
+            && (renewal_not_sent || renewal_lost || matches!(renewed, None | Some((_, Ok(true)))))
         {
             if let Some((asked, Ok(true))) = renewed
                 && let Some(session) = self.session_mut(&key)
@@ -22102,6 +22146,9 @@ impl RelayActor {
             if self.start_idle_identity_recheck(&key, *error) {
                 if renewal_not_sent {
                     self.actor_load.record_maintenance_renew_error();
+                }
+                if renewal_lost {
+                    self.actor_load.record_maintenance_unknown_owner_write();
                 }
                 self.pump_maintenance();
                 return;
@@ -22138,6 +22185,11 @@ impl RelayActor {
                 }
                 _ => None,
             };
+            if lost_reply.is_some() {
+                // Only the owner is read until it is confirmed, and then the
+                // device, whatever this round read of it.
+                session.settled.unsettle();
+            }
             let _ = session
                 .lease_maintenance
                 .on_event(LeaseEvent::RoundFinished { lost_reply });
@@ -33049,7 +33101,7 @@ mod stream_identity_tests {
             (
                 Some(Err(MaintenanceAuthorityFailure {
                     operation: MaintenanceAuthorityOperation::RenewOwner,
-                    category: MaintenanceAuthorityCategory::RedisIo,
+                    category: MaintenanceAuthorityCategory::RedisBackend,
                     elapsed_ms: 2_000,
                     unknown_cause: None,
                 })),
@@ -33059,7 +33111,7 @@ mod stream_identity_tests {
             (
                 Some(Err(MaintenanceAuthorityFailure {
                     operation: MaintenanceAuthorityOperation::RenewOwner,
-                    category: MaintenanceAuthorityCategory::RedisIo,
+                    category: MaintenanceAuthorityCategory::RedisBackend,
                     elapsed_ms: 2_001,
                     unknown_cause: None,
                 })),

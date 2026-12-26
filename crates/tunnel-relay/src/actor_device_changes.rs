@@ -131,7 +131,7 @@ impl DeviceWatch {
 }
 
 impl Settled {
-    fn unsettle(&mut self) {
+    pub(super) fn unsettle(&mut self) {
         self.read = None;
         self.unsettled += 1;
     }

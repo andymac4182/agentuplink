@@ -991,7 +991,7 @@ async fn maintenance_outcome_counters_require_a_live_exact_session() {
     // counter, even when the replacement callback carries authority errors.
     let renew_error = MaintenanceAuthorityFailure {
         operation: MaintenanceAuthorityOperation::RenewOwner,
-        category: MaintenanceAuthorityCategory::RedisIo,
+        category: MaintenanceAuthorityCategory::RedisBackend,
         elapsed_ms: 1,
         unknown_cause: None,
     };

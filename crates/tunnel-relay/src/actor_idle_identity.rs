@@ -1,4 +1,5 @@
-//! An idle device whose lookup timed out is checked again, with all admission
+//! An idle device whose lookup got no answer (too late, no connection, or a
+//! Redis that still reads its data) is checked again, with all admission
 //! stopped, until Redis answers or its confirmed lease is about to end. It has
 //! given its maintenance slot back by then, so that renewals of busy devices
 //! have all of them; the checks of all held devices share a few turns of their
@@ -46,7 +47,7 @@ pub(super) enum Refusal {
 
 pub(super) type ReadResult = Result<Confirmation, Refusal>;
 
-/// Check until Redis answers. Only a timeout is worth another check.
+/// Check until Redis answers. Only silence is worth another check.
 pub(super) async fn read_until(
     catalog: &SharedCatalog,
     key: &SessionKey,
@@ -66,14 +67,13 @@ pub(super) async fn read_until(
         let limit = deadline.min(Instant::now() + RECHECK_LIMIT);
         let result = read(catalog, key, spki, limit).await;
         drop(turn);
-        let timed_out = matches!(
+        let silence = matches!(
             &result,
-            Err(Refusal::Unavailable(failure))
-                if failure.category == MaintenanceAuthorityCategory::Timeout
+            Err(Refusal::Unavailable(failure)) if failure.category.is_silence()
         );
         let chance = f64::from(uuid::Uuid::new_v4().as_bytes()[0]) / 1_024.0;
         let next = pause.mul_f64(0.75 + chance);
-        if !timed_out || Instant::now() + next >= deadline {
+        if !silence || Instant::now() + next >= deadline {
             return result;
         }
         tokio::time::sleep(next).await;
@@ -191,15 +191,16 @@ impl RelayActor {
             .max(now)
     }
 
-    /// Called for an ordinary round without an unknown renewal, which has
-    /// returned its slot already. The checks end with the session.
+    /// Called for an ordinary round, which has returned its slot already. The
+    /// checks end with the session. If the round's renewal was sent and lost
+    /// its answer, they tell the lease that it left.
     pub(super) fn start_idle_identity_recheck(
         &mut self,
         key: &SessionKey,
         failure: MaintenanceAuthorityFailure,
     ) -> bool {
         if failure.operation != MaintenanceAuthorityOperation::ResolveDevice
-            || failure.category != MaintenanceAuthorityCategory::Timeout
+            || !failure.category.is_silence()
         {
             return false;
         }
@@ -229,8 +230,9 @@ impl RelayActor {
             return false;
         }
         session.identity_recheck = Some(ends.clone().drop_guard());
-        self.actor_load
-            .record_maintenance_identity_lookup_error(true);
+        self.actor_load.record_maintenance_identity_lookup_error(
+            failure.category == MaintenanceAuthorityCategory::Timeout,
+        );
         let key = key.clone();
         let catalog = self.catalog.clone();
         let command_tx = self.command_tx.clone();

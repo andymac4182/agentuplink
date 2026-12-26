@@ -44,6 +44,8 @@ enum OwnerReadMode {
     /// Answer from the real memory catalog.
     Authoritative,
     /// The read itself fails (authority unreachable).
+    /// An answer that is no owner record.
+    Garbled,
     Fail,
     /// The authority reports no owner at all.
     Absent,
@@ -53,10 +55,16 @@ enum OwnerReadMode {
 
 impl OwnerReadMode {
     fn from_discriminant(value: u8) -> Self {
-        [Self::Authoritative, Self::Fail, Self::Absent, Self::TimeOut]
-            .into_iter()
-            .find(|mode| *mode as u8 == value)
-            .expect("a stored owner read mode")
+        [
+            Self::Authoritative,
+            Self::Fail,
+            Self::Garbled,
+            Self::Absent,
+            Self::TimeOut,
+        ]
+        .into_iter()
+        .find(|mode| *mode as u8 == value)
+        .expect("a stored owner read mode")
     }
 }
 
@@ -329,6 +337,7 @@ impl Catalog for LostReplyCatalog {
             OwnerReadMode::Fail => Err(CatalogError::Database(
                 std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
             )),
+            OwnerReadMode::Garbled => Err(CatalogError::Serialization("not an owner".into())),
             OwnerReadMode::Absent => Ok(None),
             OwnerReadMode::TimeOut => Err(CatalogError::Database(
                 std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
@@ -884,8 +893,8 @@ async fn identity_timeout_blocks_admission_and_rechecks_exact_owner_without_exte
 async fn a_failed_or_absent_identity_recheck_owner_read_closes_without_retry() {
     for (label, mode, expected_reason) in [
         (
-            "identity-recheck-read-fail",
-            OwnerReadMode::Fail,
+            "identity-recheck-read-garbled",
+            OwnerReadMode::Garbled,
             AUTHORITY_UNAVAILABLE,
         ),
         (
@@ -1087,69 +1096,194 @@ async fn an_idle_session_without_an_answer_ends_before_its_lease() {
     assert_eq!(fixture.actor.maintenance_in_flight, 0);
 }
 
+/// What Redis may say of a renewal and of the device after it, in a session
+/// without a stream: silence holds the session, and anything else that is not
+/// a yes ends it (T3C-60).
 #[tokio::test]
-async fn transport_or_coupled_renewal_result_closes_without_an_identity_retry() {
-    let cases = [
-        (
-            "identity-recheck-transport",
-            None,
-            MaintenanceAuthorityCategory::RedisIo,
-        ),
-        (
-            "identity-recheck-renewed-transport",
-            Some(Ok(true)),
-            MaintenanceAuthorityCategory::RedisIo,
-        ),
-        (
-            "identity-recheck-fenced",
-            Some(Ok(false)),
-            MaintenanceAuthorityCategory::Timeout,
-        ),
-        (
-            "identity-recheck-renew-error",
-            Some(Err(authority_failure(
-                MaintenanceAuthorityOperation::RenewOwner,
-                MaintenanceAuthorityCategory::RedisIo,
-            ))),
-            MaintenanceAuthorityCategory::Timeout,
-        ),
-        (
-            "identity-recheck-unknown-renewal",
-            Some(Err(authority_failure(
-                MaintenanceAuthorityOperation::RenewOwner,
-                MaintenanceAuthorityCategory::OutcomeUnknown,
-            ))),
-            MaintenanceAuthorityCategory::Timeout,
-        ),
+async fn silence_holds_an_idle_session_and_every_other_failure_ends_it() {
+    use MaintenanceAuthorityCategory as Category;
+    let silent = [Category::Timeout, Category::RedisIo, Category::RedisLoading];
+    let refusing = [
+        Category::RedisBackend,
+        Category::WrongType,
+        Category::Serialization,
+        Category::Conflict,
+        Category::Authorization,
+        Category::NotFound,
+        Category::InvalidInput,
+        Category::RevisionOverflow,
     ];
+    let renewals = [None, Some(Ok(true)), Some(Ok(false))].into_iter().chain(
+        silent
+            .iter()
+            .chain(&refusing)
+            .chain(&[Category::OutcomeUnknown])
+            .map(|category| Some(Err(*category))),
+    );
+    for renewed in renewals {
+        for category in silent.into_iter().chain(refusing) {
+            let label = format!("{renewed:?} {category:?}");
+            let mut fixture = owned_session_fixture("silence").await;
+            let key = fixture.key.clone();
+            eligible_identity_round(&mut fixture);
+            let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+            let before = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+            session.last_lease_renewal = before;
+            fixture.catalog.lookups_hang.store(true, Ordering::Release);
+            let asked = Instant::now();
+            let renewal = renewed.map(|renewed| {
+                let failure = |category| {
+                    authority_failure(MaintenanceAuthorityOperation::RenewOwner, category)
+                };
+                (asked, renewed.map_err(failure))
+            });
+            let identity = Err(authority_failure(
+                MaintenanceAuthorityOperation::ResolveDevice,
+                category,
+            ));
+            fixture
+                .actor
+                .finish_maintenance(key.clone(), renewal, identity)
+                .await;
+            assert_eq!(fixture.actor.maintenance_in_flight, 0, "{label}");
+            assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 0);
+            let renewal_allows = match renewed {
+                None | Some(Ok(true) | Err(Category::OutcomeUnknown)) => true,
+                Some(Err(category)) => silent.contains(&category),
+                Some(Ok(false)) => false,
+            };
+            if !(renewal_allows && silent.contains(&category)) {
+                assert!(fixture.actor.sessions.is_empty(), "{label}");
+                continue;
+            }
+            let session = &fixture.actor.sessions[&key.scope()];
+            let deadline = session.lease_maintenance.identity_recheck_deadline();
+            let lease = if matches!(renewed, Some(Ok(true))) {
+                asked
+            } else {
+                before
+            };
+            assert_eq!(session.last_lease_renewal, lease, "{label}");
+            let bound = lease + OWNER_LEASE - super::OWNER_LEASE_SAFETY_MARGIN;
+            assert!(deadline.is_some_and(|end| end < bound), "{label}");
+            assert!(session.lease_maintenance.blocks_admission(), "{label}");
+        }
+    }
+}
 
-    for (label, renewed, identity_category) in cases {
-        let mut fixture = owned_session_fixture(label).await;
+/// A renewal went out and its answer was lost with the connection, and so was
+/// the read of the device. When Redis is back, the owner alone is not enough:
+/// a credential that was revoked in between leaves it in place.
+#[tokio::test]
+async fn after_a_lost_renewal_both_the_device_and_the_owner_must_be_confirmed() {
+    for revoked in [false, true] {
+        let mut fixture = owned_session_fixture("lost-both").await;
         let key = fixture.key.clone();
         eligible_identity_round(&mut fixture);
+        let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+        let before = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        session.last_lease_renewal = before;
+        if revoked {
+            let credential = session.identity.credential_id;
+            fixture
+                .catalog
+                .revoke_credential(key.tenant_id, key.device_id, credential, Utc::now())
+                .await
+                .expect("revoke the credential");
+        }
+        let lost = authority_failure(
+            MaintenanceAuthorityOperation::RenewOwner,
+            MaintenanceAuthorityCategory::OutcomeUnknown,
+        );
+        let silent = authority_failure(
+            MaintenanceAuthorityOperation::ResolveDevice,
+            MaintenanceAuthorityCategory::RedisIo,
+        );
         fixture
             .actor
-            .finish_maintenance(
-                key.clone(),
-                renewed.map(|renewed| (Instant::now(), renewed)),
-                Err(authority_failure(
-                    MaintenanceAuthorityOperation::ResolveDevice,
-                    identity_category,
-                )),
-            )
+            .finish_maintenance(key.clone(), Some((Instant::now(), Err(lost))), Err(silent))
             .await;
-        assert!(
-            !fixture.actor.sessions.contains_key(&key.scope()),
-            "{label}: authority failure must close the session"
-        );
-        assert_eq!(fixture.actor.maintenance_in_flight, 0);
+        assert_eq!(fixture.actor.sessions.len(), 1);
+        let checked = tokio::time::timeout(Duration::from_secs(2), fixture.actor.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(checked, Command::IdentityRechecked { .. }));
+        fixture.actor.handle(checked).await;
+        if revoked {
+            assert!(fixture.actor.sessions.is_empty());
+            assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
+        } else {
+            let session = &fixture.actor.sessions[&key.scope()];
+            assert!(!session.lease_maintenance.blocks_admission());
+            // The check never lengthens the lease that the relay counts on.
+            assert!(session.last_lease_renewal <= before);
+        }
         assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 0);
+    }
+}
+
+/// The renewal of a session never got a turn. Its lease is over, and so is it;
+/// one whose renewal is under way waits for that answer.
+#[tokio::test]
+async fn a_lease_that_ran_out_in_the_queue_ends_the_session() {
+    for (age, in_flight, kept) in [
+        (OWNER_LEASE - Duration::from_secs(1), false, true),
+        (OWNER_LEASE, false, false),
+        (OWNER_LEASE, true, true),
+    ] {
+        let mut fixture = owned_session_fixture("lease-queued").await;
+        let key = fixture.key.clone();
+        // No renewal gets a turn.
+        fixture.actor.maintenance_in_flight = super::MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT;
+        let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+        session.last_lease_renewal = Instant::now().checked_sub(age).unwrap();
+        if in_flight {
+            let started = super::LeaseEvent::RoundStarted;
+            session.lease_maintenance.on_event(started).unwrap();
+        }
+        fixture.actor.tick().await;
+        assert_eq!(fixture.actor.sessions.len(), usize::from(kept), "{age:?}");
+        if !kept {
+            assert_eq!(last_reason(&fixture), Some(AUTHORITY_UNAVAILABLE));
+        }
+    }
+}
+
+/// A settled device needs no read, so a gap shorter than its lease costs it
+/// nothing: the renewal that could not be sent is tried again in each round.
+#[tokio::test]
+async fn a_settled_session_with_work_outlives_a_renewal_that_could_not_be_sent() {
+    for category in [
+        MaintenanceAuthorityCategory::RedisIo,
+        MaintenanceAuthorityCategory::RedisLoading,
+    ] {
+        let mut fixture = settled_fixture("settled-gap").await;
+        assert!(dispatch_outcome(&mut fixture).await.is_none());
+        let key = fixture.key.clone();
+        let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+        let before = Instant::now().checked_sub(OWNER_LEASE / 2).unwrap();
+        session.last_lease_renewal = before;
+        let started = session
+            .lease_maintenance
+            .on_event(super::LeaseEvent::RoundStarted);
+        started.unwrap();
+        fixture.actor.maintenance_in_flight = 1;
+        let failure = authority_failure(MaintenanceAuthorityOperation::RenewOwner, category);
+        fixture
+            .actor
+            .finish_maintenance_round(key.clone(), Some((Instant::now(), Err(failure))), None)
+            .await;
+        let session = &fixture.actor.sessions[&key.scope()];
+        assert_eq!(session.last_lease_renewal, before);
+        assert!(!session.lease_maintenance.is_in_flight());
+        let renewed = fixture.catalog.renew_calls.load(Ordering::Acquire);
+        handle_round(&mut fixture, |_| false).await;
         assert_eq!(
-            fixture.catalog.release_calls.load(Ordering::Acquire),
-            1,
-            "only the terminal compare-release runs"
+            fixture.catalog.renew_calls.load(Ordering::Acquire),
+            renewed + 1
         );
-        assert!(fixture.actor.rx.try_recv().is_err());
+        assert!(fixture.actor.sessions[&key.scope()].last_lease_renewal > before);
     }
 }
 

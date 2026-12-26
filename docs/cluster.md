@@ -463,8 +463,13 @@ Owner change is a different event: fresh ownership fencing and fresh sessions, w
 
 ### Idle identity confirmation
 
-A timeout on a background `resolve_device` lookup with no owner write
-can set a settled, empty session to `RecheckingIdentity`. Both current
+A background `resolve_device` lookup that gets no answer can set a
+settled, empty session to `RecheckingIdentity`. No answer is a reply that
+comes too late, a connection that is refused or lost, or a Redis that
+still loads its data (`LOADING`); any other failure ends the session
+(M6-C905). The round's lease renewal may have succeeded, may not have been
+sent for one of the same reasons, or may have lost its answer: the owner
+read below then tells which lease it left. Both current
 sockets must be live. No stream, opening request, recovery, scheduled
 rotation, pending writer or owner fence may require service during the
 check. The current credential and the safe part of the confirmed owner
