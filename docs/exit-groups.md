@@ -47,6 +47,37 @@ With 500 lease renewals a second beside the calls, in bursts of 50, the
 renewals' slowest 1% stayed where the bursts and the full machine put it: 16
 to 25 ms before and 16 to 27 ms after, with no order between the two.
 
+## A list kept for a second
+
+The read of a whole group grows with its members. `exit_group_list_ms` in the
+relay's file, up to 1000, lets the relay choose from what it last read of the
+group for this caller. It is 0 by default, which reads the group for each call.
+
+The list decides only which exit to ask about. Before the call goes out, one
+script reads the caller, its grant, that exit's service and its owner afresh,
+as for a call that names the exit. The call goes there only if the caller is
+the same, the grant still allows it, the exit is still in the group and still
+on the same connection. Otherwise the list is thrown away and the group is read
+whole, as without a list. So a withdrawn grant or exit stops the next call,
+with or without a list. What can be a second late is an exit that joins, or
+that connects again: until then it gets no calls from this relay.
+
+From half its time on, one call reads the group again and the others go on
+with the list. A call that finds every exit of the list full or offline reads
+the group too. A relay keeps up to 1,024 lists with 8,192 members in all, by a
+digest of the caller, the group and the service.
+
+Same setup as above, median and where the slowest 1% begins in milliseconds:
+
+| Members | Each call reads the group | With a list | Redis for each call | 36 callers at once |
+| --- | --- | --- | --- | --- |
+| 3 | 5.9, 9.2 | 5.9, 8.4 | 0.74 → 0.65 ms | 1,482 → 1,661 a second |
+| 32 | 8.2, 14.6 | 6.0, 10.7 | 2.00 → 0.76 ms | 563 → 1,362 a second |
+
+A call that names an exit on another relay takes 5.4, 7.8 and 0.63 ms of Redis
+there. With an exit or a relay lost halfway through 6 s at 150 calls a second,
+at most one call failed, with a list and without.
+
 ## Which exit a call goes to
 
 `exit_groups` in the relay's file chooses between two ways. A call that names
@@ -147,11 +178,11 @@ two older ones, failed no call.
 
 ## What is left
 
-- The read of 32 members holds Redis for about 1.3 ms. Redis runs one script
-  at a time, so about 700 such calls a second fill it. A cache inside the
-  script, so that no field is read twice, changed nothing: the time goes into
-  the number of fields and their way into the script. Prefer several smaller
-  groups to one of 32.
+- Without a list, the read of 32 members holds Redis for about 1.3 ms. Redis
+  runs one script at a time, so about 700 such calls a second fill it. A cache
+  inside the script, so that no field is read twice, changed nothing.
+- A list helps callers that call often. One call a second from each caller
+  reads the group every time.
 - With `even`, two of three calls cross to another relay when the members are
   spread over three. A crossing costs one round trip
   between the relays and about 2 ms of processor time.
