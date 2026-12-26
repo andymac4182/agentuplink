@@ -21,7 +21,7 @@ pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
 [--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
-[--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|redis] [--connect-rate 100] \
+[--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|redis|pause:MILLISECONDS] [--connect-rate 100] \
 [--processes 0 (that hold the exits; 0 is this one)] [--shares 1,1,1 (of the exits, for each relay)] \
 [--patience 15 (seconds until a caller leaves)] [--samples FILE] \
 [--peer-network loopback|linked (over scripts/relay-link.c)] [--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
@@ -278,16 +278,18 @@ fn way_back(exits: &[Arc<Exit>], stopped: u64) -> serde_json::Value {
 /// Answered, failed and the median, every five seconds after the stop.
 fn course(samples: &[Sample], from: u64, to: u64) -> Vec<serde_json::Value> {
     (from..to)
-        .step_by(5_000)
+        .step_by(1_000)
         .map(|at| {
-            let span = summary(samples, at, (at + 5_000).min(to), None);
+            let span = summary(samples, at, (at + 1_000).min(to), None);
             let count = |name: &str| span[name].as_u64().unwrap_or(0);
             let answered = count("answered");
             json!([
                 (at - from) / 1_000,
                 answered,
                 count("ended") - answered,
-                span["p50_ms"]
+                span["p50_ms"],
+                span["p95_ms"],
+                span["failed"]
             ])
         })
         .collect()
@@ -542,9 +544,19 @@ pub async fn run() -> Outcome {
     let mut least = up(&all_exits);
     let mut unready_ms = 0;
     let mut stop_ms = None;
+    let paused = match options.stop.strip_prefix("pause:") {
+        Some(ms) => Some(ms.parse::<u64>().map_err(|error| error.to_string())?),
+        None => None,
+    };
     if options.stop != "none" {
         match options.stop.as_str() {
             "redis" => groups[0].kill_redis(),
+            // Held up, as by a full machine or a snapshot, and then goes on.
+            _ if paused.is_some() => {
+                groups[0].signal_relay(0, "STOP")?;
+                sleep(Duration::from_millis(paused.unwrap_or(0))).await;
+                groups[0].signal_relay(0, "CONT")?;
+            }
             how => {
                 if how == "term" {
                     // As a deploy does: out of the load balancer first.
@@ -554,7 +566,7 @@ pub async fn run() -> Outcome {
                     }
                     sleep(Duration::from_secs(1)).await;
                 }
-                groups[0].signal_relay(0, how == "kill")?;
+                groups[0].signal_relay(0, if how == "kill" { "KILL" } else { "TERM" })?;
                 if how == "kill" {
                     // What a health check needs to notice.
                     let targets = all_targets[0].clone();
@@ -569,7 +581,7 @@ pub async fn run() -> Outcome {
             }
         }
         let end = now() + 1_000 * options.seconds;
-        let expected = options.relays - usize::from(options.stop != "redis");
+        let expected = options.relays - usize::from(options.stop != "redis" && paused.is_none());
         let mut last = now();
         while now() < end {
             if unnoticed.as_mut().is_some_and(|it| it.try_recv().is_ok()) {
@@ -653,7 +665,7 @@ pub async fn run() -> Outcome {
         "after_in_the_first_group": summary(&samples, stopped, ended, Some(0)),
         "after_in_the_others": summary(&samples, stopped, ended, Some(1)),
         "last_10_seconds": summary(&samples, ended.saturating_sub(10_000), ended, None),
-        "every_5_seconds_answered_failed_p50": course(&samples, stopped, ended),
+        "every_second_answered_failed_p50_p95_why": course(&samples, stopped, ended),
         "most_waiting_at_once": waiting.most.load(Relaxed),
         "stop": options.stop, "process_ended_after_ms": stop_ms,
         "exits_up_at_the_least": least, "exits_up_at_the_end": online,

@@ -13,9 +13,10 @@
 //!
 //! Silence has two steps, because a peer can also be merely held up.  After
 //! [`PeerSilence::notice`] requests that still wait for their response head
-//! fail with [`PeerTransportError::Silent`].  Only after
-//! [`PeerSilence::close`] is the connection closed, with everything on it.
-//! Anything that arrives in between ends the silence.
+//! fail with [`PeerTransportError::Silent`].  Only when the peer was asked
+//! again after [`PeerSilence::close`], and did not answer that either, is the
+//! connection closed, with everything on it.  Anything that arrives in between
+//! ends the silence, so a shorter interruption costs no connection.
 //!
 //! A lost request is never sent again by this side, so nothing runs twice.
 //!
@@ -34,7 +35,7 @@ use tokio::{
 pub(crate) const STEP: Duration = Duration::from_millis(250);
 
 /// The round trips that silence lasts at the least, for a distant peer.
-const ROUND_TRIPS: u32 = 4;
+pub(crate) const ROUND_TRIPS: u32 = 4;
 
 /// When a peer that acknowledges nothing is given up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,7 +43,10 @@ pub struct PeerSilence {
     /// How long nothing arrives before requests that wait for a response
     /// head fail.
     pub notice: Duration,
-    /// How long nothing arrives before the connection is closed.
+    /// How long a peer may be held up or cut off and still keep its
+    /// connection.  The first question after that is the last one.  A peer
+    /// that does not answer is asked again at least once in every
+    /// [`Self::notice`], so the end comes about two seconds after this.
     pub close: Duration,
     /// The longest a new connection may take instead of the ordinary
     /// handshake timeout.
@@ -53,9 +57,6 @@ impl Default for PeerSilence {
     fn default() -> Self {
         Self {
             notice: Duration::from_secs(1),
-            // QUIC sends an unacknowledged packet again after about 26, 78,
-            // 182, 390, 806, 1,638 and 3,302 ms to a near peer, so one that
-            // was held up for three seconds is still asked in time.
             close: Duration::from_secs(4),
             connect: Duration::from_secs(3),
         }
@@ -75,7 +76,8 @@ pub(crate) enum Heard {
     Answering,
     /// Nothing arrived for [`PeerSilence::notice`].
     Silent,
-    /// Nothing arrived for [`PeerSilence::close`].
+    /// Nothing arrived for [`PeerSilence::close`], and no answer to a question
+    /// after that.
     Gone,
 }
 
@@ -85,6 +87,8 @@ pub(crate) struct Unanswered {
     received: u64,
     asked: u64,
     steps: u32,
+    /// Everything asked by the last look, and the first look that saw it.
+    asked_again: (u64, u32),
 }
 
 impl Unanswered {
@@ -101,6 +105,7 @@ impl Unanswered {
                 received,
                 asked,
                 steps: 0,
+                asked_again: (asked, 0),
             };
             return Heard::Answering;
         }
@@ -110,9 +115,15 @@ impl Unanswered {
         // The look that first finds a question counts as none: it may have
         // been sent just now.
         let waited = STEP * self.steps;
+        if asked != self.asked_again.0 {
+            self.asked_again = (asked, self.steps);
+        }
+        // It was asked at most a step before the look that saw it.
+        let last_asked = STEP * self.asked_again.1.saturating_sub(1);
+        let answer_due = STEP * (self.steps - self.asked_again.1);
         self.steps = self.steps.saturating_add(1);
         let distance = rtt * ROUND_TRIPS;
-        if waited >= limits.close.max(distance * 3) {
+        if last_asked >= limits.close.max(distance * 3) && answer_due >= distance.max(STEP * 2) {
             Heard::Gone
         } else if waited >= limits.notice.max(distance) {
             Heard::Silent
@@ -203,6 +214,7 @@ mod tests {
 
     const NEAR: Duration = Duration::from_millis(1);
 
+    /// What the look `steps` after the first one tells.
     fn after(unanswered: &mut Unanswered, steps: u32, rtt: Duration) -> Heard {
         let (received, asked) = (unanswered.received, unanswered.asked + 1);
         let mut heard = Heard::Answering;
@@ -212,6 +224,25 @@ mod tests {
         heard
     }
 
+    /// When a peer that never answers is given up, if QUIC asks for the first
+    /// time again after `first`, and twice as long after that each time.
+    fn given_up(first: Duration, rtt: Duration) -> Duration {
+        let mut unanswered = heard_once();
+        let (mut asked, mut next, mut wait) = (2, first, first);
+        for step in 0.. {
+            while next <= STEP * step {
+                asked += 1;
+                wait *= 2;
+                next += wait;
+            }
+            let heard = unanswered.look(1, asked, rtt, &PeerSilence::default());
+            if heard == Heard::Gone {
+                return STEP * step;
+            }
+        }
+        unreachable!("it is given up at some time")
+    }
+
     fn heard_once() -> Unanswered {
         let mut unanswered = Unanswered::default();
         unanswered.look(1, 1, NEAR, &PeerSilence::default());
@@ -219,11 +250,27 @@ mod tests {
     }
 
     #[test]
-    fn a_question_without_an_answer_is_silence_after_a_second_and_the_end_after_four() {
+    fn a_question_without_an_answer_is_silence_after_a_second() {
         assert_eq!(after(&mut heard_once(), 3, NEAR), Heard::Answering);
         assert_eq!(after(&mut heard_once(), 4, NEAR), Heard::Silent);
-        assert_eq!(after(&mut heard_once(), 15, NEAR), Heard::Silent);
-        assert_eq!(after(&mut heard_once(), 16, NEAR), Heard::Gone);
+        // It was not asked again, so it had no chance to answer.
+        assert_eq!(after(&mut heard_once(), 100, NEAR), Heard::Silent);
+    }
+
+    #[test]
+    fn the_end_comes_with_the_first_question_after_four_seconds() {
+        let close = PeerSilence::default().close;
+        for first in 26..400 {
+            let first = Duration::from_millis(first);
+            let given_up = given_up(first, NEAR);
+            // What was asked before `close` may have been lost on the way.
+            let mut last = first;
+            while last < close {
+                last = last * 2 + first;
+            }
+            assert!(given_up >= last + STEP, "{first:?}: {given_up:?}");
+            assert!(given_up <= close * 2 + STEP * 4, "{first:?}: {given_up:?}");
+        }
     }
 
     #[test]
@@ -249,8 +296,8 @@ mod tests {
         let far = Duration::from_millis(500);
         assert_eq!(after(&mut heard_once(), 7, far), Heard::Answering);
         assert_eq!(after(&mut heard_once(), 8, far), Heard::Silent);
-        assert_eq!(after(&mut heard_once(), 23, far), Heard::Silent);
-        assert_eq!(after(&mut heard_once(), 24, far), Heard::Gone);
+        // Twelve of them, and four more for the last answer.
+        assert!(given_up(Duration::from_millis(600), far) >= Duration::from_secs(8));
     }
 
     #[test]

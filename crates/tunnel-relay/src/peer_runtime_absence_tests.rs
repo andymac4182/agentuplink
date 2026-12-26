@@ -381,7 +381,11 @@ const OPEN_PUBLISHER: &str = "e1-14-open-publisher";
 
 /// A verified binding for the fixture's destination relay, from a signed
 /// membership record generated for this test.
-fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
+pub(super) fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
+    binding(DESTINATION_NODE, DESTINATION_BOOT, target)
+}
+
+pub(super) fn binding(node: &str, boot: &str, target: &PeerRouteTarget) -> VerifiedPeerBinding {
     let address: SocketAddr = target.peer_endpoint().parse().expect("endpoint");
     let endpoint_policy =
         PrivateEndpointPolicy::allowlisted(["127.0.0.1"], [target.server_name()], [address.port()])
@@ -400,7 +404,7 @@ fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
         deployment_incarnation: TEST_OPEN_INCARNATION.to_owned(),
         checkpoint_version: 1,
         nonce: "e1-14-open-nonce".to_owned(),
-        minimum_versions: BTreeMap::from([(DESTINATION_NODE.to_owned(), 1)]),
+        minimum_versions: BTreeMap::from([(node.to_owned(), 1)]),
         issued_at: now - chrono::Duration::seconds(1),
         not_before: now - chrono::Duration::seconds(1),
         expires_at: now + window,
@@ -416,7 +420,7 @@ fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
         schema_version: MEMBERSHIP_SCHEMA_VERSION,
         deployment_id: OPEN_DEPLOYMENT.to_owned(),
         deployment_incarnation: TEST_OPEN_INCARNATION.to_owned(),
-        node_id: DESTINATION_NODE.to_owned(),
+        node_id: node.to_owned(),
         record_version: 1,
         roles: vec![RELAY_PEER_ROLE.to_owned()],
         peer_endpoint: target.peer_endpoint().to_owned(),
@@ -436,13 +440,13 @@ fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
     verifier
         .verify_membership(&signed, now)
         .expect("record verification")
-        .bind_peer(DESTINATION_NODE, DESTINATION_BOOT, &spki, now)
+        .bind_peer(node, boot, &spki, now)
         .expect("peer binding")
 }
 
 const TEST_OPEN_INCARNATION: &str = "e1-14-open-incarnation";
 
-fn open_owner_token() -> OwnerToken {
+pub(super) fn open_owner_token() -> OwnerToken {
     OwnerToken {
         deployment_incarnation: TEST_OPEN_INCARNATION.to_owned(),
         tenant_id: Uuid::from_u128(0xe114_0000_0000_0000_0000_0000_0000_0001),

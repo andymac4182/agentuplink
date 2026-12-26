@@ -304,8 +304,9 @@ impl PeerTcpListener {
     }
 
     pub(super) async fn accept(&self) -> std::io::Result<Incoming> {
-        let (stream, _) = self.listener.accept().await?;
+        let (stream, peer) = self.listener.accept().await?;
         Ok(Incoming {
+            peer: peer.ip(),
             stream,
             accepts: self.accepts.clone(),
             outer: self.outer.clone(),
@@ -316,6 +317,7 @@ impl PeerTcpListener {
 
 /// A TCP connection that has not proved anything yet.
 pub(super) struct Incoming {
+    pub(super) peer: std::net::IpAddr,
     stream: TcpStream,
     accepts: Arc<[PeerCarrier]>,
     outer: TlsAcceptor,
@@ -342,6 +344,7 @@ impl Incoming {
             accepts,
             outer,
             inner,
+            peer: _,
         } = self;
         tune(&stream, limits);
         let mut first = [0_u8; 1];
@@ -971,8 +974,10 @@ async fn peer_vanished(
     let mut unanswered = Unanswered::default();
     let mut steps = tokio::time::interval(peer_silence::STEP);
     steps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Every step that a question has waited counts as asking once more.
-    let mut asked = 0;
+    // One question is out at a time, and TCP sends it again by itself. When it
+    // has waited for as long as a peer may be held up, that counts as asking
+    // once more, for the last time.
+    let (mut asked, mut held) = (0, 0_u32);
     // The shortest way there and back, because one that was held up once would
     // otherwise be waited for that long again.
     let (mut asked_at, mut trip) = (Instant::now(), None);
@@ -985,8 +990,15 @@ async fn peer_vanished(
         let writes = heard.writes.load(Ordering::Relaxed);
         let waited = questions.waiting;
         if questions.waits() {
-            asked += 1;
+            held += 1;
+            let far = trip.unwrap_or_default() * peer_silence::ROUND_TRIPS * 3;
+            let last = silence.close.max(far) + peer_silence::STEP * 2;
+            let waited = peer_silence::STEP * held;
+            if held == 1 || (waited >= last && waited < last + peer_silence::STEP) {
+                asked += 1;
+            }
         } else {
+            held = 0;
             if waited {
                 let took = asked_at.elapsed().saturating_sub(peer_silence::STEP);
                 trip = Some(trip.map_or(took, |trip: Duration| trip.min(took)));
@@ -1153,7 +1165,15 @@ where
     let link = TcpLink::new();
     let _ended = link.ended.clone().drop_guard();
     let shared = super::PeerLink::Tcp(link.clone());
-    let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &shared, cancel.clone(), None);
+    let pin_watcher = spawn_pin_watcher(
+        &identity,
+        pin_provider,
+        &shared,
+        cancel.clone(),
+        None,
+        None,
+        watch::Sender::new(false),
+    );
     let stream_permits = Arc::new(tokio::sync::Semaphore::new(
         limits.max_streams_per_connection,
     ));
@@ -1173,7 +1193,9 @@ where
         heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
-        None,
+        limits
+            .silence
+            .map(|silence| (silence, watch::Sender::new(false))),
     );
     tokio::pin!(vanished);
     let connection_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));

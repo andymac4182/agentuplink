@@ -633,12 +633,7 @@ impl StreamBudget {
             });
         }
         let connection = Arc::clone(&self.inner.connection);
-        acquire(
-            &connection.bytes,
-            CONNECTION_BYTE_BUDGET,
-            bytes,
-            ResourceLimit::ConnectionBytes,
-        )?;
+        connection.take_bytes(bytes)?;
         let control_bytes = if kind.is_some_and(PeerRecordKind::is_control) {
             if let Err(error) = acquire(
                 &connection.control_bytes,
@@ -646,7 +641,7 @@ impl StreamBudget {
                 bytes,
                 ResourceLimit::ControlBytes,
             ) {
-                connection.bytes.fetch_sub(bytes, Ordering::AcqRel);
+                connection.give_bytes(bytes);
                 return Err(error);
             }
             bytes
@@ -659,7 +654,7 @@ impl StreamBudget {
             bytes,
             ResourceLimit::StreamBytes,
         ) {
-            connection.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            connection.give_bytes(bytes);
             if control_bytes != 0 {
                 connection
                     .control_bytes
@@ -911,8 +906,7 @@ impl Drop for CopyReservation {
         self.connection
             .as_ref()
             .expect("nonzero copy has connection")
-            .bytes
-            .fetch_sub(self.bytes, Ordering::AcqRel);
+            .give_bytes(self.bytes);
         if self.control_bytes != 0 {
             self.connection
                 .as_ref()
@@ -2310,6 +2304,70 @@ mod tests {
         held.pop();
         let last = streams[3].reserve(kind, MAX_DEVICE_DATA_BODY).unwrap();
         drop((held, last));
+        assert_eq!(total.held(), 0);
+    }
+
+    /// A copy counts for the total as long as it is kept, also after the
+    /// record it was made of is gone, and one that is refused leaves nothing.
+    #[test]
+    fn a_copy_counts_for_the_total_of_all_connections() {
+        for (kind, body) in [
+            (PeerRecordKind::ConsumerChunk, vec![7; 1_000]),
+            (PeerRecordKind::CompleteControlText, vec![b'a'; 1_000]),
+        ] {
+            let size = PREFIX_LEN + body.len();
+            let total = TotalBytes::new(3 * size);
+            let budgets = [&total, &total].map(ConnectionBudget::within);
+            let streams = budgets.each_ref().map(|it| it.open_stream().unwrap());
+            let record = streams[0].record_from_slice(kind, &body).unwrap();
+            let copy = record.encode_charged(&streams[0]).unwrap();
+            assert_eq!(total.held(), 2 * size);
+            drop(record);
+            assert_eq!(total.held(), size);
+
+            // Another connection's record and copy fill it.
+            let other = streams[1].record_from_slice(kind, &body).unwrap();
+            let _other_copy = other.encode_charged(&streams[1]).unwrap();
+            let before = [budgets[0].usage(), budgets[1].usage()];
+            for stream in &streams {
+                assert!(matches!(
+                    other.encode_charged(stream),
+                    Err(ResourceError::Exhausted {
+                        limit: ResourceLimit::TotalBytes,
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(before, [budgets[0].usage(), budgets[1].usage()]);
+            assert_eq!(total.held(), 3 * size);
+            drop(copy);
+            other.encode_charged(&streams[1]).unwrap();
+            assert_eq!(total.held(), 2 * size);
+        }
+    }
+
+    /// A copy that its stream has no room for is given back to the connection
+    /// and to the total.
+    #[test]
+    fn a_copy_refused_by_its_stream_is_charged_nowhere() {
+        let total = TotalBytes::new(CONNECTION_BYTE_BUDGET);
+        let budget = ConnectionBudget::within(&total);
+        let stream = budget.open_stream().unwrap();
+        let kind = PeerRecordKind::ConsumerChunk;
+        let held: Vec<_> = (0..3)
+            .map(|_| stream.reserve(kind, MAX_CONSUMER_CHUNK_BODY).unwrap())
+            .collect();
+        let before = budget.usage();
+        assert!(matches!(
+            stream.charge_copy(STREAM_BYTE_BUDGET / 2),
+            Err(ResourceError::Exhausted {
+                limit: ResourceLimit::StreamBytes,
+                ..
+            })
+        ));
+        assert_eq!(budget.usage(), before);
+        assert_eq!(total.held(), before.bytes);
+        drop(held);
         assert_eq!(total.held(), 0);
     }
 

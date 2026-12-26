@@ -310,6 +310,75 @@ async fn a_customer_moves_whole_to_another_shard_and_keeps_every_name_and_key() 
     second.stop().await;
 }
 
+/// Everybody goes on while their tenant moves.  Whoever got a new token from
+/// one shard can use it at the other, and no moment has both serve.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_move_under_load_loses_nothing_that_was_answered() {
+    const PEOPLE: usize = 12;
+    let (first, second, front) = sharing("").await;
+    first.add_file("home", &passkeys::file("home")).await;
+    let (before, after) = (first.tenant("home"), second.tenant("home"));
+    let there = second.origin().port();
+    let mut phone = Phone::invited(&before, "home", "andy").await;
+    let mut tokens = Vec::new();
+    for _ in 0..PEOPLE {
+        let signed_in = phone.signs_in(&before, WEB).await;
+        tokens.push(text(&signed_in, "refresh_token"));
+    }
+
+    let moved = watch::Sender::new(false);
+    let person = |mut token: String| {
+        let (before, after, front, moved) = (&before, &after, &front, moved.subscribe());
+        async move {
+            let (mut renewed, mut away, mut here_again) = (0, 0, 0);
+            while here_again < 5 {
+                let is_there = *front.customer_is_at.borrow() == there;
+                let at = if is_there { after } else { before };
+                let answer = at.refresh(WEB.0, &token).await;
+                match answer.status {
+                    StatusCode::OK => {
+                        token = text(&answer.ok(), "refresh_token");
+                        renewed += 1;
+                        here_again += usize::from(is_there && *moved.borrow());
+                    }
+                    StatusCode::SERVICE_UNAVAILABLE => away += 1,
+                    other => panic!("signed out after {renewed} ({is_there}): {other} {answer:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            (renewed, away)
+        }
+    };
+    let people = futures_util::future::join_all(tokens.into_iter().map(person));
+    let moves = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let away = Instant::now();
+        first.operator.suspend("home").await.expect("suspend");
+        let file = first.operator.export("home").await.expect("export");
+        second.operator.import(&file).await.expect("import");
+        front.customer_is_at.send_replace(there);
+        second.operator.resume("home").await.expect("resume");
+        second.until_status("home", StatusCode::OK).await;
+        assert_eq!(
+            before.get("/").await.status,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        moved.send_replace(true);
+        away.elapsed()
+    };
+    let (people, away) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(people, moves)
+    })
+    .await
+    .expect("everybody is back");
+    let renewed: usize = people.iter().map(|it| it.0).sum();
+    let refused: usize = people.iter().map(|it| it.1).sum();
+    eprintln!("away for {away:?}: {renewed} renewed, {refused} told to wait");
+    first.stop().await;
+    second.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_move_that_fails_is_taken_back() {
