@@ -4496,7 +4496,6 @@ dependencies = [
  "rustls-webpki",
  "sha2",
  "thiserror 2.0.21",
- "tokio",
  "x509-parser",
 ]
 
@@ -4522,6 +4521,7 @@ dependencies = [
  "tokio-util",
  "tunnel-identity",
  "tunnel-protocol",
+ "tunnel-rush",
 ]
 
 [[package]]
@@ -4629,6 +4629,7 @@ dependencies = [
  "tunnel-http-bridge",
  "tunnel-http-forward",
  "tunnel-identity",
+ "tunnel-rush",
  "url",
  "uuid",
  "webauthn-rs",
@@ -4701,6 +4702,13 @@ dependencies = [
  "winapi-util",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "tunnel-rush"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -4820,6 +4828,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tunnel-identity",
+ "tunnel-rush",
 ]
 
 [[package]]
