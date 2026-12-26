@@ -32,6 +32,8 @@ export class FakeProvider {
   running = Infinity;
   pageSize = 2;
   description: Partial<DriverDescription> = {};
+  /** Holds up the calls of drivers with this key. */
+  slow?: { key: string; until: Promise<void> };
   #made = 0;
 
   fail(call: Call, code: DriverErrorCode, { isDone = false, times = 1 } = {}): void {
@@ -70,11 +72,11 @@ export class FakeProvider {
 
 export class FakeDriver implements MachineDriver {
   readonly #provider: FakeProvider;
-  readonly #isKeyGood: boolean;
+  readonly #key: string;
 
   constructor(provider: FakeProvider, key = 'good') {
     this.#provider = provider;
-    this.#isKeyGood = key.startsWith('good');
+    this.#key = key;
   }
 
   describe(): DriverDescription {
@@ -182,7 +184,10 @@ export class FakeDriver implements MachineDriver {
 
   async #call<T>(name: Call, work: () => T): Promise<T> {
     this.#provider.calls.push(name);
-    if (!this.#isKeyGood) {
+    if (this.#provider.slow?.key === this.#key) {
+      await this.#provider.slow.until;
+    }
+    if (!this.#key.startsWith('good')) {
       throw new DriverError('unauthorized', 'the key is refused');
     }
     const fault = this.#provider.faults.get(name)?.shift();

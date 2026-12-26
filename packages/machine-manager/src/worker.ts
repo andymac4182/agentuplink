@@ -18,6 +18,7 @@ export class Worker {
   readonly #stop = new AbortController();
   #done: Promise<unknown> = Promise.resolve();
   #ledAt = 0;
+  readonly #begun = new Set<Promise<void>>();
 
   constructor(manager: Manager, store: Pick<RedisStore, 'lead' | 'stopLeading'>, log: Log = () => {}) {
     this.#manager = manager;
@@ -33,8 +34,8 @@ export class Worker {
           this.#ledAt = before;
         }
       }, true),
-      this.#every(TICK_MS, () => this.#manager.tick()),
-      this.#every(SWEEP_MS, () => this.#manager.sweep()),
+      this.#every(TICK_MS, async () => this.#begin(this.#manager.tick())),
+      this.#every(SWEEP_MS, async () => this.#begin(this.#manager.sweep())),
     ]);
   }
 
@@ -46,7 +47,18 @@ export class Worker {
   async stop(): Promise<void> {
     this.#stop.abort();
     await this.#done;
+    await Promise.all(this.#begun);
     await this.#store.stopLeading(this.#who).catch(() => {});
+  }
+
+  /** Nobody waits for it: one customer's provider may be slow. */
+  #begin(work: Promise<void>): void {
+    const begun = work.catch((error: unknown) => this.#failed(error)).finally(() => this.#begun.delete(begun));
+    this.#begun.add(begun);
+  }
+
+  #failed(error: unknown): void {
+    this.#log('worker_failed', { error: error instanceof Error ? error.name : 'unknown' });
   }
 
   async #every(milliseconds: number, work: () => Promise<void>, always = false): Promise<void> {
@@ -57,7 +69,7 @@ export class Worker {
           await work();
         }
       } catch (error) {
-        this.#log('worker_failed', { error: error instanceof Error ? error.name : 'unknown' });
+        this.#failed(error);
       }
       await sleep(milliseconds, undefined, { signal }).catch(() => {});
     }
