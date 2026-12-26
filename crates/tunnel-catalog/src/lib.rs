@@ -37,15 +37,15 @@ pub use redis::{
 pub use types::{
     AttachmentPurpose, AttachmentTicket, AttachmentTicketBinding, AttachmentTicketConsumeRequest,
     AttachmentTicketIssueRequest, AttachmentTicketLocator, AuthenticatedConsumer, CatalogFixture,
-    ConsumedAttachmentTicket, CredentialId, CredentialRecord, DeviceChallengeSnapshot, DeviceId,
-    DeviceIdentity, DeviceKeyReplacement, DeviceListFilter, DeviceService, DeviceSummary,
-    FixtureDevice, GrantConstraints, GrantRevision, GrantSnapshot, GrantSpec,
-    MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_NODE_FENCE_TTL, MAX_RELAY_BEACON_TTL,
-    MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_NODE_FENCE_TTL,
-    MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState, OwnerClaim,
-    OwnerClaimRequest, OwnerToken, PermissionSet, PrincipalIdentity, RelayBeacon, RelayPresence,
-    ServiceCandidates, ServiceId, ServiceOwnerQuery, ServiceQuery, ServiceRead, ServiceRecord,
-    ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
+    ConsumedAttachmentTicket, CredentialId, CredentialRecord, DeviceChallengeSnapshot,
+    DeviceChangeMark, DeviceChanges, DeviceId, DeviceIdentity, DeviceKeyReplacement,
+    DeviceListFilter, DeviceService, DeviceSummary, FixtureDevice, GrantConstraints, GrantRevision,
+    GrantSnapshot, GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_NODE_FENCE_TTL,
+    MAX_RELAY_BEACON_TTL, MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS,
+    MIN_NODE_FENCE_TTL, MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState,
+    OwnerClaim, OwnerClaimRequest, OwnerToken, PermissionSet, PrincipalIdentity, RelayBeacon,
+    RelayPresence, ServiceCandidates, ServiceId, ServiceOwnerQuery, ServiceQuery, ServiceRead,
+    ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
 };
 
 use async_trait::async_trait;
@@ -385,6 +385,20 @@ pub trait Catalog: Send + Sync {
     /// has no external authority and is always available.
     async fn check_authority(&self) -> Result<(), CatalogError> {
         Ok(())
+    }
+
+    /// The devices whose record or credential changed after an earlier answer,
+    /// in one small read (M6-C900).  Whatever else changed is not in it, and
+    /// neither is a credential that ran out: its reader knows when.
+    ///
+    /// `None` is a catalog that cannot tell, and whose reader has to read each
+    /// device again.
+    async fn device_changes(
+        &self,
+        after: Option<&DeviceChangeMark>,
+    ) -> Result<Option<DeviceChanges>, CatalogError> {
+        let _ = after;
+        Ok(None)
     }
 
     /// The authority's own wall clock, read now (task row M7-C175).  The

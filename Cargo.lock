@@ -682,6 +682,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2808,6 +2823,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "redis-twin"
+version = "0.1.0"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "crossbeam-queue",
+ "tokio",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4398,6 +4423,7 @@ dependencies = [
  "tunnel-masque",
  "tunnel-mcp-export",
  "tunnel-protocol",
+ "tunnel-sealed",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4661,6 +4687,7 @@ dependencies = [
  "tunnel-mcp",
  "tunnel-protocol",
  "tunnel-public",
+ "tunnel-sealed",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4668,6 +4695,33 @@ dependencies = [
  "winapi-util",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "tunnel-sealed"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tunnel-connector",
+ "uuid",
+ "zeroize",
+ "zstd",
 ]
 
 [[package]]

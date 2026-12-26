@@ -809,3 +809,53 @@ async fn a_relay_that_is_asked_about_for_too_long_is_sent_nothing() {
     refused_after("peer-exit-wait-late-0", wait, 0, late).await;
     refused_after("peer-exit-wait-late-1", wait, 1, late).await;
 }
+
+/// The exit of a call moves, and the answer about its next relay takes longer
+/// than the two seconds that the call has for that.  Nothing is sent there.
+#[tokio::test]
+async fn a_call_whose_exit_moves_is_not_opened_too_late() {
+    let mut ingress =
+        ProxyIngress::with_slots("peer-move-late", Duration::from_secs(5), PERMITS / 2).await;
+    ingress.slots.clear();
+    let exit = Uuid::new_v4();
+    let mut connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+    let known = ingress.call(exit).await;
+    arrive_once(&mut connected, vec![known]).await;
+    ingress.disconnect(connected, exit).await;
+
+    let late = Duration::from_millis(2_500);
+    let (asked, mut names) = tokio::sync::mpsc::unbounded_channel();
+    let mut request = axum::http::Request::post("/peer-exit-wait")
+        .body(axum::body::Body::empty())
+        .expect("a request");
+    request
+        .extensions_mut()
+        .insert(tunnel_http_bridge::Addressed {
+            device_id: exit.to_string(),
+            service_id: proxy_service_id().to_string(),
+            bearer: ingress.relays.token.as_str().into(),
+            ended: tokio_util::sync::CancellationToken::new(),
+            held: None,
+            relays: Some(Arc::new(Told {
+                takes: 0.into(),
+                last: (late, true),
+                asked,
+            })),
+        });
+    // The relay knows that the exit left, so the first try finds no owner and
+    // asks about none.
+    let started = Instant::now();
+    let call = tokio::spawn(tower::ServiceExt::oneshot(ingress.router.clone(), request));
+    ingress.until_moving(exit, 1).await;
+    let mut connected = ingress.reconnect(exit).await;
+    let response = call.await.expect("a call").expect("an answer");
+    let took = started.elapsed();
+    assert!(took < late, "{took:?}");
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), 4096).await;
+    let body = serde_json::from_slice(&body.expect("a body")).expect("JSON");
+    assert_refused(&(status, body), 503, "PEER_UNAVAILABLE", "");
+    assert!(connected.open_within(late).await.is_none(), "no late OPEN");
+    assert_eq!(std::iter::from_fn(|| names.try_recv().ok()).count(), 1);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
