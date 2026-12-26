@@ -15,6 +15,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use crate::private::{private_head, private_path};
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use hyper::body::{Body, Frame, SizeHint};
@@ -47,36 +48,6 @@ fn decoder() -> io::Result<Decoder<'static>> {
     let mut decoder = Decoder::new()?;
     decoder.set_parameter(DParameter::WindowLogMax(MAX_WINDOW_LOG))?;
     Ok(decoder)
-}
-
-/// Whether what an address answers, or gets, can sign someone in.  The size of
-/// a packed body says a little about what is in it, and there that is too
-/// much.
-fn signs_in(path: &str) -> bool {
-    path.split(['/', '.', '-', '_']).any(|part| {
-        [
-            "auth",
-            "oauth",
-            "oauth2",
-            "token",
-            "tokens",
-            "login",
-            "signin",
-            "session",
-            "sessions",
-            "key",
-            "keys",
-            "jwks",
-            "secret",
-            "secrets",
-            "credential",
-            "credentials",
-            "password",
-            "pair",
-            "pairing",
-        ]
-        .contains(&part.to_ascii_lowercase().as_str())
-    })
 }
 
 /// Types that are packed already.
@@ -112,17 +83,11 @@ fn length(headers: &HeaderMap) -> Option<u64> {
 
 /// Whether a body with these headers, to or from `path`, is better packed.
 fn is_worth_it(path: &str, headers: &HeaderMap) -> bool {
-    let no_store = headers
-        .get_all(header::CACHE_CONTROL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(|value| value.to_ascii_lowercase().contains("no-store"));
     length(headers).is_none_or(|length| length >= SHORTEST)
         && !headers.contains_key(header::CONTENT_ENCODING)
-        && !headers.contains_key(header::SET_COOKIE)
-        && !no_store
+        && !private_head(headers)
         && !is_packed_type(headers)
-        && !signs_in(path)
+        && !private_path(path)
 }
 
 /// Whether to pack an answer to a request for `path`.
@@ -496,9 +461,8 @@ mod tests {
             "/api/auth/session",
             "/api/auth/websocket-ticket",
             "/login",
-            "/.well-known/jwks.json",
             "/v1/api-keys",
-            "/Pairing/start",
+            "/%61uth/x",
         ] {
             assert!(!packs(path, &[]), "{path}");
         }

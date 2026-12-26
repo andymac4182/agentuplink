@@ -113,8 +113,8 @@ unpack, so an older app or machine gets plain bodies.
 - That a body is packed, and its real length, are encrypted too. The service and the app's windows see neither.
 - Whoever unpacks holds at most a window of 1 MiB and a piece of 64 KiB, however much a body grows.
 - Left as they are: bodies under 512 bytes or with a `Content-Encoding`, images and archives, answers that set a
-  cookie or say `no-store`, and addresses about signing in, tokens or keys. Sizes still show, and say a little
-  more about a packed body.
+  cookie or say `no-store`, and addresses about signing in, tokens or keys, by the same rule as for what the
+  relay packs itself. Sizes still show, and say a little more about a packed body.
 - WebSockets keep the compression that an app and its service agree on. T3 Code has one, and it works as before
   in here. zstd made a chat of 4,000 messages 9% smaller than that at best, which is not worth a second kind.
 

@@ -85,15 +85,14 @@ async fn open(
 }
 
 /// What the service got.
-async fn seen(app: &mut Connection, body: &str) -> Result<Value, hyper::Error> {
+async fn seen(app: &mut Connection, body: &str) -> std::io::Result<Value> {
     let body = Full::new(Bytes::from(body.to_owned()))
         .map_err(|never| match never {})
         .boxed();
     let request = Request::post(format!("https://{}/seen?a=b", address()))
         .body(body)
         .expect("request");
-    app.http.ready().await?;
-    let answer = app.http.send_request(request).await?;
+    let answer = app.send(request).await?;
     assert_eq!(answer.status(), StatusCode::OK);
     let body = answer.into_body().collect().await?.to_bytes();
     Ok(serde_json::from_slice(&body).expect("JSON"))

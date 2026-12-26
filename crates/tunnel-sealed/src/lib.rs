@@ -21,6 +21,7 @@ pub mod link;
 mod machine;
 mod packed;
 mod pass_on;
+mod private;
 mod room;
 mod store;
 
