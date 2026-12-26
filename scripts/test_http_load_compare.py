@@ -25,13 +25,13 @@ def report(algorithm, pair, profile_order, *, candidate_better=False, started=No
         is_upload = profile == "upload"
         base_count = 100 if is_upload else 80
         count = base_count + pair * (2 if is_upload else 1)
-        if algorithm == "blake3" and candidate_better:
+        if algorithm == "xxh3" and candidate_better:
             count += 10
         cpu_percent = 10.0 if is_upload else 8.0
-        if algorithm == "blake3" and candidate_better:
+        if algorithm == "xxh3" and candidate_better:
             cpu_percent -= 1.0
         p95 = 40.0 if is_upload else 25.0
-        if algorithm == "blake3" and candidate_better:
+        if algorithm == "xxh3" and candidate_better:
             p95 -= 2.0
         exits = {"a": count // 2, "b": count - count // 2, "l": 0}
         plans.append(
@@ -105,20 +105,20 @@ def make_tree():
     root = Path(temporary.name)
     (root / "builds.json").write_text(json.dumps({
         "sha256": {"tunnel-relay": "5" * 64, "tunnel-exit-node": "6" * 64},
-        "blake3": {"tunnel-relay": "b" * 64, "tunnel-exit-node": "c" * 64},
+        "xxh3": {"tunnel-relay": "b" * 64, "tunnel-exit-node": "c" * 64},
     }))
     for pair in range(1, 9):
         order = ("download", "upload") if pair in (3, 4, 7, 8) else ("upload", "download")
         first = f"2026-12-18T00:{pair * 2:02d}:01+00:00"
         second = f"2026-12-18T00:{pair * 2 + 1:02d}:01+00:00"
         if pair % 2:
-            times = {"sha256": first, "blake3": second}
+            times = {"sha256": first, "xxh3": second}
         else:
-            times = {"blake3": first, "sha256": second}
-        for algorithm in ("sha256", "blake3"):
+            times = {"xxh3": first, "sha256": second}
+        for algorithm in ("sha256", "xxh3"):
             directory = root / f"pair-{pair:02d}-{algorithm}"
             directory.mkdir()
-            data = report(algorithm, pair, order, candidate_better=algorithm == "blake3", started=times[algorithm])
+            data = report(algorithm, pair, order, candidate_better=algorithm == "xxh3", started=times[algorithm])
             (directory / "report.json").write_text(json.dumps(data))
     return temporary, root
 
@@ -146,7 +146,7 @@ class CompareTests(unittest.TestCase):
     def test_different_measurements_and_missing_cpu_cannot_be_compared(self):
         temporary, root = make_tree()
         self.addCleanup(temporary.cleanup)
-        path = root / "pair-04-blake3" / "report.json"
+        path = root / "pair-04-xxh3" / "report.json"
         good = path.read_bytes()
         for keys, value in (
             (("host", "cpus"), 8), (("binarySha256", "tunnel-relay"), "a" * 64),
@@ -174,7 +174,7 @@ class CompareTests(unittest.TestCase):
     def test_rejects_wrong_run_order_and_main_uses_bounded_error(self):
         temporary, root = make_tree()
         self.addCleanup(temporary.cleanup)
-        path = root / "pair-02-blake3" / "report.json"
+        path = root / "pair-02-xxh3" / "report.json"
         data = json.loads(path.read_text())
         data["startedAt"] = "2026-12-18T00:02:03+00:00"
         path.write_text(json.dumps(data))

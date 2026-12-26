@@ -43,7 +43,7 @@ mod tcp;
 mod wire;
 
 pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
-use wire::{ClientRx, ClientTx, H2Response, ServerRx, ServerTx};
+use wire::{ClientRx, ClientTx, H2Response, H3Tx, ServerRx, ServerTx};
 
 /// The default maximum size of one body chunk exposed by this transport.
 pub const DEFAULT_PEER_BODY_CHUNK_BYTES: usize = 64 * 1024;
@@ -2063,7 +2063,7 @@ impl RequestSender {
                     let _ = dispatched.set(sender);
                 }
                 let (send, recv) = stream.split();
-                Ok((ClientTx::H3(send), ClientRx::H3(recv)))
+                Ok((ClientTx::H3(H3Tx::new(send)), ClientRx::H3(recv)))
             }
             Self::Http2 { sender, largest } => {
                 let classify = |error| wire::classify_h2_error(&error);
@@ -6157,7 +6157,7 @@ where
         let budget = body_budget(&limits, connection_bytes);
         let (send, recv) = stream.split();
         let stream = PeerServerStream::new(
-            ServerTx::H3(send),
+            ServerTx::H3(H3Tx::new(send)),
             ServerRx::H3(recv),
             budget,
             Arc::new(StreamLease { _permit: permit }),

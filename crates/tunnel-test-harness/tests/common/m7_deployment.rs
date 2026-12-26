@@ -42,12 +42,12 @@ pub(crate) const HTTP_REQUEST_MAX: usize = 32 * 1024;
 pub(crate) const HEALTH_BODY_MAX: usize = 128;
 pub(crate) const AUXILIARY_CONNECTION_LIMIT: usize = 8;
 pub(crate) const AUXILIARY_CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
-/// Concurrent forwarded connections a Redis TLS proxy admits. A relay holds
-/// seven long-lived catalog lanes (primary, four authorization, two
-/// maintenance), and a forwarded connection now lives until a fault,
-/// cancellation or close rather than for 5 s, so the auxiliary limit of 8
-/// would leave one slot for a reconnect or a second client (M7-C177).
-pub(crate) const REDIS_PROXY_CONNECTION_LIMIT: usize = 32;
+/// Concurrent forwarded connections a Redis TLS proxy admits: those of three
+/// relays, each with its primary connection and all its lanes, twice over for
+/// reconnects and other clients. A forwarded connection lives until a fault,
+/// cancellation or close rather than for 5 s (M7-C177).
+pub(crate) const REDIS_PROXY_CONNECTION_LIMIT: usize =
+    2 * 3 * (1 + tunnel_catalog::LANE_CONNECTIONS);
 pub(crate) const AUXILIARY_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Configured-relay gates assert WARN failure diagnostics and INFO re-key
