@@ -320,7 +320,7 @@ impl FreezeFixture {
         session.next_stream_id = STREAM_ID + 1;
         session.streams.insert(
             STREAM_ID,
-            fixture_stream(
+            Box::new(fixture_stream(
                 STREAM_ID,
                 OPEN_MESSAGE_ID,
                 OPERATION_ID,
@@ -329,7 +329,7 @@ impl FreezeFixture {
                 &grant,
                 consumer_expires_at,
                 open_pending,
-            ),
+            )),
         );
         Self {
             actor,
@@ -380,7 +380,7 @@ impl FreezeFixture {
             .get_mut(&self.key.scope())
             .expect("fixture session");
         session.next_stream_id = session.next_stream_id.max(stream_id + 1);
-        session.streams.insert(stream_id, stream);
+        session.streams.insert(stream_id, Box::new(stream));
     }
 
     fn stream(&self) -> &M2Stream {

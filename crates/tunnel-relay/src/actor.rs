@@ -4929,7 +4929,8 @@ struct DeviceSession {
     unary_tombstones: HashMap<u64, UnaryTombstone>,
     /// M7-C160: this session's own budget of `connector rejected` lines.
     connector_rejected_log: connector_rejected::RejectedLogWindow,
-    streams: HashMap<u64, M2Stream>,
+    /// Boxed, because a session that has had one call keeps its table.
+    streams: HashMap<u64, Box<M2Stream>>,
     /// Highest stream ID whose authenticated owner FORGET completed. Stream
     /// IDs never reuse, so late frames at or below this watermark are stale
     /// data and must be ignored rather than treated as a session-wide fault.
@@ -10262,7 +10263,7 @@ impl RelayActor {
         };
         session.streams.insert(
             stream_id,
-            M2Stream {
+            Box::new(M2Stream {
                 open_message_id,
                 operation_id: operation_id.clone(),
                 request_id,
@@ -10299,7 +10300,7 @@ impl RelayActor {
                 authorization_failure_code: None,
                 http: http_state,
                 open_refusal: Arc::clone(&open_refusal),
-            },
+            }),
         );
         let registration = ConsumerStreamRegistration {
             key: registration_key.clone(),
@@ -25626,7 +25627,7 @@ mod stream_identity_tests {
             });
             session.streams.insert(
                 stream_id,
-                M2Stream {
+                Box::new(M2Stream {
                     open_message_id: "ack-feedback-open".to_owned(),
                     operation_id: "ack-feedback-op".to_owned(),
                     request_id: None,
@@ -25664,7 +25665,7 @@ mod stream_identity_tests {
                     authorization_failure_code: None,
                     http: None,
                     open_refusal: Default::default(),
-                },
+                }),
             );
         }
 
@@ -25784,7 +25785,7 @@ mod stream_identity_tests {
             });
             session.streams.insert(
                 stream_id,
-                M2Stream {
+                Box::new(M2Stream {
                     open_message_id: "credit-retry-open".to_owned(),
                     operation_id: "credit-retry-op".to_owned(),
                     request_id: None,
@@ -25824,7 +25825,7 @@ mod stream_identity_tests {
                     authorization_failure_code: None,
                     http: None,
                     open_refusal: Default::default(),
-                },
+                }),
             );
         }
 
