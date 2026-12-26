@@ -26,6 +26,7 @@ use rustls::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use zeroize::Zeroizing;
 
 use crate::{
     ALPN, Answer, EXPORTER, Fingerprint, Hello, Invite, MAX_FRAME, Refusal, link::Io, provider,
@@ -50,6 +51,28 @@ impl AppKey {
         EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
             .map(Self)
             .map_err(io::Error::other)
+    }
+
+    /// The key an app kept from an earlier run.
+    ///
+    /// # Errors
+    /// Bytes that are no P-256 key.
+    pub fn from_pkcs8(der: &[u8]) -> io::Result<Self> {
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, der)
+            .map(Self)
+            .map_err(io::Error::other)
+    }
+
+    /// What an app has to keep to be let in again: PKCS #8, unencrypted.  It
+    /// belongs in the system's store for secrets, such as a Mac's keychain.
+    /// An app that loses it, by a reinstall for example, is a new app to the
+    /// machine and needs a new invite.
+    ///
+    /// # Errors
+    /// A key that cannot be written.
+    pub fn to_pkcs8(&self) -> io::Result<Zeroizing<Vec<u8>>> {
+        let der = self.0.to_pkcs8v1().map_err(io::Error::other)?;
+        Ok(Zeroizing::new(der.as_ref().to_vec()))
     }
 
     #[must_use]

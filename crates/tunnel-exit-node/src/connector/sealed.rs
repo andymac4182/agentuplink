@@ -5,17 +5,26 @@
 //! which one it is: the relay opens a stream of its own for every request that
 //! asks for another protocol, so no stream is ever both.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use http::{Request, Response};
 use http_body_util::BodyExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 use tunnel_connector::{LoopbackOrigin, TunnelIo, write_channel};
 use tunnel_http_bridge::ChannelBody;
 use tunnel_sealed::{Machine, PATH, Store};
 
 use super::{Event, Observer, Shared, handler::dial};
 use crate::http_forward::HttpBody;
+
+/// For the first bytes of a stream.  The relay opens one when it has a
+/// request to send.
+const BEGIN: Duration = Duration::from_secs(30);
+/// For a relay to take an answer that ends the stream.
+const LEAVE: Duration = Duration::from_secs(5);
 
 /// How a TLS connection begins.
 const TLS_HANDSHAKE: u8 = 0x16;
@@ -122,19 +131,14 @@ async fn serve(shared: &Shared, mut io: TunnelIo) {
     let Some(sealed) = &shared.sealed else {
         return;
     };
-    let mut first = Vec::new();
-    let kind = loop {
-        if let Some(kind) = kind(&first) {
-            break kind;
-        }
-        match io.read_buf(&mut first).await {
-            Ok(1..) => {}
-            Ok(0) | Err(_) => return,
-        }
+    let Ok(Some((kind, first))) = timeout(BEGIN, begin(&mut io)).await else {
+        return;
     };
     let hostname = sealed.hostname.borrow().clone();
     match kind {
-        Kind::Plain if sealed.only => refuse(io).await,
+        Kind::Plain if sealed.only => {
+            let _ = timeout(LEAVE, refuse(io)).await;
+        }
         Kind::Plain => {
             let origin = *shared.origin.borrow();
             let Some(origin) = origin else { return };
@@ -153,6 +157,20 @@ async fn serve(shared: &Shared, mut io: TunnelIo) {
                 Kind::Tls => sealed.machine.serve_tls(io, &hostname).await,
                 _ => sealed.machine.serve_websocket(io, &hostname).await,
             };
+        }
+    }
+}
+
+/// Which one it is, and the bytes that told.  `None` when it ended before.
+async fn begin(io: &mut (impl AsyncRead + Unpin)) -> Option<(Kind, Vec<u8>)> {
+    let mut first = Vec::new();
+    loop {
+        if let Some(kind) = kind(&first) {
+            return Some((kind, first));
+        }
+        match io.read_buf(&mut first).await {
+            Ok(1..) => {}
+            Ok(0) | Err(_) => return None,
         }
     }
 }

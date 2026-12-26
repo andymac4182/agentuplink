@@ -93,15 +93,48 @@ struct Home {
     seen: Seen,
 }
 
+/// A service that takes connections and says nothing, even once the other
+/// side has said that it is done.
+async fn silent(mut socket: TcpStream, seen: Seen) -> io::Result<()> {
+    seen.requests.fetch_add(1, Ordering::SeqCst);
+    seen.open.fetch_add(1, Ordering::SeqCst);
+    while !matches!(socket.read(&mut [0; 4096]).await, Ok(0) | Err(_)) {}
+    // Its own direction stays open, until the other side is gone for good.
+    while socket.write_all(b" ").await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    seen.open.fetch_sub(1, Ordering::SeqCst);
+    Ok(())
+}
+
+/// One that opens a WebSocket and then never ends its side.
+async fn clinging(mut socket: TcpStream, seen: Seen) -> io::Result<()> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(socket.read_u8().await?);
+    }
+    socket
+        .write_all(b"HTTP/1.1 101 x\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n")
+        .await?;
+    silent(socket, seen).await
+}
+
 impl Home {
     async fn new() -> Self {
+        Self::with(answer).await
+    }
+
+    async fn with<F>(service: fn(TcpStream, Seen) -> F) -> Self
+    where
+        F: Future<Output = io::Result<()>> + Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Seen::default();
         let told = seen.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                tokio::spawn(answer(socket, told.clone()));
+                tokio::spawn(service(socket, told.clone()));
             }
         });
         let directory = tempfile::tempdir().unwrap();
@@ -119,6 +152,31 @@ impl Home {
 
     fn invite(&self) -> Invite {
         self.store.invite(HOUR).unwrap().unwrap()
+    }
+
+    /// Wait until the service has `count` connections.
+    async fn opened(&self, count: usize) {
+        let there = async {
+            while self.seen.open.load(Ordering::SeqCst) != count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), there)
+            .await
+            .unwrap_or_else(|_| panic!("the service never had {count} open"));
+    }
+
+    /// An open connection of an app that was let in, whose service need not
+    /// answer.
+    async fn entered(&self) -> (AppKey, Connection, JoinHandle<Ended>) {
+        let key = AppKey::generate().unwrap();
+        let (app, machine) = duplex(1 << 16);
+        let served = self.serve(machine);
+        let invite = self.invite();
+        let http = open(app, invite.machine, &key, Some(&invite))
+            .await
+            .unwrap();
+        (key, http, served)
     }
 
     fn requests(&self) -> usize {
@@ -569,6 +627,120 @@ async fn a_removed_app_is_out_with_all_it_has_open() {
         .unwrap();
     ask(&mut http, "").await.expect_err("it is out");
     assert_eq!(http.refusal(), Some(Refusal::NotApproved));
+}
+
+/// A WebSocket, once the machine said that it takes them.
+async fn websocket(http: &mut Connection) -> http::Response<hyper::body::Incoming> {
+    loop {
+        http.http.ready().await.unwrap();
+        let request = app::websocket(&format!("https://{HOST}/ws")).unwrap();
+        match http.http.send_request(request).await {
+            Ok(answer) => return answer,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_service_that_never_answers_is_let_go() {
+    let home = Home::with(silent).await;
+    let (_key, mut http, served) = home.entered().await;
+    // A WebSocket has a limit of its own.
+    assert_eq!(
+        websocket(&mut http).await.status(),
+        StatusCode::GATEWAY_TIMEOUT
+    );
+    home.opened(0).await;
+    // A request lasts as long as the app waits,
+    let ask = |http: &mut Connection| {
+        http.http.send_request(
+            Request::get(format!("https://{HOST}/"))
+                .body(app::empty())
+                .unwrap(),
+        )
+    };
+    let waiting = tokio::spawn(ask(&mut http));
+    home.opened(1).await;
+    waiting.abort();
+    home.opened(0).await;
+    // and not longer than its connection.
+    let waiting = tokio::spawn(ask(&mut http));
+    home.opened(1).await;
+    served.abort();
+    assert!(waiting.await.unwrap().is_err());
+    home.opened(0).await;
+}
+
+#[tokio::test]
+async fn a_websocket_ends_with_either_side_and_with_its_connection() {
+    let home = Home::with(clinging).await;
+    let (key, mut http, served) = home.entered().await;
+    let mut answer = websocket(&mut http).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let socket = hyper::upgrade::on(&mut answer).await.unwrap();
+    home.opened(1).await;
+    // The app ends it properly, and the service does not follow.
+    TokioIo::new(socket).shutdown().await.unwrap();
+    home.opened(0).await;
+    // The app gives up on one without a word.
+    let mut answer = websocket(&mut http).await;
+    let socket = hyper::upgrade::on(&mut answer).await.unwrap();
+    home.opened(1).await;
+    drop((answer, socket));
+    home.opened(0).await;
+    // The connection ends, and nothing of it is left once that was said.
+    let mut answer = websocket(&mut http).await;
+    let _socket = hyper::upgrade::on(&mut answer).await.unwrap();
+    home.opened(1).await;
+    home.store.remove(key.id()).unwrap();
+    assert!(matches!(served.await.unwrap(), Ended::Removed(_)));
+    home.opened(0).await;
+}
+
+#[tokio::test]
+async fn an_app_that_kept_its_key_comes_back_after_a_restart() {
+    let home = Home::new().await;
+    let kept = home.approved().await.to_pkcs8().unwrap();
+    let again = AppKey::from_pkcs8(&kept).unwrap();
+    // One that lost it, by a reinstall for example, is another app.
+    let reinstalled = AppKey::generate().unwrap();
+    for (key, refused) in [(again, None), (reinstalled, Some(Refusal::NotApproved))] {
+        let (app, machine) = duplex(1 << 16);
+        home.serve(machine);
+        let mut http = open(app, home.machine.fingerprint(), &key, None)
+            .await
+            .unwrap();
+        assert_eq!(ask(&mut http, "").await.is_ok(), refused.is_none());
+        assert_eq!(http.refusal(), refused);
+    }
+    assert!(AppKey::from_pkcs8(b"no key").is_err());
+}
+
+#[tokio::test]
+async fn an_app_passes_on_the_address_it_asked_for() {
+    let home = Home::new().await;
+    let (_key, mut http, _served) = home.entered().await;
+    for (asked, host, scheme) in [
+        ("http://127.0.0.1:5123/", "127.0.0.1:5123", "http"),
+        ("https://other.test/", "other.test", "https"),
+    ] {
+        let request = Request::get(asked).body(app::empty()).unwrap();
+        http.http.ready().await.unwrap();
+        let answer = http.http.send_request(request).await.unwrap();
+        let said = answer.into_body().collect().await.unwrap().to_bytes();
+        let said = String::from_utf8_lossy(&said).to_lowercase();
+        assert!(said.contains(&format!("\r\nhost: {host}\r\n")), "{said}");
+        assert!(
+            said.contains(&format!("\r\nx-forwarded-host: {host}\r\n")),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!("\r\nx-forwarded-proto: {scheme}\r\n")),
+            "{said}"
+        );
+        // It still says that it came from elsewhere.
+        assert!(said.contains("x-t3-relay-request: "), "{said}");
+    }
 }
 
 #[tokio::test]

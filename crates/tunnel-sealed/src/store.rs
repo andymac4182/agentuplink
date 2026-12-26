@@ -2,6 +2,10 @@
 //! wait.  Each is a file of its own, so the program that serves and the
 //! command a person runs can change them at the same time, and what one
 //! removes is gone for the other.
+//!
+//! An invite in use is first renamed to a claim that names the app, then the
+//! app is approved, then the claim goes.  Whatever stops in between, that app
+//! alone can finish with the same invite, for as long as the invite is valid.
 
 use std::{
     io::{Error, ErrorKind, Result, Write},
@@ -60,6 +64,25 @@ fn found<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// Have a name that was just given or taken outlast a power cut.
+fn keep_names(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(directory) = path.parent() {
+        return std::fs::File::open(directory)?.sync_all();
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// Until when an invite or a claim is valid.  One that cannot be read says
+/// nothing about that, and is an error.
+fn valid_until(path: &Path) -> Result<Option<u64>> {
+    let Some(text) = found(std::fs::read(path))? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice::<Waiting>(&text)?.until))
+}
+
 fn read_private(path: &Path) -> Result<Zeroizing<String>> {
     #[cfg(unix)]
     {
@@ -92,6 +115,15 @@ impl Store {
         self.0.join("invites").join(name)
     }
 
+    fn claims(&self) -> PathBuf {
+        self.0.join("claims")
+    }
+
+    fn claim_at(&self, secret: &str, app: Fingerprint) -> PathBuf {
+        let invite = Fingerprint::of(secret.as_bytes());
+        self.claims().join(format!("{invite}.{app}.json"))
+    }
+
     /// Write a file whole or not at all.  `replace` says what becomes of one
     /// that is there.
     fn write(&self, path: &Path, content: &[u8], replace: bool) -> Result<()> {
@@ -113,7 +145,7 @@ impl Store {
             }
         });
         let _ = std::fs::remove_file(&staged);
-        written
+        written.and_then(|()| keep_names(path))
     }
 
     /// The machine's key, if it has one.
@@ -178,37 +210,43 @@ impl Store {
         Ok(Some(invite))
     }
 
+    /// Only those that say themselves that they ran out.
     fn forget_old_invites(&self) {
-        let Ok(entries) = std::fs::read_dir(self.0.join("invites")) else {
-            return;
-        };
-        for path in entries.flatten().map(|entry| entry.path()) {
-            let until = std::fs::read(&path)
-                .ok()
-                .and_then(|text| serde_json::from_slice::<Waiting>(&text).ok())
-                .map_or(0, |waiting| waiting.until);
-            if until <= now() {
-                let _ = std::fs::remove_file(path);
+        for directory in [self.0.join("invites"), self.claims()] {
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                continue;
+            };
+            for path in entries.flatten().map(|entry| entry.path()) {
+                if matches!(valid_until(&path), Ok(Some(until)) if until <= now()) {
+                    let _ = std::fs::remove_file(path);
+                }
             }
         }
     }
 
-    /// Use an invite up and approve `app`.  `None` when it is no invite.
+    /// Use an invite up and approve `app`.  `None` when it is no invite, or
+    /// one that ran out or that another app used.
+    ///
+    /// # Errors
+    /// Files that cannot be used.  Nobody else can use the invite after that,
+    /// and `app` can try again with it.
     pub(crate) fn redeem(
         &self,
         secret: &str,
         app: Fingerprint,
         name: &str,
     ) -> Result<Option<Approved>> {
-        let path = self.invite_at(secret);
-        let Some(text) = found(std::fs::read(&path))? else {
-            return Ok(None);
-        };
-        // Whoever removes it has it, and nobody else.
-        if found(std::fs::remove_file(&path))?.is_none() {
-            return Ok(None);
+        let (invite, claim) = (self.invite_at(secret), self.claim_at(secret, app));
+        if let Some(until) = valid_until(&invite)?
+            && until > now()
+        {
+            private_directory(&self.claims())?;
+            // Whoever renames it has it, and nobody else.
+            if found(std::fs::rename(&invite, &claim))?.is_some() {
+                keep_names(&claim)?;
+            }
         }
-        if serde_json::from_slice::<Waiting>(&text)?.until <= now() {
+        if valid_until(&claim)?.is_none_or(|until| until <= now()) {
             return Ok(None);
         }
         let approved = Approved {
@@ -217,6 +255,8 @@ impl Store {
             since: now(),
         };
         self.write(&self.app(app), &serde_json::to_vec(&approved)?, true)?;
+        // One that stays lets in nobody but this app, and not for long.
+        let _ = std::fs::remove_file(&claim);
         Ok(Some(approved))
     }
 
@@ -256,6 +296,17 @@ impl Store {
     /// # Errors
     /// A file that cannot be removed.
     pub fn remove(&self, app: Fingerprint) -> Result<bool> {
+        // First what could bring it back.
+        let its_own = format!(".{app}.json");
+        for claim in found(std::fs::read_dir(self.claims()))?
+            .into_iter()
+            .flatten()
+        {
+            let claim = claim?;
+            if claim.file_name().to_string_lossy().ends_with(&its_own) {
+                found(std::fs::remove_file(claim.path()))?;
+            }
+        }
         Ok(found(std::fs::remove_file(self.app(app)))?.is_some())
     }
 }
@@ -375,6 +426,73 @@ mod tests {
         let old = store.invite(Duration::ZERO).unwrap().unwrap();
         store.invite(Duration::from_secs(60)).unwrap().unwrap();
         assert!(!store.invite_at(&old.secret()).exists(), "cleaned up");
+    }
+
+    #[test]
+    fn an_invite_that_cannot_be_read_now_is_kept() {
+        let (_home, store) = store();
+        let app = Fingerprint::of(b"1");
+        let secret = store
+            .invite(Duration::from_secs(60))
+            .unwrap()
+            .unwrap()
+            .secret();
+        let (path, aside) = (store.invite_at(&secret), store.0.join("aside"));
+        // A directory in its place fails to read for any user, root included.
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        store.redeem(&secret, app, "x").unwrap_err();
+        store.invite(Duration::from_secs(60)).unwrap().unwrap();
+        assert!(path.exists(), "making another one cleans up old ones only");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        assert!(store.redeem(&secret, app, "x").unwrap().is_some());
+
+        let damaged = store.invite(Duration::from_secs(60)).unwrap().unwrap();
+        let path = store.invite_at(&damaged.secret());
+        std::fs::write(&path, "{").unwrap();
+        store.redeem(&damaged.secret(), app, "x").unwrap_err();
+        store.invite(Duration::from_secs(60)).unwrap().unwrap();
+        assert!(path.exists(), "nor does it take a damaged one for old");
+    }
+
+    #[test]
+    fn an_approval_that_could_not_be_saved_is_finished_by_the_same_app_only() {
+        let (_home, store) = store();
+        let (app, other) = (Fingerprint::of(b"1"), Fingerprint::of(b"2"));
+        let secret = store
+            .invite(Duration::from_secs(60))
+            .unwrap()
+            .unwrap()
+            .secret();
+        std::fs::write(store.apps(), "in the way").unwrap();
+        store.redeem(&secret, app, "x").unwrap_err();
+        std::fs::remove_file(store.apps()).unwrap();
+        assert!(!store.is_approved(app).unwrap());
+        assert!(store.redeem(&secret, other, "x").unwrap().is_none());
+        assert!(store.redeem(&secret, app, "x").unwrap().is_some());
+        assert!(!store.claim_at(&secret, app).exists());
+        // Done is done: it brings nobody back.
+        assert!(store.remove(app).unwrap());
+        assert!(store.redeem(&secret, app, "x").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_claim_ends_with_its_invite_and_with_its_app() {
+        let (_home, store) = store();
+        let app = Fingerprint::of(b"1");
+        let claim = |until| {
+            private_directory(&store.claims()).unwrap();
+            let text = serde_json::to_vec(&Waiting { until }).unwrap();
+            std::fs::write(store.claim_at("secret", app), text).unwrap();
+        };
+        claim(now() - 1);
+        assert!(store.redeem("secret", app, "x").unwrap().is_none());
+        store.invite(Duration::from_secs(60)).unwrap().unwrap();
+        assert!(!store.claim_at("secret", app).exists(), "cleaned up");
+        claim(now() + 60);
+        store.remove(app).unwrap();
+        assert!(store.redeem("secret", app, "x").unwrap().is_none());
     }
 
     #[test]

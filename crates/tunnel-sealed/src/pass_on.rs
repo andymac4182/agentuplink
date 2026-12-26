@@ -10,13 +10,28 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
+use tokio::{io::AsyncWriteExt, time::timeout};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
 use tunnel_connector::LoopbackOrigin;
+
+use crate::link::Io;
 
 pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
 
 /// Less than services commonly keep one, and beside the service a close is
 /// seen at once.
 const KEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// For a service to begin its answer to a WebSocket, once it took the
+/// connection.  A plain request has no such limit, here as at the relay: only
+/// its app knows how long an answer may take, and ends it when it leaves.
+const OPEN_WEBSOCKET: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// For the rest of a WebSocket after one side ended it.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 /// On every request that did not start on this machine, so that a service
 /// never takes one for a local request.  The relay sets the same two on what
@@ -52,6 +67,9 @@ pub(crate) struct Service {
     origin: LoopbackOrigin,
     /// The machine's public name.
     host: HeaderValue,
+    /// The WebSockets of this connection, which end with it.
+    bridges: TaskTracker,
+    ended: CancellationToken,
 }
 
 pub(crate) fn nothing() -> Body {
@@ -62,6 +80,12 @@ fn plain(status: StatusCode) -> Response<Body> {
     let mut answer = Response::new(nothing());
     *answer.status_mut() = status;
     answer
+}
+
+/// Without what may stand before an `@`.
+fn address(name: &http::uri::Authority) -> &str {
+    let name = name.as_str();
+    name.rsplit_once('@').map_or(name, |(_, address)| address)
 }
 
 fn clean(headers: &mut HeaderMap) {
@@ -80,6 +104,25 @@ fn clean(headers: &mut HeaderMap) {
     }
 }
 
+/// The bytes of both, until one side ends and the other had its time.
+async fn carry(here: impl Io, there: impl Io) {
+    let (mut from_app, mut to_app) = tokio::io::split(here);
+    let (mut from_service, mut to_service) = tokio::io::split(there);
+    let up = async {
+        let _ = tokio::io::copy(&mut from_app, &mut to_service).await;
+        let _ = to_service.shutdown().await;
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut from_service, &mut to_app).await;
+        let _ = to_app.shutdown().await;
+    };
+    let (mut up, mut down) = (std::pin::pin!(up), std::pin::pin!(down));
+    let _ = tokio::select! {
+        () = &mut up => timeout(DRAIN, down).await,
+        () = &mut down => timeout(DRAIN, up).await,
+    };
+}
+
 impl Service {
     pub(crate) fn new(origin: LoopbackOrigin, host: HeaderValue) -> Self {
         let mut connector = HttpConnector::new();
@@ -93,11 +136,27 @@ impl Service {
             client,
             origin,
             host,
+            bridges: TaskTracker::new(),
+            ended: CancellationToken::new(),
         }
     }
 
-    /// The headers a service may believe.
-    fn mark(&self, headers: &mut HeaderMap) {
+    /// Ends what is still open once dropped, however serving ended.
+    pub(crate) fn guard(&self) -> DropGuard {
+        self.ended.clone().drop_guard()
+    }
+
+    /// End what is still open, and wait until it has.
+    pub(crate) async fn end(&self) {
+        self.ended.cancel();
+        self.bridges.close();
+        self.bridges.wait().await;
+    }
+
+    /// The headers a service may believe.  The address is the one the app
+    /// asked for, as on any TLS connection of its own: what it signed for one
+    /// address, such as a `DPoP` proof, has to fit there.
+    fn mark(&self, asked: &Uri, headers: &mut HeaderMap) {
         clean(headers);
         let claimed: Vec<HeaderName> = headers
             .keys()
@@ -112,9 +171,18 @@ impl Service {
         for name in claimed {
             headers.remove(name);
         }
-        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        headers.insert("x-forwarded-host", self.host.clone());
-        headers.insert(header::HOST, self.host.clone());
+        let host = asked
+            .authority()
+            .and_then(|name| HeaderValue::try_from(address(name)).ok())
+            .unwrap_or_else(|| self.host.clone());
+        let scheme = if asked.scheme() == Some(&http::uri::Scheme::HTTP) {
+            "http"
+        } else {
+            "https"
+        };
+        headers.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
+        headers.insert("x-forwarded-host", host.clone());
+        headers.insert(header::HOST, host);
         let id = HeaderValue::try_from(uuid::Uuid::new_v4().simple().to_string())
             .unwrap_or(HeaderValue::from_static("unknown"));
         for name in REQUEST_ID {
@@ -139,7 +207,8 @@ impl Service {
         let Ok(uri) = uri else {
             return plain(StatusCode::BAD_REQUEST);
         };
-        self.mark(request.headers_mut());
+        let asked = request.uri().clone();
+        self.mark(&asked, request.headers_mut());
         if websocket {
             return self.websocket(uri, request).await;
         }
@@ -173,8 +242,10 @@ impl Service {
             return plain(StatusCode::BAD_GATEWAY);
         };
         headers.insert(header::SEC_WEBSOCKET_KEY, key);
-        let Ok(mut answer) = self.client.request(ask).await else {
-            return plain(StatusCode::BAD_GATEWAY);
+        let mut answer = match timeout(OPEN_WEBSOCKET, self.client.request(ask)).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => return plain(StatusCode::BAD_GATEWAY),
+            Err(_) => return plain(StatusCode::GATEWAY_TIMEOUT),
         };
         if answer.status() != StatusCode::SWITCHING_PROTOCOLS {
             clean(answer.headers_mut());
@@ -182,12 +253,13 @@ impl Service {
         }
         let there = hyper::upgrade::on(&mut answer);
         let here = hyper::upgrade::on(&mut request);
-        tokio::spawn(async move {
-            if let Ok((here, there)) = tokio::try_join!(here, there) {
-                let (mut here, mut there) = (TokioIo::new(here), TokioIo::new(there));
-                let _ = tokio::io::copy_bidirectional(&mut here, &mut there).await;
-            }
-        });
+        let ended = self.ended.clone();
+        self.bridges
+            .spawn(ended.run_until_cancelled_owned(async move {
+                if let Ok((here, there)) = tokio::try_join!(here, there) {
+                    carry(TokioIo::new(here), TokioIo::new(there)).await;
+                }
+            }));
         let mut opened = Response::new(nothing());
         clean(answer.headers_mut());
         answer.headers_mut().remove(header::SEC_WEBSOCKET_ACCEPT);

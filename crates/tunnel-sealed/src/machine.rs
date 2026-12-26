@@ -158,6 +158,7 @@ impl Machine {
             return Ended::Failed(io::ErrorKind::InvalidInput.into());
         };
         let service = Service::new(self.origin, host);
+        let _guard = service.guard();
         let mut http = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         http.timer(TokioTimer::new())
             .initial_stream_window_size(STREAM_WINDOW)
@@ -169,15 +170,17 @@ impl Machine {
             .enable_connect_protocol();
         let connection = http.serve_connection(
             TokioIo::new(tls),
-            service_fn(move |request| {
+            service_fn(|request| {
                 let service = service.clone();
                 async move { Ok::<_, std::convert::Infallible>(service.pass_on(request).await) }
             }),
         );
-        tokio::select! {
+        let ended = tokio::select! {
             _ = connection => Ended::Closed,
             () = self.until_removed(app) => Ended::Removed(app),
-        }
+        };
+        service.end().await;
+        ended
     }
 
     async fn until_removed(&self, app: Fingerprint) {

@@ -121,7 +121,8 @@ async fn an_app_reaches_a_machine_past_the_relay() {
     let got = seen(&mut app, "hello").await.expect("an answer");
     assert_eq!(got["uri"], "/seen?a=b");
     assert_eq!(got["body"], "hello");
-    assert_eq!(got["headers"]["host"], *invite.hostname);
+    // The address the app asked for, and not what the relay calls the machine.
+    assert_eq!(got["headers"]["host"], *address());
     assert_eq!(got["headers"]["x-forwarded-proto"], "https");
     // A service must not take it for a request from its own machine.
     assert!(got["headers"]["x-t3-relay-request"].is_string());

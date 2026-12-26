@@ -46,7 +46,9 @@ tunnel-exit-node apps invite https://home.example.com --name app
 ```
 
 `apps invite` prints a link for one app. It holds the machine's address, the fingerprint of its key and a
-secret that works once, within ten minutes. `apps list` shows who was let in and `apps remove ID` ends it,
+secret that works once, within ten minutes. If the machine can't save an approval, the app is told to try
+again, and that app alone can, with the same link, for as long as the link lasts. For any other, make a new link.
+`apps list` shows who was let in and `apps remove ID` ends it,
 open connections included, within a few seconds.
 
 | `--sealed` | Encrypted connections | What the relay can read |
@@ -55,8 +57,19 @@ open connections included, within a few seconds.
 | `on` | For apps that were let in | Whatever comes the old way. The relay can still sign itself in that way |
 | `only` | For apps that were let in | Nothing reaches the service the old way: it answers 403. [CONNECT](connect.md) opens nothing |
 
-The choice is kept for the address until another one is given. With `only`, T3 Connect shows the machine as
-offline and today's apps can't use it, because the relay's own questions to T3 Code are refused too.
+The choice is kept for the address until another one is given. `only` ends the old way on purpose, so it is
+for a machine whose people all have an app that speaks this. With it, T3 Connect shows the machine as offline
+and today's apps can't use it, because the relay's own questions to T3 Code are refused too.
+
+| App | Machine `off`, or older | `on` | `only` |
+| --- | --- | --- | --- |
+| Today's app, or any browser | Works as before | Works as before | 403, and offline in T3 Connect |
+| One that was let in | No encrypted connection. It gets an error, and must not go on in the clear | Encrypted | Encrypted |
+| One that speaks this and was not let in | No encrypted connection | Refused, `not_approved` | Refused, `not_approved` |
+
+`crates/tunnel-relay/tests/public/sealed.rs` and `crates/tunnel-sealed/src/tests.rs` test the machine's answer in
+each of these, and `T3_CONNECT_TEST_SEALED=1` repeats the tests of public addresses with `on`. That an app
+does not go on in the clear is a rule for each app, and tested with it.
 
 A program that starts the connector itself uses
 [`RELAY_CONNECTOR_SEALED`](public-services.md#connector-protocol).
@@ -79,10 +92,23 @@ The relay needs no change for the WebSocket. What it tells the machine changes n
 encrypted connections lead to is the one named on the machine, and the lists of apps and invites are files
 on it, under `sealed` in its state directory.
 
+The service hears the address that the app asked for, as `Host` and `X-Forwarded-Host`, and its scheme as
+`X-Forwarded-Proto`. An app that gives its own windows a local address can so sign requests for that one
+(DPoP). Every request still carries `X-T3-Relay-Request`, because it did not start on the machine.
+
+An app keeps its private key (`AppKey::to_pkcs8` in the Rust version) in the system's store for secrets. After
+a restart it comes back with that key and needs no link. A reinstall that lost the key makes it a new app: it
+needs a new link, and the old entry should be removed. So should a lost device's, which also ends its open
+connections.
+
 | Limit | Value |
 | --- | --- |
 | Encrypted connections to one machine | 128 |
 | Time for each step before `welcome` | 15 seconds |
+| The first bytes of a stream from the relay | 30 seconds |
+| A service's answer to a WebSocket | 30 seconds, then 504 |
+| The other side of a WebSocket after one side ended | 5 seconds |
+| A plain request without an answer | None of its own. It ends when the app gives up on it or its connection ends, and an app that is gone without a word is noticed within 2 minutes |
 | Requests at once on one connection | 256 |
 | Bytes in flight for one request, for one connection | 8 MiB, 16 MiB |
 
@@ -198,6 +224,10 @@ One scan therefore proves both sides. The relay never sees the fingerprint or th
 
 ### Everything after that
 
+This is the plan. Of it, the machine's end has the changed key that stops the app, removing one app, and a new
+link after all were lost. Passing a machine on from one device to another, rights for another person and a
+planned change of key aren't built or tried.
+
 | What happens | What it takes |
 | --- | --- |
 | A second device of yours | Scan a code shown by a device you already use. It passes on each machine's address and key, and a one-time pass from each machine |
@@ -231,6 +261,8 @@ The weak moment is the code itself. Someone who gets the link before you use it 
 
 ## What changes or stops working
 
+This is about the whole design. What exists is the machine's end above and the browser trial below.
+
 - **Compression moves to the two ends.** The relay can't shrink what it can't read, so the zstd work between relay and machine does nothing for encrypted traffic. App and machine have to compress first and then encrypt.
 - **Compression can leak.** If text chosen by an attacker is compressed together with a secret, the size gives hints about the secret. So each message is compressed by itself, tokens and secrets are never compressed, and sizes are rounded up.
 - **The relay's checks move to the machine.** That covers header rules, body limits, limits for each request and the automatic second try of a safe request. The relay still decides who may connect, and limits connections and bytes.
@@ -245,7 +277,7 @@ The weak moment is the code itself. Someone who gets the link before you use it 
 
 ### Older versions
 
-Nothing released breaks. An older app or machine keeps using today's way, and the relay needs no protocol change, because it already carries plain WebSockets. An encrypted machine can later be set to refuse the plain way.
+Nothing released breaks by itself. An older app or machine keeps using today's way, and the relay needs no protocol change, because it already carries plain WebSockets. The one setting that shuts older apps out is `only`, which somebody has to choose for a machine ([table](#the-machines-end)).
 
 ### What T3 Code needs
 
@@ -277,6 +309,7 @@ These run with the project's checks, in `crates/tunnel-sealed` and `crates/tunne
 | Puts its own machine in the middle, or the machine's key changed | The app stops before it sends anything |
 | Comes with a key of its own, or makes up a secret | Refused. The service hears nothing |
 | Uses an invite a second time, or 16 at once | One gets in |
+| Uses an invite whose approval the machine couldn't save | Refused. Only the app that began can finish |
 | Replays a recorded connection, or a signature made for another one | Refused |
 | Changes bytes, in either direction | The connection ends. Nobody gets changed data |
 | Cuts an answer short, or restarts | The app gets an error, not half an answer, and connects again |
