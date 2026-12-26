@@ -1572,3 +1572,48 @@ async fn checks_of_held_devices_share_turns_and_end_with_the_session() {
     assert_eq!(catalog.lookup_calls.load(Ordering::Acquire), calls);
     assert_eq!(actor.maintenance_in_flight, 0);
 }
+
+/// A check that got no turn in its time asks nothing (M6-C894).
+#[tokio::test]
+async fn a_check_without_a_turn_never_reaches_redis() {
+    let fixture = owned_session_fixture("no-turn").await;
+    let turns = tokio::sync::Semaphore::new(super::idle_identity::RECHECKS_IN_FLIGHT);
+    let _all = turns.acquire_many(16).await.unwrap();
+    let catalog: tunnel_catalog::SharedCatalog = fixture.catalog.clone();
+    let soon = Instant::now() + Duration::from_millis(50);
+    let read = super::idle_identity::read_until(&catalog, &fixture.key, "spki", soon, &turns).await;
+    assert!(matches!(
+        read,
+        Err(super::idle_identity::Refusal::Unavailable(failure))
+            if failure.category == MaintenanceAuthorityCategory::Timeout
+    ));
+    assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), 0);
+}
+
+/// The lease that a renewal left started when it was asked for, however long
+/// the check after it took (M6-C894).
+#[tokio::test]
+async fn a_renewed_lease_counts_from_the_renewal() {
+    for answered in [true, false] {
+        let mut fixture = owned_session_fixture("renewed").await;
+        let key = fixture.key.clone();
+        let (_, identity) = eligible_identity_round(&mut fixture);
+        let asked = Instant::now() - Duration::from_secs(2);
+        let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+        session.last_lease_renewal = asked - Duration::from_secs(5);
+        let check = if answered {
+            Ok(Some(identity))
+        } else {
+            Err(authority_failure(
+                MaintenanceAuthorityOperation::ResolveDevice,
+                MaintenanceAuthorityCategory::Timeout,
+            ))
+        };
+        fixture
+            .actor
+            .finish_maintenance(key.clone(), Some((asked, Ok(true))), check)
+            .await;
+        let session = &fixture.actor.sessions[&key.scope()];
+        assert_eq!(session.last_lease_renewal, asked);
+    }
+}

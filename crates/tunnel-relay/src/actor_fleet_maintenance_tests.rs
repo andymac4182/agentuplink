@@ -765,7 +765,11 @@ async fn promoted_recheck_is_counted_by_operation_and_preserves_cursor_semantics
         .identity
         .clone();
     actor
-        .finish_maintenance(promoted_key, Some(Ok(true)), Ok(Some(promoted_identity)))
+        .finish_maintenance(
+            promoted_key,
+            Some((Instant::now(), Ok(true))),
+            Ok(Some(promoted_identity)),
+        )
         .await;
     assert_eq!(
         actor
