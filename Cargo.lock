@@ -4877,6 +4877,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tunnel-identity",
+ "tunnel-masque",
  "tunnel-rush",
  "tunnel-tcp-start",
 ]

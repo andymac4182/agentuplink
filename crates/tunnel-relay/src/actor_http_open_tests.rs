@@ -25,6 +25,16 @@ impl HttpFixture {
         })
     }
 
+    fn renewed_offer(&self, id: &str, stream_id: u64) -> ControlMessage {
+        ControlMessage::HttpOpenOffer(tunnel_protocol::HttpOpenOffer {
+            message_id: id.to_owned(),
+            session_id: self.key.session_id.clone(),
+            epoch: EPOCH,
+            generation: GENERATION,
+            stream_id,
+        })
+    }
+
     async fn reserved_read() -> (Self, Open, Command) {
         let mut fixture = Self::new(1).await;
         let mut offers = Reservations::negotiated(true);
@@ -346,6 +356,130 @@ async fn a_reserved_read_rechecks_the_exact_fence_and_principal() {
         assert!(fixture.stream(2).authorized_until.is_none());
         assert!(fixture.drain_data().is_empty());
         assert_eq!(fixture.actor.http_maintenance.openings, [1, 1, 0]);
+    }
+}
+
+/// An exit that has been quiet, with a fresh offer of its own at the owner.
+/// The caller loses the grant after that offer was made and before its use.
+#[tokio::test]
+async fn a_grant_removed_between_a_renewed_offer_and_its_use_runs_nothing() {
+    for change in ["grant", "principal", "credential", "owner", "none"] {
+        let mut fixture = HttpFixture::new(1).await;
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .http_openings = Reservations::negotiated(true).with_renewal(true);
+        assert!(
+            fixture
+                .actor
+                .http_maintenance
+                .warm_exits
+                .ask(&fixture.key, std::time::Instant::now())
+        );
+        // The first stream of the fixture is the last one the exit has seen.
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), fixture.renewed_offer("quiet", 1))
+            .await;
+        let HttpAdmission::Admitted(registration) = fixture
+            .start_http_request(1, crate::actor::HttpOpening::BodylessRead)
+            .await
+            .unwrap()
+        else {
+            panic!("the stream must be admitted locally");
+        };
+        fixture.registrations.push(*registration);
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("expected OPEN");
+        };
+        assert_eq!(open.metadata[http_open::RESERVATION], "quiet");
+        let mut read = tokio::time::timeout(StdDuration::from_secs(2), fixture.actor.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Command::ChallengeAuthorized { result, .. } = &mut read else {
+            panic!("every use of an offer reads the catalog");
+        };
+        let (grant, owner, identity, _) = result.as_mut().as_mut().unwrap();
+        match change {
+            "grant" => *grant = None,
+            "principal" => grant.as_mut().unwrap().principal_id = Uuid::nil(),
+            "credential" => identity.as_mut().unwrap().credential_active = false,
+            "owner" => owner.as_mut().unwrap().token.boot_id.push('x'),
+            _ => {}
+        }
+        let (tx, mut rx) = oneshot::channel();
+        fixture.actor.write_echo_stream(
+            fixture.key.clone(),
+            open.stream_id,
+            open.operation_id.clone(),
+            request_bytes(),
+            tx,
+        );
+        fixture.actor.handle(read).await;
+        let answer = fixture.recv_control().await;
+        if change == "none" {
+            assert!(matches!(answer, ControlMessage::AuthorizationConfirmed(_)));
+            assert_eq!(fixture.drain_data().len(), 1);
+            continue;
+        }
+        assert!(
+            matches!(answer, ControlMessage::AuthorizationInvalidated(_)),
+            "{change}"
+        );
+        assert!(rx.try_recv().unwrap().is_err(), "{change}");
+        assert!(fixture.stream(open.stream_id).authorized_until.is_none());
+        assert!(fixture.drain_data().is_empty(), "{change}");
+    }
+}
+
+#[tokio::test]
+async fn an_offer_that_was_not_asked_for_is_never_used() {
+    for (selected, asked, stream_id, closes) in [
+        (true, true, 1, false),
+        (true, false, 1, false),
+        (false, true, 1, true),
+        (true, true, 1_000, true),
+    ] {
+        let mut fixture = HttpFixture::new(1).await;
+        fixture
+            .actor
+            .session_mut(&fixture.key)
+            .unwrap()
+            .http_openings = Reservations::negotiated(true).with_renewal(selected);
+        if asked {
+            fixture
+                .actor
+                .http_maintenance
+                .warm_exits
+                .ask(&fixture.key, std::time::Instant::now());
+        }
+        let offer = fixture.renewed_offer("own", stream_id);
+        fixture
+            .actor
+            .inbound_control(fixture.key.clone(), offer)
+            .await;
+        assert_eq!(
+            fixture.actor.session_for(&fixture.key).is_none(),
+            closes,
+            "{selected} {asked} {stream_id}"
+        );
+        if closes {
+            continue;
+        }
+        let HttpAdmission::Admitted(registration) = fixture
+            .start_http_request(1, crate::actor::HttpOpening::BodylessRead)
+            .await
+            .unwrap()
+        else {
+            panic!("expected ordinary HTTP admission");
+        };
+        fixture.registrations.push(*registration);
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("expected OPEN");
+        };
+        assert_eq!(open.metadata.contains_key(http_open::RESERVATION), asked);
     }
 }
 
