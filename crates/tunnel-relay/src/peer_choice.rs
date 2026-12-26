@@ -74,6 +74,8 @@ pub(crate) enum Why {
     Refused,
     /// It was near and clean before, and that did not last.
     Waits,
+    /// HTTP/3 does not get through, so everything takes the next in the list.
+    NoHttp3,
 }
 
 impl Why {
@@ -86,6 +88,7 @@ impl Why {
             Self::NoAnswer => "no_answer",
             Self::Refused => "refused",
             Self::Waits => "waits",
+            Self::NoHttp3 => "no_http3",
         }
     }
 }
@@ -322,6 +325,8 @@ struct Link {
     judge: Judge,
     /// What this relay had sent when it last asked the other one.
     asked_at: u64,
+    /// What carries everything that does not go over the nearby connection.
+    stands_over: PeerCarrier,
 }
 
 /// A link that carried fewer packets than this since the last look is not
@@ -359,6 +364,7 @@ impl Links {
                         destination,
                         judge: Judge::new(now),
                         asked_at: 0,
+                        stands_over: PeerCarrier::Http3,
                     }
                 }
             };
@@ -385,13 +391,34 @@ impl Link {
             transport: if self.judge.is_near() {
                 PeerCarrier::Http2
             } else {
-                PeerCarrier::Http3
+                self.stands_over
             },
-            why: self.judge.why(),
+            why: if self.stands_over == PeerCarrier::Http3 {
+                self.judge.why()
+            } else {
+                Why::NoHttp3
+            },
         }
     }
 
+    /// Whether there is a choice to make. Everything is on HTTP/2 already
+    /// where HTTP/3 does not get through.
+    async fn stands_over_http3(&mut self, peer: &PeerRuntime) -> bool {
+        if let Some(now) = peer.client.stands_over(&self.destination).await
+            && now != self.stands_over
+        {
+            peer.client.leave_nearby(&self.destination);
+            self.judge = Judge::new(Instant::now());
+            self.stands_over = now;
+            self.tell();
+        }
+        self.stands_over == PeerCarrier::Http3
+    }
+
     async fn look(&mut self, peer: &PeerRuntime) {
+        if !self.stands_over_http3(peer).await {
+            return;
+        }
         let here = peer.client.path_to(&self.destination).await;
         let sent = here.map_or(0, |path| path.sent);
         if !self.judge.is_near() && sent.saturating_sub(self.asked_at) < WORTH_A_LOOK {
@@ -420,10 +447,15 @@ impl Link {
             }
             Verdict::GoBack => peer.client.leave_nearby(&self.destination),
         }
+        self.tell();
+    }
+
+    fn tell(&self) {
+        let choice = self.choice();
         tracing::info!(
-            peer_node_id = self.target.node_id(),
-            peer_transport = self.choice().transport.as_str(),
-            why = self.judge.why().as_str(),
+            peer_node_id = choice.node_id,
+            peer_transport = choice.transport.as_str(),
+            why = choice.why.as_str(),
             round_trip_us = self.judge.round_trip().map(|it| it.as_micros() as u64),
             "chose what the calls to a relay peer take"
         );

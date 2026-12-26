@@ -3,9 +3,12 @@
 //! Every connection counts this for what its own side sends. The two relays
 //! tell each other, because a lossy link shows only to whoever sends over it.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use super::{PeerClient, PeerDestination, PeerLink, PeerServerDiagnostics, PoolCommand};
+use super::{
+    ClientConnection, PeerCarrier, PeerClient, PeerDestination, PeerLink, PeerServerDiagnostics,
+    PoolCommand,
+};
 
 /// What one side has seen of the connections between two relays.
 ///
@@ -60,19 +63,33 @@ impl PeerClient {
     pub async fn path_to(&self, destination: &PeerDestination) -> Option<PeerPath> {
         let mut path = None;
         for client in self.with_its_nearby() {
-            let connections = client.ask_pool(|reply| PoolCommand::List { reply }).await;
-            for connection in connections.unwrap_or_default() {
-                let there = &connection.destination;
-                if there.address == destination.address
-                    && there.server_name == destination.server_name
-                    && !connection.connection.is_closed()
-                {
-                    let seen = connection.connection.path();
-                    path = path.into_iter().chain(seen).reduce(PeerPath::and);
-                }
+            for connection in client.open_to(destination).await {
+                let seen = connection.connection.path();
+                path = path.into_iter().chain(seen).reduce(PeerPath::and);
             }
         }
         path
+    }
+
+    /// What the connections to `destination` run over, without those that
+    /// [`Self::go_nearby`] opened. While they move, the one listed first.
+    pub async fn stands_over(&self, destination: &PeerDestination) -> Option<PeerCarrier> {
+        let open = self.open_to(destination).await;
+        open.iter()
+            .min_by_key(|connection| connection.carrier)
+            .map(|connection| connection.runs_over)
+    }
+
+    async fn open_to(&self, destination: &PeerDestination) -> Vec<Arc<ClientConnection>> {
+        let connections = self.ask_pool(|reply| PoolCommand::List { reply }).await;
+        let mut connections = connections.unwrap_or_default();
+        connections.retain(|connection| {
+            let there = &connection.destination;
+            there.address == destination.address
+                && there.server_name == destination.server_name
+                && !connection.connection.is_closed()
+        });
+        connections
     }
 }
 
