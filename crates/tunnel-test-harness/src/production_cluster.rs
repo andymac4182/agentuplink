@@ -6503,6 +6503,7 @@ async fn start_relay(
             ListenerSocketOptions {
                 device_masque: config.device_masque,
                 device_masque_congestion: config.device_masque_congestion,
+                device_masque_restart: None,
                 cloudfront: None,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,

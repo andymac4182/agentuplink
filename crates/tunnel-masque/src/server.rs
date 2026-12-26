@@ -2,8 +2,9 @@
 //! connection. The public WebSocket and MASQUE paths share relay admission.
 
 use crate::{
-    Error, HEADER_LIMIT, QuicProfile, Role, SETUP, Socket, WindowProfile, WindowSettings,
-    apply_quic_window, handshake, quic_config, socket::ServerStream, target::offer_port, tcp, udp,
+    Error, HEADER_LIMIT, QuicProfile, RestartSecret, Role, SETUP, Socket, WindowProfile,
+    WindowSettings, apply_quic_window, handshake, quic_config, socket::ServerStream,
+    target::offer_port, tcp, udp,
 };
 use bytes::Bytes;
 use http::Response;
@@ -252,6 +253,18 @@ impl Server {
         limit: usize,
         profile: impl Into<QuicProfile>,
     ) -> Result<Self, Error> {
+        Self::bind_after_restart(addr, tls, limit, profile, None)
+    }
+
+    /// [`Self::bind_with_profile`], and devices whose connections ended with
+    /// an earlier process that had the same secret are told so.
+    pub fn bind_after_restart(
+        addr: SocketAddr,
+        tls: Arc<rustls::ServerConfig>,
+        limit: usize,
+        profile: impl Into<QuicProfile>,
+        restart: Option<&RestartSecret>,
+    ) -> Result<Self, Error> {
         let quic = profile.into();
         if !(1..=4096).contains(&limit) {
             return Err(Error::Limit);
@@ -266,7 +279,7 @@ impl Server {
             .transport_config(quic_config(quic))
             .max_incoming(limit)
             .migration(false);
-        let endpoint = udp::server(server, addr).map_err(|_| Error::Transport)?;
+        let endpoint = udp::server(server, addr, restart).map_err(|_| Error::Transport)?;
         let local = endpoint.local_addr().map_err(|_| Error::Transport)?;
         Ok(Self {
             endpoint,

@@ -2059,11 +2059,26 @@ impl ServeConfig {
         })
     }
 
+    /// From the listener's own key, which its successor has too, and what
+    /// tells relays apart that share that key.  A key that cannot be read
+    /// fails the start where it is needed.
+    fn device_masque_restart(&self) -> Option<tunnel_masque::RestartSecret> {
+        let key = self
+            .device_masque
+            .then(|| std::fs::read(&self.device_tls_private_key).ok())??;
+        let listener = format!("{}\0{}", self.node_id, self.device_bind);
+        Some(tunnel_masque::RestartSecret::derive(
+            &key,
+            listener.as_bytes(),
+        ))
+    }
+
     fn base_listener_options(&self) -> Result<crate::ListenerSocketOptions, ConfigError> {
         let capacity = self.listener_capacity();
         Ok(crate::ListenerSocketOptions {
             device_masque: self.device_masque,
             device_masque_congestion: self.device_masque_congestion,
+            device_masque_restart: self.device_masque_restart(),
             // M6-C193: only consumer HTTP connections turn over; device
             // control and data sockets never do.
             consumer: tunnel_transport::AcceptedSocketOptions {

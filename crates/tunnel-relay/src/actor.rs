@@ -24983,6 +24983,8 @@ pub struct ListenerSocketOptions {
     pub device_masque: bool,
     /// The relay's HTTP/3 MASQUE sender. The exit chooses its own.
     pub device_masque_congestion: tunnel_protocol::congestion::MasqueCongestion,
+    /// Lets devices over HTTP/3 hear at once that this relay has restarted.
+    pub device_masque_restart: Option<tunnel_masque::RestartSecret>,
     /// Require a pinned CloudFront TLS peer and authenticate the viewer
     /// certificate on every device WebSocket request.
     pub cloudfront: Option<crate::CloudFrontOptions>,
@@ -25311,7 +25313,7 @@ impl Relay {
         // listener task. The boot-fence startup path owns failure cleanup.
         let masque_server = match &listeners {
             PublicListeners::Sockets { device_tls, .. } if listener_options.device_masque => Some(
-                tunnel_masque::Server::bind_with_profile(
+                tunnel_masque::Server::bind_after_restart(
                     device_addr,
                     device_tls.clone(),
                     listener_options.device.capacity.max_connections,
@@ -25323,6 +25325,7 @@ impl Relay {
                         },
                         congestion: listener_options.device_masque_congestion,
                     },
+                    listener_options.device_masque_restart.as_ref(),
                 )
                 .map_err(|error| {
                     cancel.cancel();

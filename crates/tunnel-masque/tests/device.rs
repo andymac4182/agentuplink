@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, mpsc, oneshot},
+    net::{TcpListener, UdpSocket},
+    sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -25,8 +25,8 @@ use tunnel_identity::{
     load_client_config_from_pem, load_server_config_from_pem, parse_leaf_identity,
 };
 use tunnel_masque::{
-    Error, Handler, Message, QuicProfile, Role, Server, Socket, WindowProfile, connect, connect_h2,
-    connect_h2_with_profile, connect_with_profile, serve_h2,
+    Error, Handler, Message, QuicProfile, RestartSecret, Role, Server, Socket, WindowProfile,
+    connect, connect_h2, connect_h2_with_profile, connect_with_profile, serve_h2,
 };
 use tunnel_protocol::{MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, congestion::MasqueCongestion};
 
@@ -718,4 +718,91 @@ async fn automatic_pongs_keep_the_original_ping_visible_to_silence_detection() {
     })
     .await
     .expect("automatic pong timed out");
+}
+
+/// Nothing tells a device over HTTP/3 that its relay's process has gone.  The
+/// next process at that address does, once the device sends something, if it
+/// has the secret of the first.
+#[tokio::test]
+async fn a_restarted_listener_ends_the_connections_of_the_one_before() {
+    timeout(Duration::from_secs(30), async {
+        assert!(hears_of_the_restart(b"the listener's key").await);
+        assert!(!hears_of_the_restart(b"another key").await);
+    })
+    .await
+    .expect("a device hears of the restart or not");
+}
+
+async fn hears_of_the_restart(successor: &[u8]) -> bool {
+    let (tls, client) = certificates("device");
+    let handler: Handler = Arc::new(|incoming| {
+        Box::pin(async move {
+            let Ok(mut socket) = incoming.accept(MAX_CONTROL_MESSAGE_BYTES).await else {
+                return;
+            };
+            while let Some(Ok(message)) = socket.next().await {
+                socket.send(message).await.expect("echo");
+            }
+        })
+    });
+    let stop = CancellationToken::new();
+    let mut tasks = JoinSet::new();
+    let mut listen = |key: &[u8]| {
+        let server = Server::bind_after_restart(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            tls.clone(),
+            PLACES,
+            WindowProfile::Standard,
+            Some(&RestartSecret::derive(key, b"relay")),
+        )
+        .expect("bind");
+        let address = server.local_addr();
+        tasks.spawn(server.serve(handler.clone(), CancellationToken::new(), stop.clone()));
+        address
+    };
+    // Packets go to the first listener, and to its successor from one moment
+    // on, as when a process is killed and another takes its port.
+    let (first, second) = (listen(b"the listener's key"), listen(successor));
+    let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let (switch, mut to) = watch::channel(first);
+    let path = tokio::spawn(async move {
+        let (mut out, mut home) = ([0; 2048], [0; 2048]);
+        let mut device = None;
+        loop {
+            tokio::select! {
+                Ok((length, from)) = front.recv_from(&mut out) => {
+                    device = Some(from);
+                    let to = *to.borrow_and_update();
+                    back.send_to(&out[..length], to).await.unwrap();
+                }
+                Ok((length, from)) = back.recv_from(&mut home) => {
+                    if from == *to.borrow() && let Some(device) = device {
+                        front.send_to(&home[..length], device).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let limit = MAX_CONTROL_MESSAGE_BYTES;
+    let mut socket = connect("127.0.0.1", port, client, Role::Control, None, limit)
+        .await
+        .expect("connect");
+    let ping = Message::Ping(Bytes::from_static(b"still there?"));
+    socket.send(ping.clone()).await.unwrap();
+    assert_eq!(socket.next().await.unwrap().unwrap(), ping);
+
+    switch.send_replace(second);
+    let _ = socket.send(ping).await;
+    let heard = match timeout(Duration::from_secs(3), socket.next()).await {
+        Err(_) => false,
+        Ok(None | Some(Err(_))) => true,
+        Ok(Some(Ok(message))) => panic!("the successor answered {message:?}"),
+    };
+    path.abort();
+    stop.cancel();
+    tasks.shutdown().await;
+    heard
 }
