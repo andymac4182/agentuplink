@@ -1,22 +1,13 @@
-import { DriverError } from '../src/index.ts';
 import { FakeDriver, FakeProvider, driverContract } from '../src/testing/index.ts';
+import { pretendShell } from './shell.ts';
 
 driverContract('a pretend provider', async () => {
   const provider = new FakeProvider();
-  // Enough of a shell for the shared test.
-  provider.answer = ([program, , script = '', , first]) => {
-    if (program === 'sleep') {
-      return { exitCode: 137, output: '' };
-    }
-    if (script.startsWith('head')) {
-      throw new DriverError('unavailable', 'the program printed too much');
-    }
-    return { exitCode: 3, output: `${first}\n` };
-  };
+  provider.answer = pretendShell;
   return {
     open: () => new FakeDriver(provider),
     image: { kind: 'oci', ref: 'pretend' },
-    size: { cpus: 1, memoryGb: 1, diskGb: 1, arch: 'x64' },
+    size: { cpus: 1, memoryGb: 1, diskGb: 1 },
     patience: 1,
     work: {
       leave: async (id) => { provider.held.get(id)?.files.set('work', 'done'); },

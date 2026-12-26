@@ -573,6 +573,33 @@ async fn e1_14_open_toward_an_excused_peer_fails_at_once_and_resumes_after_its_r
     fixture.shutdown().await;
 }
 
+/// Without a connection nothing was sent, and the caller is told so. The route
+/// is withdrawn all the same.
+#[tokio::test]
+async fn a_request_that_finds_nobody_was_not_sent() {
+    let mut fixture = AbsenceFixture::ready().await;
+    let binding = destination_binding(&fixture.h3.target);
+    fixture.stop_peer_listener().await;
+    timeout(Duration::from_secs(5), async {
+        let client = &fixture.runtime.client;
+        let open = |stats: tunnel_transport::PeerPoolStats| {
+            stats.pooled_connections.iter().any(|one| !one.closed)
+        };
+        while open(client.pool_stats().await) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the listener closes its connections");
+    let (nobody, _) = open_to_destination(&fixture, &binding, "nobody").await;
+    assert!(
+        matches!(nobody, Err(PeerRuntimeError::NotReached(_))),
+        "{nobody:?}"
+    );
+    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    fixture.shutdown_stopped().await;
+}
+
 /// E1-33: a stopped listener whose relay announced its departure is excused
 /// on the first pass, through the real probe and the real refresh pass, when
 /// the marker names the boot whose beacon this relay read while the peer
@@ -660,10 +687,12 @@ async fn mpath07_a_failed_request_excuses_a_peer_that_announced_its_stop() {
             loop {
                 let calls = (0..8).map(|_| open_to_destination(&fixture, &binding, "mpath07"));
                 let results = futures_util::future::join_all(calls).await;
-                if results
-                    .iter()
-                    .any(|(result, _)| matches!(result, Err(PeerRuntimeError::Transport(_))))
-                {
+                if results.iter().any(|(result, _)| {
+                    matches!(
+                        result,
+                        Err(PeerRuntimeError::Transport(_) | PeerRuntimeError::NotReached(_))
+                    )
+                }) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;

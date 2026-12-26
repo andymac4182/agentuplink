@@ -192,7 +192,9 @@ const WIRE_SENTINEL_SLICE: usize = 256;
 /// caller can allocate a different UDP port.  Outside a C11 child this does
 /// nothing and returns `Ok(true)`.
 pub(crate) fn hold_udp_endpoint_tcp_twin(address: SocketAddr) -> Result<bool> {
-    if capture_dir().is_none() {
+    // Relays that use TCP between them listen on the twin themselves, which
+    // keeps every other socket off it just as well.
+    if capture_dir().is_none() || crate::production_cluster::peers_use_tcp()? {
         return Ok(true);
     }
     hold_twin_with_owner(address)
@@ -250,11 +252,11 @@ pub(crate) fn record_udp_endpoint_sentinel(address: SocketAddr) -> Result<()> {
 /// port whose twin is taken is released and another is drawn, within a fixed
 /// bound.
 pub(crate) fn bind_twinned_loopback_udp() -> Result<std::net::UdpSocket> {
+    if crate::production_cluster::peers_use_tcp()? {
+        let mut free = |address| Ok(std::net::TcpListener::bind(address).is_ok());
+        return bind_twinned_loopback_udp_in(Some(&mut free));
+    }
     if capture_dir().is_none() {
-        if crate::production_cluster::peers_use_tcp()? {
-            let mut free = |address| Ok(std::net::TcpListener::bind(address).is_ok());
-            return bind_twinned_loopback_udp_in(Some(&mut free));
-        }
         return bind_twinned_loopback_udp_in(None);
     }
     bind_twinned_loopback_udp_in(Some(&mut hold_twin_with_owner))

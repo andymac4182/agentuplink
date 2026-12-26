@@ -52,7 +52,7 @@ use crate::{
     config::{RelayLimits, RelayOptions},
     consumer_write_diagnostics::{ConsumerWriteDiagnostics, ConsumerWriteScope},
     http,
-    http_forward_diagnostics::HttpForwardDiagnostics,
+    http_forward_diagnostics::{HttpForwardDiagnostics, OwnerRecords},
     membership_runtime::PeerAdmissionCancellation,
     peer_consumer_transport_diagnostics::{
         PeerConsumerDiagnosticContext, PeerConsumerDiagnosticH3Code, PeerConsumerDiagnosticRole,
@@ -362,6 +362,8 @@ const OWNER_FORGET_FAILURE_TIMEOUT: Duration = Duration::from_secs(5);
 // still arrive late.  The active stream ceiling is separately enforced
 // below, making this an explicit total-entry bound of at most 2 * N.
 const RETAINED_ECHO_STREAM_FACTOR: usize = 2;
+/// Places of an exit that has not agreed on more.
+const STANDARD_STREAMS_PER_EXIT: usize = 64;
 const AUTHORITY_UNAVAILABLE: &str = "AUTHORITY_UNAVAILABLE";
 /// Typed session close reason when this relay surrenders the device ownership
 /// it holds because its own served peer key is no longer approved by its own
@@ -3222,6 +3224,8 @@ fn signal_writer_barrier(
 pub(crate) struct QueueCharge {
     budget: QueueBudget,
     bytes: usize,
+    /// It is a frame for the exit's data socket.
+    for_writer: bool,
     released: bool,
 }
 
@@ -3230,13 +3234,24 @@ impl QueueCharge {
         Self {
             budget,
             bytes,
+            for_writer: false,
             released: false,
         }
+    }
+
+    fn for_writer(budget: QueueBudget, bytes: usize) -> Self {
+        budget.usage.writer_bytes.fetch_add(bytes, Ordering::AcqRel);
+        let mut charge = Self::new(budget, bytes);
+        charge.for_writer = true;
+        charge
     }
 
     pub(crate) fn release(&mut self) {
         if !self.released {
             self.released = true;
+            if self.for_writer {
+                self.budget.written(self.bytes);
+            }
             self.budget.release(self.bytes);
         }
     }
@@ -3283,11 +3298,18 @@ pub(crate) struct QueuedBytes {
 }
 
 impl QueuedBytes {
+    /// A queued frame that is charged to `budget`, as `queue_data` does it.
+    #[cfg(test)]
+    pub(crate) fn for_test(bytes: Vec<u8>, budget: &QueueBudget) -> Self {
+        assert!(budget.reserve_data(bytes.len()));
+        Self::new(bytes, budget.clone())
+    }
+
     fn new(bytes: Vec<u8>, budget: QueueBudget) -> Self {
         let length = bytes.len();
         Self {
             bytes,
-            charge: QueueCharge::new(budget, length),
+            charge: QueueCharge::for_writer(budget, length),
         }
     }
 
@@ -3548,6 +3570,8 @@ pub(crate) struct QueueBudget {
 struct QueueUsage {
     bytes: AtomicUsize,
     waiting_http_bytes: AtomicUsize,
+    /// The frames in `bytes` that wait for the exit's data socket.
+    writer_bytes: AtomicUsize,
     room: Notify,
 }
 
@@ -3555,6 +3579,11 @@ impl QueueBudget {
     #[cfg(test)]
     pub(crate) fn current(&self) -> usize {
         self.usage.bytes.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(limit: usize) -> Self {
+        Self::new(limit)
     }
 
     fn new(limit: usize) -> Self {
@@ -3621,6 +3650,19 @@ impl QueueBudget {
                     .data_limit()
                     .saturating_sub(http_stream::MAX_WRITE_CHARGE)
         {
+            self.usage.room.notify_waiters();
+        }
+    }
+
+    /// Enough of a transfer waits for the data socket already.
+    fn writer_is_busy(&self) -> bool {
+        self.usage.writer_bytes.load(Ordering::Acquire) >= http_stream::BULK_QUEUE_BYTES
+    }
+
+    fn written(&self, bytes: usize) {
+        let before = self.usage.writer_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        let limit = http_stream::BULK_QUEUE_BYTES;
+        if before >= limit && before - bytes < limit {
             self.usage.room.notify_waiters();
         }
     }
@@ -4349,6 +4391,11 @@ impl DataCarrier {
 }
 
 impl DeviceSession {
+    fn owner_id(&self) -> &str {
+        self.owner_id
+            .get_or_init(|| runtime::owner_id(&self.owner).into_boxed_str())
+    }
+
     fn settling_opens(&self) -> bool {
         self.rotation
             .as_ref()
@@ -4635,6 +4682,16 @@ struct M2Stream {
     open_refusal: StreamOpenRefusal,
 }
 
+impl M2Stream {
+    /// End the stream, and list it in its session's `ended`. Both change
+    /// together here and nowhere else: a stream that is ended but not listed
+    /// would keep its place on the exit for as long as the session lasts.
+    fn end(&mut self, ended: &mut BTreeSet<u64>) {
+        self.terminal = true;
+        ended.insert(self.sequence.stream_id());
+    }
+}
+
 /// The two bounded, immutable results an adapter may need after its stream's
 /// cancellation token fires.  They are kept together so every existing owner
 /// and peer registration carries the terminal-cause latch without adding a
@@ -4645,7 +4702,30 @@ struct M2Stream {
 pub(crate) struct StreamOpenRefusalState {
     open: std::sync::OnceLock<&'static str>,
     terminal: std::sync::OnceLock<StreamTerminalCause>,
-    refused: tokio::sync::Notify,
+    /// Request bytes went ahead of an OPENED that has yet to come, so a
+    /// refusal can still arrive after the reset of those bytes.  True while
+    /// an [`UndecidedOpen`] lives.
+    undecided: AtomicBool,
+    /// When every wait for a word about a RESET ends, whoever waits.
+    grace: std::sync::OnceLock<tokio::time::Instant>,
+    decided: tokio::sync::Notify,
+}
+
+/// Held by a stream whose request left ahead of its OPENED.  Dropped at the
+/// OPENED, and with the stream.
+pub(crate) struct UndecidedOpen(StreamOpenRefusal);
+
+impl UndecidedOpen {
+    pub(crate) fn new(refusal: &StreamOpenRefusal) -> Self {
+        refusal.undecided.store(true, Ordering::Release);
+        Self(Arc::clone(refusal))
+    }
+}
+
+impl Drop for UndecidedOpen {
+    fn drop(&mut self) {
+        self.0.decide();
+    }
 }
 
 impl StreamOpenRefusalState {
@@ -4658,20 +4738,52 @@ impl StreamOpenRefusalState {
 
     pub(crate) fn set(&self, code: &'static str) -> Result<(), &'static str> {
         self.open.set(code)?;
-        self.refused.notify_waiters();
+        self.decide();
         Ok(())
     }
 
-    /// Wait a bounded time for a refusal still in flight on the control
-    /// socket. The exit resets held early DATA on the other socket, and
-    /// that reset can arrive first.
-    pub(crate) async fn wait(&self, grace: Duration) -> Option<&'static str> {
-        let refused = self.refused.notified();
-        tokio::pin!(refused);
-        // Register before the check, so a refusal between them is not lost.
-        refused.as_mut().enable();
-        if self.open.get().is_none() {
-            let _ = tokio::time::timeout(grace, refused).await;
+    fn decide(&self) {
+        self.undecided.store(false, Ordering::Release);
+        self.decided.notify_waiters();
+    }
+
+    /// The one deadline of every wait for a word about this stream's RESET.
+    /// The first to ask starts it.
+    pub(crate) fn grace_ends(&self) -> tokio::time::Instant {
+        *self
+            .grace
+            .get_or_init(|| tokio::time::Instant::now() + crate::http::forward::RESULT_STATUS_GRACE)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_undecided(&self) -> bool {
+        self.undecided.load(Ordering::Acquire)
+    }
+
+    /// Resolves once this OPEN has been refused.
+    pub(crate) async fn refused(&self) {
+        loop {
+            let decided = self.decided.notified();
+            tokio::pin!(decided);
+            decided.as_mut().enable();
+            if self.open.get().is_some() {
+                return;
+            }
+            decided.await;
+        }
+    }
+
+    /// Wait for a refusal still in flight on the control socket. The exit
+    /// resets held early DATA on the other socket, and that reset can arrive
+    /// first. There is nothing to wait for unless request bytes went ahead
+    /// of an OPENED that has yet to come.
+    pub(crate) async fn wait(&self) -> Option<&'static str> {
+        let decided = self.decided.notified();
+        tokio::pin!(decided);
+        // Register before the check, so a decision between them is not lost.
+        decided.as_mut().enable();
+        if self.undecided.load(Ordering::Acquire) {
+            let _ = tokio::time::timeout_at(self.grace_ends(), decided).await;
         }
         self.open.get().copied()
     }
@@ -5161,6 +5273,9 @@ impl Drop for SessionEnd {
 struct DeviceSession {
     identity: DeviceIdentity,
     owner: OwnerToken,
+    /// [`runtime::owner_id`] of `owner`, which never changes, from the first
+    /// call on; an idle session holds none.
+    owner_id: std::sync::OnceLock<Box<str>>,
     key: SessionKey,
     control_tx: mpsc::Sender<ControlOutbound>,
     /// The session's one active data socket: its identity and its writer,
@@ -5183,6 +5298,9 @@ struct DeviceSession {
     connector_rejected_log: connector_rejected::RejectedLogWindow,
     /// Boxed, because a session that has had one call keeps its table.
     streams: HashMap<u64, Box<M2Stream>>,
+    /// The streams in `streams` whose `terminal` is set: the only ones that
+    /// can be ready for their FORGET, which every frame looks for.
+    ended: BTreeSet<u64>,
     /// Highest stream ID whose authenticated owner FORGET completed. Stream
     /// IDs never reuse, so late frames at or below this watermark are stale
     /// data and must be ignored rather than treated as a session-wide fault.
@@ -5932,6 +6050,9 @@ pub struct RelayHandle {
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
     http_hop_aggregates: crate::http::forward::HopAggregates,
+    /// Where the consumer routes count the calls of each exit, so that the
+    /// calls which other relays forward are counted with them.
+    exit_counts: Arc<std::sync::OnceLock<Arc<crate::http::ScopedAdmission>>>,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
     /// See [`RelayActor::fault`].
@@ -6199,6 +6320,29 @@ impl RelayHandle {
         .await
     }
 
+    /// Keep the actor from taking commands and fill its mailbox, so that the
+    /// next one waits for room. Dropping the returned sender stops the relay
+    /// as planned. Blocks a thread meanwhile.
+    pub(crate) async fn stop_behind_a_full_mailbox_for_test(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (entered, blocked) = oneshot::channel();
+        self.tx
+            .send(Command::TestMutate(Box::new(move |actor| {
+                let _ = entered.send(());
+                let _ = held.recv();
+                actor.options.shutdown.cancel();
+            })))
+            .await
+            .expect("actor accepts the test mutation");
+        blocked.await.expect("the actor is held");
+        while self
+            .tx
+            .try_send(Command::TestMutate(Box::new(|_| {})))
+            .is_ok()
+        {}
+        release
+    }
+
     async fn mutate_for_test<T: Send + 'static>(
         &self,
         mutate: impl FnOnce(&mut RelayActor) -> T + Send + 'static,
@@ -6299,6 +6443,7 @@ impl RelayHandle {
             peer_fault_diagnostics: PeerFaultDiagnostics::default(),
             http_forward_diagnostics: HttpForwardDiagnostics::default(),
             http_hop_aggregates: crate::http::forward::HopAggregates::default(),
+            exit_counts: Arc::default(),
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
@@ -6362,6 +6507,7 @@ impl RelayHandle {
             peer_consumer_diagnostics: handle.peer_consumer_diagnostics.clone(),
             peer_fault_diagnostics: handle.peer_fault_diagnostics.clone(),
             http_forward_diagnostics: handle.http_forward_diagnostics.clone(),
+            http_owner_records: OwnerRecords::default(),
             wide_credit,
             http_maintenance: HttpMaintenance::default(),
             cleanup: Some(cleanup),
@@ -6845,7 +6991,7 @@ impl RelayHandle {
     ) -> Result<HttpStreamRegistration, RelayError> {
         let (mut request_id, opening) = match route {
             HttpRoute::Local(kind) => (None, kind),
-            HttpRoute::Forwarded(id) => (Some(id), HttpOpening::Ordinary),
+            HttpRoute::Forwarded(id, kind) => (Some(id), kind),
         };
         let mut expected = None;
         let mut wait_deadline = None;
@@ -7085,6 +7231,10 @@ impl RelayHandle {
     /// relay.
     pub(crate) fn http_forward_diagnostics(&self) -> &HttpForwardDiagnostics {
         &self.http_forward_diagnostics
+    }
+
+    pub(crate) fn exit_counts(&self) -> &std::sync::OnceLock<Arc<crate::http::ScopedAdmission>> {
+        &self.exit_counts
     }
 
     /// The per-peer aggregate bounds shared by this relay's HTTP peer hops.
@@ -7791,6 +7941,7 @@ struct RelayActor {
     peer_consumer_diagnostics: PeerConsumerDiagnostics,
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
+    http_owner_records: OwnerRecords,
     /// What may still be promised to HTTP streams above the ordinary window.
     wide_credit: http_stream::WideCredit,
     http_maintenance: HttpMaintenance,
@@ -7880,7 +8031,7 @@ impl RelayActor {
         if dedicated_http && session.http_openings.large_profile() {
             configured.min(crate::HTTP_OPEN_SMALL_256_STREAMS)
         } else {
-            configured.min(64)
+            configured.min(STANDARD_STREAMS_PER_EXIT)
         }
     }
 
@@ -9499,6 +9650,8 @@ impl RelayActor {
                 unary_tombstones: HashMap::new(),
                 connector_rejected_log: connector_rejected::RejectedLogWindow::default(),
                 streams: HashMap::new(),
+                ended: std::collections::BTreeSet::new(),
+                owner_id: std::sync::OnceLock::new(),
                 forgotten_stream_through: 0,
                 late_resets: Default::default(),
                 owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
@@ -10532,9 +10685,12 @@ impl RelayActor {
             Self::stream_limit_for_session(configured_stream_limit, session, dedicated_http);
         let mut windows = session.http_windows;
         let mut active_streams = 0;
+        let mut callers_streams = 0;
         for stream in session.streams.values() {
             let active = Self::occupies_connector_stream_slot(stream);
             active_streams += usize::from(active);
+            callers_streams +=
+                usize::from(active && stream.consumer.principal_id == consumer.principal_id);
             let Some(state) = &stream.http else { continue };
             // Extended HTTP retains the excess above each reserved floor
             // through FORGET. A terminal stream may still hold replay.
@@ -10550,7 +10706,17 @@ impl RelayActor {
         }
         let retained_stream_limit = stream_limit.saturating_mul(RETAINED_ECHO_STREAM_FACTOR);
         let journal_full = session.http_reclaim.full(session.streams.len());
+        // The relay that took the call keeps places free for other callers.
+        // Here the calls from all relays meet, so the same rule holds again.
+        let at_share = stream_limit > STANDARD_STREAMS_PER_EXIT
+            && self.options.limits.shares_exits()
+            && !crate::config::caller_may_take(
+                callers_streams,
+                stream_limit.saturating_sub(active_streams),
+            )
+            && !crate::is_public_edge(&consumer);
         if active_streams >= stream_limit
+            || at_share
             || session.streams.len() >= retained_stream_limit
             || journal_full
         {
@@ -10673,12 +10839,11 @@ impl RelayActor {
                 tunnel_protocol::HTTP_BODY_ZSTD_V1.to_owned(),
             );
         }
-        // Only an eligible owner-local proxy request can consume a slot.
+        // Only a request whose shape is known, here or from the ingress relay
+        // that forwarded it, can consume a slot.
         // The permit never authorizes bytes. The catalog must still answer
         // the exact context below before the writer is allowed to run.
-        let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response
-            && request_id.is_none()
-        {
+        let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response {
             session.reserve_http_open(&mut open, *opening, &digest, grant.revision)
         } else {
             None
@@ -10788,6 +10953,7 @@ impl RelayActor {
                 operation,
             );
             state.reserved_open = reserved.as_ref().map(|(_, _, shape)| *shape);
+            state.undecided = reserved.as_ref().map(|_| UndecidedOpen::new(&open_refusal));
             state.wide_credit = wide_credit;
             (Some(state), Some(watchers))
         } else {
@@ -11541,7 +11707,6 @@ impl RelayActor {
     /// stream budget/tombstone intact for the next tick. The same FIFO is used
     /// by QUIESCE, so successful FORGETs precede the next immutable roster.
     fn flush_owner_stream_forgets(&mut self, key: &SessionKey) -> bool {
-        let http_diagnostics = self.http_forward_diagnostics.clone();
         let Some(session) = self.session_for(key) else {
             self.owner_forgets.remove(key);
             return true;
@@ -11568,9 +11733,17 @@ impl RelayActor {
         let candidates = if settling_opens {
             Vec::new()
         } else {
+            debug_assert!(
+                session
+                    .streams
+                    .iter()
+                    .all(|(id, stream)| !stream.terminal || session.ended.contains(id)),
+                "an ended stream is not listed"
+            );
             session
-                .streams
+                .ended
                 .iter()
+                .filter_map(|id| session.streams.get_key_value(id))
                 .filter(|(stream_id, _)| {
                     !self
                         .owner_forgets
@@ -11727,6 +11900,8 @@ impl RelayActor {
                 return false;
             }
 
+            let mut owner_record = None;
+            let mut forget_record = None;
             let removed = if let Some(session) = self.session_mut(key) {
                 let matches = session
                     .streams
@@ -11747,6 +11922,7 @@ impl RelayActor {
                 } else if !matches {
                     false
                 } else if let Some(mut stream) = session.streams.remove(&stream_id) {
+                    session.ended.remove(&stream_id);
                     // The correlated FORGET is queued. On negotiated sessions
                     // the exit may still be waiting on a final data ACK.
                     if !is_rejected_open
@@ -11763,8 +11939,8 @@ impl RelayActor {
                     // A connector RESET can make an HTTP stream reclaimable
                     // before its relay task closes it; its bounded record
                     // is still taken exactly once.
-                    Self::record_http_owner_stream(&mut stream, &http_diagnostics);
-                    Self::record_http_forget(&stream, &http_diagnostics);
+                    owner_record = Self::http_owner_record(&mut stream);
+                    forget_record = Self::http_forget_record(&stream);
                     let received = stream.sequence.direction(Direction::ConnectorToRelay);
                     if received.receive_terminal() == Some(Terminal::Fin)
                         && matches!(
@@ -11794,6 +11970,12 @@ impl RelayActor {
             } else {
                 false
             };
+            if let Some(record) = owner_record {
+                self.http_owner_records.stream(record);
+            }
+            if let Some(record) = forget_record {
+                self.http_owner_records.forget(record);
+            }
             if !removed {
                 // A sent FORGET must never remove a different operation.
                 self.arm_owner_forget_deadline(key);
@@ -12284,7 +12466,7 @@ impl RelayActor {
             && raw
             && stream.pending_records.is_empty()
             && data_tx.is_none_or(|tx| !tx.is_closed())
-            && http_stream::temporarily_full(&queue_budget, body.len(), 0)
+            && http_stream::waits(&queue_budget, body.len())
             && let StreamWriteReply::Http(reply) = response
         {
             let _ = reply.send(HttpWrite::wait(
@@ -12980,7 +13162,6 @@ impl RelayActor {
         // Set with it: the refusal found no live carrier at all.
         let mut carrier_lost = false;
         let mut close_terminal = Terminal::Fin;
-        let http_diagnostics = self.http_forward_diagnostics.clone();
         let disposition = {
             let Some(session) = self.session_mut(key) else {
                 return true;
@@ -13006,8 +13187,10 @@ impl RelayActor {
                     // A connector RESET already ended an HTTP stream; its
                     // bounded high-water record is still taken once here
                     // (or at reclamation while a terminal is deferred).
-                    if stream.pending_terminal.is_none() {
-                        Self::record_http_owner_stream(stream, &http_diagnostics);
+                    if stream.pending_terminal.is_none()
+                        && let Some(record) = Self::http_owner_record(stream)
+                    {
+                        self.http_owner_records.stream(record);
                     }
                     return true;
                 }
@@ -13147,6 +13330,7 @@ impl RelayActor {
         // `release_echo_stream_state` drains the parked records, so the
         // close-site facts are read from live state and not reconstructed.
         let mut credit_held = false;
+        let mut owner_record = None;
         if let Some(session) = self.session_mut(key) {
             let queue_budget = session.queue_budget.clone();
             if let Some(stream) = session.streams.get_mut(&stream_id)
@@ -13166,7 +13350,7 @@ impl RelayActor {
                         OwnerUnregisterKind::ConsumerStream,
                     ));
                 }
-                stream.terminal = true;
+                stream.end(&mut session.ended);
                 credit_held = stream.credit_held && !stream.pending_records.is_empty();
                 // E1-27: only a record stream ended by the relay's own FIN --
                 // on the wire, or held behind a rotation freeze -- whose
@@ -13211,9 +13395,12 @@ impl RelayActor {
                 // recorded when it is reclaimed, so the record carries the
                 // sequence and carrier the terminal actually used.
                 if stream.pending_terminal.is_none() {
-                    Self::record_http_owner_stream(stream, &http_diagnostics);
+                    owner_record = Self::http_owner_record(stream);
                 }
             }
+        }
+        if let Some(record) = owner_record {
+            self.http_owner_records.stream(record);
         }
         if let Some(event) = pending_unregister {
             self.retain_owner_unregister_event(event);
@@ -16776,7 +16963,7 @@ impl RelayActor {
             deployment_incarnation: session.owner.deployment_incarnation.clone(),
             node_id: session.owner.node_id.clone(),
             boot_id: session.owner.boot_id.clone(),
-            owner_id: runtime::owner_id(&session.owner),
+            owner_id: session.owner_id().to_owned(),
             stream_id,
             operation_id: stream.operation_id.clone(),
             request_id: stream.request_id.clone(),
@@ -16828,7 +17015,7 @@ impl RelayActor {
             deployment_incarnation: session.owner.deployment_incarnation.clone(),
             node_id: session.owner.node_id.clone(),
             boot_id: session.owner.boot_id.clone(),
-            owner_id: runtime::owner_id(&session.owner),
+            owner_id: session.owner_id().to_owned(),
             stream_id,
             operation_id: stream.operation_id.clone(),
             request_id: stream.request_id.clone(),
@@ -18693,6 +18880,9 @@ impl RelayActor {
                         && stream.open_message_id == opened.reply_to
                     {
                         let newly_admitted = stream.admission.apply(AdmissionEvent::Admitted);
+                        if let Some(http) = &mut stream.http {
+                            http.undecided = None;
+                        }
                         if newly_admitted && stream.reserved_http() && !detached {
                             self.retry_pending_echo_records(&key, opened.stream_id);
                         }
@@ -20449,7 +20639,7 @@ impl RelayActor {
             stream.authorization_admission_deadline_ms = None;
             stream.authorized_until = None;
             transitioned = !stream.terminal;
-            stream.terminal = true;
+            stream.end(&mut session.ended);
             stream.clean_close.apply(CleanCloseEvent::EndedOtherwise);
             let pending_bytes = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;
@@ -21310,7 +21500,7 @@ impl RelayActor {
                                 release_m2_bytes(&queue_budget, stream, discarded);
                                 if !stream.terminal {
                                     stream_terminal_transitioned = true;
-                                    stream.terminal = true;
+                                    stream.end(&mut session.ended);
                                 }
                             }
                             FrameKind::Ack | FrameKind::WindowUpdate => {}
@@ -21345,7 +21535,7 @@ impl RelayActor {
                         stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
                         if !stream.terminal {
                             stream_terminal_transitioned = true;
-                            stream.terminal = true;
+                            stream.end(&mut session.ended);
                         }
                     }
                 }
@@ -23409,7 +23599,9 @@ impl RelayActor {
             // An HTTP stream whose record was deferred (a terminal still
             // pending behind a freeze) or never taken is recorded once here,
             // so a session teardown cannot lose it.
-            Self::record_http_owner_stream(&mut stream, &self.http_forward_diagnostics);
+            if let Some(record) = Self::http_owner_record(&mut stream) {
+                self.http_owner_records.stream(record);
+            }
             queue_budget.release(stream.budget_bytes);
             stream.budget_bytes = 0;
             for (_, waiter) in stream.pending_records.drain(..) {
@@ -24097,7 +24289,9 @@ impl RelayActor {
             owner_unregister_events: self.owner_unregister_events.iter().cloned().collect(),
             session_terminal_events: self.session_terminal_events.iter().cloned().collect(),
             stream_terminal_events: self.stream_terminal_events.iter().cloned().collect(),
-            http_forward: self.http_forward_diagnostics.snapshot(),
+            http_forward: self
+                .http_forward_diagnostics
+                .snapshot(&self.http_owner_records),
             rotation_freeze_hold: self.freeze_hold.snapshot(),
             stream_terminal_receipt_events: self
                 .stream_terminal_receipt_events
@@ -27255,6 +27449,8 @@ mod stream_identity_tests {
             unary_tombstones: HashMap::new(),
             connector_rejected_log: Default::default(),
             streams: HashMap::new(),
+            ended: std::collections::BTreeSet::new(),
+            owner_id: std::sync::OnceLock::new(),
             forgotten_stream_through: 0,
             late_resets: Default::default(),
             owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
@@ -27350,6 +27546,7 @@ mod stream_identity_tests {
             peer_consumer_diagnostics: super::PeerConsumerDiagnostics::default(),
             peer_fault_diagnostics: super::PeerFaultDiagnostics::default(),
             http_forward_diagnostics: super::HttpForwardDiagnostics::default(),
+            http_owner_records: super::OwnerRecords::default(),
             wide_credit: super::http_stream::WideCredit::new(2_048),
             http_maintenance: super::HttpMaintenance::default(),
             cleanup: None,
@@ -27435,7 +27632,7 @@ mod stream_identity_tests {
             assert_eq!(
                 actor
                     .http_forward_diagnostics
-                    .snapshot()
+                    .snapshot(&actor.http_owner_records)
                     .principal_sessions_end_unsupported,
                 1
             );
@@ -27475,7 +27672,7 @@ mod stream_identity_tests {
             assert_eq!(
                 actor
                     .http_forward_diagnostics
-                    .snapshot()
+                    .snapshot(&actor.http_owner_records)
                     .principal_sessions_end_sent,
                 1
             );
@@ -29465,6 +29662,8 @@ mod stream_identity_tests {
                     unary_tombstones: HashMap::new(),
                     connector_rejected_log: Default::default(),
                     streams: HashMap::new(),
+                    ended: std::collections::BTreeSet::new(),
+                    owner_id: std::sync::OnceLock::new(),
                     forgotten_stream_through: 0,
                     late_resets: Default::default(),
                     owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
@@ -33831,6 +34030,8 @@ mod stream_identity_tests {
             unary_tombstones: HashMap::new(),
             connector_rejected_log: Default::default(),
             streams: HashMap::new(),
+            ended: std::collections::BTreeSet::new(),
+            owner_id: std::sync::OnceLock::new(),
             forgotten_stream_through: 0,
             late_resets: Default::default(),
             owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,

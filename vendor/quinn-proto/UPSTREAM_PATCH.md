@@ -5,9 +5,10 @@ has archive SHA-256 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462
 The unmodified `.cargo_vcs_info.json` records upstream commit
 `8192ed399a26a6e8f0aba43d10ec8badaa5b905e`. The upstream license files are retained.
 
-When all advertised IDs are consumed, announce each newly available
+Once half of the advertised IDs are consumed, announce each newly available
 stream slot, including a single release smaller than one eighth of the
-window. The application enforces a fixed cap and cannot rely on additional
+window. Before that, announce them an eighth at a time as upstream does: one
+for each finished stream costs a lone call a packet of its own. The application enforces a fixed cap and cannot rely on additional
 requests to free more slots. Re-run the M7 stream-capacity checks when
 upgrading or removing this patch.
 
@@ -18,6 +19,13 @@ acknowledges nothing. RFC 9002 doubles it each time, so a link that was cut
 for 3 s stays silent for 6.6 s. It is unset by default. The peer adapter sets
 it to one second only where it notices silent peers (task row M7-C244). When
 upgrading, re-run `a_link_that_was_cut_off_for_less_than_four_seconds_is_kept`.
+
+## A close on a full link
+
+Upstream `e556fde4` (#2787), not in a release yet. A close was held back like
+data while the congestion window was full, and a closed connection reads no
+acknowledgement that would free it. So the peer was never told and waited for
+its own timeout. Drop this with the first release that has it.
 
 ## Shared H3 flow control
 

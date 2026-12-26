@@ -324,3 +324,85 @@ async fn invalid_deadlines_are_refused_before_serving() {
     let result = serve_io(server, router(), None, CancellationToken::new(), timeouts).await;
     assert!(result.is_err());
 }
+
+/// Answer how many fields the head had, after looking at a copy of it as a
+/// relay in a cluster makes one for a call that may have to be sent again.
+async fn copied_head(request: axum::extract::Request) -> String {
+    let (parts, _) = request.into_parts();
+    let copy = parts.clone();
+    for ((name, value), (_, copied)) in parts.headers.iter().zip(&copy.headers) {
+        assert_eq!(
+            value.as_bytes().as_ptr(),
+            copied.as_bytes().as_ptr(),
+            "the value of {name} was copied"
+        );
+    }
+    parts.headers.len().to_string()
+}
+
+/// Send a head with `fields` fields of `size` bytes each.
+async fn send_head(http2: bool, fields: usize, size: usize) -> Option<(u16, String)> {
+    use http_body_util::{BodyExt as _, Empty};
+    use hyper::{body::Bytes, client::conn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let (client, server) = duplex(64 * 1024);
+    let router = Router::new().route("/", get(copied_head));
+    let cancel = CancellationToken::new();
+    let options = ListenerTimeouts::default();
+    let served = tokio::spawn(serve_io(server, router, None, cancel.clone(), options));
+    let mut request = http::Request::get("http://relay.test/");
+    for at in 0..fields {
+        // Names are twelve bytes long.
+        request = request.header(format!("x-filler-{at:03}"), "v".repeat(size));
+    }
+    let request = request.body(Empty::<Bytes>::new()).expect("a request");
+    let answer = async {
+        let answer = if http2 {
+            let (mut sender, connection) =
+                conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client))
+                    .await
+                    .ok()?;
+            tokio::spawn(connection);
+            sender.send_request(request).await.ok()?
+        } else {
+            let (mut sender, connection) =
+                conn::http1::handshake(TokioIo::new(client)).await.ok()?;
+            tokio::spawn(connection);
+            sender.send_request(request).await.ok()?
+        };
+        let status = answer.status().as_u16();
+        let body = answer.into_body().collect().await.ok()?.to_bytes();
+        Some((status, String::from_utf8_lossy(&body).into_owned()))
+    };
+    let answer = timeout(Duration::from_secs(5), answer)
+        .await
+        .expect("in time");
+    cancel.cancel();
+    let _ = timeout(Duration::from_secs(5), served).await;
+    answer
+}
+
+/// Task row M7-C238. A relay in a cluster copies the head of every call it
+/// sends on. That stays cheap because the copy holds no value a second time,
+/// and because the listener takes only so many fields: 100 over HTTP/1.1, and
+/// over HTTP/2 32 KiB of them, where each counts 32 bytes more than it has.
+#[tokio::test]
+async fn a_head_that_is_copied_is_small_enough() {
+    const FIELDS: usize = tunnel_transport::DEFAULT_MAX_HTTP1_HEADERS;
+    const LIST: usize = tunnel_transport::DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES as usize;
+    // Whoever raises a limit has to look at what is copied.
+    const { assert!(FIELDS <= 100 && LIST <= 32 * 1024, "the limits have grown") };
+
+    let most = (200, FIELDS.to_string());
+    assert_eq!(send_head(false, FIELDS, 1_000).await, Some(most));
+    let refused = send_head(false, FIELDS + 1, 1).await;
+    assert_eq!(refused.map(|it| it.0), Some(431));
+
+    // An empty value: the most fields that fit.
+    let fits = (LIST - 512) / (12 + 32);
+    let some = send_head(true, fits, 0).await;
+    assert_eq!(some, Some((200, fits.to_string())));
+    let refused = send_head(true, LIST / (12 + 32) + 1, 0).await;
+    assert_ne!(refused.map(|it| it.0), Some(200));
+}
