@@ -171,7 +171,9 @@ T3_CONNECT_TEST_BYTE_STREAMS=1 node scripts/t3-connect/accept.mjs ../t3code
 `T3_CONNECT_TEST_PLAIN_BODIES=1` leaves the bodies plain, and
 `T3_CONNECT_TEST_RELAY_SETTINGS='http_body_zstd_min_rtt_ms = 0'` compresses them
 although the device is on the same machine. The part `hammer` kills the relay, the
-connector and Redis twelve times, sooner than they recover, under 12 apps.
+connector and Redis twelve times, sooner than they recover, under 12 apps, large
+uploads and previews. Then it kills each of them twice more, only when all of that
+is at work again. No byte of a preview may be wrong.
 
 With directories of older relays in `T3_CONNECT_OLDER_BINARIES`, separated by
 `:`, the part `older` puts each in place of the new one on the same data and
