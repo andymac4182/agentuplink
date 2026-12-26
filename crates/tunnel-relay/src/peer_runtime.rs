@@ -2014,14 +2014,14 @@ impl PeerRuntime {
         // A route the refresh pass currently excuses as absent is not
         // routable (E1-14).  Answer at once instead of spending the peer
         // handshake deadline dialling a relay that shared evidence says is
-        // gone.  Only a fresh `Absent` route is refused here -- the same
-        // check cluster readiness uses -- so a reachable, pending or merely
-        // unreachable route is dialled exactly as before, and a returned
-        // peer is routable again as soon as one refresh pass has probed it.
+        // gone.  A reachable or pending route is dialled, and so is a
+        // merely unreachable one unless unreachable peers are tolerated
+        // (M7-C225); a returned peer is routable again as soon as one
+        // refresh pass has probed it.
         if self
             .readiness
             .as_ref()
-            .is_some_and(|readiness| readiness.route_excused(&readiness_target))
+            .is_some_and(|readiness| readiness.route_refused(&readiness_target))
         {
             return Err(PeerRuntimeError::PeerAbsent {
                 retry_after_ms: ABSENT_PEER_RETRY_AFTER_MS,

@@ -541,7 +541,8 @@ pub async fn start_cluster(
     let peer_capacity = peer_limits
         .max_connections
         .min(peer_limits.max_streams_per_connection);
-    let peer_readiness = Arc::new(PeerReadiness::new(1)?);
+    let peer_readiness =
+        Arc::new(PeerReadiness::new(1)?.tolerating(cluster.tolerated_unreachable_peers));
     // Relay liveness (E1-14): this process's own beacon, and the bounded
     // reads of its peers' beacons that let the route refresh excuse a peer
     // shared evidence says is gone.  Availability only: it is never an input
