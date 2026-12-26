@@ -23,10 +23,10 @@ use std::pin::Pin;
 /// Where the owner's request relay may stop.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum HttpRelayHoldPoint {
-    /// After forwarding the first `bytes` (1..=7) of the next BODY record
-    /// header.
+    /// After forwarding the first `bytes` (1..=7) of the next BODY or
+    /// BODY_ZSTD record header.
     InsideBodyHeader { bytes: u8 },
-    /// After forwarding the next BODY record header and half of its
+    /// After forwarding the next BODY or BODY_ZSTD record header and half of its
     /// payload chunk.
     InsideBodyPayload,
     /// After END was forwarded, before the request FIN.

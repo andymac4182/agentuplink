@@ -127,6 +127,15 @@ jobs:
               exit 1
             fi
           done
+          # Either of these, even empty, changes the C code zstd-sys links: the
+          # first takes a system library in place of the bundled source, the
+          # second exports the bundled library's symbols.
+          for name in ZSTD_SYS_USE_PKG_CONFIG ZSTD_SYS_NO_HIDE_SYMBOLS; do
+            if [[ -n "${!name+set}" ]]; then
+              echo "::error::$name is set; release builds must use the bundled zstd source. Unset it and run the job again"
+              exit 1
+            fi
+          done
           packages=()
           for binary in $(python3 -c 'import sys; sys.path.insert(0, "scripts"); from package_release import binaries_for; print(" ".join(binaries_for(sys.argv[1])))' "${{ matrix.target }}"); do
             packages+=(-p "$binary")

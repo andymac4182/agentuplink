@@ -33,11 +33,11 @@ use crate::actor::{
 use crate::runtime::RotationFreezeHoldSnapshot;
 use tunnel_protocol::{ControlMessage, FrameKind, HttpWindow};
 
-type Admission = oneshot::Receiver<Result<ConsumerStreamRegistration, RelayError>>;
+pub(super) type Admission = oneshot::Receiver<Result<ConsumerStreamRegistration, RelayError>>;
 
 impl FreezeFixture {
     /// One new consumer stream OPEN through the real admission path.
-    fn open(&mut self) -> Admission {
+    pub(super) fn open(&mut self) -> Admission {
         let (response, receiver) = oneshot::channel();
         self.actor.open_echo_stream(
             self.consumer.clone(),
@@ -833,11 +833,75 @@ fn hold_http_request(
             grant: fixture.grant.clone(),
             consumer_expires_at: fixture.consumer_expires_at,
             request_id: request_id.map(str::to_owned),
-            response: StreamAdmissionReply::Http { response, opening },
+            response: StreamAdmissionReply::Http {
+                response,
+                opening,
+                allow_body_zstd: false,
+            },
         },
         None,
     );
     (result, receiver)
+}
+
+/// A request held during a rotation freeze is opened later, from the hold.
+/// It keeps the caller's permission, and a service that did not opt in stays
+/// without the marker.
+#[tokio::test]
+async fn a_request_held_during_a_freeze_keeps_its_body_zstd_permission() {
+    for allow in [true, false] {
+        let mut fixture = FreezeFixture::new("hold-zstd", false);
+        fixture.grant.permissions.operations =
+            std::collections::BTreeSet::from([crate::HTTP_FORWARD_OPERATION.to_owned()]);
+        let key = fixture.key.clone();
+        fixture.actor.session_mut(&key).unwrap().http_body_zstd = true;
+        fixture.quiesce();
+        let (response, mut receiver) = oneshot::channel();
+        fixture.actor.open_consumer_stream(
+            fixture.consumer.clone(),
+            fixture.device_id,
+            fixture.service_id,
+            fixture.grant.clone(),
+            fixture.consumer_expires_at,
+            None,
+            StreamAdmissionReply::Http {
+                response,
+                opening: HttpOpening::Proxy,
+                allow_body_zstd: allow,
+            },
+        );
+        assert!(receiver.try_recv().is_err(), "held during the freeze");
+        assert_eq!(fixture.hold().currently_held, 1);
+        assert!(fixture.complete_barrier().is_empty());
+        fixture.connector_frozen(0).await;
+        fixture.connector_drained().await;
+        // Not `connector_committed`: it discards the OPEN this test reads.
+        let committed = tunnel_protocol::rotation_control::RotateCommitted {
+            message_id: super::CONNECTOR_COMMITTED_ID.to_owned(),
+            reply_to: fixture.commit_message_id.clone(),
+            attempt: fixture.attempt.clone(),
+            snapshot_id: fixture.snapshot_id.clone(),
+        };
+        fixture.actor.handle_rotate_committed(&key, committed).await;
+        let Ok(Ok(HttpAdmission::Admitted(registration))) = receiver.try_recv() else {
+            panic!("COMMITTED releases the hold");
+        };
+        let open = fixture
+            .drain_control()
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::Open(open) => Some(open),
+                _ => None,
+            })
+            .expect("the released OPEN");
+        assert_eq!(registration.body_zstd, allow);
+        assert_eq!(
+            open.metadata
+                .get(tunnel_protocol::HTTP_BODY_ZSTD_KEY)
+                .map(String::as_str),
+            allow.then_some("v1")
+        );
+    }
 }
 
 #[tokio::test]

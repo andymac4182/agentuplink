@@ -206,7 +206,11 @@ async fn a_stranded_data_attach_returns_shutdown() {
     let (handle, owner) = stranded_handle().await;
     let outcome = timeout(
         BOUND,
-        handle.attach_data(tls_identity(), "ticket".to_owned()),
+        handle.attach_data(
+            tls_identity(),
+            "ticket".to_owned(),
+            super::DataPath::WebSocket,
+        ),
     )
     .await
     .expect("an attach stranded behind an ended actor waited for a reply it could never get");
@@ -246,6 +250,7 @@ async fn a_stranded_http_open_returns_shutdown() {
             grant(),
             expires(),
             super::HttpRoute::Local(super::HttpOpening::Ordinary),
+            false,
         ),
     )
     .await

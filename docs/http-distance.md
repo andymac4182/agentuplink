@@ -3662,7 +3662,9 @@ All runs used the matched `small-256` profile, which sets 1 MiB windows
 and a 32 MiB pool. The changes since the previous build are:
 
 * Up to 32 caller HTTP/2 connections each get 8 MiB of upload credit and
-  256 requests. Later connections keep 1 MiB and 100 requests.
+  256 requests. Later connections keep 1 MiB and 100 requests. The current
+  relay gives 16 connections 16 MiB and up to 1,024 requests each, which no run on
+  this page has measured. [Current limits](http-forwarding.md#backpressure-streaming-and-deadlines).
 * A 1 MiB transfer window has 64 KiB of extra room for framing.
 * MASQUE passes datagrams to the relay's own device endpoint in process
   instead of through a loopback UDP socket.
@@ -3787,7 +3789,9 @@ the 256 slots, so a short delay can use up the rest. The four 40-second runs
 refused 74 to 765 calls each, and most of the WebSocket refusals came after
 the ramp. Callers should honor `Retry-After`.
 
-**A rotation at this load is not solved.** One WebSocket run held 1,000/s or
+**A rotation at this load stopped the run.** The short wait and the warmed
+replacement connection were added later, and [rotations then refused no
+calls](cold-connections.md#results). This run came before them. One WebSocket run held 1,000/s or
 more in 268 of 270 steady seconds and verified 288,380 of 289,656 calls. Refusals
 jumped at 280 seconds and stopped it at 283. The report counted one
 rotation, so the likely cause is the cold replacement connection.

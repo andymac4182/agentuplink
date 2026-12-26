@@ -358,6 +358,138 @@ response head count, including application errors. Check refusals and
 timeouts separately. To measure a download after headers, use the
 [local caller and origin timing test](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back).
 
+### Calls that wait for a full exit
+
+A proxy call to a full exit [waits briefly](http-proxy.md#when-an-exit-is-full).
+Each such call adds one to one outcome when its wait ends:
+
+```promql
+sum by (outcome) (increase(tunnel_relay_exit_wait_total[5m]))
+```
+
+| Outcome | What it means | What to do |
+| --- | --- | --- |
+| `admitted` | It got a slot, its grant still held, and the exit's owner took the call. | Nothing, unless the wait is long. |
+| `timed_out` | No slot on the exit came free in time. | Add an exit, or raise `exit_wait_ms` for short bursts. |
+| `relay_full` | It got a slot, but the relay ran as many calls as it may until the wait ended. | Raise `max_pending_operations`, or lower `new_call_reserve`. Another exit does not help. |
+| `exit_not_ready` | It got a slot, but the exit was replacing or recovering its data connection and took no new call until the wait ended. | Check the [rotation and recovery counters](#rotation-and-replay) and the link to the exit. Another exit in the group helps. |
+| `exit_queue_full`, `tenant_queue_full`, `relay_queue_full` | That limit was reached, so the relay refused the call at once. | Add an exit, or raise `max_waiting_per_exit`. All three limits follow it. |
+| `caller_left` | The caller disconnected first. | Check the caller's timeout. |
+| `access_withdrawn` | The grant, service or token stopped being valid. | Usually policy. Check the catalog. |
+| `waiting_off` | This relay does not let calls wait. | Set `max_waiting_per_exit` and `exit_wait_ms` above zero to turn it on. |
+| `unavailable` | The exits went away, the owner refused or did not answer the call, or the relay could not check it. | Check exit connections and relay readiness. |
+
+A wait ends when the exit's owner answers the call. A call that names an exit
+which has just disconnected counts as `unavailable` and gets
+`503 DEVICE_OFFLINE`. An `admitted` call can still fail afterwards, for example
+because the exit refuses it. A call whose own headers the relay refuses after
+the wait also counts as `admitted`.
+
+`tunnel_relay_exit_wait_current` is the number of calls waiting now. The
+histogram `tunnel_relay_exit_wait_milliseconds` holds the time of every call
+that waited, until the owner's answer. It leaves out calls refused at once. A
+call that ran out of time counts as its configured wait, so with the default limits it falls in the
+`1000` or `2000` bucket.
+
+```promql
+histogram_quantile(0.99,
+  sum by (le) (rate(tunnel_relay_exit_wait_milliseconds_bucket[5m])))
+```
+
+Each refusal also writes a log line with `phase="exit_wait_ended"`, the outcome
+and the tenant and exit ids. The relay limits these lines for each outcome and
+adds the number it left out.
+
+### Replacement connections that were warmed
+
+Before a rotation the owner can [warm the new data connection](protocol.md#control-messages).
+These counters say how that went on this relay:
+
+| Series | Labels |
+| --- | --- |
+| `tunnel_relay_warm_candidates_started_total` | None |
+| `tunnel_relay_warm_candidates_ended_total` | `outcome`: `both_done`, `bound_expired` (time ran out and the rotation went on), `ended_early` |
+| `tunnel_relay_warm_candidates_skipped_total` | `reason`: `not_negotiated`, `forwarded`, `carrier`, `sample`, `quiet`, `time`, `permits`, `control_queue` |
+| `tunnel_relay_warm_candidates_slow_ramps_total` | None |
+| `tunnel_relay_warm_candidates_filler_bytes_total` | `direction`: `sent`, `received` |
+
+`quiet` is normal, because a session with little traffic needs no warming.
+Frequent `permits` skips mean that many busy sessions rotate at the same time.
+
+### How long a rotation holds writes
+
+From `ROTATE_QUIESCE` until the exit's `ROTATE_COMMITTED` the owner sends no
+request data. These counters add up the time of each part, over all exits:
+
+| Series | Labels |
+| --- | --- |
+| `tunnel_relay_rotation_freeze_ms_total` | `part` |
+| `tunnel_relay_rotation_freeze_parts_total` | `part`: how many rotations are in the sum |
+
+| `part` | From | To |
+| --- | --- | --- |
+| `fence` | `ROTATE_QUIESCE` queued | Both sides have said where they stopped |
+| `drain` | Then | `ROTATE_COMMIT` queued |
+| `commit` | Then | `ROTATE_COMMITTED` received |
+| `first_reply` | Then | The first reply data on the new connection |
+
+The average for each part:
+
+```promql
+sum by (part) (rate(tunnel_relay_rotation_freeze_ms_total[15m]))
+/
+sum by (part) (rate(tunnel_relay_rotation_freeze_parts_total[15m]))
+```
+
+A rotation is added when its event is written, up to about 2 seconds after it
+completes. One that was aborted or lost adds only the parts it finished, so a
+drain that stalled and was then aborted is not in the `drain` average. The time
+that such rotations held writes is counted here:
+
+| Series | Labels |
+| --- | --- |
+| `tunnel_relay_rotation_freeze_unfinished_ms_total` | `outcome`: `aborted`, `recovery`, `session_ended` |
+| `tunnel_relay_rotation_freeze_unfinished_total` | `outcome`: how many rotations are in the sum |
+
+Watch them together with the averages, because the longest freezes are often
+here. For `recovery` the time ends when the active connection was lost. Writes
+stay held after that until the recovery ends, and this is not in the sum.
+
+`first_reply` counts only replies seen before the event was written, at most
+about 2 seconds after `ROTATE_COMPLETE`, or sooner if the connection is lost or
+the next rotation starts. Slower ones are left out, so this average can look
+better when replies get slower. Compare its count with the count of `commit`: a
+growing difference on busy exits means slow first replies. An exit without
+calls has no first reply at all.
+
+For a single rotation, log `tunnel_relay=debug` and look for
+`phase="rotation_freeze_ended"`. The event has the device, session, epoch and
+new generation, an `outcome` (`completed`, `aborted`, `recovery` or
+`session_ended`) and these times in milliseconds from `ROTATE_QUIESCE`. A step
+that was not seen before the event was written is left out. For the steps after
+`committed_ms` that can also mean that it came later:
+
+| Field | Step |
+| --- | --- |
+| `own_barrier_ms` | The owner's old connection has sent everything |
+| `own_frozen_ms`, `exit_frozen_ms` | `ROTATE_FROZEN` queued, and the exit's received |
+| `both_proofs_ms` | Both sides have all old data |
+| `commit_ms`, `committed_ms` | `ROTATE_COMMIT` queued, `ROTATE_COMMITTED` received |
+| `first_opened_ms` | First `OPENED` after the switch |
+| `first_request_body_ms`, `first_reply_ms` | First data on the new connection, of any stream |
+| `first_new_request_body_ms`, `first_new_reply_ms` | The same for a stream opened after `ROTATE_QUIESCE` |
+| `complete_ms` | `ROTATE_COMPLETE` queued |
+| `first_reclaimed_ms` | First `STREAM_RECLAIMED` after that |
+| `ended_ms` | The rotation was aborted, or its connection or session was lost, before `ROTATE_COMPLETE` was queued. Without `committed_ms`, writes were held for all of this time |
+
+With `committed_ms` and outcome `recovery`, `ROTATE_COMPLETE` can still go out
+just before the recovery begins. The rotation then counts as completed.
+
+`queued_bytes_to_first_new_reply`, `queued_bytes_to_complete` and
+`queued_bytes_to_first_reclaimed` are the bytes the owner queued on the new
+connection from the switch to that step. Queued is not yet sent: some of it can
+still wait in this process or in the kernel.
+
 For CloudFront device WebSockets, the relay metrics show the authenticated
 device listener, sessions and sockets. They do not prove that a viewer
 certificate was accepted at the edge, that the origin mTLS certificate and

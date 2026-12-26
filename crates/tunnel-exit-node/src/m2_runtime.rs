@@ -53,14 +53,16 @@ use tunnel_protocol::{
     MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, Open, Opened, OwnerFence,
     OwnerFenceState, Ping, Pong, Rejected, RotateAbort, RotateAborted, RotateCandidateFailed,
     RotateCommit, RotateCommitted, RotateComplete, RotateDrained, RotateFrozen, RotatePrepare,
-    RotateQuiesce, RotateRequest, RotateRetire, RotateRetired, decode_control,
+    RotateQuiesce, RotateRequest, RotateRetire, RotateRetired, RotateWarm, decode_control,
     decode_control_with_roster_limit, encode_control_with_roster_limit,
 };
 use url::Url;
 
 mod candidate_redial;
 pub(crate) use candidate_redial::max_dials as max_candidate_dials;
+mod candidate_warm;
 mod forget_barriers;
+mod http_body_zstd;
 #[path = "m2_http.rs"]
 mod m2_http;
 mod terminal_ack;
@@ -68,17 +70,45 @@ pub(crate) use m2_http::HttpPoolScope;
 mod stream_state;
 use crate::http_forward::{HttpActorRequest, HttpHandlers};
 pub(crate) use candidate_redial::UpgradeRefusal;
+use candidate_warm::{
+    CandidateWarm, FillerWrite, WARM_CLOSE_LIMIT, WarmEvent, WarmReading, WarmTotals, WarmWriting,
+};
 use forget_barriers::{BarrierEvent, ForgetBarriers};
+use http_body_zstd::{SessionBodyZstd, accepted_http_body_zstd};
 use m2_http::{DeviceHttpState, FS_STREAM_OPERATION, HTTP_FORWARD_OPERATION};
 use stream_state::{InputEvent, InputState, OutputEvent, OutputState};
 
 const M2_FEATURE: &str = "ordered-rotation-v1";
 const OWNER_FENCING_FEATURE: &str = "owner-fencing-v1";
 const M1_FEATURES: [&str; 3] = ["m1-control-data", "authorization-challenge", "echo"];
+const M2_CONTROL_QUEUE_FRAMES: usize = 16;
 const M2_CONTROL_QUEUE_BYTES: usize = 64 * 1024;
+/// Control writer bounds for a negotiated `small-256` session. OPENs,
+/// challenges and renewals share these slots, so there is one for each of its
+/// streams. The session's `max_queue_frames` and `max_queue_bytes` can still
+/// lower them.
+const M2_CONTROL_QUEUE_SMALL_256_FRAMES: usize = crate::config::HTTP_OPEN_SMALL_256_STREAMS;
+const M2_CONTROL_QUEUE_SMALL_256_BYTES: usize = 512 * 1024;
+
+/// The control writer's messages and bytes for one session.
+fn control_queue_bounds(limits: &crate::config::LimitsConfig, small_256: bool) -> (usize, usize) {
+    let (frames, bytes) = if small_256 {
+        (
+            M2_CONTROL_QUEUE_SMALL_256_FRAMES,
+            M2_CONTROL_QUEUE_SMALL_256_BYTES,
+        )
+    } else {
+        (M2_CONTROL_QUEUE_FRAMES, M2_CONTROL_QUEUE_BYTES)
+    };
+    (
+        limits.max_queue_frames.min(frames),
+        limits.max_queue_bytes.min(bytes),
+    )
+}
 // Deferred critical replies use a separate, explicit spill bound alongside
 // the fixed writer queue: at most four messages and one maximum protocol
-// control frame (96 KiB aggregate with the 64 KiB writer queue). This is the
+// control frame (96 KiB aggregate with the 64 KiB writer queue, or 544 KiB
+// with the 512 KiB queue of a small-256 session). This is the
 // smallest spill that can retain any valid control response without silently
 // duplicating the full writer queue.
 const M2_PENDING_CRITICAL_CONTROL_FRAMES: usize = 4;
@@ -206,8 +236,8 @@ const M2_PENDING_OPEN_MAX_ESTIMATE: usize = 2 * MAX_CONTROL_MESSAGE_BYTES
 const M2_AUTH_REFRESH_MARGIN: Duration = Duration::from_millis(1_500);
 
 /// Spread HTTP renewals over five maintenance ticks so simultaneous opens
-/// do not all compete for the same 16 control slots. For the usual two-
-/// second grant, start 500–900 ms after the challenge was created. Leave
+/// do not all compete for the control slots at once. There are 16, or 256
+/// for a `small-256` session. For the usual two-second grant, start 500–900 ms after the challenge was created. Leave
 /// at least a second before expiry and keep the usual lead for short grants.
 /// This affects scheduling only. The two expiry clocks never move.
 fn refresh_lead(stream_id: u64, operation: &str, deadline: DualDeadline) -> Duration {
@@ -416,6 +446,7 @@ pub(super) async fn connect_m2(
     ] {
         accepted_small_256_extension(negotiated_small_256, &welcome, feature)?;
     }
+    accepted_http_body_zstd(&options.config, &welcome)?;
     let owner_id = welcome
         .owner_id
         .clone()
@@ -563,6 +594,14 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     // E1-41/E1-51: this connector can report a lost rotation candidate.  It
     // does so only on a session whose WELCOME lists the feature back.
     features.push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
+    // The owner may ask for filler on a rotation candidate before traffic
+    // moves to it, only on a session whose WELCOME lists this back.
+    features.push(tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE.to_owned());
+    // Offering this changes nothing by itself: the relay must select it, and
+    // then mark each stream of a service that asked for it.
+    if config.limits.http_body_zstd {
+        features.push(tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned());
+    }
     let hello = Hello {
         message_id: message_id(),
         connector_id: config.device_id.clone(),
@@ -920,14 +959,6 @@ enum CarrierCommand {
     Frame(QueuedCarrierFrame),
     Barrier,
     Close(oneshot::Sender<()>),
-}
-
-/// What one deadline-forced closure of the old carrier released: the closed
-/// connection identifier, and the owner `ROTATE_RETIRE` that was still
-/// deferred when the deadline arrived, if any.
-struct ForcedRetirement {
-    old_connection_id: String,
-    deferred_retire: Option<RotateRetire>,
 }
 
 struct QueuedCarrierFrame {
@@ -2393,6 +2424,9 @@ struct M2Actor {
     http_open_uploads: bool,
     /// Whether the owner can raise a large reply's credit after its head.
     http_response_growth: bool,
+    /// Whether both sides selected compressed HTTP bodies, and what became
+    /// of each stream's marker.
+    http_body_zstd: SessionBodyZstd,
     /// Whether the owner selected the HTTP stream-reclaim notice as part of
     /// the exact small-256 profile. Legacy sessions never emit it.
     http_reclaim_enabled: bool,
@@ -2407,6 +2441,7 @@ struct M2Actor {
     owner_fence: Option<OwnerFenceState>,
     rotation: RotationState,
     control_queue: OutboundQueue,
+    control_queue_counts: crate::ControlQueueCounts,
     pending_critical_controls: VecDeque<PendingCriticalControl>,
     pending_critical_control_bytes: usize,
     data_budget: Arc<QueueBudget>,
@@ -2428,6 +2463,12 @@ struct M2Actor {
     reports_candidate_failure: bool,
     /// The attempt whose candidate loss was reported; one report an attempt.
     candidate_failure_reported: Option<RotationAttemptIdentity>,
+    /// The owner's WELCOME listed `rotate-warm-candidate-v1`.
+    warms_candidates: bool,
+    /// Filler for the newest rotation attempt, from its PREPARE until the
+    /// next one. Only on a session that negotiated it.
+    candidate_warm: Option<CandidateWarm>,
+    warm_totals: Arc<WarmTotals>,
     recovery: Option<RecoveryRuntime>,
     /// Retain the completed recovery handshake until its immutable episode
     /// deadline so duplicate READY/SNAPSHOT requests can be answered from the
@@ -2616,6 +2657,10 @@ async fn run_m2_session(
         &welcome,
         tunnel_protocol::http_open::UPLOAD_FEATURE,
     )?;
+    let http_body_zstd = SessionBodyZstd::new(
+        config.limits.http_body_zstd,
+        accepted_http_body_zstd(&config, &welcome)?,
+    );
     let stream_limit = if http_open_256_enabled {
         config.limits.max_streams
     } else {
@@ -2648,11 +2693,10 @@ async fn run_m2_session(
     let (http_requests_tx, mut http_requests_rx) =
         mpsc::channel(stream_limit.max(1).saturating_mul(2));
     let (writer_failure_tx, mut writer_failure_rx) = mpsc::channel(2);
-    let (control_queue, control_receiver) = OutboundQueue::new(
-        config.limits.max_queue_frames.min(16),
-        M2_CONTROL_QUEUE_BYTES.min(config.limits.max_queue_bytes),
-        cancellation.clone(),
-    );
+    let (control_frames, control_bytes) =
+        control_queue_bounds(&config.limits, http_open_256_enabled);
+    let (control_queue, control_receiver) =
+        OutboundQueue::new(control_frames, control_bytes, cancellation.clone());
     #[cfg(test)]
     let read_gate_probe = test_writer_gate.clone();
     #[cfg(test)]
@@ -2686,10 +2730,10 @@ async fn run_m2_session(
         active_key,
         data_sink,
         data_stream,
-        data_budget.clone(),
         events_tx.clone(),
         cancellation.clone(),
         active_local_addr,
+        None,
     );
     let rotation = RotationState::new(
         session.session_id.clone(),
@@ -2725,6 +2769,7 @@ async fn run_m2_session(
         http_open_256_enabled,
         http_open_uploads,
         http_response_growth,
+        http_body_zstd,
         http_reclaim_enabled,
         http_terminal_ack_enabled,
         max_roster_entries: if http_open_256_enabled {
@@ -2737,6 +2782,11 @@ async fn run_m2_session(
         owner_fence,
         rotation,
         control_queue,
+        control_queue_counts: crate::ControlQueueCounts {
+            frames: control_frames,
+            bytes: control_bytes,
+            ..Default::default()
+        },
         pending_critical_controls: VecDeque::new(),
         pending_critical_control_bytes: 0,
         data_budget,
@@ -2753,6 +2803,12 @@ async fn run_m2_session(
             .iter()
             .any(|feature| feature == tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE),
         candidate_failure_reported: None,
+        warms_candidates: welcome
+            .supported_features
+            .iter()
+            .any(|feature| feature == tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE),
+        candidate_warm: None,
+        warm_totals: Arc::default(),
         recovery: None,
         completed_recovery: None,
         control_journal: None,
@@ -3036,22 +3092,32 @@ fn spawn_carrier(
     key: CarrierKey,
     socket_sink: ClientSink,
     socket_stream: ClientStream,
-    budget: Arc<QueueBudget>,
     events: mpsc::Sender<ActorEvent>,
     cancellation: CancellationToken,
     local_addr: Option<std::net::SocketAddr>,
+    warm: Option<(WarmReading, WarmWriting)>,
 ) -> Carrier {
+    let (warm_reading, warm_writing) = warm.unzip();
     let (tx, receiver) = mpsc::channel(M2_CARRIER_QUEUE_FRAMES);
     let reader_key = key.clone();
     let reader_events = events.clone();
     let reader_cancel = cancellation.child_token();
     let reader_cancel_for_carrier = reader_cancel.clone();
     let reader = tokio::spawn(async move {
-        carrier_reader_loop(reader_key, socket_stream, reader_events, reader_cancel).await;
+        carrier_reader_loop(
+            reader_key,
+            socket_stream,
+            reader_events,
+            reader_cancel,
+            warm_reading,
+        )
+        .await;
     });
     let writer_key = key.clone();
     let writer_events = events;
     let writer_cancel = cancellation;
+    // `close_carrier` cancels this first, which ends a filler write at once.
+    let writer_warm = warm_writing.map(|warm| (warm, reader_cancel_for_carrier.clone()));
     let writer_failure_announced = Arc::new(AtomicBool::new(false));
     let announced = Arc::clone(&writer_failure_announced);
     let writer = tokio::spawn(async move {
@@ -3062,10 +3128,10 @@ fn spawn_carrier(
             writer_events,
             writer_cancel,
             announced,
+            writer_warm,
         )
         .await;
     });
-    let _ = budget;
     Carrier {
         writer_failure_announced,
         key,
@@ -3119,6 +3185,7 @@ async fn carrier_reader_loop(
     stream: ClientStream,
     events: mpsc::Sender<ActorEvent>,
     cancellation: CancellationToken,
+    mut warm: Option<WarmReading>,
 ) {
     let mut stream = Watched::new(stream);
     let mut peer_closed = false;
@@ -3142,6 +3209,10 @@ async fn carrier_reader_loop(
                 peer_closed = true;
                 break;
             }
+            // Filler ends here. Invalid filler goes on to the actor, where
+            // it is refused like any malformed frame.
+            Some(Ok(Message::Binary(bytes)))
+                if warm.as_mut().is_some_and(|warm| warm.take(&bytes)) => {}
             Some(Ok(message)) => {
                 if !send_carrier_event(
                     &events,
@@ -3171,6 +3242,16 @@ async fn carrier_reader_loop(
     .await;
 }
 
+/// Why the writer loop went round.
+enum WriterTurn {
+    Cancelled,
+    Command(Option<CarrierCommand>),
+    WarmChanged(Result<(), tunnel_protocol::WarmError>),
+    Filler,
+}
+
+/// `warm` is set on a rotation candidate of a session that negotiated
+/// filler, with the token that is cancelled when this carrier closes.
 async fn carrier_writer_loop(
     key: CarrierKey,
     mut sink: ClientSink,
@@ -3178,20 +3259,81 @@ async fn carrier_writer_loop(
     events: mpsc::Sender<ActorEvent>,
     cancellation: CancellationToken,
     writer_failure_announced: Arc<AtomicBool>,
+    mut warm: Option<(WarmWriting, CancellationToken)>,
 ) {
     let mut explicit_close = false;
     loop {
-        let command = tokio::select! {
+        let wants_filler = warm
+            .as_ref()
+            .is_some_and(|(warm, closing)| warm.wants_write() && !closing.is_cancelled());
+        // Commands go before filler, and filler is one message per turn.
+        let turn = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => {
-                let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, sink.close()).await;
+            _ = cancellation.cancelled() => WriterTurn::Cancelled,
+            command = receiver.recv() => WriterTurn::Command(command),
+            changed = async {
+                match warm.as_mut() {
+                    Some((warm, _)) => warm.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => WriterTurn::WarmChanged(changed),
+            () = std::future::ready(()), if wants_filler => WriterTurn::Filler,
+        };
+        let close_limit = if warm
+            .as_ref()
+            .is_some_and(|(warm, _)| warm.may_block_close())
+        {
+            WARM_CLOSE_LIMIT
+        } else {
+            M2_CLOSE_TIMEOUT
+        };
+        let command = match turn {
+            WriterTurn::Cancelled | WriterTurn::Command(None) => {
+                let _ = tokio::time::timeout(close_limit, sink.close()).await;
                 break;
             }
-            command = receiver.recv() => command,
-        };
-        let Some(command) = command else {
-            let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, sink.close()).await;
-            break;
+            WriterTurn::Command(Some(command)) => command,
+            WriterTurn::WarmChanged(Ok(())) => continue,
+            WriterTurn::WarmChanged(Err(_)) => {
+                // The reader could not tell that this ACK was wrong. It ends
+                // the session as the malformed frame that it is.
+                let closing = warm.as_ref().map_or(&cancellation, |(_, closing)| closing);
+                let _ = send_carrier_event(
+                    &events,
+                    ActorEvent::Data(CarrierEvent::Message {
+                        key: key.clone(),
+                        message: Box::new(CarrierMessage::Binary(Err(FrameError::InvalidMagic(
+                            tunnel_protocol::warm::WARM_MAGIC,
+                        )))),
+                    }),
+                    closing,
+                )
+                .await;
+                continue;
+            }
+            WriterTurn::Filler => {
+                let Some((warm, closing)) = warm.as_mut() else {
+                    continue;
+                };
+                match warm.write_one(&mut sink, closing).await {
+                    FillerWrite::Written => continue,
+                    // The actor is waiting for this task. Only drop.
+                    FillerWrite::Cancelled => return,
+                    FillerWrite::Failed => {
+                        let closing = closing.clone();
+                        drop(sink);
+                        send_writer_failure(
+                            key,
+                            receiver,
+                            events,
+                            closing,
+                            writer_failure_announced,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
         };
         match command {
             CarrierCommand::Frame(mut frame) => {
@@ -3202,7 +3344,9 @@ async fn carrier_writer_loop(
                 )
                 .await;
                 match result {
-                    Ok(Ok(())) => {}
+                    // Real traffic uses the socket now, so filler is over for
+                    // good and this loop need not watch for it any more.
+                    Ok(Ok(())) => warm = None,
                     _ => {
                         send_writer_failure(
                             key,
@@ -3226,7 +3370,7 @@ async fn carrier_writer_loop(
             }
             CarrierCommand::Close(reply) => {
                 explicit_close = true;
-                let _ = tokio::time::timeout(M2_CLOSE_TIMEOUT, sink.close()).await;
+                let _ = tokio::time::timeout(close_limit, sink.close()).await;
                 let _ = reply.send(());
                 break;
             }
@@ -3260,7 +3404,24 @@ impl M2Actor {
 
     /// Signal each actual freeze edge, including a thaw within the same
     /// actor turn. Ordinary DATA and ACKs need no per-exchange watch update.
+    ///
+    /// Every freeze means that the handover has begun, or that the attempt or
+    /// the old socket is lost, so it also ends filler on the candidate.
     fn apply_admission(&mut self, event: AdmissionEvent) {
+        // The end of a handover can be read after its connection was lost.
+        // Nothing can carry a write until recovery has a new one.
+        let event = if matches!(event, AdmissionEvent::Resume)
+            && is_recovery_placeholder(&self.active.key)
+        {
+            AdmissionEvent::Freeze
+        } else {
+            event
+        };
+        if matches!(event, AdmissionEvent::Freeze)
+            && let Some(warm) = self.candidate_warm.as_ref()
+        {
+            warm.apply(WarmEvent::Ended);
+        }
         let before = self.admission.writes_frozen();
         self.admission.apply(event);
         let frozen = self.admission.writes_frozen();
@@ -3772,6 +3933,9 @@ impl M2Actor {
             socket_receive_timeouts: self.socket_receive_timeouts,
             late_candidate_readiness_ignored: self.late_candidate_readiness_ignored,
             unneeded_resets: self.unneeded_resets,
+            candidate_warm: self.warm_totals.snapshot(),
+            control_queue: self.control_queue_counts,
+            http_body_zstd: self.http_body_zstd.snapshot(),
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -3979,6 +4143,8 @@ impl M2Actor {
                 deadline,
                 bytes,
             });
+        self.control_queue_counts.replies_deferred =
+            self.control_queue_counts.replies_deferred.saturating_add(1);
         Ok(())
     }
 
@@ -4578,11 +4744,46 @@ impl M2Actor {
         Ok(())
     }
 
+    fn rotation_journal_expired(&self) -> bool {
+        self.rotation_journal_deadline_ms
+            .is_some_and(|deadline_ms| self.now_ms() >= deadline_ms)
+    }
+
+    /// Whether a message for the current attempt is still taken after the
+    /// attempt's journal has expired. The switch is long done by then.
+    ///
+    /// * ROTATE_COMPLETE: the owner sends it late when it had to force the
+    ///   retirement, or when its control queue was full. It cannot be a
+    ///   duplicate. The first one ends the attempt, and a second then names
+    ///   no active attempt.
+    /// * ROTATE_RETIRE: it was sent in time and read late. It only closes the
+    ///   old connection, which the deadline does anyway, so a repeat changes
+    ///   nothing.
+    ///
+    /// Their handlers check the attempt, reply target and snapshot as usual.
+    fn is_taken_past_the_deadline(message: &ControlMessage) -> bool {
+        matches!(
+            message,
+            ControlMessage::RotateRetire(_) | ControlMessage::RotateComplete(_)
+        )
+    }
+
     async fn handle_rotation_control(
         &mut self,
         message: ControlMessage,
     ) -> Result<(), ClientError> {
         let scope = self.rotation_journal_scope(&message)?;
+        if scope == RotationJournalScope::Active
+            && Self::is_taken_past_the_deadline(&message)
+            && self.rotation_journal_expired()
+        {
+            let completes = matches!(message, ControlMessage::RotateComplete(_));
+            self.handle_control_unjournaled(message).await?;
+            if completes {
+                self.finish_rotation_tombstone()?;
+            }
+            return Ok(());
+        }
         self.validate_rotation_deadline(&message, scope)?;
         let observation = self.observe_rotation_message(&message, scope)?;
         match observation {
@@ -4602,11 +4803,17 @@ impl M2Actor {
         let request_id = message.message_id().to_owned();
         self.handle_control_unjournaled(message.clone()).await?;
         // Replies sent asynchronously by the barrier/drain path have already
-        // completed this entry.  All other phase messages are one-way and get
+        // completed this entry.  A RETIRE that has to wait keeps its entry
+        // open for its RETIRED.  All other phase messages are one-way and get
         // an explicit empty completion so a retry never invokes the handler.
         if !self.rotation_reply_cache.contains_key(&request_id) {
             match message {
                 ControlMessage::RotateQuiesce(_) | ControlMessage::RotateFrozen(_) => {}
+                ControlMessage::RotateRetire(_) if self.pending_retire.is_some() => {}
+                // Closing the old connection can take until after the
+                // deadline. The expired journal has nothing to protect.
+                _ if Self::is_taken_past_the_deadline(&message)
+                    && self.rotation_journal_expired() => {}
                 _ => self.complete_rotation_message(&request_id, None)?,
             }
         }
@@ -4968,10 +5175,33 @@ impl M2Actor {
             ControlMessage::RotateCandidateFailed(_) => Err(ClientError::Protocol(
                 "connector received a ROTATE_CANDIDATE_FAILED".to_owned(),
             )),
+            ControlMessage::RotateWarm(warm) => self.handle_rotate_warm(warm),
             // Only the device reports adapter outcomes; the owner never sends
             // RESULT_STATUS to a connector.
             ControlMessage::ResultStatus(_) => Err(ClientError::Protocol(
                 "connector received an unsolicited RESULT_STATUS".to_owned(),
+            )),
+        }
+    }
+
+    /// The owner allows filler on this attempt's candidate. The order waits
+    /// for the candidate if that is not installed yet. It has no effect after
+    /// the candidate closed or the handover began, nor when repeated.
+    fn handle_rotate_warm(&mut self, warm: RotateWarm) -> Result<(), ClientError> {
+        if !self.warms_candidates {
+            return Err(ClientError::Protocol(
+                "ROTATE_WARM was not negotiated for this session".to_owned(),
+            ));
+        }
+        match self.candidate_warm.as_ref() {
+            Some(candidate) if candidate.attempt() == &warm.attempt => {
+                candidate.apply(WarmEvent::Allowed {
+                    bytes_per_second: warm.bytes_per_second,
+                });
+                Ok(())
+            }
+            _ => Err(ClientError::Protocol(
+                "ROTATE_WARM attempt mismatch".to_owned(),
             )),
         }
     }
@@ -9516,6 +9746,9 @@ impl M2Actor {
             }
         };
         let pending_attempt = prepare.attempt.clone();
+        if !recovery && self.warms_candidates {
+            self.candidate_warm = Some(CandidateWarm::new(prepare.attempt.clone()));
+        }
         let pending_prepare_message_id = prepare.message_id.clone();
         self.rotation_prepare_message_id = Some(prepare.message_id.clone());
         self.phase_ids.clear();
@@ -9726,14 +9959,19 @@ impl M2Actor {
             ));
         }
         let (sink, stream) = super::split_device_socket(*socket);
+        let warm = self
+            .candidate_warm
+            .as_ref()
+            .filter(|warm| !recovery && warm.attempt() == &attempt)
+            .map(|warm| warm.halves(&self.warm_totals));
         let carrier = spawn_carrier(
             CarrierKey::new(attempt.new_generation, attempt.new_connection_id.clone()),
             sink,
             stream,
-            self.data_budget.clone(),
             self.events.clone(),
             self.cancellation.clone(),
             local_addr,
+            warm,
         );
         self.candidate = Some(carrier);
         if recovery {
@@ -10110,6 +10348,10 @@ impl M2Actor {
                 "ROTATE_RETIRE snapshot mismatch".to_owned(),
             ));
         }
+        if self.rotation_journal_expired() {
+            self.phase_ids.peer_retire = Some(retire.message_id);
+            return self.force_retire_at_overlap_deadline().await;
+        }
         self.flush_pending_carrier_controls()?;
         self.retry_pending_forget_barriers()?;
         if self.retiring.as_ref().is_some_and(|carrier| {
@@ -10142,6 +10384,12 @@ impl M2Actor {
                 ClientError::Protocol(format!("retirement evidence rejected: {error}"))
             })?;
         self.phase_ids.peer_retire = Some(retire.message_id.clone());
+        if self.rotation_journal_expired() {
+            // The close took until after the deadline: see
+            // `force_retire_at_overlap_deadline`.
+            self.publish_status();
+            return Ok(());
+        }
         let response = ControlMessage::RotateRetired(RotateRetired {
             message_id: message_id(),
             reply_to: retire.message_id.clone(),
@@ -10167,14 +10415,13 @@ impl M2Actor {
     async fn force_close_retiring_carrier(
         &mut self,
         attempt: &RotationAttemptIdentity,
-    ) -> Result<Option<ForcedRetirement>, ClientError> {
+    ) -> Result<(), ClientError> {
         let Some(old) = self.retiring.take() else {
-            return Ok(None);
+            return Ok(());
         };
         // A deferred RETIRE can no longer be answered on the ordinary path;
         // the forced closure replaces it.
-        let deferred_retire = self.pending_retire.take();
-        let old_connection_id = old.key.connection_id.clone();
+        self.pending_retire = None;
         let evidence = close_carrier(old).await;
         if !evidence.is_complete() {
             return Err(ClientError::Transport {
@@ -10186,48 +10433,20 @@ impl M2Actor {
             .retired(attempt, RotationSide::Connector, evidence, self.now_ms())
             .map_err(|error| {
                 ClientError::Protocol(format!("forced retirement evidence rejected: {error}"))
-            })?;
-        Ok(Some(ForcedRetirement {
-            old_connection_id,
-            deferred_retire,
-        }))
-    }
-
-    /// Whether the control writer half is still attached.  A forced closure at
-    /// the deadline must still release the carrier when it is not, so the
-    /// attestation is best effort while the closure is not.
-    fn control_socket_is_live(&self) -> bool {
-        !self.control_queue.sender.is_closed() && !self.cancellation.is_cancelled()
+            })
     }
 
     /// The connector's own arm of the absolute overlap deadline.  The pure
     /// rotation machine latches `deadline_forced_retirement` in `Retiring` and
     /// leaves the phase alone so this runtime can release the old carrier.
-    /// The closure and its evidence are unconditional; the `ROTATE_RETIRED`
-    /// attestation is sent only when there is a live control socket and an
-    /// owner `ROTATE_RETIRE` to correlate to, because the wire requires a
-    /// bound reply target on that message.
+    /// It sends no `ROTATE_RETIRED`, also for a RETIRE that had to wait: that
+    /// reply would come after the deadline, where an owner from before
+    /// M6-C860 ends the session.  The owner completes the attempt without it.
     async fn force_retire_at_overlap_deadline(&mut self) -> Result<(), ClientError> {
         let Some(attempt) = self.rotation.status().attempt else {
             return Ok(());
         };
-        let Some(forced) = self.force_close_retiring_carrier(&attempt).await? else {
-            return Ok(());
-        };
-        if let Some(retire) = forced.deferred_retire
-            && self.control_socket_is_live()
-        {
-            let response = ControlMessage::RotateRetired(RotateRetired {
-                message_id: message_id(),
-                reply_to: retire.message_id.clone(),
-                attempt: retire.attempt,
-                snapshot_id: retire.snapshot_id,
-                closed_connection_id: forced.old_connection_id,
-            });
-            self.phase_ids.local_retired = Some(response.message_id().to_owned());
-            self.phase_ids.peer_retire = Some(retire.message_id.clone());
-            self.send_rotation_reply(&retire.message_id, response)?;
-        }
+        self.force_close_retiring_carrier(&attempt).await?;
         self.publish_status();
         Ok(())
     }
@@ -10337,6 +10556,7 @@ impl M2Actor {
         self.rotations_completed = self.rotations_completed.saturating_add(1);
         self.complete_ready_stream_forgets()?;
         self.resume_pending_outputs().await?;
+        self.report_active_loss()?;
         self.publish_status();
         Ok(())
     }
@@ -10402,7 +10622,7 @@ impl M2Actor {
             .aborted(
                 &abort.attempt,
                 RotationSide::Connector,
-                closure,
+                closure.clone(),
                 self.now_ms(),
             )
             .map_err(|error| {
@@ -10412,6 +10632,10 @@ impl M2Actor {
         self.pending_retire = None;
         self.peer_fence_message_id = None;
         self.pending_candidate = None;
+        // Keep the evidence until the owner's final ABORTED. If the owner
+        // loses the old connection first, it sends RECOVERY_BEGIN instead,
+        // and both sides then have to name this candidate as closed.
+        self.pending_candidate_close = Some((abort.attempt.clone(), closure));
         let response = ControlMessage::RotateAborted(RotateAborted {
             message_id: message_id(),
             reply_to: abort.message_id.clone(),
@@ -10466,9 +10690,11 @@ impl M2Actor {
             ));
         }
         self.phase_ids.pending_abort_reply = None;
+        self.pending_candidate_close = None;
         self.apply_admission(AdmissionEvent::Resume);
         self.complete_ready_stream_forgets()?;
         self.resume_pending_outputs().await?;
+        self.report_active_loss()?;
         self.publish_status();
         Ok(())
     }
@@ -11357,7 +11583,8 @@ impl M2Actor {
     /// upgraded and then could not route, and closed the socket without a
     /// frame, was noticed only at the candidate deadline.  The socket is
     /// polled here without waiting, on the deadline poll.  A relay sends
-    /// nothing on a candidate before the connector's own fences, so any
+    /// nothing on a candidate before the connector has handled `DATA_READY`
+    /// (its filler answers the connector's), so any
     /// frame other than a WebSocket ping or pong is treated as the loss of
     /// the candidate, not delivered.
     ///
@@ -11414,9 +11641,10 @@ impl M2Actor {
     /// handshake deadline (task rows E1-41, E1-51).
     ///
     /// Sent at most once an attempt, only where the owner's WELCOME listed
-    /// the feature, and only in `Preparing`: once the candidate is installed
-    /// and QUIESCE has begun the owner holds the candidate itself and sees
-    /// its close.  The caller has already closed the candidate locally, so
+    /// the feature, and only while the attempt can still be aborted, which is
+    /// until this connector handles COMMIT.  After QUIESCE the owner holds
+    /// the candidate too, but on a stalled path its close can be stuck
+    /// behind filler that was never read.  The caller has already closed the candidate locally, so
     /// the report is true when it is sent.  It is advisory: a full control
     /// queue drops it and the attempt is left to the owner's deadline, as it
     /// was before the message existed.
@@ -11429,7 +11657,10 @@ impl M2Actor {
             return Ok(());
         };
         if !self.reports_candidate_failure
-            || self.rotation.phase() != RotationPhase::Preparing
+            || !matches!(
+                self.rotation.phase(),
+                RotationPhase::Preparing | RotationPhase::Quiescing | RotationPhase::Draining
+            )
             || self.candidate_failure_reported.as_ref() == Some(attempt)
         {
             return Ok(());
@@ -11750,25 +11981,43 @@ impl M2Actor {
             // writer runs in `Retiring` too, so freeze it in every phase
             // rather than let an output reach the placeholder.
             self.apply_admission(AdmissionEvent::Freeze);
-            if !self.recovery_requested && self.rotation.phase() == RotationPhase::Active {
-                self.recovery_requested = true;
-                let request = ControlMessage::RotateRequest(RotateRequest {
-                    message_id: message_id(),
-                    reply_to: String::new(),
-                    session_id: self.session.session_id.clone(),
-                    epoch: self.session.epoch,
-                    owner_id: self.owner_id.clone(),
-                    generation: key.generation,
-                    connection_id: key.connection_id.clone(),
-                    desired_interval_ms: None,
-                    reason: Some("data_loss".to_owned()),
-                });
-                self.send_critical_control(request, None)?;
-            }
+            self.report_active_loss()?;
             self.publish_status();
             return Ok(());
         }
         Ok(())
+    }
+
+    /// Tell the owner, once, that the active connection is lost. The owner
+    /// may still hold its end and then has no other reason to recover.
+    ///
+    /// `Preparing` is included because it can last for seconds while the
+    /// candidate warms up. After it the report waits for the end of the
+    /// handover: an owner that reads it in `Retiring` ends the session.
+    fn report_active_loss(&mut self) -> Result<(), ClientError> {
+        if self.recovery_requested
+            || self.recovery.is_some()
+            || !is_recovery_placeholder(&self.active.key)
+            || !matches!(
+                self.rotation.phase(),
+                RotationPhase::Active | RotationPhase::Preparing
+            )
+        {
+            return Ok(());
+        }
+        self.recovery_requested = true;
+        let request = ControlMessage::RotateRequest(RotateRequest {
+            message_id: message_id(),
+            reply_to: String::new(),
+            session_id: self.session.session_id.clone(),
+            epoch: self.session.epoch,
+            owner_id: self.owner_id.clone(),
+            generation: self.rotation.active_generation(),
+            connection_id: self.rotation.active_connection_id().to_owned(),
+            desired_interval_ms: None,
+            reason: Some("data_loss".to_owned()),
+        });
+        self.send_critical_control(request, None)
     }
 
     async fn close_all_carriers(&mut self) {
@@ -11980,10 +12229,13 @@ mod tests {
     use super::*;
     pub(super) mod c240_actor_loop;
     mod c240_queue_boundary;
+    #[path = "candidate_warm.rs"]
+    mod candidate_warm_tests;
     mod e1_31_forget_behind_refresh;
     mod forget_refresh;
     #[cfg(unix)]
     mod fs_report_retirement;
+    mod handover_end;
     mod http_authorization;
     mod http_terminal_ack;
     mod output_progress;
@@ -12073,6 +12325,18 @@ mod tests {
         mpsc::Receiver<CarrierCommand>,
         mpsc::Receiver<crate::QueuedMessage>,
     ) {
+        test_actor_with_control_bounds(capacity, (control_capacity, M2_CONTROL_QUEUE_BYTES))
+    }
+
+    fn test_actor_with_control_bounds(
+        capacity: usize,
+        (control_capacity, control_bytes): (usize, usize),
+    ) -> (
+        M2Actor,
+        CarrierKey,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
         let cancellation = CancellationToken::new();
         let config = RuntimeConfig::default();
         let session = SessionInfo {
@@ -12102,11 +12366,8 @@ mod tests {
             RotationConfig::default(),
         )
         .expect("test rotation state");
-        let (control_queue, control_receiver) = OutboundQueue::new(
-            control_capacity,
-            M2_CONTROL_QUEUE_BYTES,
-            cancellation.clone(),
-        );
+        let (control_queue, control_receiver) =
+            OutboundQueue::new(control_capacity, control_bytes, cancellation.clone());
         let data_budget = Arc::new(QueueBudget::new(config.limits.max_queue_bytes));
         let (status, _status_receiver) = watch::channel(ConnectionStatus::default());
         let (events, _event_receiver) = mpsc::channel(M2_EVENT_CAPACITY);
@@ -12125,6 +12386,7 @@ mod tests {
             http_window_framing: false,
             http_open_uploads: false,
             http_response_growth: false,
+            http_body_zstd: SessionBodyZstd::default(),
             http_open_enabled: false,
             http_open_256_enabled: false,
             http_reclaim_enabled: false,
@@ -12135,6 +12397,7 @@ mod tests {
             owner_fence: None,
             rotation,
             control_queue,
+            control_queue_counts: crate::ControlQueueCounts::default(),
             pending_critical_controls: VecDeque::new(),
             pending_critical_control_bytes: 0,
             data_budget,
@@ -12148,6 +12411,9 @@ mod tests {
             pending_candidate_close: None,
             reports_candidate_failure: false,
             candidate_failure_reported: None,
+            warms_candidates: false,
+            candidate_warm: None,
+            warm_totals: Arc::default(),
             recovery: None,
             completed_recovery: None,
             control_journal: None,
@@ -13101,6 +13367,81 @@ mod tests {
             );
         }
         assert_eq!(actor.control_queue.budget.current(), 0);
+    }
+
+    #[test]
+    fn only_a_small_256_session_gets_the_larger_control_queue() {
+        let mut limits = crate::config::LimitsConfig::default();
+        assert_eq!(control_queue_bounds(&limits, false), (16, 64 * 1024));
+        limits.max_queue_frames = 1_024;
+        limits.max_queue_bytes = 128 << 20;
+        assert_eq!(control_queue_bounds(&limits, false), (16, 64 * 1024));
+        assert_eq!(control_queue_bounds(&limits, true), (256, 512 * 1024));
+        // A lower configured limit still wins.
+        limits.max_queue_frames = 8;
+        limits.max_queue_bytes = 32 * 1024;
+        assert_eq!(control_queue_bounds(&limits, true), (8, 32 * 1024));
+    }
+
+    /// Every stream of a full session renews its grant while the control
+    /// writer is paused. All of the renewals are queued at once, and a reply
+    /// that must not be lost still goes ahead of the renewals not yet queued.
+    #[tokio::test]
+    async fn every_renewal_of_a_full_session_queues_behind_a_paused_writer() {
+        const STREAMS: usize = crate::config::HTTP_OPEN_SMALL_256_STREAMS;
+        let limits = crate::config::LimitsConfig {
+            max_queue_frames: 1_024,
+            ..Default::default()
+        };
+        for (small_256, slots) in [(true, STREAMS), (false, 16)] {
+            let (mut actor, _key, _carrier, mut control) = test_actor_with_control_bounds(
+                M2_CARRIER_QUEUE_FRAMES,
+                control_queue_bounds(&limits, small_256),
+            );
+            actor.http_open_256_enabled = small_256;
+            let operation_deadline =
+                DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+                    .expect("test operation deadline");
+            // One renewal more than there are slots.
+            for stream_id in 1..=slots as u64 + 1 {
+                let mut stream = test_stream();
+                stream.sequence = StreamState::new(stream_id, 1_024).expect("sequence");
+                stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+                stream.auth.operation_deadline = operation_deadline;
+                actor.streams.insert(stream_id, stream);
+            }
+            actor.refresh_authorizations().await.expect("deferred");
+            assert_eq!(control.len(), slots);
+            assert!(actor.pending_authorization_refresh.is_some());
+
+            let ping = Ping::new("while-full", "session", 1, 1);
+            actor
+                .handle_control(ControlMessage::Ping(ping))
+                .await
+                .expect("the reply is kept");
+            assert_eq!(actor.pending_critical_controls.len(), 1);
+            // One slot comes free. The renewal may not take it.
+            control.try_recv().expect("the writer takes one");
+            actor.refresh_authorizations().await.expect("still held");
+            assert_eq!(control.len(), slots - 1);
+            actor.flush_pending_critical_controls().expect("reply");
+            assert_eq!(control.len(), slots);
+            control.try_recv().expect("the writer takes one more");
+            actor.refresh_authorizations().await.expect("last renewal");
+            assert!(actor.pending_authorization_refresh.is_none());
+            let queued = drain_control_messages(&mut control);
+            assert!(matches!(
+                &queued[queued.len() - 2..],
+                [
+                    ControlMessage::Pong(pong),
+                    ControlMessage::AuthorizationChallenge(_)
+                ] if pong.reply_to == "while-full"
+            ));
+            assert_eq!(actor.control_queue.budget.current(), 0);
+            // Retries of the same renewal count once.
+            let counts = actor.control_queue_counts;
+            assert_eq!((counts.renewals_deferred, counts.replies_deferred), (1, 1));
+        }
     }
 
     /// Task row M4-55: a filesystem session is not ended at one request's
@@ -24603,7 +24944,8 @@ mod tests {
             .await
             .expect("the owner's ABORT settles the crossed attempt");
         assert_eq!(actor.rotation.phase(), RotationPhase::Aborting);
-        assert!(actor.pending_candidate_close.is_none());
+        // Kept until the final ABORTED (task row M6-C857).
+        assert!(actor.pending_candidate_close.is_some());
         let aborted = drain_control_messages(&mut control_receiver)
             .into_iter()
             .find_map(|message| match message {
@@ -24858,7 +25200,8 @@ mod tests {
             Admission::Frozen,
             "from ABORT to the final ABORTED the attempt is frozen as before"
         );
-        assert!(actor.pending_candidate_close.is_none());
+        // Kept until the final ABORTED (task row M6-C857).
+        assert!(actor.pending_candidate_close.is_some());
         let late = test_open(3);
         actor
             .handle_control(ControlMessage::Open(late.clone()))
@@ -24892,6 +25235,7 @@ mod tests {
             actor.streams.contains_key(&open.stream_id),
             "the stream admitted before the ABORT survives it"
         );
+        assert!(actor.pending_candidate_close.is_none());
     }
 
     /// No ROTATE_QUIESCE or ROTATE_COMMIT can follow a candidate whose
@@ -24983,11 +25327,9 @@ mod tests {
     }
 
     /// E1-41/E1-51: one attempt is reported once, whatever calls for it
-    /// again, and only while this connector still holds the attempt in
-    /// `Preparing`.  Past that the owner holds the candidate itself, or has
-    /// already decided.
+    /// again, and only while the attempt can still be aborted.
     #[tokio::test]
-    async fn a_candidate_failure_is_reported_once_an_attempt_and_only_while_preparing() {
+    async fn a_candidate_failure_is_reported_once_an_attempt_and_not_once_aborting() {
         let (mut actor, attempt, _active_receiver, mut control_receiver) =
             actor_with_a_dialling_candidate();
         actor.reports_candidate_failure = true;
@@ -25008,7 +25350,7 @@ mod tests {
         assert_eq!(reports[0].reason, "dial_failed");
 
         // A deadline loss is never reported, and nothing is reported once
-        // the attempt has left `Preparing`.
+        // the attempt is aborting.
         let (mut actor, attempt, _active_receiver, mut control_receiver) =
             actor_with_a_dialling_candidate();
         actor.reports_candidate_failure = true;
@@ -25023,7 +25365,7 @@ mod tests {
                 actor.now_ms(),
                 RecoveryReason::CandidateTransportLost,
             )
-            .expect("the attempt leaves Preparing");
+            .expect("the attempt aborts");
         actor
             .report_candidate_failure(&attempt, CandidateLoss::DialFailed)
             .expect("skipped");
@@ -25319,6 +25661,326 @@ mod tests {
             .observe_rotation_message(&message, scope)
             .expect("the owner's FROZEN is journaled");
         frozen
+    }
+
+    /// Handle `message` while the control queue is full. The reply waits in
+    /// the bounded spill and is sent once when the writer catches up.
+    async fn m6c854_reply_past_a_full_queue(
+        actor: &mut M2Actor,
+        control: &mut mpsc::Receiver<crate::QueuedMessage>,
+        message: ControlMessage,
+    ) -> ControlMessage {
+        while actor
+            .control_queue
+            .try_send(Message::Ping(vec![0].into()))
+            .is_ok()
+        {}
+        actor
+            .handle_control(message)
+            .await
+            .expect("a full control queue does not end the session");
+        assert!(drain_control_messages(control).is_empty());
+        actor
+            .flush_pending_critical_controls()
+            .expect("the writer caught up");
+        let mut replies = drain_control_messages(control);
+        assert_eq!(replies.len(), 1, "one reply: {replies:?}");
+        actor
+            .flush_pending_critical_controls()
+            .expect("nothing is left");
+        assert!(drain_control_messages(control).is_empty());
+        replies.remove(0)
+    }
+
+    /// Task row M6-C854: every phase reply of the exit survives a full
+    /// control queue, so the relay is never left waiting for one.
+    #[tokio::test]
+    async fn m6c854_rotation_replies_survive_a_full_control_queue() {
+        let (mut actor, attempt, old, mut control, _candidate) = m6c195_draining_actor(vec![]);
+        let empty = FenceSnapshot::new("snapshot", vec![]);
+        let digest = empty.digest().expect("digest");
+        let reply = m6c854_reply_past_a_full_queue(
+            &mut actor,
+            &mut control,
+            ControlMessage::RotateFrozen(RotateFrozen {
+                message_id: "owner-frozen".to_owned(),
+                reply_to: "connector-frozen".to_owned(),
+                attempt: attempt.clone(),
+                snapshot: empty,
+            }),
+        )
+        .await;
+        let ControlMessage::RotateDrained(drained) = reply else {
+            panic!("expected DRAINED: {reply:?}");
+        };
+        actor
+            .handle_control(ControlMessage::RotateDrained(RotateDrained {
+                message_id: "owner-drained".to_owned(),
+                reply_to: "connector-frozen".to_owned(),
+                attempt: attempt.clone(),
+                proof: tunnel_protocol::rotation_control::DrainProof::new(
+                    "snapshot",
+                    digest.clone(),
+                    Direction::ConnectorToRelay,
+                    vec![],
+                ),
+            }))
+            .await
+            .expect("owner's proof");
+        let proof = |direction| tunnel_protocol::rotation_control::DrainProofRef {
+            snapshot_id: "snapshot".to_owned(),
+            fence_digest: digest.clone(),
+            direction,
+        };
+        let reply = m6c854_reply_past_a_full_queue(
+            &mut actor,
+            &mut control,
+            ControlMessage::RotateCommit(RotateCommit {
+                message_id: "commit".to_owned(),
+                reply_to: drained.message_id,
+                attempt: attempt.clone(),
+                snapshot_id: "snapshot".to_owned(),
+                drain_proofs: vec![
+                    proof(Direction::RelayToConnector),
+                    proof(Direction::ConnectorToRelay),
+                ],
+            }),
+        )
+        .await;
+        let ControlMessage::RotateCommitted(committed) = reply else {
+            panic!("expected COMMITTED: {reply:?}");
+        };
+        // The old writer has stopped, so its closure is confirmed at once.
+        drop(old);
+        let reply = m6c854_reply_past_a_full_queue(
+            &mut actor,
+            &mut control,
+            ControlMessage::RotateRetire(RotateRetire {
+                message_id: "retire".to_owned(),
+                reply_to: committed.message_id,
+                attempt,
+                snapshot_id: "snapshot".to_owned(),
+            }),
+        )
+        .await;
+        assert!(matches!(reply, ControlMessage::RotateRetired(_)));
+    }
+
+    /// The active carrier is lost before the owner's last message of the
+    /// handover is read. A FIN that is waiting must not go to the missing
+    /// connection, and the RECOVERY_BEGIN after it must find every other
+    /// connection released.
+    async fn m6c854_end_read_after_the_loss(
+        mut actor: M2Actor,
+        active: CarrierKey,
+        end: ControlMessage,
+        mut control: mpsc::Receiver<crate::QueuedMessage>,
+    ) {
+        actor
+            .mark_carrier_closed(&active, true, true)
+            .await
+            .expect("the loss is recorded");
+        actor
+            .emit_or_defer(PendingOutput {
+                stream_id: 1,
+                kind: FrameKind::Fin,
+                payload: Vec::new(),
+                reset_reason: None,
+            })
+            .await
+            .expect("the FIN waits");
+        assert!(
+            drain_control_messages(&mut control).is_empty(),
+            "the owner cannot recover before the handover ends"
+        );
+        actor
+            .handle_control(end)
+            .await
+            .expect("the end of the handover is accepted");
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(actor.admission, Admission::Frozen);
+        assert_eq!(actor.pending_outputs.len(), 1, "the FIN still waits");
+        // The owner may not have noticed the loss, so the exit reports it.
+        let sent = drain_control_messages(&mut control);
+        let [ControlMessage::RotateRequest(request)] = sent.as_slice() else {
+            panic!("expected one request: {sent:?}");
+        };
+        assert_eq!(request.reason.as_deref(), Some("data_loss"));
+        assert_eq!(request.generation, active.generation);
+        assert_eq!(request.connection_id, active.connection_id);
+        actor.handle_rotation_deadline().await.expect("a tick");
+        actor
+            .mark_carrier_closed(&active, true, true)
+            .await
+            .expect("a second report of the same loss");
+        assert!(drain_control_messages(&mut control).is_empty());
+        let successor = CarrierKey::new(active.generation + 2, "m6c854-successor");
+        c274_begin_recovery(&mut actor, &active, &successor).await;
+        let _receiver = c274_finish_recovery(&mut actor, &successor).await;
+        assert_eq!(actor.admission, Admission::Open);
+        assert!(actor.pending_outputs.is_empty(), "the FIN is sent");
+    }
+
+    /// A connector that has answered RETIRE, and the COMPLETE it waits for.
+    async fn m6c854_retired_actor() -> (
+        M2Actor,
+        CarrierKey,
+        RotateComplete,
+        mpsc::Receiver<CarrierCommand>,
+        mpsc::Receiver<crate::QueuedMessage>,
+    ) {
+        let (mut actor, attempt, active, _closed, _old, candidate, mut control) =
+            retiring_connector_actor().await;
+        actor
+            .handle_control(ControlMessage::RotateRetire(RotateRetire {
+                message_id: "retire".to_owned(),
+                reply_to: actor.phase_ids.local_committed.clone().expect("COMMITTED"),
+                attempt: attempt.clone(),
+                snapshot_id: "snapshot".to_owned(),
+            }))
+            .await
+            .expect("RETIRE");
+        let retired = drain_control_messages(&mut control)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateRetired(retired) => Some(retired),
+                _ => None,
+            })
+            .expect("RETIRED");
+        let complete = RotateComplete {
+            message_id: "complete".to_owned(),
+            reply_to: retired.message_id,
+            attempt,
+            snapshot_id: "snapshot".to_owned(),
+            forced: false,
+            reason: None,
+        };
+        (actor, active, complete, candidate, control)
+    }
+
+    #[tokio::test]
+    async fn m6c854_a_complete_read_after_the_loss_lets_recovery_begin() {
+        let (actor, active, complete, candidate, control) = m6c854_retired_actor().await;
+        drop(candidate);
+        let end = ControlMessage::RotateComplete(complete);
+        m6c854_end_read_after_the_loss(actor, active, end, control).await;
+    }
+
+    /// Task row M6-C855: a COMPLETE past the attempt's deadline ends the
+    /// attempt once, and only with the right identity and reply target.
+    #[tokio::test]
+    async fn m6c855_a_complete_past_the_deadline_keeps_the_session() {
+        for forced in [false, true] {
+            let (mut actor, active, mut complete, _candidate, _control) =
+                m6c854_retired_actor().await;
+            complete.forced = forced;
+            cross_overlap_deadline_and_grace(&mut actor);
+            actor.handle_rotation_deadline().await.expect("a tick");
+            assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+
+            let mut foreign = complete.clone();
+            foreign.reply_to = "someone-elses-retired".to_owned();
+            actor
+                .handle_control(ControlMessage::RotateComplete(foreign))
+                .await
+                .expect_err("another reply target");
+            let mut other = complete.clone();
+            other.snapshot_id = "other".to_owned();
+            actor
+                .handle_control(ControlMessage::RotateComplete(other))
+                .await
+                .expect_err("another snapshot");
+            assert_eq!(actor.rotation.phase(), RotationPhase::Retiring);
+
+            actor
+                .handle_control(ControlMessage::RotateComplete(complete.clone()))
+                .await
+                .expect("the late COMPLETE is accepted");
+            assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+            assert_eq!(actor.rotations_completed, 1);
+            assert_eq!(actor.active.key, active);
+            assert!(actor.streams.contains_key(&1), "the stream is kept");
+            assert!(actor.rotation_journal.is_none());
+            actor
+                .handle_control(ControlMessage::RotateComplete(complete))
+                .await
+                .expect_err("a second COMPLETE");
+            assert_eq!(actor.rotations_completed, 1);
+
+            // The next rotation starts as usual.
+            let (_attempt, candidate_key, _receiver) =
+                c274_prepare_rotation(&mut actor, "m6c855").await;
+            assert!(candidate_key.generation > active.generation);
+        }
+    }
+
+    /// The owner forces the retirement of a connector that never answered
+    /// RETIRE. Its COMPLETE always comes after the deadline.
+    #[tokio::test]
+    async fn m6c855_a_forced_complete_without_retired_keeps_the_session() {
+        let (mut actor, attempt, active, old_closed, _old, _candidate, _control) =
+            retiring_connector_actor().await;
+        // The journal exists from PREPARE on in a real session.
+        actor.rotation_journal_attempt = Some(attempt.clone());
+        actor.rotation_journal_deadline_ms = actor.rotation.status().deadline_ms;
+        actor.rotation_journal = Some(
+            ControlJournal::new(
+                MAX_JOURNAL_ENTRIES,
+                1024 * 1024,
+                actor.now_ms(),
+                actor.rotation.status().deadline_ms.expect("deadline"),
+            )
+            .expect("journal"),
+        );
+        cross_overlap_deadline_and_grace(&mut actor);
+        actor
+            .handle_control(ControlMessage::RotateComplete(RotateComplete {
+                message_id: "complete".to_owned(),
+                reply_to: String::new(),
+                attempt,
+                snapshot_id: "snapshot".to_owned(),
+                forced: true,
+                reason: Some("connector_retirement_missing".to_owned()),
+            }))
+            .await
+            .expect("the forced COMPLETE is accepted");
+        assert!(old_closed.load(Ordering::SeqCst));
+        assert_eq!(actor.rotation.phase(), RotationPhase::Active);
+        assert_eq!(actor.active.key, active);
+    }
+
+    #[tokio::test]
+    async fn m6c854_a_final_aborted_read_after_the_loss_lets_recovery_begin() {
+        let (mut actor, attempt, old, mut control, candidate) = m6c195_draining_actor(vec![1]);
+        actor.streams.insert(1, test_stream());
+        let active = actor.active.key.clone();
+        drop(candidate);
+        actor
+            .handle_control(ControlMessage::RotateAbort(RotateAbort {
+                message_id: "abort".to_owned(),
+                reply_to: String::new(),
+                attempt: attempt.clone(),
+                reason: "candidate transport lost".to_owned(),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .expect("ABORT");
+        let aborted = drain_control_messages(&mut control)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateAborted(aborted) => Some(aborted),
+                _ => None,
+            })
+            .expect("ABORTED");
+        drop(old);
+        let end = ControlMessage::RotateAborted(RotateAborted {
+            message_id: "owner-aborted".to_owned(),
+            reply_to: aborted.message_id,
+            attempt: attempt.clone(),
+            reason: aborted.reason,
+            closed_connection_id: attempt.new_connection_id,
+        });
+        m6c854_end_read_after_the_loss(actor, active, end, control).await;
     }
 
     /// A drain proof can cross the owner's ABORT on the control connection.

@@ -916,7 +916,7 @@ Give the frame codec independent tests before introducing real sockets. Test rou
 
 Fuzz decode, incremental decode, and the state-machine input boundary with arbitrary bytes and valid-frame mutations. Check for panics, unbounded allocation or CPU use, invalid state transitions, and cross-stream payload mixing. Retain a small corpus and short smoke runs in CI; run longer sanitizer-enabled fuzz jobs separately on supported platforms. Keep fuzz output free of credentials and private desktop or file contents.
 
-Test WebSocket fragmentation, ping/pong, clean close, abrupt TCP reset, and proxies that close idle sockets. The proposed data framing permits exactly one tunnel frame per binary WebSocket message: reject text messages, concatenated frames, wrong header/length fields, nonzero reserved fields, and unsupported flags. Confirm compression remains disabled under the initial policy. Verify TLS certificate validation and rejection of invalid or expired certificates using an isolated test certificate authority. Test the actual negotiated WebSocket subprotocol and protocol version once specified.
+Test WebSocket fragmentation, ping/pong, clean close, abrupt TCP reset, and proxies that close idle sockets. The proposed data framing permits exactly one tunnel frame per binary WebSocket message: reject text messages, concatenated frames, wrong header/length fields, nonzero reserved fields, and unsupported flags. Confirm that WebSocket compression remains disabled. Verify TLS certificate validation and rejection of invalid or expired certificates using an isolated test certificate authority. Test the actual negotiated WebSocket subprotocol and protocol version once specified.
 
 ## Real WebSocket end-to-end suite
 
@@ -2472,6 +2472,27 @@ It proves, in one run:
 * **No credential or address leakage.** The consumer sends a valid bearer and a synthetic cookie. The handler must see neither `authorization`, `cookie`, `host`, forwarded-identity nor `x-agent-tunnel-*` fields, and no header value may contain the token, the cookie value or any relay consumer, device or peer address; the consumer's response headers are checked the same way. An `x-agent-tunnel-owner` probe must be refused with 400 and an unauthenticated probe with 401, before the handler is ever invoked.
 
 It deliberately does not cover rotation, freeze or recovery on HTTP streams, owner-side record re-validation or control `CANCEL` for HTTP streams (all gate 4, next section), per-profile ACP/MCP/CUA allowlists (gate 5), or HTTP/2 consumers; see "Not proven by gate 3" in [http-forwarding.md](http-forwarding.md#pinned-in-code-gate-3). Set `M3_HTTP_FORWARD_DIAGNOSTICS=1` to print the payload-free per-hop records.
+
+## Compressed HTTP bodies (`verify-http-body-zstd`)
+
+```sh
+TEST_REDIS_URL=redis://127.0.0.1:63790/ cargo run -p tunnel-test-harness --locked -- verify-http-body-zstd
+```
+
+Three real relays, real exits with their configured HTTP proxy, and a real HTTP/1.1 origin (M6-C867). Relay-a owns every exit. Each exit reaches it through a tap that ends TLS, counts the records in each direction and can damage or cut one. Every call checks that the origin got the request once and that both bodies arrived byte for byte. A run takes about 45 s.
+
+| Phase | What it checks |
+| --- | --- |
+| `Main` | Local and forwarded calls compress in both directions, by the process counters **and** by the tap. A service that did not opt in, an ingress relay with its switch off, and an exit without the feature stay plain. Images and random data go plain. A reserved POST and a reserved upload carry the marker. A corrupt response, streaming request and reserved POST each fail as documented. The data connection is lost inside a record's header and payload, in each direction, and the frames sent again are identical |
+| `OldOwner` | An owner with its switch off, behind an ingress with it on |
+| `ForwardedSocket` | The exit's data socket lands on relay-b, which forwards it to the owner; both directions, and the same lost connections |
+| `Rotation` | A scheduled rotation while a request record is half sent, in its header and in its payload, and while a response waits for a slow reader |
+
+- An old peer is one with its switch off. Set `TUNNEL_TEST_OLD_EXIT_BIN` to the `tunnel-exit-node` of an earlier release to use the real thing for the old exit. No old relay binary runs in this gate.
+- The exit sends each compressed response record in one DATA frame, so a rotation never falls inside one.
+- MCP, ACP, computer control and T3 are not driven here. Unit tests cover their opt-in rule.
+
+**Hostile input.** `hostile_payloads_never_break_the_expander` in `tunnel-http-bridge` feeds seeded random and damaged frames to the function that receives them. It runs with the normal tests. Set `TUNNEL_BODY_ZSTD_FUZZ_SECONDS` to run it longer. Before the relay default changes to on, run it for at least an hour with the C code built under AddressSanitizer. **That run has not been done.**
 
 ## HTTP forwarding across rotation and faults (`verify-m3-http-forward-rotation`)
 

@@ -43,7 +43,9 @@ use tokio::sync::Semaphore;
 
 use crate::{
     RelayHandle,
+    body_zstd::{HopOutcome, SessionOutcome, StreamOutcome},
     health::ReadinessChecks,
+    http::exit_wait::{ExitWaitTotals, WaitOutcome},
     peer_runtime::PeerRuntime,
     peer_transport_diagnostics::cells::{LabelTable, bump, read},
 };
@@ -287,6 +289,8 @@ pub(crate) struct ActorMetrics {
     pub(crate) http_reclamation: [u64; 3],
     pub(crate) http_delayed_credit_bytes: [u64; 3],
     pub(crate) rotation_freeze_hold: crate::RotationFreezeHoldSnapshot,
+    pub(crate) warm_candidates: crate::actor::WarmCandidateCounters,
+    pub(crate) rotation_freeze_times: crate::actor::RotationFreezeTimes,
     pub(crate) stage_counts: BTreeMap<&'static str, u64>,
     pub(crate) cause_counts: BTreeMap<&'static str, u64>,
 }
@@ -322,6 +326,8 @@ impl From<&crate::RelaySnapshot> for ActorMetrics {
             http_reclamation: full.http_reclamation,
             http_delayed_credit_bytes: full.http_delayed_credit_bytes,
             rotation_freeze_hold: full.rotation_freeze_hold,
+            warm_candidates: full.warm_candidates,
+            rotation_freeze_times: full.rotation_freeze_times,
             stage_counts: full.peer_fault_diagnostics.stage_counts.clone(),
             cause_counts: full.peer_fault_diagnostics.cause_counts.clone(),
         }
@@ -345,6 +351,12 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) local_proxy: crate::http_forward_diagnostics::LocalProxyTotals,
     /// RESETs acknowledged for exit nodes from before task row T3C-40.
     pub(crate) late_resets: u64,
+    /// Proxy calls that found their exit full (M6-C829).
+    pub(crate) exit_waits: ExitWaitTotals,
+    /// Process-wide body compression work.
+    pub(crate) body_zstd: tunnel_http_bridge::BodyZstdTotals,
+    /// Why sessions, streams and relay hops use it or not.
+    pub(crate) body_zstd_outcomes: crate::body_zstd::OutcomeTotals,
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
     /// What came of checks for managed devices, by outcome.
     pub(crate) managed_devices: Vec<(&'static str, u64)>,
@@ -609,6 +621,290 @@ fn render_certificates(out: &mut Writer) {
             "tunnel_relay_certificate_not_after_seconds",
             &[("certificate", name)],
             u64::try_from(not_after).unwrap_or(0),
+        );
+    }
+}
+
+/// Proxy calls that found their exit full.  Each ends with one `outcome`.
+/// The histogram leaves out calls that were refused without a wait.
+fn render_exit_waits(out: &mut Writer, waits: &ExitWaitTotals) {
+    gauge(
+        out,
+        "tunnel_relay_exit_wait_current",
+        "HTTP proxy calls waiting for a full exit now.",
+        waits.current,
+    );
+    out.family(
+        "tunnel_relay_exit_wait_total",
+        "counter",
+        "HTTP proxy calls that found their exit full, by how the wait ended.",
+    );
+    for (outcome, total) in WaitOutcome::ALL.into_iter().zip(waits.outcomes) {
+        out.sample(
+            "tunnel_relay_exit_wait_total",
+            &[("outcome", outcome.label())],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_exit_wait_milliseconds",
+        "histogram",
+        "How long HTTP proxy calls waited for a full exit, without calls refused at once.",
+    );
+    let mut count = 0;
+    for (bound, total) in waits.histogram() {
+        out.sample(
+            "tunnel_relay_exit_wait_milliseconds_bucket",
+            &[("le", bound)],
+            total,
+        );
+        count = total;
+    }
+    out.sample(
+        "tunnel_relay_exit_wait_milliseconds_sum",
+        &[],
+        waits.microseconds / 1_000,
+    );
+    out.sample("tunnel_relay_exit_wait_milliseconds_count", &[], count);
+}
+
+/// Replacement data connections that the owner warmed or did not warm.
+fn render_warm_candidates(out: &mut Writer, warm: &crate::actor::WarmCandidateCounters) {
+    counter(
+        out,
+        "tunnel_relay_warm_candidates_started_total",
+        "Replacement data connections this relay began to warm.",
+        warm.started,
+    );
+    out.family(
+        "tunnel_relay_warm_candidates_ended_total",
+        "counter",
+        "Warmed replacement data connections, by what ended the warming.",
+    );
+    for (outcome, total) in [
+        ("both_done", warm.both_done),
+        ("bound_expired", warm.bound_expired),
+        ("ended_early", warm.ended_early),
+    ] {
+        out.sample(
+            "tunnel_relay_warm_candidates_ended_total",
+            &[("outcome", outcome)],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_warm_candidates_skipped_total",
+        "counter",
+        "Replacement data connections this relay did not warm, by reason.",
+    );
+    for (reason, total) in [
+        ("not_negotiated", warm.skipped_not_negotiated),
+        ("forwarded", warm.skipped_forwarded),
+        ("carrier", warm.skipped_carrier),
+        ("sample", warm.skipped_sample),
+        ("quiet", warm.skipped_quiet),
+        ("time", warm.skipped_time),
+        ("permits", warm.skipped_permits),
+        ("control_queue", warm.skipped_control_queue),
+    ] {
+        out.sample(
+            "tunnel_relay_warm_candidates_skipped_total",
+            &[("reason", reason)],
+            total,
+        );
+    }
+    counter(
+        out,
+        "tunnel_relay_warm_candidates_slow_ramps_total",
+        "Relay-to-exit warming ramps that stopped short because rounds were slow.",
+        warm.slow_ramps,
+    );
+    out.family(
+        "tunnel_relay_warm_candidates_filler_bytes_total",
+        "counter",
+        "Filler bytes on replacement data connections. They carry no request data.",
+    );
+    for (direction, total) in [
+        ("sent", warm.filler_bytes_sent),
+        ("received", warm.filler_bytes_received),
+    ] {
+        out.sample(
+            "tunnel_relay_warm_candidates_filler_bytes_total",
+            &[("direction", direction)],
+            total,
+        );
+    }
+}
+
+/// How long the parts of a rotation freeze took. A sum and a count for each,
+/// so a rate over them is an average.
+fn render_rotation_freeze_times(out: &mut Writer, times: &crate::actor::RotationFreezeTimes) {
+    let parts = [
+        ("fence", times.fence),
+        ("drain", times.drain),
+        ("commit", times.commit),
+        ("first_reply", times.first_reply),
+    ];
+    out.family(
+        "tunnel_relay_rotation_freeze_ms_total",
+        "counter",
+        "Milliseconds that rotations spent in each part of the write freeze, and from the switch to the first reply.",
+    );
+    for (part, total) in parts {
+        out.sample(
+            "tunnel_relay_rotation_freeze_ms_total",
+            &[("part", part)],
+            total.ms,
+        );
+    }
+    out.family(
+        "tunnel_relay_rotation_freeze_parts_total",
+        "counter",
+        "Rotations counted in tunnel_relay_rotation_freeze_ms_total, by part.",
+    );
+    for (part, total) in parts {
+        out.sample(
+            "tunnel_relay_rotation_freeze_parts_total",
+            &[("part", part)],
+            total.count,
+        );
+    }
+    let unfinished = [
+        ("aborted", times.aborted),
+        ("recovery", times.recovery),
+        ("session_ended", times.session_ended),
+    ];
+    out.family(
+        "tunnel_relay_rotation_freeze_unfinished_ms_total",
+        "counter",
+        "Milliseconds that rotations held writes before they ended without a switch, by outcome.",
+    );
+    for (outcome, total) in unfinished {
+        out.sample(
+            "tunnel_relay_rotation_freeze_unfinished_ms_total",
+            &[("outcome", outcome)],
+            total.ms,
+        );
+    }
+    out.family(
+        "tunnel_relay_rotation_freeze_unfinished_total",
+        "counter",
+        "Rotations that held writes and ended without a switch, by outcome.",
+    );
+    for (outcome, total) in unfinished {
+        out.sample(
+            "tunnel_relay_rotation_freeze_unfinished_total",
+            &[("outcome", outcome)],
+            total.count,
+        );
+    }
+}
+
+/// Body compression. Byte totals are for the whole process only: a pair for
+/// one stream or tenant would show how well its content compressed.
+fn render_body_zstd(
+    out: &mut Writer,
+    totals: &tunnel_http_bridge::BodyZstdTotals,
+    outcomes: &crate::body_zstd::OutcomeTotals,
+) {
+    for (name, help, compress, expand) in [
+        (
+            "tunnel_relay_http_body_zstd_raw_bytes_total",
+            "Original HTTP body bytes in BODY_ZSTD records. In a relay, compress is the request direction and expand the response. A process that also hosts an exit reports both together.",
+            totals.compress_raw_bytes,
+            totals.expand_raw_bytes,
+        ),
+        (
+            "tunnel_relay_http_body_zstd_wire_bytes_total",
+            "Bytes the same BODY_ZSTD records took on the wire: payload plus 8 bytes each.",
+            totals.compress_wire_bytes,
+            totals.expand_wire_bytes,
+        ),
+        (
+            "tunnel_relay_http_body_zstd_records_total",
+            "BODY_ZSTD records made or expanded.",
+            totals.compress_records,
+            totals.expand_records,
+        ),
+    ] {
+        out.family(name, "counter", help);
+        out.sample(name, &[("direction", "compress")], compress);
+        out.sample(name, &[("direction", "expand")], expand);
+    }
+    let untried = [
+        ("short_body", totals.untried_short_bodies),
+        ("compressed_type", totals.untried_compressed_types),
+        ("short_chunk", totals.untried_short_chunks),
+    ];
+    let misses = [
+        ("little_saving", totals.misses_little_saving),
+        ("over_ratio", totals.misses_over_ratio),
+        ("compressor_failed", totals.misses_compressor_failed),
+        ("unexpected_frame", totals.misses_unexpected_frame),
+    ];
+    let failures = [
+        ("corrupt", totals.corrupt_failures),
+        ("local", totals.local_failures),
+        ("header", totals.header_failures),
+        ("not_negotiated", totals.not_negotiated_failures),
+    ];
+    for (name, help, reasons) in [
+        (
+            "tunnel_relay_http_body_zstd_untried_total",
+            "What was sent plain without trying it, on streams that agreed to BODY_ZSTD: bodies that declare under 512 bytes (short_body) or a compressed format (compressed_type), and chunks under 512 bytes (short_chunk).",
+            untried.as_slice(),
+        ),
+        (
+            "tunnel_relay_http_body_zstd_misses_total",
+            "Pieces of an HTTP body that were tried and sent plain: they saved under a sixteenth (little_saving), shrank beyond the 32:1 limit (over_ratio), zstd failed here, usually for lack of memory (compressor_failed), or it wrote a frame the receiver would refuse (unexpected_frame).",
+            &misses,
+        ),
+        (
+            "tunnel_relay_http_body_zstd_failures_total",
+            "Received BODY_ZSTD records that ended their call: a bad payload (corrupt), no decompressor in this process (local), a header that breaks a size or ratio limit (header), or a stream that did not agree to them (not_negotiated).",
+            &failures,
+        ),
+    ] {
+        out.family(name, "counter", help);
+        for (reason, total) in reasons {
+            out.sample(name, &[("reason", reason)], *total);
+        }
+    }
+    out.family(
+        "tunnel_relay_http_body_zstd_sessions_total",
+        "counter",
+        "Device sessions admitted, by whether BODY_ZSTD was selected or why not.",
+    );
+    for (outcome, total) in SessionOutcome::ALL.into_iter().zip(outcomes.sessions) {
+        out.sample(
+            "tunnel_relay_http_body_zstd_sessions_total",
+            &[("outcome", outcome.label())],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_http_body_zstd_streams_total",
+        "counter",
+        "HTTP OPENs queued, by whether BODY_ZSTD was selected or why not.",
+    );
+    for (outcome, total) in StreamOutcome::ALL.into_iter().zip(outcomes.streams) {
+        out.sample(
+            "tunnel_relay_http_body_zstd_streams_total",
+            &[("outcome", outcome.label())],
+            total,
+        );
+    }
+    out.family(
+        "tunnel_relay_http_body_zstd_hops_total",
+        "counter",
+        "HTTP streams forwarded between relays, by this relay's role and whether BODY_ZSTD was selected or why not.",
+    );
+    for (outcome, total) in HopOutcome::ALL.into_iter().zip(outcomes.hops) {
+        let (role, label) = outcome.labels();
+        out.sample(
+            "tunnel_relay_http_body_zstd_hops_total",
+            &[("role", role), ("outcome", label)],
+            total,
         );
     }
 }
@@ -1132,7 +1428,11 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         );
     }
 
+    render_exit_waits(&mut out, &input.exit_waits);
+    render_body_zstd(&mut out, &input.body_zstd, &input.body_zstd_outcomes);
     render_rotation_freeze_hold(&mut out, &snapshot.rotation_freeze_hold);
+    render_warm_candidates(&mut out, &snapshot.warm_candidates);
+    render_rotation_freeze_times(&mut out, &snapshot.rotation_freeze_times);
 
     out.family(
         "tunnel_relay_consumer_refusals_total",
@@ -1307,6 +1607,13 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         snapshot: &snapshot,
         local_proxy: state.handle.http_forward_diagnostics().local_proxy_totals(),
         late_resets: state.handle.http_forward_diagnostics().late_resets(),
+        exit_waits: state
+            .handle
+            .http_forward_diagnostics()
+            .exit_waits()
+            .totals(),
+        body_zstd: tunnel_http_bridge::body_zstd_totals(),
+        body_zstd_outcomes: state.handle.http_forward_diagnostics().body_zstd().totals(),
         consumer_refusals: consumer_refusals(),
         managed_devices: managed_devices(),
         public_edge: public_edge(),

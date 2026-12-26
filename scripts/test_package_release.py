@@ -1,5 +1,8 @@
 import json
 import os
+import re
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -525,6 +528,31 @@ class PackagingTests(unittest.TestCase):
         for sha, run in [("main", "123"), (self.sha, "../bad"), (self.sha, "0")]:
             with self.assertRaises(ValueError):
                 version(self.root, sha, run)
+
+    # The environment test runs the guard itself. A Windows host may resolve
+    # `bash` to WSL, which has another environment.
+    @unittest.skipIf(sys.platform == "win32", "needs a POSIX bash")
+    def test_release_builds_refuse_zstd_overrides(self):
+        names = ("ZSTD_SYS_USE_PKG_CONFIG", "ZSTD_SYS_NO_HIDE_SYMBOLS")
+        clean = {k: v for k, v in os.environ.items() if k not in names}
+        for workflow in ("release.yml", "napi.yml"):
+            text = (ROOT / ".github" / "workflows" / workflow).read_text()
+            guards = list(re.finditer(
+                r"^ +for name in ZSTD_SYS_.*?^ +done$", text, re.MULTILINE | re.DOTALL))
+            self.assertEqual(len(guards), 1, workflow)
+            build = text.index("cargo +1.100.1 build")
+            self.assertLess(guards[0].end(), build, f"{workflow}: the guard must run first")
+            script = "set -euo pipefail\n" + guards[0].group()
+            # zstd-sys reads only whether a name is set, so empty counts.
+            cases = [({}, 0)] + [({name: value}, 1) for name in names for value in ("1", "")]
+            for extra, expected in cases:
+                with self.subTest(workflow=workflow, extra=extra):
+                    result = subprocess.run(
+                        ["bash", "-c", script], env={**clean, **extra},
+                        capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    for name in extra:
+                        self.assertIn(f"::error::{name} is set", result.stdout)
 
 
 if __name__ == "__main__":

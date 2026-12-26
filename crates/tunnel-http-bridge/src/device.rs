@@ -17,6 +17,7 @@ use tunnel_http_forward::{
 };
 
 use crate::body::{BodySender, ChannelBody};
+use crate::body_zstd::{Collector, Encoder};
 use crate::exchange::{Dir, Exchange};
 use crate::normalize;
 use crate::progress::{
@@ -175,13 +176,20 @@ where
     let request = request_pump(
         &exchange,
         from_owner,
-        RequestReader::new(profile.request.clone()),
+        RequestReader::new(profile.request.clone()).with_body_zstd(config.body_zstd()),
         dispatch_tx,
         config.body_queue(),
         &cancel,
         discard_until,
     );
-    let response = response_pump(&exchange, &profile, dispatch_rx, prepare, handler);
+    let response = response_pump(
+        &exchange,
+        &profile,
+        config.body_zstd(),
+        dispatch_rx,
+        prepare,
+        handler,
+    );
     let watchdog = async {
         let deadline = tokio::time::sleep_until(deadline_at);
         let finished = async {
@@ -256,6 +264,7 @@ async fn request_pump(
     let mut signal = from_owner.reset_signal();
     let mut dispatch = Some(dispatch);
     let mut delivery = Delivery::AwaitHead;
+    let mut collector = Collector::default();
     let pause = exchange.pause.clone();
     let mut first_head = BudgetClock::new(ProgressKind::FirstHead, &exchange.budgets);
     let mut record = BudgetClock::new(ProgressKind::Record, &exchange.budgets);
@@ -309,11 +318,12 @@ async fn request_pump(
                         Ok(Some(event)) => event,
                         Ok(None) => break,
                         Err(error) => {
+                            exchange.note_reader_error(error);
                             exchange.abort(error.code());
                             break 'frames Exit::Local;
                         }
                     };
-                    match event {
+                    let chunk = match event {
                         RequestEvent::Head(head) => match build_request(&head, queue, cancel) {
                             Ok((request, sender)) => {
                                 first_head.disarm();
@@ -327,46 +337,74 @@ async fn request_pump(
                                 if let Some(dispatch) = dispatch.take() {
                                     let _ = dispatch.send((head.method, request));
                                 }
+                                continue;
                             }
                             Err(code) => {
                                 exchange.abort(code);
                                 break 'frames Exit::Local;
                             }
                         },
-                        RequestEvent::Body(slice) => {
-                            let chunk = bytes.slice_ref(slice);
-                            delivery.transition(DeliveryEvent::Body(chunk.len() as u64));
-                            let Some(sender) = delivery.sender() else {
-                                // The handler dropped the body: discard.
+                        RequestEvent::Body(slice) => bytes.slice_ref(slice),
+                        RequestEvent::BodyZstd(fragment) => {
+                            if delivery.sender().is_none() {
+                                // Nobody will read these bytes, so they are
+                                // not expanded: only the framing and the
+                                // claimed length were checked.
+                                if fragment.record_done {
+                                    let raw_len = u64::from(fragment.raw_len);
+                                    delivery.transition(DeliveryEvent::Body(raw_len));
+                                }
                                 continue;
-                            };
-                            let sent = tokio::select! {
-                                biased;
-                                () = exchange.stopped() => break 'frames Exit::Local,
-                                sent = sender.send(chunk) => sent,
-                                // Any RESET, even one queued behind the
-                                // owner's FIN: this pump cannot reach the
-                                // queue while the handler is not reading.
-                                reset = signal.wait() => {
-                                    exchange.abort(reset.detail.code);
+                            }
+                            // The pump may have yielded since it last looked.
+                            if exchange.is_stopped() {
+                                break 'frames Exit::Local;
+                            }
+                            match collector.push(fragment) {
+                                None => continue,
+                                Some(Ok(chunk)) => chunk,
+                                Some(Err(refusal)) => {
+                                    exchange.note_refused_record(refusal);
+                                    exchange.abort(refusal.code());
                                     break 'frames Exit::Local;
                                 }
-                            };
-                            if sent.is_err() {
-                                delivery.transition(DeliveryEvent::ReaderGone);
                             }
                         }
                         RequestEvent::End => {
                             delivery.transition(DeliveryEvent::End);
                             fin.arm();
+                            continue;
                         }
+                    };
+                    delivery.transition(DeliveryEvent::Body(chunk.len() as u64));
+                    let Some(sender) = delivery.sender() else {
+                        // The handler dropped the body: discard.
+                        continue;
+                    };
+                    let sent = tokio::select! {
+                        biased;
+                        () = exchange.stopped() => break 'frames Exit::Local,
+                        sent = sender.send(chunk) => sent,
+                        // Any RESET, even one queued behind the owner's FIN:
+                        // this pump cannot reach the queue while the handler
+                        // is not reading.
+                        reset = signal.wait() => {
+                            exchange.abort(reset.detail.code);
+                            break 'frames Exit::Local;
+                        }
+                    };
+                    if sent.is_err() {
+                        delivery.transition(DeliveryEvent::ReaderGone);
+                        collector.clear();
                     }
+                    collector.pace().await;
                 }
                 track_partial_record(reader.partial_record(), &mut record, &mut record_ordinal);
             }
         }
     };
     delivery.transition(DeliveryEvent::Stop(exchange.error_code()));
+    collector.clear();
     if exit == Exit::Local {
         // Bounded by the deadline plus a short grace.
         let _ = tokio::time::timeout_at(discard_until, from_owner.discard_until_terminal()).await;
@@ -376,6 +414,7 @@ async fn request_pump(
 async fn response_pump<P, R, H, F, B, E>(
     exchange: &Exchange,
     profile: &Profile,
+    body_zstd: bool,
     dispatch: oneshot::Receiver<(Method, Request<ChannelBody>)>,
     prepare: P,
     handler: H,
@@ -447,6 +486,10 @@ async fn response_pump<P, R, H, F, B, E>(
         exchange.abort(code);
         return;
     }
+    // A WebSocket is not compressed: its messages are small and live, and may
+    // be compressed already.
+    let body_zstd = body_zstd && !profile.response.opened_websocket(&prepared.head);
+    let encoder = Encoder::for_body(body_zstd, &parts.headers, prepared.head.body_length);
     let result = match pump::send(exchange, prepared.record).await {
         Ok(()) => {
             pump::pump_body(
@@ -454,6 +497,7 @@ async fn response_pump<P, R, H, F, B, E>(
                 body,
                 prepared.head.body_length,
                 profile.response.body_limit_for(&prepared.head),
+                encoder,
             )
             .await
         }

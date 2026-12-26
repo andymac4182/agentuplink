@@ -53,6 +53,7 @@ struct HttpFixture {
     data_rx: mpsc::Receiver<DataOutbound>,
     registrations: Vec<HttpStreamRegistration>,
     connectors: Vec<StreamState>,
+    allow_body_zstd: bool,
 }
 
 impl HttpFixture {
@@ -200,6 +201,7 @@ impl HttpFixture {
             data_rx,
             registrations: Vec::with_capacity(stream_count),
             connectors: Vec::with_capacity(stream_count),
+            allow_body_zstd: false,
         };
         for index in 0..stream_count {
             let registration = fixture.admit_http(index).await;
@@ -346,6 +348,7 @@ impl HttpFixture {
                     grant,
                     Utc::now() + Duration::seconds(30),
                     super::HttpRoute::Forwarded("second".to_owned()),
+                    true,
                 )
                 .await
         });
@@ -388,6 +391,7 @@ impl HttpFixture {
             StreamAdmissionReply::Http {
                 response: open_tx,
                 opening,
+                allow_body_zstd: self.allow_body_zstd,
             },
         );
         tokio::time::timeout(StdDuration::from_secs(1), open_rx)
@@ -798,7 +802,9 @@ fn request_bytes() -> Vec<u8> {
                 saw_head = true;
             }
             Some(RequestEvent::End) => saw_end = true,
-            Some(RequestEvent::Body(_)) => panic!("zero-length GET has no BODY"),
+            Some(RequestEvent::Body(_) | RequestEvent::BodyZstd(_)) => {
+                panic!("zero-length GET has no BODY")
+            }
             None => assert!(input.is_empty()),
         }
     }
@@ -868,6 +874,7 @@ fn response_bytes() -> Vec<u8> {
                     body_events += 1;
                     body_bytes += body.len();
                 }
+                Some(ResponseEvent::BodyZstd(_)) => panic!("compression is off"),
                 Some(ResponseEvent::End) => panic!("streaming response has no END"),
                 None => assert!(input.is_empty()),
             }
@@ -1084,6 +1091,12 @@ async fn legacy_wait_can_progress_while_the_other_readers_stay_open() {
 async fn legacy_http_window_wait_finishes_before_a_single_new_open() {
     let mut fixture = HttpFixture::new(0).await;
     let (_handle, waiting) = fixture.waiting_legacy_open().await;
+    fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .unwrap()
+        .http_body_zstd = true;
     fixture.registrations[0].base.closed.cancel();
     let command = tokio::time::timeout(StdDuration::from_secs(1), fixture.actor.rx.recv())
         .await
@@ -1095,6 +1108,9 @@ async fn legacy_http_window_wait_finishes_before_a_single_new_open() {
     let ControlMessage::Open(open) = fixture.recv_control().await else {
         panic!("expected OPEN");
     };
+    // The forwarded request's permission outlived the wait.
+    assert!(second.body_zstd);
+    assert_eq!(open.metadata[tunnel_protocol::HTTP_BODY_ZSTD_KEY], "v1");
     assert_eq!(open.initial_receive_window, 8192);
     assert_eq!(open.initial_send_window, 65_536);
     assert!(fixture.control_rx.is_empty());

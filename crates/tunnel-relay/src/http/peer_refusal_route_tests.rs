@@ -50,6 +50,17 @@ fn exports() -> crate::http::forward::HttpForwardExports {
         .expect("export")
 }
 
+/// The owner also serves the proxy profile, for `peer_exit_wait_tests`.
+fn owner_exports() -> crate::http::forward::HttpForwardExports {
+    let proxy = tunnel_http_forward::proxy::PROFILE_ID;
+    let export = peer_exit_wait_tests::proxy_exports().select(&serde_json::json!({
+        crate::HTTP_FORWARD_PROFILE_CAPABILITY: proxy
+    }));
+    exports()
+        .with_profile(proxy, export.expect("the proxy export"))
+        .expect("export")
+}
+
 /// The owner relay (the fixture) with one M2 device session, and an ingress
 /// relay's consumer router on a loopback listener.
 struct TwoRelays {
@@ -60,15 +71,22 @@ struct TwoRelays {
     _data_rx: mpsc::Receiver<DataOutbound>,
     address: SocketAddr,
     token: String,
+    oidc: Arc<OidcVerifier>,
 }
 
 impl TwoRelays {
     async fn start(label: &str) -> Self {
+        Self::start_with(label, crate::RelayLimits::default()).await
+    }
+
+    /// As [`Self::start`], with the owner relay's own limits.
+    async fn start_with(label: &str, owner_limits: crate::RelayLimits) -> Self {
         // Set once, by the one handler factory call the fixture makes.
         let oidc_slot: Arc<OnceLock<Arc<OidcVerifier>>> = Arc::default();
         let slot = Arc::clone(&oidc_slot);
-        let fixture = H3PeerFixture::new_with_limits(
+        let fixture = H3PeerFixture::new_with_relay_limits(
             test_limits(),
+            owner_limits,
             move |runtime, handle, catalog, oidc, _device, returned_errors| {
                 assert!(
                     slot.set(Arc::clone(&oidc)).is_ok(),
@@ -81,7 +99,7 @@ impl TwoRelays {
                         oidc,
                         DESTINATION_NODE.to_owned(),
                         DESTINATION_BOOT.to_owned(),
-                        Some(exports()),
+                        Some(owner_exports()),
                     );
                 runtime.server_handler(RecordingHandler {
                     inner: production_handler,
@@ -148,6 +166,8 @@ impl TwoRelays {
             wire::M1_PROFILE_FEATURE.to_owned(),
             wire::ORDERED_ROTATION_FEATURE.to_owned(),
             "echo".to_owned(),
+            // Selected only when the relay's own switch is on.
+            tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned(),
         ];
         let registration = fixture
             .handle
@@ -186,7 +206,7 @@ impl TwoRelays {
         let router = consumer_router_with_peer_and_barriers(
             ingress.clone(),
             fixture.catalog.clone(),
-            oidc,
+            Arc::clone(&oidc),
             limits,
             Some(Arc::clone(&fixture.runtime)),
             None,
@@ -227,13 +247,15 @@ impl TwoRelays {
             _data_rx: data_rx,
             address,
             token,
+            oidc,
         }
     }
 
     /// Wait for the OPEN the owner queued for the forwarded stream and have
     /// the connector refuse that exact OPEN with `refusal`; with `freeze`, the
-    /// owner's session is first frozen with the OPEN in the roster.
-    async fn refuse_open(&mut self, refusal: OpenRefusal, freeze: bool) {
+    /// owner's session is first frozen with the OPEN in the roster. Returns
+    /// the OPEN.
+    async fn refuse_open(&mut self, refusal: OpenRefusal, freeze: bool) -> tunnel_protocol::Open {
         let open = timeout(BUDGET, async {
             loop {
                 match self.control_rx.recv().await.expect("control stays live") {
@@ -275,6 +297,7 @@ impl TwoRelays {
             )
             .await
             .expect("the connector's REJECTED is delivered");
+        open
     }
 
     /// Open a consumer echo stream on the ingress.
@@ -991,3 +1014,6 @@ async fn m6c147_an_unauthorized_caller_cannot_tell_an_offline_device_from_an_onl
     assert_eq!(wrong_type.2["execution"], "not_dispatched");
     relays.shutdown().await;
 }
+
+#[path = "peer_exit_wait_tests.rs"]
+mod peer_exit_wait_tests;

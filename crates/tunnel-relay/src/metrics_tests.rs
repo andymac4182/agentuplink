@@ -79,6 +79,33 @@ fn canary_snapshot() -> RelaySnapshot {
         refused_on_revocation: 6,
         max_hold_wait_ms: 1_234,
     };
+    snapshot.warm_candidates = crate::actor::WarmCandidateCounters {
+        started: 61,
+        both_done: 40,
+        bound_expired: 14,
+        ended_early: 6,
+        skipped_not_negotiated: 71,
+        skipped_forwarded: 72,
+        skipped_carrier: 73,
+        skipped_sample: 74,
+        skipped_quiet: 75,
+        skipped_time: 76,
+        skipped_permits: 77,
+        skipped_control_queue: 78,
+        slow_ramps: 9,
+        filler_bytes_sent: 65_536,
+        filler_bytes_received: 32_768,
+    };
+    let part = |count, ms| crate::actor::FreezePartTotal { count, ms };
+    snapshot.rotation_freeze_times = crate::actor::RotationFreezeTimes {
+        fence: part(81, 91),
+        drain: part(82, 92),
+        commit: part(83, 93),
+        first_reply: part(84, 94),
+        aborted: part(85, 95),
+        recovery: part(86, 96),
+        session_ended: part(87, 97),
+    };
     snapshot
         .consumer_write_diagnostics
         .recent_timeouts
@@ -139,6 +166,36 @@ fn rendered() -> String {
         local_proxy: crate::http_forward_diagnostics::LocalProxyTotals {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
+        },
+        exit_waits: ExitWaitTotals {
+            current: 4,
+            outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
+            buckets: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            microseconds: 98_765_432,
+        },
+        body_zstd: tunnel_http_bridge::BodyZstdTotals {
+            compress_raw_bytes: 901,
+            compress_wire_bytes: 902,
+            compress_records: 903,
+            expand_raw_bytes: 904,
+            expand_wire_bytes: 905,
+            expand_records: 906,
+            misses_little_saving: 907,
+            misses_over_ratio: 961,
+            misses_compressor_failed: 962,
+            misses_unexpected_frame: 963,
+            untried_short_bodies: 964,
+            untried_compressed_types: 965,
+            untried_short_chunks: 966,
+            corrupt_failures: 908,
+            local_failures: 909,
+            header_failures: 967,
+            not_negotiated_failures: 968,
+        },
+        body_zstd_outcomes: crate::body_zstd::OutcomeTotals {
+            sessions: [911, 912, 913, 914, 915],
+            streams: [921, 922, 923],
+            hops: [931, 932, 933, 934, 935, 936, 937, 938, 939],
         },
         consumer_refusals: BTreeMap::from([
             (("echo", "identity"), 6),
@@ -300,6 +357,40 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"admission\"} 44",
         "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"open\"} 55",
         "tunnel_relay_http_proxy_local_stage_microseconds_total{stage=\"head\"} 66",
+        "tunnel_relay_http_body_zstd_raw_bytes_total{direction=\"compress\"} 901",
+        "tunnel_relay_http_body_zstd_raw_bytes_total{direction=\"expand\"} 904",
+        "tunnel_relay_http_body_zstd_wire_bytes_total{direction=\"compress\"} 902",
+        "tunnel_relay_http_body_zstd_wire_bytes_total{direction=\"expand\"} 905",
+        "tunnel_relay_http_body_zstd_records_total{direction=\"compress\"} 903",
+        "tunnel_relay_http_body_zstd_records_total{direction=\"expand\"} 906",
+        "tunnel_relay_http_body_zstd_misses_total{reason=\"little_saving\"} 907",
+        "tunnel_relay_http_body_zstd_misses_total{reason=\"over_ratio\"} 961",
+        "tunnel_relay_http_body_zstd_misses_total{reason=\"compressor_failed\"} 962",
+        "tunnel_relay_http_body_zstd_misses_total{reason=\"unexpected_frame\"} 963",
+        "tunnel_relay_http_body_zstd_untried_total{reason=\"short_body\"} 964",
+        "tunnel_relay_http_body_zstd_untried_total{reason=\"compressed_type\"} 965",
+        "tunnel_relay_http_body_zstd_untried_total{reason=\"short_chunk\"} 966",
+        "tunnel_relay_http_body_zstd_failures_total{reason=\"header\"} 967",
+        "tunnel_relay_http_body_zstd_failures_total{reason=\"not_negotiated\"} 968",
+        "tunnel_relay_http_body_zstd_failures_total{reason=\"corrupt\"} 908",
+        "tunnel_relay_http_body_zstd_failures_total{reason=\"local\"} 909",
+        "tunnel_relay_http_body_zstd_sessions_total{outcome=\"selected\"} 911",
+        "tunnel_relay_http_body_zstd_sessions_total{outcome=\"relay_off\"} 912",
+        "tunnel_relay_http_body_zstd_sessions_total{outcome=\"no_rotation\"} 913",
+        "tunnel_relay_http_body_zstd_sessions_total{outcome=\"not_offered\"} 914",
+        "tunnel_relay_http_body_zstd_sessions_total{outcome=\"offered_twice\"} 915",
+        "tunnel_relay_http_body_zstd_streams_total{outcome=\"selected\"} 921",
+        "tunnel_relay_http_body_zstd_streams_total{outcome=\"not_allowed\"} 922",
+        "tunnel_relay_http_body_zstd_streams_total{outcome=\"session_off\"} 923",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"selected\"} 931",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"not_asked\"} 932",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"declined\"} 933",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"bad_header\"} 934",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"selected\"} 935",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"not_asked\"} 936",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"service_off\"} 937",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"session_off\"} 938",
+        "tunnel_relay_http_body_zstd_hops_total{role=\"owner\",outcome=\"bad_header\"} 939",
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"identity\"} 6",
         "tunnel_relay_consumer_refusals_total{route=\"echo\",stage=\"grant\"} 1",
         "tunnel_relay_consumer_refusals_total{route=\"stream\",stage=\"rotation_freeze\"} 8",
@@ -427,6 +518,14 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
+        exit_waits: ExitWaitTotals {
+            current: 4,
+            outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
+            buckets: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            microseconds: 98_765_432,
+        },
+        body_zstd: Default::default(),
+        body_zstd_outcomes: Default::default(),
         consumer_refusals: BTreeMap::new(),
         managed_devices: Vec::new(),
         late_resets: 0,
@@ -543,6 +642,10 @@ fn m6c24_every_line_is_a_comment_or_a_well_formed_sample() {
                 pair.split_once('=')
                     .map(|(_, value)| value.trim_matches('"'))
             }) {
+                // The one name Prometheus fixes for a histogram's last bucket.
+                if value == "+Inf" {
+                    continue;
+                }
                 assert!(
                     value.chars().all(|c| c.is_ascii_lowercase()
                         || c.is_ascii_digit()
@@ -551,6 +654,63 @@ fn m6c24_every_line_is_a_comment_or_a_well_formed_sample() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn exit_waits_and_rotation_series_are_scraped() {
+    let text = rendered();
+    for line in [
+        "tunnel_relay_exit_wait_current 4",
+        "tunnel_relay_exit_wait_total{outcome=\"admitted\"} 51",
+        "tunnel_relay_exit_wait_total{outcome=\"timed_out\"} 52",
+        "tunnel_relay_exit_wait_total{outcome=\"exit_queue_full\"} 53",
+        "tunnel_relay_exit_wait_total{outcome=\"tenant_queue_full\"} 54",
+        "tunnel_relay_exit_wait_total{outcome=\"relay_queue_full\"} 55",
+        "tunnel_relay_exit_wait_total{outcome=\"caller_left\"} 56",
+        "tunnel_relay_exit_wait_total{outcome=\"access_withdrawn\"} 57",
+        "tunnel_relay_exit_wait_total{outcome=\"waiting_off\"} 58",
+        "tunnel_relay_exit_wait_total{outcome=\"unavailable\"} 59",
+        "tunnel_relay_exit_wait_total{outcome=\"relay_full\"} 60",
+        "tunnel_relay_exit_wait_total{outcome=\"exit_not_ready\"} 61",
+        "# TYPE tunnel_relay_exit_wait_milliseconds histogram",
+        "tunnel_relay_exit_wait_milliseconds_bucket{le=\"5\"} 1",
+        "tunnel_relay_exit_wait_milliseconds_bucket{le=\"1000\"} 36",
+        "tunnel_relay_exit_wait_milliseconds_bucket{le=\"5000\"} 55",
+        "tunnel_relay_exit_wait_milliseconds_bucket{le=\"+Inf\"} 66",
+        "tunnel_relay_exit_wait_milliseconds_sum 98765",
+        "tunnel_relay_exit_wait_milliseconds_count 66",
+        "tunnel_relay_warm_candidates_started_total 61",
+        "tunnel_relay_warm_candidates_ended_total{outcome=\"both_done\"} 40",
+        "tunnel_relay_warm_candidates_ended_total{outcome=\"bound_expired\"} 14",
+        "tunnel_relay_warm_candidates_ended_total{outcome=\"ended_early\"} 6",
+        "tunnel_relay_warm_candidates_skipped_total{reason=\"not_negotiated\"} 71",
+        "tunnel_relay_warm_candidates_skipped_total{reason=\"forwarded\"} 72",
+        "tunnel_relay_warm_candidates_skipped_total{reason=\"carrier\"} 73",
+        "tunnel_relay_warm_candidates_skipped_total{reason=\"sample\"} 74",
+        "tunnel_relay_warm_candidates_skipped_total{reason=\"quiet\"} 75",
+        "tunnel_relay_warm_candidates_skipped_total{reason=\"time\"} 76",
+        "tunnel_relay_warm_candidates_skipped_total{reason=\"permits\"} 77",
+        "tunnel_relay_warm_candidates_skipped_total{reason=\"control_queue\"} 78",
+        "tunnel_relay_warm_candidates_slow_ramps_total 9",
+        "tunnel_relay_warm_candidates_filler_bytes_total{direction=\"sent\"} 65536",
+        "tunnel_relay_warm_candidates_filler_bytes_total{direction=\"received\"} 32768",
+        "tunnel_relay_rotation_freeze_ms_total{part=\"fence\"} 91",
+        "tunnel_relay_rotation_freeze_ms_total{part=\"drain\"} 92",
+        "tunnel_relay_rotation_freeze_ms_total{part=\"commit\"} 93",
+        "tunnel_relay_rotation_freeze_ms_total{part=\"first_reply\"} 94",
+        "tunnel_relay_rotation_freeze_parts_total{part=\"fence\"} 81",
+        "tunnel_relay_rotation_freeze_parts_total{part=\"drain\"} 82",
+        "tunnel_relay_rotation_freeze_parts_total{part=\"commit\"} 83",
+        "tunnel_relay_rotation_freeze_parts_total{part=\"first_reply\"} 84",
+        "tunnel_relay_rotation_freeze_unfinished_ms_total{outcome=\"aborted\"} 95",
+        "tunnel_relay_rotation_freeze_unfinished_ms_total{outcome=\"recovery\"} 96",
+        "tunnel_relay_rotation_freeze_unfinished_ms_total{outcome=\"session_ended\"} 97",
+        "tunnel_relay_rotation_freeze_unfinished_total{outcome=\"aborted\"} 85",
+        "tunnel_relay_rotation_freeze_unfinished_total{outcome=\"recovery\"} 86",
+        "tunnel_relay_rotation_freeze_unfinished_total{outcome=\"session_ended\"} 87",
+    ] {
+        assert!(text.lines().any(|l| l == line), "missing {line}:\n{text}");
     }
 }
 

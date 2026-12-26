@@ -8,8 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 # Deliberately free of Axum, Hyper servers and sockets: the owner adapter takes
-# an `http::Request` and the device adapter calls an in-process handler.  Only
-# crates already in Cargo.lock are used.  `tokio` omits the `net` feature.
+# an `http::Request` and the device adapter calls an in-process handler.
+# `tokio` omits the `net` feature.  `zstd` compresses body records; only its
+# `zstd_safe` layer is used.
 [dependencies]
 bytes = "1.12.2"
 http = "1.6.0"
@@ -18,6 +19,7 @@ tokio = { version = "1.54.2", features = ["io-util", "macros", "rt", "sync", "ti
 tokio-util = { version = "0.7.20", default-features = false }
 tunnel-http-forward = { path = "../tunnel-http-forward" }
 tunnel-protocol = { path = "../tunnel-protocol" }
+zstd = { workspace = true }
 
 [dev-dependencies]
 http-body-util = "0.1.5"

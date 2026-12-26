@@ -233,6 +233,9 @@ pub(crate) const STREAM_ROTATION_OBSERVATIONS: usize = 4;
 pub(super) const MAX_WRITE_CHARGE: usize =
     tunnel_protocol::MAX_PAYLOAD_LEN + tunnel_protocol::MAX_FRAME_LEN;
 
+/// The most HTTP/2 streams one caller connection may open at once.
+const MAX_CALLER_STREAMS: u32 = 1_024;
+
 pub(super) enum LegacyBlock {
     Wait(Vec<CancellationToken>),
     Full,
@@ -280,15 +283,32 @@ impl HttpWindows {
     /// Reserve connection credit for siblings only on relays small enough
     /// that a whole response record exceeds the request window.
     /// The long-distance pool also opts callers into its larger, separately
-    /// bounded connection credit. Only the 256-stream profile raises the
-    /// relay-wide admission limit above 128, so only it advertises more
-    /// than the ordinary 100 streams.
-    pub(super) fn caller_window(limits: &RelayLimits) -> tunnel_transport::Http2RequestWindow {
+    /// bounded connection credit. A stream beyond the advertised count waits
+    /// at the caller, while one that the router refuses does not. So only the
+    /// 256-stream profile advertises more than the ordinary 100, and no more
+    /// than the calls that one exit can run and keep waiting. Only the proxy
+    /// route lets calls wait. Every call also needs a relay-wide permit until
+    /// it waits, so the count stays within those permits too.
+    pub(super) fn caller_window(
+        limits: &RelayLimits,
+        serves_proxy: bool,
+    ) -> tunnel_transport::Http2RequestWindow {
         let budget = QueueBudget::new(limits.max_queue_bytes);
         if limits.http_window_large_pool {
             tunnel_transport::Http2RequestWindow::Distant {
                 max_streams: match limits.http_open_profile {
-                    crate::HttpOpenProfile::Small256 => 256,
+                    crate::HttpOpenProfile::Small256 => {
+                        let waiting = if serves_proxy {
+                            limits.waiting_per_exit()
+                        } else {
+                            0
+                        };
+                        let streams = (crate::HTTP_OPEN_SMALL_256_STREAMS + waiting)
+                            .min(limits.max_pending_operations);
+                        u32::try_from(streams)
+                            .unwrap_or(u32::MAX)
+                            .min(MAX_CALLER_STREAMS)
+                    }
                     crate::HttpOpenProfile::Standard => 100,
                 },
             }
@@ -613,6 +633,9 @@ pub(crate) struct HttpStreamRegistration {
     pub(crate) terminal: watch::Receiver<Option<StreamTeardownCause>>,
     pub(crate) result_status: watch::Receiver<Option<ResultDetail>>,
     pub(crate) freeze: PauseSignal,
+    /// The OPEN carried the BODY_ZSTD marker, so both ends of this stream
+    /// may send those records.
+    pub(crate) body_zstd: bool,
 }
 
 /// Only a pre-dispatch decision can return a wait. The caller still
@@ -864,11 +887,12 @@ pub(super) fn enqueue_http_chunk(
         http.observe_sequenced(&encoded[tunnel_protocol::HEADER_LEN..]);
         http.trace.head_writer_parked = false;
     }
+    let bytes = encoded.len();
     permit.send(DataOutbound::Binary(QueuedBytes::new(
         encoded,
         budget.clone(),
     )));
-    budget.pressure().record_data_enqueue();
+    budget.pressure().record_data_enqueue(bytes);
     budget
         .pressure()
         .latch_data_depth(data_occupancy(data_tx).depth);
@@ -2367,17 +2391,34 @@ mod tests {
                 max_queue_bytes: limit,
                 ..RelayLimits::default()
             };
-            assert_eq!(HttpWindows::caller_window(&limits), expected);
+            assert_eq!(HttpWindows::caller_window(&limits, true), expected);
             limits.http_window_large_pool = true;
             assert_eq!(
-                HttpWindows::caller_window(&limits),
+                HttpWindows::caller_window(&limits, true),
                 Distant { max_streams: 100 }
             );
             limits.http_open_profile = crate::HttpOpenProfile::Small256;
-            assert_eq!(
-                HttpWindows::caller_window(&limits),
-                Distant { max_streams: 256 }
-            );
+            for (permits, places, max_streams) in [
+                (512, None, 512),
+                (1_023, None, 1_023),
+                (1_024, None, 1_024),
+                (8_192, None, 1_024),
+                (8_192, Some(4_096), 1_024),
+                (512, Some(32), 288),
+                (512, Some(0), 256),
+            ] {
+                limits.max_pending_operations = permits;
+                limits.max_waiting_per_exit = places;
+                assert_eq!(
+                    HttpWindows::caller_window(&limits, true),
+                    Distant { max_streams }
+                );
+                // No other route lets calls wait.
+                assert_eq!(
+                    HttpWindows::caller_window(&limits, false),
+                    Distant { max_streams: 256 }
+                );
+            }
         }
     }
 

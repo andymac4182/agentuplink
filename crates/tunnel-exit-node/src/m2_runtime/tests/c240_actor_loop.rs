@@ -17,8 +17,10 @@ macro_rules! require {
 }
 
 // Declared after `require!` so the macro is in scope there.
+mod candidate_warm;
 mod e1_34_candidate_redial;
 mod e1_41_candidate_failed;
+mod http_body_zstd;
 
 // Task-local scope avoids global state, cross-test traffic and setters. Every
 // hook below observes the actor; none changes a queue, deadline or decision.
@@ -366,6 +368,8 @@ struct Script {
     release: CancellationToken,
     /// The owner's WELCOME lists `rotate-candidate-failed-v1` (E1-41/E1-51).
     reports_candidate_failure: bool,
+    /// The owner's WELCOME lists `rotate-warm-candidate-v1`.
+    warms_candidates: bool,
 }
 
 // Only a real candidate dial may enable the frozen cases. The initial two
@@ -604,6 +608,21 @@ impl Candidate {
     }
 
     async fn receive(&mut self) -> Proof {
+        let socket = self.take_socket().await?;
+        self.peer = Some(Peer::spawn(socket));
+        Ok(())
+    }
+
+    /// The owner's end of the upgraded candidate, not yet read by anyone.
+    async fn take_socket(
+        &mut self,
+    ) -> Proof<
+        impl futures_util::Stream<Item = Result<Message, axum::Error>>
+        + futures_util::Sink<Message, Error = axum::Error>
+        + Unpin
+        + Send
+        + 'static,
+    > {
         let socket = self
             .socket
             .take()
@@ -620,7 +639,7 @@ impl Candidate {
         use axum::extract::ws::Message as AxumMessage;
         // Adapt only the framework's WebSocket value types; the TLS and
         // WebSocket handshakes above are the actual production dial path.
-        let socket = socket
+        Ok(socket
             .with(|message: Message| {
                 futures_util::future::ready(Ok::<_, axum::Error>(match message {
                     Message::Text(text) => AxumMessage::Text(text.as_str().into()),
@@ -639,9 +658,7 @@ impl Candidate {
                     AxumMessage::Pong(bytes) => Message::Pong(bytes),
                     AxumMessage::Close(_) => Message::Close(None),
                 })
-            });
-        self.peer = Some(Peer::spawn(socket));
-        Ok(())
+            }))
     }
 
     async fn finish(&mut self) -> Proof {
@@ -703,6 +720,16 @@ impl Fixture {
     /// `dropping` replaces the candidate listener with one that drops every
     /// connection.
     async fn build(script: Option<Script>, dropping: bool) -> Proof<Self> {
+        Self::assemble(script, dropping, |_, _| {}, HttpHandlers::default()).await
+    }
+
+    /// `adjust` changes the exit's limits and the owner's WELCOME.
+    async fn assemble(
+        script: Option<Script>,
+        dropping: bool,
+        adjust: impl FnOnce(&mut RuntimeConfig, &mut tunnel_protocol::Welcome),
+        http_handlers: HttpHandlers,
+    ) -> Proof<Self> {
         let mut config = RuntimeConfig::default();
         config.limits.max_streams = 2;
         config.limits.max_queue_bytes = LIMIT;
@@ -716,10 +743,19 @@ impl Fixture {
                 .supported_features
                 .push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
         }
+        if script
+            .as_ref()
+            .is_some_and(|script| script.warms_candidates)
+        {
+            welcome
+                .supported_features
+                .push(tunnel_protocol::ROTATE_WARM_CANDIDATE_FEATURE.to_owned());
+        }
         let prepared = match script {
             Some(script) => Some(Candidate::prepare(&mut config, Arc::new(script)).await?),
             None => None,
         };
+        adjust(&mut config, &mut welcome);
         config.validate().map_err(|e| e.to_string())?;
         require!(
             LIMIT - critical_reserved_bytes(LIMIT) == BULK,
@@ -764,7 +800,7 @@ impl Fixture {
                 None,
                 None,
                 None,
-                HttpHandlers::default(),
+                http_handlers,
             ),
         ));
         Ok(Self {
@@ -783,7 +819,11 @@ impl Fixture {
     }
 
     async fn open(&mut self, id: u64) -> Proof {
-        let mut open = test_open(id);
+        self.open_with(test_open(id)).await
+    }
+
+    async fn open_with(&mut self, mut open: Open) -> Proof {
+        let id = open.stream_id;
         open.initial_send_window = WINDOW;
         open.initial_receive_window = WINDOW;
         open.metadata.insert(

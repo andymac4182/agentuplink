@@ -979,6 +979,10 @@ pub struct LimitsConfig {
     /// Explicit owner-local one-RTT HTTP opening profile.
     #[serde(default)]
     pub http_open_profile: HttpOpenProfile,
+    /// Offer compressed HTTP body records. On by default, because nothing is
+    /// compressed until the relay and the service also turn it on. Set it to
+    /// false to keep the decompressor out of use on this exit.
+    pub http_body_zstd: bool,
     pub grant_timeout_ms: u64,
     pub operation_timeout_ms: u64,
 }
@@ -992,6 +996,7 @@ impl Default for LimitsConfig {
             http_window_kib: HttpWindow::default(),
             http_window_large_pool: false,
             http_open_profile: HttpOpenProfile::Standard,
+            http_body_zstd: true,
             grant_timeout_ms: DEFAULT_GRANT_TIMEOUT_MS,
             operation_timeout_ms: 30_000,
         }
@@ -1915,6 +1920,23 @@ ca = "ca.pem"
         limits.validate().expect("valid");
         assert_eq!(limits.http_open_profile, HttpOpenProfile::Small256);
         assert_eq!(limits.http_window_kib, HttpWindow::MiB1);
+    }
+
+    #[test]
+    fn body_compression_is_offered_unless_the_limit_is_false() {
+        let parse = |limits: &str| RuntimeConfig::parse(&format!("{limits}\n{}", valid_toml()));
+        assert!(RuntimeConfig::default().limits.http_body_zstd);
+        // Absent on its own, and absent beside another limit.
+        for (limits, expected) in [
+            ("", true),
+            ("limits.max_streams = 8", true),
+            ("limits.http_body_zstd = true", true),
+            ("limits.http_body_zstd = false", false),
+        ] {
+            let config = parse(limits).expect("valid limits");
+            assert_eq!(config.limits.http_body_zstd, expected, "{limits:?}");
+        }
+        assert!(parse("limits.http_body_zstd = \"v1\"").is_err());
     }
 
     #[test]

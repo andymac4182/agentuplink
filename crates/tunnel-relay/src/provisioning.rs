@@ -205,6 +205,12 @@ pub struct ServiceSection {
     /// export has to allow the same.
     #[serde(default)]
     pub proxy_options: Option<tunnel_http_forward::proxy::Options>,
+    /// Optional only for the standalone `http-proxy-v1` profile. When true,
+    /// HTTP bodies may be compressed between the relay and the exit. Leave it
+    /// off for a service whose bodies mix secrets with text an outsider can
+    /// choose. Missing and false both keep it absent from the catalog.
+    #[serde(default)]
+    pub http_body_zstd: bool,
     /// Required on an `fs` service, refused on any other: the export host's
     /// case behaviour, `sensitive` or `insensitive-preserving`.  The relay
     /// reports it and never guesses it (M6-C57).
@@ -237,7 +243,7 @@ pub struct ProvisioningPlan {
 
 impl ProvisioningPlan {
     /// The provisioned service's type and the capability the relay selects
-    /// it by, as `service_type=... [http_forward_profile=...|exit_node_group_id=...|forward_authorization=true|fs_case_sensitivity=...]`.
+    /// it by, as `service_type=... [http_forward_profile=...|exit_node_group_id=...|forward_authorization=true|http_body_zstd=true|fs_case_sensitivity=...]`.
     fn service_summary(&self) -> String {
         let Some(service) = self.records.services.first() else {
             return String::new();
@@ -247,6 +253,7 @@ impl ProvisioningPlan {
             crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
             EXIT_NODE_GROUP_ID_CAPABILITY,
             FORWARD_AUTHORIZATION_CAPABILITY,
+            HTTP_BODY_ZSTD_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
         ] {
             if let Some(value) = service
@@ -255,14 +262,8 @@ impl ProvisioningPlan {
                 .and_then(serde_json::Value::as_str)
             {
                 summary.push_str(&format!(" {capability}={value}"));
-            } else if capability == FORWARD_AUTHORIZATION_CAPABILITY
-                && service
-                    .capabilities
-                    .get(capability)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            {
-                summary.push_str(" forward_authorization=true");
+            } else if opted_in(&service.capabilities, capability) {
+                summary.push_str(&format!(" {capability}=true"));
             }
         }
         summary.push_str(&proxy_options_summary(&service.capabilities));
@@ -380,6 +381,18 @@ pub(crate) fn proxy_options_summary(capabilities: &serde_json::Value) -> String 
         .unwrap_or_default()
 }
 
+/// Catalog capability letting an `http-proxy-v1` service's bodies be
+/// compressed between the relay and the exit.
+pub(crate) const HTTP_BODY_ZSTD_CAPABILITY: &str = "http_body_zstd";
+
+/// Whether a boolean opt-in is on. Anything but JSON `true` is off.
+pub(crate) fn opted_in(capabilities: &serde_json::Value, capability: &str) -> bool {
+    capabilities
+        .get(capability)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
 fn refuse_field(service_type: &str, field: &str) -> ProvisioningError {
     ProvisioningError::Records(format!(
         "service.{field} does not apply to a service of type {service_type:?}"
@@ -460,6 +473,9 @@ pub(crate) fn service_capabilities(
             if service.proxy_options.is_some() {
                 return Err(refuse_field(service_type, PROXY_OPTIONS_CAPABILITY));
             }
+            if service.http_body_zstd {
+                return Err(refuse_field(service_type, "http_body_zstd"));
+            }
             if service.fs_case_sensitivity.is_some() {
                 return Err(refuse_field(service_type, "fs_case_sensitivity"));
             }
@@ -511,6 +527,12 @@ pub(crate) fn service_capabilities(
                     ProvisioningError::Records(format!("service.proxy_options: {problem}"))
                 })?;
             }
+            if service.http_body_zstd && profile != tunnel_http_forward::proxy::PROFILE_ID {
+                return Err(ProvisioningError::Records(
+                    "service.http_body_zstd applies only when service.http_forward_profile is \"http-proxy-v1\""
+                        .into(),
+                ));
+            }
             if !served_profiles.iter().any(|served| served == profile) {
                 return Err(ProvisioningError::Records(format!(
                     "service.http_forward_profile {profile:?} is not served by this relay: \
@@ -531,6 +553,9 @@ pub(crate) fn service_capabilities(
                 capabilities[PROXY_OPTIONS_CAPABILITY] = serde_json::to_value(options)
                     .map_err(|error| ProvisioningError::Records(error.to_string()))?;
             }
+            if service.http_body_zstd {
+                capabilities[HTTP_BODY_ZSTD_CAPABILITY] = serde_json::Value::Bool(true);
+            }
         }
         crate::FS_SERVICE_TYPE => {
             if service.http_forward_profile.is_some() {
@@ -544,6 +569,9 @@ pub(crate) fn service_capabilities(
             }
             if service.proxy_options.is_some() {
                 return Err(refuse_field(service_type, PROXY_OPTIONS_CAPABILITY));
+            }
+            if service.http_body_zstd {
+                return Err(refuse_field(service_type, "http_body_zstd"));
             }
             require_known_operations(service_type, FS_OPERATIONS, service_operations)?;
             let Some(case) = service.fs_case_sensitivity.as_deref() else {
@@ -1490,6 +1518,52 @@ mod tests {
         );
         let error = plan.expect_err("group on echo");
         assert!(error.to_string().contains("does not apply"), "{error}");
+    }
+
+    #[test]
+    fn body_compression_is_an_explicit_http_proxy_opt_in() {
+        let dir = scratch();
+        let san = format!("urn:agent-tunnel:device:{DEVICE}");
+        let plan = |fields: &str, operation: &str| {
+            let operations = format!("[\"{operation}\"]");
+            let fields = format!("{fields}\noperations = {operations}\n");
+            plan_with(&dir.0, Some(&san), &records_for(&fields, &operations)).0
+        };
+        let proxy = "type = \"http-forward\"\nhttp_forward_profile = \"http-proxy-v1\"";
+        for (field, expected) in [
+            ("", false),
+            ("http_body_zstd = false", false),
+            ("http_body_zstd = true", true),
+        ] {
+            let plan = plan(&format!("{proxy}\n{field}"), "http:invoke").expect(field);
+            assert_eq!(
+                plan.records.services[0]
+                    .capabilities
+                    .get(HTTP_BODY_ZSTD_CAPABILITY),
+                expected.then_some(&serde_json::Value::Bool(true)),
+                "{field:?}"
+            );
+            assert_eq!(
+                plan.summary().contains("http_body_zstd=true"),
+                expected,
+                "{field:?}"
+            );
+        }
+        for (fields, operation, reason) in [
+            (
+                "type = \"http-forward\"\nhttp_forward_profile = \"mcp-2025-11-25\"",
+                "http:invoke",
+                "applies only",
+            ),
+            ("type = \"echo\"", "echo:invoke", "does not apply"),
+            ("type = \"fs\"", "fs:read", "does not apply"),
+        ] {
+            let error = plan(&format!("{fields}\nhttp_body_zstd = true"), operation)
+                .expect_err(fields)
+                .to_string();
+            assert!(error.contains("http_body_zstd"), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]

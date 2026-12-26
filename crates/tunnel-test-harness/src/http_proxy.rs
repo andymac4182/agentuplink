@@ -1245,9 +1245,57 @@ async fn exercise_group_proxy(
         .await
         .map_err(|error| HarnessError::Redis(format!("restoring second member: {error}")))?;
 
-    // Stop the second device through its normal connection handle. The first
-    // member remains eligible and must serve the group alone.
-    resources.disconnect(devices[1].id).await?;
+    // Stop the second device through its normal connection handle while both
+    // members are full and a group call waits. The slots that the second
+    // member frees must not take the call. It goes to the first member.
+    let call = |target| request_once(harness, consumer_addr, &authorized.name, target);
+    let held = |device: &crate::DeviceFixture| {
+        call(ProxyRequest::get(
+            device.id,
+            services.group_service_id,
+            HELD_TARGET,
+        ))
+    };
+    let (_held_a, _held_b, waited) = tokio::join!(held(&devices[0]), held(&devices[1]), async {
+        let missing = || HarnessError::Process("missing group backend".to_owned());
+        let release_a = resources
+            .backend_a
+            .as_mut()
+            .ok_or_else(missing)?
+            .held_response("proxy-a")
+            .await?;
+        // Keep this gate closed until the second member has gone.
+        let release_b = resources
+            .backend_b
+            .as_mut()
+            .ok_or_else(missing)?
+            .held_response("proxy-b")
+            .await?;
+        let (waited, ()) = tokio::try_join!(
+            call(ProxyRequest::group_get(
+                services.group_id,
+                services.group_service_id,
+                REQUEST_TARGET,
+            )),
+            async {
+                tokio::time::sleep(HELD_CALL_WAIT).await;
+                resources.disconnect(devices[1].id).await?;
+                let _ = release_a.send(());
+                Ok(())
+            }
+        )?;
+        drop(release_b);
+        Ok::<_, HarnessError>(waited)
+    });
+    let waited = waited?;
+    require_status(&waited, StatusCode::OK, "group call that lost an exit")?;
+    let observed = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("missing first member".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed, "proxy-a", "GET", REQUEST_TARGET, &[])?;
     let failover = request_once(
         harness,
         consumer_addr,
@@ -1282,18 +1330,51 @@ async fn exercise_group_proxy(
 
     // The authorized but disconnected second member still belongs to the
     // group. Distinguish an offline group from one with no visible grants.
-    catalog
-        .revoke_grant(
-            devices[0].tenant_id,
-            authorized.id,
-            devices[0].id,
-            services.group_service_id,
-            Utc::now(),
+    //
+    // Revoke the first member's grant while a call waits for its only slot.
+    // The slot comes free in time, but the call must not reach the origin.
+    let origin_a = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("group backend A disappeared".to_owned()))?;
+    let pinned = |target| {
+        request_once(
+            harness,
+            consumer_addr,
+            &authorized.name,
+            ProxyRequest::get(devices[0].id, services.group_service_id, target),
         )
-        .await
-        .map_err(|error| {
-            HarnessError::Redis(format!("revoking HTTP proxy group grant: {error}"))
+    };
+    // The revocation may also end the held call. Only its slot matters here.
+    let (_held, waited) = tokio::join!(pinned(HELD_TARGET), async {
+        let release = origin_a.held_response("proxy-a").await?;
+        let (waited, ()) = tokio::try_join!(pinned(REQUEST_TARGET), async {
+            tokio::time::sleep(HELD_CALL_WAIT).await;
+            catalog
+                .revoke_grant(
+                    devices[0].tenant_id,
+                    authorized.id,
+                    devices[0].id,
+                    services.group_service_id,
+                    Utc::now(),
+                )
+                .await
+                .map_err(|error| {
+                    HarnessError::Redis(format!("revoking HTTP proxy group grant: {error}"))
+                })?;
+            let _ = release.send(());
+            Ok(())
         })?;
+        Ok::<_, HarnessError>(waited)
+    });
+    let waited = waited?;
+    require_not_success(&waited, "grant revoked during a wait")?;
+    if waited.status == StatusCode::TOO_MANY_REQUESTS || origin_a.has_pending() {
+        return Err(HarnessError::Http(format!(
+            "a call whose grant was revoked during its wait got {}",
+            waited.status
+        )));
+    }
     let offline = request_once(
         harness,
         consumer_addr,
@@ -1337,6 +1418,10 @@ async fn exercise_group_proxy(
     }
     Ok(())
 }
+
+/// How long a waiting call is left in the queue before its slot comes free.
+/// The relay refuses it after one second.
+const HELD_CALL_WAIT: Duration = Duration::from_millis(200);
 
 /// Wait for the origin to acknowledge each held request. No timer decides
 /// whether an owner is full. Its response cannot finish until we release it.
@@ -1390,15 +1475,45 @@ async fn exercise_group_capacity(
         tokio::try_join!(hold(b), async {
             let release_b = origin_b.held_response("proxy-b").await?;
             require_admission_limit(&request(post()).await?)?;
-            release_b
-                .send(())
-                .map_err(|()| HarnessError::Http("held B response lost".to_owned()))
+            // A slot that comes free within the wait serves the call instead.
+            let (waited, ()) = tokio::try_join!(request(post()), async {
+                tokio::time::sleep(HELD_CALL_WAIT).await;
+                release_b
+                    .send(())
+                    .map_err(|()| HarnessError::Http("held B response lost".to_owned()))
+            })?;
+            require_status(&waited, StatusCode::OK, "group call that waited")?;
+            if waited.body != RESPONSE_B {
+                return Err(HarnessError::Http(
+                    "a waiting group call reached a full exit".to_owned(),
+                ));
+            }
+            assert_observed(
+                &origin_b.next().await?,
+                "proxy-b",
+                "POST",
+                REQUEST_TARGET,
+                REQUEST_BODY,
+            )
         })?;
-        release_a
-            .send(())
-            .map_err(|()| HarnessError::Http("held A response lost".to_owned()))
+        let (waited, ()) = tokio::try_join!(
+            request(ProxyRequest::get(a, service, REQUEST_TARGET)),
+            async {
+                tokio::time::sleep(HELD_CALL_WAIT).await;
+                release_a
+                    .send(())
+                    .map_err(|()| HarnessError::Http("held A response lost".to_owned()))
+            }
+        )?;
+        require_status(&waited, StatusCode::OK, "pinned call that waited")
     })?;
-    Ok(())
+    assert_observed(
+        &origin_a.next().await?,
+        "proxy-a",
+        "GET",
+        REQUEST_TARGET,
+        &[],
+    )
 }
 
 fn require_admission_limit(response: &ConsumerResponse) -> Result<()> {

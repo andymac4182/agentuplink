@@ -153,10 +153,18 @@ linked.
 | `spctl --assess --type execute` | `rejected` |
 | `tunnel-exit-node --version` | killed at once, exit 137. The log says that a prompt was shown, of the kind `NotDeveloperID` |
 
-Nobody got past the block or changed a security setting. It was not tried without
-the mark, as `gh release download` leaves a file. What helps everyone invited is a
-release that is signed and notarized ([release-signing.md](release-signing.md),
-T3C-57).
+That try stopped at the block, and no security setting was changed.
+
+**Without the mark, the same file runs.** Later that day the owner downloaded it with
+`curl`, cleared its attributes with `xattr -cr`, and ran it. Its programs, compared
+byte for byte with the archive's, then passed the 10 steps of `accept.mjs use machine`
+on that Mac, with a relay of the same release: two machines linked and opened, the
+connector killed, the network gone for 20 and for 100 seconds, a machine asleep, and
+T3 Code's host started again. A connector and relay built on that Mac from `afc0a901` passed
+the same 10. Neither is line 6, which is about a copy from a browser.
+
+What helps everyone invited is a release that is signed and notarized
+([release-signing.md](release-signing.md), T3C-57).
 
 ## The web app on AWS
 
@@ -195,7 +203,7 @@ CloudFront's stand-in and the relay held for 103 ms each way, no loss, and T3
 Code `fcc9fa13`. **Nearly all of it was waiting.** A stream could have 128 KiB
 under way, so it moved that much for each round trip, whatever the line could
 carry. The relay has had wider windows for public addresses, but the connector
-never asked for them. Since T3C-58 it does:
+never asked for them. Since T3C-62 it does:
 
 | | Before | After | No delay, before |
 | --- | --- | --- | --- |

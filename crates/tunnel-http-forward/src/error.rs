@@ -123,6 +123,10 @@ pub enum CodecError {
     EmptyBody,
     RecordTooLarge,
     EndWithPayload,
+    /// A BODY_ZSTD header breaks a size or ratio limit.
+    InvalidZstdHeader,
+    /// A BODY_ZSTD payload is not the frame its header promised.
+    InvalidZstdFrame,
 
     // Directional grammar.
     SecondHead,
@@ -188,6 +192,8 @@ impl CodecError {
             | Self::EmptyBody
             | Self::RecordTooLarge
             | Self::EndWithPayload
+            | Self::InvalidZstdHeader
+            | Self::InvalidZstdFrame
             | Self::SecondHead
             | Self::WrongDirectionHead
             | Self::BodyBeforeHead

@@ -182,6 +182,7 @@ fn http_open_and_dispatch_only_refresh_the_selected_tenant_and_exit() {
             expected,
             opening: super::HttpOpening::Ordinary,
             request_id: None,
+            allow_body_zstd: false,
             response: tokio::sync::oneshot::channel().0,
         };
         assert_eq!(

@@ -29,10 +29,12 @@ pub use head::{
 pub use progress::RecordDeadline;
 pub use reader::{
     Direction, Phase, RequestEvent, RequestReader, ResetOutcome, ResponseEvent, ResponseReader,
+    ZstdFragment,
 };
 pub use record::{
-    END_RECORD, MAX_BODY_PAYLOAD_LEN, MAX_HEAD_PAYLOAD_LEN, MAX_RECORD_LEN, RECORD_HEADER_LEN,
-    RecordHeader, RecordKind, encode_body, encode_record,
+    END_RECORD, MAX_BODY_PAYLOAD_LEN, MAX_HEAD_PAYLOAD_LEN, MAX_RECORD_LEN, MAX_ZSTD_RATIO,
+    MAX_ZSTD_RAW_LEN, MIN_ZSTD_RAW_LEN, RECORD_HEADER_LEN, RecordHeader, RecordKind,
+    ZSTD_FRAME_PREFIX_LEN, encode_body, encode_record, zstd_frame_prefix,
 };
 pub use tracker::{RecordPosition, RecordTracker, TrackerSnapshot};
 pub use validate::{

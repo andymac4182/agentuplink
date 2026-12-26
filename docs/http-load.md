@@ -917,6 +917,8 @@ agentuplink-load local --profiles small --selector a --connection h2 \
 | `upload` | POST | 1 MiB | 256 B | 16 | 4 |
 | `download` | GET | 0 | 4 MiB | 8 | 4 |
 
+Bodies are opaque test data. They do not show what [body compression](http-proxy.md#compress-bodies-inside-the-tunnel) saves: leave it off for these runs, and do not compare a run with it on against one with it off. A JSON payload kind for that purpose is not built yet (M6-C867).
+
 Reply sizes exclude a small receipt identifying the exit and request.
 Counts apply per profile and concurrency level. The default is at least one
 call per worker. Local defaults are 1, 8 and 32 workers. Both shared routes
@@ -976,7 +978,7 @@ from 256 to 8,192 KiB. The exit default is 8,192 KiB. The report records
 an override as `exitQueueKiB`. Set both options to constrain both ends.
 They change [tunnel credit](http-forwarding.md#http-windows-on-smaller-relays).
 The separate `--h2-window-kib` adjusts the HTTP/2 caller's response window.
-For uploads, the relay advertises 1 MiB per HTTP/2 connection, or 8 MiB
+For uploads, the relay advertises 1 MiB per HTTP/2 connection, or 16 MiB
 with the [large pool](http-forwarding.md#backpressure-streaming-and-deadlines). One stream
 can use 1 MiB by default, or 128 KiB when the relay queue is below
 1,152 KiB. Compare one and three `--generator-workers` with the same

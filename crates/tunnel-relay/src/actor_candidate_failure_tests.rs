@@ -8,7 +8,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tunnel_protocol::ControlMessage;
 use tunnel_protocol::rotation::RotationPhase;
 use tunnel_protocol::rotation_control::{
-    RotateAbort, RotateAborted, RotateCandidateFailed, RotationAttemptIdentity,
+    RotateAbort, RotateAborted, RotateCandidateFailed, RotateWarm, RotationAttemptIdentity,
 };
 
 use super::stream_identity_tests::{
@@ -265,6 +265,28 @@ async fn a_report_on_a_session_that_did_not_negotiate_it_ends_the_session() {
     );
 }
 
+/// ROTATE_WARM goes from the owner to a connector only.
+#[tokio::test]
+async fn an_inbound_rotate_warm_ends_the_session() {
+    let (mut actor, _registration, key, _data_rx, _started) =
+        actor_with_a_preparing_rotation("inbound-rotate-warm", HANDSHAKE_MS).await;
+    let attempt = attempt_of(&actor, &key).expect("attempt");
+    let warm = ControlMessage::RotateWarm(RotateWarm {
+        message_id: "warm-1".to_owned(),
+        attempt,
+        bytes_per_second: 1,
+    });
+    actor.inbound_control(key.clone(), warm).await;
+    assert!(!actor.sessions.contains_key(&key.scope()));
+    assert_eq!(
+        actor
+            .session_terminal_events
+            .back()
+            .map(|event| event.reason),
+        Some("UNEXPECTED_ROTATE_WARM")
+    );
+}
+
 fn reports(actor: &RelayActor) -> CandidateFailureReports {
     actor.snapshot().candidate_failure_reports
 }
@@ -324,11 +346,11 @@ async fn a_report_during_a_recovery_episode_is_ignored() {
     );
 }
 
-/// A report for an attempt whose candidate this owner holds is wrong about
-/// the owner's side of it: the owner sees that socket itself and decides on
-/// its own evidence.
+/// The owner still holds a socket for the candidate that the connector says
+/// it closed. The close can be stuck on a stalled path for longer than the
+/// attempt lasts, so the report counts as the loss of that socket.
 #[tokio::test]
-async fn a_report_for_a_candidate_the_owner_holds_is_ignored() {
+async fn a_report_for_a_candidate_the_owner_holds_drops_it() {
     let (mut actor, mut registration, key, attempt) = negotiated("candidate-failed-attached").await;
     let (candidate_tx, _candidate_rx) = tokio::sync::mpsc::channel(4);
     actor
@@ -352,13 +374,19 @@ async fn a_report_for_a_candidate_the_owner_holds_is_ignored() {
     actor
         .inbound_control(key.clone(), report(&attempt, "report-attached"))
         .await;
+    // A duplicate finds the abort already sent.
+    actor
+        .inbound_control(key.clone(), report(&attempt, "report-again"))
+        .await;
 
-    assert!(queued_aborts(&mut registration).is_empty());
-    assert_eq!(phase(&actor, &key), Some(RotationPhase::Preparing));
+    let aborts = queued_aborts(&mut registration);
+    assert_eq!(aborts.len(), 1);
+    assert_eq!(aborts[0].attempt, attempt);
+    assert_eq!(phase(&actor, &key), Some(RotationPhase::Aborting));
     assert_eq!(
         reports(&actor),
         CandidateFailureReports {
-            accepted: 0,
+            accepted: 1,
             ignored: 1
         }
     );

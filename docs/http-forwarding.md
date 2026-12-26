@@ -52,8 +52,9 @@ Each record begins with this fixed eight-byte header. Integers use unsigned netw
 | `0x02` | `RESPONSE_HEAD` | Bounded UTF-8 JSON response head |
 | `0x03` | `BODY` | 1–65,528 raw body octets; no base64 or JSON escaping |
 | `0x04` | `END` | Exactly zero bytes |
+| `0x05` | `BODY_ZSTD` | One compressed piece of the body, only on a stream that [agreed to it](#compressed-bodies). Bytes 2–3 hold the original length |
 
-The maximum complete record is 65,536 bytes, fitting the default DATA payload ceiling when unsplit. HEAD payloads have the smaller 16 KiB cap below. Reject unknown kinds, nonzero flags/reserved bytes, invalid kind-specific lengths, and allocation overflow immediately after reading the fixed header. The selected application encoding supplies the version; no redundant magic, stream ID, or application sequence number is added inside each record.
+The maximum complete record is 65,536 bytes, fitting the default DATA payload ceiling when unsplit. HEAD payloads have the smaller 16 KiB cap below. Reject unknown kinds, nonzero flags, nonzero reserved bytes (bytes 2–3 of `BODY_ZSTD` are a length instead), invalid kind-specific lengths, and allocation overflow immediately after reading the fixed header. The selected application encoding supplies the version; no redundant magic, stream ID, or application sequence number is added inside each record.
 
 For example, the BODY record containing ASCII `hello` is:
 
@@ -68,6 +69,24 @@ The END record is always:
 ```
 
 The incremental decoder retains at most one unfinished eight-byte record header, one bounded HEAD, or one bounded BODY fragment. It must stream BODY fragments into credited downstream buffers; it must not collect the entire HTTP body before emitting it. Partial records have a fixed completion deadline and share the stream's queue/byte budget.
+
+### Compressed bodies
+
+`BODY_ZSTD` carries the same body bytes as `BODY`, compressed. A stream uses it only when both ends agreed to it at OPEN ([negotiation](protocol.md#compressed-http-bodies-m6-c867)). On any other stream it is an unknown kind and ends the call with `HTTP_BAD_RECORD`.
+
+Each record stands alone: it is one zstd frame of 512 to 16,384 original bytes, with no history from earlier records. Heads are never compressed. The header must satisfy all three rules before any payload is read:
+
+- the original length is 512 to 16,384 bytes
+- the payload is shorter than the original
+- the original is at most 32 times the payload
+
+The first ten payload bytes are the frame's own header, and the record header fixes every one of them. A receiver compares them before it calls the zstd library, which rules out extra frames, dictionaries, checksums, trailing bytes and false sizes. Expansion must then give exactly the original length.
+
+The sender tries only pieces that can gain. It sends a plain `BODY` when a piece is small, when the content type says that it is compressed already, or when compression saves less than a sixteenth. Body limits, `body_length` and deadlines apply to **original** bytes. Credit, replay and queues count **wire** bytes.
+
+This is not HTTP content encoding. The origin and the caller see the original bytes and no new header.
+
+A corrupt record ends the call with `HTTP_BAD_RECORD`. When the exit collects a fixed POST before it calls the origin, the origin is never called. Otherwise the origin sees the request break off, never a clean end. The relay can also answer `HTTP_STREAM_INTERRUPTED` with execution `unknown`, if the exit's reset arrives before its reason. In a response, the caller sees the body break off.
 
 ### Request head schema
 
@@ -148,13 +167,13 @@ Never pass HTTP routing/framing authority or credentials through this array: `ho
 
 The HTTP libraries validate their own message framing before the bridge strips transport headers. Reject conflicting/duplicate Content-Length and conflicting Transfer-Encoding/Content-Length requests before dispatch rather than laundering them through normalization. Decode HTTP transfer framing into body octets once; never copy chunk-size lines into BODY. Validate any incoming Content-Length against the actual bytes and carry its checked length as `body_length`. The receiving HTTP adapter may generate its own Content-Length or streaming framing from that typed value; it must not copy consumer framing verbatim. [HTTP field forwarding and length semantics](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1), [HTTP/1 message framing](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3)
 
-No trailer records exist in v1. Reject declared trailers before dispatch; a nonempty trailer discovered during body reading causes a scoped reset rather than silently dropping potentially meaningful metadata. For the initial profiles accept identity content encoding only, request identity from fixed HTTP backends, and reject unsupported encodings. This prevents hidden decompression from changing body limits or byte counters. Other encodings require an explicit bounded profile.
+No trailer records exist in v1. Reject declared trailers before dispatch; a nonempty trailer discovered during body reading causes a scoped reset rather than silently dropping potentially meaningful metadata. For the initial profiles accept identity content encoding only, request identity from fixed HTTP backends, and reject unsupported encodings. This prevents hidden decompression from changing body limits or byte counters. [Compressed bodies](#compressed-bodies) are a tunnel record, not a content encoding: both limits and counters use the original size. Other encodings require an explicit bounded profile.
 
 Never follow backend redirects automatically. A permitted Location value must be mapped to a public route within the same authorized export; private addresses, credentials, or cross-service targets are errors. Fixed local HTTP services use operator-configured targets and no caller-supplied host/proxy settings. In-process desktop handlers construct typed Rust HTTP requests directly and require no local listener.
 
 ## Backpressure, streaming, and deadlines
 
-BODY data is raw binary; preserve byte order and content exactly. For SSE, forward its headers and body bytes incrementally without parsing/reformatting events, inserting synthetic events, joining complete messages, or waiting for END. Body chunks may split UTF-8 characters, JSON, SSE lines, and blank event delimiters. The application/SSE parser consumes the reconstructed HTTP body. Flush available output promptly; proxy response buffering/compression must be disabled for the deployed streaming route.
+BODY data is raw binary; preserve byte order and content exactly. For SSE, forward its headers and body bytes incrementally without parsing/reformatting events, inserting synthetic events, joining complete messages, or waiting for END. Body chunks may split UTF-8 characters, JSON, SSE lines, and blank event delimiters. The application/SSE parser consumes the reconstructed HTTP body. Flush available output promptly; response buffering and compression must be disabled in any proxy in front of the deployed streaming route. That rule is about proxies outside the tunnel; `BODY_ZSTD` records are sent as soon as their bytes arrive and never wait for more.
 
 Every record byte, including headers and HEAD JSON, is charged to the existing directional credits and device/session budget. Per-hop pending queues also obey [cluster.md](cluster.md): initially 256 KiB per peer stream, 8 MiB per peer connection, and bounded request counts. The HTTP adapter has no independent unbounded body/event queue. Read upstream only with downstream capacity; do not issue WINDOW_UPDATE merely because bytes moved to another queue that remains charged. A replay of an existing outer sequence consumes no new logical credit.
 
@@ -254,11 +273,19 @@ The relay advertises 1 MiB of [HTTP/2 connection credit](https://www.rfc-editor.
 to callers. A single upload can use all of it by default. At 200 ms RTT
 that carries about 5 MiB/s of uploads on one connection, whatever its
 concurrency. A relay with `http_window_large_pool = true` instead gives
-its first 32 simultaneous HTTP/2 caller connections 8 MiB each. Later
-ones get 1 MiB until a slot is returned, so the listener promises at
-most 224 MiB more than before. Each request can still use 1 MiB. The
-`small-256` profile also raises those connections from 100 streams to
-256. Without the large pool and with a relay
+its first 16 simultaneous HTTP/2 caller connections 16 MiB each, about
+80 MiB/s at 200 ms. Later ones get 1 MiB until a slot is returned, so the
+listener promises at most 240 MiB more than before. Each request can
+still use 1 MiB. The `small-256` profile also raises those connections
+from 100 streams to 256, the calls that one exit runs. A relay with the
+`http-proxy-v1` profile adds the calls that may [wait for an
+exit](http-proxy.md#when-an-exit-is-full), up to 1,024 streams. The count
+is never above `max_pending_operations`, because a call needs one of those
+permits before it can wait. So **1,024 streams need
+`max_pending_operations = 1024` or more**. The minimum of 512 gives 512
+streams, and further calls wait at the caller. The relay
+buffers at most 128 KiB of response for each HTTP/2 stream that the
+caller does not read. Without the large pool and with a relay
 queue **below 1,152 KiB**, the data budget divided by 16 is less than
 one full record. A request may have to wait for the legacy slot above.
 The listener then limits each HTTP/2 upload to 128 KiB, leaving room
@@ -414,7 +441,7 @@ new connection negotiates its own transport credit separately.
 | Goal | Selection | What changes |
 | --- | --- | --- |
 | Reduce the wait for a small GET or HEAD | `http_open_reservations = true` on the relay | A matching exit offers slots on `OPENED`. The next eligible read can complete in one tunnel round trip. |
-| Move more bytes on a long link | `http_window_large_pool = true` on both peers with the larger queues and `http_window_kib = 512` or `1024` | 32 MiB of shared credit in each direction. The ordinary 64 slots each have a 256 KiB floor. Up to 32 caller connections get 8 MiB of upload credit. |
+| Move more bytes on a long link | `http_window_large_pool = true` on both peers with the larger queues and `http_window_kib = 512` or `1024` | 32 MiB of shared credit in each direction. The ordinary 64 slots each have a 256 KiB floor. Up to 16 caller connections get 16 MiB of upload credit. |
 | Keep enough small calls in flight at 200 ms | `http_open_profile = "small-256"` on both peers with all settings below | Up to 256 simultaneous local proxy calls and a compact rotation roster. The same 32 MiB pool is split across more streams. |
 
 **Opening reservations.** The relay verifies the caller and reads fresh
@@ -525,6 +552,10 @@ max_pending_operations = 512
 max_pending_operations_per_owner = 256
 max_queue_messages = 1024
 ```
+
+`max_pending_operations` may be 512 to 8,192. Use a higher value when more than
+two busy exits share the relay, or 1,024 or more to let one proxy caller open
+1,024 HTTP/2 streams on one connection.
 
 ```toml
 # Exit node, inside [limits]

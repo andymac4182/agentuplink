@@ -1,0 +1,232 @@
+//! A catalog whose grant reads can be held, so a test can keep calls in the
+//! middle of their checks while they hold their permits.
+
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use tokio::sync::watch;
+use tunnel_catalog::{
+    AttachmentTicket, AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest,
+    AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, ConsumedAttachmentTicket,
+    DeviceIdentity, DeviceListFilter, DeviceSummary, GrantSnapshot, GrantSpec, MemoryCatalog,
+    NodeFenceState, OwnerClaim, OwnerClaimRequest, OwnerToken, RelayBeacon, SignedMembershipRecord,
+};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, CatalogError>;
+
+/// Which tenants' grant reads wait, and how many wait now.
+pub(super) struct GatedCatalog {
+    inner: Arc<MemoryCatalog>,
+    /// Each held tenant with the number of reads that may still pass.
+    held: watch::Sender<BTreeMap<Uuid, usize>>,
+    reads: watch::Sender<usize>,
+}
+
+impl GatedCatalog {
+    pub(super) fn new(inner: Arc<MemoryCatalog>) -> Self {
+        Self {
+            inner,
+            held: watch::Sender::new(BTreeMap::new()),
+            reads: watch::Sender::new(0),
+        }
+    }
+
+    /// Hold this tenant's grant reads until [`Self::release`].
+    pub(super) fn hold(&self, tenant: Uuid) {
+        self.hold_after(tenant, 0);
+    }
+
+    /// Let this many of the tenant's grant reads pass, then hold the rest.
+    pub(super) fn hold_after(&self, tenant: Uuid, reads: usize) {
+        self.held.send_modify(|held| {
+            held.insert(tenant, reads);
+        });
+    }
+
+    pub(super) fn release(&self, tenant: Uuid) {
+        self.held.send_modify(|held| {
+            held.remove(&tenant);
+        });
+    }
+
+    /// Return once this many grant reads are held.
+    pub(super) async fn until_held(&self, reads: usize) {
+        let mut now = self.reads.subscribe();
+        let reached = now.wait_for(|now| *now == reads);
+        let reached = tokio::time::timeout(Duration::from_secs(20), reached).await;
+        let held = *self.reads.borrow();
+        assert!(reached.is_ok(), "{held} grant reads are held, not {reads}");
+    }
+}
+
+/// Counts one held read, also when its call is dropped.
+struct HeldRead<'a>(&'a watch::Sender<usize>);
+
+impl<'a> HeldRead<'a> {
+    fn new(reads: &'a watch::Sender<usize>) -> Self {
+        reads.send_modify(|reads| *reads += 1);
+        Self(reads)
+    }
+}
+
+impl Drop for HeldRead<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|reads| *reads -= 1);
+    }
+}
+
+#[async_trait]
+impl Catalog for GatedCatalog {
+    async fn authorize(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        read_started_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<GrantSnapshot>> {
+        let mut held = self.held.subscribe();
+        let mut hold = false;
+        self.held.send_modify(|held| {
+            if let Some(passes) = held.get_mut(&principal.tenant_id) {
+                hold = *passes == 0;
+                *passes = passes.saturating_sub(1);
+            }
+        });
+        if hold {
+            let _read = HeldRead::new(&self.reads);
+            let _ = held
+                .wait_for(|held| !held.contains_key(&principal.tenant_id))
+                .await;
+        }
+        self.inner
+            .authorize(principal, device_id, service_id, read_started_at, at)
+            .await
+    }
+
+    async fn resolve_device(
+        &self,
+        spki: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DeviceIdentity>> {
+        self.inner.resolve_device(spki, at).await
+    }
+
+    async fn resolve_consumer(
+        &self,
+        issuer: &str,
+        subject: &str,
+        tenant: Option<Uuid>,
+    ) -> Result<Option<AuthenticatedConsumer>> {
+        self.inner.resolve_consumer(issuer, subject, tenant).await
+    }
+
+    async fn list_devices_filtered(
+        &self,
+        principal: &AuthenticatedConsumer,
+        filter: &DeviceListFilter,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<DeviceSummary>> {
+        self.inner
+            .list_devices_filtered(principal, filter, at)
+            .await
+    }
+
+    async fn upsert_grant(&self, spec: &GrantSpec) -> Result<GrantSnapshot> {
+        self.inner.upsert_grant(spec).await
+    }
+
+    async fn revoke_grant(
+        &self,
+        tenant: Uuid,
+        principal: Uuid,
+        device: Uuid,
+        service: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<u64> {
+        self.inner
+            .revoke_grant(tenant, principal, device, service, at)
+            .await
+    }
+
+    async fn revoke_device(&self, tenant: Uuid, device: Uuid, at: DateTime<Utc>) -> Result<u64> {
+        self.inner.revoke_device(tenant, device, at).await
+    }
+
+    async fn revoke_credential(
+        &self,
+        tenant: Uuid,
+        device: Uuid,
+        credential: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<u64> {
+        self.inner
+            .revoke_credential(tenant, device, credential, at)
+            .await
+    }
+
+    async fn seed_fixture(&self, fixture: &CatalogFixture) -> Result<()> {
+        self.inner.seed_fixture(fixture).await
+    }
+
+    async fn claim_owner(&self, request: &OwnerClaimRequest) -> Result<OwnerClaim> {
+        self.inner.claim_owner(request).await
+    }
+
+    async fn renew_owner(&self, token: &OwnerToken, expires_at: DateTime<Utc>) -> Result<bool> {
+        self.inner.renew_owner(token, expires_at).await
+    }
+
+    async fn release_owner(&self, token: &OwnerToken) -> Result<bool> {
+        self.inner.release_owner(token).await
+    }
+
+    async fn current_owner(
+        &self,
+        tenant: Uuid,
+        device: Uuid,
+        at: DateTime<Utc>,
+    ) -> Result<Option<OwnerClaim>> {
+        self.inner.current_owner(tenant, device, at).await
+    }
+
+    async fn issue_attachment_ticket(
+        &self,
+        request: &AttachmentTicketIssueRequest,
+    ) -> Result<AttachmentTicket> {
+        self.inner.issue_attachment_ticket(request).await
+    }
+
+    async fn consume_attachment_ticket(
+        &self,
+        request: &AttachmentTicketConsumeRequest,
+    ) -> Result<ConsumedAttachmentTicket> {
+        self.inner.consume_attachment_ticket(request).await
+    }
+
+    async fn read_signed_membership(&self) -> Result<Option<SignedMembershipRecord>> {
+        self.inner.read_signed_membership().await
+    }
+
+    async fn establish_node_fence(&self, boot: &RelayBeacon, ttl: Duration) -> Result<()> {
+        self.inner.establish_node_fence(boot, ttl).await
+    }
+
+    async fn refresh_node_fence(
+        &self,
+        boot: &RelayBeacon,
+        ttl: Duration,
+    ) -> Result<NodeFenceState> {
+        self.inner.refresh_node_fence(boot, ttl).await
+    }
+
+    async fn read_node_fence(&self, boot: &RelayBeacon) -> Result<NodeFenceState> {
+        self.inner.read_node_fence(boot).await
+    }
+
+    async fn clear_node_fence(&self, boot: &RelayBeacon) -> Result<bool> {
+        self.inner.clear_node_fence(boot).await
+    }
+}

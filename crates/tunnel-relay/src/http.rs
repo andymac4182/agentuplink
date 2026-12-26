@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -508,8 +508,8 @@ use tunnel_cluster::{
 
 use crate::{
     actor::{
-        ConsumerStreamRegistration, DataRegistration, EchoOutcome, RelayError, RelayHandle,
-        SessionKey, TerminalCleanupGuard,
+        ConsumerStreamRegistration, DataPath, DataRegistration, EchoOutcome, RelayError,
+        RelayHandle, SessionKey, TerminalCleanupGuard,
     },
     config::RelayLimits,
     consumer_framing::{ConsumerRecordAssembler, ConsumerRecordCursor, ConsumerRecordLimit},
@@ -542,11 +542,15 @@ pub(crate) mod cloudfront;
 /// Key proof in protocol on the device routes (task row E1-04).
 pub(crate) mod device_proof;
 mod exit_node_group;
+pub(crate) mod exit_wait;
 pub(crate) mod forward;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
 pub(crate) mod fs;
 /// The MASQUE carrier for authenticated device control/data sockets.
 pub(crate) mod masque;
+/// The bounded wait for a slot on a full exit.
+mod waiting;
+mod warm;
 
 /// Per-owner-scope consumer admission permits.
 ///
@@ -561,6 +565,7 @@ pub(crate) mod masque;
 ///
 /// A scope entry exists only while it holds at least one permit, so the map is
 /// bounded by the relay-global permit count rather than by the catalog.
+/// Calls waiting for a full exit are bounded separately by [`waiting::WaitLimits`].
 ///
 /// The map is owned by one registry task, started by the first reservation on
 /// the runtime that makes it.  A reservation is a request to that task, so
@@ -571,19 +576,22 @@ pub(crate) mod masque;
 /// idle entries that leaves behind before it serves its next request.
 pub(crate) struct ScopedAdmission {
     permits: usize,
+    waits: waiting::WaitLimits,
+    /// Relay-wide permits that calls which waited may hold. The rest stay
+    /// free for calls that did not wait.
+    after_wait: Arc<Semaphore>,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
-    /// Set by a dropped permit: some entry may have become idle.
-    released: Arc<AtomicBool>,
+    signal: Arc<waiting::Signal>,
 }
 
-/// Requests queued for the registry task.  Every caller already holds a
-/// relay-global admission permit, and the task answers each request without
+/// Requests queued for the registry task.  The task answers each request without
 /// waiting on anything, so the queue only absorbs a burst; a caller that
 /// finds it full waits for a slot rather than being refused.
 const SCOPED_ADMISSION_QUEUE: usize = 64;
 
 enum ScopedAdmissionRequest {
     Group(exit_node_group::Turn),
+    Wait(waiting::Wait),
     Acquire {
         scope: OwnerScope,
         reply: oneshot::Sender<Option<ScopedAdmissionPermit>>,
@@ -597,6 +605,10 @@ enum ScopedAdmissionRequest {
     TrackedScopes {
         reply: oneshot::Sender<usize>,
     },
+    #[cfg(test)]
+    Waiting {
+        reply: oneshot::Sender<usize>,
+    },
 }
 
 impl ScopedAdmission {
@@ -605,11 +617,36 @@ impl ScopedAdmission {
     /// first, so a configured per-owner allowance above the process bound
     /// could never be granted; clamping keeps the refusal attributable to the
     /// bound that actually applies.
+    pub(crate) fn for_limits(limits: &RelayLimits) -> Arc<Self> {
+        Self::build(
+            limits.max_pending_operations_per_owner,
+            limits.max_pending_operations,
+            limits.waiting_per_exit(),
+            limits.permits_after_wait(),
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(per_owner: usize, global: usize) -> Arc<Self> {
+        Self::with_waiting(
+            per_owner,
+            global,
+            crate::config::DEFAULT_MAX_WAITING_PER_EXIT,
+        )
+    }
+
+    #[cfg(test)]
+    fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
+        Self::build(per_owner, global, per_exit, global)
+    }
+
+    fn build(per_owner: usize, global: usize, per_exit: usize, after_wait: usize) -> Arc<Self> {
         Arc::new(Self {
             permits: per_owner.min(global).max(1),
+            waits: waiting::WaitLimits::new(per_exit),
+            after_wait: Arc::new(Semaphore::new(after_wait.max(1))),
             requests: OnceLock::new(),
-            released: Arc::new(AtomicBool::new(false)),
+            signal: Arc::default(),
         })
     }
 
@@ -625,14 +662,15 @@ impl ScopedAdmission {
             tokio::spawn(run_scoped_admission(
                 queued,
                 self.permits,
-                Arc::clone(&self.released),
+                self.waits,
+                Arc::clone(&self.signal),
             ));
             requests
         })
     }
 
     /// Reserve one permit for `scope`, or return `None` when this scope already
-    /// holds its full allowance.  A caller that stops waiting loses nothing:
+    /// holds its full allowance or a free permit belongs to a waiting call.  A caller that stops waiting loses nothing:
     /// a permit granted to it after it left is released as it is dropped.
     /// `None` is also the answer if the registry task is gone, which only
     /// happens while its runtime shuts down.
@@ -656,6 +694,17 @@ impl ScopedAdmission {
         answer.await.expect("scoped admission registry")
     }
 
+    /// Calls currently waiting for a full exit.
+    #[cfg(test)]
+    pub(crate) async fn waiting(&self) -> usize {
+        let (reply, answer) = oneshot::channel();
+        self.requests()
+            .send(ScopedAdmissionRequest::Waiting { reply })
+            .await
+            .expect("scoped admission registry");
+        answer.await.expect("scoped admission registry")
+    }
+
     /// Scope entries currently tracked.  An entry without a held permit is a
     /// leak, so this is the bound the release path must keep.
     #[cfg(test)]
@@ -669,21 +718,35 @@ impl ScopedAdmission {
     }
 }
 
-/// The registry task: the only owner of the scope map.
+/// The registry task: the only owner of the scope map and the waiting calls.
 async fn run_scoped_admission(
     mut requests: mpsc::Receiver<ScopedAdmissionRequest>,
     permits: usize,
-    released: Arc<AtomicBool>,
+    waits: waiting::WaitLimits,
+    signal: Arc<waiting::Signal>,
 ) {
     let mut turns = exit_node_group::Turns::default();
+    let mut waiters = waiting::Waiters::default();
     let mut scopes: HashMap<OwnerScope, Arc<Semaphore>> = HashMap::new();
-    while let Some(request) = requests.recv().await {
+    loop {
+        // `Notify` keeps one wake-up, so a permit dropped at any point below
+        // brings this task back for the calls that wait for it.
+        let request = tokio::select! {
+            () = signal.wake.notified() => None,
+            request = requests.recv() => match request {
+                Some(request) => Some(request),
+                None => return,
+            },
+        };
         // Drop idle entries.  Only this task acquires, so an entry with its
         // full allowance available has no holder and none can appear before
         // the request below is served.  A permit dropped after the flag was
         // cleared sets it again, so its entry is reclaimed next time.
-        if released.swap(false, Ordering::AcqRel) {
+        if signal.released.swap(false, Ordering::AcqRel) {
             scopes.retain(|_, semaphore| semaphore.available_permits() < permits);
+        }
+        if signal.departed.swap(false, Ordering::AcqRel) {
+            waiters.prune();
         }
         let mut acquire = |scope| {
             let semaphore = scopes
@@ -691,29 +754,50 @@ async fn run_scoped_admission(
                 .or_insert_with(|| Arc::new(Semaphore::new(permits)));
             let permit = Arc::clone(semaphore).try_acquire_owned().ok()?;
             Some(ScopedAdmissionPermit {
-                released: Arc::clone(&released),
+                signal: Arc::clone(&signal),
                 permit: Some(permit),
+                after_wait: None,
             })
         };
+        // Serve waiting calls first. A slot that none of them needs is then
+        // free for the request below.
+        waiters.serve(&mut turns, &mut acquire);
         match request {
-            ScopedAdmissionRequest::Group(turn) => turns.reserve(turn, acquire),
-            ScopedAdmissionRequest::Acquire { scope, reply } => {
-                let permit = acquire(scope);
+            None => continue,
+            // A new call never takes a slot ahead of one that is waiting.
+            Some(ScopedAdmissionRequest::Group(turn)) => turns.reserve(turn, |scope| {
+                (!waiters.waits_for(scope))
+                    .then(|| acquire(scope))
+                    .flatten()
+            }),
+            Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits),
+            Some(ScopedAdmissionRequest::Acquire { scope, reply }) => {
+                let permit = (!waiters.waits_for(scope))
+                    .then(|| acquire(scope))
+                    .flatten();
                 // A caller that left drops the permit with the reply, which
                 // releases it and marks its entry for reclaim.
                 let _ = reply.send(permit);
             }
             #[cfg(test)]
-            ScopedAdmissionRequest::InFlight { scope, reply } => {
+            Some(ScopedAdmissionRequest::InFlight { scope, reply }) => {
                 let _ = reply.send(scopes.get(&scope).map_or(0, |semaphore| {
                     permits.saturating_sub(semaphore.available_permits())
                 }));
+                continue;
             }
             #[cfg(test)]
-            ScopedAdmissionRequest::TrackedScopes { reply } => {
+            Some(ScopedAdmissionRequest::TrackedScopes { reply }) => {
                 let _ = reply.send(scopes.len());
+                continue;
+            }
+            #[cfg(test)]
+            Some(ScopedAdmissionRequest::Waiting { reply }) => {
+                let _ = reply.send(waiters.len());
+                continue;
             }
         }
+        waiters.serve(&mut turns, acquire);
     }
 }
 
@@ -722,19 +806,23 @@ async fn run_scoped_admission(
 /// abandoned request drops the handler future, and an abandoned upgrade drops
 /// the guard the upgrade closure captured.
 pub(crate) struct ScopedAdmissionPermit {
-    released: Arc<AtomicBool>,
+    signal: Arc<waiting::Signal>,
     permit: Option<OwnedSemaphorePermit>,
+    /// Held for as long as a call that waited runs.
+    after_wait: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for ScopedAdmissionPermit {
     fn drop(&mut self) {
         // `take` makes the release idempotent in the type: the owned permit
         // returns its capacity when this statement's temporary is dropped, and
-        // only then is the now-idle entry marked for the registry to reclaim.
+        // only then is the now-idle entry marked for the registry to reclaim
+        // and the registry woken for any call that waits for the slot.
         if self.permit.take().is_none() {
             return;
         }
-        self.released.store(true, Ordering::Release);
+        self.signal.released.store(true, Ordering::Release);
+        self.signal.wake.notify_one();
     }
 }
 
@@ -876,10 +964,7 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         catalog: Some(catalog),
         oidc: Some(oidc),
         admission: Arc::new(Semaphore::new(limits.max_pending_operations)),
-        scoped_admission: ScopedAdmission::new(
-            limits.max_pending_operations_per_owner,
-            limits.max_pending_operations,
-        ),
+        scoped_admission: ScopedAdmission::for_limits(&limits),
         limits: limits.clone(),
         peer,
         consumer_upgrade_barrier,
@@ -1112,10 +1197,7 @@ fn device_routes_and_state(
         // Device sockets authenticate with their own mTLS identity and are
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.
-        scoped_admission: ScopedAdmission::new(
-            limits.max_pending_operations_per_owner,
-            limits.max_pending_operations,
-        ),
+        scoped_admission: ScopedAdmission::for_limits(&limits),
         limits,
         peer,
         consumer_upgrade_barrier: None,
@@ -1512,7 +1594,7 @@ async fn open_remote_consumer_admission(
         )
         .await?
     } else {
-        peer.open_with_diagnostics(route, envelope, diagnostic)
+        peer.open_with_diagnostics(route, envelope, diagnostic, false)
             .await?
     };
     let (send, recv) = exchange.split();
@@ -5472,12 +5554,33 @@ async fn handle_data(
     ticket: String,
     handle: RelayHandle,
 ) {
-    let mut registration = match handle.attach_data(identity, ticket).await {
+    let path = match &socket {
+        masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
+        masque::DeviceSocket::Masque(_) => DataPath::Masque,
+    };
+    let mut registration = match handle.attach_data(identity, ticket, path).await {
         Ok(value) => value,
         Err(_) => return,
     };
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone());
+    let mut warm = registration
+        .warm
+        .take()
+        .map(|candidate| warm::WarmSocket::new(&carrier, candidate));
+    // What becomes of a binary message once its filler has been taken out.
+    let deliver = |inbound: warm::Inbound, bytes: bytes::Bytes| {
+        let (handle, carrier) = (&handle, &carrier);
+        async move {
+            match inbound {
+                warm::Inbound::Frame => {
+                    let _ = handle.inbound_data(carrier.clone(), bytes).await;
+                }
+                warm::Inbound::Filler => {}
+                warm::Inbound::BothDone => handle.warm_ready(carrier),
+            }
+        }
+    };
     let rx = &mut registration.rx;
     // EC-061: see `handle_control`.  Every break below sets this first.
     // Deliberately uninitialised: every exit from the loop below assigns a
@@ -5487,17 +5590,29 @@ async fn handle_data(
     let closure_cause: TaskClosureCause;
     // E1-10: keep an idle data socket alive through a proxy's idle timeout.
     let mut pings = data_keepalive_ticker();
+    // Set when a limited write was given up, perhaps half way.
+    let mut write_abandoned = false;
     loop {
         tokio::select! {
             inbound = socket.next() => {
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
-                        let _ = handle.inbound_data(carrier.clone(), bytes).await;
+                        let inbound = warm
+                            .as_mut()
+                            .map_or(warm::Inbound::Frame, |warm| warm.inbound(&bytes));
+                        deliver(inbound, bytes).await;
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if let Err(cause) =
-                            socket.send_data(Message::Pong(payload), &carrier, &handle).await
-                        {
+                        let pong = Message::Pong(payload);
+                        let sent = match warm.as_mut().filter(|warm| warm.limits_writes()) {
+                            Some(warm) => {
+                                let sent = warm.send(&mut socket, pong, deliver).await;
+                                write_abandoned = sent.is_err();
+                                sent
+                            }
+                            None => socket.send_data(pong, &carrier, &handle).await,
+                        };
+                        if let Err(cause) = sent {
                             closure_cause = cause;
                             break;
                         }
@@ -5529,18 +5644,55 @@ async fn handle_data(
                     Some(crate::actor::DataOutbound::Barrier(done)) => {
                         handle.complete_writer_barrier(&carrier, done);
                     }
-                    Some(crate::actor::DataOutbound::Close) | None => { let _ = send_device_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
+                    Some(crate::actor::DataOutbound::Close) | None => {
+                        let close = send_device_socket(&mut socket, Message::Close(None));
+                        if warm.as_ref().is_some_and(warm::WarmSocket::limits_writes) {
+                            write_abandoned = !warm::within_limit(close).await;
+                        } else {
+                            let _ = close.await;
+                        }
+                        closure_cause = TaskClosureCause::ServerClose;
+                        break;
+                    }
                 }
             }
             _ = pings.tick() => {
-                if let Err(cause) =
-                    socket.send_data(Message::Ping(Default::default()), &carrier, &handle).await
-                {
+                let ping = Message::Ping(Default::default());
+                let sent = match warm.as_mut().filter(|warm| warm.limits_writes()) {
+                    Some(warm) => {
+                        let sent = warm.send(&mut socket, ping, deliver).await;
+                        write_abandoned = sent.is_err();
+                        sent
+                    }
+                    None => socket.send_data(ping, &carrier, &handle).await,
+                };
+                if let Err(cause) = sent {
+                    closure_cause = cause;
+                    break;
+                }
+            }
+            // One filler message for each turn. `yield_now` is not ready when
+            // it is first polled, so a read that is waiting goes first; the
+            // check below does the same for commands.
+            () = tokio::task::yield_now(),
+                if warm.as_ref().is_some_and(warm::WarmSocket::wants_write) =>
+            {
+                if !rx.is_empty() {
+                    continue;
+                }
+                let Some(warm) = warm.as_mut() else { continue };
+                let Some(message) = warm.next_message() else { continue };
+                if let Err(cause) = warm.send(&mut socket, message, deliver).await {
+                    write_abandoned = true;
                     closure_cause = cause;
                     break;
                 }
             }
         }
+    }
+    if write_abandoned {
+        // No Close and no flush: either could wait on the same full buffer.
+        drop(socket);
     }
     finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
 }
@@ -6178,13 +6330,18 @@ fn rotation_freeze_response(retry_after_ms: u64) -> Response {
 /// bounded retry hint keeps one typed outcome instead of inventing a second
 /// code for the same condition.
 fn admission_limit_response(retry_after_ms: u64) -> Response {
+    admission_limit_message(retry_after_ms, "request capacity exhausted")
+}
+
+/// [`admission_limit_response`] with a message that says which limit it was.
+fn admission_limit_message(retry_after_ms: u64, message: &'static str) -> Response {
     let retry_after_ms = retry_after_ms.clamp(1, MAX_ADMISSION_LIMIT_RETRY_AFTER_MS);
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
         Json(ErrorBody {
             code: "ADMISSION_LIMIT",
             execution: "not_dispatched",
-            message: "request capacity exhausted",
+            message,
             retryable: Some(true),
             retry_after_ms: Some(retry_after_ms),
         }),
@@ -8103,3 +8260,12 @@ mod mcp_authorization_tests;
 
 #[cfg(test)]
 mod offline_refusal_tests;
+
+#[cfg(test)]
+mod caller_streams_tests;
+#[cfg(test)]
+mod exit_wait_retry_tests;
+#[cfg(test)]
+mod exit_wait_tests;
+#[cfg(test)]
+mod gated_catalog;

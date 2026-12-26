@@ -23,6 +23,7 @@
 //! never a fabricated END.
 
 pub mod body;
+mod body_zstd;
 pub mod carrier;
 pub mod device;
 mod exchange;
@@ -35,6 +36,7 @@ pub mod stream;
 pub mod websocket;
 
 pub use body::{BodyError, BodySender, ChannelBody};
+pub use body_zstd::{BodyZstdRefusal, BodyZstdTotals, body_zstd_totals, count_refused_record};
 pub use carrier::{
     CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, HANDOFF_CAPACITY, InboundEnd,
     OutboundEnd, detail_from_reason, detail_from_status, pump_inbound, pump_outbound,
@@ -107,6 +109,7 @@ pub struct BridgeConfig {
     deadline: Duration,
     response_head: Option<Duration>,
     progress: ProgressBudgets,
+    body_zstd: bool,
 }
 
 impl Default for BridgeConfig {
@@ -116,6 +119,7 @@ impl Default for BridgeConfig {
             deadline: DEFAULT_DEADLINE,
             response_head: None,
             progress: ProgressBudgets::default(),
+            body_zstd: false,
         }
     }
 }
@@ -131,6 +135,18 @@ impl BridgeConfig {
     #[must_use]
     pub const fn progress(&self) -> ProgressBudgets {
         self.progress
+    }
+
+    /// Accept BODY_ZSTD records and send them when they pay. Off by default.
+    /// Set it only when both ends of this stream negotiated the feature.
+    #[must_use]
+    pub const fn with_body_zstd(self, body_zstd: bool) -> Self {
+        Self { body_zstd, ..self }
+    }
+
+    #[must_use]
+    pub const fn body_zstd(&self) -> bool {
+        self.body_zstd
     }
 
     /// Set the absolute application deadline for the whole exchange.  It

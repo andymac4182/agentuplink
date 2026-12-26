@@ -598,6 +598,12 @@ pub struct ConnectionStatus {
     /// RESETs this session had no need to send, because both directions of
     /// the HTTP stream had ended (docs/http-forwarding.md; task row T3C-40).
     pub unneeded_resets: u64,
+    /// Filler this session exchanged on rotation candidates.
+    pub candidate_warm: CandidateWarmCounts,
+    /// Size and pressure of this session's control writer queue.
+    pub control_queue: ControlQueueCounts,
+    /// Compression of HTTP bodies inside the tunnel.
+    pub http_body_zstd: HttpBodyZstdCounts,
     /// Current retained-recovery attempt number, or the last completed
     /// attempt carried with a verified successor reset.  This is bounded by
     /// the protocol's maximum recovery attempts and never contains payloads.
@@ -651,6 +657,119 @@ pub struct ConnectionStatus {
     /// Counters only, keyed by the fixed labels of
     /// `tunnel_protocol::open_refusal::CODES`.
     pub open_refusals_sent: OpenRefusalCounts,
+}
+
+/// The bounds of one session's control writer queue, and how often it was
+/// full. Renewals of a grant wait while it is full, and a grant that waits
+/// too long expires.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct ControlQueueCounts {
+    /// Messages the queue holds: 16, or 256 for a `small-256` session, or
+    /// fewer when `limits.max_queue_frames` is lower.
+    pub frames: usize,
+    /// Bytes the queue holds: 64 KiB, or 512 KiB for a `small-256` session,
+    /// or fewer when `limits.max_queue_bytes` is lower.
+    pub bytes: usize,
+    /// Grant renewals that found no room and waited.
+    pub renewals_deferred: u64,
+    /// Replies that must not be lost and were kept aside until there was room.
+    pub replies_deferred: u64,
+}
+
+/// Filler this session exchanged on rotation candidates, which opens up a new
+/// data socket before real traffic moves to it (docs/protocol.md,
+/// `rotate-warm-candidate-v1`). Counts only. A ramp that was started and not
+/// finished was cut short by the handover or by a lost socket.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct CandidateWarmCounts {
+    /// Ramps this connector started because the owner asked for them.
+    pub ramps_started: u64,
+    /// Ramps that reached their own end.
+    pub ramps_finished: u64,
+    /// Those of them that stopped short because rounds were slow.
+    pub ramps_slow: u64,
+    /// The largest acknowledged round, in bytes.
+    pub largest_round: u64,
+    /// Filler bytes written, and read and dropped.
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+/// Compression of HTTP bodies inside the tunnel (docs/protocol.md,
+/// `http-body-zstd-v1`). Counts only.
+///
+/// The first group belongs to this session. The rest are totals for the whole
+/// process, so that no stream's compression ratio can be read from them; a
+/// process that also hosts a relay reports both together.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct HttpBodyZstdCounts {
+    /// This exit offered the feature (`limits.http_body_zstd`).
+    pub offered: bool,
+    /// The relay selected it for this session.
+    pub selected: bool,
+    /// HTTP streams that may carry compressed records.
+    pub streams_on: u64,
+    /// HTTP streams the relay did not mark.
+    pub streams_off: u64,
+    /// Streams the relay marked although the session never selected the
+    /// feature. They run without it.
+    pub markers_not_selected: u64,
+    /// Streams marked with a version this exit does not know. They run
+    /// without it.
+    pub markers_unknown: u64,
+
+    /// Sessions this exit refused because WELCOME selected the feature
+    /// without an offer, or more than once.
+    pub welcomes_not_offered: u64,
+    pub welcomes_duplicate: u64,
+    /// Request records expanded: original bytes, and bytes on the wire with
+    /// record headers.
+    pub expanded_records: u64,
+    pub expanded_raw_bytes: u64,
+    pub expanded_wire_bytes: u64,
+    /// Response records compressed, counted the same way.
+    pub compressed_records: u64,
+    pub compressed_raw_bytes: u64,
+    pub compressed_wire_bytes: u64,
+    /// Pieces that were tried and went out plain: they shrank too little,
+    /// they shrank beyond the 32:1 limit, zstd failed (usually for lack of
+    /// memory), or it wrote a frame the relay would refuse.
+    pub misses_little_saving: u64,
+    pub misses_over_ratio: u64,
+    pub misses_compressor_failed: u64,
+    pub misses_unexpected_frame: u64,
+    /// Sent plain without trying: bodies that declare under 512 bytes or a
+    /// compressed format, and chunks under 512 bytes.
+    pub untried_short_bodies: u64,
+    pub untried_compressed_types: u64,
+    pub untried_short_chunks: u64,
+    /// Received records that ended their call: the content was not the
+    /// promised frame, this process had no memory to expand it, the header
+    /// broke a size or ratio limit, or the stream had not agreed to them.
+    pub corrupt_records: u64,
+    pub local_failures: u64,
+    pub bad_headers: u64,
+    pub not_negotiated_records: u64,
+}
+
+impl HttpBodyZstdCounts {
+    /// Which problems have happened at least once. A change prints one
+    /// `connect-status` event, so a misbehaving peer cannot flood the log.
+    pub(crate) fn problems(&self) -> [bool; 7] {
+        [
+            self.markers_not_selected,
+            self.markers_unknown,
+            self.misses_compressor_failed,
+            self.corrupt_records,
+            self.local_failures,
+            self.bad_headers,
+            self.not_negotiated_records,
+        ]
+        .map(|count| count > 0)
+    }
 }
 
 /// How many `REJECTED` refusals of an OPEN this session has sent, per code
@@ -805,6 +924,9 @@ impl Default for ConnectionStatus {
             socket_receive_timeouts: 0,
             late_candidate_readiness_ignored: 0,
             unneeded_resets: 0,
+            candidate_warm: CandidateWarmCounts::default(),
+            control_queue: ControlQueueCounts::default(),
+            http_body_zstd: HttpBodyZstdCounts::default(),
             recovery_attempt: None,
             recovery_attempt_started_at_ms: None,
             recovery_attempt_deadline_ms: None,
@@ -2397,6 +2519,7 @@ impl SessionActor {
             | ControlMessage::RotateAbort(_)
             | ControlMessage::RotateAborted(_)
             | ControlMessage::RotateCandidateFailed(_)
+            | ControlMessage::RotateWarm(_)
             | ControlMessage::StreamForget(_)
             | ControlMessage::HttpStreamForget(_)
             | ControlMessage::StreamReclaimed(_)

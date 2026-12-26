@@ -25,6 +25,12 @@ pub enum RecordEvent<'input> {
         data: &'input [u8],
         record_done: bool,
     },
+    /// Some compressed octets of the preceding BODY_ZSTD record.
+    BodyZstd {
+        header: RecordHeader,
+        data: &'input [u8],
+        record_done: bool,
+    },
 }
 
 /// Observable state of a partly received record, for the caller's
@@ -64,6 +70,7 @@ enum State {
 pub struct RecordDecoder {
     state: State,
     records_started: u64,
+    body_zstd: bool,
 }
 
 impl Default for RecordDecoder {
@@ -81,7 +88,20 @@ impl RecordDecoder {
                 filled: 0,
             },
             records_started: 0,
+            body_zstd: false,
         }
+    }
+
+    /// Accept BODY_ZSTD records. Off by default: they then fail as an
+    /// unknown kind, whatever the rest of the header says.
+    #[must_use]
+    pub fn with_body_zstd(mut self, enabled: bool) -> Self {
+        self.body_zstd = enabled;
+        self
+    }
+
+    pub(crate) const fn accepts_body_zstd(&self) -> bool {
+        self.body_zstd
     }
 
     /// Decode at most one event from the front of `input`, advancing it past
@@ -122,7 +142,12 @@ impl RecordDecoder {
                     }
                     *buf
                 };
-                let header = match RecordHeader::decode(bytes) {
+                let decoded = if bytes[0] == RecordKind::BodyZstd.code() && !self.body_zstd {
+                    Err(CodecError::UnknownKind(bytes[0]))
+                } else {
+                    RecordHeader::decode(bytes)
+                };
+                let header = match decoded {
                     Ok(header) => header,
                     Err(error) => {
                         self.state = State::Failed(error);
@@ -135,7 +160,7 @@ impl RecordDecoder {
                         // No allocation until the first payload byte.
                         buf: Vec::new(),
                     },
-                    RecordKind::Body => State::Body {
+                    RecordKind::Body | RecordKind::BodyZstd => State::Body {
                         header,
                         remaining: header.payload_len(),
                     },
@@ -169,7 +194,8 @@ impl RecordDecoder {
                 };
                 Ok(Some(RecordEvent::Head(payload)))
             }
-            State::Body { remaining, .. } => {
+            State::Body { header, remaining } => {
+                let header = *header;
                 if input.is_empty() {
                     return Ok(None);
                 }
@@ -185,7 +211,15 @@ impl RecordDecoder {
                         filled: 0,
                     };
                 }
-                Ok(Some(RecordEvent::Body { data, record_done }))
+                Ok(Some(if header.kind() == RecordKind::BodyZstd {
+                    RecordEvent::BodyZstd {
+                        header,
+                        data,
+                        record_done,
+                    }
+                } else {
+                    RecordEvent::Body { data, record_done }
+                }))
             }
         }
     }

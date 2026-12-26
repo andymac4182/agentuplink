@@ -61,7 +61,7 @@ class PacketPlans(unittest.TestCase):
             counts["tcp"] = 12
         counts["tcp-limits"] = 24
         counts.update(dict.fromkeys(SMOKE_LINKS, 3))
-        counts.update({"wide-rotate": 4, "h3": 24, "h3-rotate": 1, "far": 12, "far-bulk": 24, "far-rotate": 2})
+        counts.update({"wide-rotate": 4, "h3": 24, "h3-rotate": 1, "far": 12, "far-bulk": 24, "far-cold": 6, "far-rotate": 2})
         self.assertEqual(set(SUITES), set(counts))
         for suite, expected in counts.items():
             tags = set()
@@ -228,7 +228,7 @@ class PacketIsolation(unittest.TestCase):
     def test_only_inert_kernel_fallback_interfaces_can_accompany_loopback(self):
         links = [{"ifname": name} for name in probe.LINKS]
         fallback = [dict(ifname=name, flags=["NOARP"], operstate="DOWN", addr_info=[])
-                    for name in ("tunl0", "ip6tnl0")]
+                    for name in probe.FALLBACK_TUNNELS]
         with patch.object(probe.sys, "platform", "linux"), \
                 patch.object(probe.os, "geteuid", return_value=65534, create=True), \
                 patch.object(Path, "read_text", return_value="CapEff: 0\nNoNewPrivs: 1"), \

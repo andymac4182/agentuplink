@@ -20,7 +20,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tunnel_caller::{
     CallRequest, CallResponse, Caller, CallerConfig, CallerError, HTTP2_MAX_IN_FLIGHT,
-    Http2CallError, Http2Caller, Origin, Target, Trust,
+    HTTP2_MAX_IN_FLIGHT_CEILING, Http2CallError, Http2Caller, Origin, Target, Trust,
 };
 use uuid::Uuid;
 
@@ -99,7 +99,7 @@ impl Relay {
             },
         )
         .unwrap();
-        let (tx, requests) = mpsc::channel(HTTP2_MAX_IN_FLIGHT + 1);
+        let (tx, requests) = mpsc::channel(HTTP2_MAX_IN_FLIGHT_CEILING);
         let incoming = Arc::clone(&listener);
         let connection = AbortOnDropHandle::new(tokio::spawn(async move {
             let mut sessions = JoinSet::new();
@@ -440,6 +440,55 @@ async fn admission_is_bounded_across_clones_and_releases_slots() {
     relay.next().await.respond("ok");
     finish(last).await.unwrap();
     relay.no_other_calls().await;
+}
+
+#[tokio::test]
+async fn a_raised_limit_admits_that_many_calls_and_no_more() {
+    const CALLS: usize = 150;
+    let config = CallerConfig {
+        http2_max_in_flight: CALLS,
+        ..CallerConfig::default()
+    };
+    // The test relay allows 200 streams on one connection.
+    let (mut relay, client) = Relay::open(config).await;
+    let jobs: Vec<_> = (0..CALLS).map(|_| send(&client, "/hold")).collect();
+    let mut held = Vec::new();
+    for _ in 0..CALLS {
+        held.push(relay.next().await);
+    }
+    assert_eq!(
+        finish(send(&client, "/busy")).await.unwrap_err(),
+        Http2CallError::Busy
+    );
+    for request in held {
+        request.respond("ok");
+    }
+    for job in jobs {
+        assert_eq!(finish(job).await.unwrap().body().as_ref(), b"ok");
+    }
+    relay.no_other_calls().await;
+}
+
+#[test]
+fn the_in_flight_limit_is_checked_before_any_connection() {
+    let origin = || Origin::https("https://relay.example").unwrap();
+    let caller = |http2_max_in_flight| {
+        Caller::new(
+            origin(),
+            CallerConfig {
+                http2_max_in_flight,
+                ..CallerConfig::default()
+            },
+        )
+    };
+    for limit in [1, HTTP2_MAX_IN_FLIGHT, HTTP2_MAX_IN_FLIGHT_CEILING] {
+        assert!(caller(limit).is_ok(), "{limit}");
+    }
+    for limit in [0, HTTP2_MAX_IN_FLIGHT_CEILING + 1] {
+        let error = caller(limit).expect_err("out of range");
+        assert_eq!(error, CallerError::InvalidInFlight);
+        assert_eq!(error.to_string(), "http2_max_in_flight must be 1..=1024");
+    }
 }
 
 #[tokio::test]

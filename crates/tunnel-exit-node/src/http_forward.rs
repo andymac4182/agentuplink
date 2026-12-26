@@ -124,6 +124,34 @@ pub struct DeviceHttpExchangeRecord {
     pub request_framing_invalid: bool,
     /// The owner sent a control `CANCEL` for this stream.
     pub cancel_received: bool,
+    /// Whether this stream could carry compressed body records.
+    pub body_zstd: StreamBodyZstd,
+}
+
+/// Whether an HTTP stream may carry compressed body records. Fixed at OPEN.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StreamBodyZstd {
+    /// The relay did not mark the stream.
+    #[default]
+    Off,
+    /// The session selected the feature and the relay marked the stream.
+    On,
+    /// Marked, but the session never selected the feature.
+    NotSelected,
+    /// Marked with a version this exit does not know.
+    UnknownMarker,
+}
+
+impl StreamBodyZstd {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::NotSelected => "marker_not_selected",
+            Self::UnknownMarker => "marker_unknown",
+        }
+    }
 }
 
 /// Shared bounded device diagnostics.

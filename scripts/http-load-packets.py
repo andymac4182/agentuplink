@@ -46,12 +46,32 @@ pair() {
     for proto in 6 17; do
         for side in $selectors; do
             for number in $ports; do
-                tc filter add dev lo ingress protocol ip pref 10 u32 match ip protocol "$proto" 0xff \
+                tc filter add dev lo egress protocol ip pref 10 u32 match ip protocol "$proto" 0xff \
                     match ip "$side" "$number" 0xffff action mirred egress redirect dev "$send"
             done
         done
     done
     tc filter add dev "$receive" ingress protocol ip u32 match u32 0 0 action skbedit ptype host
+    ordered "$send" "$receive"
+}
+# Keep packets in order, as a real path nearly always does. A veth pair hands
+# each packet to whichever CPU released it. TCP then takes the reordering
+# for loss and shrinks its window. Receive offload gives the pair one ordered
+# queue, but only once the sender stops segmentation offload (M6-C831).
+ordered() {
+    python3 -I - "$@" <<'ORDERED'
+import array, fcntl, socket, struct, sys
+def device(name, command, value=0):
+    data = array.array("B", struct.pack("II", command, value))
+    fcntl.ioctl(link, 0x8946, struct.pack("16sP16x", name.encode(), data.buffer_info()[0]))
+    return struct.unpack("II", data.tobytes())[1]
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
+    send, receive = sys.argv[1:]
+    device(receive, 0x2C, 1)
+    device(send, 0x1F, 0)
+    if not device(receive, 0x2B) or device(send, 0x1E):
+        raise SystemExit("Could not keep test packets in order")
+ORDERED
 }
 ports=$1
 # Loopback sets the TCP segment size. Its default packs many segments into

@@ -1184,6 +1184,7 @@ impl Gate<'_> {
             execution: tunnel_http_bridge::Execution::Unknown,
             error: Some(tunnel_http_forward::HttpErrorCode::StreamInterrupted),
             progress_expired: None,
+            body_zstd: None,
         });
         Ok(RotationCaseEvidence {
             name: name.to_owned(),

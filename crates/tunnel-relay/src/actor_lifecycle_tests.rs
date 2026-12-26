@@ -2191,12 +2191,21 @@ async fn e134_the_readiness_reader_is_installed_while_the_command_queue_is_full(
 
 /// Register one device and return its decoded WELCOME.
 async fn welcome_for(hello: tunnel_protocol::Hello) -> tunnel_protocol::Welcome {
+    welcome_with_body_zstd(false, hello).await.0
+}
+
+/// As [`welcome_for`], with the relay's own switch, and with the count for
+/// each outcome of the decision.
+async fn welcome_with_body_zstd(
+    enabled: bool,
+    hello: tunnel_protocol::Hello,
+) -> (tunnel_protocol::Welcome, [u64; 5]) {
     let (catalog, _tenant_id, _device_id, identity) = prepared_lifecycle_catalog().await;
-    let handle = test_handle_with_catalog(
-        CancellationToken::new(),
-        Arc::new(catalog),
-        Duration::from_secs(30),
-    );
+    let mut options = RelayOptions::new(test_oidc());
+    options.shutdown = CancellationToken::new();
+    options.owner_lease = Duration::from_secs(30);
+    options.limits.http_body_zstd = enabled;
+    let handle = RelayHandle::spawn(options, Arc::new(catalog));
     let control = handle
         .register_forwarded_control(identity, LIFECYCLE_SPKI.to_owned(), hello)
         .await
@@ -2206,8 +2215,55 @@ async fn welcome_for(hello: tunnel_protocol::Hello) -> tunnel_protocol::Welcome 
             ControlMessage::Welcome(welcome) => welcome,
             other => panic!("registration returned {other:?} instead of a WELCOME"),
         };
+    let outcomes = handle
+        .http_forward_diagnostics()
+        .body_zstd()
+        .totals()
+        .sessions;
     let _ = handle.shutdown().await;
-    welcome
+    (welcome, outcomes)
+}
+
+/// WELCOME lists the feature only when this relay's switch is on and an exit
+/// with ordered streams offered it exactly once. Otherwise it is the WELCOME
+/// that exit always got.
+#[tokio::test]
+async fn body_zstd_is_selected_only_when_both_sides_offer_it_once() {
+    use crate::body_zstd::SessionOutcome::{
+        self, NoRotation, NotOffered, OfferedTwice, RelayOff, Selected,
+    };
+    let feature = tunnel_protocol::HTTP_BODY_ZSTD_FEATURE;
+    let (_, _, device_id) = lifecycle_fixture();
+    for (enabled, rotation, offers, expected) in [
+        (true, true, 1, Selected),
+        (true, true, 0, NotOffered),
+        (true, true, 2, OfferedTwice),
+        (true, false, 1, NoRotation),
+        (false, true, 1, RelayOff),
+        (false, true, 0, RelayOff),
+    ] {
+        let mut hello = lifecycle_hello(device_id);
+        if rotation {
+            hello
+                .features
+                .push(crate::wire::ORDERED_ROTATION_FEATURE.to_owned());
+        }
+        let plain = welcome_for(hello.clone()).await;
+        hello
+            .features
+            .extend(std::iter::repeat_n(feature.to_owned(), offers));
+        let (welcome, outcomes) = welcome_with_body_zstd(enabled, hello).await;
+        let mut features = plain.supported_features;
+        if expected == Selected {
+            features.push(feature.to_owned());
+        }
+        assert_eq!(welcome.supported_features, features, "{expected:?}");
+        assert_eq!(
+            outcomes,
+            SessionOutcome::ALL.map(|outcome| u64::from(outcome == expected)),
+            "{expected:?}"
+        );
+    }
 }
 
 /// E1-41/E1-51, both directions of an upgrade.  The owner lists

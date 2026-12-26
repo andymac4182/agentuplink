@@ -122,7 +122,7 @@ max_queue_bytes = 67108864
 They let the relay hold up to 64 MiB for one device while someone reads
 slowly. Its other exit nodes keep the standard limits unless [their
 own files](http-forwarding.md#long-distance-http-profiles) ask for more. Connectors
-ask for the wide windows by themselves. One from before they did (T3C-58)
+ask for the wide windows by themselves. One from before they did (T3C-62)
 keeps 128 KiB at any relay, so update both ends.
 
 Behind a TLS terminator, leave out both `tls_` settings, listen on an address

@@ -66,6 +66,7 @@ use std::{
 use tokio::time::Instant;
 
 use chrono::{DateTime, Utc};
+use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{AuthenticatedConsumer, GrantSnapshot};
 use tunnel_protocol::rotation::RotationPhase;
 use uuid::Uuid;
@@ -139,7 +140,8 @@ pub(super) fn per_device_cap(max_streams_per_device: usize) -> usize {
     MAX_HELD_PER_DEVICE.min(max_streams_per_device).max(1)
 }
 
-/// True from QUIESCE until COMMITTED, or until the attempt's abort completes:
+/// True from QUIESCE until COMMITTED, or until the owner's final ABORTED of an
+/// aborted attempt is queued:
 /// the scheduled freeze the hold covers. `Recovering` also freezes admission
 /// but is a fault state, not a scheduled freeze, so it is excluded and keeps
 /// its existing refusal.
@@ -151,7 +153,7 @@ pub(super) fn attempt_frozen(session: &DeviceSession) -> bool {
                 | RotationPhase::Draining
                 | RotationPhase::Committing
                 | RotationPhase::Aborting
-        )
+        ) || rotation.owes_final_aborted()
     })
 }
 
@@ -246,6 +248,10 @@ pub(super) struct FreezeHold {
     // Account them separately so one busy exit cannot fill the ordinary hold.
     budgets: [HoldBudget; 2],
     counters: RotationFreezeHoldSnapshot,
+    /// One signal for each device whose refused callers wait to try again.
+    /// They hold no place here. The signal fires when the device can take an
+    /// OPEN, or has no session.
+    ready: HashMap<DeviceScope, CancellationToken>,
 }
 
 #[derive(Default)]
@@ -257,6 +263,12 @@ struct HoldBudget {
 impl FreezeHold {
     pub(super) fn is_empty(&self) -> bool {
         self.queues.is_empty()
+    }
+
+    /// The signal for the next time this device can take an OPEN. The pass
+    /// after this command fires it at once if that is now.
+    pub(super) fn when_ready(&mut self, scope: DeviceScope) -> CancellationToken {
+        self.ready.entry(scope).or_default().clone()
     }
 
     /// The earliest deadline of any held OPEN.
@@ -467,13 +479,23 @@ impl RelayActor {
     /// Service every device with held OPENs. Called after every actor command,
     /// on the maintenance tick and when the earliest hold deadline passes.
     pub(super) fn service_held_opens(&mut self, now: Instant) {
-        if self.freeze_hold.is_empty() {
-            return;
+        if !self.freeze_hold.is_empty() {
+            let scopes: Vec<DeviceScope> = self.freeze_hold.queues.keys().cloned().collect();
+            for scope in scopes {
+                self.service_held_scope(&scope, now);
+            }
         }
-        let scopes: Vec<DeviceScope> = self.freeze_hold.queues.keys().cloned().collect();
-        for scope in scopes {
-            self.service_held_scope(&scope, now);
-        }
+        // After the held OPENs, which came first.
+        let sessions = &self.sessions;
+        self.freeze_hold.ready.retain(|scope, ready| {
+            let waits = sessions.get(scope).is_some_and(|session| {
+                Self::owner_not_ready(session) || Self::rotation_frozen(session)
+            });
+            if !waits {
+                ready.cancel();
+            }
+            waits
+        });
     }
 
     /// Settle the held OPENs of one device against its current session.

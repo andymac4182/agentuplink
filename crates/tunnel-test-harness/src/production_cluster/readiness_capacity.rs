@@ -900,7 +900,7 @@ async fn run_capacity_phase(
                 cluster
                     .relay(INGRESS_NODE)?
                     .peer_runtime
-                    .open_with_diagnostics(&route, envelope, &diagnostic),
+                    .open_with_diagnostics(&route, envelope, &diagnostic, false),
             );
             let exchange = match await_with_keepalive(
                 open_attempt,

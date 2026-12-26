@@ -29,8 +29,14 @@ const HTTP2_STREAM_WINDOW_BYTES: u32 = 5 * 1024 * 1024;
 const HTTP2_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const HTTP2_MAX_HEADER_LIST_BYTES: u32 = 32 * 1024;
 
-/// Maximum calls across every connection and clone of a reusable caller.
+/// Default for [`CallerConfig::http2_max_in_flight`], and the most connections
+/// one reusable caller may open.
 pub const HTTP2_MAX_IN_FLIGHT: usize = 16;
+/// The largest accepted [`CallerConfig::http2_max_in_flight`].
+pub const HTTP2_MAX_IN_FLIGHT_CEILING: usize = 1_024;
+/// Streams a connection may open before it has read the relay's own limit.
+/// Every relay allows at least this many.
+const HTTP2_INITIAL_STREAMS: usize = 16;
 
 /// Errors returned by a reusable HTTP/2 proxy caller.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -46,7 +52,7 @@ pub enum Http2CallError {
 /// A cloneable, bounded HTTP/2 proxy caller.
 ///
 /// Clones share the same connections, HTTPS origin, trust scope and
-/// [`HTTP2_MAX_IN_FLIGHT`] admission budget. Keep separate callers for
+/// [`CallerConfig::http2_max_in_flight`] admission budget. Keep separate callers for
 /// different tenants. A timeout or transport failure can leave a service
 /// side effect uncertain. Only [`Http2CallError::Busy`] specifically
 /// indicates that admission was refused before dispatch.
@@ -90,7 +96,7 @@ async fn connect(origin: Origin, config: Arc<ClientConfig>) -> Result<Connection
     builder
         .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
         .initial_connection_window_size(HTTP2_CONNECTION_WINDOW_BYTES)
-        .initial_max_send_streams(HTTP2_MAX_IN_FLIGHT)
+        .initial_max_send_streams(HTTP2_INITIAL_STREAMS)
         .max_header_list_size(HTTP2_MAX_HEADER_LIST_BYTES);
     let (sender, connection) = builder
         .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
@@ -117,8 +123,8 @@ impl Caller {
     ///
     /// Use one for small calls. Additional connections can help when bulk
     /// transfers share a connection's flow-control window. Choose between
-    /// one and [`HTTP2_MAX_IN_FLIGHT`] connections. The total admission
-    /// limit stays fixed. All TCP and TLS handshakes run concurrently under
+    /// one and [`HTTP2_MAX_IN_FLIGHT`] connections. They share the one
+    /// [`CallerConfig::http2_max_in_flight`] limit. All TCP and TLS handshakes run concurrently under
     /// one [`CallerConfig::timeout`] and must negotiate `h2` via ALPN.
     /// Failure or cancellation drops the entire set. There is no automatic
     /// reconnect, fallback or replay.
@@ -149,7 +155,7 @@ impl Caller {
                     config: self.config.clone(),
                     connections: ready.into_boxed_slice(),
                     next: AtomicUsize::new(0),
-                    in_flight: Arc::new(Semaphore::new(HTTP2_MAX_IN_FLIGHT)),
+                    in_flight: Arc::new(Semaphore::new(self.config.http2_max_in_flight)),
                 }),
             })
         })

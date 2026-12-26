@@ -491,6 +491,7 @@ impl Harness {
             fs_services,
             device_send_buffer_bytes: None,
             http_window_kib: tunnel_relay::HttpWindow::Standard,
+            tune_relay: None,
         })
     }
 }
@@ -530,6 +531,9 @@ pub struct RunningHarness {
     pub(crate) device_send_buffer_bytes: Option<u32>,
     /// The production cluster only raises HTTP credit in explicit opt-in tests.
     pub(crate) http_window_kib: tunnel_relay::HttpWindow,
+    /// Change one production cluster relay's configuration, chosen by its
+    /// node ID, before it starts.
+    pub(crate) tune_relay: Option<fn(&str, &mut tunnel_relay::ServeConfig)>,
 }
 
 /// One seeded filesystem service and the grant operations it carries.

@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
     AuthenticatedConsumer, DeviceIdentity, GrantSnapshot, OwnerClaim, PermissionSet,
 };
-use tunnel_protocol::rotation::RotationPhase;
+use tunnel_protocol::rotation::{RotationConfig, RotationPhase};
 use tunnel_protocol::rotation_control::{
     DrainProof, FenceSnapshot, ResumeDirectionState, RotateAborted, RotateCommitted, RotateDrained,
     RotateFrozen, RotateRequest, RotateRetired, RotationAttemptIdentity, StreamAck, StreamFence,
@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use super::stream_identity_tests::{
     admitted_control_actor, session_attempt, test_rotation_runtime,
+    test_rotation_runtime_with_config,
 };
 use super::{
     CarrierKey, ControlOutbound, DataCarrier, DataOutbound, DeviceChallenge, DeviceSession,
@@ -207,6 +208,11 @@ impl FreezeFixture {
     /// candidate readiness recorded, so `begin_rotation_quiesce` is the next
     /// real transition.
     fn new(label: &str, open_pending: bool) -> Self {
+        Self::with_overlap(label, open_pending, None)
+    }
+
+    /// [`Self::new`], with another overlap time for the rotation attempt.
+    fn with_overlap(label: &str, open_pending: bool, overlap_ms: Option<u64>) -> Self {
         let now = Utc::now();
         let tenant_id = Uuid::from_u128(7_001);
         let device_id = Uuid::from_u128(7_002);
@@ -256,7 +262,15 @@ impl FreezeFixture {
             connection_id: attempt.new_connection_id.clone(),
         };
         let now_ms = super::monotonic_millis();
-        let mut rotation = test_rotation_runtime(now_ms, attempt.clone(), now_ms + 60_000);
+        let mut rotation = match overlap_ms {
+            None => test_rotation_runtime(now_ms, attempt.clone(), now_ms + 60_000),
+            Some(overlap_ms) => test_rotation_runtime_with_config(
+                now_ms,
+                attempt.clone(),
+                now_ms + overlap_ms,
+                RotationConfig::new(300_000, overlap_ms - 1, overlap_ms).expect("rotation policy"),
+            ),
+        };
         rotation
             .state
             .prepare(attempt.clone(), now_ms)
@@ -601,6 +615,20 @@ impl FreezeFixture {
     /// The connector proves receipt through the relay fence; the coordinator
     /// enters `Committing` and queues COMMIT.
     async fn connector_drained(&mut self) {
+        self.send_connector_drain_proof().await;
+        assert_eq!(self.phase(), RotationPhase::Committing);
+        let commit = self
+            .drain_control()
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateCommit(commit) => Some(commit),
+                _ => None,
+            })
+            .expect("relay queues ROTATE_COMMIT after both drain proofs");
+        self.commit_message_id = commit.message_id;
+    }
+
+    async fn send_connector_drain_proof(&mut self) {
         let fence = self.relay_fence().clone();
         let acks = fence
             .entries
@@ -624,21 +652,25 @@ impl FreezeFixture {
                 },
             )
             .await;
-        assert_eq!(self.phase(), RotationPhase::Committing);
-        let commit = self
-            .drain_control()
-            .into_iter()
-            .find_map(|message| match message {
-                ControlMessage::RotateCommit(commit) => Some(commit),
-                _ => None,
-            })
-            .expect("relay queues ROTATE_COMMIT after both drain proofs");
-        self.commit_message_id = commit.message_id;
     }
 
     /// The connector activates the candidate; the coordinator switches its
     /// writer and queues RETIRE.
     async fn connector_committed(&mut self) {
+        self.send_connector_committed().await;
+        assert_eq!(self.phase(), RotationPhase::Retiring);
+        let retire = self
+            .drain_control()
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateRetire(retire) => Some(retire),
+                _ => None,
+            })
+            .expect("relay queues ROTATE_RETIRE after COMMITTED");
+        self.retire_message_id = retire.message_id;
+    }
+
+    async fn send_connector_committed(&mut self) {
         self.actor
             .handle_rotate_committed(
                 &self.key,
@@ -650,16 +682,6 @@ impl FreezeFixture {
                 },
             )
             .await;
-        assert_eq!(self.phase(), RotationPhase::Retiring);
-        let retire = self
-            .drain_control()
-            .into_iter()
-            .find_map(|message| match message {
-                ControlMessage::RotateRetire(retire) => Some(retire),
-                _ => None,
-            })
-            .expect("relay queues ROTATE_RETIRE after COMMITTED");
-        self.retire_message_id = retire.message_id;
     }
 
     /// The connector attests its own old-transport closure.  The attempt stays
@@ -831,6 +853,20 @@ impl FreezeFixture {
     /// The connector acknowledges the abort; the coordinator journals its
     /// final ABORTED and may resume the old writer.
     async fn connector_aborted(&mut self, abort_message_id: &str) {
+        self.send_connector_aborted(abort_message_id).await;
+        assert_eq!(self.phase(), RotationPhase::Active);
+        let aborted = self
+            .drain_control()
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::RotateAborted(aborted) => Some(aborted),
+                _ => None,
+            })
+            .expect("relay queues its final ROTATE_ABORTED");
+        assert_eq!(aborted.reply_to, CONNECTOR_ABORTED_ID);
+    }
+
+    async fn send_connector_aborted(&mut self, abort_message_id: &str) {
         self.actor
             .handle_rotate_aborted(
                 &self.key,
@@ -843,16 +879,6 @@ impl FreezeFixture {
                 },
             )
             .await;
-        assert_eq!(self.phase(), RotationPhase::Active);
-        let aborted = self
-            .drain_control()
-            .into_iter()
-            .find_map(|message| match message {
-                ControlMessage::RotateAborted(aborted) => Some(aborted),
-                _ => None,
-            })
-            .expect("relay queues its final ROTATE_ABORTED");
-        assert_eq!(aborted.reply_to, CONNECTOR_ABORTED_ID);
     }
 }
 
@@ -7652,3 +7678,10 @@ async fn m4_47_a_unary_request_refused_by_a_full_writer_is_not_dispatched() {
         "no request DATA or FIN; the refused call's stream is ended with RESET"
     );
 }
+
+#[path = "actor_rotation_queue_tests.rs"]
+mod queue_tests;
+#[path = "actor_freeze_timing_tests.rs"]
+mod timing_tests;
+#[path = "actor_warm_tests.rs"]
+mod warm_tests;

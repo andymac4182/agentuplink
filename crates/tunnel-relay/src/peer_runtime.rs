@@ -163,6 +163,11 @@ const PEER_ERROR_EXECUTION_HEADER: &str = "x-agent-tunnel-execution";
 const PEER_ERROR_CODE_HEADER: &str = "x-agent-tunnel-error-code";
 const PEER_RETRYABLE_HEADER: &str = "x-agent-tunnel-retryable";
 const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
+/// On a forwarded HTTP request: the ingress can handle BODY_ZSTD records.
+/// On the owner's answer: this stream uses them. An older relay ignores it,
+/// so the stream then stays plain.
+pub(crate) const PEER_BODY_ZSTD_HEADER: &str = "x-agent-tunnel-body-zstd";
+const PEER_BODY_ZSTD_V1: &str = "v1";
 pub(crate) const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
 /// Retry hint for a request whose owner relay is excused as absent
 /// (E1-14).  One route refresh interval: the soonest a returned peer can be
@@ -1891,7 +1896,7 @@ impl PeerRuntime {
         route: &OwnerRoute,
         envelope: RequestEnvelope,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, None, None).await
+        self.open_inner(route, envelope, None, None, false).await
     }
 
     /// Open one request through the ordinary validation/readiness path while
@@ -1907,21 +1912,29 @@ impl PeerRuntime {
         budget: Duration,
         diagnostic: Option<&PeerOpenDiagnostic>,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, diagnostic, Some((barrier, scope, budget)))
-            .await
+        self.open_inner(
+            route,
+            envelope,
+            diagnostic,
+            Some((barrier, scope, budget)),
+            false,
+        )
+        .await
     }
 
     /// Open one direct request while recording bounded per-attempt progress.
     ///
     /// The observer is scoped to this call and does not alter admission,
     /// deadlines, cancellation, or transport error classification.
+    /// `body_zstd` asks the owner to use BODY_ZSTD records on this stream.
     pub async fn open_with_diagnostics(
         &self,
         route: &OwnerRoute,
         envelope: RequestEnvelope,
         diagnostic: &PeerOpenDiagnostic,
+        body_zstd: bool,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, Some(diagnostic), None)
+        self.open_inner(route, envelope, Some(diagnostic), None, body_zstd)
             .await
     }
 
@@ -1931,6 +1944,7 @@ impl PeerRuntime {
         envelope: RequestEnvelope,
         diagnostic: Option<&PeerOpenDiagnostic>,
         admission_barrier: Option<(&PeerAdmissionBarrier, PeerAdmissionScope, Duration)>,
+        body_zstd: bool,
     ) -> Result<PeerExchange, PeerRuntimeError> {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::Validation);
@@ -1966,7 +1980,7 @@ impl PeerRuntime {
                 .map(|_| ())
                 .map_err(|_| PeerRuntimeError::Closed)?;
         }
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(PEER_METHOD)
             .uri(format!(
                 "https://{}{route}",
@@ -1976,6 +1990,9 @@ impl PeerRuntime {
             .header("content-type", "application/octet-stream")
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
+        if body_zstd {
+            set_body_zstd(request.headers_mut());
+        }
         let readiness_target = PeerRouteTarget::from_verified_binding(binding);
         // A route the refresh pass currently excuses as absent is not
         // routable (E1-14).  Answer at once instead of spending the peer
@@ -2186,7 +2203,9 @@ impl PeerRuntime {
         diagnostic: Option<&PeerOpenDiagnostic>,
     ) -> Result<Vec<u8>, PeerRuntimeError> {
         let framed_body = frame_consumer_unary_body(body)?;
-        let exchange = self.open_inner(route, envelope, diagnostic, None).await?;
+        let exchange = self
+            .open_inner(route, envelope, diagnostic, None, false)
+            .await?;
         let (mut send, mut recv) = exchange.split();
         if let Some(diagnostic) = diagnostic {
             diagnostic.mark(PeerOpenDiagnosticStage::Head);
@@ -2856,6 +2875,33 @@ impl InboundPeerRequest {
     }
 }
 
+/// What the other relay said about BODY_ZSTD records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerBodyZstd {
+    Absent,
+    V1,
+    /// Repeated, or not a value this relay knows. It counts as absent.
+    Unexpected,
+}
+
+impl PeerBodyZstd {
+    pub(crate) fn read(headers: &axum::http::HeaderMap) -> Self {
+        let mut values = headers.get_all(PEER_BODY_ZSTD_HEADER).iter();
+        match (values.next(), values.next()) {
+            (None, _) => Self::Absent,
+            (Some(value), None) if value == PEER_BODY_ZSTD_V1 => Self::V1,
+            _ => Self::Unexpected,
+        }
+    }
+}
+
+fn set_body_zstd(headers: &mut axum::http::HeaderMap) {
+    headers.insert(
+        PEER_BODY_ZSTD_HEADER,
+        axum::http::HeaderValue::from_static(PEER_BODY_ZSTD_V1),
+    );
+}
+
 /// Owner response half for an incoming peer request.
 pub struct InboundPeerSend {
     send: PeerServerSend,
@@ -2869,6 +2915,23 @@ impl InboundPeerSend {
         response: Response<()>,
     ) -> Result<(), PeerRuntimeError> {
         send_server_response(&mut self.send, response, self.admission_context.as_ref()).await
+    }
+
+    /// Accept a forwarded HTTP stream, telling the ingress whether it uses
+    /// BODY_ZSTD records.
+    pub(crate) async fn accept_http_stream(
+        &mut self,
+        body_zstd: bool,
+    ) -> Result<(), PeerRuntimeError> {
+        let mut response = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/octet-stream")
+            .body(())
+            .map_err(|_| PeerRuntimeError::Closed)?;
+        if body_zstd {
+            set_body_zstd(response.headers_mut());
+        }
+        self.respond_with_headers(response).await
     }
 
     /// Send response headers exactly once.
@@ -3428,6 +3491,30 @@ mod tests {
         PeerRecordDecoder,
     };
     use tunnel_transport::DEFAULT_PEER_BODY_CHUNK_BYTES;
+
+    #[test]
+    fn the_body_zstd_header_counts_only_once_and_only_as_v1() {
+        use PeerBodyZstd::{Absent, Unexpected, V1};
+        for (values, expected) in [
+            (&[][..], Absent),
+            (&["v1"], V1),
+            (&["v2"], Unexpected),
+            (&["V1"], Unexpected),
+            (&["v1, v1"], Unexpected),
+            (&[""], Unexpected),
+            (&["v1", "v1"], Unexpected),
+            (&["v1", "v2"], Unexpected),
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            for value in values {
+                headers.append(PEER_BODY_ZSTD_HEADER, value.parse().unwrap());
+            }
+            assert_eq!(PeerBodyZstd::read(&headers), expected, "{values:?}");
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        set_body_zstd(&mut headers);
+        assert_eq!(PeerBodyZstd::read(&headers), V1);
+    }
 
     #[test]
     fn peer_reset_after_admission_deadline_is_attributed_to_membership_expiry() {

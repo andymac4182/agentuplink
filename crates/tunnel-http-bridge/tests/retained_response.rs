@@ -82,6 +82,7 @@ fn lost_ack_does_not_repeat_response_bytes_or_skip_a_queued_body() {
                         heads += 1;
                     }
                     ResponseEvent::Body(bytes) => decoded.extend_from_slice(bytes),
+                    ResponseEvent::BodyZstd(_) => panic!("compression is off"),
                     ResponseEvent::End => ends += 1,
                 }
             }
