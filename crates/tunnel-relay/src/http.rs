@@ -4667,10 +4667,11 @@ async fn peer_device_leaves(
 ) {
     let far = tokio::time::Instant::now() + Duration::from_secs(3_600);
     while let Ok(Some(record)) = recv.recv_message_until(far).await {
-        early.push_back(record);
         if early.len() == MOST_EARLY {
-            std::future::pending::<()>().await;
+            tracing::debug!(phase = "too_many_early_messages", route = "forwarded");
+            return;
         }
+        early.push_back(record);
     }
 }
 
@@ -5903,13 +5904,14 @@ async fn send_socket(socket: &mut WebSocket, message: Message) -> bool {
     send_socket_outcome(socket, message).await.is_sent()
 }
 
-/// How many messages of a device that is not admitted yet are read. None is
-/// due before its welcome, and one that sends more is read again after it.
+/// How many messages of a device that is not admitted yet are kept. None is
+/// due before its welcome, and no released exit sends one, so a device that
+/// sends more is taken to have left. Pings don't count.
 const MOST_EARLY: usize = 4;
 
-/// Wait until the device closes its socket. What it sends before it is
-/// admitted is kept in `early`. Nothing is read beyond [`MOST_EARLY`], and
-/// from then on it is not seen to leave.
+/// Wait until the device closes its socket, or sends more than [`MOST_EARLY`]
+/// messages. What it sends before it is admitted is kept in `early`. The
+/// socket is read all the time, so that its close is always seen.
 async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut VecDeque<Message>) {
     loop {
         match socket.next().await {
@@ -5921,10 +5923,11 @@ async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut VecDeque<M
             }
             Some(Ok(Message::Pong(_))) => {}
             Some(Ok(message)) => {
-                early.push_back(message);
                 if early.len() == MOST_EARLY {
-                    return std::future::pending().await;
+                    tracing::debug!(phase = "too_many_early_messages", route = "local");
+                    return;
                 }
+                early.push_back(message);
             }
         }
     }

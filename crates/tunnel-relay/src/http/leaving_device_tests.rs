@@ -168,7 +168,26 @@ async fn a_device_that_leaves_while_it_waits_is_not_admitted() {
 /// What it sent before it left does not hide that it did.
 #[tokio::test]
 async fn a_device_that_sends_early_and_leaves_is_not_admitted() {
-    leaves_and_returns(super::MOST_EARLY - 1).await;
+    leaves_and_returns(super::MOST_EARLY).await;
+}
+
+/// One message more than is kept ends the attempt, though the device stays.
+#[tokio::test]
+async fn a_device_that_sends_too_much_before_its_welcome_is_not_admitted() {
+    let mut stage = Stage::start().await;
+    stage.catalog.hold(DEVICES);
+    let mut socket = stage.hello("talks").await;
+    stage.catalog.until_held(1).await;
+    for _ in 0..=super::MOST_EARLY {
+        let text = Message::Text("early".into());
+        socket.send(text).await.expect("early text");
+    }
+    timeout(BUDGET, stage.ended.wait_for(|ended| *ended == 1))
+        .await
+        .expect("the relay ends the attempt, though Redis is silent")
+        .expect("stage");
+    stage.catalog.release(DEVICES);
+    returns(&stage).await;
 }
 
 async fn leaves_and_returns(early: usize) {
@@ -187,8 +206,11 @@ async fn leaves_and_returns(early: usize) {
         .expect("the relay sees that the device left, though Redis is silent")
         .expect("stage");
     stage.catalog.release(DEVICES);
+    returns(&stage).await;
+}
 
-    // It comes back and finds nothing in its way.
+/// It comes back and finds nothing in its way.
+async fn returns(stage: &Stage) {
     let mut back = None;
     for _ in 0..100 {
         let mut socket = stage.hello("returns").await;
