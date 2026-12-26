@@ -537,9 +537,11 @@ number](#the-device-change-number-m6-c900) was asked for more than 1.25 s
 ago; a catalog without that number holds no session with streams. A unary
 echo needs no permission for its answer, so a session with one is not held.
 
-A session whose data connection is just being replaced can't be held. It goes
-on, and each tick asks for its device again while its lease lasts, under the
-same rule for streams: without a change number, one with streams ends. No
+Some sessions can't be held just then, mostly because their data connection is
+being replaced. Such a session goes on, and each tick asks for its device
+again while its lease lasts, under the same rule for streams: without a change
+number, one with streams ends. One with a unary echo, in a recovery or in an
+owner change ends with the first check that gets no answer, as before. No
 scheduled rotation starts while Redis is silent. If Redis gives no answer
 about the ticket of one that had started, only that attempt ends, which the
 connector has not heard of, and the data connection in use stays. At 20,000

@@ -4361,6 +4361,7 @@ impl DeviceSession {
             && !self.rotation_is_due(now)
             && self.rotation_deferred_since.is_none()
             && self.rotation_unready_since.is_none()
+            && self.freeze_timing.is_idle()
     }
 
     fn rotation_is_due(&self, now: Instant) -> bool {
@@ -4394,7 +4395,6 @@ impl DeviceSession {
             && self.owner_fencing.is_settled()
             && !self.lease_maintenance.is_outcome_unknown()
             && self.pending.is_empty()
-            && self.freeze_timing.is_idle()
             && self.rotation.as_ref().is_none_or(|rotation| {
                 rotation.state.phase() == RotationPhase::Active
                     && rotation.attempt.is_none()
@@ -4405,17 +4405,15 @@ impl DeviceSession {
             })
     }
 
-    /// Whether a data connection is just being replaced by the next one, and
-    /// nothing else is out of the ordinary. Such a session can't be held, and
-    /// a check of it without an answer is asked again.
-    fn rotation_is_under_way(&self) -> bool {
+    /// Whether a check of this session may be asked again if it got no answer
+    /// and the session can't be held just then, mostly because its data
+    /// connection is being replaced. Not with a unary echo, which takes its
+    /// answer without a permission, nor in a recovery or an owner change.
+    fn may_be_checked_again(&self) -> bool {
         !self.closed
             && self.owner_fencing.is_settled()
             && self.pending.is_empty()
-            && self.rotation.as_ref().is_some_and(|rotation| {
-                rotation.recovery.is_none()
-                    && (rotation.attempt.is_some() || rotation.pending_ticket.is_some())
-            })
+            && (self.rotation.as_ref()).is_none_or(|rotation| rotation.recovery.is_none())
     }
 
     fn mark_freeze(&mut self, step: FreezeStep) {
@@ -22702,15 +22700,16 @@ impl RelayActor {
                     // with a still-authorized identity stays OWNER_FENCED.
                     close_reason = Some("AUTHORIZATION_REVOKED");
                 }
-                // Its rotation goes on, and the next tick asks again, as
-                // long as the lease lasts (M6-C906). Nothing new gets in
-                // without Redis, and the first answer ends a revoked one.
-                // As for a hold, streams need a relay that notices silence.
+                // It can't be held just now, mostly because of a rotation.
+                // It goes on, and the next tick asks again, as long as the
+                // lease lasts (M6-C906). Nothing new gets in without Redis,
+                // and the first answer ends a revoked one. As for a hold,
+                // streams need a relay that notices silence.
                 Some(Err(error))
                     if error.operation == MaintenanceAuthorityOperation::ResolveDevice
                         && error.category.is_silence()
                         && close_reason.is_none()
-                        && session.rotation_is_under_way()
+                        && session.may_be_checked_again()
                         && (session.streams.is_empty() || device_watch.notices_silence())
                         && session.last_lease_renewal.elapsed() < lease
                         && session.identity.expires_at > Utc::now() =>

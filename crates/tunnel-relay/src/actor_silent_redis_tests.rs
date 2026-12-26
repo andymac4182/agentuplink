@@ -313,6 +313,14 @@ async fn a_rotation_that_falls_due_waits_for_the_end_of_the_hold() {
 /// held.
 #[tokio::test]
 async fn a_session_in_the_middle_of_a_rotation_is_asked_again() {
+    // Any short-lived state that forbids the hold does the same.
+    let mut fixture = HttpFixture::new(0).await;
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    session.http_freeze_published = true;
+    fixture.check_is_unanswered().await;
+    assert!(fixture.held_until().is_none());
+    assert_eq!(fixture.actor.sessions.len(), 1);
+
     for (streams, number, left, stays) in [
         (0, true, SECOND, true),
         (0, false, SECOND, true),
@@ -353,17 +361,140 @@ async fn a_session_in_the_middle_of_a_rotation_is_asked_again() {
 }
 
 /// A rotation that waits for its turn, or for a relay that takes it, has not
-/// begun: the session is held like any other.
+/// begun, and one whose length is still being measured is over: the session
+/// is held like any other.
 #[tokio::test]
-async fn a_rotation_that_was_put_off_lets_its_session_be_held() {
-    for unready in [false, true] {
+async fn a_rotation_put_off_or_just_over_lets_its_session_be_held() {
+    use crate::actor::{
+        freeze_timing::{FreezeEvent, Step},
+        warm::ByteTotals,
+    };
+    for (unready, over) in [(false, false), (true, false), (false, true)] {
         let mut fixture = HttpFixture::new(0).await;
         let rotation = fixture.idle_rotation();
         let session = fixture.actor.session_mut(&fixture.key).unwrap();
         session.rotation = Some(rotation);
         session.rotation_deferred_since = Some(Instant::now());
         session.rotation_unready_since = unready.then(Instant::now);
+        if over {
+            session.rotation_deferred_since = None;
+            let quiesced = FreezeEvent::Quiesced {
+                generation: GENERATION,
+                first_new_stream: 1,
+                now_ms: 1,
+            };
+            session.freeze_timing.on_event(quiesced);
+            for step in [Step::Switched, Step::CompleteSent] {
+                let step = FreezeEvent::Step(step, ByteTotals::default());
+                session.freeze_timing.on_event(step);
+            }
+            assert!(!session.freeze_timing.is_idle());
+        }
         fixture.check_is_unanswered().await;
         assert!(fixture.held_until().is_some());
+    }
+}
+
+impl HttpFixture {
+    /// The exit asks for a permission; what the relay tells it.
+    async fn permission(&mut self, stream_id: u64) -> Vec<ControlMessage> {
+        let service = self.grant(Utc::now()).service_id.to_string();
+        let challenge = AuthorizationChallenge::new(
+            format!("ask-{stream_id}"),
+            self.key.session_id.clone(),
+            self.key.epoch,
+            stream_id,
+            format!("challenge-{stream_id}"),
+            format!("nonce-{stream_id}"),
+            service.clone(),
+            wire::permission_digest(&self.grant(Utc::now()), &service),
+            1,
+        );
+        self.actor
+            .inbound_control(
+                self.key.clone(),
+                ControlMessage::AuthorizationChallenge(challenge),
+            )
+            .await;
+        while let Ok(Some(command)) = tokio::time::timeout(SECOND / 5, self.actor.rx.recv()).await {
+            self.actor.handle(command).await;
+        }
+        self.drain_control()
+    }
+}
+
+/// Neither held nor confirmed, since its data connection is being replaced:
+/// the device gets no permission for a request let in just before, none for
+/// an open stream, and no ticket. The next answer ends its session, or the
+/// end of its lease does.
+#[tokio::test]
+async fn a_device_revoked_in_the_middle_of_a_rotation_gets_nothing_new() {
+    for revoked in [false, true] {
+        let mut fixture = HttpFixture::new(1).await;
+        fixture.redis_answered(SECOND * 2);
+        fixture.permit(1, Some(Instant::now() + SECOND * 60));
+        let mut rotation = fixture.idle_rotation();
+        rotation.attempt = Some(fixture.next_attempt());
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.rotation = Some(rotation);
+        let owner = session.owner.clone();
+        let spki_fingerprint = session.identity.spki_fingerprint.clone();
+        let (tenant_id, device_id) = (fixture.key.tenant_id, fixture.key.device_id);
+        let catalog = fixture.actor.catalog.clone();
+        if revoked {
+            let done = catalog.revoke_device(tenant_id, device_id, Utc::now());
+            done.await.unwrap();
+        }
+        fixture.check_is_unanswered().await;
+        assert!(fixture.held_until().is_none());
+        assert_eq!(fixture.actor.sessions.len(), 1);
+
+        let confirmed = |messages: &[ControlMessage]| {
+            let is = |it: &ControlMessage| matches!(it, ControlMessage::AuthorizationConfirmed(_));
+            messages.iter().any(is)
+        };
+        let Ok(crate::actor::HttpAdmission::Admitted(new)) = fixture.start_http(9).await else {
+            panic!("let in with a grant from before the gap");
+        };
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("the exit is asked to open it");
+        };
+        let opened = Opened::new(
+            "opened-9",
+            open.message_id,
+            fixture.key.session_id.clone(),
+            fixture.key.epoch,
+            new.base.stream_id,
+            new.base.operation_id.clone(),
+            open.initial_receive_window,
+            open.initial_send_window,
+        );
+        let (key, opened) = (fixture.key.clone(), ControlMessage::Opened(opened));
+        fixture.actor.inbound_control(key, opened).await;
+        for stream in [new.base.stream_id, 1] {
+            let told = fixture.permission(stream).await;
+            assert_eq!(confirmed(&told), !revoked, "stream {stream}: {told:?}");
+        }
+        let ticket = tunnel_catalog::AttachmentTicketIssueRequest {
+            tenant_id,
+            device_id,
+            spki_fingerprint,
+            owner,
+            generation: GENERATION + 1,
+            connection_id: "next".into(),
+            purpose: "rotation-candidate".into(),
+            binding_digest: "a".repeat(64),
+            expires_at: Utc::now() + Duration::seconds(5),
+        };
+        let ticket = catalog.issue_attachment_ticket(&ticket).await;
+        assert_eq!(ticket.is_err_and(|error| !error.is_no_answer()), revoked);
+
+        if revoked {
+            let lease = fixture.actor.options.owner_lease;
+            let session = fixture.actor.session_mut(&fixture.key).unwrap();
+            session.last_lease_renewal = ago(lease);
+            fixture.actor.tick().await;
+            assert!(fixture.actor.sessions.is_empty());
+        }
     }
 }

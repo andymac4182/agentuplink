@@ -937,6 +937,10 @@ async fn maintenance_outcome_counters_require_a_live_exact_session() {
         elapsed_ms: 1,
         unknown_cause: None,
     };
+    // With time left on its lease it would be asked again.
+    let lease = actor.options.owner_lease;
+    let session = actor.sessions.get_mut(&key.scope()).unwrap();
+    session.last_lease_renewal = Instant::now().checked_sub(lease).unwrap();
     let unknown = MaintenanceAuthorityFailure {
         operation: MaintenanceAuthorityOperation::RenewOwner,
         category: MaintenanceAuthorityCategory::OutcomeUnknown,
