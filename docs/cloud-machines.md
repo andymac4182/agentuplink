@@ -11,8 +11,8 @@ The manager holds the provider keys, so the program that faces the internet has
 none.
 
 **This is the first step of several.** It works with containers of the Docker on
-one computer. The relay does not pass requests to it yet, a machine does not join
-a tenant by itself yet, and no app shows it. See [what is missing](#what-is-missing).
+one computer, and T3 Code runs in them. The relay does not pass requests to it yet, a
+person has to say yes to each machine that joins, and no app shows it. See [what is missing](#what-is-missing).
 
 ## Try it
 
@@ -47,6 +47,25 @@ MACHINES_REDIS_URL=redis://127.0.0.1:6379 MACHINES_DOCKER=1 \
 | `MACHINES_VAULT_KEY_FILE` | Seals the customers' provider keys. Without it they are lost |
 | `MACHINES_REDIS_URL` | The relay's own Redis will do |
 | `MACHINES_DOCKER` | `1` offers this computer's Docker as a provider. For tests only: a container shares this computer's kernel |
+
+### With T3 Code in it
+
+[`machine/Dockerfile`](../packages/machine-manager/machine/Dockerfile) makes an image with
+T3 Code and the connector. Its build folder needs a Linux build of T3 Code from
+[our fork](https://github.com/andymac4182/t3code), because a released T3 Code refuses this
+server, and the `tunnel-exit-node` of this repository:
+
+```sh
+cp packages/machine-manager/machine/{Dockerfile,start.mjs} target/debug/tunnel-exit-node "$BUILD"
+docker build -t agentuplink-t3-machine "$BUILD"      # which also has t3/, unpacked
+TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379 \
+  node scripts/t3-connect/machine.mjs agentuplink-t3-machine
+```
+
+That starts a relay and the manager, has the manager start a machine, lets T3 Code link
+itself, reaches it through its tunnel, pauses and resumes it, and checks that it is not
+deleted with work on it. The check plays the person who says yes to the link, because
+there is no one-time pass yet.
 
 ## The calls
 
@@ -169,7 +188,7 @@ with three. So an app has to read the list and connect only to what someone open
 
 - The relay passing requests on, and an admin role in a tenant
 - A one-time pass, so that a machine joins by itself
-- A machine image with T3 Code and the connector
+- A published machine image. Its parts are here, and T3 Code's Linux build is private
 - The list and its buttons in the apps, connecting only to opened machines
 - Saving unpushed work before a pause
 - Drivers for Daytona, E2B and Vercel

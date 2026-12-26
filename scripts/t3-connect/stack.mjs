@@ -146,6 +146,18 @@ export class Server {
     return this.#signedIn(answer);
   }
 
+  /** Open the address that a machine shows, as its person, and say yes. */
+  async approve(address, authenticator = this.authenticator) {
+    const browser = this.browser();
+    const page = await browser.visit(address);
+    const first = await browser.submit(page, {
+      user_code: page.body.match(/value="([A-Z]{4}-[A-Z]{4})"/)[1],
+    });
+    const question = await this.asPerson(browser, first, authenticator);
+    const answer = await browser.submit(question, { answer: "yes" });
+    assert.match(answer.body, /The machine is signed in/);
+  }
+
   #signedIn({ body }) {
     const { access_token: session, refresh_token: refresh } = JSON.parse(body);
     if (!session) throw new Error("the server gave no access token");
