@@ -852,9 +852,9 @@ tested; the Redis durability settings the design needs are in
 When `serve`, `activate-first-incarnation`, `provision-catalog`,
 `recovery-observe` or `recover` cannot open Redis, the error names where and
 how it failed, in fixed words only (M6-C72): `Redis catalog connection failed;
-stage=STAGE [lane=N/6] class=CLASS`. It never prints the URL, a host name, a
-password or text from Redis. The relay opens one connection and then six lane
-connections; `lane=` appears only when a lane failed, so `lane=3/6` means the
+stage=STAGE [lane=N/10] class=CLASS`. It never prints the URL, a host name, a
+password or text from Redis. The relay opens one connection and then ten lane
+connections; `lane=` appears only when a lane failed, so `lane=3/10` means the
 first connection and two lanes worked. `stage` is one of `tls_setup`,
 `connection_establishment` (DNS, TCP, TLS handshake and `AUTH`), `ping`,
 `primary_identity` (`INFO server`), `authority_profile` or
