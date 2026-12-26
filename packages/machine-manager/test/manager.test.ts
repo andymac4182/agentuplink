@@ -504,7 +504,10 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     const { id } = await w.running(ann);
     let looks = 0;
     let answer = '';
-    w.provider.answers = async () => {
+    w.provider.answers = async ([, first]) => {
+      if (first !== '--input-type=module') {
+        return { exitCode: 127, output: '' };
+      }
       looks += 1;
       if (looks === 1) {
         answer = (await w.manager.extend(ann, id)).state;
