@@ -41,7 +41,7 @@ const WHOLE: u32 = 1_024;
 const PART: u32 = 16;
 /// One call in this many stays although no more have been seen to fit. Else
 /// an exit whose calls all leave in time would never show that more do.
-const TRY_ONE_MORE: usize = 16;
+const TRY_ONE_MORE: usize = 32;
 /// Never fewer entries than this before a walk over all of them.
 const SWEEP: usize = 256;
 
@@ -105,6 +105,8 @@ pub(crate) struct ExitLoad {
     /// other, as far as their times have shown, in parts of a call. 0 before
     /// one that began beside another has shown anything.
     fits: AtomicU32,
+    /// The last call at more than `fits` waited for no other.
+    fitted: AtomicBool,
     /// The share of calls that failed lately, of [`WHOLE`].
     failing: AtomicU32,
     /// The calls of others there, as the owner said, and when.
@@ -166,6 +168,7 @@ impl ExitLoad {
             quickest: AtomicU32::new(0),
             alone: AtomicU32::new(0),
             fits: AtomicU32::new(0),
+            fitted: AtomicBool::new(false),
             failing: AtomicU32::new(0),
             others: AtomicU32::new(0),
             others_open: AtomicU32::new(0),
@@ -209,19 +212,21 @@ impl ExitLoad {
         self.quickest.store(0, Relaxed);
         self.alone.store(0, Relaxed);
         self.fits.store(0, Relaxed);
+        self.fitted.store(false, Relaxed);
         self.failing.store(0, Relaxed);
     }
 
     /// Learn from a call that began as the `depth`th how many fit side by
-    /// side. One that took no longer than a lone one shows that so many do.
-    /// One that did take longer may have waited, or be a long one: only
-    /// several of them bring the number down.
+    /// side. One that took no longer than a lone one shows that so many do,
+    /// unless it came just before another ended: it takes two in a row. One
+    /// that did take longer may have waited, or be a long one, so that
+    /// several are needed to bring the number down.
     fn learn(&self, depth: u32, took: u32) {
         let _ = self.alone.try_update(Relaxed, Relaxed, |old| {
-            // Without lone calls, the quick ones are the nearest to them.
+            // One beside others that is much quicker: the service is now.
             match old {
                 0 => Some(took),
-                old if depth <= 1 || took < old => Some(old - old / 10 + took / 10),
+                old if depth <= 1 || took < old - old / 4 => Some(old - old / 10 + took / 10),
                 _ => None,
             }
         });
@@ -230,15 +235,24 @@ impl ExitLoad {
         }
         let usual = self.alone.load(Relaxed);
         let depth = depth.saturating_mul(PART);
-        if took <= usual.saturating_add(usual / 2) {
-            self.fits.fetch_max(depth, Relaxed);
+        let less = depth - PART;
+        let fits = self.fits.load(Relaxed);
+        let quick = took <= usual.saturating_add(usual / 4);
+        if quick && depth <= fits {
             return;
         }
-        let less = depth - PART;
-        let _ = self.fits.try_update(Relaxed, Relaxed, |fits| match fits {
-            0 => Some(less),
-            fits => (fits > less).then(|| fits - (fits - less).div_ceil(4)),
-        });
+        let again = self.fitted.swap(quick && fits > 0, Relaxed);
+        let now = match (fits, quick) {
+            (0, false) => less,
+            (0, true) => depth,
+            (_, true) if again => {
+                self.fitted.store(false, Relaxed);
+                depth
+            }
+            (_, false) if fits > less => fits - (fits - less).div_ceil(4),
+            _ => return,
+        };
+        self.fits.store(now, Relaxed);
     }
 
     /// How long without any answer makes the exit look dead: four times what

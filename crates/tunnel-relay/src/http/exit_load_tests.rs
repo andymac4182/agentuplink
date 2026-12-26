@@ -153,8 +153,8 @@ async fn many_calls_that_do_not_wait_for_each_other_are_no_overload() {
         advance(MS).await;
     }
     // Until enough of them have shown how many fit.
-    let late = left.iter().filter(|&&now| now >= 1_000).count();
-    assert!(late < 200, "{late} of {} after a second", left.len());
+    let late = left.iter().filter(|&&now| now >= 2_000).count();
+    assert!(late < 150, "{late} of {} after two seconds", left.len());
     // Now each takes twice as long, and more and more calls leave.
     let mut leave = 0;
     for _ in 0..400 {
@@ -602,7 +602,7 @@ async fn one_call_is_enough_to_leave_an_exit_where_the_next_is_known_to_wait() {
     assert_eq!(relay.mostly(), HERE);
 }
 
-/// One long call beside another says little, and two short ones correct it.
+/// One long call beside another says little, and a few short ones correct it.
 #[tokio::test(start_paused = true)]
 async fn a_long_call_is_not_taken_for_a_queue_for_long() {
     let mut relay = Relay::new(64, &[HERE, THERE]);
@@ -612,10 +612,138 @@ async fn a_long_call_is_not_taken_for_a_queue_for_long() {
     let two = relay.many(HERE, 2);
     advance(90 * MS).await;
     two.iter().for_each(|call| call.answered(false));
+    for _ in 0..3 {
+        let two = relay.many(HERE, 2);
+        advance(20 * MS).await;
+        two.iter().for_each(|call| call.answered(false));
+    }
     relay.told(THERE, 0);
-    let two = relay.many(HERE, 2);
-    advance(20 * MS).await;
-    two.iter().for_each(|call| call.answered(false));
     let _held = relay.to(HERE);
     assert_eq!(relay.mostly(), HERE);
+}
+
+/// The service of an exit here, which works on so many calls at once.
+struct Served {
+    service: Uuid,
+    width: usize,
+    takes: Duration,
+    waiting: std::collections::VecDeque<Arc<CallWatch>>,
+    working: Vec<(Instant, Arc<CallWatch>)>,
+}
+
+impl Served {
+    fn new(service: u128, width: usize, takes: Duration) -> Self {
+        Self {
+            service: Uuid::from_u128(service),
+            width,
+            takes,
+            waiting: std::collections::VecDeque::new(),
+            working: Vec::new(),
+        }
+    }
+
+    /// One millisecond of work.
+    fn work(&mut self) {
+        let now = Instant::now();
+        self.working.retain(|(ends, call)| {
+            let goes_on = *ends > now;
+            if !goes_on {
+                call.answered(false);
+            }
+            goes_on
+        });
+        while self.working.len() < self.width {
+            let Some(call) = self.waiting.pop_front() else {
+                break;
+            };
+            self.working.push((now + self.takes, call));
+        }
+    }
+
+    /// A call every `every` for so long, at the exit here or at the other,
+    /// which has nothing else to do. Says how many left, of how many.
+    async fn offered(&mut self, relay: &mut Relay, every: Duration, long: Duration) -> [u32; 2] {
+        let behind = |exit| Behind {
+            service: self.service,
+            ..behind(exit)
+        };
+        let (here, there) = (behind(HERE), behind(THERE));
+        let ends = Instant::now() + long;
+        let mut next = Instant::now();
+        let mut elsewhere: Vec<(Instant, Arc<CallWatch>)> = Vec::new();
+        let [mut left, mut all] = [0, 0];
+        while Instant::now() < ends {
+            self.work();
+            let now = Instant::now();
+            elsewhere.retain(|(ends, call)| {
+                if *ends <= now {
+                    call.hear(call.tell());
+                    call.answered(false);
+                }
+                *ends > now
+            });
+            if now >= next {
+                next += every;
+                let members = relay.members.clone();
+                let order = relay.loads.order(TENANT, self.service, &members);
+                all += 1;
+                if order[0].0 == HERE {
+                    self.waiting.push_back(relay.loads.begin_any(here));
+                } else {
+                    left += 1;
+                    let call = relay.loads.begin_any(there);
+                    elsewhere.push((now + self.takes, call));
+                }
+            }
+            advance(MS).await;
+        }
+        [left, all]
+    }
+}
+
+/// An exit's service is slow for a while: calls wait for each other, and some
+/// leave. Then it works on as many as before, and they stay again.
+#[tokio::test(start_paused = true)]
+async fn what_was_learned_while_an_exit_was_slow_fades_when_it_recovers() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let mut served = Served::new(98, 8, 20 * MS);
+    let every = 7 * MS;
+    let [left, all] = served.offered(&mut relay, every, 3_000 * MS).await;
+    assert!(left * 20 < all, "{left} of {all} left a healthy exit");
+    served.width = 1;
+    let [left, all] = served.offered(&mut relay, every, 3_000 * MS).await;
+    assert!(left * 2 > all, "{left} of {all} left a slow one");
+    served.width = 8;
+    let [left, all] = served.offered(&mut relay, every, 4_000 * MS).await;
+    assert!(left * 3 < all, "{left} of {all} left while it recovered");
+    let [left, all] = served.offered(&mut relay, every, 3_000 * MS).await;
+    assert!(
+        left * 20 < all,
+        "{left} of {all} left once it had recovered"
+    );
+}
+
+/// Two services of one exit: one works on a call at a time, the other on many.
+#[tokio::test(start_paused = true)]
+async fn a_service_with_a_queue_moves_only_its_own_calls() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let mut single = Served::new(97, 1, 20 * MS);
+    let mut many = Served::new(98, 16, 20 * MS);
+    let every = 7 * MS;
+    let [mut alone, mut beside] = [[0, 0], [0, 0]];
+    for round in 0..400 {
+        // Ten milliseconds of each in turn, while the other's calls go on.
+        let one = single.offered(&mut relay, every, 5 * MS).await;
+        many.work();
+        let other = many.offered(&mut relay, every, 5 * MS).await;
+        single.work();
+        if round > 100 {
+            for (sum, more) in [(&mut alone, one), (&mut beside, other)] {
+                sum[0] += more[0];
+                sum[1] += more[1];
+            }
+        }
+    }
+    assert!(alone[0] * 3 > alone[1], "{alone:?} of the one with a queue");
+    assert!(beside[0] * 20 < beside[1], "{beside:?} of the other");
 }

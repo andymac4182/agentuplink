@@ -39,6 +39,7 @@ A case is name=value pairs with commas between them:
   other=50                    the same for the exits' other service, which every
                               second call is to, with --services 2
   places=0 or places=8:8:8    how many calls it works on at once, 0 for any
+  other_places=0              the same for the exits' other service, else as places
   fault=-:error:closes:silent how it fails
   patience=20                 seconds that a caller waits for an answer
   sockets=0                   WebSockets to the group beside the calls
@@ -457,9 +458,10 @@ impl Case<'_> {
             .enumerate()
         {
             let ms: f64 = ms.parse().map_err(|_| bad("other"))?;
+            let places = self.get("other_places", &places[n]);
             origin.behave(Manner {
                 micros: (ms * 1_000.0) as u64,
-                width: places[n].parse().map_err(|_| bad("places"))?,
+                width: places.parse().map_err(|_| bad("other_places"))?,
                 fault: Fault::None,
             });
         }
@@ -585,6 +587,15 @@ impl Case<'_> {
             }
         }
         let mut result = self.summary(&calls, seconds, &before, &after);
+        // Shows a moment in which everything stood still.
+        let mut slowest = vec![0; seconds as usize * 4];
+        for call in &calls {
+            let part = call.offered.duration_since(measured).as_millis() / 250;
+            if let Some(slowest) = slowest.get_mut(part as usize) {
+                *slowest = call.micros.div_ceil(1_000).max(*slowest);
+            }
+        }
+        result["slowest_ms_each_quarter_second"] = json!(slowest);
         if let Some(renewals) = renewals {
             let (delays, failed) = renewals.await.map_err(|error| error.to_string())??;
             result["renewals"] =
@@ -643,6 +654,18 @@ impl Case<'_> {
             let of = |usage: &Usage| usage.commands.get(name).map_or(0, part);
             (of(after) - of(before)) as f64 / units
         };
+        // Each kind of command: how many, and Redis's microseconds for them.
+        let commands: BTreeMap<_, _> = after
+            .commands
+            .keys()
+            .map(|name| {
+                (
+                    name,
+                    [more(name, |it| it.0), more(name, |it| it.1)].map(round),
+                )
+            })
+            .filter(|(_, [count, _])| *count > 0.0)
+            .collect();
         let scripts = more("evalsha", |it| it.0) + more("eval", |it| it.0);
         let script_us = more("evalsha", |it| it.1) + more("eval", |it| it.1);
         json!({
@@ -663,7 +686,7 @@ impl Case<'_> {
             "relay_us_each_call": relay_us,
             "relays_us": round(relay_us.iter().sum::<f64>()),
             "redis_us": round((after.redis - before.redis) * 1e6 / units),
-            "scripts": round(scripts), "script_us": round(script_us),
+            "commands": commands, "scripts": round(scripts), "script_us": round(script_us),
         })
     }
 }
