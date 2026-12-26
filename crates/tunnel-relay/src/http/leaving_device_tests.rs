@@ -195,7 +195,7 @@ async fn a_device_that_leaves_while_it_waits_is_not_admitted() {
         1,
         "only the device that stayed claimed"
     );
-    stage.handle.shutdown().await;
+    let _ = stage.handle.shutdown().await;
 }
 
 #[tokio::test]
@@ -227,5 +227,5 @@ async fn what_a_device_sends_before_it_is_admitted_is_kept() {
         .await
         .expect("the early message is read after the WELCOME")
         .expect("stage");
-    stage.handle.shutdown().await;
+    let _ = stage.handle.shutdown().await;
 }

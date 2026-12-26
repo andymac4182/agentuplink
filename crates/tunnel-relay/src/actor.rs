@@ -2779,8 +2779,9 @@ impl TerminalCleanupDispatcher {
 /// nonblocking actor enqueue.
 pub(crate) struct TerminalCleanupGuard {
     dispatcher: TerminalCleanupDispatcher,
-    /// Kept until the guard is dropped, so that what is live or queued never
-    /// exceeds the queue.
+    /// Kept until the guard is disarmed or dropped, so that what is live or
+    /// queued never exceeds the queue.  A handler that has still to finish its
+    /// answer after that has no event to send and holds no place.
     place: Option<CleanupPlace>,
     cleanup: Option<TerminalCleanup>,
     /// Membership admission edge of a forwarded echo stream.  When the
@@ -2794,6 +2795,7 @@ pub(crate) struct TerminalCleanupGuard {
 impl TerminalCleanupGuard {
     pub(crate) fn disarm(&mut self) {
         self.cleanup = None;
+        self.place = None;
     }
 }
 
@@ -7455,8 +7457,9 @@ impl RelayActor {
 
     async fn run(mut self) {
         // How many other events go before the next batch of cleanups.  After a
-        // full batch it is as many: ended sockets come first, and still cannot
-        // keep a command waiting for more than one batch.
+        // full batch it is as many: ended sockets come first, and still at most
+        // one batch goes before a command, and one more for every 64 commands
+        // that were there before it.
         let mut others = 0_usize;
         loop {
             others = others.saturating_sub(1);
