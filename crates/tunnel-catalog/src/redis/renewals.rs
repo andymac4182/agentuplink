@@ -2,15 +2,14 @@
 //!
 //! The relay's maintenance window is 64 sessions. Sending each renewal as a
 //! separate write can exhaust an AOF-always server's sync budget while its
-//! CPU is mostly idle. Each group shares a Redis round trip. Every row still
-//! runs the single-owner script with its own exact token and expiry.
+//! CPU is mostly idle. Each group shares a Redis round trip, and one check of
+//! what all owners of this process have in common: the incarnation, the Redis
+//! run and the node's fence. Every row still has its own exact token and expiry.
 
-use super::{
-    AuthorityLane, REDIS_OPERATION_TIMEOUT, SCRIPT_RENEW_OWNER, bound_run_id, lane, redis_timeout,
-};
+use super::{AuthorityLane, REDIS_OPERATION_TIMEOUT, bound_run_id, lane, redis_timeout};
 use crate::{CatalogError, UnknownWriteCause};
 use std::sync::{
-    Arc, LazyLock,
+    Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use tokio::{
@@ -21,32 +20,70 @@ use tokio::{
 const ROWS: usize = 32;
 const OUTSTANDING: usize = 128;
 const GATHER: Duration = Duration::from_millis(1);
-type Keys = [String; 5];
-type Arguments = [String; 7];
+/// The owner record and the device.
+type Keys = [String; 2];
+/// The owner epoch, the session and when the new lease ends.
+type Arguments = [String; 3];
 type Answer = Result<bool, CatalogError>;
 
-// An error in one row must not hide the answers for other owners. A Lua
-// error does not roll back earlier writes, including writes in that row.
-// Do not return raw Redis error strings or infer a successful renewal.
-static GROUP: LazyLock<String> = LazyLock::new(|| {
-    [
-        "local function renew(KEYS, ARGV)\n",
-        SCRIPT_RENEW_OWNER,
-        r#"
+/// Who holds the leases, and what has to be true of Redis for all of them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Holder {
+    /// The incarnation, the Redis run and the node's fence.
+    pub(super) keys: [String; 3],
+    /// The incarnation, the Redis run, the node and its boot.
+    pub(super) args: [String; 4],
+}
+
+/// KEYS and ARGV begin with the [`Holder`]'s; two keys and three arguments
+/// follow for each owner. The answer has one number for each owner, see
+/// [`decode`].
+///
+/// An error in one row must not hide the answers for other owners. A Lua
+/// error does not roll back earlier writes, including writes in that row.
+/// Do not return raw Redis error strings or infer a successful renewal.
+const SCRIPT: &str = r#"
+local OK, STALE, FENCED, UNKNOWN = 1, 0, 2, 3
+local function all(code)
+  local replies = {}
+  for i = 4, #KEYS, 2 do replies[#replies+1] = code end
+  return replies
+end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return all(STALE) end
+if redis.call('GET', KEYS[2]) ~= ARGV[2] then return all(STALE) end
+-- Task row M6-C40: a fenced boot cannot extend a lease.
+local fence = redis.call('GET', KEYS[3])
+if fence and fence ~= ARGV[4] then return all(FENCED) end
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
+local function renew(owner, device, epoch, session, until_us)
+  if redis.call('HGET', device, 'active') ~= '1' then return STALE end
+  local held = redis.call('HMGET', owner, 'lease_expires_at_us', 'owner_epoch',
+    'deployment_incarnation', 'node_id', 'boot_id', 'session_id')
+  local lease = tonumber(until_us)
+  local current_expiry = tonumber(held[1] or '')
+  if not lease or not current_expiry or lease <= now or current_expiry <= now then return STALE end
+  if held[2] ~= epoch or held[3] ~= ARGV[1] or held[4] ~= ARGV[3]
+     or held[5] ~= ARGV[4] or held[6] ~= session then return STALE end
+  redis.call('HSET', owner, 'lease_expires_at_us', until_us)
+  redis.call('PEXPIREAT', owner, math.floor(lease / 1000))
+  -- Task row M6-C63: every successful renewal of a live owner advances the
+  -- device's last-seen time, so it is refreshed at the renewal rate while the
+  -- device is connected and never by a stale or fenced owner.
+  redis.call('HSET', device, 'last_seen_at_us', string.format('%.0f', now))
+  return OK
 end
 local replies = {}
-for i = 1, #KEYS, 5 do
-  local a = #replies * 7 + 1
-  local ok, reply = pcall(renew, {unpack(KEYS, i, i+4)}, {unpack(ARGV, a, a+6)})
-  replies[#replies+1] = ok and reply or {'unknown'}
+for i = 4, #KEYS, 2 do
+  local a = 5 + (i - 4) / 2 * 3
+  local ok, reply = pcall(renew, KEYS[i], KEYS[i+1], ARGV[a], ARGV[a+1], ARGV[a+2])
+  replies[#replies+1] = ok and reply or UNKNOWN
 end
 return replies
-"#,
-    ]
-    .concat()
-});
+"#;
 
 struct Request {
+    holder: Holder,
     keys: Keys,
     args: Arguments,
     deadline: Instant,
@@ -71,7 +108,9 @@ impl Renewals {
                 // A stalled reply cannot serialize the next group behind
                 // it. Each task holds at least one of the bounded permits.
                 tokio::spawn(async move {
-                    dispatch(&lanes[index], group).await;
+                    for group in by_holder(group) {
+                        dispatch(&lanes[index], group).await;
+                    }
                 });
             }
         });
@@ -81,8 +120,9 @@ impl Renewals {
         }
     }
 
-    pub(super) async fn renew(&self, keys: Keys, args: Arguments) -> Answer {
+    pub(super) async fn renew(&self, holder: Holder, keys: Keys, args: Arguments) -> Answer {
         // Validate separately so an invalid caller cannot reject a sibling.
+        lane::reject_reserved_script_args(&holder.args, bound_run_id())?;
         lane::reject_reserved_script_args(&args, bound_run_id())?;
         let deadline = Instant::now() + REDIS_OPERATION_TIMEOUT;
         let permit = timeout_at(deadline, Arc::clone(&self.slots).acquire_owned())
@@ -92,6 +132,7 @@ impl Renewals {
         let (reply, result) = oneshot::channel();
         self.requests
             .try_send(Request {
+                holder,
                 keys,
                 args,
                 deadline,
@@ -119,6 +160,21 @@ async fn gather(incoming: &mut mpsc::Receiver<Request>) -> Option<Vec<Request>> 
     Some(group)
 }
 
+/// One group for each holder: nearly always one, since a relay is one holder.
+fn by_holder(requests: Vec<Request>) -> Vec<Vec<Request>> {
+    let mut groups: Vec<Vec<Request>> = Vec::with_capacity(1);
+    for request in requests {
+        match groups
+            .iter_mut()
+            .find(|group| group[0].holder == request.holder)
+        {
+            Some(group) => group.push(request),
+            None => groups.push(vec![request]),
+        }
+    }
+    groups
+}
+
 fn unconfirmed() -> CatalogError {
     CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply)
 }
@@ -126,23 +182,17 @@ fn unconfirmed() -> CatalogError {
 // Reject a missing or extra row for the whole group. Otherwise decode each
 // row independently, so a refusal never applies to the following session.
 fn decode(row: &redis::Value) -> Answer {
-    let redis::Value::Array(values) = row else {
-        return Err(unconfirmed());
-    };
-    let [redis::Value::BulkString(code)] = values.as_slice() else {
-        return Err(unconfirmed());
-    };
-    match code.as_slice() {
-        b"ok" => Ok(true),
-        b"fenced" => Err(CatalogError::Conflict(crate::NODE_FENCED)),
-        b"stale" | b"incarnation" | b"authority" => Ok(false),
+    match row {
+        redis::Value::Int(1) => Ok(true),
+        // Not this owner's any more, or not this authority's.
+        redis::Value::Int(0) => Ok(false),
+        redis::Value::Int(2) => Err(CatalogError::Conflict(crate::NODE_FENCED)),
         _ => Err(unconfirmed()),
     }
 }
 
 fn answer(result: &Result<redis::Value, CatalogError>, expected: usize, index: usize) -> Answer {
     match result {
-        Ok(single) if expected == 1 => decode(single),
         Ok(redis::Value::Array(rows)) if rows.len() == expected => decode(&rows[index]),
         Ok(_) => Err(unconfirmed()),
         Err(error) => Err(error.clone()),
@@ -150,8 +200,13 @@ fn answer(result: &Result<redis::Value, CatalogError>, expected: usize, index: u
 }
 
 async fn dispatch(lane: &AuthorityLane, group: Vec<Request>) {
-    let mut keys = Vec::with_capacity(group.len() * 5);
-    let mut args = Vec::with_capacity(group.len() * 7);
+    let Some(holder) = group.first().map(|request| request.holder.clone()) else {
+        return;
+    };
+    let mut keys = Vec::with_capacity(3 + group.len() * 2);
+    keys.extend(holder.keys);
+    let mut args = Vec::with_capacity(4 + group.len() * 3);
+    args.extend(holder.args);
     let mut pending = Vec::with_capacity(group.len());
     let mut deadline = Instant::now() + REDIS_OPERATION_TIMEOUT;
     for request in group {
@@ -173,13 +228,8 @@ async fn dispatch(lane: &AuthorityLane, group: Vec<Request>) {
         return;
     }
     let expected = pending.len();
-    let script = if expected == 1 {
-        SCRIPT_RENEW_OWNER
-    } else {
-        &GROUP
-    };
     let result = lane
-        .query_eval_before(deadline, script, &keys, &args, true)
+        .query_eval_before(deadline, SCRIPT, &keys, &args, true)
         .await;
     for (index, (reply, _permit)) in pending.into_iter().enumerate() {
         let _ = reply.send(answer(&result, expected, index));
@@ -191,9 +241,7 @@ mod tests {
     use super::*;
     use redis::Value;
 
-    fn row(code: &str) -> Value {
-        Value::Array(vec![Value::BulkString(code.as_bytes().to_vec())])
-    }
+    const OK: Value = Value::Int(1);
 
     fn uncertain(answer: Answer) -> bool {
         matches!(
@@ -207,36 +255,36 @@ mod tests {
     #[test]
     fn outcomes_keep_their_index_and_bad_rows_never_look_successful() {
         let result = Ok(Value::Array(vec![
-            row("ok"),
-            row("stale"),
-            row("fenced"),
-            row("authority"),
-            row("incarnation"),
-            row("unknown"),
+            OK,
+            Value::Int(0),
+            Value::Int(2),
+            Value::Int(3),
             Value::Nil,
-            row("unexpected"),
-            row("ok"),
+            Value::Int(4),
+            Value::Array(vec![OK]),
+            Value::BulkString(b"1".to_vec()),
+            OK,
         ]));
         for i in [0, 8] {
             assert!(matches!(answer(&result, 9, i), Ok(true)));
         }
-        for i in [1, 3, 4] {
-            assert!(matches!(answer(&result, 9, i), Ok(false)));
-        }
+        assert!(matches!(answer(&result, 9, 1), Ok(false)));
         assert!(answer(&result, 9, 2).unwrap_err().is_node_fenced());
-        for i in 5..8 {
+        for i in 3..8 {
             assert!(uncertain(answer(&result, 9, i)));
         }
-        assert!(uncertain(answer(&Ok(Value::Array(vec![row("ok")])), 1, 0)));
-        assert!(matches!(answer(&Ok(row("ok")), 1, 0), Ok(true)));
+        // One that isn't in an array is no answer to a group.
+        assert!(uncertain(answer(&Ok(OK), 1, 0)));
+        let one = Ok(Value::Array(vec![OK]));
+        assert!(matches!(answer(&one, 1, 0), Ok(true)));
     }
 
     #[test]
     fn incomplete_or_extended_batches_cannot_confirm_any_owner() {
         for result in [
             Ok(Value::Nil),
-            Ok(Value::Array(vec![row("ok")])),
-            Ok(Value::Array(vec![row("ok"), row("ok"), row("ok")])),
+            Ok(Value::Array(vec![OK])),
+            Ok(Value::Array(vec![OK, OK, OK])),
         ] {
             for i in 0..2 {
                 assert!(uncertain(answer(&result, 2, i)));
@@ -267,6 +315,7 @@ mod tests {
             let (reply, wait) = oneshot::channel();
             waiters.push(wait);
             tx.try_send(Request {
+                holder: Holder::default(),
                 keys: Default::default(),
                 args: Default::default(),
                 deadline: Instant::now() + REDIS_OPERATION_TIMEOUT,

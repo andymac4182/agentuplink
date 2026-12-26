@@ -55,6 +55,7 @@ async fn link(store: &Records, user: &str, host: &Host) -> LinkOutcome {
             },
             endpoint: &endpoint,
             endpoint_key: Some(host.endpoint_key),
+            machine: None,
             credential: Credential(format!("credential of {user}")),
             now: now(),
         })
@@ -262,11 +263,59 @@ async fn activity_is_replaced_removed_and_never_replayed() {
     assert!(publish(Some(&state), "one").await.unwrap());
     assert!(!publish(None, "one").await.unwrap());
     assert_eq!(
-        store.activity(identity).await.unwrap(),
+        store.activity([identity]).await.unwrap(),
         std::slice::from_ref(&state)
     );
     assert!(publish(None, "two").await.unwrap());
-    assert!(store.activity(identity).await.unwrap().is_empty());
+    assert!(store.activity([identity]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn records_that_are_read_together_are_all_there_or_an_error() {
+    let store = store().await;
+    let at = now();
+    let environments: Vec<_> = (0..3).map(|n| format!("env-{n}")).collect();
+    let identities = || {
+        environments.iter().map(|id| EnvironmentIdentity {
+            environment_id: id,
+            public_key: "key",
+        })
+    };
+    assert!(store.activity(identities()).await.unwrap().is_empty());
+    assert!(store.activity([]).await.unwrap().is_empty());
+    // The one in the middle shows nothing.
+    for (n, identity) in identities().enumerate().filter(|(n, _)| *n != 1) {
+        let state: AgentActivityState = serde_json::from_value(json!({
+            "environmentId": environments[n], "threadId": "t", "projectTitle": "p",
+            "threadTitle": "t", "phase": "running", "headline": "h", "modelTitle": "m",
+            "updatedAt": "2026-12-24T00:00:00.000Z", "deepLink": "/t"
+        }))
+        .unwrap();
+        let (jti, expires) = (format!("jti-{n}"), at.timestamp() + 60);
+        let published = store.publish_activity(identity, "t", Some(&state), &jti, expires, at);
+        assert!(published.await.unwrap());
+    }
+    let shown = store.activity(identities()).await.unwrap();
+    let shown: Vec<_> = shown.iter().map(|it| it.environment_id.as_str()).collect();
+    assert_eq!(shown, ["env-0", "env-2"]);
+
+    // More addresses than one round trip asks for, and most have no mailbox.
+    for (n, address) in ["address-0", "address-150"].iter().enumerate() {
+        let id = format!("r{n}");
+        let new = request(&id, address, "net", if n == 0 { "k0" } else { "k1" });
+        assert!(create(&store, new, at).await.is_some());
+    }
+    let addresses: Vec<_> = (0..201).map(|n| format!("address-{n}")).collect();
+    let active = store.active_host_requests(&addresses, at).await.unwrap();
+    assert_eq!(active.len(), 2);
+    assert!(
+        store
+            .active_host_requests(&[], at)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 // Commit another write between the first read and its compare-and-set.

@@ -62,6 +62,25 @@ allows 20,000 open files for a process, and the others need two each.
 No exit lost its session in any step. Redis counts each command inside a script,
 so these are about five for each round trip.
 
+Since then an idle relay asks Redis one question for all its exits, and a script
+that renews 32 leases checks the relay's own part once (M6-C900, M6-C901). Both
+versions with 20,000 exits on another machine of the same size, every disk save
+of Redis taking 3 ms at least. It had 4,400 exits over WebSocket, 1,000 over
+HTTP/2, 10,200 over HTTP/3 and 4,400 of T3 Connect:
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Scripts a second, idle | 9,899 | 414 |
+| Redis processor, idle (cores) | 0.41 | 0.07 |
+| Relay processor, idle (cores) | 0.91 | 0.41 |
+| To and from Redis, idle (KiB/s) | 9,053 | 1,114 |
+| 1,000 calls a second to all exits in turn, p50 and p99 (ms) | 265, 1,568 | 43, 273 |
+| 1,000 calls a second to few exits, p50 and p99 (ms) | 35, 278 | 7, 123 |
+
+`scripts/relay-fleet.py --saves` counts these, and `--faults` breaks something:
+with 1,000 exits, a Redis that was killed and started again dropped 322 of them
+before and none now.
+
 ### 1,000 calls a second for the whole relay
 
 Each row is 20,000 calls in 20 seconds, to all transports. "Spread" sends them
