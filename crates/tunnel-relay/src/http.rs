@@ -585,9 +585,21 @@ pub(crate) struct ScopedAdmission {
     /// Relay-wide permits that calls which waited may hold. The rest stay
     /// free for calls that did not wait.
     after_wait: Arc<Semaphore>,
+    /// Places for calls whose caller has left and whose exit has not answered.
+    abandoned: Arc<Semaphore>,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
     signal: Arc<waiting::Signal>,
 }
+
+/// Calls that may stay open to silent exits after their callers have left, for
+/// each relay-wide permit.
+///
+/// Such a call gives its relay-wide permit back, but it holds 35 to 70 KiB
+/// until its deadline (measured with empty and 64 KiB requests). This bounds
+/// that memory: 512 calls by default, about 35 MiB. A call that finds no place
+/// here keeps its relay-wide permit, as every call did before. One exit gets at
+/// most as many places as it has slots, by default an eighth of them.
+const ABANDONED_FOR_EACH_PERMIT: usize = 4;
 
 /// Requests queued for the registry task.  The task answers each request without
 /// waiting on anything, so the queue only absorbs a burst; a caller that
@@ -647,12 +659,20 @@ impl ScopedAdmission {
 
     fn build(per_owner: usize, global: usize, per_exit: usize, after_wait: usize) -> Arc<Self> {
         Arc::new(Self {
+            abandoned: Arc::new(Semaphore::new(
+                global.saturating_mul(ABANDONED_FOR_EACH_PERMIT),
+            )),
             permits: per_owner.min(global).max(1),
             waits: waiting::WaitLimits::new(per_exit),
             after_wait: Arc::new(Semaphore::new(after_wait.max(1))),
             requests: OnceLock::new(),
             signal: Arc::default(),
         })
+    }
+
+    /// Places for calls whose caller has left.
+    fn abandoned(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.abandoned)
     }
 
     /// The effective per-scope bound after clamping.
@@ -822,6 +842,14 @@ pub(crate) struct ScopedAdmissionPermit {
     after_wait: Option<OwnedSemaphorePermit>,
 }
 
+impl ScopedAdmissionPermit {
+    /// The relay-wide share, which a call gives back before the exit's slot
+    /// when its caller has left.
+    pub(super) fn take_share(&mut self) -> Option<OwnedSemaphorePermit> {
+        self.after_wait.take()
+    }
+}
+
 impl Drop for ScopedAdmissionPermit {
     fn drop(&mut self) {
         // `take` makes the release idempotent in the type: the owned permit
@@ -969,12 +997,13 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
     http_forward: Option<crate::http::forward::HttpForwardExports>,
     readiness: crate::health::ReadinessChecks,
 ) -> Router {
+    let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
     let state = HttpState {
         handle,
         catalog: Some(catalog),
         oidc: Some(oidc),
-        admission: Arc::new(Semaphore::new(limits.max_pending_operations)),
         scoped_admission: ScopedAdmission::for_limits(&limits),
+        admission,
         limits: limits.clone(),
         peer,
         consumer_upgrade_barrier,
@@ -1202,11 +1231,11 @@ fn device_routes_and_state(
         handle,
         catalog,
         oidc: None,
-        admission,
         // Device sockets authenticate with their own mTLS identity and are
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.
         scoped_admission: ScopedAdmission::for_limits(&limits),
+        admission,
         limits,
         peer,
         consumer_upgrade_barrier: None,
