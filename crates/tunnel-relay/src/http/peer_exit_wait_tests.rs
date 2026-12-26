@@ -23,6 +23,9 @@ use crate::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
+#[path = "peer_exit_group_tests.rs"]
+mod group;
+
 /// Long enough to see that nothing more happens.
 const QUIET: Duration = Duration::from_millis(600);
 const PERMITS: usize = 8;
@@ -68,6 +71,8 @@ impl ProxyIngress {
         owner_limits: crate::RelayLimits,
     ) -> Self {
         let http_body_zstd = owner_limits.http_body_zstd;
+        let exit_groups = owner_limits.exit_groups;
+        let operation_timeout = owner_limits.operation_timeout;
         let owner_limits = crate::RelayLimits {
             // A busy test machine must change nothing.
             http_body_zstd_max_busy_percent: 100,
@@ -104,6 +109,8 @@ impl ProxyIngress {
             max_waiting_per_exit: Some(4),
             max_exit_wait: Some(wait),
             http_body_zstd,
+            exit_groups,
+            operation_timeout,
             // A busy test machine must change nothing.
             http_body_zstd_max_busy_percent: 100,
             ..crate::config::RelayLimits::default()
@@ -276,7 +283,12 @@ async fn hold_slots(
     let scope = OwnerScope::new(tenant_id(), exit);
     let mut held = Vec::new();
     for _ in 0..slots {
-        held.push(scoped.try_acquire(scope).await.expect("a free slot"));
+        held.push(
+            scoped
+                .try_acquire(scope, Uuid::nil())
+                .await
+                .expect("a free slot"),
+        );
     }
     held
 }
@@ -590,7 +602,7 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     let diagnostics = source.http_forward_diagnostics().clone();
     ingress.finish(WaitOutcome::Admitted).await;
     // The ingress kept the owner's answer for its own end of the stream.
-    let exchanges = diagnostics.snapshot().exchanges;
+    let exchanges = diagnostics.snapshot(&Default::default()).exchanges;
     let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
     assert_eq!(labels, ["on"]);
 }

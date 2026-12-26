@@ -659,10 +659,10 @@ async fn session_with_place(
     }
     let Some(scope_permit) = state
         .scoped_admission
-        .try_acquire(OwnerScope::new(
-            admitted.grant.tenant_id,
-            admitted.device_id,
-        ))
+        .try_acquire(
+            OwnerScope::new(admitted.grant.tenant_id, admitted.device_id),
+            admitted.grant.principal_id,
+        )
         .await
     else {
         return fs_error(

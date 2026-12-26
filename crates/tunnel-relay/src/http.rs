@@ -551,6 +551,7 @@ pub(crate) mod call_line;
 pub(crate) mod cloudfront;
 /// Key proof in protocol on the device routes (task row E1-04).
 pub(crate) mod device_proof;
+pub(crate) mod exit_load;
 mod exit_node_group;
 pub(crate) mod exit_wait;
 pub(crate) mod forward;
@@ -588,6 +589,8 @@ mod warm;
 /// idle entries that leaves behind before it serves its next request.
 pub(crate) struct ScopedAdmission {
     permits: usize,
+    /// Whether one caller must leave places on an exit to others.
+    shared: bool,
     waits: waiting::WaitLimits,
     /// Relay-wide permits that calls which waited may hold. The rest stay
     /// free for calls that did not wait.
@@ -600,6 +603,8 @@ pub(crate) struct ScopedAdmission {
     line: call_line::CallLine,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
     signal: Arc<waiting::Signal>,
+    /// With `local-first` exit groups, the calls that one exit may run.
+    local_first: Option<usize>,
 }
 
 /// How many calls one exit may have open for each relay-wide permit that is
@@ -636,8 +641,16 @@ const SCOPED_ADMISSION_QUEUE: usize = 64;
 enum ScopedAdmissionRequest {
     Group(exit_node_group::Turn),
     Wait(waiting::Wait),
+    /// Count a call that another relay forwarded to an exit of this one.
+    Watch {
+        call: exit_load::Behind,
+        reply: oneshot::Sender<Arc<exit_load::CallWatch>>,
+    },
     Acquire {
         scope: OwnerScope,
+        caller: Uuid,
+        /// For a call of the HTTP proxy, from whose answer groups learn.
+        service: Option<Uuid>,
         reply: oneshot::Sender<Option<ScopedAdmissionPermit>>,
     },
     #[cfg(test)]
@@ -667,7 +680,10 @@ impl ScopedAdmission {
             (limits.max_pending_operations, relay),
             limits.waiting_per_exit(),
             limits.permits_after_wait(),
+            limits.shares_exits(),
             limits.max_waiting_calls,
+            (limits.exit_groups == crate::config::ExitGroups::LocalFirst)
+                .then_some(limits.max_streams_per_device),
         )
     }
 
@@ -684,7 +700,22 @@ impl ScopedAdmission {
     fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
         // Nothing in these tests takes a relay-wide permit.
         let relay = Arc::new(Semaphore::new(global));
-        Self::build(per_owner, (global, relay), per_exit, global, 0)
+        Self::build(per_owner, (global, relay), per_exit, global, false, 0, None)
+    }
+
+    /// As [`Self::with_waiting`], with places kept free for other callers.
+    #[cfg(test)]
+    fn shared(per_owner: usize, per_exit: usize) -> Arc<Self> {
+        let relay = Arc::new(Semaphore::new(4 * per_owner));
+        Self::build(
+            per_owner,
+            (4 * per_owner, relay),
+            per_exit,
+            per_owner,
+            true,
+            0,
+            None,
+        )
     }
 
     fn build(
@@ -692,11 +723,14 @@ impl ScopedAdmission {
         (global, relay): (usize, Arc<Semaphore>),
         per_exit: usize,
         after_wait: usize,
+        shared: bool,
         waiting_calls: usize,
+        local_first: Option<usize>,
     ) -> Arc<Self> {
         Arc::new(Self {
             line: call_line::CallLine::new(Arc::clone(&relay), waiting_calls),
             relay,
+            shared,
             abandoned: Arc::new(Semaphore::new(
                 global.saturating_mul(ABANDONED_FOR_EACH_PERMIT),
             )),
@@ -705,12 +739,25 @@ impl ScopedAdmission {
             after_wait: Arc::new(Semaphore::new(after_wait.max(1))),
             requests: OnceLock::new(),
             signal: Arc::default(),
+            local_first,
         })
     }
 
     /// Places for calls whose caller has left.
     fn abandoned(&self) -> Arc<Semaphore> {
         Arc::clone(&self.abandoned)
+    }
+
+    /// Count a call that another relay forwarded to `exit`, with this relay's
+    /// own, for the choice in a group. `None` when calls take turns.
+    pub(crate) async fn watch(&self, call: exit_load::Behind) -> Option<Arc<exit_load::CallWatch>> {
+        self.local_first?;
+        let (reply, answer) = oneshot::channel();
+        self.requests()
+            .send(ScopedAdmissionRequest::Watch { call, reply })
+            .await
+            .ok()?;
+        answer.await.ok()
     }
 
     /// The effective per-scope bound after clamping.
@@ -724,24 +771,54 @@ impl ScopedAdmission {
             let (requests, queued) = mpsc::channel(SCOPED_ADMISSION_QUEUE);
             tokio::spawn(run_scoped_admission(
                 queued,
-                self.permits,
+                (self.permits, self.shared),
                 self.waits,
                 Arc::clone(&self.relay),
                 Arc::clone(&self.signal),
+                self.local_first.map(exit_load::Loads::new),
             ));
             requests
         })
     }
 
     /// Reserve one permit for `scope`, or return `None` when this scope already
-    /// holds its full allowance or a free permit belongs to a waiting call.  A caller that stops waiting loses nothing:
+    /// holds its full allowance, `caller` holds its share of it, or a free
+    /// permit belongs to a waiting call.  A caller that stops waiting loses nothing:
     /// a permit granted to it after it left is released as it is dropped.
     /// `None` is also the answer if the registry task is gone, which only
     /// happens while its runtime shuts down.
-    pub(crate) async fn try_acquire(&self, scope: OwnerScope) -> Option<ScopedAdmissionPermit> {
+    pub(crate) async fn try_acquire(
+        &self,
+        scope: OwnerScope,
+        caller: Uuid,
+    ) -> Option<ScopedAdmissionPermit> {
+        self.acquire(scope, caller, None).await
+    }
+
+    /// As [`Self::try_acquire`], for a call of the HTTP proxy. How such calls
+    /// go counts for the choice in a group.
+    pub(crate) async fn try_call(
+        &self,
+        call: exit_load::Behind,
+        caller: Uuid,
+    ) -> Option<ScopedAdmissionPermit> {
+        self.acquire(call.exit, caller, Some(call.service)).await
+    }
+
+    async fn acquire(
+        &self,
+        scope: OwnerScope,
+        caller: Uuid,
+        service: Option<Uuid>,
+    ) -> Option<ScopedAdmissionPermit> {
         let (reply, answer) = oneshot::channel();
         self.requests()
-            .send(ScopedAdmissionRequest::Acquire { scope, reply })
+            .send(ScopedAdmissionRequest::Acquire {
+                scope,
+                caller,
+                service,
+                reply,
+            })
             .await
             .ok()?;
         answer.await.ok().flatten()
@@ -782,17 +859,88 @@ impl ScopedAdmission {
     }
 }
 
+/// The places of one exit, and who holds them.
+struct ExitPlaces {
+    free: Arc<Semaphore>,
+    /// Empty when exits are not shared.
+    callers: OpenCalls<Uuid>,
+}
+
+/// How many calls each caller has open. Each permit holds a clone of its
+/// caller's entry, so the count of clones is the caller's calls, whatever way
+/// one ends.
+struct OpenCalls<Caller> {
+    callers: HashMap<Caller, Arc<()>>,
+    /// Entries after which those without calls are dropped.
+    crowded: usize,
+}
+
+impl<Caller> Default for OpenCalls<Caller> {
+    fn default() -> Self {
+        Self {
+            callers: HashMap::new(),
+            crowded: 0,
+        }
+    }
+}
+
+impl<Caller: Eq + std::hash::Hash> OpenCalls<Caller> {
+    fn held(&self, caller: Caller) -> usize {
+        self.callers
+            .get(&caller)
+            .map_or(0, |calls| Arc::strong_count(calls) - 1)
+    }
+
+    /// Count one more call of `caller`.
+    fn count(&mut self, caller: Caller) -> Arc<()> {
+        // Twice as many entries as the last walk left means that a walk costs
+        // each new caller a few steps, however many there are.
+        if self.callers.len() > self.crowded {
+            self.callers.retain(|_, calls| Arc::strong_count(calls) > 1);
+            self.crowded = 2 * self.callers.len() + 8;
+        }
+        Arc::clone(self.callers.entry(caller).or_default())
+    }
+}
+
+/// Why a caller got no place now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NoPlace {
+    /// Nobody gets one.
+    Exit,
+    /// The free places are for callers that hold fewer.
+    Caller,
+}
+
+impl ExitPlaces {
+    fn new(places: usize) -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(places)),
+            callers: OpenCalls::default(),
+        }
+    }
+
+    fn may_take(&self, caller: Uuid) -> bool {
+        crate::config::caller_may_take(self.callers.held(caller), self.free.available_permits())
+    }
+}
+
 /// The registry task: the only owner of the scope map and the waiting calls.
 async fn run_scoped_admission(
     mut requests: mpsc::Receiver<ScopedAdmissionRequest>,
-    permits: usize,
+    (permits, shared): (usize, bool),
     waits: waiting::WaitLimits,
     relay: Arc<Semaphore>,
     signal: Arc<waiting::Signal>,
+    mut loads: Option<exit_load::Loads>,
 ) {
+    let local_first = loads.is_some();
     let mut turns = exit_node_group::Turns::default();
     let mut waiters = waiting::Waiters::default();
-    let mut scopes: HashMap<OwnerScope, Arc<Semaphore>> = HashMap::new();
+    let mut scopes: HashMap<OwnerScope, ExitPlaces> = HashMap::new();
+    // The calls of each caller, by tenant, on all exits of this relay, when
+    // they share.
+    let mut callers = OpenCalls::default();
     // Set while a call may be waiting for a relay-wide permit to come free.
     let short = std::cell::Cell::new(false);
     loop {
@@ -816,17 +964,36 @@ async fn run_scoped_admission(
         if returned > 0 && returned * 2 >= scopes.len() {
             // A permit dropped from here on counts for the next walk.
             signal.released.fetch_sub(returned, Ordering::AcqRel);
-            scopes.retain(|_, semaphore| semaphore.available_permits() < permits);
+            scopes.retain(|_, exit| exit.free.available_permits() < permits);
         }
         if signal.departed.swap(false, Ordering::AcqRel) {
             waiters.prune();
         }
+        // Before the borrow of the loads below, which every permit needs.
+        let request = match request {
+            Some(ScopedAdmissionRequest::Watch { call, reply }) => {
+                if let Some(loads) = &mut loads {
+                    let _ = reply.send(loads.begin_any(call));
+                }
+                continue;
+            }
+            Some(ScopedAdmissionRequest::Group(mut turn)) => {
+                if let Some(loads) = &mut loads {
+                    turns.arrange(&mut turn, loads);
+                }
+                Some(ScopedAdmissionRequest::Group(turn))
+            }
+            request => request,
+        };
         short.set(false);
-        let mut acquire = |scope| {
-            let semaphore = scopes
+        // A place for a call of `caller` to this service, or for a session.
+        // `own` is the relay-wide permit that a new call has taken already and
+        // one that waits has not.
+        let mut place = |scope: OwnerScope, service: Option<Uuid>, caller, own: usize| {
+            let exit = scopes
                 .entry(scope)
-                .or_insert_with(|| Arc::new(Semaphore::new(permits)));
-            let open = permits.saturating_sub(semaphore.available_permits());
+                .or_insert_with(|| ExitPlaces::new(permits));
+            let open = permits.saturating_sub(exit.free.available_permits());
             if open < permits
                 && open
                     > relay
@@ -834,30 +1001,72 @@ async fn run_scoped_admission(
                         .saturating_mul(OPEN_FOR_EACH_FREE_PERMIT)
             {
                 short.set(true);
-                return None;
+                return Err(NoPlace::Exit);
             }
-            let permit = Arc::clone(semaphore).try_acquire_owned().ok()?;
-            Some(ScopedAdmissionPermit {
+            if open < permits && shared && !exit.may_take(caller) {
+                return Err(NoPlace::Caller);
+            }
+            // The same rule for the relay's own permits. Without it a caller
+            // whose calls hang on a few exits holds them all, and the rule
+            // above then closes those exits to everyone (LOSS-08).
+            if open < permits
+                && shared
+                && !crate::config::caller_may_take(
+                    callers.held((scope.tenant_id, caller)),
+                    relay.available_permits().saturating_add(own),
+                )
+            {
+                short.set(true);
+                return Err(NoPlace::Caller);
+            }
+            let permit = Arc::clone(&exit.free)
+                .try_acquire_owned()
+                .map_err(|_| NoPlace::Exit)?;
+            let loads = loads.as_ref();
+            Ok(ScopedAdmissionPermit {
                 signal: Arc::clone(&signal),
                 permit: Some(permit),
-                after_wait: None,
+                caller: shared.then(|| exit.callers.count(caller)),
+                relay: RelayShare {
+                    _caller: shared.then(|| callers.count((scope.tenant_id, caller))),
+                    after_wait: None,
+                },
+                watch: loads.zip(service).and_then(|(loads, service)| {
+                    loads.begin(exit_load::Behind {
+                        exit: scope,
+                        service,
+                    })
+                }),
+                _session: loads
+                    .filter(|_| service.is_none())
+                    .and_then(|loads| loads.begin_session(scope)),
             })
         };
         // Serve waiting calls first. A slot that none of them needs is then
         // free for the request below.
-        waiters.serve(&mut turns, &mut acquire);
+        waiters.serve(&mut turns, |call, caller| {
+            place(call.exit, Some(call.service), caller, 0)
+        });
         match request {
-            None => continue,
-            // A new call never takes a slot ahead of one that is waiting.
-            Some(ScopedAdmissionRequest::Group(turn)) => turns.reserve(turn, |scope| {
-                (!waiters.waits_for(scope))
-                    .then(|| acquire(scope))
-                    .flatten()
-            }),
-            Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits),
-            Some(ScopedAdmissionRequest::Acquire { scope, reply }) => {
+            None | Some(ScopedAdmissionRequest::Watch { .. }) => continue,
+            // A new call never takes a slot ahead of one that is waiting for
+            // it. One whose caller holds its share does not wait for this one.
+            Some(ScopedAdmissionRequest::Group(turn)) => {
+                turns.reserve(turn, local_first, |call, caller| {
+                    (!waiters.waits_for(call.exit))
+                        .then(|| place(call.exit, Some(call.service), caller, 1).ok())
+                        .flatten()
+                });
+            }
+            Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits, shared),
+            Some(ScopedAdmissionRequest::Acquire {
+                scope,
+                caller,
+                service,
+                reply,
+            }) => {
                 let permit = (!waiters.waits_for(scope))
-                    .then(|| acquire(scope))
+                    .then(|| place(scope, service, caller, 1).ok())
                     .flatten();
                 // A caller that left drops the permit with the reply, which
                 // releases it and marks its entry for reclaim.
@@ -865,8 +1074,8 @@ async fn run_scoped_admission(
             }
             #[cfg(test)]
             Some(ScopedAdmissionRequest::InFlight { scope, reply }) => {
-                let _ = reply.send(scopes.get(&scope).map_or(0, |semaphore| {
-                    permits.saturating_sub(semaphore.available_permits())
+                let _ = reply.send(scopes.get(&scope).map_or(0, |exit| {
+                    permits.saturating_sub(exit.free.available_permits())
                 }));
                 continue;
             }
@@ -881,8 +1090,19 @@ async fn run_scoped_admission(
                 continue;
             }
         }
-        waiters.serve(&mut turns, acquire);
+        waiters.serve(&mut turns, |call, caller| {
+            place(call.exit, Some(call.service), caller, 0)
+        });
     }
+}
+
+/// What a call has beside its relay-wide permit, and gives back with it.
+#[derive(Default)]
+pub(crate) struct RelayShare {
+    /// Counts the call for its caller on the relay.
+    _caller: Option<Arc<()>>,
+    /// Held for as long as a call that waited runs.
+    after_wait: Option<OwnedSemaphorePermit>,
 }
 
 /// One reserved per-scope admission permit.  It is released exactly once, on
@@ -892,15 +1112,20 @@ async fn run_scoped_admission(
 pub(crate) struct ScopedAdmissionPermit {
     signal: Arc<waiting::Signal>,
     permit: Option<OwnedSemaphorePermit>,
-    /// Held for as long as a call that waited runs.
-    after_wait: Option<OwnedSemaphorePermit>,
+    /// Counts this call for its caller on its exit.
+    caller: Option<Arc<()>>,
+    relay: RelayShare,
+    /// Counts the call for the choice in a group, with `local-first`.
+    watch: Option<Arc<exit_load::CallWatch>>,
+    /// Counts what is no such call, for as long as it runs.
+    _session: Option<exit_load::Place>,
 }
 
 impl ScopedAdmissionPermit {
     /// The relay-wide share, which a call gives back before the exit's slot
     /// when its caller has left.
-    pub(super) fn take_share(&mut self) -> Option<OwnedSemaphorePermit> {
-        self.after_wait.take()
+    pub(super) fn take_share(&mut self) -> RelayShare {
+        std::mem::take(&mut self.relay)
     }
 }
 
@@ -910,6 +1135,7 @@ impl Drop for ScopedAdmissionPermit {
         // returns its capacity when this statement's temporary is dropped, and
         // only then is the now-idle entry marked for the registry to reclaim
         // and the registry woken for any call that waits for the slot.
+        drop(self.caller.take());
         if self.permit.take().is_none() {
             return;
         }
@@ -1106,11 +1332,13 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
     readiness: crate::health::ReadinessChecks,
 ) -> Router {
     let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
+    let scoped_admission = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
+    let _ = handle.exit_counts().set(Arc::clone(&scoped_admission));
     let state = HttpState {
         handle,
         catalog: Some(catalog),
         oidc: Some(oidc),
-        scoped_admission: ScopedAdmission::for_limits(&limits, Arc::clone(&admission)),
+        scoped_admission,
         admission,
         limits: limits.clone(),
         peer,
@@ -1520,7 +1748,10 @@ async fn echo_with_place(
     // cancelled request cannot leak it.
     let Some(_scope_permit) = state
         .scoped_admission
-        .try_acquire(OwnerScope::new(grant.tenant_id, device_id))
+        .try_acquire(
+            OwnerScope::new(grant.tenant_id, device_id),
+            validated.consumer.principal_id,
+        )
         .await
     else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
@@ -1910,7 +2141,10 @@ async fn echo_stream_with_place(
     // a failed peer admission and a normal close all release it exactly once.
     let Some(scope_permit) = state
         .scoped_admission
-        .try_acquire(OwnerScope::new(grant.tenant_id, device_id))
+        .try_acquire(
+            OwnerScope::new(grant.tenant_id, device_id),
+            validated.consumer.principal_id,
+        )
         .await
     else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
@@ -3551,7 +3785,7 @@ async fn data(
         .read_buffer_size(DEVICE_DATA_READ_BYTES)
         .max_message_size(tunnel_protocol::MAX_FRAME_LEN)
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
-        .write_buffer_size(0)
+        .write_buffer_size(masque::WRITE_BATCH_BYTES)
         .max_write_buffer_size(tunnel_protocol::MAX_FRAME_LEN * 2)
         .on_upgrade(move |socket| {
             run_device_socket(async move {
@@ -4567,6 +4801,18 @@ async fn handle_peer_ingress_inner(
                 access.expires_at,
                 fault,
                 export,
+                match handle.exit_counts().get() {
+                    Some(counts) => {
+                        let exit = OwnerScope::new(destination.tenant_id, destination.device_id);
+                        counts
+                            .watch(crate::http::exit_load::Behind {
+                                exit,
+                                service: destination.service_id,
+                            })
+                            .await
+                    }
+                    None => None,
+                },
             )
             .await
         }
@@ -5922,6 +6168,8 @@ async fn serve_data(
     let mut pings = data_keepalive_ticker();
     // Set when a limited write was given up, perhaps half way.
     let mut write_abandoned = false;
+    // What followed the last batch in the queue. It goes before the queue.
+    let mut after_batch = None;
     loop {
         tokio::select! {
             // The session is gone. What is still queued was admitted under
@@ -5971,7 +6219,12 @@ async fn serve_data(
                     _ => { closure_cause = TaskClosureCause::UnexpectedMessage; break; }
                 }
             }
-            outbound = rx.recv() => {
+            outbound = async {
+                match after_batch.take() {
+                    Some(item) => Some(item),
+                    None => rx.recv().await,
+                }
+            } => {
                 // Both can be ready at once. Nothing that was queued counts
                 // any more, a barrier least of all: it would vouch for frames
                 // that were never written.
@@ -5983,17 +6236,13 @@ async fn serve_data(
                 }
                 match outbound {
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
-                        let (bytes, mut charge) = bytes.into_parts();
-                        let write = socket.send_data(
-                            Message::Binary(bytes.into()),
-                            &carrier,
-                            &handle,
-                        );
-                        let sent = unless_ended(ended, &mut write_abandoned, write).await;
-                        charge.release();
-                        if let Err(cause) = sent {
-                            closure_cause = cause;
-                            break;
+                        let write = socket.send_queued(bytes, rx, ended, &carrier, &handle);
+                        match unless_ended(ended, &mut write_abandoned, write).await {
+                            Ok(after) => after_batch = after,
+                            Err(cause) => {
+                                closure_cause = cause;
+                                break;
+                            }
                         }
                     }
                     Some(crate::actor::DataOutbound::Barrier(done)) => {
@@ -6067,11 +6316,11 @@ async fn serve_data(
 
 /// Wait for a write to an exit, but no longer than its session lasts. A write
 /// given up may have stopped half way, so nothing may follow it.
-async fn unless_ended(
+async fn unless_ended<T>(
     ended: &tokio_util::sync::CancellationToken,
     write_abandoned: &mut bool,
-    write: impl Future<Output = Result<(), TaskClosureCause>>,
-) -> Result<(), TaskClosureCause> {
+    write: impl Future<Output = Result<T, TaskClosureCause>>,
+) -> Result<T, TaskClosureCause> {
     tokio::select! {
         biased;
         sent = write => sent,
@@ -7308,7 +7557,7 @@ mod tests {
             let mut held = Vec::new();
             let mut call = async |exit| {
                 let permit = Arc::clone(&relay).try_acquire_owned().ok()?;
-                let slot = scoped.try_acquire(device(exit)).await?;
+                let slot = scoped.try_acquire(device(exit), Uuid::nil()).await?;
                 held.push((permit, slot));
                 Some(())
             };
