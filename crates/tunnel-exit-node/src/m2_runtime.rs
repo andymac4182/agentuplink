@@ -13587,6 +13587,18 @@ mod tests {
             .is_none(),
             "an OPEN whose single-request timeout already passed is refused, not admitted"
         );
+        // An HTTP proxy with a `timeout_seconds` of its own waits that long.
+        let own = Duration::from_secs(900);
+        let export = tunnel_http_bridge::BridgeConfig::default()
+            .with_deadline(own)
+            .and_then(|config| config.with_response_head_deadline(own))
+            .expect("limits");
+        let open = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(30))
+            .expect("a deadline");
+        let (config, _) =
+            m2_http::http_exchange_bounds(export, open, Instant::now(), SystemTime::now())
+                .expect("admitted");
+        assert_eq!(config.response_head_deadline(), Some(own));
     }
 
     fn register_http_test_export(actor: &mut M2Actor) {

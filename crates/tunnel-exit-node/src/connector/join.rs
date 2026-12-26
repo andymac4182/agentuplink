@@ -12,7 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tunnel_connector::{
-    ConnectorConfiguration, ConnectorToken, ENROLL_PATH, EnrollRequest, enrollment_bearer,
+    ConnectorConfiguration, ConnectorToken, ENROLL_PATH, EnrollRequest, HTTP_PROXY,
+    enrollment_bearer,
 };
 use url::Url;
 
@@ -168,6 +169,7 @@ pub(super) async fn join(
 ) -> Result<ConnectorConfiguration, JoinError> {
     let body = serde_json::to_vec(&EnrollRequest {
         csr: csr.to_owned(),
+        http_proxy: HTTP_PROXY,
     })
     .map_err(|error| unavailable("enrollment request", error))?;
     let request = by_token(Method::POST, token);

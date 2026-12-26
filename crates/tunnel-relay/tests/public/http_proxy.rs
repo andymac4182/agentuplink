@@ -1,0 +1,280 @@
+//! `[http_proxy]`: a tenant whose devices are services of the relay's HTTP
+//! proxy.  `T3_CONNECT_TEST_HTTP_PROXY=1` runs every other test that way too.
+
+use std::time::Duration;
+
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::State,
+    response::Response,
+};
+use futures_util::{SinkExt, StreamExt};
+use http::{Method, Request, StatusCode, header};
+use tokio::{net::TcpListener, sync::mpsc};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::{
+    addresses,
+    support::{DOMAIN, Deployment, HTTP_PROXY, Host},
+};
+
+type Seen = (String, Vec<(String, Vec<u8>)>, Bytes);
+
+/// Not text, and no HTTP library has to understand it on the way.
+const GZIPPED: &[u8] = b"\x1f\x8b\x08\0\xff\xfe\0\r\n\r\n0\r\n\r\n";
+
+/// Remembers what it was asked, and answers like a program with a reverse
+/// proxy in mind.
+async fn origin(
+    State(seen): State<mpsc::UnboundedSender<Seen>>,
+    request: Request<Body>,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 1 << 20).await.expect("body");
+    let headers = parts.headers.iter();
+    let headers = headers.map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()));
+    let uri = parts.uri.to_string();
+    let _ = seen.send((uri.clone(), headers.collect(), body));
+    let answer = Response::builder()
+        .header("set-cookie", "a=1; HttpOnly")
+        .header("set-cookie", "b=2")
+        .header("www-authenticate", "DPoP error=\"use_dpop_nonce\"")
+        .header("dpop-nonce", "n")
+        .header("agent-uplink-error", "mine")
+        .header("x-t3-relay-error", "mine");
+    let answer = match uri.as_str() {
+        "/not-modified" => answer
+            .status(304)
+            .header("etag", "\"1\"")
+            .body(Body::empty()),
+        "/named" => answer
+            .header("connection", "x-private")
+            .header("x-private", "1")
+            .body(Body::empty()),
+        _ => answer
+            .header("content-encoding", "gzip")
+            .body(Body::from(GZIPPED)),
+    };
+    answer.expect("answer")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_service_behind_the_proxy_gets_what_a_client_sent() {
+    let deployment = Deployment::empty().await;
+    let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
+    let (native, _) = file.split_once("[adapter]").expect("an adapter");
+    let with_proxy = format!("{native}\n{HTTP_PROXY}");
+    deployment.add_file("home", &with_proxy).await;
+    let home = deployment.tenant("home");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let mut host = Host::start(&home.relay_url).await;
+    host.port = listener.local_addr().expect("address").port();
+    let (sender, mut seen) = mpsc::unbounded_channel();
+    let app = Router::new().fallback(origin).with_state(sender);
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await });
+    let asked = ("app", "service", None);
+    let (token, _) = addresses::join(&home, &host, asked, ("ann", "yes"))
+        .await
+        .expect("an address");
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+
+    let name = format!("app--home.{DOMAIN}");
+    let path = "/a%2Fb//@c/d:e;f=1?token=t&wsTicket=%2B+x;y&&z";
+    let mut request = Request::builder()
+        .method(Method::PUT)
+        .uri(path)
+        .header("authorization", "DPoP a.b.c")
+        .header("dpop", "d.e.f")
+        .header("cookie", "one=1")
+        .header("cookie", "two=2")
+        .header("content-encoding", "zstd")
+        .header("x-authorization", "whatever it says")
+        .header("x-exit-node-id", "not one of ours")
+        .header("x-forwarded-for", "192.0.2.1")
+        .header("agent-uplink-anything", "1")
+        .header("x-t3-relay-request", "mine")
+        .header(
+            "x-latin",
+            http::HeaderValue::from_bytes(b"caf\xe9").unwrap(),
+        );
+    for index in 0..60 {
+        request = request.header(format!("x-many-{index}"), "v");
+    }
+    let answer = deployment.send(&name, request, "body").await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+    assert_eq!(answer.body, GZIPPED);
+    assert_eq!(answer.headers["content-encoding"], "gzip");
+    assert_eq!(answer.headers["dpop-nonce"], "n");
+    assert!(answer.headers.contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(answer.headers.get_all("set-cookie").iter().count(), 2);
+    for name in ["agent-uplink-error", "x-t3-relay-error"] {
+        assert!(!answer.headers.contains_key(name), "{name}");
+    }
+
+    let (uri, headers, body) = seen.try_recv().expect("a request");
+    assert_eq!(uri, path);
+    assert_eq!(body, "body");
+    let all = |name: &str| -> Vec<&[u8]> {
+        let named = headers.iter().filter(|(own, _)| own == name);
+        named.map(|(_, value)| value.as_slice()).collect()
+    };
+    let port = deployment.address.port();
+    let host_name = format!("{name}:{port}");
+    for (name, value) in [
+        ("host", host_name.as_bytes()),
+        ("x-forwarded-host", host_name.as_bytes()),
+        ("x-forwarded-proto", b"https"),
+        ("x-forwarded-for", b"127.0.0.1"),
+        ("authorization", b"DPoP a.b.c"),
+        ("dpop", b"d.e.f"),
+        ("content-encoding", b"zstd"),
+        ("content-length", b"4"),
+        ("x-authorization", b"whatever it says"),
+        ("x-exit-node-id", b"not one of ours"),
+        ("x-latin", b"caf\xe9"),
+        ("x-many-59", b"v"),
+    ] {
+        assert_eq!(all(name), [value], "{name}");
+    }
+    assert_eq!(all("cookie").join(&b"; "[..]), b"one=1; two=2");
+    assert_eq!(all("x-t3-relay-request"), all("x-agent-uplink-request"));
+    // Nothing of the relay's own on the way.
+    let internal = |name: &str| name.starts_with("tunnel-") || name.starts_with("x-agent-tunnel-");
+    assert!(!headers.iter().any(|(name, _)| internal(name)));
+
+    let head = Request::builder().method(Method::HEAD).uri("/");
+    let head = home.at("app", head).await;
+    assert!(head.body.is_empty());
+    assert_eq!(
+        head.headers[header::CONTENT_LENGTH],
+        GZIPPED.len().to_string()
+    );
+    let unchanged = home.at("app", Request::get("/not-modified")).await;
+    assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(unchanged.headers["etag"], "\"1\"");
+    // What an answer says is for its connection stays there.
+    let named = home.at("app", Request::get("/named")).await;
+    assert_eq!(named.status, StatusCode::OK);
+    assert!(!named.headers.contains_key("x-private"));
+    // More than one record holds is refused here and harms nobody.
+    let huge = Request::get("/").header("x-huge", "x".repeat(20 * 1024));
+    let huge = home.at("app", huge).await;
+    assert!(huge.status.is_client_error(), "{}", huge.status);
+    assert_eq!(
+        home.at("app", Request::get("/")).await.status,
+        StatusCode::OK
+    );
+
+    // The service is gone and the device is not.
+    serving.abort();
+    let _ = serving.await;
+    let upload = "x".repeat(3 * 1024 * 1024);
+    for (request, body) in [
+        (Request::get("/"), ""),
+        (Request::post("/"), "small"),
+        (Request::post("/"), upload.as_str()),
+        (
+            Request::get("/")
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            "",
+        ),
+    ] {
+        let gone = deployment.send(&name, request, body).await;
+        assert_eq!(gone.status, StatusCode::BAD_GATEWAY);
+        for name in ["agent-uplink-error", "x-t3-relay-error"] {
+            assert_eq!(gone.headers[name], "service_unreachable");
+        }
+    }
+
+    running.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
+
+/// Whether requests to `app` go through the HTTP proxy.  Only a byte stream
+/// carries an upgrade to a protocol that nobody here knows.
+async fn is_proxied(deployment: &Deployment) -> bool {
+    let request = Request::get("/seen")
+        .header("connection", "upgrade")
+        .header("upgrade", "a-protocol");
+    let seen = deployment.tenant("home").at("app", request).await.ok();
+    seen["headers"]["upgrade"].is_null()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn devices_move_to_the_proxy_and_back_without_joining_anew() {
+    let deployment = Deployment::empty().await;
+    let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
+    let (native, _) = file.split_once("[adapter]").expect("an adapter");
+    let with = |table: &str| format!("{native}\n{table}");
+    deployment.add_file("home", native).await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let asked = ("app", "service", None);
+    let (token, _) = addresses::join(&home, &host, asked, ("ann", "yes"))
+        .await
+        .expect("an address");
+    let first = deployment.connect_host(&token);
+    first.ready().await;
+    assert!(!is_proxied(&deployment).await);
+    let name = format!("app--home.{DOMAIN}");
+    let open = async || {
+        let stream = deployment.dial(&name).await;
+        let (socket, _) = tokio_tungstenite::client_async(format!("wss://{name}/ws"), stream)
+            .await
+            .expect("WebSocket");
+        socket
+    };
+    let mut socket = open().await;
+
+    // A device that is connected has not taken the new service.  Nothing of
+    // its is cut off, and it goes on as before.
+    deployment.update(&with(HTTP_PROXY)).await;
+    assert!(!is_proxied(&deployment).await);
+    let message = Message::text("still here");
+    socket.send(message.clone()).await.expect("send");
+    assert_eq!(socket.next().await.expect("open").expect("frame"), message);
+    first.stop().await;
+
+    // It takes it when it connects again, with the token it has.
+    let second = deployment.connect_host(&token);
+    second.ready().await;
+    assert!(is_proxied(&deployment).await);
+    let mut socket = open().await;
+
+    // Other settings are another service, which this device has not taken.
+    let limited = format!("{HTTP_PROXY}\nrequest_body_bytes = 3");
+    deployment.update(&with(&limited)).await;
+    assert!(!is_proxied(&deployment).await);
+    second.stop().await;
+    let third = deployment.connect_host(&token);
+    third.ready().await;
+    assert!(is_proxied(&deployment).await);
+    let long = deployment
+        .send(&name, Request::post("/large"), "four")
+        .await;
+    assert_eq!(long.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let closed = tokio::time::timeout(Duration::from_secs(20), socket.next());
+    assert!(!matches!(
+        closed.await.expect("closed"),
+        Some(Ok(Message::Text(_)))
+    ));
+
+    // And without the table every device is back at once.
+    deployment.update(native).await;
+    assert!(!is_proxied(&deployment).await);
+    let long = deployment
+        .send(&name, Request::post("/large"), "four")
+        .await;
+    assert_eq!(long.status, StatusCode::OK);
+    third.stop().await;
+    host.stop();
+    deployment.stop().await;
+}

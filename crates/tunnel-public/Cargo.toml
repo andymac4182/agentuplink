@@ -36,7 +36,7 @@ tracing = "0.1.45"
 tunnel-catalog = { path = "../tunnel-catalog" }
 tunnel-connector = { path = "../tunnel-connector" }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
-tunnel-http-forward = { path = "../tunnel-http-forward" }
+tunnel-http-forward = { path = "../tunnel-http-forward", features = ["serde"] }
 tunnel-identity = { path = "../tunnel-identity" }
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
