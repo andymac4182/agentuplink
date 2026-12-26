@@ -50,7 +50,7 @@ impl RedisCatalog {
                 .iter()
                 .all(|device| valid_fingerprint(&device.spki_fingerprint))
         {
-            return Err(CatalogError::InvalidInput("devices to read".into()));
+            return Err(CatalogError::InvalidInput("devices to read"));
         }
         if devices.is_empty() {
             return Ok(Vec::new());

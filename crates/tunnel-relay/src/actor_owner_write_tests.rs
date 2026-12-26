@@ -1848,11 +1848,9 @@ async fn held_devices_are_asked_for_by_one_read_and_confirmed_in_groups() {
             .await;
     }
     let held = |actor: &RelayActor| {
-        let held = |session: &&super::DeviceSession| {
-            let lease = &session.lease_maintenance;
-            lease.identity_recheck_deadline().is_some()
-        };
-        actor.sessions.values().filter(held).count()
+        let sessions = actor.sessions.values();
+        let held = sessions.filter_map(|it| it.lease_maintenance.identity_recheck_deadline());
+        held.count()
     };
     let waited = held(&fixture.actor);
     assert!(waited > 150, "{waited}");
