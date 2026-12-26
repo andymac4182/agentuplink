@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::stream_identity_tests::admitted_control_actor;
 use super::{
-    DeviceScope, LeaseMaintenance, MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT,
+    DeviceScope, LeaseMaintenance, MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT, MAX_RECHECKS_IN_FLIGHT,
     MaintenanceAuthorityCategory, MaintenanceAuthorityFailure, MaintenanceAuthorityOperation,
     MaintenanceBacklog, MaintenanceEpochKey, MaintenanceQueueOrigin, RelayActor, SessionKey,
     UnknownOwnerWrite, maintenance_recheck_order, maintenance_recheck_target,
@@ -589,7 +589,7 @@ async fn idle_exits_still_check_authority_and_cannot_skip_pending_work() {
 
 #[tokio::test]
 async fn result_callbacks_refill_the_cap_without_waiting_for_a_tick() {
-    let mut actor = actor_with_sessions(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT + 1);
+    let mut actor = actor_with_sessions(MAX_RECHECKS_IN_FLIGHT + 1);
     let keys: Vec<_> = actor
         .sessions
         .values()
@@ -605,17 +605,14 @@ async fn result_callbacks_refill_the_cap_without_waiting_for_a_tick() {
     }
 
     actor.pump_maintenance();
-    assert_eq!(
-        actor.maintenance_in_flight,
-        MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT
-    );
+    assert_eq!(actor.maintenance_in_flight, MAX_RECHECKS_IN_FLIGHT);
     assert_eq!(
         actor
             .sessions
             .values()
             .filter(|session| session.lease_maintenance.is_in_flight())
             .count(),
-        MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT
+        MAX_RECHECKS_IN_FLIGHT
     );
 
     let completed_key = actor
@@ -636,7 +633,7 @@ async fn result_callbacks_refill_the_cap_without_waiting_for_a_tick() {
         .await;
 
     assert_eq!(
-        actor.maintenance_in_flight, MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT,
+        actor.maintenance_in_flight, MAX_RECHECKS_IN_FLIGHT,
         "a result immediately refills the freed authority slot"
     );
     assert_eq!(
@@ -645,7 +642,7 @@ async fn result_callbacks_refill_the_cap_without_waiting_for_a_tick() {
             .values()
             .filter(|session| session.lease_maintenance.is_in_flight())
             .count(),
-        MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT
+        MAX_RECHECKS_IN_FLIGHT
     );
     assert_eq!(actor.maintenance_backlog.len(), 0);
 }
@@ -721,11 +718,11 @@ async fn a_change_without_a_name_is_read_in_quarters_that_start_with_the_answer(
     assert_eq!(seen.len(), DEVICES);
 }
 
-/// As many idle devices as there are slots have a lookup that timed out, and
-/// a renewal is due: it goes at once (M6-C894).
+/// As many idle devices as there are slots for them have a lookup that timed
+/// out, and a renewal is due: it goes at once (M6-C894).
 #[tokio::test]
 async fn held_idle_devices_leave_every_slot_to_renewals() {
-    let mut actor = actor_with_sessions(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT);
+    let mut actor = actor_with_sessions(MAX_RECHECKS_IN_FLIGHT);
     let capacity = actor.maintenance_backlog_capacity();
     let (data, _data) = tokio::sync::mpsc::channel(1);
     let (control, _control) = tokio::sync::mpsc::channel(1);
@@ -740,8 +737,8 @@ async fn held_idle_devices_leave_every_slot_to_renewals() {
         assert!(backlog.enqueue_recheck(key.clone(), capacity));
     }
     actor.pump_maintenance();
-    let busy = key(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT);
-    let mut other = actor_with_sessions(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT + 1);
+    let busy = key(MAX_RECHECKS_IN_FLIGHT);
+    let mut other = actor_with_sessions(MAX_RECHECKS_IN_FLIGHT + 1);
     let mut session = other.sessions.remove(&busy.scope()).unwrap();
     session.last_lease_renewal -= actor.options.owner_lease / 2;
     let due = session.last_lease_renewal;
@@ -755,7 +752,7 @@ async fn held_idle_devices_leave_every_slot_to_renewals() {
             .lease_maintenance
             .is_in_flight()
     };
-    assert!(!renewing(&actor), "every slot is taken");
+    assert!(renewing(&actor), "a renewal needs none of the slots");
 
     for (held, key) in keys.iter().enumerate() {
         let timed_out = super::MaintenanceAuthorityFailure {
@@ -770,9 +767,8 @@ async fn held_idle_devices_leave_every_slot_to_renewals() {
         let session = &actor.sessions[&key.scope()];
         let until = session.lease_maintenance.identity_recheck_deadline();
         assert!(until.is_some(), "it is held");
-        assert!(renewing(&actor), "the first free slot is the renewal's");
         // The held ones and the renewal, each once.
-        let left = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT - held;
+        let left = MAX_RECHECKS_IN_FLIGHT - held;
         assert_eq!(actor.maintenance_in_flight, left);
     }
 }
@@ -812,7 +808,7 @@ async fn promoted_recheck_is_counted_by_operation_and_preserves_cursor_semantics
 
     // Leave one slot so the promoted due item is dispatched first. The
     // ordinary recheck remains queued for the result callback to refill.
-    actor.maintenance_in_flight = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT - 1;
+    actor.maintenance_in_flight = MAX_RECHECKS_IN_FLIGHT - 1;
     actor.pump_maintenance();
     assert_eq!(
         actor
@@ -1108,11 +1104,12 @@ async fn a_late_tick_counts_as_a_pause() {
 #[tokio::test]
 async fn after_a_pause_the_leases_that_still_run_get_every_turn() {
     const ENDED: usize = 200;
-    let mut actor = actor_with_sessions(ENDED + 100);
+    const RUNNING: usize = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT + 36;
+    let mut actor = actor_with_sessions(ENDED + RUNNING);
     let (now, lease) = (Instant::now(), actor.options.owner_lease);
     let second = std::time::Duration::from_secs(1);
     let mut epoch = Vec::new();
-    for index in 0..ENDED + 100 {
+    for index in 0..ENDED + RUNNING {
         let age = if index < ENDED {
             lease + second
         } else {
@@ -1126,7 +1123,7 @@ async fn after_a_pause_the_leases_that_still_run_get_every_turn() {
         });
     }
     actor.start_maintenance_epoch(epoch);
-    let asked: Vec<_> = (0..ENDED + 100)
+    let asked: Vec<_> = (0..ENDED + RUNNING)
         .filter(|index| {
             let session = &actor.sessions[&key(*index).scope()];
             session.lease_maintenance.is_in_flight()

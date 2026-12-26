@@ -459,7 +459,7 @@ def observe_ramp(port, connected, data, require):
     if "peakLeaseAgeMs" in r:
         # Sessions arrive throughout the ramp. Unlike steady traffic a full
         # renewal round for the final population is not due at the endpoint.
-        require(r["peakLeaseAgeMs"] < 30_000 and r["peakMaintenanceInFlight"] <= 64 and
+        require(r["peakLeaseAgeMs"] < 30_000 and r["peakMaintenanceInFlight"] <= 256 and
                 r["peakMaintenanceQueued"] <= connected and all(r[key] == 0 for key in MAINTENANCE_ERRORS),
                 "Lease maintenance exceeded its bounds or reported an error during the ramp.")
     # Enforce the same socket budget on every version. Older relays

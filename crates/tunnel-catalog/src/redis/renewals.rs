@@ -1,6 +1,6 @@
 //! Group simultaneous owner renewals on the existing Redis maintenance lanes.
 //!
-//! The relay's maintenance window is 64 sessions. Sending each renewal as a
+//! The relay's maintenance window is 256 sessions. Sending each renewal as a
 //! separate write can exhaust an AOF-always server's sync budget while its
 //! CPU is mostly idle. Each group shares a Redis round trip, and one check of
 //! what all owners of this process have in common: the incarnation, the Redis
@@ -18,7 +18,7 @@ use tokio::{
 };
 
 const ROWS: usize = 32;
-const OUTSTANDING: usize = 128;
+const OUTSTANDING: usize = 256;
 const GATHER: Duration = Duration::from_millis(1);
 /// The owner record and the device.
 type Keys = [String; 2];

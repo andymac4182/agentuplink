@@ -1938,6 +1938,13 @@ end.
 | A device that joins, or lost its own connection | Waits until Redis answers |
 | A device with an echo under way, one that is just resuming a lost data connection, or one that is taking over from another session | May end, and joins again |
 
+How long a gap may be, and how soon the next may come, was measured with 20,000
+devices and a Redis 2 ms away: three gaps of 8 and 10 seconds in a row, with
+Redis answering for 12 seconds after each, ended none. A Redis that falls silent
+for 3 seconds again and again, and answers for a third of a second in between,
+leaves no time to renew that many leases: most of the devices end 21 to 30
+seconds after it began.
+
 A device that you revoke while the relay hears nothing gets nothing new. What it
 has open ends within those 3 seconds, and its connection with the first answer,
 usually within a second or two. If no answer comes, the connection ends like any

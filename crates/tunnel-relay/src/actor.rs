@@ -451,7 +451,15 @@ const CONNECTION_HISTORY_EXHAUSTED: &str = "CONNECTION_HISTORY_EXHAUSTED";
 /// callbacks refill this cap immediately without rescanning the session map.
 /// Renewals that are due are dispatched before identity re-checks, oldest
 /// lease first, while the cursor advances only when a recheck is dispatched.
-const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 64;
+///
+/// After a gap in Redis every lease that fell due is in line, and how soon the
+/// last is renewed says how soon a second gap may come. Renewals go 32 in a
+/// script, so these are eight scripts at once.
+const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 256;
+
+/// Once no renewal is in line, identity re-checks use this much of the window.
+/// They are reads that can wait, and must not crowd out joins and calls.
+const MAX_RECHECKS_IN_FLIGHT: usize = 64;
 
 /// Nothing has been claimed for such a device, so it finds no owner in its way
 /// when it comes back.
@@ -648,6 +656,15 @@ impl MaintenanceBacklog {
         None
     }
 
+    /// How much may be in flight for the next entry to go.
+    fn window(&self) -> usize {
+        if self.due.is_empty() {
+            MAX_RECHECKS_IN_FLIGHT
+        } else {
+            MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT
+        }
+    }
+
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -662,7 +679,7 @@ impl MaintenanceBacklog {
 }
 
 fn maintenance_recheck_target(eligible: usize, rechecks: usize) -> usize {
-    rechecks.min(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT.max(eligible.div_ceil(4)))
+    rechecks.min(MAX_RECHECKS_IN_FLIGHT.max(eligible.div_ceil(4)))
 }
 
 /// Iterate sorted identity candidates after the last *dispatched* scope and
@@ -22341,7 +22358,7 @@ impl RelayActor {
     /// dispatching a command; a replacement session with the same device is
     /// protected by the complete SessionKey equality check.
     fn pump_maintenance(&mut self) {
-        while self.maintenance_in_flight < MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT {
+        while self.maintenance_in_flight < self.maintenance_backlog.window() {
             let Some((key, origin)) = self.maintenance_backlog.pop_next() else {
                 break;
             };
@@ -26439,8 +26456,8 @@ mod stream_identity_tests {
     use super::{
         AUTHORITY_UNAVAILABLE, CarrierKey, ChallengeAuthorizationResult, ControlOutbound,
         ControlRegistration, DataCarrier, DataOutbound, DataRegistration, DeviceChallenge,
-        DeviceScope, DeviceSession, DispatchRequest, M2Stream, MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT,
-        MAX_OWNER_UNREGISTER_EVENTS, MAX_ROTATION_TOMBSTONES, MaintenanceAuthorityCategory,
+        DeviceScope, DeviceSession, DispatchRequest, M2Stream, MAX_OWNER_UNREGISTER_EVENTS,
+        MAX_RECHECKS_IN_FLIGHT, MAX_ROTATION_TOMBSTONES, MaintenanceAuthorityCategory,
         MaintenanceAuthorityFailure, MaintenanceAuthorityOperation, MaintenanceBacklog,
         OwnerUnregisterKind, PeerFaultCause, QueueBudget, RecoveryRuntime, RelayActor, RelayError,
         RelayHandle, RotationJournalDecision, RotationRuntime, SessionKey,
@@ -33942,14 +33959,14 @@ mod stream_identity_tests {
     }
 
     /// M7-C32: one tick starts maintenance authority work for at most
-    /// `MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT` sessions, starts overdue
+    /// `MAX_RECHECKS_IN_FLIGHT` sessions, starts overdue
     /// renewals before identity re-checks regardless of where they sort,
     /// starts nothing more while that work is outstanding, and rotates the
     /// identity re-checks so every session is visited within
     /// `ceil(sessions / bound)` ticks.
     #[tokio::test]
     async fn tick_bounds_maintenance_fan_out_and_rotates_identity_rechecks() {
-        const SESSIONS: usize = 2 * MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT + 5;
+        const SESSIONS: usize = 2 * MAX_RECHECKS_IN_FLIGHT + 5;
         const OVERDUE_RENEWALS: usize = 3;
         let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
         let catalog = MemoryCatalog::new();
@@ -34030,7 +34047,7 @@ mod stream_identity_tests {
         let first = in_flight(&actor);
         assert_eq!(
             first.len(),
-            MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT,
+            MAX_RECHECKS_IN_FLIGHT,
             "one tick starts exactly the bounded number of sessions"
         );
         assert!(
@@ -34048,7 +34065,7 @@ mod stream_identity_tests {
         complete(&mut actor);
         actor.tick().await;
         let second = in_flight(&actor);
-        assert_eq!(second.len(), MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT);
+        assert_eq!(second.len(), MAX_RECHECKS_IN_FLIGHT);
         assert!(
             overdue.is_subset(&second),
             "renewals stay ahead of re-checks"
