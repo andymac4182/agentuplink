@@ -531,6 +531,8 @@ pub async fn start_cluster(
         MasqueCongestion::Cubic => PeerCongestion::Cubic,
         MasqueCongestion::Bbr => PeerCongestion::Bbr,
     };
+    // The first connection to each relay, and the further ones to each.
+    peer_limits.max_connections *= cluster.peer_connections;
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.
@@ -578,7 +580,8 @@ pub async fn start_cluster(
             .with_carriers(
                 &cluster.peer_transport,
                 peer_identity.tcp_client_config(&peer_ca)?,
-            )?;
+            )?
+            .with_connections(cluster.peer_connections);
     let rekey = PeerRekey::new(
         Arc::clone(&peer_identity),
         Arc::clone(&membership),

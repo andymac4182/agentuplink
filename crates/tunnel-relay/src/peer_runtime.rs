@@ -882,6 +882,8 @@ const DESTINATION_BUDGET_COMMANDS: usize = 64;
 
 struct BudgetCheckout {
     destination: PeerDestination,
+    /// The most connections this relay keeps to it.
+    connections: usize,
     reply: oneshot::Sender<ConnectionBudget>,
 }
 
@@ -906,14 +908,22 @@ impl DestinationBudgets {
 
     async fn run(mut checkouts: mpsc::Receiver<BudgetCheckout>) {
         let mut budgets: HashMap<PeerDestination, ConnectionBudget> = HashMap::new();
-        while let Some(BudgetCheckout { destination, reply }) = checkouts.recv().await {
+        while let Some(checkout) = checkouts.recv().await {
+            let BudgetCheckout {
+                destination,
+                connections,
+                reply,
+            } = checkout;
             if budgets.len() >= tunnel_transport::DEFAULT_PEER_DESTINATIONS
                 && !budgets.contains_key(&destination)
                 && let Some(evicted) = budgets.keys().next().cloned()
             {
                 budgets.remove(&evicted);
             }
-            let budget = budgets.entry(destination).or_default().clone();
+            let budget = budgets
+                .entry(destination)
+                .or_insert_with(|| ConnectionBudget::for_connections(connections))
+                .clone();
             let _ = reply.send(budget);
         }
     }
@@ -923,10 +933,15 @@ impl DestinationBudgets {
     async fn checkout(
         &self,
         destination: PeerDestination,
+        connections: usize,
     ) -> Result<ConnectionBudget, PeerRuntimeError> {
         self.owner
             .request(DESTINATION_BUDGET_COMMANDS, Self::run, |reply| {
-                BudgetCheckout { destination, reply }
+                BudgetCheckout {
+                    destination,
+                    connections,
+                    reply,
+                }
             })
             .await
             .ok_or(PeerRuntimeError::Closed)
@@ -2163,7 +2178,10 @@ impl PeerRuntime {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::EnvelopeSend);
         }
-        let budget = self.budgets.checkout(destination).await?;
+        let budget = self
+            .budgets
+            .checkout(destination, self.client.connections())
+            .await?;
         // A stream that raced the peer's GOAWAY may still be refused after it
         // was opened; the hook withdraws this route's readiness on that typed
         // outcome exactly as an open-time failure does above.
