@@ -119,6 +119,8 @@ export class Manager {
   readonly #accounts = new Map<string, Account>();
   /** Machines the worker is asking a provider about. */
   readonly #working = new Set<string>();
+  /** Customers whose turn is not over, so that a slow provider holds up only its own. */
+  readonly #turns = new Set<string>();
   readonly #created = new Map<string, number[]>();
 
   constructor(options: ManagerOptions) {
@@ -414,7 +416,22 @@ export class Manager {
 
   /** Do everything that is due.  Resolves when it has been tried once. */
   async tick(): Promise<void> {
-    await Promise.all((await this.#store.tenants()).map((tenant) => this.#tickOf(tenant)));
+    await this.#eachTenant('tick', (tenant) => this.#tickOf(tenant));
+  }
+
+  async #eachTenant(name: string, work: (tenant: string) => Promise<void>): Promise<void> {
+    await Promise.all((await this.#store.tenants()).map(async (tenant) => {
+      const turn = `${name}\0${tenant}`;
+      if (this.#turns.has(turn)) {
+        return;
+      }
+      this.#turns.add(turn);
+      try {
+        await work(tenant);
+      } finally {
+        this.#turns.delete(turn);
+      }
+    }));
   }
 
   async #tickOf(tenant: string): Promise<void> {
@@ -698,7 +715,9 @@ export class Manager {
       await this.#gone(record, 'removed_at_provider');
       return;
     }
-    const reason = REASONS[error.code] ?? 'provider_unavailable';
+    // Why it goes matters more than why it has not gone yet.
+    const reason = (record.state === 'deleting' ? record.reason : undefined)
+      ?? REASONS[error.code] ?? 'provider_unavailable';
     // `updatedAt` stays while the reason does, so it says how long it has been so.
     const isSame = record.reason === undefined || record.reason === reason;
     // A place at the provider can be free tomorrow.  Anything else is given up.
@@ -724,7 +743,7 @@ export class Manager {
 
   /** Compare the list with what each provider really has. */
   async sweep(): Promise<void> {
-    await Promise.all((await this.#store.tenants()).map(async (tenant) => {
+    await this.#eachTenant('sweep', async (tenant) => {
       try {
         const account = await this.#account(tenant);
         if (account !== null) {
@@ -734,7 +753,7 @@ export class Manager {
         // A list that could not be read says nothing about any machine.
         this.#log('sweep_failed', { tenant, code: driverError(error).code });
       }
-    }));
+    });
   }
 
   async #sweepOf(tenant: string, { driver }: Account): Promise<void> {
