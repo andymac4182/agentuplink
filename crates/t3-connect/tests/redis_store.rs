@@ -263,9 +263,146 @@ async fn activity_is_replaced_removed_and_never_replayed() {
     assert!(publish(Some(&state), "one").await.unwrap());
     assert!(!publish(None, "one").await.unwrap());
     assert_eq!(
-        store.activity(identity).await.unwrap(),
+        store.activity([identity]).await.unwrap(),
         std::slice::from_ref(&state)
     );
     assert!(publish(None, "two").await.unwrap());
-    assert!(store.activity(identity).await.unwrap().is_empty());
+    assert!(store.activity([identity]).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn records_that_are_read_together_are_all_there_or_an_error() {
+    let store = store().await;
+    let at = now();
+    let environments: Vec<_> = (0..3).map(|n| format!("env-{n}")).collect();
+    let identities = || {
+        environments.iter().map(|id| EnvironmentIdentity {
+            environment_id: id,
+            public_key: "key",
+        })
+    };
+    assert!(store.activity(identities()).await.unwrap().is_empty());
+    assert!(store.activity([]).await.unwrap().is_empty());
+    // The one in the middle shows nothing.
+    for (n, identity) in identities().enumerate().filter(|(n, _)| *n != 1) {
+        let state: AgentActivityState = serde_json::from_value(json!({
+            "environmentId": environments[n], "threadId": "t", "projectTitle": "p",
+            "threadTitle": "t", "phase": "running", "headline": "h", "modelTitle": "m",
+            "updatedAt": "2026-12-24T00:00:00.000Z", "deepLink": "/t"
+        }))
+        .unwrap();
+        let (jti, expires) = (format!("jti-{n}"), at.timestamp() + 60);
+        let published = store.publish_activity(identity, "t", Some(&state), &jti, expires, at);
+        assert!(published.await.unwrap());
+    }
+    let shown = store.activity(identities()).await.unwrap();
+    let shown: Vec<_> = shown.iter().map(|it| it.environment_id.as_str()).collect();
+    assert_eq!(shown, ["env-0", "env-2"]);
+
+    // More addresses than one round trip asks for, and most have no mailbox.
+    for (n, address) in ["address-0", "address-150"].iter().enumerate() {
+        let id = format!("r{n}");
+        let new = request(&id, address, "net", if n == 0 { "k0" } else { "k1" });
+        assert!(create(&store, new, at).await.is_some());
+    }
+    let addresses: Vec<_> = (0..201).map(|n| format!("address-{n}")).collect();
+    let active = store.active_host_requests(&addresses, at).await.unwrap();
+    assert_eq!(active.len(), 2);
+    assert!(
+        store
+            .active_host_requests(&[], at)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// Commit another write between the first read and its compare-and-set.
+// These callbacks are synchronous, so let Tokio run the connection driver
+// while we wait for the competing edit. No sleeps or timing assumptions.
+fn interleave<T>(write: impl Future<Output = T>) -> T {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(write))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn an_environment_edit_retries_on_a_concurrent_link() {
+    let store = store().await;
+    link(&store, "ann", &LAPTOP).await;
+    let other = Host {
+        environment_id: "env-2",
+        public_key: "key-2",
+        endpoint_key: "bbbbbbbbbbbbbbbb",
+    };
+    let mut attempts = 0;
+    let changed = store
+        .update_environment("ann", "env-1", |environment| {
+            attempts += 1;
+            if attempts == 1 {
+                interleave(link(&store, "ann", &other));
+            }
+            environment.label.push('!');
+            true
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(changed.label, "Laptop!");
+
+    // Even an edit made before returning false stays local.
+    store
+        .update_environment("ann", "env-1", |environment| {
+            environment.label.clear();
+            false
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let account = store.account("ann").await.unwrap();
+    assert_eq!(account.environments["env-1"].label, "Laptop!");
+    assert_eq!(account.environments["env-2"].public_key, other.public_key);
+    assert!(store.unlink("ann", "env-1").await.unwrap().is_some());
+    assert!(store.environment("ann", "env-2").await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_host_poll_retries_on_a_concurrent_request() {
+    let store = store().await;
+    let at = now();
+    let add =
+        |id: &'static str, key: &'static str| create(&store, request(id, "ann", "net", key), at);
+    assert_eq!(add("one", "k1").await.as_deref(), Some("one"));
+    let mut attempts = 0;
+    let outcome = store
+        .change_host_request("one", at, |current| {
+            attempts += 1;
+            if attempts == 1 {
+                assert_eq!(interleave(add("two", "k2")).as_deref(), Some("two"));
+            }
+            current.last_seen_at += Duration::seconds(1);
+            true
+        })
+        .await
+        .unwrap();
+    assert_eq!(attempts, 2);
+    let TransitionOutcome::Moved(changed) = outcome else {
+        panic!("the first request remains pending");
+    };
+    assert_eq!(changed.last_seen_at, at + Duration::seconds(1));
+
+    let refused = store
+        .change_host_request("one", at, |current| {
+            current.status = HostRequestStatus::Rejected;
+            false
+        })
+        .await
+        .unwrap();
+    assert!(matches!(refused, TransitionOutcome::Refused(_)));
+    let saved = store.host_request("one").await.unwrap().unwrap();
+    assert_eq!(saved.status, HostRequestStatus::Pending);
+    assert_eq!(saved.last_seen_at, changed.last_seen_at);
+    assert!(store.host_request("two").await.unwrap().is_some());
 }

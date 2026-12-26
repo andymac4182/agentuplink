@@ -128,8 +128,8 @@ export class T3Host {
     return output;
   }
 
-  /** `t3 serve`, up to its machine being online. */
-  async start() {
+  /** `t3 serve`, up to its machine being online, if the relay can tell. */
+  async start(online = true) {
     const port = await new Promise((resolve) => {
       const server = net.createServer().listen(0, "127.0.0.1", () => {
         const { port } = server.address();
@@ -150,7 +150,7 @@ export class T3Host {
     });
     this.environmentId = listed.environmentId;
     this.endpoint = listed.endpoint.httpBaseUrl;
-    await this.online();
+    if (online) await this.online();
   }
 
   async online(seconds = 60) {

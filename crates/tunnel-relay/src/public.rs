@@ -25,7 +25,7 @@ use tunnel_http_forward::Profile;
 use tunnel_protocol::HttpWindow;
 use tunnel_public::{
     Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls, Whereabouts,
-    adapter::BoxFuture,
+    adapter::BoxFuture, process_name,
 };
 use uuid::Uuid;
 
@@ -112,11 +112,6 @@ pub fn public_edge(config: &ServeConfig) -> Result<PublicEdge, StartupError> {
             tunnel_public::proxy_profile(),
         ])?,
     })
-}
-
-/// A relay's process among those of its cluster.
-fn process_name(node_id: &str, boot_id: &str) -> String {
-    format!("{node_id}/{boot_id}")
 }
 
 /// The catalog's owner records, as every request to a peer reads them.

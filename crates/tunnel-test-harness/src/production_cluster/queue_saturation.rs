@@ -150,7 +150,7 @@ use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tunnel_core::RotationConfig;
-use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus};
 use uuid::Uuid;
 
 /// Rotation schedule for this gate.
@@ -2314,7 +2314,6 @@ async fn connect_client(config: tunnel_exit_node::ConnectConfig) -> Result<Conne
         tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await

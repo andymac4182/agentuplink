@@ -287,7 +287,7 @@ pub(crate) async fn worked(app: Arc<App>, owner: EnvironmentOwner) {
     let Some(machine) = runs_on(&app, identity).await else {
         return;
     };
-    let told = match app.store.activity(identity).await {
+    let told = match app.store.activity([identity]).await {
         Ok(states) => {
             let what = json!({ "busy": is_working(&states, Utc::now()) });
             report(&app, &owner.user_id, &machine, &what).await
