@@ -3219,9 +3219,21 @@ fn parse_uuid(value: &str) -> Result<Uuid, ()> {
     Uuid::parse_str(value).map_err(|_| ())
 }
 
+/// Told by whoever leads a device socket here, to learn that the socket has
+/// proved its key.  Only code of this process can put one on a request.
+#[derive(Clone)]
+pub struct KeyProved(pub tokio_util::sync::CancellationToken);
+
+fn key_proved(told: Option<Extension<KeyProved>>) {
+    if let Some(Extension(KeyProved(proved))) = told {
+        proved.cancel();
+    }
+}
+
 async fn control(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    proved: Option<Extension<KeyProved>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -3258,6 +3270,7 @@ async fn control(
             else {
                 return;
             };
+            key_proved(proved);
             handle_control_ingress(
                 masque::DeviceSocket::WebSocket(Box::new(socket)),
                 identity,
@@ -3271,6 +3284,7 @@ async fn control(
 async fn data(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    proved: Option<Extension<KeyProved>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -3341,6 +3355,7 @@ async fn data(
             else {
                 return;
             };
+            key_proved(proved);
             handle_data_ingress(
                 masque::DeviceSocket::WebSocket(Box::new(socket)),
                 identity,
