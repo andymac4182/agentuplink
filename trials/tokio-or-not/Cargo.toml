@@ -1,0 +1,25 @@
+# A race between async runtimes for one small relay. Trials only: outside the
+# product's workspace, never shipped. See README.md.
+[workspace]
+
+[package]
+name = "tokio-or-not"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+async-executor = "1.14"
+async-io = "2.7"
+bytes = "1"
+compio = { version = "0.19.2", default-features = false, features = ["runtime", "net", "io", "io-uring", "polling", "time"] }
+futures-lite = "2"
+hdrhistogram = { version = "7", default-features = false }
+httparse = "1"
+libc = "0.2"
+monoio = { version = "0.2.4", default-features = false, features = ["iouring", "sync", "async-cancel", "bytes"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+
+[profile.release]
+debug = "line-tables-only"
