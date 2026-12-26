@@ -4,14 +4,7 @@
 //! buffer, and the way back, are kept for the next command of the same
 //! thread, so a command on a warm thread allocates nothing.
 
-use std::{
-    cell::RefCell,
-    io::Write,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{cell::RefCell, io::Write, sync::Arc};
 
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -21,6 +14,7 @@ use tokio::{
 use crate::{
     error::Error,
     reply::{Value, Values},
+    words::Gone,
 };
 
 /// Room for `*<count>\r\n` with one digit, which most commands have.
@@ -57,7 +51,7 @@ pub(crate) struct Parcel {
     pub(crate) deadline: Instant,
     pub(crate) outcome: Result<(), Error>,
     /// Set in the step that hands the command to the connection.
-    pub(crate) sent: Arc<AtomicBool>,
+    pub(crate) sent: Arc<Gone>,
     back: UnboundedSender<Box<Parcel>>,
 }
 
@@ -80,7 +74,7 @@ impl Parcel {
 pub(crate) struct Caller {
     parcel: Option<Box<Parcel>>,
     answers: UnboundedReceiver<Box<Parcel>>,
-    sent: Arc<AtomicBool>,
+    sent: Arc<Gone>,
 }
 
 /// What a thread keeps.  The last one kept is the next one used, so those at
@@ -93,18 +87,26 @@ struct Kept {
     /// The fewest there were since the last look back, and when the next is.
     fewest: usize,
     until: u32,
+    /// When buffers have to go, how large they are: a caller without one gets
+    /// one like that, instead of one that has to grow.
+    typical: usize,
 }
 
 impl Kept {
-    fn take(&mut self) -> Option<Caller> {
+    fn take(&mut self) -> Caller {
         self.until -= 1;
         if self.until == 0 {
             self.look_back();
         }
-        let caller = self.callers.pop();
+        let mut caller = self.callers.pop().unwrap_or_else(Caller::new);
         self.fewest = self.fewest.min(self.callers.len());
         self.bare = self.bare.min(self.callers.len());
-        self.bytes -= caller.as_ref().map_or(0, Caller::room);
+        self.bytes -= caller.room();
+        if caller.room() == 0
+            && let Some(parcel) = caller.parcel_mut()
+        {
+            parcel.bytes = Vec::with_capacity(self.typical);
+        }
         caller
     }
 
@@ -117,6 +119,7 @@ impl Kept {
         self.bare = self.bare.saturating_sub(idle);
         self.fewest = self.callers.len();
         self.until = LOOK_BACK;
+        self.typical = FIRST_BUFFER;
     }
 
     fn keep(&mut self, mut caller: Caller) {
@@ -124,6 +127,9 @@ impl Kept {
             return;
         }
         let room = caller.room();
+        if self.bytes + room > KEPT_BYTES {
+            self.typical = room.max(FIRST_BUFFER);
+        }
         while self.bytes + room > KEPT_BYTES {
             // The one that was used the longest ago gives up its buffer.
             let Some(oldest) = self.callers.get_mut(self.bare) else {
@@ -147,6 +153,7 @@ thread_local! {
             bare: 0,
             fewest: 0,
             until: LOOK_BACK,
+            typical: FIRST_BUFFER,
         })
     };
 }
@@ -155,9 +162,7 @@ impl Caller {
     fn take() -> Self {
         KEPT_HERE
             .try_with(|kept| kept.borrow_mut().take())
-            .ok()
-            .flatten()
-            .unwrap_or_else(Self::new)
+            .unwrap_or_else(|_| Self::new())
     }
 
     fn give_up_buffer(&mut self) {
@@ -173,10 +178,10 @@ impl Caller {
 
     fn new() -> Self {
         let (back, answers) = unbounded_channel();
-        let sent = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(Gone::new());
         Self {
             parcel: Some(Box::new(Parcel {
-                bytes: Vec::with_capacity(FIRST_BUFFER),
+                bytes: Vec::new(),
                 commands: 0,
                 deadline: Instant::now(),
                 outcome: Ok(()),
@@ -198,13 +203,13 @@ impl Caller {
     pub(crate) fn hand_over(&mut self, deadline: Instant) -> Option<Box<Parcel>> {
         let mut parcel = self.parcel.take()?;
         parcel.deadline = deadline;
-        self.sent.store(false, Ordering::Relaxed);
+        self.sent.reset();
         Some(parcel)
     }
 
     /// Whether the command had left.  Only for a caller whose parcel is lost.
     pub(crate) fn had_left(&self) -> bool {
-        self.sent.load(Ordering::Acquire)
+        self.sent.get()
     }
 
     pub(crate) fn put_back(&mut self, parcel: Box<Parcel>) {

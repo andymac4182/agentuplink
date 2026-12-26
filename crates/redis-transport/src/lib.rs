@@ -14,6 +14,11 @@ mod line;
 mod reply;
 mod request;
 mod shared;
+mod words;
+
+mod atomics {
+    pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+}
 
 pub use connect::{ConnectConfig, Dial, Endpoint, Factory, Fresh, Login, Stream, Verified, Verify};
 pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, Violation};
