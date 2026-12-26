@@ -605,7 +605,7 @@ async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
         }
         drop(all);
     };
-    let (entered, ()) = tokio::join!(state.enter(&oidc, &stage.authorization), freed);
+    let (entered, ()) = tokio::join!(state.enter(&oidc, &stage.authorization, None), freed);
     assert!(matches!(entered, Err(super::NotEntered::Unready)));
     drop(entered);
     stage.assert_nothing_is_held(&[]).await;

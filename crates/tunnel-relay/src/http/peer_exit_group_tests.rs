@@ -269,6 +269,120 @@ async fn a_kept_list_belongs_to_one_caller() {
     ingress.relays.shutdown().await;
 }
 
+/// What one call came to: its status, the exit that got it, and what it read.
+type Went = (u16, Option<Uuid>, (usize, usize));
+
+/// One call that either exit may get, a request or a CONNECT.
+async fn to_either(
+    ingress: &mut ProxyIngress,
+    selector: &str,
+    other: &mut Exit,
+    connects: bool,
+) -> Went {
+    let before = (ingress.gate.common_reads(), reads(ingress));
+    let mut call = answer(if connects {
+        let path = "/.well-known/masque/tcp/localhost/5900/";
+        let connection = "Connection: Upgrade\r\nUpgrade: connect-tcp";
+        ingress.send_to(path, connection, selector, 0).await
+    } else {
+        ingress.send(selector, 0).await
+    });
+    let refusal = tunnel_protocol::open_refusal::EXPORT_NOT_ALLOWLISTED;
+    let (reply, exit) = tokio::select! {
+        reply = &mut call => (reply, None),
+        _ = other.answer_open() => (call.await, Some(other.key.device_id)),
+        _ = ingress.relays.refuse_open(refusal, false) => (call.await, Some(device_id())),
+    };
+    assert_eq!(reads(ingress), before.1, "nothing is read twice");
+    let (groups, exits) = ingress.gate.common_reads();
+    let cost = (groups - before.0.0, exits - before.0.1);
+    (reply.expect("an answer").0, exit, cost)
+}
+
+/// Requests and CONNECTs of one caller take turns within a list's first half
+/// second. A list read for one never serves the other: only the second exit
+/// takes connections, and a caller may be allowed requests alone, by its grant
+/// or by its token.
+#[tokio::test]
+async fn a_kept_list_for_requests_serves_no_connect() {
+    let (mut ingress, group, mut other, selector) = listed("peer-group-list-connect").await;
+    ingress.relays.seed_a_member_without_a_grant().await;
+    let (requests, connects) = (crate::HTTP_FORWARD_OPERATION, crate::HTTP_CONNECT_OPERATION);
+    let second = other.key.device_id;
+    let mut takes_both = member(second, group);
+    takes_both.capabilities["operations"] = serde_json::json!([requests, connects]);
+    takes_both.capabilities[crate::provisioning::PROXY_OPTIONS_CAPABILITY] =
+        serde_json::json!({ "connect": true });
+    let may = |principal_id, exit, operations: &[&str]| GrantSpec {
+        principal_id,
+        permissions: PermissionSet {
+            operations: operations.iter().map(|&it| it.to_owned()).collect(),
+        },
+        ..proxy_grant(exit)
+    };
+    // The first exit's grant names CONNECT too, so its service alone decides.
+    let grants = [device_id(), second].into_iter().flat_map(|exit| {
+        [
+            may(user_id(), exit, &[requests, connects]),
+            may(stranger_id(), exit, &[requests]),
+        ]
+    });
+    ingress
+        .seed(CatalogFixture {
+            services: vec![member(device_id(), group), takes_both],
+            grants: grants.collect(),
+            ..CatalogFixture::default()
+        })
+        .await;
+    let relays = &ingress.relays;
+    let both = relays.token_naming(SUBJECT, &[requests, connects]);
+    let token_for_requests = relays.token_naming(SUBJECT, &[requests]);
+    let grant_for_requests = relays.token_naming(STRANGER, &[requests, connects]);
+    let calls = [
+        (&both, false),
+        (&both, true),
+        (&token_for_requests, true),
+        (&grant_for_requests, false),
+        (&grant_for_requests, true),
+    ];
+    let mut went: Vec<[Went; 2]> = Vec::new();
+    // Until a slow computer has done it in time.
+    for _ in 0..20 {
+        tokio::time::sleep(crate::config::MAX_EXIT_GROUP_LIST).await;
+        let started = Instant::now();
+        let mut rounds = [Vec::new(), Vec::new()];
+        for round in &mut rounds {
+            for (token, connects) in calls {
+                ingress.relays.token.clone_from(token);
+                round.push(to_either(&mut ingress, &selector, &mut other, connects).await);
+            }
+        }
+        let [first, next] = rounds;
+        went = first.into_iter().zip(next).map(<[Went; 2]>::from).collect();
+        if started.elapsed() < Duration::from_millis(500) {
+            break;
+        }
+    }
+    let whole = |[first, next]: [Went; 2]| (first.0, first.1, next.0, next.1);
+    // The two exits take requests in turn.
+    for requests in [went[0], went[3]] {
+        assert_eq!(requests.map(|it| it.0), [503; 2]);
+        assert!(requests[0].1.is_some() && requests[1].1.is_some());
+        assert_ne!(requests[0].1, requests[1].1);
+    }
+    // Every CONNECT goes to the only exit that takes them.
+    assert_eq!(whole(went[1]), (503, Some(second), 503, Some(second)));
+    // Nothing is sent for those who may only send requests.
+    assert_eq!(whole(went[2]), (403, None, 403, None));
+    assert_eq!(whole(went[4]), (404, None, 404, None));
+    // Each kind reads the group for itself, once. A caller without an exit
+    // keeps no list, and a token that doesn't name CONNECT reads nothing.
+    let costs = [0, 1, 3, 2, 4].map(|it: usize| went[it].map(|it| it.2));
+    let kept = [(1, 0), (0, 1)];
+    assert_eq!(costs, [kept, kept, kept, [(0, 0); 2], [(1, 0); 2]]);
+    ingress.relays.shutdown().await;
+}
+
 /// The common read may bring exits of other groups, from an index that is not
 /// ready, and exits that can't take this call's workload. One of those that
 /// cannot be read stops no call, but one that could have taken it does.

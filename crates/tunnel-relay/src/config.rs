@@ -2227,12 +2227,22 @@ impl ServeConfig {
     pub fn listener_descriptor_demand(&self) -> u64 {
         let own = if self.has_own_listeners() {
             let limit = self.listener_max_connections as u64;
-            2 * (limit + self.listener_refusal_margin as u64) + u64::from(self.device_masque)
+            2 * (limit + self.listener_refusal_margin as u64)
+                + 2 * self.waiting_descriptor_demand()
+                + u64::from(self.device_masque)
         } else {
             0
         };
         own.saturating_add(self.public_descriptor_demand())
             .saturating_add(self.upgraded_device_descriptor_demand())
+    }
+
+    /// Connections that wait for a place on one full listener.
+    fn waiting_descriptor_demand(&self) -> u64 {
+        if self.listener_refusal_margin == 0 {
+            return 0;
+        }
+        tunnel_transport::MAX_WAITING as u64
     }
 
     /// What the listeners of `[public]` can hold besides devices.
@@ -2257,6 +2267,10 @@ impl ServeConfig {
                     "2 x (listener_max_connections {} + listener_refusal_margin {})",
                     self.listener_max_connections, self.listener_refusal_margin,
                 ));
+                let waiting = self.waiting_descriptor_demand();
+                if waiting > 0 {
+                    parts.push(format!("2 x {waiting} connections that wait for a place"));
+                }
                 if self.device_masque {
                     parts.push("1 MASQUE QUIC socket".to_owned());
                 }
@@ -2359,11 +2373,13 @@ impl ServeConfig {
             consumer: tunnel_transport::AcceptedSocketOptions {
                 capacity,
                 turnover: Some(self.listener_turnover()),
+                strangers_make_room: true,
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             device: tunnel_transport::AcceptedSocketOptions {
                 capacity,
                 congestion: self.device_tcp_congestion.kernel_name(),
+                strangers_make_room: true,
                 tcp_start: TcpStart::new(self.device_tcp_slow_start),
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
@@ -3501,15 +3517,15 @@ consumer_tls_private_key = "consumer-key.pem"
     fn descriptor_limit_warning_follows_listener_capacity() {
         let config = ServeConfig::parse(valid_toml()).expect("valid");
         assert_eq!(config.upgraded_device_descriptor_demand(), 2_056);
-        assert_eq!(config.listener_descriptor_demand(), 2_216);
+        assert_eq!(config.listener_descriptor_demand(), 2_728);
         assert!(config.descriptor_limit_warning(None).is_none());
-        assert!(config.descriptor_limit_warning(Some(2_216)).is_none());
+        assert!(config.descriptor_limit_warning(Some(2_728)).is_none());
         assert!(config.descriptor_limit_warning(Some(1_048_576)).is_none());
         let warning = config
-            .descriptor_limit_warning(Some(2_215))
+            .descriptor_limit_warning(Some(2_727))
             .expect("a limit below demand warns");
         assert!(
-            warning.contains("2215") && warning.contains("2216"),
+            warning.contains("2727") && warning.contains("2728"),
             "{warning}"
         );
         let large = ServeConfig::parse(&format!(
@@ -3517,23 +3533,23 @@ consumer_tls_private_key = "consumer-key.pem"
             valid_toml()
         ))
         .expect("large");
-        assert_eq!(large.listener_descriptor_demand(), 10_280);
+        assert_eq!(large.listener_descriptor_demand(), 10_792);
         assert!(large.descriptor_limit_warning(Some(256)).is_some());
 
         let fleet = ServeConfig::parse(&format!("max_devices = 25000\n{}", valid_toml()))
             .expect("fleet-sized device limit");
         // Two sockets for each, and as many more as may rotate at once.
         assert_eq!(fleet.upgraded_device_descriptor_demand(), 50_196);
-        assert_eq!(fleet.listener_descriptor_demand(), 50_356);
+        assert_eq!(fleet.listener_descriptor_demand(), 50_868);
 
         let mut masque = config;
         masque.device_masque = true;
-        assert_eq!(masque.listener_descriptor_demand(), 2_217);
+        assert_eq!(masque.listener_descriptor_demand(), 2_729);
         let warning = masque
-            .descriptor_limit_warning(Some(2_216))
+            .descriptor_limit_warning(Some(2_728))
             .expect("UDP descriptors counted");
-        assert!(warning.contains("2216") && warning.contains("2217") && warning.contains("MASQUE"));
-        assert!(masque.descriptor_limit_warning(Some(2_217)).is_none());
+        assert!(warning.contains("2728") && warning.contains("2729") && warning.contains("MASQUE"));
+        assert!(masque.descriptor_limit_warning(Some(2_729)).is_none());
         assert!(masque.descriptor_limit_warning(None).is_none());
         masque.listener_max_connections = 1;
         masque.listener_refusal_margin = 0;
@@ -3560,8 +3576,8 @@ consumer_tls_private_key = "consumer-key.pem"
         for (config, listeners) in [
             (with(&alone, ""), 4_096),
             (with(&alone, TO_CONNECT), 2 * 4_096),
-            (with(valid_toml(), ""), 160 + 4_096),
-            (with(valid_toml(), TO_CONNECT), 160 + 2 * 4_096),
+            (with(valid_toml(), ""), 160 + 2 * 256 + 4_096),
+            (with(valid_toml(), TO_CONNECT), 160 + 2 * 256 + 2 * 4_096),
         ] {
             let demand = listeners + devices;
             assert_eq!(config.listener_descriptor_demand(), demand);

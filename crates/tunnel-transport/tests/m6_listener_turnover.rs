@@ -126,6 +126,21 @@ async fn echo_upgrade(mut request: Request) -> Response {
     response
 }
 
+/// Stands in for the relay's check of a token.
+async fn show_who_it_is(request: Request, next: axum::middleware::Next) -> Response {
+    if request.uri().query() == Some("known")
+        && let Some(standing) = request
+            .extensions()
+            .get::<tunnel_transport::ConnectionStanding>()
+        && !standing.has_shown_who_it_is()
+    {
+        let mut refusal = Response::new(Body::empty());
+        *refusal.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        return refusal;
+    }
+    next.run(request).await
+}
+
 struct Fixture {
     address: SocketAddr,
     http1: Arc<rustls::ClientConfig>,
@@ -140,6 +155,32 @@ impl Fixture {
         capacity: ListenerCapacity,
         turnover: Option<ListenerTurnover>,
     ) -> TestResult<Self> {
+        Self::start_with(AcceptedSocketOptions {
+            capacity,
+            turnover,
+            ..AcceptedSocketOptions::default()
+        })
+        .await
+    }
+
+    /// Connections without a request for a path with `?known` give their
+    /// place to a new one.
+    async fn start_with_room(
+        listener: &'static str,
+        places: usize,
+        turnover: ListenerTurnover,
+    ) -> TestResult<Self> {
+        Self::start_with(AcceptedSocketOptions {
+            listener: Some(listener),
+            capacity: full(places),
+            turnover: Some(turnover),
+            strangers_make_room: true,
+            ..AcceptedSocketOptions::default()
+        })
+        .await
+    }
+
+    async fn start_with(options: AcceptedSocketOptions) -> TestResult<Self> {
         let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
         let mut params = CertificateParams::default();
         params
@@ -177,7 +218,8 @@ impl Fixture {
                 axum::routing::post(|body: String| async { body }),
             )
             .route("/big", get(|| async { vec![7_u8; BIG_BODY] }))
-            .route("/upgrade", any(echo_upgrade));
+            .route("/upgrade", any(echo_upgrade))
+            .layer(axum::middleware::from_fn(show_who_it_is));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let address = listener.local_addr()?;
         let diagnostics = AcceptedSocketDiagnostics::new();
@@ -189,9 +231,7 @@ impl Fixture {
             cancel.clone(),
             AcceptedSocketOptions {
                 diagnostics: Some(diagnostics.clone()),
-                capacity,
-                turnover,
-                ..AcceptedSocketOptions::default()
+                ..options
             },
             holding_timeouts(),
         ));
@@ -863,8 +903,9 @@ async fn under_pressure_a_connection_without_work_gives_its_place_up() -> TestRe
 }
 
 /// Work keeps a connection: a quiet event stream, an answer that takes its
-/// time, an upload whose client pauses, and a download that its client takes slowly but steadily. All are
-/// three times as old as the budget at their end, and whole.
+/// time, an upload whose client pauses, and a download that its client takes
+/// slowly but steadily. All are three times as old as the budget at their end,
+/// and whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn under_pressure_work_is_never_cut() -> TestResult {
     use http_body_util::BodyExt;
@@ -980,5 +1021,185 @@ async fn a_single_arrival_is_enough_for_an_idle_place() -> TestResult {
     assert_eq!(get_http1(&mut late, "/quick").await?.status, 200);
     assert_eq!(fixture.diagnostics.capacity_refusals(), 0);
     drop((idle, late));
+    fixture.shutdown().await
+}
+
+/// Long enough that nothing gives way for want of work.
+const TEN_MINUTES: ListenerTurnover = ListenerTurnover {
+    max_age: Duration::from_secs(600),
+    max_requests: 1_000_000,
+};
+
+/// How long the listener lets a connection stay without knowing who it is
+/// from, and a little.
+const TIME_TO_SHOW: Duration = Duration::from_millis(2_100);
+
+async fn ask_known(fixture: &Fixture) -> TestResult<(u16, TlsStream<TcpStream>)> {
+    let mut stream = fixture.connect().await?;
+    let status = get_http1(&mut stream, "/quick?known").await?.status;
+    Ok((status, stream))
+}
+
+/// Whatever strangers do with their connections, a caller gets a place at its
+/// first try. Once callers hold them all, they keep them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_give_their_places_to_callers_and_callers_keep_theirs() -> TestResult {
+    let fixture = Fixture::start_with_room("strangers", 5, TEN_MINUTES).await?;
+    // One that says nothing, one that only shakes hands, one that has asked
+    // for something, one that takes nothing and one that never stops asking.
+    let silent = TcpStream::connect(fixture.address).await?;
+    let hands = fixture.connect().await?;
+    let mut asked = fixture.connect().await?;
+    assert_eq!(get_http1(&mut asked, "/quick").await?.status, 200);
+    let takes_nothing = ask_without_room(&fixture, "/big", 90).await?;
+    let mut busy = fixture.connect().await?;
+    let busy = tokio::spawn(async move {
+        let mut answers = 0;
+        while get_http1(&mut busy, "/quick").await.is_ok() {
+            answers += 1;
+        }
+        answers
+    });
+    tokio::time::sleep(TIME_TO_SHOW).await;
+    let mut callers = Vec::new();
+    for caller in 0..5 {
+        let started = Instant::now();
+        let (status, stream) = ask_known(&fixture).await?;
+        assert_eq!(status, 200, "caller {caller}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        callers.push(stream);
+    }
+    assert!(busy.await? > 0);
+    drop((silent, hands, asked, takes_nothing));
+    for _ in 0..2 {
+        assert_eq!(ask_known(&fixture).await?.0, 503, "all are callers' now");
+    }
+    for stream in &mut callers {
+        assert_eq!(get_http1(stream, "/quick").await?.status, 200);
+    }
+    drop(callers);
+    fixture.shutdown().await
+}
+
+/// A browser opens a connection and asks on it a second later, while others
+/// come in all the time: it is served. What it has upgraded is never cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_has_time_to_show_who_it_is() -> TestResult {
+    let fixture = Fixture::start_with_room("time-to-show", 4, TEN_MINUTES).await?;
+    let mut upgraded = fixture.connect().await?;
+    upgraded
+        .write_all(
+            format!(
+                "GET /upgrade?known HTTP/1.1\r\nHost: {SERVER_NAME}\r\n\
+                 Connection: upgrade\r\nUpgrade: synthetic-echo\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    upgraded.flush().await?;
+    assert_eq!(read_http1(&mut upgraded).await?.status, 101);
+    let stop = CancellationToken::new();
+    let mut others = Vec::new();
+    for _ in 0..8 {
+        let (address, stop) = (fixture.address, stop.clone());
+        others.push(tokio::spawn(async move {
+            while !stop.is_cancelled() {
+                if let Ok(mut stream) = TcpStream::connect(address).await {
+                    let _ = timeout(Duration::from_secs(4), stream.read(&mut [0; 16])).await;
+                }
+            }
+        }));
+    }
+    let mut served = 0;
+    let started = Instant::now();
+    while served < 3 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{served} served"
+        );
+        let refused = fixture.diagnostics.capacity_refusals();
+        let Ok(mut early) = fixture.connect().await else {
+            continue;
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        match get_http1(&mut early, "/quick?known").await {
+            Ok(answer) if answer.status == 200 => served += 1,
+            Ok(answer) => assert_eq!(answer.status, 503, "{}", answer.head),
+            Err(error) => assert!(
+                fixture.diagnostics.capacity_refusals() > refused,
+                "a place was taken back within a second: {error}"
+            ),
+        }
+    }
+    stop.cancel();
+    for other in others {
+        other.await?;
+    }
+    upgraded.write_all(b"still here").await?;
+    upgraded.flush().await?;
+    let mut echoed = [0; 10];
+    timeout(Duration::from_secs(5), upgraded.read_exact(&mut echoed)).await??;
+    assert_eq!(&echoed, b"still here");
+    fixture.shutdown().await
+}
+
+fn counted(listener: &str) -> (u64, u64) {
+    tunnel_transport::listener_fairness()
+        .iter()
+        .find(|one| one.listener == listener)
+        .map_or((0, 0), |one| (one.made_room, one.untaken_answers))
+}
+
+/// Strangers first, then a caller without a request. A caller that has paused
+/// its download gives way when no one else has for a while, however long it
+/// was paused before, and never while there is room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_answer_of_a_caller_gives_way_last() -> TestResult {
+    let fixture = Fixture::start_with_room("paused", 3, ONE_SECOND).await?;
+    let paused = ask_without_room(&fixture, "/big?known", 1).await?;
+    let (_, mut idle) = ask_known(&fixture).await?;
+    let mut stranger = fixture.connect().await?;
+    assert_eq!(get_http1(&mut stranger, "/quick").await?.status, 200);
+    let (mut paused_read, paused_write) = tokio::io::split(paused);
+    let paused_until = tokio::spawn(async move {
+        let mut bytes = [0; 1024];
+        while paused_read
+            .read(&mut bytes)
+            .await
+            .is_ok_and(|read| read > 0)
+        {}
+        Instant::now()
+    });
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    assert_eq!(fixture.diagnostics.fairness_recycles(), 0);
+    let mut served = Vec::new();
+    while served.len() < 2 {
+        let (status, mut stream) = ask_known(&fixture).await?;
+        if status == 200 {
+            served.push(tokio::spawn(async move {
+                while let Ok(answer) = get_http1(&mut stream, "/slow").await {
+                    if answer.closes() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+    let both = Instant::now();
+    assert!(closed_within(&mut idle, Duration::from_secs(1)).await);
+    assert!(closed_within(&mut stranger, Duration::from_secs(1)).await);
+    assert_eq!(counted("paused"), (1, 0));
+    assert!(!paused_until.is_finished(), "the paused answer went first");
+    // Busy callers hold the two others, and give them up between two answers.
+    // Without that it would take three seconds.
+    while counted("paused").1 == 0 {
+        assert!(both.elapsed() < Duration::from_secs(25), "never given up");
+        let _ = ask_known(&fixture).await;
+    }
+    assert!(paused_until.await? > both);
+    drop(paused_write);
+    for stream in served {
+        stream.await?;
+    }
     fixture.shutdown().await
 }
