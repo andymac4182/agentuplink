@@ -50,14 +50,35 @@ charge the entire backing allocation until its last slice drops. A pending
 HTTP/3 write may retain that allocation past cancellation. Drop the send
 half on cancellation. Returning application credit does not prove delivery.
 
-Apply the receive window before the handshake and on the live connection.
-QUIC cannot retract credit already advertised. Set the aggregate
-window to the configured body budget plus 3 KiB of headroom for HTTP/3
-control and QPACK. Bound each stream by its own budget with a 1 KiB
-minimum for control traffic. QUIC shares connection credit across streams,
-so this headroom is not a dedicated reservation. Application body limits
-stay exact. The probe uses one deadline for the handshake, setup, request
-and response, and drops the driver with the exchange.
+## HTTP/3 under pressure
+
+Apply both windows before the handshake. QUIC cannot retract credit.
+The connection still advertises the configured body budget plus 3 KiB for
+control and QPACK traffic. The default 256 KiB stream starts with 2 KiB
+of additional framing space. Larger headers can still cost another round
+trip. Explicit small windows keep their original limits.
+
+The local [Quinn patch](../vendor/quinn-proto/UPSTREAM_PATCH.md) protects
+a share for each stream while allowing the sender to use surplus credit on
+the first flight. Readers that consume more can borrow unused credit.
+Only a final receive retirement returns the grant. For a maximum-sized pending
+application write on every other slot, the last chunked send halves its frame size
+to leave room for a concurrent reply. All reservations remain mandatory.
+A caller retaining chunks can still run out of application budget.
+
+Deploy both peers before relying on the last slot. A legacy sender can
+consume all connection credit. A new sender can protect a fixed-window
+Quinn reader when stream counts and aggregate windows match and fit the
+reservation. Keep windows and slot counts stable for the connection lifetime.
+Profiles above 128 streams use ordinary QUIC credit. A link with a growing
+offer needs a separate budget even if its first offer is only 128. Reserve
+any larger per-link window at admission and hold it through drain.
+Recheck old senders, custom windows and the actual carrier before rollout.
+
+The probe uses one deadline for setup and the request and response. Its
+silent-response test requires actual admission and checks cleanup on both
+sides. The loopback fixture limits delayed traffic to 8,192 packets and
+16 MiB of payload and recycles small packet storage.
 
 ## Verification
 
@@ -67,6 +88,8 @@ Run the shared tests from this checkout.
 cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-features
 cargo test --locked -p ninep-wire -p tunnel-fs-ninep
 cargo test --locked -p tunnel-transport --test m6_listener_capacity --test m6_listener_turnover --test m7_listener_permits
+cargo test --locked -p tunnel-transport --test peer_stalls
+cargo test --release --locked -p tunnel-transport --test peer_stalls -- --ignored --nocapture --test-threads=1
 cargo test --locked -p tunnel-transport --test e1_peer_liveness -- --include-ignored --test-threads=1
 ```
 

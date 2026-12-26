@@ -269,7 +269,7 @@ impl Server {
                         assert!(echo.len() <= PAYLOAD);
                     }
                 }
-                if request.uri().path() == QUIET_PATH {
+                if matches!(request.uri().path(), QUIET_PATH | "/probe") {
                     admitted.notify_one();
                     // Silent: no response head, no body, until released.
                     while !*release.borrow() {
@@ -428,6 +428,53 @@ async fn bounded_probe_exchanges_a_fragmented_body_and_releases_its_driver() -> 
     timeout(SETUP_TIMEOUT, local.wait_idle()).await?;
     cancel.cancel();
     timeout(SETUP_TIMEOUT, task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_times_out_waiting_for_a_silent_response_and_releases_its_driver() -> TestResult {
+    use tunnel_transport::{PeerProbeError, PeerProbeLimits, peer_probe};
+
+    let pki = FixturePki::new();
+    let client = pki.issue_peer("probe-client");
+    let owner = pki.issue_peer("probe-server");
+    let mut server = Server::start(&pki, &owner, &client, &PeerTransportLimits::default());
+    let mut local = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    local.set_default_client_config(load_peer_client_config_from_pem(
+        pki.chain(&client).as_bytes(),
+        client.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )?);
+    let approved = ApprovedPeerPins::new([spki_sha256_from_der(&owner.der)?])?;
+    let body = Bytes::from_static(b"silent response probe");
+    let deadline = Duration::from_secs(3);
+    let limits = PeerProbeLimits::new(body.len(), deadline, 1)?;
+    let probe = peer_probe(&local, server.address, SERVER_NAME, body, limits, &approved);
+    tokio::pin!(probe);
+
+    // The handler signals only after consuming the entire request. A timeout
+    // during the handshake or upload must fail this test.
+    let started = Instant::now();
+    tokio::select! {
+        biased;
+        _ = server.admitted.notified() => {}
+        result = &mut probe => return Err(format!("probe ended before admission: {result:?}").into()),
+        _ = sleep(SETUP_TIMEOUT) => return Err("probe was never admitted".into()),
+    }
+    let result = timeout(SETUP_TIMEOUT, probe).await?;
+    assert!(matches!(result, Err(PeerProbeError::Timeout)), "{result:?}");
+    assert!(started.elapsed() >= deadline);
+
+    // Leave the listener running and the handler parked until the client
+    // releases the connection on its own.
+    timeout(SETUP_TIMEOUT, local.wait_idle()).await?;
+    wait_until("release of the silent probe", SETUP_TIMEOUT, || {
+        server.connections() == 0 && server.handlers_dropped.load(Ordering::Acquire) == 1
+    })
+    .await?;
+    assert_eq!(server.handlers_completed.load(Ordering::Acquire), 0);
+    server.cancel.cancel();
+    timeout(SETUP_TIMEOUT, &mut server.task).await???;
     Ok(())
 }
 
