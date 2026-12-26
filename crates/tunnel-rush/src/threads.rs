@@ -8,7 +8,10 @@
 use std::{
     io,
     pin::Pin,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -52,6 +55,16 @@ pub fn start(count: usize) -> io::Result<()> {
 fn step_back() {
     #[cfg(target_os = "linux")]
     let _ = rustix::process::setpriority_process(Some(rustix::thread::gettid()), NICE);
+}
+
+/// Set once the runtimes that connections go home to are about to end.
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// Say so before the process ends its runtime. A connection's timers are that
+/// runtime's, and a turn of its handshake after the end would panic. What is
+/// left of such connections is dropped at their next turn.
+pub fn end() {
+    ENDED.store(true, Ordering::Release);
 }
 
 /// Where handshakes run, if they have threads of their own.
@@ -125,6 +138,9 @@ impl<F: FnOnce(Task) + Unpin> Future for FirstTurns<F> {
         let Some((task, _)) = &mut self.task else {
             return Poll::Ready(());
         };
+        if ENDED.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
         if task.as_mut().poll(context).is_ready() {
             return Poll::Ready(());
         }
@@ -208,5 +224,12 @@ mod tests {
         all.await.expect("all turns");
         let seen: Vec<_> = seen.iter().map(|name| name == "handshakes").collect();
         assert_eq!(seen, [vec![true; TURNS as usize], vec![false; 3]].concat());
+
+        // After the end a connection has no more turns.
+        end();
+        let (turn, ended) = oneshot::channel();
+        let task = async move { drop(turn.send(())) };
+        FirstTurns::spawn(Box::pin(task), drop);
+        assert!(ended.await.is_err());
     }
 }

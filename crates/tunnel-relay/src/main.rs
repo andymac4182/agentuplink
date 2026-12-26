@@ -80,6 +80,7 @@ fn run_on_unix() -> ExitCode {
         }
     };
     let status = runtime.block_on(async_main());
+    tunnel_rush::threads::end();
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
     status
 }
