@@ -1217,6 +1217,8 @@ impl From<HttpStateFields> for HttpState {
     }
 }
 
+// Calls copy the handle; only a test makes a second state of these.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct HttpStateFields {
     pub(crate) handle: RelayHandle,
     pub(crate) catalog: Option<SharedCatalog>,

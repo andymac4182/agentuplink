@@ -1,5 +1,6 @@
 # Milestone task tracker
 
+Last updated: 2026-12-27T08:05:47+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5620,6 +5621,8 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T07:39:34+10:00 | LOSS-13, LOSS-14 | correction | From the review. The page now says that at 80 ms with 1% loss or more four downloads between relays get half the speed over HTTP/3, that HTTP/3 was the slowest from an exit at 80 ms with 0.1%, and which calls were refused at 20 ms with 3%. The tables did not change. Joined with main, whose own repair of `mesh_bench` stays. What this adds to main is documents and `scripts/mesh-share.py`, a tool for the lab. |
 | 2026-12-27T07:48:37+10:00 | LOSS-15 | new scope and first completion | [What was tried and measured](sending-fairly-with-loss.md). No default changed. |
 | 2026-12-27T08:12:00+10:00 | M6-C906 | gate repaired | `m7_deployment_dependency_restore` failed since sessions are held through a Redis gap: it knew only `owner_check_failed`. The relay does what it should. It ended the session 20.8 s after Redis went away, with phase `idle_identity_recheck_failed` and reason `AUTHORITY_UNAVAILABLE`. The gate now takes that phase with that reason only, wants the close within 25 s of the loss, and checks that a call during the hold is refused undispatched. PASS twice. A relay changed to keep its sessions past that limit fails it. One with only the hold's own limit lifted still passes: the renewal's limit ends its session after 21.3 s, with `owner_check_failed` and `renew_owner`. |
+| 2026-12-27T08:05:47+10:00 | PERF-04 | integration | Restored the remaining peer APIs and tests from 7dd5ee85 on top of the current carrier code. Both directions can pass an owned chunk under the existing deadline without allocating a shared charge. The peer and shared suites passed 166 checks including all five carriers, 127 stalled readers and delayed H3 echoes. |
+| 2026-12-27T08:34:12+10:00 | LOSS-08, E2EE-07 | tests made to run on macOS | The nine tests of `stalled.rs` and `tickets.rs` give each client a loopback address of its own, and macOS has only 127.0.0.1. There the clients now come as from CloudFront, which names the address of each. Linux runs them as before. Passed three times on macOS; not run on Linux since. |
 | 2026-12-26T23:58:00+10:00 | GROUP-01 | new scope | A group call read its members one after another, and the chosen one twice. |
 | 2026-12-27T00:05:00+10:00 | GROUP-02 | new scope | Members took turns wherever they were, so most calls crossed the mesh and a failing exit kept its share. |
 | 2026-12-27T06:51:02+10:00 | M6-C947, M6-C948 | renumbered | Were M6-C930 and M6-C931 on the branch; those numbers went to other work on main first. |
