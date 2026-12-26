@@ -302,7 +302,8 @@ impl PeerClient {
     /// What this client may reach a destination over, the preferred one first.
     #[must_use]
     pub fn carriers(&self) -> Vec<PeerCarrier> {
-        self.dialers.iter().map(Dialer::carrier).collect()
+        let all = self.with_its_nearby().flat_map(|it| it.dialers.iter());
+        all.map(Dialer::carrier).collect()
     }
 
     /// Beside `connection`, see whether a carrier that comes before its own

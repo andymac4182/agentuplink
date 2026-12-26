@@ -1588,6 +1588,113 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     server.stop().await
 }
 
+/// What a call and a stream that may last are given to run over.
+async fn call_and_stream(
+    client: &PeerClient,
+    destination: &PeerDestination,
+) -> TestResult<[PeerCarrier; 2]> {
+    let call = client.connect_for_call(destination.clone()).await?;
+    let stream = client.connect_for_request(destination.clone()).await?;
+    Ok([call.carrier(), stream.carrier()])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_go_over_a_nearby_connection_only_while_told_to() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let sockets = at_one_port().await?;
+    let server = Server::start_with(sockets, &pki, &b, pins(&[&a]), limits.clone(), &[Http2])?;
+    let (client, identity) = client(&pki, &a, pins(&[&b]), limits, Http3)?;
+    let client = client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+    let destination = PeerDestination::new(server.udp, SERVER_NAME);
+    assert_eq!(call_and_stream(&client, &destination).await?, [Http3; 2]);
+
+    client.go_nearby(&destination).await?;
+    assert_eq!(
+        call_and_stream(&client, &destination).await?,
+        [Http2, Http3]
+    );
+    let near = client.connect_for_call(destination.clone()).await?;
+    let mut open = near.open(post("/echo")).await?;
+    timeout(PATIENCE, open.recv_response()).await??;
+
+    // Both sides count what they send, over both.
+    let body = vec![7; 200_000];
+    let call = async {
+        let stream = client.connect_for_call(destination.clone()).await?;
+        stream.open(post("/echo")).await
+    };
+    let (mut send, mut recv) = call.await?.split();
+    let sending = async {
+        send.send_chunked(&body).await?;
+        send.finish().await
+    };
+    let receiving = async {
+        recv.recv_response().await?;
+        while recv.recv_chunk().await?.is_some() {}
+        Ok(())
+    };
+    timeout(PATIENCE, async { tokio::try_join!(sending, receiving) }).await??;
+    if cfg!(target_os = "linux") {
+        let here = client.path_to(&destination).await.expect("connected");
+        let there = server.stats.path_from("relay-a").expect("connected");
+        for path in [here, there] {
+            // Loopback packets carry up to 64 KiB.
+            assert!(path.sent > 4 && path.lost <= path.sent, "{path:?}");
+            assert!(path.round_trip < Duration::from_secs(1), "{path:?}");
+        }
+        assert_eq!(server.stats.path_from("relay-c"), None);
+    }
+
+    // The call under way ends where it is.
+    client.leave_nearby(&destination);
+    assert_eq!(call_and_stream(&client, &destination).await?, [Http3; 2]);
+    echoes(&mut open, b"still over HTTP/2").await?;
+    drop((open, near));
+
+    // A connection that ends in between costs no call: the next one takes the
+    // other, and once there is a new one, that is used again.
+    client.go_nearby(&destination).await?;
+    let near = client.connect_for_call(destination.clone()).await?;
+    assert_eq!(near.carrier(), Http2);
+    timeout(PATIENCE, near.shutdown()).await??;
+    assert_eq!(call_and_stream(&client, &destination).await?, [Http3; 2]);
+    timeout(PATIENCE, async {
+        while call_and_stream(&client, &destination).await?[0] != Http2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await??;
+
+    timeout(PATIENCE, client.shutdown()).await??;
+    let refused = client.connect_for_call(destination.clone()).await;
+    assert!(matches!(refused, Err(PeerTransportError::Cancelled)));
+    server.stop().await
+}
+
+/// A peer that takes no TCP is reached as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_nearby_connection_calls_stay_where_they_are() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &[]).await?;
+    let (client, identity) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http3)?;
+    let destination = PeerDestination::new(server.udp, SERVER_NAME);
+    assert!(client.go_nearby(&destination).await.is_err());
+
+    let tls = identity.tcp_client_config(pki.ca.pem().as_bytes())?;
+    let client = client.with_nearby(PeerCarrier::Http2, tls)?;
+    assert!(client.go_nearby(&destination).await.is_err());
+    let carriers = call_and_stream(&client, &destination).await?;
+    assert_eq!(carriers, [PeerCarrier::Http3; 2]);
+    server.stop().await
+}
+
 /// A caller can hold a connection it has not opened a request on yet while
 /// new requests move away from it. It still opens, and it still goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

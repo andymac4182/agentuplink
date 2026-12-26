@@ -755,20 +755,21 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
         .send(PoolCommand::Checkout {
             destination: destination.clone(),
             spread: false,
+            patient: true,
             pins: client.pin_provider.snapshot(),
             local_identity: None,
             reply,
         })
         .await
         .map_err(|_| "the pool task is gone")?;
-    let Checkout::Dial {
+    let Checkout::Dial(ToDial {
         previous: None,
         local_generation,
         begin_with: 0,
         peer_closes: false,
         turn,
         ..
-    } = timeout(BOUND, checkout).await???
+    }) = timeout(BOUND, checkout).await???
     else {
         return Err("the first checkout did not get the dial turn".into());
     };

@@ -32,11 +32,12 @@ pub use peer::{
     LOCAL_IDENTITY_RETIRED_REASON, MAX_DYNAMIC_PEER_PINS, MAX_ROTATION_DRAINING_CONNECTIONS,
     PEER_KEEP_ALIVE_INTERVAL, PEER_LIVENESS_TIMEOUT, PeerBodyChunk, PeerCarrier, PeerClient,
     PeerClientRecv, PeerClientSend, PeerClientStream, PeerCongestion, PeerConnectionHandle,
-    PeerDestination, PeerHandlerFuture, PeerOpenProgress, PeerPinSnapshot, PeerPolicyRejected,
-    PeerPoolConnectionStats, PeerPoolStats, PeerRequestHandler, PeerRequestPolicy, PeerServer,
-    PeerServerConnectionStats, PeerServerDiagnostics, PeerServerRecv, PeerServerSend,
-    PeerServerStats, PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
-    PeerTransportOpenStage, SharedPeerPins, UnknownPeerCarrier, serve_peer,
+    PeerDestination, PeerHandlerFuture, PeerOpenProgress, PeerPath, PeerPinSnapshot,
+    PeerPolicyRejected, PeerPoolConnectionStats, PeerPoolStats, PeerRequestHandler,
+    PeerRequestPolicy, PeerServer, PeerServerConnectionStats, PeerServerDiagnostics,
+    PeerServerRecv, PeerServerSend, PeerServerStats, PeerServerStream, PeerTcpListener,
+    PeerTransportError, PeerTransportLimits, PeerTransportOpenStage, SharedPeerPins,
+    UnknownPeerCarrier, serve_peer,
 };
 pub use peer_identity::{PeerIdentityError, RotatingPeerIdentity, StagedPeerIdentity};
 pub use peer_probe::{

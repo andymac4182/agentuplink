@@ -1,6 +1,10 @@
 //! What the system counts about one TCP connection.
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use tokio::net::TcpStream;
 
@@ -13,7 +17,7 @@ pub struct PathCounts {
     pub rtt: Duration,
     /// The lowest round-trip time so far, if there is one.
     pub min_rtt: Option<Duration>,
-    /// Packets with data that were sent since the reader was made.
+    /// Packets with data that were sent.
     pub sent: u64,
     /// How many of them were sent again. Some may have arrived all the same.
     pub sent_again: u64,
@@ -26,9 +30,8 @@ pub struct PathCounts {
 #[derive(Debug)]
 pub struct PathReader {
     request: Request,
-    last: Raw,
-    sent: u64,
-    sent_again: u64,
+    sent: Counter,
+    sent_again: Counter,
 }
 
 /// The kernel's own counters, which start again after `u32::MAX`.
@@ -38,37 +41,47 @@ pub(crate) struct Raw {
     pub sent_again: u32,
 }
 
+/// Goes on where a counter of the kernel starts again. A busy connection's
+/// does so after about an hour, so it has to be read more often than that.
+#[derive(Debug, Default)]
+struct Counter(AtomicU64);
+
+impl Counter {
+    fn read(&self, raw: u32) -> u64 {
+        let seen = self.0.load(Ordering::Relaxed);
+        let more = raw.wrapping_sub(seen as u32);
+        // Someone else has just read a newer value.
+        if more > u32::MAX / 2 {
+            return seen;
+        }
+        let now = seen + u64::from(more);
+        self.0.fetch_max(now, Ordering::Relaxed).max(now)
+    }
+}
+
 impl PathReader {
     /// # Errors
     /// The system does not report on its connections, or `stream` has none.
     pub fn new(stream: &TcpStream) -> io::Result<Self> {
         let mut request = None;
-        let last = stream.lookup(&mut request)?.packets;
+        stream.lookup(&mut request)?;
         Ok(Self {
             request: request.ok_or(io::ErrorKind::NotConnected)?,
-            last,
-            sent: 0,
-            sent_again: 0,
+            sent: Counter::default(),
+            sent_again: Counter::default(),
         })
     }
 
     /// # Errors
     /// The connection has ended, or the system refused.
-    pub fn read(&mut self) -> io::Result<PathCounts> {
+    pub fn read(&self) -> io::Result<PathCounts> {
         let sample = crate::sys::ask(&self.request)?;
-        self.count(sample.packets);
         Ok(PathCounts {
             rtt: sample.rtt,
             min_rtt: sample.min_rtt,
-            sent: self.sent,
-            sent_again: self.sent_again,
+            sent: self.sent.read(sample.packets.sent),
+            sent_again: self.sent_again.read(sample.packets.sent_again),
         })
-    }
-
-    fn count(&mut self, now: Raw) {
-        self.sent += u64::from(now.sent.wrapping_sub(self.last.sent));
-        self.sent_again += u64::from(now.sent_again.wrapping_sub(self.last.sent_again));
-        self.last = now;
     }
 }
 
@@ -77,22 +90,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counters_that_start_again_go_on() {
-        let address = |text: &str| text.parse().unwrap();
-        let mut reader = PathReader {
-            request: Request::new(address("10.0.0.1:1"), address("10.0.0.2:2"), 3).unwrap(),
-            last: Raw {
-                sent: u32::MAX - 9,
-                sent_again: 7,
-            },
-            sent: 100,
-            sent_again: 1,
-        };
-        reader.count(Raw {
-            sent: 5,
-            sent_again: 9,
-        });
-        assert_eq!((reader.sent, reader.sent_again), (115, 3));
+    fn a_counter_that_starts_again_goes_on() {
+        let counter = Counter::default();
+        let turn = u64::from(u32::MAX) + 1;
+        assert_eq!(counter.read(2_000_000_000), 2_000_000_000);
+        assert_eq!(counter.read(4_000_000_000), 4_000_000_000);
+        assert_eq!(counter.read(5), turn + 5);
+        // Two readers at once: the older value changes nothing.
+        assert_eq!(counter.read(u32::MAX), turn + 5);
+        assert_eq!(counter.read(6), turn + 6);
     }
 
     #[cfg(target_os = "linux")]
@@ -105,7 +111,7 @@ mod tests {
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        let mut reader = PathReader::new(&client).unwrap();
+        let reader = PathReader::new(&client).unwrap();
         assert_eq!(reader.read().unwrap().sent, 0);
 
         let body = vec![7; 1 << 20];

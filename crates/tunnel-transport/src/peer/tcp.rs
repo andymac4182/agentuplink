@@ -49,6 +49,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tunnel_tcp_start::{PathCounts, PathReader};
 
 use super::{
     ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain,
@@ -189,7 +190,9 @@ impl TcpDialer {
                 .await
                 .map_err(connection_error)?;
             tune(&stream, limits);
-            self.secure(stream, destination).await
+            let path = path_reader(&stream);
+            let (io, identity) = self.secure(stream, destination).await?;
+            Ok((io.on(path), identity))
         };
         // The likeliest cause is a peer that does not accept the carrier, so
         // the error names it.
@@ -343,6 +346,7 @@ impl Incoming {
             inner,
         } = self;
         tune(&stream, limits);
+        let path = path_reader(&stream);
         let mut first = [0_u8; 1];
         if stream.peek(&mut first).await.map_err(connection_error)? == 0 {
             return Err(PeerTransportError::Cancelled);
@@ -371,7 +375,7 @@ impl Incoming {
                     (Box::new(secured), carrier)
                 };
                 return Ok(Established {
-                    io: Watched::new(io),
+                    io: Watched::new(io).on(path),
                     identity,
                     server_name,
                     carrier,
@@ -396,10 +400,16 @@ impl Incoming {
         Ok(Established {
             identity: identity(session.peer_certificates())?,
             server_name: session.server_name().map(str::to_owned),
-            io: Watched::new(Box::new(secured)),
+            io: Watched::new(Box::new(secured)).on(path),
             carrier,
         })
     }
+}
+
+/// Where the system says how the connection does. Nothing depends on it but
+/// the choice of a carrier.
+fn path_reader(stream: &TcpStream) -> Option<Arc<PathReader>> {
+    PathReader::new(stream).ok().map(Arc::new)
 }
 
 fn connection_error(error: impl fmt::Display) -> PeerTransportError {
@@ -487,6 +497,7 @@ pub(super) struct Watched {
     ending: Ending,
     /// How long a peer may be silent when this side has finished.
     patience: Duration,
+    path: Option<Arc<PathReader>>,
 }
 
 impl Watched {
@@ -496,7 +507,13 @@ impl Watched {
             heard: Heard::new(),
             ending: Ending::Open,
             patience: super::PEER_LIVENESS_TIMEOUT,
+            path: None,
         }
+    }
+
+    fn on(mut self, path: Option<Arc<PathReader>>) -> Self {
+        self.path = path;
+        self
     }
 }
 
@@ -909,14 +926,20 @@ async fn accept_plain_h2(stream: TcpStream) -> Result<BoxIo, PeerTransportError>
 pub(super) struct TcpLink {
     close: CancellationToken,
     ended: CancellationToken,
+    path: Option<Arc<PathReader>>,
 }
 
 impl TcpLink {
-    fn new() -> Self {
+    fn new(path: Option<Arc<PathReader>>) -> Self {
         Self {
             close: CancellationToken::new(),
             ended: CancellationToken::new(),
+            path,
         }
+    }
+
+    pub(super) fn path(&self) -> Option<PathCounts> {
+        self.path.as_ref()?.read().ok()
     }
 
     pub(super) fn close(&self) {
@@ -972,6 +995,7 @@ pub(super) async fn start_client(
 ) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
     io.patience = limits.effective_liveness_timeout();
     let heard = io.heard.clone();
+    let path = io.path.clone();
     let mut builder = h2::client::Builder::new();
     builder
         .enable_push(false)
@@ -1008,7 +1032,7 @@ pub(super) async fn start_client(
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
     );
-    let link = TcpLink::new();
+    let link = TcpLink::new(path);
     let driven = link.clone();
     let driver = Box::pin(async move {
         let _ended = driven.ended.clone().drop_guard();
@@ -1077,6 +1101,7 @@ where
         .verify(&identity)
         .map_err(map_probe_error)?;
     let heard = io.heard.clone();
+    let path = io.path.clone();
     let mut builder = h2::server::Builder::new();
     builder
         .initial_window_size(window(limits.stream_window_bytes))
@@ -1102,7 +1127,7 @@ where
             .map_err(|_| PeerTransportError::Timeout)?
             .map_err(connection_error)?,
     };
-    let link = TcpLink::new();
+    let link = TcpLink::new(path);
     let _ended = link.ended.clone().drop_guard();
     let shared = super::PeerLink::Tcp(link.clone());
     let pin_watcher = spawn_pin_watcher(

@@ -39,9 +39,12 @@ use crate::{
 };
 
 mod choice;
+mod nearby;
+mod path;
 mod tcp;
 mod wire;
 
+pub use path::PeerPath;
 pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
 use wire::{ClientRx, ClientTx, H2Response, H3Tx, ServerRx, ServerTx};
 
@@ -2948,6 +2951,8 @@ enum PoolCommand {
         /// Take the first connection to the destination with room, and one
         /// more when none has.
         spread: bool,
+        /// Wait while another caller dials.
+        patient: bool,
         /// The caller's pin snapshot, taken when its checkout began.
         pins: PeerPinSnapshot,
         /// Read by the pool task when it answers, so a caller that waited
@@ -3009,21 +3014,24 @@ enum Checkout {
         try_earlier: bool,
     },
     /// The caller holds the destination's dial turn.
-    Dial {
-        destination: PeerDestination,
-        /// An unusable pooled connection the pool removed for this
-        /// destination.  The caller shuts it down before dialing.
-        previous: Option<Arc<ClientConnection>>,
-        /// The local identity generation the pool read when it granted the
-        /// turn; the dialed connection records it.
-        local_generation: u64,
-        /// The carrier to begin with: what worked last.
-        begin_with: usize,
-        /// A connection to this peer is still finishing its requests, and the
-        /// peer has said that it closes and takes no more.
-        peer_closes: bool,
-        turn: DialTurn,
-    },
+    Dial(ToDial),
+}
+
+/// What the holder of a dial turn needs to know.
+struct ToDial {
+    destination: PeerDestination,
+    /// An unusable pooled connection the pool removed for this
+    /// destination.  The caller shuts it down before dialing.
+    previous: Option<Arc<ClientConnection>>,
+    /// The local identity generation the pool read when it granted the
+    /// turn; the dialed connection records it.
+    local_generation: u64,
+    /// The carrier to begin with: what worked last.
+    begin_with: usize,
+    /// A connection to this peer is still finishing its requests, and the
+    /// peer has said that it closes and takes no more.
+    peer_closes: bool,
+    turn: DialTurn,
 }
 
 /// The right to dial one destination, held by exactly one caller at a time.
@@ -3157,12 +3165,14 @@ impl PeerPool {
             PoolCommand::Checkout {
                 destination,
                 spread,
+                patient,
                 pins,
                 local_identity,
                 reply,
             } => self.checkout(
                 destination,
                 spread,
+                patient,
                 CheckoutWaiter {
                     pins,
                     local_identity,
@@ -3215,7 +3225,13 @@ impl PeerPool {
     /// Admit one checkout: answer it now when its destination has no dial in
     /// flight, queue it behind the turn that is, or refuse a destination
     /// beyond the pool bound.
-    fn checkout(&mut self, destination: PeerDestination, spread: bool, waiter: CheckoutWaiter) {
+    fn checkout(
+        &mut self,
+        destination: PeerDestination,
+        spread: bool,
+        patient: bool,
+        waiter: CheckoutWaiter,
+    ) {
         if self.limits.spread
             && let Some(identity) = &waiter.local_identity
         {
@@ -3235,7 +3251,11 @@ impl PeerPool {
         };
         match self.dials.get_mut(&destination) {
             Some(DialSlot::Dialing { waiters, .. }) => {
-                waiters.push_back(waiter);
+                if patient {
+                    waiters.push_back(waiter);
+                } else {
+                    let _ = waiter.reply.send(Err(PeerTransportError::Capacity));
+                }
                 return;
             }
             Some(DialSlot::Idle) => {}
@@ -3506,14 +3526,14 @@ impl PeerPool {
                 draining.destination == *destination && draining.peer_closes_over_tcp()
             });
         let (outcome, turn_ended) = oneshot::channel();
-        match reply.send(Ok(Checkout::Dial {
+        match reply.send(Ok(Checkout::Dial(ToDial {
             destination: destination.clone(),
             previous,
             local_generation,
             begin_with: self.choices.begin_with(destination),
             peer_closes,
             turn: DialTurn { outcome },
-        })) {
+        }))) {
             Ok(()) => Served::TurnGranted(turn_ended),
             Err(_) => Served::TurnAbandoned,
         }
@@ -3688,6 +3708,9 @@ pub struct PeerClient {
     local_identity: Option<Arc<crate::RotatingPeerIdentity>>,
     /// What this client dials over, the preferred one first.
     dialers: Arc<[choice::Dialer]>,
+    /// Connections over another carrier, for calls to the peers where that
+    /// does better.
+    nearby: Option<Arc<nearby::Nearby>>,
 }
 
 impl PeerClient {
@@ -3720,6 +3743,7 @@ impl PeerClient {
             limits,
             local_identity: None,
             dialers: Arc::new([choice::Dialer::Quic]),
+            nearby: None,
         })
     }
 
@@ -3776,6 +3800,17 @@ impl PeerClient {
     /// local identity generation older than `generation`, and return how many
     /// were closed.  In-flight streams on them end with a transport error.
     pub async fn retire_local_generations_before(&self, generation: u64) -> usize {
+        let mut count = self.retire_own_generations_before(generation).await;
+        if let Some(nearby) = &self.nearby {
+            count += nearby
+                .client
+                .retire_own_generations_before(generation)
+                .await;
+        }
+        count
+    }
+
+    async fn retire_own_generations_before(&self, generation: u64) -> usize {
         let retired = self
             .ask_pool(|reply| PoolCommand::TakeGenerationsBefore { generation, reply })
             .await
@@ -3792,12 +3827,12 @@ impl PeerClient {
     /// peer identity.  Bounded by [`MAX_ROTATION_DRAINING_CONNECTIONS`].
     #[must_use]
     pub fn draining_connection_count(&self) -> usize {
-        self.state
-            .draining
-            .borrow()
-            .iter()
-            .filter(|connection| connection.strong_count() > 0)
-            .count()
+        let draining = |client: &Self| {
+            let connections = client.state.draining.borrow();
+            let open = connections.iter().filter(|it| it.strong_count() > 0);
+            open.count()
+        };
+        draining(self) + self.nearby.as_ref().map_or(0, |it| draining(&it.client))
     }
 
     /// Return a pooled connection, dialing at most once concurrently for this
@@ -3847,6 +3882,31 @@ impl PeerClient {
         destination: PeerDestination,
         spread: bool,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        let deadline = Instant::now() + self.limits.handshake_timeout;
+        match self.check_out(destination, spread, true, deadline).await? {
+            Checkout::Reuse {
+                handle,
+                try_earlier,
+            } => {
+                if try_earlier {
+                    self.try_earlier_carriers(&handle.inner);
+                }
+                Ok(handle)
+            }
+            Checkout::Dial(to_dial) => self.take_turn(to_dial, deadline).await,
+        }
+    }
+
+    /// Ask the pool for a connection. Without `patient`, a destination that
+    /// someone else is dialing is refused with
+    /// [`PeerTransportError::Capacity`] instead of waited for.
+    async fn check_out(
+        &self,
+        destination: PeerDestination,
+        spread: bool,
+        patient: bool,
+        deadline: Instant,
+    ) -> Result<Checkout, PeerTransportError> {
         if self.cancel.is_cancelled() {
             return Err(PeerTransportError::Cancelled);
         }
@@ -3854,14 +3914,14 @@ impl PeerClient {
         if current_pins.is_empty() {
             return Err(PeerTransportError::PinsUnavailable);
         }
-        let deadline = Instant::now() + self.limits.handshake_timeout;
         let (reply, checkout) = oneshot::channel();
         with_checkout_deadline(
             &self.cancel,
             deadline,
             self.pool().send(PoolCommand::Checkout {
-                destination: destination.clone(),
+                destination,
                 spread,
+                patient,
                 pins: current_pins,
                 local_identity: self.local_identity.clone(),
                 reply,
@@ -3871,36 +3931,25 @@ impl PeerClient {
         .map_err(|_| PeerTransportError::Cancelled)?;
         // Waiting here is waiting for this destination's dial turn: the pool
         // answers once no other caller is dialing it.
-        let checkout = with_checkout_deadline(&self.cancel, deadline, checkout)
+        with_checkout_deadline(&self.cancel, deadline, checkout)
             .await?
-            .map_err(|_| PeerTransportError::Cancelled)??;
-        let (destination, previous, local_generation, begin_with, peer_closes, turn) =
-            match checkout {
-                Checkout::Reuse {
-                    handle,
-                    try_earlier,
-                } => {
-                    if try_earlier {
-                        self.try_earlier_carriers(&handle.inner);
-                    }
-                    return Ok(handle);
-                }
-                Checkout::Dial {
-                    destination,
-                    previous,
-                    local_generation,
-                    begin_with,
-                    peer_closes,
-                    turn,
-                } => (
-                    destination,
-                    previous,
-                    local_generation,
-                    begin_with,
-                    peer_closes,
-                    turn,
-                ),
-            };
+            .map_err(|_| PeerTransportError::Cancelled)?
+    }
+
+    /// Dial for everyone who waits for the destination.
+    async fn take_turn(
+        &self,
+        to_dial: ToDial,
+        deadline: Instant,
+    ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        let ToDial {
+            destination,
+            previous,
+            local_generation,
+            begin_with,
+            peer_closes,
+            turn,
+        } = to_dial;
         // An error below drops `turn`, which ends it as a failed dial.
         if let Some(previous) = previous {
             // How the predecessor ended says nothing about this dial: one
@@ -4439,13 +4488,12 @@ impl PeerClient {
     /// The snapshot deliberately reports only semaphore counts and terminal
     /// state.  It is read-only and does not keep any pooled connection alive.
     pub async fn pool_stats(&self) -> PeerPoolStats {
-        let pooled_connections = self
-            .ask_pool(|reply| PoolCommand::List { reply })
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(|connection| self.connection_stats(connection))
-            .collect();
+        let mut pooled_connections = Vec::new();
+        for client in self.with_its_nearby() {
+            let connections = client.ask_pool(|reply| PoolCommand::List { reply }).await;
+            let connections = connections.unwrap_or_default();
+            pooled_connections.extend(connections.iter().map(|it| client.connection_stats(it)));
+        }
         PeerPoolStats {
             available_connection_permits: self.connections.available_permits(),
             max_connection_permits: self.limits.max_connections,
@@ -4473,17 +4521,24 @@ impl PeerClient {
         &self,
         destination: &PeerDestination,
     ) -> Result<(), PeerTransportError> {
-        let destination = destination.clone();
-        let connection = self
-            .ask_pool(|reply| PoolCommand::Take { destination, reply })
-            .await
-            .flatten();
-        if let Some(connection) = connection {
-            connection
-                .shutdown_until(Instant::now() + self.limits.drain_timeout)
-                .await?;
+        for client in self.with_its_nearby() {
+            let destination = destination.clone();
+            let connection = client
+                .ask_pool(|reply| PoolCommand::Take { destination, reply })
+                .await
+                .flatten();
+            if let Some(connection) = connection {
+                connection
+                    .shutdown_until(Instant::now() + self.limits.drain_timeout)
+                    .await?;
+            }
         }
         Ok(())
+    }
+
+    /// This client, and the one whose connections are beside its own.
+    fn with_its_nearby(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.nearby.as_ref().map(|nearby| &nearby.client))
     }
 
     /// Close and join every pooled connection whose SPKI pin is absent from
@@ -4492,6 +4547,14 @@ impl PeerClient {
     /// Pin watchers close revoked connections immediately; this method gives
     /// callers an explicit joined cleanup point after publishing a snapshot.
     pub async fn refresh_pins(&self) -> Result<usize, PeerTransportError> {
+        let closed = self.refresh_own_pins().await;
+        match &self.nearby {
+            Some(nearby) => Ok(nearby.client.refresh_own_pins().await? + closed?),
+            None => closed,
+        }
+    }
+
+    async fn refresh_own_pins(&self) -> Result<usize, PeerTransportError> {
         let pins = self.pin_provider.snapshot();
         let stale = self
             .ask_pool(|reply| PoolCommand::TakeUnpinned { pins, reply })
@@ -4538,6 +4601,14 @@ impl PeerClient {
 
     /// Cancel and join every pooled connection driver task.
     pub async fn shutdown(&self) -> Result<(), PeerTransportError> {
+        let Some(nearby) = &self.nearby else {
+            return self.shut_down_own().await;
+        };
+        let (own, beside) = tokio::join!(self.shut_down_own(), nearby.client.shut_down_own());
+        own.and(beside)
+    }
+
+    async fn shut_down_own(&self) -> Result<(), PeerTransportError> {
         let connections = self
             .ask_pool(|reply| PoolCommand::BeginShutdown { reply })
             .await
@@ -6446,6 +6517,7 @@ mod tests {
         pool.handle(PoolCommand::Checkout {
             destination: destination.clone(),
             spread: false,
+            patient: true,
             pins: SharedPeerPins::empty().snapshot(),
             local_identity: None,
             reply,
@@ -6458,7 +6530,7 @@ mod tests {
         answer: &mut oneshot::Receiver<Result<Checkout, PeerTransportError>>,
     ) -> Option<DialTurn> {
         match answer.try_recv() {
-            Ok(Ok(Checkout::Dial { previous, turn, .. })) => {
+            Ok(Ok(Checkout::Dial(ToDial { previous, turn, .. }))) => {
                 assert!(previous.is_none());
                 Some(turn)
             }
@@ -6723,6 +6795,7 @@ mod tests {
         pool.handle(PoolCommand::Checkout {
             destination: dropped_destination,
             spread: false,
+            patient: true,
             pins: SharedPeerPins::empty().snapshot(),
             local_identity: None,
             reply,
