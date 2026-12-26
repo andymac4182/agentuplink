@@ -8,10 +8,13 @@
  * Every key of a customer starts with `{machines:<namespace>:<tenant>}:`.
  */
 
+import { setTimeout as sleep } from 'node:timers/promises';
+
 import { type RedisClientType, createClient } from '@redis/client';
 
 import type { CustomerSettings } from './customer.ts';
 import type { Size } from './driver.ts';
+import { MachinesError } from './errors.ts';
 import { type MachineRecord, type Stored, isActive } from './machine.ts';
 
 export interface Provider {
@@ -47,6 +50,9 @@ export interface SaveLimits {
   running: number | null;
   monthlyMicros: number | null;
 }
+
+/** The relay waits longer than this for an answer. */
+const CHANGE_WITHIN_MS = 5000;
 
 const CHANGE_CUSTOMER = `
   if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
@@ -268,12 +274,21 @@ export class RedisStore implements Store {
 
   async changeCustomer(tenant: string, change: (customer: Customer) => Customer): Promise<void> {
     const key = this.#key(tenant, 'customer');
-    for (;;) {
+    // First, so that nobody has settings without a worker that looks after them.
+    await this.#redis.sAdd(this.#tenants(), tenant);
+    const end = Date.now() + CHANGE_WITHIN_MS;
+    for (let tries = 0; ; tries += 1) {
+      if (tries > 0) {
+        if (Date.now() >= end) {
+          throw new MachinesError('unavailable', 'Too much is changing here. Try again.');
+        }
+        // Else one who always comes second would never get a turn.
+        await sleep(Math.random() * Math.min(200, 2 ** tries));
+      }
       const found = await this.#redis.get(key);
       const next = JSON.stringify(change(found === null ? {} : JSON.parse(found) as Customer));
       // Whole, so a key that an admin has just taken away does not come back.
       if (await this.#redis.eval(CHANGE_CUSTOMER, { keys: [key], arguments: [found ?? '', next] }) === 1) {
-        await this.#redis.sAdd(this.#tenants(), tenant);
         return;
       }
     }

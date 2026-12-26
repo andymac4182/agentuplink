@@ -1037,6 +1037,49 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.equal(Object.keys(await w.store.customer('acme')).filter((it) => it.startsWith('x')).length, 20);
   });
 
+  it('gets a change in among many others, says when it cannot, and never saves one that nobody looks after', async (t) => {
+    const w = await world(t);
+    const other = await RedisStore.connect(REDIS_URL ?? '', w.namespace, () => {});
+    t.after(() => other.close());
+    const redis = createClient({ url: REDIS_URL ?? '' });
+    await redis.connect();
+    t.after(() => redis.close());
+    const key = `{machines:${w.namespace}:acme}:customer`;
+    let writes = 0;
+    let goesOn = true;
+    const crowd = Array.from({ length: 8 }, async () => {
+      while (goesOn) {
+        writes += 1;
+        await other.changeCustomer('acme', (found) => ({ ...found, busy: writes } as Customer));
+      }
+    });
+    for (let at = 0; at < 10; at += 1) {
+      await w.store.changeCustomer('acme', (found) => ({ ...found, [`x${at}`]: 1 } as Customer));
+    }
+    goesOn = false;
+    await Promise.all(crowd);
+    assert.equal(Object.keys(await w.store.customer('acme')).filter((it) => /^x\d/u.test(it)).length, 10);
+
+    // Someone is always faster.
+    let tries = 0;
+    await assert.rejects(w.store.changeCustomer('acme', (found) => {
+      tries += 1;
+      void redis.set(key, JSON.stringify({ ...found, faster: tries }));
+      return { ...found, slower: 1 } as Customer;
+    }), refused('unavailable'));
+    assert.ok(tries > 10 && tries < 500, String(tries));
+    assert.equal('slower' in await w.store.customer('acme'), false);
+
+    // It breaks off right after the first step, and whoever has settings is on the list by then.
+    await redis.rPush(`{machines:${w.namespace}:new}:customer`, 'no text');
+    await assert.rejects(w.store.changeCustomer('new', (found) => found), /WRONGTYPE/u);
+    assert.ok((await w.store.tenants()).includes('new'));
+    // One on the list without any is nothing to the worker.
+    await redis.del(`{machines:${w.namespace}:new}:customer`);
+    await w.manager.tick();
+    await w.manager.sweep();
+  });
+
   it('lets no customer’s slow provider hold up another', async (t) => {
     const w = await world(t);
     await w.setUp('other');
