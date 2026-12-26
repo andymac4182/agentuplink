@@ -428,8 +428,8 @@ fn limit_unsent(socket: &ClientWebSocket) {
             return;
         };
         let tcp = match socket.get_ref() {
-            MaybeTlsStream::Plain(stream) => stream,
-            MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
+            MaybeTlsStream::Plain(stream) => stream.get_ref(),
+            MaybeTlsStream::Rustls(stream) => stream.get_ref().0.get_ref(),
             _ => return,
         };
         // A hint: a socket that declines it works as it did before.
@@ -3007,7 +3007,7 @@ async fn plain_test_socket(address: SocketAddr) -> Result<ClientWebSocket, tungs
 }
 
 #[cfg(all(test, target_os = "linux"))]
-fn device_stream(socket: &ClientWebSocket) -> &MaybeTlsStream<tokio::net::TcpStream> {
+fn device_stream(socket: &ClientWebSocket) -> &MaybeTlsStream<tunnel_tcp_start::StartStream> {
     #[cfg(feature = "masque")]
     let ClientWebSocket::WebSocket(socket) = socket else {
         panic!("a WebSocket");
@@ -3200,7 +3200,7 @@ mod tests {
             let MaybeTlsStream::Plain(tcp) = device_stream(&socket) else {
                 panic!("a plain test socket");
             };
-            let unsent = socket2::SockRef::from(tcp).tcp_notsent_lowat();
+            let unsent = socket2::SockRef::from(tcp.get_ref()).tcp_notsent_lowat();
             assert_eq!(unsent.expect("read the limit"), 128 * 1024);
         }
         drop(socket);
