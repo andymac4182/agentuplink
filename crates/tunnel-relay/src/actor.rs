@@ -5221,6 +5221,9 @@ struct DeviceSession {
     /// The session's one active data socket: its identity and its writer,
     /// set and cleared as one value.  See [`DeviceSession::data_tx`].
     active_carrier: Option<DataCarrier>,
+    /// The exit was sent the `DATA_READY` of its first data socket. Until then
+    /// it knows no other word, and [`RelayActor::close_session`] says none.
+    told_ready: bool,
     generation: u64,
     connection_id: String,
     profile: RuntimeProfile,
@@ -9560,6 +9563,7 @@ impl RelayActor {
                 key: key.clone(),
                 control_tx,
                 active_carrier: None,
+                told_ready: false,
                 generation: 1,
                 connection_id: data_connection_id.clone(),
                 profile,
@@ -10171,6 +10175,7 @@ impl RelayActor {
             }
         } else {
             session.active_carrier = Some(registered);
+            session.told_ready = true;
         }
         tracing::info!(
             tenant_id = %session.identity.tenant_id,
@@ -23404,17 +23409,23 @@ impl RelayActor {
             phase = "session_closed",
             data_carrier_closed,
         );
-        let rejected = wire::rejected(
-            &wire::random_token(),
-            &session.key.session_id,
-            session.key.epoch,
-            1,
-            "session",
-            reason,
-            "device session closed",
-        );
-        if let Ok(text) = wire::encode_control_message(&rejected) {
-            let _ = queue_control(&session.control_tx, &session.queue_budget, text);
+        // An exit that still waits for `DATA_READY` hears only the close. Every
+        // released exit up to 2026-12-26 takes any other message in that moment
+        // for a breach of the protocol, ends for good and never comes back
+        // (task row M6-C939).
+        if session.told_ready {
+            let rejected = wire::rejected(
+                &wire::random_token(),
+                &session.key.session_id,
+                session.key.epoch,
+                1,
+                "session",
+                reason,
+                "device session closed",
+            );
+            if let Ok(text) = wire::encode_control_message(&rejected) {
+                let _ = queue_control(&session.control_tx, &session.queue_budget, text);
+            }
         }
         let _ = session.control_tx.try_send(ControlOutbound::Close);
         if let Some(data) = session.data_tx() {
@@ -27352,6 +27363,8 @@ mod stream_identity_tests {
             key: key.clone(),
             control_tx,
             active_carrier: None,
+            // Most tests go on as if the exit had its data socket.
+            told_ready: true,
             generation: 1,
             connection_id: "test-data".to_owned(),
             profile: super::RuntimeProfile::M1,
@@ -29562,6 +29575,7 @@ mod stream_identity_tests {
                     key: successor_key.clone(),
                     control_tx,
                     active_carrier: None,
+                    told_ready: true,
                     generation: 1,
                     connection_id: "successor-data".to_owned(),
                     profile: super::RuntimeProfile::M1,
@@ -33928,6 +33942,7 @@ mod stream_identity_tests {
             key,
             control_tx,
             active_carrier: None,
+            told_ready: true,
             generation: 1,
             connection_id: "test-data".to_owned(),
             profile: super::RuntimeProfile::M1,

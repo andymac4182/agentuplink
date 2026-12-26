@@ -2070,7 +2070,25 @@ async fn session_waiting_for_its_first_data_socket()
     actor.catalog = shared;
     let owner = actor.sessions[&key.scope()].owner.clone();
     assert_eq!(owner, claim.token);
+    let session = actor.sessions.get_mut(&key.scope()).expect("session");
+    session.told_ready = false;
     (actor, control, device)
+}
+
+/// What the relay said on the control socket, up to its close.
+fn last_words(control: &mut ControlRegistration) -> Vec<String> {
+    let mut words = Vec::new();
+    while let Ok(item) = control.rx.try_recv() {
+        match item {
+            ControlOutbound::Text(mut text) => {
+                let message = wire::parse_control(text.as_bytes()).expect("a control message");
+                text.release();
+                words.push(message.kind_name().to_owned());
+            }
+            ControlOutbound::Close => words.push("close".to_owned()),
+        }
+    }
+    words
 }
 
 /// Keep a first ticket for `connection_id` of generation 1.
@@ -2156,7 +2174,7 @@ async fn stale_generation_initial_ticket_is_rejected_before_data_ready() {
 /// this it stood there for ten seconds (task row M6-C939).
 #[tokio::test]
 async fn a_refused_first_data_socket_ends_its_session_at_once() {
-    let (mut actor, control, device) = session_waiting_for_its_first_data_socket().await;
+    let (mut actor, mut control, device) = session_waiting_for_its_first_data_socket().await;
     let key = control.key.clone();
     let spki = device.spki_fingerprint.clone();
     let ticket = first_ticket(&mut actor, &key, &spki, "test-data");
@@ -2197,13 +2215,15 @@ async fn a_refused_first_data_socket_ends_its_session_at_once() {
     actor.handle(failed(held, response)).await;
     assert!(receiver.await.expect("an answer").is_err());
     assert!(!actor.sessions.contains_key(&key.scope()));
+    // Released exits end for good when they hear anything but the close here.
+    assert_eq!(last_words(&mut control), ["close"]);
 }
 
 /// Calls run only on a session with a data socket. Once it has its first one,
 /// nothing that comes with the first ticket can end it.
 #[tokio::test]
 async fn a_session_with_its_data_socket_outlives_any_refusal_of_the_first_ticket() {
-    let (mut actor, control, device) = session_waiting_for_its_first_data_socket().await;
+    let (mut actor, mut control, device) = session_waiting_for_its_first_data_socket().await;
     let key = control.key.clone();
     let spki = device.spki_fingerprint.clone();
     let ticket = first_ticket(&mut actor, &key, &spki, "test-data");
@@ -2238,5 +2258,28 @@ async fn a_session_with_its_data_socket_outlives_any_refusal_of_the_first_ticket
     assert!(late.await.expect("an answer").is_err());
     let session = actor.sessions.get(&key.scope()).expect("still there");
     assert!(session.data_tx().is_some());
-    drop((registration, control));
+    assert_eq!(last_words(&mut control), ["DATA_READY"]);
+
+    // From here on the exit knows what a refusal is, and hears the reason.
+    actor.close_session(&key, "OWNER_FENCED").await;
+    assert_eq!(last_words(&mut control), ["REJECTED", "close"]);
+    drop(registration);
+}
+
+/// The same for every other end that can meet an exit in that moment: a lease
+/// that ran out, a revoked device, another relay that took over, a stop.
+#[tokio::test]
+async fn an_exit_that_waits_for_its_first_data_socket_hears_only_the_close() {
+    for reason in [
+        super::AUTHORITY_UNAVAILABLE,
+        "AUTHORIZATION_REVOKED",
+        "LEASE_EXPIRED",
+        "OWNER_FENCED",
+        "RELAY_STOPPING",
+    ] {
+        let (mut actor, mut control, _) = session_waiting_for_its_first_data_socket().await;
+        let key = control.key.clone();
+        actor.close_session(&key, reason).await;
+        assert_eq!(last_words(&mut control), ["close"], "{reason}");
+    }
 }
