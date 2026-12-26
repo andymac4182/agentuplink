@@ -501,7 +501,7 @@ allowed_ports = [{ports}]
 
     pub fn stop(&mut self) {
         for index in 0..self.relays.len() {
-            let _ = self.signal_relay(index, true);
+            let _ = self.signal_relay(index, "KILL");
             self.wait_relay(index);
         }
         let _ = self.authority.kill();
