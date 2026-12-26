@@ -648,6 +648,12 @@ impl M2Stream {
         Some(usize::try_from(self.http.as_ref()?.receive_window).unwrap_or(usize::MAX))
     }
 
+    /// The answer is out, and only the end of the request is missing. The
+    /// relay may have let go of this call already.
+    pub(super) fn is_ending_http(&self) -> bool {
+        self.operation == HTTP_FORWARD_OPERATION && !self.output.reset() && self.output.fin()
+    }
+
     pub(super) fn is_http(&self) -> bool {
         self.http.is_some()
     }
