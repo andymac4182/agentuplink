@@ -12,7 +12,7 @@ use tunnel_exit_node::connector::{self, Observer, Rejection};
 use crate::{
     addresses::{self, join},
     beside::OWN_LISTENERS,
-    cluster::Pair,
+    cluster::Relays,
     support::{Deployment, Host, Tenant},
 };
 
@@ -23,22 +23,22 @@ impl Observer for Silent {
 }
 
 /// Two relays, one tenant without an adapter, and a service on a device.
-async fn start() -> (Deployment, Pair, Host) {
+async fn start() -> (Deployment, Relays, Host) {
     let mut deployment = Deployment::direct(OWN_LISTENERS).await;
     addresses::add_home(&deployment).await;
-    let pair = Pair::start(&mut deployment).await;
+    let pair = Relays::start(&mut deployment, 2).await;
     deployment.until_status("home", StatusCode::OK).await;
     let host = Host::start(&deployment.tenant("home").relay_url).await;
     (deployment, pair, host)
 }
 
-async fn stop(deployment: Deployment, pair: Pair, host: Host) {
+async fn stop(deployment: Deployment, pair: Relays, host: Host) {
     host.stop();
     pair.stop().await;
     deployment.stop().await;
 }
 
-async fn seen_at_both(home: &Tenant<'_>, pair: &Pair, name: &str) -> Vec<StatusCode> {
+async fn seen_at_both(home: &Tenant<'_>, pair: &Relays, name: &str) -> Vec<StatusCode> {
     let host = format!("{name}--home.{}", crate::support::DOMAIN);
     let ask = async |address| {
         let request = Request::get("/seen").header(http::header::HOST, &host);

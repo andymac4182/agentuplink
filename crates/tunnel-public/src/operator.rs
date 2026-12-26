@@ -3,13 +3,16 @@
 use std::{fmt::Write, sync::Arc};
 
 use chrono::Utc;
-use tunnel_catalog::RedisCatalog;
+use tunnel_catalog::{CatalogError, RedisCatalog};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{
     adapter::Adapter,
-    config::{ServiceConfig, address_label},
+    config::ServiceConfig,
+    keys::State,
     managed,
+    moving::{Moving, MovingAddress},
     passkeys::{INVITE_SECONDS, People},
     registry::{Parts, adapter_of},
     settings::{ManagedDeviceSettings, TenantSettings},
@@ -19,6 +22,9 @@ use crate::{
 
 /// One document holds them all, and every relay reads it whole.
 const MAX_TENANTS: usize = 1000;
+/// After this no relay does anything more for a tenant that was suspended.
+/// They look every two seconds.
+const AT_REST: chrono::Duration = chrono::Duration::seconds(10);
 
 /// The operator's hands.  Every answer is text for a terminal.
 pub struct Operator {
@@ -102,6 +108,8 @@ impl Operator {
                         updated_at: now,
                         settings: value.clone(),
                         put_out: 0,
+                        moved_key: None,
+                        exported_at: None,
                     },
                 );
                 Ok::<_, String>(())
@@ -146,11 +154,196 @@ impl Operator {
     /// No such tenant, or Redis.
     pub async fn resume(&self, label: &str) -> Result<String, String> {
         self.change(label, |entry| {
+            if let Some(at) = entry.exported_at {
+                return Err(format!(
+                    "{label} was exported on {}, and another server may serve it. If none does, take it back with take-back.",
+                    at.format("%-d %B %Y at %H:%M UTC")
+                ));
+            }
             entry.state = TenantState::Active;
             Ok(())
         })
         .await?;
         Ok(format!("{label} is served again within seconds."))
+    }
+
+    /// Everything of a suspended tenant, for [`Self::import`] at another
+    /// server with the same domain.  It cannot be resumed here afterwards.
+    ///
+    /// # Errors
+    /// A tenant that is not suspended, its key, or Redis.
+    pub async fn export(&self, label: &str) -> Result<Zeroizing<String>, String> {
+        let suspended = |entry: &TenantEntry| {
+            if entry.state == TenantState::Suspended {
+                Ok(())
+            } else {
+                Err(format!("{label} is being served. Suspend it first."))
+            }
+        };
+        let entry = self.entry(label).await?;
+        suspended(&entry)?;
+        if let Ok(rest) = (entry.updated_at + AT_REST - Utc::now()).to_std() {
+            tokio::time::sleep(rest).await;
+        }
+        // First, so that it is never here and there because this was
+        // interrupted.
+        self.change(label, |entry| {
+            suspended(entry)?;
+            entry.exported_at = Some(Utc::now());
+            Ok(())
+        })
+        .await?;
+        let settings: TenantSettings =
+            serde_json::from_value(entry.settings.clone()).map_err(|error| error.to_string())?;
+        let generation = settings.key_generation;
+        let key = State::load(&self.config.state_dir)
+            .and_then(|state| state.tenant_secret(entry.id, generation, entry.moved_key))
+            .map_err(|error| error.to_string())?;
+        let failed = |error| format!("relay catalog: {error}");
+        let mut addresses = Vec::new();
+        for device in self
+            .catalog
+            .public_addresses(entry.id)
+            .await
+            .map_err(failed)?
+        {
+            let address = self.catalog.public_address(entry.id, device).await;
+            // One of earlier keys has ended.
+            let address = address.map_err(failed)?;
+            if let Some(address) = address.filter(|it| it.generation == generation) {
+                // It would stay otherwise, because it asks for its place
+                // only when it connects.
+                let ended = self.catalog.end_session(entry.id, device).await;
+                ended.map_err(failed)?;
+                let keys = self.catalog.device_keys(entry.id, device).await;
+                addresses.push(MovingAddress::new(address, keys.map_err(failed)?));
+            }
+        }
+        let records = self.store.of_tenant(entry.id).copy().await;
+        Moving::new(
+            (&self.config.domain, &entry),
+            (generation, &key),
+            addresses,
+            records.map_err(|error| error.to_string())?,
+        )
+        .write()
+    }
+
+    /// Serve a tenant again that was exported and is nowhere else.
+    ///
+    /// # Errors
+    /// A tenant that was not exported, or Redis.
+    pub async fn take_back(&self, label: &str) -> Result<String, String> {
+        self.change(label, |entry| {
+            if entry.exported_at.take().is_none() {
+                return Err(format!("{label} was not exported"));
+            }
+            entry.state = TenantState::Active;
+            Ok(())
+        })
+        .await?;
+        Ok(format!(
+            "{label} is served here again within seconds. Import its file nowhere now."
+        ))
+    }
+
+    /// Take a tenant in that another server has exported.  It is suspended
+    /// until [`Self::resume`].  To be run at every relay, because each needs
+    /// the tenant's key, and to be repeated when it was interrupted.
+    ///
+    /// # Errors
+    /// A file, settings or a label that cannot be used here, or Redis.
+    pub async fn import(&self, file: &str) -> Result<String, String> {
+        let moving = Moving::read(file)?;
+        if moving.domain != self.config.domain {
+            return Err(format!(
+                "its names are below {} and this server's below {}; passkeys and machines would not know it any more",
+                moving.domain, self.config.domain
+            ));
+        }
+        let settings = serde_json::from_value(moving.settings.clone())
+            .map_err(|error| error.to_string())
+            .and_then(|settings| Parts::read(settings, &self.adapters, &self.config.secrets_dir()))?
+            .settings;
+        let (label, id, generation) = (&settings.label, moving.id, moving.key_generation);
+        if settings.key_generation != generation {
+            return Err("the file is damaged".to_owned());
+        }
+        let here = self.store.directory().await;
+        let here = here.map_err(|error| error.to_string())?;
+        let is_here = match here.tenants.get(label) {
+            None => false,
+            Some(entry)
+                if entry.id == id
+                    && entry.moved_key == Some(generation)
+                    && entry.exported_at.is_none()
+                    && entry.state != TenantState::Removing =>
+            {
+                true
+            }
+            Some(_) => {
+                return Err(format!(
+                    "there is a tenant {label} already. If it is what this one left behind, remove it first."
+                ));
+            }
+        };
+        if here.tenants.len() >= MAX_TENANTS && !is_here {
+            return Err(format!("there are {MAX_TENANTS} tenants already"));
+        }
+        let state = State::load(&self.config.state_dir).map_err(|error| error.to_string())?;
+        let keys = moving
+            .key()
+            .and_then(|key| state.keep_key(id, generation, &key))
+            .and_then(|()| state.tenant(id, generation, Some(generation)))
+            .map_err(|error| error.to_string())?;
+        if is_here {
+            return Ok(format!(
+                "This relay has the key of {label} too. Its records are here already."
+            ));
+        }
+        let failed = |error| format!("relay catalog: {error}");
+        match tunnels::add_tenant(&self.catalog, id, &settings.name).await {
+            // Left by an import that was interrupted.
+            Ok(()) | Err(CatalogError::Conflict(_)) => {}
+            Err(error) => return Err(failed(error)),
+        }
+        for moved in &moving.addresses {
+            let address = moved.address(id, generation)?;
+            tunnels::receive(&self.catalog, &keys, &address, &moved.keys)
+                .await
+                .map_err(failed)?;
+        }
+        let store = self.store.of_tenant(id);
+        store
+            .paste(&moving.records)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.store
+            .change_directory(|directory| {
+                if directory.tenants.contains_key(label) {
+                    return Err(format!("there is a tenant {label} already"));
+                }
+                directory.tenants.insert(
+                    label.clone(),
+                    TenantEntry {
+                        id,
+                        state: TenantState::Suspended,
+                        created_at: moving.created_at,
+                        updated_at: Utc::now(),
+                        settings: moving.settings.clone(),
+                        put_out: moving.put_out,
+                        moved_key: Some(generation),
+                        exported_at: None,
+                    },
+                );
+                Ok(())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        Ok(format!(
+            "{label} is here with {} address(es), and suspended. Import the same file at every other relay of this server. Then send its names here and resume it.",
+            moving.addresses.len()
+        ))
     }
 
     /// Delete a suspended tenant and everything of it.  Can be repeated when
@@ -212,16 +405,20 @@ impl Operator {
         }
         let mut lines = String::new();
         for (label, entry) in &directory.tenants {
+            let addresses = self.catalog.public_addresses(entry.id).await;
+            let addresses = addresses.map_err(|error| format!("relay catalog: {error}"))?;
             let state = match entry.state {
+                _ if entry.exported_at.is_some() => "exported",
                 TenantState::Active => "active",
                 TenantState::Suspended => "suspended",
                 TenantState::Removing => "removing",
             };
             let _ = writeln!(
                 lines,
-                "{label}\t{state}\t{}\t{}",
+                "{label}\t{state}\t{}\t{}\t{}",
                 self.config.origin(label),
-                entry.id
+                entry.id,
+                addresses.len()
             );
         }
         Ok(lines.trim_end().to_owned())
@@ -494,7 +691,8 @@ impl Operator {
                 lines.push(format!(
                     "{}\t{}\t{}\t{}",
                     address.name,
-                    self.config.origin(&address_label(&address.name, label)),
+                    self.config
+                        .origin(&self.config.address_label(&address.name, label)),
                     address.access.as_str(),
                     address.account.escape_debug(),
                 ));
