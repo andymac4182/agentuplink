@@ -45,6 +45,8 @@ pub(crate) mod settings;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(120);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longer than any offer lives at its owner.
+const QUIET_EXIT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKEND_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const RESPONSE_BODY_LIMIT: usize = 4 * 1024 * 1024;
@@ -147,6 +149,7 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
                 // all other HTTP proxy paths below must continue to work with
                 // ordinary OPEN/challenge admission when no offer is ready.
                 http_open_reservations: true,
+                http_open_renew: true,
                 ..Default::default()
             },
         )
@@ -971,6 +974,37 @@ async fn exercise_http_open_v1(
         )));
     }
 
+    // http-open-renew-v1: that second call had the exit go on making offers.
+    // An OPENED's own offer is useless after 500 ms, so a call after a quiet
+    // time that is still a reserved one used an offer of the exit's own.
+    tokio::time::sleep(QUIET_EXIT).await;
+    let warm = request_once(
+        harness,
+        consumer_addr,
+        &authorized.name,
+        ProxyRequest::get(devices[0].id, services.revocation, REQUEST_TARGET),
+    )
+    .await?;
+    require_status(&warm, StatusCode::OK, "http-open renewed response")?;
+    let observed = resources
+        .backend_a
+        .as_mut()
+        .ok_or_else(|| HarnessError::Process("HTTP proxy backend A disappeared".to_owned()))?
+        .next()
+        .await?;
+    assert_observed(&observed, "proxy-a", "GET", REQUEST_TARGET, &[])?;
+    let after_warm = proxy_snapshot(resources, "http-open renewed snapshot").await?;
+    if after_warm.http_openings[0] != after_reserved.http_openings[0]
+        || after_warm.http_openings[1] != after_reserved.http_openings[1].saturating_add(1)
+    {
+        return Err(HarnessError::Http(format!(
+            "a call to a quiet exit did not use a renewed offer: before={:?} after={:?}",
+            after_reserved.http_openings, after_warm.http_openings
+        )));
+    }
+
+    // Quiet again, so that the owner holds a fresh offer when the grant goes.
+    tokio::time::sleep(QUIET_EXIT).await;
     let catalog = harness.production_catalog()?;
     catalog
         .revoke_grant(
