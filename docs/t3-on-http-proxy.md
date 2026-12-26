@@ -125,9 +125,9 @@ step 2 could then not serve an address any more. That is the owner's decision.
 
 **Going back.** An older relay has nothing to undo: the default is in the
 program and not in the tenant's record. It ignores the second service that a
-device exports. Only a tenant whose file has `[http_proxy]`, on or off, has to
-lose the table first, because a relay that does not know it stops serving the
-tenant.
+device exports. Only a tenant whose file has `[http_proxy]`, on or off, or
+`http_body_zstd` has to lose them first, because a relay that does not know them
+stops serving the tenant.
 
 ## Known differences
 
@@ -158,6 +158,11 @@ run T3 Code:
 node scripts/t3-connect/verify.mjs ../t3code --cloudfront
 T3_CONNECT_TEST_BYTE_STREAMS=1 node scripts/t3-connect/accept.mjs ../t3code
 ```
+
+`T3_CONNECT_TEST_PLAIN_BODIES=1` leaves the bodies plain, and
+`T3_CONNECT_TEST_RELAY_SETTINGS='http_body_zstd_min_rtt_ms = 0'` compresses them
+although the device is on the same machine. The part `hammer` kills the relay, the
+connector and Redis twelve times, sooner than they recover, under 12 apps.
 
 With directories of older relays in `T3_CONNECT_OLDER_BINARIES`, separated by
 `:`, the part `older` puts each in place of the new one on the same data and

@@ -439,7 +439,7 @@ class Person extends T3Host {
    */
   async hammered(kill, count) {
     await this.app.open();
-    const threadId = await this.converse(200, 60_000);
+    const threadId = await this.converse();
     const reads = async (app) => {
       const values = app.subscribe("orchestration.subscribeThread", { threadId, eventLogId: "none", acceptBoundedSnapshot: true });
       await until("the conversation shows", 30, () => values.length > 0 || app.closed, 20);
@@ -570,13 +570,17 @@ class Person extends T3Host {
     return "a page, and 8 MiB six times at once";
   }
 
-  /** A long conversation, as T3 Code brings in those of Claude Code. */
-  async converse(count, bytes) {
+  /** A long conversation, as T3 Code brings in those of Claude Code.  One is enough. */
+  async converse() {
+    return (this.conversation ??= await this.#converse(200, 60_000));
+  }
+
+  async #converse(count, bytes) {
+    const sessionId = crypto.randomUUID();
     const project = path.join(this.directory, "project");
     fs.mkdirSync(project);
     const folder = path.join(this.directory, ".claude/projects", project.replaceAll(/[^A-Za-z0-9]/g, "-"));
     fs.mkdirSync(folder, { recursive: true });
-    const sessionId = crypto.randomUUID();
     const start = Date.now() - count * 10_000;
     const lines = Array.from({ length: count }, (_, at) => {
       const type = at % 2 ? "assistant" : "user";
@@ -712,7 +716,7 @@ try {
       return `a larger one is told: ${refused.body}`;
     });
     await step("a conversation of 200 messages and 12 MB is read to its beginning", async () => {
-      const threadId = await one.converse(200, 60_000);
+      const threadId = await one.converse();
       const asked = { threadId, eventLogId: "none", acceptBoundedSnapshot: true };
       const started = performance.now();
       const values = one.app.subscribe("orchestration.subscribeThread", asked);
@@ -827,13 +831,16 @@ try {
       const told = [];
       for (const directory_ of older) {
         for (const [program, on] of [[path.resolve(directory_), false], [binaries, stack.proxied]]) {
+          let watching = false;
           const swap = async () => {
+            await until("the other app watches too", 20, () => watching, 20);
             await stack.stopServer();
             stack.program = program;
             await stack.serve();
           };
           const others = two.survives(async () => {
             // One of the two breaks the relay for both.
+            watching = true;
             while (stack.program !== program) await delay(20);
           });
           const back = await one.survives(swap);
@@ -844,6 +851,38 @@ try {
           await Promise.all(both.map((person) => person.connects()));
           told.push(`${path.basename(program)}: ${back}`);
         }
+      }
+      return told.join("; ");
+    });
+    await step("an older relay refuses a file with the new line, says so, and serves again without it", async () => {
+      const { binaries, plain } = stack;
+      stack.program = binaries;
+      const told = [];
+      for (const directory_ of older) {
+        stack.plain = true;
+        await stack.update();
+        await one.connects();
+        await stack.stopServer();
+        stack.program = path.resolve(directory_);
+        await stack.serve();
+        const front = async () => (await stack.browser().send(stack.relayUrl, "GET", {})).status;
+        const status = await front();
+        assert.ok(status >= 400, `an older relay answered ${status}`);
+        const log = fs.readFileSync(path.join(stack.directory, "relay.log"), "utf8");
+        assert.match(log, /settings cannot be read.*http_body_zstd/);
+        const started = performance.now();
+        stack.plain = false;
+        await stack.update();
+        await until("the older relay serves again", BACK, async () => (await front()) === 200);
+        await Promise.all(both.map((person) => person.connects()));
+        const back = ((performance.now() - started) / 1000).toFixed(1);
+        told.push(`${path.basename(directory_)}: ${status}, and both machines back ${back} s after the line went`);
+        await stack.stopServer();
+        stack.program = binaries;
+        stack.plain = plain;
+        await stack.serve();
+        await stack.update();
+        await Promise.all(both.map((person) => person.connects()));
       }
       return told.join("; ");
     });

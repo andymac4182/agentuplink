@@ -167,9 +167,11 @@ export class Stack extends Server {
   #issuer;
   /** As T3 Connect's machines are unless a tenant's file says no. */
   proxied = !process.env.T3_CONNECT_TEST_BYTE_STREAMS;
+  /** The file says that bodies stay as they are in the tunnel. */
+  plain = Boolean(process.env.T3_CONNECT_TEST_PLAIN_BODIES);
 
   /** `relay` is more of the relay's configuration, above its tables. */
-  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "" }) {
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = process.env.T3_CONNECT_TEST_RELAY_SETTINGS ?? "" }) {
     super();
     Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
@@ -274,12 +276,18 @@ ${this.#cloudfrontTable()}`;
   /** Send this tenant's machines through the HTTP proxy, or as byte streams, from now on. */
   async throughProxy(on) {
     this.proxied = on;
+    await this.update();
+  }
+
+  /** Give the relay the tenant's file as it is now. */
+  async update() {
     await this.operate("update", "--tenant", this.#write("home.toml", this.#tenant()));
   }
 
   #tenant() {
     const issuer = this.#issuer;
-    const tenant = `label = "${TENANT}"\nname = "The check's server"\n`;
+    const plain = this.plain ? "http_body_zstd = false\n" : "";
+    const tenant = `label = "${TENANT}"\nname = "The check's server"\n${plain}`;
     const proxy = this.proxied ? "" : "[http_proxy]\nenabled = false\n";
     const adapter = `${proxy}[adapter]\nkind = "t3-connect"\n`;
     if (!issuer) return `${tenant}[passkeys]\n${adapter}`;
