@@ -368,6 +368,10 @@ pub struct RelayOptions {
     pub owner_lease: Duration,
     pub rotation: RotationConfig,
     pub shutdown: CancellationToken,
+    /// Where the task that owns every session runs, and all that it starts.
+    /// `None` is where the relay is started; a relay that serves has
+    /// [`crate::session_threads`].
+    pub session_runtime: Option<tokio::runtime::Handle>,
 }
 
 /// The identity a relay's own public edge calls with, and what it may open.
@@ -395,6 +399,7 @@ impl RelayOptions {
             owner_lease: Duration::from_secs(30),
             rotation: RotationConfig::default(),
             shutdown: CancellationToken::new(),
+            session_runtime: None,
         }
     }
 
@@ -2125,6 +2130,25 @@ impl ServeConfig {
         })
     }
 
+    /// The startup warning for more places than the computer has MiB of memory
+    /// (`None`: unknown), or `None` when they fit.
+    ///
+    /// Strangers can fill the places with connections that prove nothing. One
+    /// takes up to 192 KiB over HTTP/3 and 32 KiB on each TCP listener
+    /// (measured with 4,096 of them, docs/relay-capacity.md), so a place for
+    /// each MiB gives them a quarter of the memory.
+    pub fn listener_memory_warning(&self, memory_mib: Option<u64>) -> Option<String> {
+        let places = self.listener_max_connections;
+        let memory = memory_mib?;
+        (self.has_own_listeners() && places as u64 > memory).then(|| {
+            format!(
+                "tunnel-relay warning: listener_max_connections {places} is more than this \
+                 computer's {memory} MiB of memory. Connections that prove nothing can then \
+                 take over a quarter of it. Lower it to {memory} or less.",
+            )
+        })
+    }
+
     /// The public listeners' connection limit and over-capacity refusal
     /// (task row M6-C153), applied to the consumer and device listeners
     /// separately.
@@ -2159,11 +2183,26 @@ impl ServeConfig {
         })
     }
 
+    /// From the listener's own key, which its successor has too, and what
+    /// tells relays apart that share that key.  A key that cannot be read
+    /// fails the start where it is needed.
+    fn device_masque_restart(&self) -> Option<tunnel_masque::RestartSecret> {
+        let key = self
+            .device_masque
+            .then(|| std::fs::read(&self.device_tls_private_key).ok())??;
+        let listener = format!("{}\0{}", self.node_id, self.device_bind);
+        Some(tunnel_masque::RestartSecret::derive(
+            &key,
+            listener.as_bytes(),
+        ))
+    }
+
     fn base_listener_options(&self) -> Result<crate::ListenerSocketOptions, ConfigError> {
         let capacity = self.listener_capacity();
         Ok(crate::ListenerSocketOptions {
             device_masque: self.device_masque,
             device_masque_congestion: self.device_masque_congestion,
+            device_masque_restart: self.device_masque_restart(),
             // M6-C193: only consumer HTTP connections turn over; device
             // control and data sockets never do.
             consumer: tunnel_transport::AcceptedSocketOptions {
@@ -3328,6 +3367,22 @@ consumer_tls_private_key = "consumer-key.pem"
                 "{warning}"
             );
         }
+    }
+
+    #[test]
+    fn listener_memory_warning_follows_the_places() {
+        let config = ServeConfig::parse(&format!(
+            "listener_max_connections = 1024\n{}",
+            valid_toml()
+        ))
+        .expect("valid");
+        assert!(config.listener_memory_warning(None).is_none());
+        assert!(config.listener_memory_warning(Some(1_024)).is_none());
+        let warning = config.listener_memory_warning(Some(961)).expect("warns");
+        assert!(warning.contains("961 MiB"), "{warning}");
+        // The default suits every computer.
+        let config = ServeConfig::parse(valid_toml()).expect("valid");
+        assert!(config.listener_memory_warning(Some(256)).is_none());
     }
 
     /// M6-C153: the listener limit and refusal margin are configurable,

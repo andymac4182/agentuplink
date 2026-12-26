@@ -28,6 +28,7 @@ use super::{
     PeerDestination, PeerPoolShared, PeerTransportError, PeerTransportLimits, PoolCommand,
     tcp::TcpDialer,
 };
+use crate::peer_silence::LastLook;
 
 /// How long a carrier may take before the next one is tried beside it. A
 /// handshake between continents takes less.
@@ -56,7 +57,7 @@ pub(super) struct Reached {
     pub(super) cancel: CancellationToken,
     pub(super) phase: watch::Sender<ClientConnectionPhase>,
     pub(super) stream_permits: Arc<Semaphore>,
-    pub(super) silent: watch::Sender<bool>,
+    pub(super) last_look: LastLook,
 }
 
 /// The list's order, but for the carrier to begin with.

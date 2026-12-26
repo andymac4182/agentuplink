@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     peer_probe::{ApprovedPeerPins, PeerProbeError, verified_peer_identity},
-    peer_silence::{self, PeerSilence},
+    peer_silence::{self, LastLook, PeerSilence},
     tls::TlsIdentity,
 };
 
@@ -1209,7 +1209,7 @@ fn spawn_pin_watcher(
     cancel: CancellationToken,
     idle: Option<ConnectionIdleEviction>,
     silence: Option<PeerSilence>,
-    silent: watch::Sender<bool>,
+    last_look: LastLook,
 ) -> JoinHandle<()> {
     let pin = identity.spki_sha256();
     let mut updates = pins.subscribe();
@@ -1222,7 +1222,7 @@ fn spawn_pin_watcher(
         let gone = async {
             match &connection {
                 PeerLink::Quic(connection) => {
-                    peer_silence::until_gone(connection, silence, &silent).await;
+                    peer_silence::until_gone(connection, silence, &last_look).await;
                 }
                 // Its driver asks, because it holds the only way to.
                 PeerLink::Tcp(_) => std::future::pending().await,
@@ -2003,7 +2003,7 @@ struct ClientConnection {
     phase: watch::Sender<ClientConnectionPhase>,
     /// Whether the peer acknowledges nothing at the moment
     /// ([`crate::peer_silence`]).
-    silent: watch::Sender<bool>,
+    last_look: LastLook,
     /// The local peer identity generation read immediately before this
     /// connection's handshake began (0 when the client has no rotating
     /// identity).  Read *before* the dial, so a rotation racing the handshake
@@ -2395,7 +2395,15 @@ impl ClientConnection {
 
     /// Whether the peer acknowledges nothing at the moment.
     fn is_silent(&self) -> bool {
-        *self.silent.borrow()
+        self.last_look.is_silent(self.received())
+    }
+
+    /// How often something has arrived, as [`LastLook`] counts it.
+    fn received(&self) -> u64 {
+        match &self.connection {
+            PeerLink::Quic(connection) => connection.stats().udp_rx.datagrams,
+            PeerLink::Tcp(link) => link.received(),
+        }
     }
 
     /// `waiting`, or `None` once the peer is silent.
@@ -2406,7 +2414,7 @@ impl ClientConnection {
         tokio::select! {
             biased;
             result = waiting => Some(result),
-            () = peer_silence::silence(self.silent.subscribe()) => None,
+            () = self.last_look.silence(|| self.received()) => None,
         }
     }
 
@@ -3808,10 +3816,9 @@ impl PeerClient {
         if !pooled.inner.is_silent() {
             return Ok(pooled);
         }
-        let mut silent = pooled.inner.silent.subscribe();
         let dialed = tokio::select! {
             biased;
-            Ok(_) = silent.wait_for(|silent| !*silent) => return Ok(pooled),
+            () = pooled.inner.last_look.heard_again() => return Ok(pooled),
             dialed = self.dial_beside(&pooled.inner) => dialed?,
         };
         drop(pooled);
@@ -3842,9 +3849,7 @@ impl PeerClient {
             .await
             .flatten()
             .is_some_and(|first| {
-                !first.connection.is_closed()
-                    && !first.cancel.is_cancelled()
-                    && !*first.silent.borrow()
+                !first.connection.is_closed() && !first.cancel.is_cancelled() && !first.is_silent()
             })
     }
 
@@ -3991,7 +3996,7 @@ impl PeerClient {
             cancel: connection_cancel,
             phase,
             stream_permits: driver_stream_permits,
-            silent,
+            last_look,
         } = choice::first_to_connect(&self.dialers, order, |carrier| {
             self.reach(&destination, deadline, carrier)
         })
@@ -4012,7 +4017,7 @@ impl PeerClient {
                 phase: phase.clone(),
             }),
             self.limits.silence,
-            silent.clone(),
+            last_look.clone(),
         );
 
         let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
@@ -4038,7 +4043,7 @@ impl PeerClient {
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
-            silent,
+            last_look,
             local_generation,
             carrier,
             runs_over: self.dialers[carrier].carrier(),
@@ -4057,10 +4062,10 @@ impl PeerClient {
         let cancel = self.cancel.child_token();
         let phase = watch::Sender::new(ClientConnectionPhase::Live);
         let stream_permits = Arc::new(Semaphore::new(self.limits.max_streams_per_connection));
-        let silent = watch::Sender::new(false);
+        let last_look = LastLook::default();
         let dialed = match &self.dialers[carrier] {
             choice::Dialer::Tcp(dialer) => {
-                self.dial_tcp(dialer, destination, deadline, &cancel, &silent)
+                self.dial_tcp(dialer, destination, deadline, &cancel, &last_look)
                     .await?
             }
             choice::Dialer::Quic => {
@@ -4074,7 +4079,7 @@ impl PeerClient {
             cancel,
             phase,
             stream_permits,
-            silent,
+            last_look,
         })
     }
 
@@ -4086,7 +4091,7 @@ impl PeerClient {
         destination: &PeerDestination,
         deadline: Instant,
         connection_cancel: &CancellationToken,
-        silent: &watch::Sender<bool>,
+        last_look: &LastLook,
     ) -> Result<Dialed, PeerTransportError> {
         let (io, identity) = with_checkout_deadline(
             &self.cancel,
@@ -4101,7 +4106,7 @@ impl PeerClient {
         let (sender, link, driver) = with_checkout_deadline(
             &self.cancel,
             deadline,
-            tcp::start_client(io, &self.limits, self.dialers.len() > 1, silent.clone()),
+            tcp::start_client(io, &self.limits, self.dialers.len() > 1, last_look.clone()),
         )
         .await??;
         let cancel = connection_cancel.clone();
@@ -5703,7 +5708,7 @@ where
         cancel.clone(),
         None,
         limits.silence,
-        watch::Sender::new(false),
+        LastLook::default(),
     );
     let places = Places::new(limits);
     // The cell lease is held to the end of this connection: dropping it

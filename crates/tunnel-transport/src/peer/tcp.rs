@@ -40,7 +40,6 @@ use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::watch,
     task::JoinSet,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -61,7 +60,7 @@ use super::{
     wire::{H2Body, H2Reply, ServerRx, ServerTx},
 };
 use crate::{
-    peer_silence::{self, PeerSilence, Unanswered},
+    peer_silence::{self, LastLook, PeerSilence, Unanswered},
     tls::{TlsIdentity, parse_leaf_identity},
 };
 
@@ -921,14 +920,21 @@ async fn accept_plain_h2(stream: TcpStream) -> Result<BoxIo, PeerTransportError>
 pub(super) struct TcpLink {
     close: CancellationToken,
     ended: CancellationToken,
+    heard: Heard,
 }
 
 impl TcpLink {
-    fn new() -> Self {
+    fn new(heard: Heard) -> Self {
         Self {
             close: CancellationToken::new(),
             ended: CancellationToken::new(),
+            heard,
         }
+    }
+
+    /// How often something has arrived.
+    pub(super) fn received(&self) -> u64 {
+        self.heard.reads.load(Ordering::Relaxed)
     }
 
     pub(super) fn close(&self) {
@@ -977,7 +983,7 @@ async fn peer_vanished(
     heard: Heard,
     interval: Duration,
     limit: Duration,
-    silence: Option<(PeerSilence, watch::Sender<bool>)>,
+    silence: Option<(PeerSilence, LastLook)>,
 ) {
     let Some(pings) = pings else {
         return std::future::pending().await;
@@ -986,7 +992,7 @@ async fn peer_vanished(
         pings,
         waiting: false,
     };
-    let Some((silence, silent)) = silence else {
+    let Some((silence, last_look)) = silence else {
         loop {
             sleep_until((Instant::now() + interval).min(heard.last() + limit)).await;
             if heard.last().elapsed() >= limit {
@@ -1037,7 +1043,8 @@ async fn peer_vanished(
             }
         }
         let heard = unanswered.look(reads, asked, trip.unwrap_or_default(), &silence);
-        if peer_silence::publish(heard, &silent) {
+        last_look.publish(heard, reads);
+        if heard == peer_silence::Heard::Gone {
             return;
         }
     }
@@ -1055,7 +1062,7 @@ pub(super) async fn start_client(
     mut io: Watched,
     limits: &PeerTransportLimits,
     answered: bool,
-    silent: watch::Sender<bool>,
+    last_look: LastLook,
 ) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
     io.patience = limits.effective_liveness_timeout();
     let heard = io.heard.clone();
@@ -1089,14 +1096,14 @@ pub(super) async fn start_client(
         })
         .await?;
     }
+    let link = TcpLink::new(heard.clone());
     let vanished = peer_vanished(
         pings,
         heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
-        limits.silence.map(|silence| (silence, silent)),
+        limits.silence.map(|silence| (silence, last_look)),
     );
-    let link = TcpLink::new();
     let driven = link.clone();
     let driver = Box::pin(async move {
         let _ended = driven.ended.clone().drop_guard();
@@ -1188,7 +1195,7 @@ where
             .map_err(|_| PeerTransportError::Timeout)?
             .map_err(connection_error)?,
     };
-    let link = TcpLink::new();
+    let link = TcpLink::new(heard.clone());
     let _ended = link.ended.clone().drop_guard();
     let shared = super::PeerLink::Tcp(link.clone());
     let pin_watcher = spawn_pin_watcher(
@@ -1198,7 +1205,7 @@ where
         cancel.clone(),
         None,
         None,
-        watch::Sender::new(false),
+        LastLook::default(),
     );
     let places = Places::new(limits);
     let diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
@@ -1217,9 +1224,7 @@ where
         heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
-        limits
-            .silence
-            .map(|silence| (silence, watch::Sender::new(false))),
+        limits.silence.map(|silence| (silence, LastLook::default())),
     );
     tokio::pin!(vanished);
     let connection_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1480,4 +1485,62 @@ where
         &result,
     ));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **M7-C240.** As over HTTP/3, a request that begins to wait just after a
+    /// silent peer was heard again does not fail for what the last look found.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_has_just_been_heard_again_is_not_silent() {
+        let limits = PeerTransportLimits::default().noticing_silence(PeerSilence::default());
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let hangs = tokio::sync::watch::Sender::new(false);
+        let mut hang = hangs.subscribe();
+        let peer = tokio::spawn(async move {
+            let mut peer = h2::server::handshake(far).await.expect("handshake");
+            loop {
+                hang.wait_for(|hangs| !*hangs).await.expect("the test runs");
+                tokio::select! {
+                    biased;
+                    _ = hang.wait_for(|hangs| *hangs) => {}
+                    request = peer.accept() => if request.is_none() {
+                        return;
+                    },
+                }
+            }
+        });
+        let last_look = LastLook::default();
+        let (sender, link, driver) = start_client(
+            Watched::new(Box::new(near)),
+            &limits,
+            true,
+            last_look.clone(),
+        )
+        .await
+        .expect("the peer answers");
+        let driver = tokio::spawn(driver);
+        let mut sender = sender.ready().await.expect("room");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!last_look.is_silent(link.received()));
+
+        hangs.send_replace(true);
+        let request = Request::post("https://peer/").body(()).expect("request");
+        let _waits = sender.send_request(request, false).expect("sent");
+        last_look.silence(|| link.received()).await;
+        assert!(last_look.is_silent(link.received()));
+
+        // No time passes from here, so no other look comes.
+        let (before, now) = (link.received(), Instant::now());
+        hangs.send_replace(false);
+        while link.received() == before {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(now.elapsed(), Duration::ZERO);
+        assert!(!last_look.is_silent(link.received()));
+        driver.abort();
+        peer.abort();
+    }
 }
