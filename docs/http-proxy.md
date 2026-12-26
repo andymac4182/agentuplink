@@ -285,11 +285,13 @@ in-flight response.
   online member, an authorized caller receives HTTP 503 before dispatch.
 - With no visible authorized member, the relay returns HTTP 404. Mixed or
   duplicate selectors are rejected. Direct calls never fall over to a sibling.
-- The relay checks up to 32 visible members per request, two at a time.
-  It checks the service grant before looking up each member's availability.
-  The order in which replies arrive cannot change the round-robin order.
+- One Redis script reads the caller, up to 32 visible members, and each
+  member's grant and owner, on a single relay and with peers alike. The chosen
+  member's grant is then judged as for a call that names the exit. A call that
+  [waited](#when-an-exit-is-full) reads its exit again.
   A failed lookup or timeout stops dispatch, even if a sibling is ready.
   The relay also refuses larger groups before dispatch.
+  See [what a group costs](exit-groups.md#what-a-call-costs).
 - Before reading the body, the ingress relay reserves one request slot on
   the next eligible exit in turn. If A has reached its per-owner limit on
   this relay, a new group request can go to B. When no permitted

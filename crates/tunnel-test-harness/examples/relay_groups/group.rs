@@ -37,6 +37,7 @@ pub struct Relay {
     pub device: SocketAddr,
     metrics: SocketAddr,
     config: PathBuf,
+    binary: PathBuf,
     process: Option<Child>,
 }
 
@@ -260,6 +261,7 @@ impl Group {
                 device: local(port + 2),
                 metrics: local(port + 3),
                 config: self.directory.join(format!("{name}.toml")),
+                binary: options.binaries_of(usize::from(n)).join("tunnel-relay"),
                 process: None,
                 name,
             };
@@ -321,7 +323,7 @@ allowed_ports = [{ports}]
                 trust = trust.display(),
                 authority = first + 1,
                 state = self.directory.display(),
-                extra = options.relay_settings,
+                extra = options.settings_of(usize::from(n)),
                 cluster_extra = options.cluster_settings,
             );
             write_private(&relay.config, config.as_bytes())?;
@@ -428,7 +430,7 @@ allowed_ports = [{ports}]
 
     pub fn start_relay(&mut self, index: usize) -> Outcome {
         let relay = &mut self.relays[index];
-        let binary = self.binaries.join("tunnel-relay");
+        let binary = relay.binary.clone();
         let state = self
             .directory
             .join(format!("state/{}-versions.json", relay.name));

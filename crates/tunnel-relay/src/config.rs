@@ -3743,6 +3743,21 @@ profiles = ["http-proxy-v1"]
     }
 
     #[test]
+    fn exit_groups_take_turns_unless_the_owner_of_the_relay_says_otherwise() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", ExitGroups::Even),
+            ("exit_groups = \"even\"", ExitGroups::Even),
+            ("exit_groups = \"local-first\"", ExitGroups::LocalFirst),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_groups, expected, "{line}");
+        }
+        assert!(read("exit_groups = \"nearest\"").is_err());
+    }
+
+    #[test]
     fn serve_config_defaults_and_validates_the_per_owner_admission_bound() {
         let config = ServeConfig::parse(valid_toml()).expect("valid serve configuration");
         assert_eq!(

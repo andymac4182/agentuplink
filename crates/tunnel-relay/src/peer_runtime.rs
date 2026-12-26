@@ -3698,6 +3698,33 @@ mod tests {
     };
     use tunnel_transport::DEFAULT_PEER_BODY_CHUNK_BYTES;
 
+    /// The relays' own hint is read once and taken off, so that nothing behind
+    /// this point can pass it on. Anything odd counts as no hint.
+    #[test]
+    fn exit_load_is_taken_off_an_owners_answer() {
+        let told = crate::http::exit_load::Told {
+            unanswered: 3,
+            open: 17,
+        };
+        for (values, expected) in [
+            (&["3,17"][..], Some(told)),
+            (&[], None),
+            (&["3"], None),
+            (&["3,17,1"], None),
+            (&["-3,17"], None),
+            (&["3,17", "3,17"], None),
+        ] {
+            let mut answer = Response::builder().header("x-kept", "1");
+            for value in values {
+                answer = answer.header(PEER_EXIT_LOAD_HEADER, *value);
+            }
+            let mut answer = answer.body(()).unwrap();
+            take_exit_load(&mut answer);
+            assert_eq!(answer.extensions().get(), expected.as_ref(), "{values:?}");
+            assert_eq!(answer.headers().len(), 1);
+        }
+    }
+
     #[test]
     fn the_body_zstd_header_counts_only_once_and_only_as_v1() {
         use PeerBodyZstd::{Absent, Unexpected, V1};

@@ -61,6 +61,15 @@ impl Options {
         own
     }
 
+    /// Its program, and its settings beside those of every relay.
+    pub fn binaries_of(&self, _relay: usize) -> &std::path::Path {
+        &self.binaries
+    }
+
+    pub fn settings_of(&self, _relay: usize) -> &str {
+        &self.relay_settings
+    }
+
     pub fn peer_port(&self, own: u16) -> u16 {
         own
     }

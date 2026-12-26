@@ -65,6 +65,7 @@ pub struct Ask {
     pub to: To,
     pub up: usize,
     pub down: usize,
+    pub patience: Duration,
 }
 
 type Sender = SendRequest<Full<Bytes>>;
@@ -200,7 +201,7 @@ impl Callers {
             None => (0, None, "not connected".to_owned()),
             Some(sender) => {
                 let answer = self.ask(sender, entry, ask, number);
-                let answer = timeout(Duration::from_secs(20), answer).await;
+                let answer = timeout(ask.patience, answer).await;
                 answer
                     .ok()
                     .flatten()
@@ -243,6 +244,10 @@ impl Callers {
             .headers()
             .get("etag")
             .and_then(|it| it.to_str().ok()?.trim_matches('"').parse().ok());
+        let mut names = answer.headers().keys();
+        if names.any(|name| name.as_str().starts_with("x-agent-tunnel-")) {
+            return Some((1, exit, "a private header".to_owned()));
+        }
         let body = answer.into_body().collect().await.ok()?.to_bytes();
         let refusal = if status == 200 {
             if body.len() != ask.down {
