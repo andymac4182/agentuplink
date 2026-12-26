@@ -1056,8 +1056,9 @@ pub const OLD_REDIS_UNREACHABLE_FLAG: &str = "--old-redis-unreachable";
 /// cannot distinguish a restart that kept every acknowledged write from a
 /// restore of an older consistent backup, so the operator must declare, with
 /// the flag, that Redis restarted from its own persistence and was not
-/// restored or replaced.  A single relay only: a `[cluster]` deployment's
-/// Redis recovery is the approved `recover` workflow (M6-C22).
+/// restored or replaced.  In a `[cluster]` deployment the operator also
+/// declares that nothing reaches the old Redis any more (M6-C950); what this
+/// cannot cover stays with the approved `recover` workflow (M6-C22).
 pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     const USAGE: &str = "rebind-redis-run requires --config PATH --redis-restarted-in-place, and in a group --old-redis-unreachable";
     let mut config_path = None;
