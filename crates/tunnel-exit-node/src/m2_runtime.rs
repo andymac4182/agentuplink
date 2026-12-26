@@ -482,6 +482,12 @@ pub(super) async fn connect_m2(
         negotiated_rotation_config(&options.config, &welcome, negotiated_small_256)?;
     let control_local_addr = super::socket_local_addr(&control);
     let active_local_addr = super::socket_local_addr(&data);
+    let control_path = options
+        .config
+        .connection
+        .follow_network
+        .then(|| super::tcp_path(&control))
+        .flatten();
     let (control_sink, control_stream) = super::split_device_socket(control);
     let (data_sink, data_stream) = super::split_device_socket(data);
     let ready_info = SessionInfo {
@@ -517,6 +523,7 @@ pub(super) async fn connect_m2(
             rotation_config,
             control_sink,
             control_stream,
+            control_path,
             data_sink,
             data_stream,
             actor_cancel,
@@ -2621,6 +2628,7 @@ async fn run_m2_session(
     rotation_config: RotationConfig,
     control_sink: ClientSink,
     mut control_stream: ClientStream,
+    control_path: Option<super::TcpPath>,
     data_sink: ClientSink,
     data_stream: ClientStream,
     cancellation: CancellationToken,
@@ -2883,6 +2891,13 @@ async fn run_m2_session(
     );
     deadline_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut control_watch = Watched::new(&mut control_stream);
+    let network_lost = async move {
+        match control_path {
+            Some((remote, local)) => tunnel_protocol::network::lost(remote, local).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(network_lost);
     let mut writer_wait = WriterWait::Idle;
     // The initial status above covers a quiet start. After any activity take
     // one final sample with empty queues before disarming the fallback tick.
@@ -2994,6 +3009,10 @@ async fn run_m2_session(
                     // else did: the path is dead and no close will come.
                     Received::Silent => break Err(actor.control_silent_error()),
                 }
+            }
+            // TCP cannot move. Reconnect now rather than after the silence.
+            () = &mut network_lost => {
+                break Err(actor.control_lost_error(crate::NETWORK_CHANGED.to_owned()));
             }
             // Critical control reads and the deadline tick stay ahead of
             // this optional continuation of the current HTTP refresh batch.
@@ -23129,6 +23148,7 @@ mod tests {
             RotationConfig::default(),
             control_sink,
             control_stream,
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23316,6 +23336,7 @@ mod tests {
             RotationConfig::default(),
             control_sink,
             control_stream,
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23444,6 +23465,7 @@ mod tests {
             rotation_config,
             control_sink,
             control_stream,
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23556,6 +23578,7 @@ mod tests {
             rotation_config,
             control_sink,
             control_stream,
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -23882,6 +23905,7 @@ mod tests {
             rotation_config,
             control_sink,
             control_stream,
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),
@@ -24137,6 +24161,7 @@ mod tests {
             RotationConfig::default(),
             control_sink,
             control_stream,
+            None,
             data_sink,
             data_stream,
             cancellation.clone(),

@@ -22,7 +22,7 @@ pub use tcp::{connect_h2, connect_h2_with_profile, serve_h2};
 
 use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
-use tunnel_protocol::congestion::MasqueCongestion;
+use tunnel_protocol::congestion::{MasqueCongestion, TcpCongestion};
 
 /// A device keeps independent connections for control and data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,6 +197,25 @@ fn target(port: u16) -> String {
 pub struct QuicProfile {
     pub windows: WindowProfile,
     pub congestion: MasqueCongestion,
+    /// On a client, move the connection when this host changes network. On a
+    /// server, let a client move its connection. Both ends have to agree.
+    pub follow_network: bool,
+}
+
+/// How one HTTP/2 connection sends.
+#[derive(Clone, Copy, Debug)]
+pub struct TcpProfile {
+    pub windows: WindowProfile,
+    pub congestion: TcpCongestion,
+}
+
+impl From<WindowProfile> for TcpProfile {
+    fn from(windows: WindowProfile) -> Self {
+        Self {
+            windows,
+            congestion: TcpCongestion::default(),
+        }
+    }
 }
 
 impl From<WindowProfile> for QuicProfile {
@@ -204,6 +223,7 @@ impl From<WindowProfile> for QuicProfile {
         Self {
             windows,
             congestion: MasqueCongestion::default(),
+            follow_network: false,
         }
     }
 }

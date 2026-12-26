@@ -30,6 +30,7 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 use tokio_util::sync::CancellationToken;
+use tunnel_protocol::congestion::TcpCongestion;
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL,
     DEVICE_PROOF_CERTIFICATE_NOT_CURRENT_CLOSE_CODE,
@@ -75,6 +76,9 @@ pub(crate) struct DeviceTransport {
     proxy: Option<(String, u16)>,
     transport: ConnectionTransport,
     auto_selected: Arc<OnceLock<ConnectionTransport>>,
+    pub(crate) tcp_congestion: TcpCongestion,
+    #[cfg(feature = "masque")]
+    pub(crate) follow_network: bool,
     #[cfg(feature = "masque")]
     pub(crate) masque_windows: tunnel_masque::WindowProfile,
     #[cfg(feature = "masque")]
@@ -105,6 +109,9 @@ impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
             #[cfg(feature = "masque")]
             masque_congestion: Default::default(),
             auto_selected: Arc::new(OnceLock::new()),
+            tcp_congestion: TcpCongestion::System,
+            #[cfg(feature = "masque")]
+            follow_network: false,
         }
     }
 }
@@ -149,6 +156,9 @@ impl DeviceTransport {
                 #[cfg(feature = "masque")]
                 masque_congestion: config.connection.masque_congestion,
                 auto_selected: Arc::new(OnceLock::new()),
+                tcp_congestion: config.connection.tcp_congestion,
+                #[cfg(feature = "masque")]
+                follow_network: config.connection.follow_network,
             }),
             DeviceAuth::KeyProof => {
                 let credentials =
@@ -191,6 +201,9 @@ impl DeviceTransport {
                     #[cfg(feature = "masque")]
                     masque_congestion: Default::default(),
                     auto_selected: Arc::new(OnceLock::new()),
+                    tcp_congestion: config.connection.tcp_congestion,
+                    #[cfg(feature = "masque")]
+                    follow_network: config.connection.follow_network,
                 })
             }
         }

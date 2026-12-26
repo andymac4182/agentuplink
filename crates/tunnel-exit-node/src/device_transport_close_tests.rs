@@ -283,6 +283,9 @@ fn key_proof_transport() -> super::DeviceTransport {
         #[cfg(feature = "masque")]
         masque_congestion: Default::default(),
         auto_selected: std::sync::Arc::new(std::sync::OnceLock::new()),
+        tcp_congestion: Default::default(),
+        #[cfg(feature = "masque")]
+        follow_network: false,
     }
 }
 

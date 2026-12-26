@@ -167,6 +167,7 @@ impl Heartbeat {
 /// application queue. A flush waits for the bounded HTTP write.
 pub struct Socket {
     local_addr: SocketAddr,
+    tcp_peer: Option<SocketAddr>,
     window_profile: WindowProfile,
     writer: Pin<Box<dyn Sink<Message, Error = Error> + Send>>,
     reader: Pin<Box<dyn Stream<Item = Result<Message, Error>> + Send>>,
@@ -187,6 +188,16 @@ impl Socket {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The far and near addresses of an HTTP/2 socket. An HTTP/3 socket has
+    /// none to report, because its connection can move.
+    pub fn tcp_path(&self) -> Option<(SocketAddr, std::net::IpAddr)> {
+        Some((self.tcp_peer?, self.local_addr.ip()))
+    }
+
+    pub(crate) fn set_tcp_peer(&mut self, peer: Option<SocketAddr>) {
+        self.tcp_peer = peer;
     }
 
     /// The flow-control profile successfully negotiated for this association.
@@ -292,6 +303,7 @@ impl Socket {
         );
         Self {
             local_addr,
+            tcp_peer: None,
             window_profile: WindowProfile::Standard,
             writer: Box::pin(writer),
             reader: Box::pin(reader),

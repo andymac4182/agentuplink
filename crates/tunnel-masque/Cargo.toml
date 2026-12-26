@@ -17,12 +17,12 @@ h2 = "0.4.21"
 tokio-rustls.workspace = true
 quinn.workspace = true
 rustls.workspace = true
-socket2 = "0.6.7"
+socket2 = { version = "0.6.7", features = ["all"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tunnel-identity = { path = "../tunnel-identity" }
-tunnel-protocol = { path = "../tunnel-protocol" }
+tunnel-protocol = { path = "../tunnel-protocol", features = ["network"] }
 
 [dev-dependencies]
 rcgen.workspace = true
