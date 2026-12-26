@@ -171,6 +171,41 @@ the App at GitHub. Whoever leaves the team has their machines paused, which ends
 The manager has only been tested with a pretend GitHub, which checks signatures, tokens and
 real `git` requests as GitHub's documents describe them.
 
+## How large a machine is
+
+Providers let one say this in quite different ways. Some take any number of processors and any
+memory, some have a list, and some hold the memory to a ratio of the processors. So each
+provider describes its own inputs, and an app shows them without knowing the rules:
+
+```json
+{ "inputs": [
+    { "id": "kind", "label": "Kind of CPU", "kind": "choice", "value": "performance",
+      "options": [{ "value": "shared", "label": "Shared" }, { "value": "performance", "label": "Performance" }] },
+    { "id": "memoryGb", "label": "Memory", "kind": "number", "value": 16,
+      "min": 16, "max": 64, "step": 2, "unit": "GB", "optional": false } ],
+  "changed": ["memoryGb"],
+  "size": { "cpus": 8, "memoryGb": 16, "diskGb": null, "arch": "x64" },
+  "estimatedUsdPerHour": 0.43, "limitUsdPerHour": null }
+```
+
+- **There are two kinds:** a `choice` from a list, and a `number` with a least, a most and steps.
+  An `optional` number may be `null`, for whatever the provider gives.
+- **After each change the app asks again** with `{ "values": { "kind": "performance", … } }`, and
+  shows what comes back. `changed` names what no longer fitted and became the nearest that does.
+  The limits of an input depend only on those before it, so nothing jumps above the one that
+  someone just changed.
+- **`id` is for the app's own words.** Apps translate `size`, `cpus`, `memoryGb`, `diskGb` and
+  `arch`, and show `label` for any other.
+- **A provider may have no inputs,** as when a template already has its size.
+
+`size` of `POST /v1/machines` is either such `values` or the name of a size in the settings.
+Nobody gets another size than they asked for: it is refused with `unsupported` and the `inputs`.
+
+An admin decides who may use them. With no `sizes` in the settings, people set the inputs
+themselves. Once an admin names some, as `{ "usual": { "values": { … } } }`, people choose from
+those, unless `ownSizes` is `true`. `limits.usdPerHour` holds either to a price for one machine.
+The price of a named size is from the day that it or the provider's key was last saved.
+
 ## What a repository runs first
 
 A repository can say in its `t3.json` what a new copy of it needs, as T3 Code has it for
@@ -277,14 +312,15 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 
 | Call | What it does |
 | --- | --- |
-| `GET /v1/machine-options` | Sizes with an estimated price, repositories, limits |
+| `GET /v1/machine-options` | Sizes that an admin named with an estimated price, whether people may say one themselves (`ownSizes`), repositories, limits |
+| `POST /v1/machine-size` | The provider's own [inputs for a size](#how-large-a-machine-is), as they are after `values` |
 | `POST /v1/machines` | Asks for a machine: `requestId`, `size`, `repository`, `branch`, `prompt`, `startedFrom` |
 | `GET /v1/machines` | The person's machines, and a `cursor` |
 | `GET /v1/machines/changes?after=` | Waits up to 25 seconds for the next change after a cursor. `reset` means: read the list again |
 | `POST /v1/machines/{id}/pause`, `/resume`, `/extend` | |
 | `POST /v1/machines/{id}/setup` | The person's answer to [what the repository wants to run](#what-a-repository-runs-first) |
 | `DELETE /v1/machines/{id}` | Refuses with `unsaved_work` unless nothing would be lost, and says what in `work`. A paused machine always needs the confirmation |
-| `GET`, `PUT /v1/machine-settings` | Admins: sizes, image, repositories, limits, idle time |
+| `GET`, `PUT /v1/machine-settings` | Admins: sizes, whether people may say one themselves, image, repositories, limits, idle time |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
 | `GET`, `PUT`, `DELETE /v1/machine-github` | Admins: the customer's own [GitHub App](#its-repository), and what it opens |
 | `PUT`, `DELETE /v1/machine-ai-keys/{provider}` | Admins: the customer's own key at an [AI provider](#its-ai-provider) |
@@ -442,7 +478,7 @@ own records it needs Redis persistence.
 
 ## Adding a provider
 
-A driver has six calls: `describe`, `cannot`, `create`, `get`, `list` and `delete`. It adds
+A driver has six calls: `describe`, `sizing`, `create`, `get`, `list` and `delete`. It adds
 `pause`, `resume`, `renew` and `run` where the provider can. [`driver.ts`](../packages/machine-manager/src/driver.ts)
 says what each has to promise. Then it passes the shared tests:
 
@@ -450,13 +486,23 @@ says what each has to promise. Then it passes the shared tests:
 import { driverContract } from '@agentuplink/machine-manager/testing';
 ```
 
-`cannot` says which part of a size the provider cannot give, and `create` refuses the same.
-An admin hears so when they save the settings or the provider, as `unsupported` with the size
-and the part, and not when someone waits for a machine that then has less. `diskGb` can be left
-out for as much as the provider gives. Docker needs that on most computers: many of its ways to
-store files take a size and then do not hold to it, as we saw a container with 100 MB write 300.
+`sizing` gives the [inputs for a size](#how-large-a-machine-is), what they come to and the price
+for an hour. With `SizeForm` it reads like the provider's own rules:
 
-The tests ask for the same machine twice, lose an answer, start a second manager, delete
+```ts
+async sizing(image, asked) {
+  const form = new SizeForm(asked);
+  const cpus = form.number('cpus', { min: 1, max: 8, usual: 2 });
+  const memoryGb = form.number('memoryGb', { min: cpus * 2, max: cpus * 8, step: 2, unit: 'GB', usual: cpus * 4 });
+  return form.done({ cpus, memoryGb, diskGb: null, arch: 'x64' }, cpus * 0.05);
+}
+```
+
+`create` refuses what `sizing` would change. An input has to be one that the provider holds to.
+Docker has none for the disk on most computers: many of its ways to store files take a size and
+then do not hold to it, as we saw a container with 100 MB write 300.
+
+The tests set every input to each of its ends, ask for the same machine twice, lose an answer, start a second manager, delete
 twice, pause with work on the disk, tell one run from the next, let a machine's time run out with no manager, run a
 program, run one as another user, and check each error. They fail if anything is left at the provider.
 

@@ -1,6 +1,6 @@
 /** A machine's record, and the only changes its state can make. */
 
-import type { Size } from './driver.ts';
+import type { Size, SizeValues } from './size.ts';
 import type { Checkout } from './git.ts';
 import type { Setup, SetupState } from './setup.ts';
 
@@ -88,8 +88,11 @@ export interface MachineRecord {
   createdAt: number;
   updatedAt: number;
 
-  sizeName: string;
+  /** Absent when its person said the size themselves. */
+  sizeName?: string;
   size: Size;
+  /** What the provider's inputs were set to. */
+  sizeValues: SizeValues;
   repository: string;
   branch?: string;
   worktrees: number;
@@ -169,7 +172,7 @@ export interface MachineView {
   state: State;
   reason?: Reason;
   user?: string;
-  size: string;
+  size: Size & { name?: string };
   repository: string;
   branch?: string;
   /** `ready` once the repository is on the machine. */
@@ -215,7 +218,7 @@ export function view({ record, version }: Stored, now: number, forAdmin = false)
     state: record.state,
     ...(record.reason === undefined ? {} : { reason: record.reason }),
     ...(forAdmin ? { user: record.user } : {}),
-    size: record.sizeName,
+    size: { ...(record.sizeName === undefined ? {} : { name: record.sizeName }), ...record.size },
     repository: record.repository,
     ...(record.branch === undefined ? {} : { branch: record.branch }),
     ...(record.checkout === undefined ? {} : { checkout: record.checkout }),

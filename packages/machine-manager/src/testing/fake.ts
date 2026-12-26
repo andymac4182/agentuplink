@@ -2,8 +2,9 @@
 
 import {
   type CreateRequest, type DriverDescription, DriverError, type DriverErrorCode, type Image, type Machine,
-  type MachineDriver, type MachinePage, type Ran, type Size, type Wish, checkCreate,
+  type MachineDriver, type MachinePage, type Ran, agreed, checkCreate,
 } from '../driver.ts';
+import { SizeForm, type SizeValues, type Sizing } from '../size.ts';
 
 export interface Held {
   machine: Machine;
@@ -16,7 +17,7 @@ export interface Held {
   runs: number;
 }
 
-export type Call = 'create' | 'get' | 'list' | 'delete' | 'pause' | 'resume' | 'renew' | 'run';
+export type Call = 'sizing' | 'create' | 'get' | 'list' | 'delete' | 'pause' | 'resume' | 'renew' | 'run';
 
 interface Fault {
   code: DriverErrorCode;
@@ -34,8 +35,14 @@ export class FakeProvider {
   running = Infinity;
   pageSize = 2;
   description: Partial<DriverDescription> = {};
-  /** What it cannot give. */
-  cannot: (image: Image, size: Size) => Wish[] = () => [];
+  /** How it lets one say how large a machine is. */
+  sizing: (asked: SizeValues, image: Image) => Sizing = (asked) => {
+    const form = new SizeForm(asked);
+    const cpus = form.number('cpus', { min: 1, max: 32, usual: 4 });
+    const memoryGb = form.number('memoryGb', { min: 1, max: 128, unit: 'GB', usual: 8 });
+    const diskGb = form.number('diskGb', { min: 1, max: 1000, unit: 'GB', optional: true });
+    return form.done({ cpus, memoryGb, diskGb, arch: 'x64' }, cpus * 0.1);
+  };
   /** What a program on a machine answers. */
   answer: (command: readonly string[], id: string, as?: string) => Ran = () => ({ exitCode: 127, output: '' });
   /** The same for programs that take their time. */
@@ -80,7 +87,8 @@ export class FakeProvider {
     const id = `fake-${this.#made}`;
     const held: Held = {
       machine: {
-        id, operationId: request.operationId, state: 'running', createdAt: new Date(this.now()), size: request.size,
+        id, operationId: request.operationId, state: 'running', createdAt: new Date(this.now()),
+        size: this.sizing(request.size, request.image).size,
       },
       owner: request.owner,
       request,
@@ -116,20 +124,18 @@ export class FakeDriver implements MachineDriver {
       machineIdentity: false,
       runsAsOthers: true,
       limits: {},
-      price: { currency: 'USD', perHour: ({ cpus }) => cpus * 0.1, checkedOn: '2026-12-26' },
+      pricesCheckedOn: '2026-12-26',
       ...this.#provider.description,
     };
   }
 
-  async cannot(image: Image, size: Size): Promise<Wish[]> {
-    return this.#provider.cannot(image, size);
+  async sizing(image: Image, asked: SizeValues): Promise<Sizing> {
+    return this.#call('sizing', () => this.#provider.sizing(asked, image));
   }
 
   async create(request: CreateRequest): Promise<Machine> {
     checkCreate(request);
-    if (this.#provider.cannot(request.image, request.size).length > 0) {
-      throw new DriverError('unsupported', 'this provider cannot give that');
-    }
+    agreed(this.#provider.sizing(request.size, request.image));
     this.#provider.refused.push(request);
     const made = await this.#call('create', () => {
       const known = [...this.#provider.held.values()].find((it) => it.request.operationId === request.operationId);

@@ -13,7 +13,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { type RedisClientType, createClient } from '@redis/client';
 
 import type { CustomerSettings } from './customer.ts';
-import type { Size } from './driver.ts';
+import type { Size } from './size.ts';
 import { MachinesError } from './errors.ts';
 import { type MachineRecord, type Stored, isActive } from './machine.ts';
 

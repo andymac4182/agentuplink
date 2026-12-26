@@ -12,8 +12,9 @@ import { request as httpRequest } from 'node:http';
 
 import {
   type CreateRequest, type DriverDescription, DriverError, type Image, MAX_OUTPUT_BYTES, type Machine,
-  type MachineDriver, type MachinePage, type MachineState, type Ran, type Size, type Wish, checkCreate,
+  type MachineDriver, type MachinePage, type MachineState, type Ran, agreed, checkCreate,
 } from '../driver.ts';
+import { type Size, SizeForm, type SizeValues, type Sizing } from '../size.ts';
 
 const API = '/v1.44';
 const OWNER = 'dev.agentuplink.owner';
@@ -169,11 +170,14 @@ export class DockerDriver implements MachineDriver {
       machineIdentity: false,
       runsAsOthers: true,
       limits: {},
-      price: { currency: 'USD', perHour: () => 0, checkedOn: '2026-12-26' },
+      pricesCheckedOn: '2026-12-26',
     };
   }
 
-  async cannot(image: Image, size: Size): Promise<Wish[]> {
+  async sizing(image: Image, asked: SizeValues): Promise<Sizing> {
+    if (image.kind !== 'oci') {
+      throw new DriverError('unsupported', 'Docker runs only images of its own kind');
+    }
     const reply = await this.#call('GET', '/info');
     if (reply.status !== 200) {
       throw this.#failure(reply);
@@ -182,39 +186,34 @@ export class DockerDriver implements MachineDriver {
     // Some of the other ways to store files take a size and then do not hold to it.
     const isDiskHeld = ['btrfs', 'zfs', 'devicemapper'].includes(Driver)
       || (Driver === 'overlay2' && (DriverStatus ?? []).some(([name, value]) => name === 'Backing Filesystem' && value === 'xfs'));
-    return [
-      ...(image.kind === 'oci' ? [] : ['image' as const]),
-      ...(size.cpus <= NCPU ? [] : ['cpus' as const]),
-      ...(size.memoryGb * 1024 ** 3 <= MemTotal ? [] : ['memoryGb' as const]),
-      ...(size.diskGb === null || isDiskHeld ? [] : ['diskGb' as const]),
-      ...((size.arch === 'arm64') === /^(?:aarch64|arm64)/u.test(Architecture) ? [] : ['arch' as const]),
-    ];
+    const form = new SizeForm(asked);
+    const cpus = form.number('cpus', { min: 1, max: NCPU, usual: 4 });
+    const memoryGb = form.number('memoryGb', { min: 1, max: MemTotal / 1024 ** 3, unit: 'GB', usual: 8 });
+    const diskGb = isDiskHeld ? form.number('diskGb', { min: 5, max: 1024, unit: 'GB', optional: true }) : null;
+    return form.done({ cpus, memoryGb, diskGb, arch: /^(?:aarch64|arm64)/u.test(Architecture) ? 'arm64' : 'x64' }, 0);
   }
 
   async create(request: CreateRequest): Promise<Machine> {
     checkCreate(request);
-    const cannot = await this.cannot(request.image, request.size);
-    if (cannot.length > 0) {
-      throw new DriverError('unsupported', `This Docker cannot give ${cannot.join(' and ')}`);
-    }
+    const size = agreed(await this.sizing(request.image, request.size));
     const command = await this.#commandOf(request.image.ref);
-    const memory = Math.round(request.size.memoryGb * 1024 ** 3);
+    const memory = Math.round(size.memoryGb * 1024 ** 3);
     const made = await this.#call('POST', `/containers/create?name=${NAME}${request.operationId}`, {
       Image: request.image.ref,
       Entrypoint: ['/bin/sh', '-c', GUARD, 'machine'],
       Cmd: command,
       Env: [`AGENTUPLINK_BOOT=${request.boot}`],
       Labels: {
-        [OWNER]: request.owner, [OPERATION]: request.operationId, [SIZE]: JSON.stringify(request.size),
+        [OWNER]: request.owner, [OPERATION]: request.operationId, [SIZE]: JSON.stringify(size),
       },
       HostConfig: {
         Init: true,
-        NanoCpus: Math.round(request.size.cpus * 1e9),
+        NanoCpus: Math.round(size.cpus * 1e9),
         Memory: memory,
         MemorySwap: memory,
         PidsLimit: 4096,
         SecurityOpt: ['no-new-privileges:true'],
-        ...(request.size.diskGb === null ? {} : { StorageOpt: { size: `${request.size.diskGb}G` } }),
+        ...(size.diskGb === null ? {} : { StorageOpt: { size: `${size.diskGb}G` } }),
         ...(this.#network === undefined ? {} : { NetworkMode: this.#network }),
       },
     });

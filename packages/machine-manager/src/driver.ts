@@ -5,16 +5,10 @@
  * the manager uses only the ones that are there.
  */
 
+import type { Size, SizeValues, Sizing } from './size.ts';
+
 export type MachineState =
   | 'creating' | 'running' | 'pausing' | 'paused' | 'resuming' | 'deleting' | 'deleted' | 'failed' | 'unknown';
-
-export interface Size {
-  cpus: number;
-  memoryGb: number;
-  /** `null`: as much as the provider gives. */
-  diskGb: number | null;
-  arch: 'x64' | 'arm64';
-}
 
 export interface Image {
   kind: 'oci' | 'template' | 'vm' | 'snapshot';
@@ -27,7 +21,8 @@ export interface CreateRequest {
   /** This installation and customer, so that `list` finds only theirs. */
   owner: string;
   image: Image;
-  size: Size;
+  /** As {@link MachineDriver.sizing} gave them, or some of them. */
+  size: SizeValues;
   region?: string;
   /** What the machine needs to join, at most {@link MAX_BOOT_BYTES}. */
   boot: string;
@@ -77,19 +72,22 @@ export interface DriverDescription {
   /** `run` can be another user of the image, who is given nothing of `boot`. */
   runsAsOthers: boolean;
   limits: { running?: number; createsPerMinute?: number };
-  price: { currency: 'USD'; perHour(size: Size): number; checkedOn: string };
+  /** The day someone read the prices that `sizing` tells. */
+  pricesCheckedOn: string;
 }
-
-/** A part of a request, for {@link MachineDriver.cannot}. */
-export type Wish = 'image' | 'cpus' | 'memoryGb' | 'diskGb' | 'arch';
 
 export interface MachineDriver {
   describe(): DriverDescription;
   /**
-   * What of this it cannot give.  `create` refuses the same with `unsupported`,
-   * so that nobody gets less than they asked for without a word.
+   * How a person says how large a machine of this image is, and what `asked`
+   * comes to.  The first time that is nothing, and each input has the usual
+   * value.  Fails with `unsupported` when the provider has no use for the image.
    */
-  cannot(image: Image, size: Size): Promise<Wish[]>;
+  sizing(image: Image, asked: SizeValues): Promise<Sizing>;
+  /**
+   * Fails with `unsupported` when `sizing` would change the size, so nobody
+   * gets another one than they asked for without a word.
+   */
   create(request: CreateRequest): Promise<Machine>;
   /** Never wakes a machine.  Fails with `not_found` when there is none. */
   get(id: string): Promise<Machine>;
@@ -148,6 +146,14 @@ export function checkCreate(request: CreateRequest): void {
   if (Buffer.byteLength(request.boot) > MAX_BOOT_BYTES) {
     throw new DriverError('rejected', `boot is over ${MAX_BOOT_BYTES} bytes`);
   }
+}
+
+/** What a driver makes, once nothing about it has to change. */
+export function agreed({ changed, size }: Sizing): Size {
+  if (changed.length > 0) {
+    throw new DriverError('unsupported', `The provider does not have this ${changed.join(' and ')}`);
+  }
+  return size;
 }
 
 /** Every machine of an owner, whatever the page size of the provider. */

@@ -72,6 +72,7 @@ impl Record for Joined {
 pub(crate) fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/v1/machine-options", get(pass_on))
+        .route("/v1/machine-size", post(pass_on))
         .route("/v1/machines", get(pass_on).post(pass_on))
         .route("/v1/machines/changes", get(pass_on))
         .route("/v1/machines/{machine}", delete(one))

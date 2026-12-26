@@ -83,6 +83,7 @@ function routes(manager: Manager): [method: string, path: RegExp, handler: Handl
   const machine = (rest = ''): RegExp => new RegExp(`^/v1/machines/([0-9a-f]{20})${rest}$`, 'u');
   return [
     ['GET', /^\/v1\/machine-options$/u, async ({ caller }) => ok(await manager.options(caller))],
+    ['POST', /^\/v1\/machine-size$/u, async ({ caller, request }) => ok(await manager.size(caller, await bodyOf(request)))],
     ['GET', /^\/v1\/machines$/u, async ({ caller, url }) => ok(await manager.list(caller, everyone(url)))],
     ['POST', /^\/v1\/machines$/u, async ({ caller, request }) => ({
       status: 202, body: await manager.start(caller, await bodyOf(request)),

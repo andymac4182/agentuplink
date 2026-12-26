@@ -11,10 +11,10 @@ import { EventEmitter, once } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import {
-  type CustomerSettings, type Limits, allows, fields, settingsOf, startOf, text,
+  type CustomerSettings, type Limits, type NamedSize, allows, fields, imageOf, settingsOf, sizeValuesOf, startOf, text,
 } from './customer.ts';
 import {
-  type DriverDescription, DriverError, type Machine, type MachineDriver, type Size, type Wish, listAll,
+  type DriverDescription, DriverError, type Image, type Machine, type MachineDriver, listAll,
 } from './driver.ts';
 import { type Verdict, mayGo } from './disposal.ts';
 import { MachinesError } from './errors.ts';
@@ -26,6 +26,7 @@ import {
 } from './machine.ts';
 import { type AiProvider, AiRefused, Agents, KeyRefused, Watches, answerInFull, anthropic, isTaken, passOn, weigh } from './ai.ts';
 import type { Vault } from './secrets.ts';
+import { type Size, type SizeValues, type Sizing, sizeValues } from './size.ts';
 import { type Findings, LOOK, findingsOf } from './unsaved.ts';
 import { type AiAccount, type Customer, type GitHubAccount, NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
 
@@ -276,14 +277,44 @@ export class Manager {
       available: true,
       provider: account.provider.driver,
       pauseKeeps: account.can.pause?.keeps ?? null,
-      sizes: Object.entries(settings.sizes).map(([name, size]) => ({
-        name, ...size, estimatedUsdPerHour: account.can.price.perHour(size),
+      sizes: Object.entries(settings.sizes).map(([name, { usdPerHour, values: _, ...size }]) => ({
+        name, ...size, estimatedUsdPerHour: usdPerHour,
       })),
-      pricesCheckedOn: account.can.price.checkedOn,
+      ownSizes: settings.ownSizes,
+      pricesCheckedOn: account.can.pricesCheckedOn,
       repositories: settings.repositories,
       limits: settings.limits,
       idleMinutes: settings.idleMinutes,
       keepDays: settings.keepDays,
+    };
+  }
+
+  /**
+   * The provider's own inputs for a size, with the limits and the price that
+   * hold for what they are set to.  An app asks again after each change.
+   */
+  async size(caller: Caller, body: unknown): Promise<unknown> {
+    const given = fields(body, 'the request', ['values', 'image']);
+    const { settings } = await this.#store.customer(caller.tenant);
+    const account = await this.#account(caller.tenant);
+    if (given['image'] !== undefined) {
+      this.#adminOnly(caller);
+    }
+    const image = given['image'] === undefined ? settings?.image : imageOf(given['image']);
+    if (account === null || image === undefined) {
+      throw new MachinesError('not_set_up', 'An admin has to add a provider account and settings first.');
+    }
+    if (!caller.admin && settings?.ownSizes !== true) {
+      throw new MachinesError('forbidden', 'An admin has chosen the sizes.');
+    }
+    const { inputs, changed, size, usdPerHour } = await this.#sizing(
+      account.driver, image, sizeValuesOf(given['values'] ?? {}, 'values'),
+    );
+    return {
+      inputs, changed, size,
+      estimatedUsdPerHour: usdPerHour,
+      pricesCheckedOn: account.can.pricesCheckedOn,
+      limitUsdPerHour: settings?.limits.usdPerHour ?? null,
     };
   }
 
@@ -295,16 +326,18 @@ export class Manager {
     if (settings === undefined || account === null) {
       throw new MachinesError('not_set_up', 'An admin has to add a provider account and settings first.');
     }
-    const size = Object.hasOwn(settings.sizes, wanted.size) ? settings.sizes[wanted.size] : undefined;
-    if (size === undefined) {
-      throw new MachinesError('invalid', 'There is no size of this name.');
-    }
     if (!allows(settings, wanted.repository)) {
       throw new MachinesError('repository_not_allowed', 'An admin has to allow this repository first.');
     }
+    const { values, usdPerHour, ...size } = await this.#sizeOf(account.driver, settings, wanted.size);
+    if (usdPerHour > (settings.limits.usdPerHour ?? Infinity)) {
+      throw new MachinesError('limit_reached', 'This size costs more than an admin allows for one machine.', {
+        limitUsdPerHour: settings.limits.usdPerHour,
+      });
+    }
     const now = this.#now();
     const id = randomBytes(10).toString('hex');
-    const microsPerHour = Math.ceil(account.can.price.perHour(size) * 1_000_000);
+    const microsPerHour = Math.ceil(usdPerHour * 1_000_000);
     const record: MachineRecord = {
       id,
       tenant: caller.tenant,
@@ -313,8 +346,9 @@ export class Manager {
       state: 'creating',
       createdAt: now,
       updatedAt: now,
-      sizeName: wanted.size,
+      ...(typeof wanted.size === 'string' ? { sizeName: wanted.size } : {}),
       size,
+      sizeValues: values,
       repository: wanted.repository,
       ...(wanted.branch === undefined ? {} : { branch: wanted.branch }),
       ...(wanted.prompt === undefined ? {} : { prompt: wanted.prompt }),
@@ -664,11 +698,14 @@ export class Manager {
 
   async changeSettings(caller: Caller, body: unknown): Promise<unknown> {
     this.#adminOnly(caller);
-    const settings = settingsOf(body);
+    const wanted = settingsOf(body);
     const account = await this.#account(caller.tenant);
-    if (account !== null) {
-      await this.#canGive(account.driver, settings);
+    if (account === null && Object.keys(wanted.sizes).length > 0) {
+      throw new MachinesError('not_set_up', 'Add a provider account first: it says which sizes there are.');
     }
+    const settings: CustomerSettings = {
+      ...wanted, sizes: account === null ? {} : await this.#named(account.driver, wanted.image, wanted.sizes),
+    };
     await this.#store.changeCustomer(caller.tenant, (customer) => {
       if (customer.provider?.driver !== account?.provider.driver) {
         throw new MachinesError('changed', 'Someone else has just changed the provider. Look again.');
@@ -716,9 +753,10 @@ export class Manager {
         });
       }
     }
-    if (customer.settings !== undefined) {
-      await this.#canGive(driver, customer.settings);
-    }
+    const { settings } = customer;
+    const sizes = settings === undefined ? {} : await this.#named(driver, settings.image, Object.fromEntries(
+      Object.entries(settings.sizes).map(([size, { values }]) => [size, values]),
+    ));
     const provider: Provider = {
       driver: name,
       checkedAt: this.#now(),
@@ -734,7 +772,7 @@ export class Manager {
       if (wishes(found.settings) !== wishes(customer.settings)) {
         throw new MachinesError('changed', 'Someone else has just changed the sizes. Look again.');
       }
-      return { ...found, provider };
+      return { ...found, provider, ...(found.settings === undefined ? {} : { settings: { ...found.settings, sizes } }) };
     });
     return this.customer(caller);
   }
@@ -961,7 +999,7 @@ export class Manager {
       operationId: record.operationId,
       owner: this.#owner(record.tenant),
       image: settings.image,
-      size: record.size,
+      size: record.sizeValues,
       boot: this.#options.boot(record, this.#accessBoot(record, await this.#store.customer(record.tenant))),
       runUntil: new Date(until),
     });
@@ -2159,23 +2197,60 @@ export class Manager {
     }
   }
 
+  async #sizing(driver: MachineDriver, image: Image, asked: SizeValues): Promise<Sizing> {
+    try {
+      return await driver.sizing(image, asked);
+    } catch (error) {
+      throw driverError(error).code === 'unsupported'
+        ? new MachinesError('unsupported', 'This provider cannot run this kind of image.')
+        : new MachinesError('provider_unavailable', 'The provider did not answer. Try again.');
+    }
+  }
+
+  /** What the provider would make.  Fails when that is another size than was asked for. */
+  async #given(driver: MachineDriver, image: Image, asked: SizeValues): Promise<NamedSize> {
+    const { inputs, changed, size, usdPerHour } = await this.#sizing(driver, image, asked);
+    if (changed.length > 0) {
+      throw new MachinesError('unsupported', `This provider does not have this ${changed.join(' and ')}.`, { inputs: changed });
+    }
+    return { ...size, values: sizeValues(inputs), usdPerHour };
+  }
+
+  async #sizeOf(driver: MachineDriver, settings: CustomerSettings, wanted: string | SizeValues): Promise<NamedSize> {
+    if (typeof wanted !== 'string') {
+      if (!settings.ownSizes) {
+        throw new MachinesError('forbidden', 'An admin has chosen the sizes.');
+      }
+      return this.#given(driver, settings.image, wanted);
+    }
+    const found = Object.hasOwn(settings.sizes, wanted) ? settings.sizes[wanted] : undefined;
+    if (found === undefined) {
+      throw new MachinesError('invalid', 'There is no size of this name.');
+    }
+    return found;
+  }
+
   /** Says now what no machine would get, and not when someone waits for one. */
-  async #canGive(driver: MachineDriver, { image, sizes }: CustomerSettings): Promise<void> {
-    const missing: Record<string, Wish[]> = {};
-    for (const [name, size] of Object.entries(sizes)) {
-      const cannot = await driver.cannot(image, size).catch(() => {
-        throw new MachinesError('provider_unavailable', 'The provider did not answer. Nothing was saved.');
-      });
-      if (cannot.length > 0) {
-        missing[name] = cannot;
+  async #named(driver: MachineDriver, image: Image, sizes: Record<string, SizeValues>): Promise<CustomerSettings['sizes']> {
+    const named: CustomerSettings['sizes'] = {};
+    const missing: Record<string, unknown> = {};
+    for (const [name, values] of Object.entries(sizes)) {
+      try {
+        named[name] = await this.#given(driver, image, values);
+      } catch (error) {
+        if (!(error instanceof MachinesError) || error.details['inputs'] === undefined) {
+          throw error;
+        }
+        missing[name] = error.details['inputs'];
       }
     }
     if (Object.keys(missing).length > 0) {
-      const what = Object.entries(missing).map(([name, wishes]) => `${wishes.join(' and ')} of ${name}`).join(', ');
-      throw new MachinesError('unsupported', `This provider cannot give ${what}. Change it, or leave out what is optional.`, {
+      const what = Object.entries(missing).map(([name, inputs]) => `${(inputs as string[]).join(' and ')} of ${name}`).join(', ');
+      throw new MachinesError('unsupported', `This provider does not have the ${what}. Change or remove it first.`, {
         sizes: missing,
       });
     }
+    return named;
   }
 
   async #account(tenant: string): Promise<Account | null> {

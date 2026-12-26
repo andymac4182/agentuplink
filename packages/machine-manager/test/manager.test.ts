@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import { createClient } from '@redis/client';
 
-import { MachinesError, type MachinesErrorCode, RedisStore } from '../src/index.ts';
+import { type CustomerSettings, MachinesError, type MachinesErrorCode, RedisStore, SizeForm } from '../src/index.ts';
 import type { Customer } from '../src/store.ts';
 import { DAY, MINUTE, REDIS_URL, SETTINGS, World } from './support.ts';
 
@@ -1001,10 +1001,10 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     await assert.rejects(w.manager.removeProvider(admin), refused('machines_exist', { machines: 1 }));
   });
 
-  it('says which size a provider cannot give, before anyone waits for a machine', async (t) => {
+  it('says which size a provider does not have, before anyone waits for a machine', async (t) => {
     const w = await world(t);
     const admin = w.admin();
-    const sizes = { small: { cpus: 1, memoryGb: 1 }, big: { cpus: 8, memoryGb: 16, diskGb: 100 } };
+    const sizes = { small: { values: { cpus: 1, memoryGb: 1 } }, big: { values: { cpus: 8, memoryGb: 16, diskGb: 100 } } };
     const unable = (error: unknown): boolean => {
       assert.ok(error instanceof MachinesError);
       assert.deepEqual([error.code, error.details], ['unsupported', { sizes: { big: ['diskGb'] } }]);
@@ -1012,8 +1012,15 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     };
     await w.manager.changeSettings(admin, { ...SETTINGS, sizes });
     // The provider turns out to be less, as when its owner moves it to another computer.
-    w.provider.cannot = (_, { diskGb }) => (diskGb === null ? [] : ['diskGb']);
-    await assert.rejects(w.manager.changeSettings(admin, { ...SETTINGS, sizes, idleMinutes: 77 }), unable);
+    w.provider.sizing = (asked) => {
+      const form = new SizeForm(asked);
+      const cpus = form.number('cpus', { min: 1, max: 32, usual: 4 });
+      const memoryGb = form.number('memoryGb', { min: 1, max: 128, unit: 'GB', usual: 8 });
+      return form.done({ cpus, memoryGb, diskGb: null, arch: 'x64' }, 0.2);
+    };
+    const { small } = sizes;
+    const old = { values: { cpus: 8, memoryGb: 16, diskGb: 100 } };
+    await assert.rejects(w.manager.changeSettings(admin, { ...SETTINGS, sizes: { small, big: old }, idleMinutes: 77 }), unable);
     await assert.rejects(w.manager.changeProvider(admin, { driver: 'fake', key: 'good' }), unable);
     assert.equal((await w.store.customer('acme')).settings?.idleMinutes, 30);
     const { id } = await w.start(w.person('ann'), { size: 'big' });
@@ -1021,8 +1028,16 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     const failed = await w.one(w.person('ann'), id);
     assert.deepEqual([failed.state, failed.reason], ['failed', 'provider_refused']);
     assert.equal(w.provider.held.size, 0);
-    const { big: _, ...rest } = sizes;
-    await w.manager.changeSettings(admin, { ...SETTINGS, sizes: rest });
+    // What the settings show can be sent back as it is.
+    await w.manager.changeSettings(admin, { ...SETTINGS, sizes: { small } });
+    const { settings } = await w.manager.customer(admin) as { settings: CustomerSettings };
+    assert.deepEqual(settings.sizes, { small: { values: { cpus: 1, memoryGb: 1 }, cpus: 1, memoryGb: 1, diskGb: null, arch: 'x64', usdPerHour: 0.2 } });
+    await w.manager.changeSettings(admin, settings);
+    // Another key asks for the prices again.
+    const cheaper = w.provider.sizing;
+    w.provider.sizing = (asked, image) => ({ ...cheaper(asked, image), usdPerHour: 0.1 });
+    await w.manager.changeProvider(admin, { driver: 'fake', key: 'good' });
+    assert.equal((await w.store.customer('acme')).settings?.sizes['small']?.usdPerHour, 0.1);
   });
 
   it('loses nothing that one admin writes while another one does', async (t) => {

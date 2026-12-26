@@ -11,14 +11,16 @@ import { after, before, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
-  type CreateRequest, DriverError, type DriverErrorCode, type Image, type Machine, type MachineDriver, type Size, listAll,
+  type CreateRequest, DriverError, type DriverErrorCode, type Image, type Machine, type MachineDriver, listAll,
 } from '../driver.ts';
+import { type SizeInput, type SizeValues, sizeValues } from '../size.ts';
 
 export interface DriverSetup {
   /** As after a restart of the manager: it knows nothing of the one before. */
   open(): MachineDriver;
   image: Image;
-  size: Size;
+  /** What to set the provider's inputs to, for a small machine. */
+  size: SizeValues;
   /** Of the image, beside whoever its agents run as. */
   otherUser?: string;
   /** Seconds within which the provider does what it says. */
@@ -81,25 +83,67 @@ export function driverContract(name: string, prepare: () => Promise<DriverSetup>
       const can = driver.describe();
       assert.equal(can.apiVersion, 1);
       assert.ok(can.images.includes(setup.image.kind));
-      assert.ok(can.price.perHour(setup.size) >= 0);
+      assert.match(can.pricesCheckedOn, /^\d{4}-\d\d-\d\d$/u);
       assert.equal(can.pause !== null, driver.pause !== undefined && driver.resume !== undefined);
     });
 
-    it('refuses what it cannot give, and says so before', async () => {
-      const { image, size } = setup;
-      assert.deepEqual(await driver.cannot(image, size), []);
-      for (const [wish, more] of [
-        ['cpus', { cpus: 256 }], ['memoryGb', { memoryGb: 2048 }], ['diskGb', { diskGb: 7 }],
-        ['arch', { arch: size.arch === 'x64' ? 'arm64' : 'x64' }],
-      ] as const) {
-        const cannot = await driver.cannot(image, { ...size, ...more });
-        assert.ok(cannot.length === 0 || (cannot.length === 1 && cannot[0] === wish), `${wish}: ${cannot.join()}`);
-        if (cannot.length > 0) {
-          const wanted = request({ size: { ...size, ...more } });
-          await assert.rejects(driver.create(wanted), fails('unsupported'), wish);
-          assert.ok(!(await listAll(driver, owner)).some((it) => it.operationId === wanted.operationId));
+    it('says how large a machine can be, in a way that an app can show', async () => {
+      const { image } = setup;
+      const seen = new Set<string>();
+      /** What it answers for these, once that holds for any app. */
+      const ask = async (values: SizeValues): Promise<SizeInput[]> => {
+        const { inputs, changed, size, usdPerHour } = await driver.sizing(image, values);
+        const about = JSON.stringify({ values, inputs });
+        assert.equal(new Set(inputs.map(({ id }) => id)).size, inputs.length, about);
+        for (const input of inputs) {
+          assert.match(input.id, /^[a-z][A-Za-z0-9]{0,31}$/u);
+          assert.notEqual(input.label, '');
+          if (input.kind === 'choice') {
+            assert.ok(input.options.length > 0 && input.options.some(({ value }) => value === input.value), about);
+          } else if (input.value !== null || !input.optional) {
+            const { min, max, step, value } = input;
+            assert.ok(value !== null && step > 0 && value >= min && value <= max, about);
+            assert.ok(Math.abs((value - min) / step - Math.round((value - min) / step)) < 1e-6, about);
+          }
         }
-      }
+        assert.ok(size.cpus > 0 && size.memoryGb > 0 && size.diskGb !== 0 && usdPerHour >= 0, about);
+        // It keeps to its word, and says what it had to change.
+        const settled = sizeValues(inputs);
+        assert.deepEqual(changed.toSorted(), Object.keys(values).filter((id) => values[id] !== null && values[id] !== settled[id]).toSorted(), about);
+        const again = await driver.sizing(image, settled);
+        assert.deepEqual({ ...again, changed: [] }, { inputs, changed: [], size, usdPerHour }, about);
+        assert.deepEqual(again.changed, [], about);
+        return inputs;
+      };
+      /** Every end of every input, with every end of those before it. */
+      const walk = async (inputs: SizeInput[], at: number): Promise<void> => {
+        const input = inputs[at];
+        if (input === undefined || seen.size > 200) {
+          return;
+        }
+        const ends = input.kind === 'choice'
+          ? input.options.map(({ value }) => value)
+          : [input.min, input.max, ...(input.optional ? [null] : [])];
+        for (const end of ends) {
+          const values = { ...sizeValues(inputs), [input.id]: end };
+          const next = await ask(values);
+          assert.deepEqual(next.slice(0, at), inputs.slice(0, at), 'an input changes one before it');
+          assert.equal(next[at]?.value, end);
+          seen.add(JSON.stringify(sizeValues(next)));
+          await walk(next, at + 1);
+        }
+      };
+      await walk(await ask({}), 0);
+      await ask({ nothing: 'like this', cpus: 1e9, memoryGb: -1, size: 'none' });
+      await ask({ cpus: 'many', memoryGb: null, size: 7 });
+    });
+
+    it('makes no other size than was asked for', async () => {
+      const odd = { ...setup.size, nothing: 'like this' };
+      assert.deepEqual((await driver.sizing(setup.image, odd)).changed, ['nothing']);
+      const wanted = request({ size: odd });
+      await assert.rejects(driver.create(wanted), fails('unsupported'));
+      assert.ok(!(await listAll(driver, owner)).some((it) => it.operationId === wanted.operationId));
     });
 
     it('makes one machine for the same request', async () => {

@@ -115,7 +115,7 @@ export async function realMachine(t: TestContext, change: (github: PretendGitHub
   const ann = { ...admin, user: 'ann', admin: false };
   await manager.changeProvider(admin, { driver: 'docker' });
   await manager.changeSettings(admin, {
-    image: { kind: 'oci', ref: IMAGE }, sizes: { small: { cpus: 1, memoryGb: 1 } },
+    image: { kind: 'oci', ref: IMAGE }, sizes: { small: { values: { cpus: 1, memoryGb: 1 } } },
     repositories: ['github.com/example/*'],
   });
   await manager.changeGitHub(admin, { clientId: github.clientId, privateKey: github.privateKey });

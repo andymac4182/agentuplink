@@ -201,6 +201,7 @@ async fn an_apps_requests_go_to_the_manager_with_who_asks() {
     let one = format!("/v1/machines/{MACHINE}");
     for (method, path) in [
         ("GET", "/v1/machine-options".to_owned()),
+        ("POST", "/v1/machine-size".to_owned()),
         ("GET", "/v1/machines?everyone=1".to_owned()),
         ("GET", "/v1/machines/changes?after=7".to_owned()),
         ("POST", format!("{one}/pause?version=3&confirm=busy")),
