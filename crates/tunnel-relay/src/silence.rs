@@ -37,6 +37,8 @@ pub(crate) struct Liveness {
     idle: Duration,
     last_inbound: Instant,
     answer_by: Option<Instant>,
+    /// The device was asked, but no Ping has been sent for it yet.
+    owes_ping: bool,
 }
 
 impl Liveness {
@@ -49,17 +51,36 @@ impl Liveness {
             idle,
             last_inbound: admitted_at,
             answer_by: None,
+            owes_ping: false,
         }
     }
 
     pub(crate) fn observe_inbound(&mut self, at: Instant) {
         self.last_inbound = self.last_inbound.max(at);
         self.answer_by = None;
+        self.owes_ping = false;
     }
 
     /// A repeated question does not give the device more time.
     pub(crate) fn ask(&mut self, at: Instant) {
-        self.answer_by.get_or_insert(at + ANSWER_WITHIN);
+        if self.answer_by.is_none() {
+            self.answer_by = Some(at + ANSWER_WITHIN);
+            self.owes_ping = true;
+        }
+    }
+
+    /// Whether the device has to be sent a Ping before it can be expected to
+    /// answer. The question may have come while something else was written.
+    pub(crate) const fn owes_ping(&self) -> bool {
+        self.owes_ping
+    }
+
+    /// A Ping goes out now. The time to answer runs from here, and only once
+    /// for each question.
+    pub(crate) fn pinged(&mut self, at: Instant) {
+        if std::mem::take(&mut self.owes_ping) {
+            self.answer_by = Some(at + ANSWER_WITHIN);
+        }
     }
 
     pub(crate) fn deadline(&self) -> Instant {
@@ -82,6 +103,12 @@ mod tests {
         liveness.ask(start);
         liveness.ask(start + WITHIN / 2);
         assert_eq!(liveness.deadline(), start + WITHIN);
+        // Something else was being written until now.
+        assert!(liveness.owes_ping());
+        for ping in [start + WITHIN / 4, start + WITHIN / 2] {
+            liveness.pinged(ping);
+            assert_eq!(liveness.deadline(), start + WITHIN / 4 + WITHIN);
+        }
         liveness.observe_inbound(start + WITHIN / 2);
         assert_eq!(liveness.deadline(), start + WITHIN / 2 + IDLE);
     }

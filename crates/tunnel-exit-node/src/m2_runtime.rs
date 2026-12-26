@@ -472,7 +472,7 @@ pub(super) async fn connect_m2(
     .await?;
     let data_ready = super::receive_data_ready(&mut control, &options.cancellation).await?;
     validate_data_ready_m2(&data_ready, &session, &welcome)?;
-    super::ask_for_a_sign_of_life(&mut control).await?;
+    super::ask_for_a_sign_of_life(&mut control, &options.cancellation).await?;
     let rotation_config =
         negotiated_rotation_config(&options.config, &welcome, negotiated_small_256)?;
     let control_local_addr = super::socket_local_addr(&control);

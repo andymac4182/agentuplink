@@ -123,9 +123,7 @@ def main():
     # Short, because an exit node's socket for `status` is next to its configuration.
     directory = Path(tempfile.mkdtemp(prefix="ncm-", dir="/tmp"))
     sys.argv = ["relay-fleet.py", "--ws", "2", "--h2", "1", "--h3", "1", "--device-host", host,
-                # Calls to an exit that has silently gone wait at the relay, and
-                # all four share one owner's allowance (task row LOSS-08).
-                "--settings", "device_follow_network = true\nmax_pending_operations_per_owner = 128",
+                "--settings", "device_follow_network = true",
                 "--relay", str(programs["tunnel-relay"]), "--program", str(programs["examples/relay_fleet"])]
     fleet = fleet_py.Fleet(fleet_py.arguments(), directory)
     done = threading.Event()

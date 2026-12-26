@@ -141,15 +141,23 @@ impl quinn::Runtime for OwnThread {
 /// The most that the reader takes from the kernel before the connections'
 /// runtime has had a turn.
 ///
-/// Quinn queues what it has read for each connection without a limit. While
-/// both shared a runtime, one that was too busy also read no more, and the
-/// kernel dropped what did not fit. This keeps it so.
+/// Quinn queues what it has read for each connection without a limit, and a
+/// connection's task empties its queue each time it runs. So what can pile up
+/// is what arrives while that task waits for its turn. While both shared a
+/// runtime, one that was too busy also read no more, and the kernel dropped
+/// what did not fit. This keeps it so.
+///
+/// It is not a limit on one connection's queue. The turn is asked for once the
+/// queues hold the bytes and their tasks are awake, so those tasks come first.
 const MAX_AHEAD: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct Ahead {
     bytes: AtomicUsize,
     reader: AtomicWaker,
+    /// Read last, and perhaps not yet in the connections' queues. Only the
+    /// reader touches it.
+    fresh: AtomicUsize,
 }
 
 /// Bytes that count as ahead until the connections' runtime runs or drops this.
@@ -184,6 +192,12 @@ impl quinn::AsyncUdpSocket for Paced {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        // The endpoint asks for more only once it has queued what it got.
+        let queued = self.ahead.fresh.swap(0, Ordering::Relaxed);
+        if queued > 0 {
+            let turn = Turn(self.ahead.clone(), queued);
+            self.connections.spawn(async move { drop(turn) });
+        }
         let full = || self.ahead.bytes.load(Ordering::Acquire) >= MAX_AHEAD;
         if full() {
             self.ahead.reader.register(context.waker());
@@ -194,8 +208,7 @@ impl quinn::AsyncUdpSocket for Paced {
         let read = ready!(self.socket.poll_recv(context, bufs, meta))?;
         let bytes = meta[..read].iter().map(|one| one.len).sum();
         self.ahead.bytes.fetch_add(bytes, Ordering::AcqRel);
-        let turn = Turn(self.ahead.clone(), bytes);
-        self.connections.spawn(async move { drop(turn) });
+        self.ahead.fresh.store(bytes, Ordering::Relaxed);
         Poll::Ready(Ok(read))
     }
 
@@ -381,7 +394,7 @@ mod tests {
                 .map(Result::unwrap)
         };
         for _ in 0..2 {
-            let mut taken = 0;
+            let mut taken = ahead.bytes.load(Ordering::Acquire);
             std::future::poll_fn(|context| {
                 while read(context).is_ready() {
                     taken += FLOOD;
@@ -393,9 +406,15 @@ mod tests {
             // Woken by the first connection that had its turn.
             let one = std::future::poll_fn(read);
             assert_eq!(timeout(LONG, one).await.expect("woken"), 1);
-            while ahead.bytes.load(Ordering::Acquire) > 0 {
+            // What was read last may not be in a connection's queue yet, so
+            // it counts until the endpoint asks for more.
+            while ahead.bytes.load(Ordering::Acquire) > FLOOD {
                 tokio::task::yield_now().await;
             }
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(ahead.bytes.load(Ordering::Acquire), FLOOD);
         }
     }
 

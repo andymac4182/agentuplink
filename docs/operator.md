@@ -1758,7 +1758,9 @@ Every setting follows from how the binaries stop and reconnect
   (measured by the M6-C23 review: exit `7` after 60.7 s). A relay with the
   M6-C68 fix ends such a session within 30 s of the device's last frame
   (section 3.1), inside the client's 60 s `OWNER_BUSY` window, so the client
-  reconnects without exiting. The unit settings stay, because they are what
+  reconnects without exiting. Since LOSS-09 a client that has served in this
+  process does not exit over `OWNER_BUSY` at all; it asks less often after
+  60 s of refusals. The unit settings stay, because they are what
   keeps the state visible and self-healing wherever the relay does not let
   go in time -- an older relay, or a device attached through a non-owner
   cluster relay (not yet covered): a restart cannot help while the relay

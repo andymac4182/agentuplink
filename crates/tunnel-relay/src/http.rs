@@ -3914,13 +3914,20 @@ where
             liveness.observe_inbound(tokio::time::Instant::now());
             DeviceControlEvent::Device(inbound)
         }
+        // Before the questions, however many come.
+        () = tokio::time::sleep_until(liveness.deadline()) => DeviceControlEvent::IdleTimeout,
+        // Asked while something else was written.
+        () = std::future::ready(()), if liveness.owes_ping() => {
+            liveness.pinged(tokio::time::Instant::now());
+            DeviceControlEvent::Ping
+        }
         // A new connection for this device was refused. Find out now whether
         // anyone is still here. Output that never ends must not hide it.
         () = asked => {
             liveness.ask(tokio::time::Instant::now());
+            liveness.pinged(tokio::time::Instant::now());
             DeviceControlEvent::Ping
         }
-        () = tokio::time::sleep_until(liveness.deadline()) => DeviceControlEvent::IdleTimeout,
         _ = pings.tick() => DeviceControlEvent::Ping,
         item = outbound => DeviceControlEvent::Outbound(item),
     }
@@ -4597,7 +4604,7 @@ async fn handle_peer_device_control(
                 silence_check.asked(),
                 outbound.recv(),
                 &mut pings,
-                deadline,
+                (deadline, liveness.owes_ping()),
             )
             .await;
             if matches!(event, PeerControlEvent::Asked) {
@@ -4631,6 +4638,7 @@ async fn handle_peer_device_control(
                     Some(crate::actor::ControlOutbound::Close) | None => break,
                 },
                 PeerControlEvent::Ping | PeerControlEvent::Asked => {
+                    liveness.pinged(tokio::time::Instant::now());
                     // WebSocket Pongs terminate at the ingress. This existing
                     // protocol PING reaches the device through the peer hop;
                     // its PONG keeps the otherwise quiet H3 request alive.
@@ -4697,7 +4705,8 @@ async fn next_peer_control_event<F, P, A, G, O>(
     asked: A,
     outbound: G,
     pings: &mut tokio::time::Interval,
-    deadline: tokio::time::Instant,
+    // Whether the device was asked while something else was written.
+    (deadline, owes_ping): (tokio::time::Instant, bool),
 ) -> PeerControlEvent<P, O>
 where
     F: std::future::Future<Output = P>,
@@ -4709,8 +4718,9 @@ where
         // Buffered inbound traffic wins a simultaneous deadline. Otherwise
         // neither periodic heartbeats nor a busy owner can starve expiry.
         received = inbound => PeerControlEvent::Inbound(received),
-        () = asked => PeerControlEvent::Asked,
         () = tokio::time::sleep_until(deadline) => PeerControlEvent::IdleTimeout,
+        () = std::future::ready(()), if owes_ping => PeerControlEvent::Ping,
+        () = asked => PeerControlEvent::Asked,
         _ = pings.tick() => PeerControlEvent::Ping,
         item = outbound => PeerControlEvent::Outbound(item),
     }
@@ -6863,7 +6873,7 @@ mod tests {
                     std::future::pending::<()>(),
                     std::future::pending::<()>(),
                     &mut pings,
-                    deadline,
+                    (deadline, false),
                 )
                 .await;
                 match event {
@@ -6893,7 +6903,7 @@ mod tests {
                 std::future::pending::<()>(),
                 std::future::ready(()),
                 &mut pings,
-                deadline,
+                (deadline, false),
             )
             .await,
             PeerControlEvent::Outbound(()),
@@ -6905,7 +6915,7 @@ mod tests {
                 std::future::pending::<()>(),
                 std::future::ready(()),
                 &mut pings,
-                deadline,
+                (deadline, false),
             )
             .await,
             PeerControlEvent::Ping,
@@ -6917,7 +6927,7 @@ mod tests {
                 std::future::pending::<()>(),
                 std::future::ready(()),
                 &mut pings,
-                deadline,
+                (deadline, false),
             )
             .await,
             PeerControlEvent::IdleTimeout,
@@ -6937,7 +6947,7 @@ mod tests {
                 std::future::pending::<()>(),
                 std::future::ready(()),
                 &mut pings,
-                deadline,
+                (deadline, false),
             )
             .await,
             PeerControlEvent::Inbound("buffered inbound"),
@@ -6981,18 +6991,74 @@ mod tests {
         }
         assert_eq!(asked_at.elapsed(), crate::silence::ANSWER_WITHIN);
 
-        check.ask();
-        assert!(matches!(
-            next_peer_control_event(
+        let now = tokio::time::Instant::now();
+        let later = now + crate::silence::ANSWER_WITHIN;
+        for (deadline, owes_ping, expected) in [
+            (later, false, "asked"),
+            (later, true, "ping"),
+            // Questions that keep coming do not keep a device alive.
+            (now, true, "gone"),
+        ] {
+            check.ask();
+            let event = next_peer_control_event(
                 std::future::pending::<()>(),
                 check.asked(),
                 std::future::ready(()),
                 &mut pings,
-                liveness.deadline(),
+                (deadline, owes_ping),
+            );
+            let got = match event.await {
+                PeerControlEvent::Asked => "asked",
+                PeerControlEvent::Ping => "ping",
+                PeerControlEvent::IdleTimeout => "gone",
+                PeerControlEvent::Inbound(()) | PeerControlEvent::Outbound(()) => "other",
+            };
+            assert_eq!(got, expected);
+        }
+    }
+
+    /// The question comes while an ordinary message is written. That message
+    /// asks the device for nothing, so a live one would be taken for gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_during_a_write_is_still_put_to_the_device() {
+        use super::{
+            ControlLiveness, DeviceControlEvent, control_ping_ticker, next_device_control_event,
+            write_while_alive,
+        };
+        let second = std::time::Duration::from_secs(1);
+        let check = crate::silence::SilenceCheck::default();
+        let mut liveness = ControlLiveness::new(tokio::time::Instant::now());
+        let mut pings = control_ping_ticker();
+        // Just after the ordinary Ping, so that the next one is far away.
+        pings.tick().await;
+        let ask = async {
+            tokio::time::sleep(second).await;
+            check.ask();
+        };
+        let write = write_while_alive(tokio::time::sleep(second * 2), &mut liveness, &check);
+        assert_eq!(tokio::join!(write, ask).0, Some(()));
+
+        let mut socket = futures_util::stream::pending::<Result<Message, ()>>();
+        let mut turn = async |liveness: &mut ControlLiveness| {
+            next_device_control_event(
+                &mut socket,
+                liveness,
+                &mut pings,
+                check.asked(),
+                std::future::pending::<()>(),
             )
-            .await,
-            PeerControlEvent::Asked,
+            .await
+        };
+        let written = tokio::time::Instant::now();
+        assert!(matches!(
+            turn(&mut liveness).await,
+            DeviceControlEvent::Ping
         ));
+        assert_eq!(written.elapsed(), std::time::Duration::ZERO);
+        // It has its full time to answer from then on.
+        let end = turn(&mut liveness).await;
+        assert!(matches!(end, DeviceControlEvent::IdleTimeout));
+        assert_eq!(written.elapsed(), crate::silence::ANSWER_WITHIN);
     }
 
     #[tokio::test(start_paused = true)]

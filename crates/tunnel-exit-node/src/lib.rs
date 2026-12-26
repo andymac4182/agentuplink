@@ -1590,15 +1590,42 @@ fn choose_tcp_congestion<S>(_: &S, _: tunnel_protocol::congestion::TcpCongestion
 /// means that the path is gone. The relay's own Pings say the same, but the
 /// first may have been taken by the handshake or not have come before the path
 /// went (task row LOSS-05).
-async fn ask_for_a_sign_of_life(socket: &mut ClientWebSocket) -> Result<(), ClientError> {
-    let ping = Message::Ping(Default::default());
+async fn ask_for_a_sign_of_life(
+    socket: &mut ClientWebSocket,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let ping = send_message(socket, Message::Ping(Default::default()), "control ping");
+    while_connecting(ping, deadline, cancellation).await
+}
+
+async fn send_message(
+    socket: &mut ClientWebSocket,
+    message: Message,
+    scope: &'static str,
+) -> Result<(), ClientError> {
     socket
-        .send(ping)
+        .send(message)
         .await
         .map_err(|error| ClientError::Transport {
-            scope: "control ping",
+            scope,
             detail: sanitize_error(&error.to_string()),
         })
+}
+
+/// Bound a write made before the session's own tasks run, which watch over
+/// later ones. A path that takes nothing more must not hold the exit for good.
+async fn while_connecting(
+    write: impl Future<Output = Result<(), ClientError>>,
+    deadline: tokio::time::Instant,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(ClientError::Cancelled),
+        written = write => written,
+        () = tokio::time::sleep_until(deadline) => Err(ClientError::HandshakeTimeout),
+    }
 }
 
 async fn send_control_direct(
@@ -1609,13 +1636,7 @@ async fn send_control_direct(
         encode_control(message).map_err(|error| ClientError::Protocol(error.to_string()))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| ClientError::Protocol("control codec produced non-UTF-8 JSON".to_owned()))?;
-    socket
-        .send(Message::Text(text.into()))
-        .await
-        .map_err(|error| ClientError::Transport {
-            scope: "control write",
-            detail: sanitize_error(&error.to_string()),
-        })
+    send_message(socket, Message::Text(text.into()), "control write").await
 }
 
 async fn receive_welcome(
@@ -1660,7 +1681,8 @@ async fn receive_welcome(
                             ping.epoch,
                             ping.nonce,
                         ));
-                        send_control_direct(socket, &pong).await?;
+                        let pong = send_control_direct(socket, &pong);
+                        while_connecting(pong, deadline.deadline(), cancellation).await?;
                     }
                     other => {
                         return Err(ClientError::Protocol(format!(
@@ -1671,12 +1693,8 @@ async fn receive_welcome(
                 }
             }
             Some(Ok(Message::Ping(payload))) => {
-                socket.send(Message::Pong(payload)).await.map_err(|error| {
-                    ClientError::Transport {
-                        scope: "control pong",
-                        detail: sanitize_error(&error.to_string()),
-                    }
-                })?;
+                let pong = send_message(socket, Message::Pong(payload), "control pong");
+                while_connecting(pong, deadline.deadline(), cancellation).await?;
             }
             Some(Ok(Message::Close(Some(frame)))) => {
                 if let Some(error) = classify_initial_control_close(&frame) {
@@ -1762,7 +1780,8 @@ async fn receive_data_ready(
                             ping.epoch,
                             ping.nonce,
                         ));
-                        send_control_direct(socket, &pong).await?;
+                        let pong = send_control_direct(socket, &pong);
+                        while_connecting(pong, deadline.deadline(), cancellation).await?;
                     }
                     // The relay ends the session it has just admitted: its
                     // Redis was away for a moment, or another relay took the
@@ -1784,12 +1803,8 @@ async fn receive_data_ready(
                 }
             }
             Some(Ok(Message::Ping(payload))) => {
-                socket.send(Message::Pong(payload)).await.map_err(|error| {
-                    ClientError::Transport {
-                        scope: "control pong",
-                        detail: sanitize_error(&error.to_string()),
-                    }
-                })?;
+                let pong = send_message(socket, Message::Pong(payload), "control pong");
+                while_connecting(pong, deadline.deadline(), cancellation).await?;
             }
             Some(Ok(Message::Close(_))) | None => {
                 return Err(ClientError::Transport {
@@ -4130,6 +4145,20 @@ mod tests {
     /// by `open_socket`, which must leave `TCP_NODELAY` set on the socket.
     // The handshake callback's error type is tungstenite's, not ours.
     #[allow(clippy::result_large_err)]
+    /// The carrier has no credit left, or the path is gone. Nothing else
+    /// watches yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_waits_while_connecting_ends_in_time() {
+        let began = tokio::time::Instant::now();
+        let deadline = began + super::HANDSHAKE_TIMEOUT;
+        let cancellation = CancellationToken::new();
+        let write = || super::while_connecting(std::future::pending(), deadline, &cancellation);
+        assert!(matches!(write().await, Err(ClientError::HandshakeTimeout)));
+        assert_eq!(began.elapsed(), super::HANDSHAKE_TIMEOUT);
+        cancellation.cancel();
+        assert!(matches!(write().await, Err(ClientError::Cancelled)));
+    }
+
     #[tokio::test]
     async fn open_socket_sets_tcp_nodelay() {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
