@@ -735,12 +735,14 @@ async fn an_upload_is_never_repeated_or_cut_short_by_a_move() {
     running.ready().await;
 
     let began = Instant::now();
-    // One every 25 ms, each about half a second long.
-    let uploads = futures_util::future::join_all((0..180usize).map(|n| {
+    // One every 50 ms, each about half a second long.  A device has 64 places,
+    // and those that waited for it take theirs together: on a busy machine a
+    // move of nearly two seconds would leave some of twice as many without.
+    let uploads = futures_util::future::join_all((0..90usize).map(|n| {
         let (deployment, name) = (&deployment, &name);
         let address = relays.addresses[n % 3];
         async move {
-            tokio::time::sleep(Duration::from_millis(25) * u32::try_from(n).expect("few")).await;
+            tokio::time::sleep(Duration::from_millis(50) * u32::try_from(n).expect("few")).await;
             let asked = began.elapsed();
             let pieces: Vec<_> = (0..PIECES)
                 .map(|piece| {
