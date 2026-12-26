@@ -71,6 +71,7 @@ deployment_incarnation = "incarnation-1"
 
 # Optional limits, shown with their defaults.
 # max_devices_per_user = 16
+# max_waiting_calls = 1024                 # calls that wait up to 2 s when the relay is full; 0 refuses them
 # max_pending_operations_per_owner = 64    # consumer calls in flight per device
 # max_queue_bytes = 4194304                # byte budget of one device session
 # listener_max_connections = 64            # an embedded relay admits twice this
