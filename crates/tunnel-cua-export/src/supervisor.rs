@@ -251,18 +251,6 @@ impl Supervisor {
         self.running.as_ref().map(|running| running.child.pid())
     }
 
-    /// Whether a sentinel could be armed on this host at all.
-    ///
-    /// Answers before any child exists, which is the only moment a missing
-    /// sentinel is cheap to fix. A
-    /// [`tunnel_deadman::Availability::SentinelMissing`] here means this
-    /// build will leak a supervised backend's process group on every crash of
-    /// this process — for CUA, a process that can still drive a desktop.
-    #[must_use]
-    pub fn containment_availability() -> tunnel_deadman::Availability {
-        tunnel_deadman::availability()
-    }
-
     /// The lifecycle verdict, with **no probe involved**.
     ///
     /// It returns exactly three of [`Health`]'s five arms --

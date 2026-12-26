@@ -928,6 +928,11 @@ struct DestinationBudgets {
     total: Option<TotalBytes>,
 }
 
+pub(crate) fn names(carriers: &[tunnel_transport::PeerCarrier]) -> String {
+    let names: Vec<_> = carriers.iter().map(|carrier| carrier.as_str()).collect();
+    names.join(",")
+}
+
 impl DestinationBudgets {
     const fn new(most: usize, total: Option<TotalBytes>) -> Self {
         Self {
@@ -1526,6 +1531,25 @@ impl PeerRuntime {
         }
     }
 
+    /// How many connections take new requests over each listed transport.
+    pub(crate) async fn connections_by_transport(&self) -> Vec<(&'static str, usize)> {
+        let open = self.client.pool_stats().await.pooled_connections;
+        let over = |carrier| {
+            let mut count = 0;
+            for connection in &open {
+                count += usize::from(connection.carrier == carrier && !connection.closed);
+            }
+            (carrier.as_str(), count)
+        };
+        self.client.carriers().into_iter().map(over).collect()
+    }
+
+    /// What this relay may reach the others over, the preferred one first.
+    #[must_use]
+    pub fn peer_transports(&self) -> String {
+        names(&self.client.carriers())
+    }
+
     /// Publish a bounded observation of available peer transport capacity.
     pub async fn set_peer_capacity(&self, available: usize) {
         if let Some(readiness) = &self.readiness {
@@ -2016,22 +2040,26 @@ impl PeerRuntime {
         let mut route = self.resolve(scope, Utc::now()).await;
         for read in [false, true] {
             match &route {
-                Ok(OwnerRoute::Local { owner }) => match held(owner.token.clone()).await {
-                    Custody::Held => {}
-                    Custody::Coming => {
-                        let retry_after_ms = OWNER_NOT_READY_RETRY_AFTER_MS;
-                        return Err(PeerRuntimeError::OwnerNotReady { retry_after_ms });
-                    }
-                    Custody::Gone => {
-                        self.router.leave(&owner.token).await;
-                        if read {
-                            return Err(OwnerRoutingError::NoLiveOwner(scope).into());
+                Ok(OwnerRoute::Local { owner }) => {
+                    match held(owner.token.clone()).await {
+                        Custody::Held => break,
+                        Custody::Coming => {
+                            if self.router.comes_as(&owner.token, read).await {
+                                let retry_after_ms = OWNER_NOT_READY_RETRY_AFTER_MS;
+                                return Err(PeerRuntimeError::OwnerNotReady { retry_after_ms });
+                            }
                         }
-                        asked = std::time::Instant::now();
-                        route = self.resolve_fresh(scope, Utc::now()).await;
-                        continue;
+                        Custody::Gone => {
+                            self.router.leave(&owner.token).await;
+                            if read {
+                                return Err(OwnerRoutingError::NoLiveOwner(scope).into());
+                            }
+                        }
                     }
-                },
+                    asked = std::time::Instant::now();
+                    route = self.resolve_fresh(scope, Utc::now()).await;
+                    continue;
+                }
                 Err(PeerRuntimeError::Routing(OwnerRoutingError::NoLiveOwner(_))) => {
                     self.router.unowned(scope, asked).await;
                 }
@@ -2045,6 +2073,17 @@ impl PeerRuntime {
     /// This relay just refused a request because the session of `owner` ended.
     pub(crate) async fn left(&self, owner: &tunnel_catalog::OwnerToken) {
         self.router.leave(owner).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn invalidate_routes_for_test(&self, scope: OwnerScope) {
+        self.router.invalidate(scope).await;
+    }
+
+    /// See [`OwnerRouter::stall`].
+    #[cfg(test)]
+    pub(crate) async fn stall_routes(&self, full: bool) -> oneshot::Sender<()> {
+        self.router.stall(full).await
     }
 
     /// See [`OwnerRouter::whereabouts`].
@@ -2415,21 +2454,6 @@ impl PeerRuntime {
         &self.router
     }
 
-    /// Forward one bounded consumer request and collect its bounded response.
-    ///
-    /// The owner independently validates the bearer in the envelope before
-    /// dispatch.  This helper is intentionally limited to one request body;
-    /// long-lived consumer WebSockets use [`PeerExchange`] directly so both
-    /// directions remain concurrent.
-    pub async fn forward_unary(
-        &self,
-        route: &OwnerRoute,
-        envelope: RequestEnvelope,
-        body: &[u8],
-    ) -> Result<Vec<u8>, PeerRuntimeError> {
-        self.forward_unary_inner(route, envelope, body, None).await
-    }
-
     /// Forward one bounded consumer request while recording the head and
     /// body stages on the caller's observer in addition to the open stages.
     pub async fn forward_unary_with_diagnostics(
@@ -2626,9 +2650,9 @@ impl RouteUnreachableHook {
         }
     }
 
-    async fn invalidate_owner_route(&self) {
+    fn invalidate_owner_route(&self) {
         let (router, owner) = &self.owner_route;
-        router.leave(owner).await;
+        router.offer_leave(owner);
     }
 }
 
@@ -2850,7 +2874,7 @@ impl PeerExchangeRecv {
                 // The route this ingress cached named an owner the peer no
                 // longer is; drop it so the consumer's retry reads afresh.
                 if let Some(hook) = self.route_hook.as_ref() {
-                    hook.invalidate_owner_route().await;
+                    hook.invalidate_owner_route();
                 }
                 return Err(PeerRuntimeError::OwnerChanged { retry_after_ms });
             }

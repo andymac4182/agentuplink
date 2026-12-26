@@ -183,17 +183,18 @@ async fn e1_14_silent_peer_without_a_beacon_is_excused_after_two_passes_and_rest
     assert_eq!(snapshot.capacity_ready_routes, 0);
     assert_eq!(fixture.read_failures(), 0);
 
-    // The blackholed peer is alive and now answers with GOAWAY.  A peer
+    // The blackholed peer is alive and now refuses: the two probes before
+    // this one hold every place of the connection.  A peer
     // that answers is not absent, whatever its beacon says.
     let third = fixture.pass().await;
     assert!(
         matches!(
             third,
-            Err(PeerRuntimeError::Transport(PeerTransportError::GoAway))
+            Err(PeerRuntimeError::Transport(PeerTransportError::Capacity))
         ),
-        "control: the live peer answered with GOAWAY: {third:?}"
+        "control: the live peer refused for want of a place: {third:?}"
     );
-    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    assert_eq!(fixture.state(), PeerProbeState::CapacityExhausted);
     assert!(!fixture.is_ready(), "an answering peer stayed excused");
 
     fixture.h3.set_mode(ProbeMode::Runtime);

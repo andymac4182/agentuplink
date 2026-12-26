@@ -186,6 +186,26 @@ impl RotatingPeerIdentity {
         let tls = peer::client_config(server_ca_pem, Arc::new(ClientResolver(self.clone())))?;
         load_quinn_client_config(tls)
     }
+
+    /// The same server requirements for a peer connection over TCP: this
+    /// slot's certificate, mandatory peer client authentication, TLS 1.3 and
+    /// no resumption.  The carrier that uses it chooses the ALPN.
+    pub fn tcp_server_config(
+        self: &Arc<Self>,
+        peer_ca_pem: &[u8],
+    ) -> Result<rustls::ServerConfig, TlsConfigError> {
+        let tls = peer::server_config(peer_ca_pem, Arc::new(ServerResolver(self.clone())))?;
+        Ok(Arc::unwrap_or_clone(tls))
+    }
+
+    /// The dialling side of [`Self::tcp_server_config`].
+    pub fn tcp_client_config(
+        self: &Arc<Self>,
+        server_ca_pem: &[u8],
+    ) -> Result<rustls::ClientConfig, TlsConfigError> {
+        let tls = peer::client_config(server_ca_pem, Arc::new(ClientResolver(self.clone())))?;
+        Ok(Arc::unwrap_or_clone(tls))
+    }
 }
 
 struct ServerResolver(Arc<RotatingPeerIdentity>);

@@ -204,7 +204,7 @@ async fn a_service_behind_the_proxy_gets_what_a_client_sent() {
 
 /// Whether requests to `app` go through the HTTP proxy.  Only a byte stream
 /// carries an upgrade to a protocol that nobody here knows.
-async fn is_proxied(deployment: &Deployment) -> bool {
+pub async fn is_proxied(deployment: &Deployment) -> bool {
     let request = Request::get("/seen")
         .header("connection", "upgrade")
         .header("upgrade", "a-protocol");
@@ -234,7 +234,7 @@ async fn echoes(socket: &mut Socket, text: &str) -> bool {
 }
 
 /// The file of a tenant with T3 Connect that says nothing about the proxy.
-fn default_file(deployment: &Deployment) -> String {
+pub fn default_file(deployment: &Deployment) -> String {
     deployment.settings("home", "").replace(BYTE_STREAMS, "")
 }
 

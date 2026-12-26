@@ -6,6 +6,8 @@ members = [
     "crates/mesh-transport",
     "crates/mesh-test-support",
     "crates/ninep-wire",
+    "crates/redis-transport",
+    "crates/redis-twin",
     "crates/t3-connect",
     "crates/tunnel-acp",
     "crates/tunnel-acp-export",
@@ -40,6 +42,7 @@ members = [
     "crates/tunnel-protocol",
     "crates/tunnel-public",
     "crates/tunnel-relay",
+    "crates/tunnel-sealed",
     "crates/tunnel-test-harness",
     "crates/tunnel-transport",
 ]

@@ -3620,7 +3620,7 @@ const DATA_ROUTE_WAIT: Duration = Duration::from_secs(8);
 /// devices.  A device that replaces a data socket it lost to the same cut may
 /// come here.  Closing its socket would cost it one of its three attempts, and
 /// the next one starts only ten seconds later, so the socket waits a while for
-/// the owner to answer (task row M7-C239).
+/// the owner to answer (task row M7-C244).
 async fn reachable_data_route(
     state: &HttpState,
     identity: &TlsIdentity,

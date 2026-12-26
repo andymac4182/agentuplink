@@ -14,10 +14,6 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
-/// The kind of an endpoint this server carries.  T3 Code runs the exit node
-/// for it.
-pub const MANAGED_PROVIDER_KIND: &str = "t3_relay";
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedEndpoint {
@@ -167,6 +163,10 @@ pub struct EnvironmentRecord {
     pub label: String,
     pub endpoint: ManagedEndpoint,
     pub linked_at: String,
+    /// Not in T3's contract.  An app connects to a cloud machine when someone
+    /// opens it, and to everything else by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_machine_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

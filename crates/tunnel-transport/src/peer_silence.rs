@@ -165,11 +165,11 @@ fn asked(sent: &quinn::FrameStats) -> u64 {
 /// Publish on `silent` whether the connection is, and return once its peer is
 /// gone.  Never returns without `limits`.
 pub(crate) async fn until_gone(
-    connection: &quinn::Connection,
+    connection: Option<&quinn::Connection>,
     limits: Option<PeerSilence>,
     silent: &watch::Sender<bool>,
 ) {
-    let Some(limits) = limits else {
+    let (Some(connection), Some(limits)) = (connection, limits) else {
         return std::future::pending().await;
     };
     let mut steps = interval(STEP);

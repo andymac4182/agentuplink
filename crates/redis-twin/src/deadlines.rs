@@ -1,0 +1,248 @@
+//! Deadline order and arrival order are usually identical. Keep a FIFO of live
+//! timers and a binary heap only for entries arriving earlier than a previous
+//! deadline. The next expiry is the earlier of the FIFO head and heap root.
+//! Every normal deadline is at least as late as everything inserted before it.
+//!
+//! Handles remain valid until remove(). Disarming an already dispatched call
+//! wakes its caller but keeps the reply slot until its wire response is read.
+//! Completed timers never leave stale heap entries behind.
+use tokio::time::Instant;
+
+const NONE: usize = usize::MAX;
+const DISARMED: usize = NONE - 1;
+
+struct Entry<T> {
+    value: Option<T>,
+    at: Instant,
+    before: usize,
+    after: usize,
+    heap_pos: usize,
+}
+
+pub(crate) struct Deadlines<T> {
+    slots: Vec<Entry<T>>,
+    free: usize,
+    head: usize,
+    tail: usize,
+    latest: Option<Instant>,
+    early: Vec<usize>,
+}
+
+impl<T> Deadlines<T> {
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free: NONE,
+            head: NONE,
+            tail: NONE,
+            latest: None,
+            early: Vec::new(),
+        }
+    }
+
+    // Only the driver mutates the index. A publish or commit reserves this
+    // handle when its CAS succeeds and immediately follows with push().
+    pub fn vacant(&self) -> usize {
+        if self.free == NONE {
+            self.slots.len()
+        } else {
+            self.free
+        }
+    }
+
+    pub fn present(&self, id: usize) -> Option<&T> {
+        self.slots.get(id)?.value.as_ref()
+    }
+
+    pub fn push(&mut self, at: Instant, value: T) -> usize {
+        let early = self.latest.is_some_and(|latest| at < latest);
+        let entry = Entry {
+            value: Some(value),
+            at,
+            before: self.tail,
+            after: NONE,
+            heap_pos: if early { self.early.len() } else { NONE },
+        };
+        let id = if self.free == NONE {
+            self.slots.push(entry);
+            self.slots.len() - 1
+        } else {
+            let id = self.free;
+            self.free = self.slots[id].after;
+            self.slots[id] = entry;
+            id
+        };
+        if self.tail != NONE {
+            self.slots[self.tail].after = id;
+        } else {
+            self.head = id;
+        }
+        self.tail = id;
+        if early {
+            self.early.push(id);
+            self.fix(self.early.len() - 1);
+        } else {
+            self.latest = Some(at);
+        }
+        id
+    }
+
+    pub fn front(&self) -> Option<usize> {
+        (self.head != NONE).then_some(self.head)
+    }
+
+    pub fn get(&self, id: usize) -> &T {
+        self.slots[id].value.as_ref().expect("live slot")
+    }
+
+    pub fn at(&self, id: usize) -> Instant {
+        self.slots[id].at
+    }
+
+    pub fn get_mut(&mut self, id: usize) -> &mut T {
+        self.slots[id].value.as_mut().expect("live slot")
+    }
+
+    fn first(&self) -> Option<usize> {
+        let head = self.front()?;
+        if let Some(&id) = self.early.first()
+            && self.slots[id].at < self.slots[head].at
+        {
+            return Some(id);
+        }
+        Some(head)
+    }
+
+    pub fn next(&self) -> Option<Instant> {
+        self.first().map(|id| self.slots[id].at)
+    }
+
+    pub fn due(&self, now: Instant) -> Option<usize> {
+        self.first().filter(|&id| self.slots[id].at <= now)
+    }
+
+    pub fn remove(&mut self, id: usize) -> T {
+        self.disarm(id);
+        let slot = &mut self.slots[id];
+        slot.after = self.free;
+        self.free = id;
+        slot.value.take().expect("live slot")
+    }
+
+    pub fn disarm(&mut self, id: usize) {
+        let slot = &self.slots[id];
+        let (before, after, pos) = (slot.before, slot.after, slot.heap_pos);
+        if pos == DISARMED {
+            return;
+        }
+        self.slots[id].heap_pos = DISARMED;
+        if before != NONE {
+            self.slots[before].after = after;
+        } else {
+            self.head = after;
+        }
+        if after != NONE {
+            self.slots[after].before = before;
+        } else {
+            self.tail = before;
+        }
+        if self.head == NONE {
+            self.latest = None;
+        }
+        if pos != NONE {
+            self.early.swap_remove(pos);
+            if pos < self.early.len() {
+                self.fix(pos);
+            }
+        }
+    }
+
+    // Restore a min-heap after insertion or indexed removal. Only one path
+    // changes. The reverse index makes arbitrary completion O(log n).
+    fn fix(&mut self, mut pos: usize) {
+        let id = self.early[pos];
+        let at = self.slots[id].at;
+        while pos != 0 {
+            let parent = (pos - 1) / 2;
+            let above = self.early[parent];
+            if self.slots[above].at <= at {
+                break;
+            }
+            self.early[pos] = above;
+            self.slots[above].heap_pos = pos;
+            pos = parent;
+        }
+        while 2 * pos + 1 < self.early.len() {
+            let mut child = 2 * pos + 1;
+            if child + 1 < self.early.len()
+                && self.slots[self.early[child + 1]].at < self.slots[self.early[child]].at
+            {
+                child += 1;
+            }
+            let below = self.early[child];
+            if self.slots[below].at >= at {
+                break;
+            }
+            self.early[pos] = below;
+            self.slots[below].heap_pos = pos;
+            pos = child;
+        }
+        self.early[pos] = id;
+        self.slots[id].heap_pos = pos;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::VecDeque, time::Duration};
+
+    #[test]
+    fn ordered_deadlines_reuse_slots_without_a_heap() {
+        let start = Instant::now();
+        let mut timers = Deadlines::new();
+        for _ in 0..100 {
+            for n in 0..64 {
+                timers.push(start + Duration::from_millis(n), n);
+            }
+            assert_eq!(timers.slots.len(), 64);
+            assert_eq!(timers.early.capacity(), 0);
+            for n in 0..64 {
+                let id = timers.front().unwrap();
+                assert_eq!(timers.next(), Some(start + Duration::from_millis(n)));
+                assert_eq!(timers.remove(id), n);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_fifo_completion_and_arbitrary_expiration_match_a_reference() {
+        let start = Instant::now();
+        let mut timers = Deadlines::new();
+        let mut ordered = VecDeque::new();
+        let mut seed = 77u64;
+        for round in 0..20000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if ordered.is_empty() || (ordered.len() < 100 && (seed >> 48) % 5 < 3) {
+                let at = start + Duration::from_millis((seed >> 16) % 71);
+                ordered.push_back((timers.push(at, round), at, round));
+            } else if seed & 1 == 0 {
+                let id = timers.front().unwrap();
+                let (expected, _, value) = ordered.pop_front().unwrap();
+                assert_eq!(id, expected);
+                assert_eq!(timers.remove(id), value);
+            } else {
+                let now = timers.next().unwrap();
+                let id = timers.due(now).unwrap();
+                let index = ordered.iter().position(|&(key, _, _)| key == id).unwrap();
+                let (_, at, value) = ordered.remove(index).unwrap();
+                assert_eq!(now, at);
+                timers.disarm(id);
+                assert_eq!(timers.remove(id), value);
+            }
+            assert_eq!(timers.next(), ordered.iter().map(|&(_, at, _)| at).min());
+            assert!(timers.early.len() <= ordered.len());
+            assert!(timers.slots.len() <= 100);
+        }
+    }
+}

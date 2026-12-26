@@ -342,21 +342,6 @@ impl ExportRoot {
         self.open_for_size_change_with(path, Primitive::OpenWrite, Intent::Write)
     }
 
-    /// Open a file for reading **and** writing, applying the hard-link rule.
-    ///
-    /// The same decision as [`ExportRoot::open_write`] under the same
-    /// primitive: the grant that permits writing is what `O_RDWR` needs beyond
-    /// a read, and the read half adds no authority a `read` grant does not
-    /// already carry — which the caller has checked, because `OpenRead` is one
-    /// of the primitives an `O_RDWR` `Tlopen` decodes to.
-    ///
-    /// # Errors
-    ///
-    /// As [`ExportRoot::open_write`].
-    pub fn open_read_write(&self, path: &VirtualPath) -> Result<Handle, FsError> {
-        self.open_for_size_change_with(path, Primitive::OpenWrite, Intent::ReadWrite)
-    }
-
     /// Open a file for writing and truncate it to zero.
     ///
     /// The truncation is applied to the descriptor **after** the hard-link

@@ -148,7 +148,8 @@ impl PeerRequestHandler for ProbeHandler {
             return handler.handle(identity, request, stream);
         }
         let runtime = Arc::clone(&self.runtime);
-        let mode = ProbeMode::from_u8(self.mode.load(Ordering::Acquire));
+        let current = Arc::clone(&self.mode);
+        let mode = ProbeMode::from_u8(current.load(Ordering::Acquire));
         let cancel = self.cancel.clone();
         let customer_started = Arc::clone(&self.customer_started);
         let release_customer = Arc::clone(&self.release_customer);
@@ -202,7 +203,16 @@ impl PeerRequestHandler for ProbeHandler {
                     .map_err(probe_transport_error);
             }
             if matches!(mode, ProbeMode::Blackhole) {
-                cancel.cancelled().await;
+                // Silent, and holding its place, until the peer answers again.
+                let silent = async {
+                    while current.load(Ordering::Acquire) == ProbeMode::Blackhole as u8 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::select! {
+                    () = silent => {}
+                    () = cancel.cancelled() => {}
+                }
                 return Ok(());
             }
 

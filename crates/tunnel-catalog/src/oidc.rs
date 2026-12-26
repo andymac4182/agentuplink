@@ -174,14 +174,6 @@ impl OidcConfig {
         self.leeway_seconds = seconds;
         self
     }
-
-    pub fn with_max_token_bytes(mut self, bytes: usize) -> Result<Self, OidcError> {
-        if !(256..=128 * 1024).contains(&bytes) {
-            return Err(OidcError::InvalidConfiguration);
-        }
-        self.max_token_bytes = bytes;
-        Ok(self)
-    }
 }
 
 const MAX_OIDC_REFRESH_VALID_FOR: Duration = Duration::from_secs(24 * 60 * 60);
