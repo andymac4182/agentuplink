@@ -523,15 +523,11 @@ impl OidcVerifier {
     /// The claims are not an identity yet: [`OidcVerifier::resolve_for_scope`]
     /// or [`OidcVerifier::resolve_for_service`] reads that. The scopes are
     /// judged there too, so a missing one is named only to a known consumer.
+    ///
+    /// A request that waited asks again: a key that was taken back and a token
+    /// that has expired since are refused then.
     pub fn identify(&self, authorization: &str) -> Result<ValidatedClaims, OidcError> {
         self.validate_token_claims(bearer_token(authorization)?)
-    }
-
-    /// Whether the keys that count now still prove who `authorization` is
-    /// from: for a request that waited between [`OidcVerifier::identify`] and
-    /// its place.
-    pub fn still_proves(&self, authorization: &str, claims: &ValidatedClaims) -> bool {
-        self.identify(authorization).is_ok_and(|now| now == *claims)
     }
 
     /// The consumer that [`OidcVerifier::identify`] proved.
@@ -1933,6 +1929,39 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         assert!(!remembered(&verifier, &forged));
     }
 
+    /// Tokens share a slot, and one that differs from the remembered one in a
+    /// single bit of its digest, wherever that is, never gets its claims.
+    #[test]
+    fn a_remembered_token_is_found_by_its_whole_digest() {
+        let key = EdKey::generate();
+        let verifier = OidcVerifier::new(config(vec![key.approved(ED_KID)])).expect("verifier");
+        let snapshot = verifier.current_key_snapshot().expect("fresh keys");
+        let digest: [u8; 32] = super::Sha256::digest(b"a token").into();
+        let claims = super::ValidatedClaims {
+            issuer: ISSUER.to_owned(),
+            subject: "the remembered one".to_owned(),
+            scopes: std::collections::BTreeSet::new(),
+            expires_at: Utc::now() + chrono::Duration::seconds(60),
+        };
+        super::VerifiedToken {
+            digest,
+            snapshot: snapshot.clone(),
+            verified_at: Utc::now(),
+            claims: claims.clone(),
+        }
+        .remember();
+        for byte in 0..digest.len() {
+            let mut other = digest;
+            // The highest bit does not choose the slot.
+            other[byte] ^= 0x80;
+            assert_eq!(super::verified_slot(&other), super::verified_slot(&digest));
+            let found = super::VerifiedToken::find(&other, &snapshot);
+            assert!(found.is_none(), "byte {byte} is not compared");
+        }
+        let found = super::VerifiedToken::find(&digest, &snapshot);
+        assert!(found.is_some_and(|found| found == claims));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn refreshable_rsa_snapshot_replaces_as_one_set_and_expires_absolutely() {
         // Snapshot freshness uses Tokio's monotonic clock. Exercise the exact
@@ -2083,12 +2112,11 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         )
         .expect("refreshable RSA verifier");
         let token = format!("Bearer {}", fixture.sign("old-kid", &claims()));
-        let proven = verifier.identify(&token).expect("a valid token");
-        assert!(verifier.still_proves(&token, &proven));
+        verifier.identify(&token).expect("a valid token");
+        verifier.identify(&token).expect("a remembered one");
         publisher
             .replace(vec![fixture.approved("new-kid")])
             .expect("a new set");
-        assert!(!verifier.still_proves(&token, &proven));
         rejects(verifier.identify(&token), unknown_key);
         rejects(verifier.identify(""), |error| {
             matches!(error, OidcError::MissingBearer)
