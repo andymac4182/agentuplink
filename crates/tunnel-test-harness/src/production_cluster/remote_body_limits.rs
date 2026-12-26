@@ -42,7 +42,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
-use tunnel_exit_node::{ConnectOptions, TransportProfile};
+use tunnel_exit_node::ConnectOptions;
 use tunnel_protocol::MAX_PAYLOAD_LEN;
 
 const ROTATION: tunnel_core::RotationConfig = tunnel_core::RotationConfig {
@@ -669,7 +669,6 @@ async fn run_inner(
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: tokio_util::sync::CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await

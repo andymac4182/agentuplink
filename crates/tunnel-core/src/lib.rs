@@ -7,9 +7,3 @@
 pub mod config;
 
 pub use config::{ClientConfig, ConfigError, RelayConfig, RotationConfig};
-
-/// One persistent control connection plus one active data connection.
-pub const STEADY_STATE_WEBSOCKETS: usize = 2;
-
-/// The control connection, old data connection, and replacement data connection.
-pub const MAX_WEBSOCKETS_DURING_ROTATION: usize = 3;
