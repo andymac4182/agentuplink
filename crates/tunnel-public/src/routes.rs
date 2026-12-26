@@ -8,12 +8,13 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use serde_json::json;
 use tower::ServiceExt;
 use tunnel_connector::{
-    DeviceRequest, ENROLL_PATH, EnrollRequest, MAX_REQUEST_BYTES, enrollment_bearer,
+    DOOR_KEY_PATH, DeviceRequest, DoorKeyRequest, ENROLL_PATH, EnrollRequest, MAX_REQUEST_BYTES,
+    enrollment_bearer,
 };
 use uuid::Uuid;
 
@@ -34,6 +35,10 @@ pub fn router(tenant: &Arc<Tenant>) -> Result<Router, String> {
             post(enroll)
                 .delete(leave)
                 .layer(DefaultBodyLimit::max(2 * MAX_REQUEST_BYTES)),
+        )
+        .route(
+            &format!("{ENROLL_PATH}/{{device}}{DOOR_KEY_PATH}"),
+            put(door_key).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/", get(front_page))
         .merge(signin::token_routes().layer(axum::middleware::from_fn(signin::for_any_page)))
@@ -78,6 +83,33 @@ fn has_secret(tenant: &Tenant, device: Uuid, headers: &HeaderMap) -> bool {
     let presented = authorization(headers, "bearer").unwrap_or_default();
     aws_lc_rs::constant_time::verify_slices_are_equal(presented.as_bytes(), expected.as_bytes())
         .is_ok()
+}
+
+/// A device says what it makes its apps' tickets with.
+async fn door_key(
+    State(tenant): State<Arc<Tenant>>,
+    Path(device): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    if !has_secret(&tenant, device, &headers) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(request) = serde_json::from_slice::<DoorKeyRequest>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match tenant.address_of(device).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return StatusCode::GONE,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE,
+    }
+    match tenant.store.set_door(device, &request.door_key).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(error) => {
+            tracing::warn!("public: tickets of {device}: {error}");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
 }
 
 /// A device gives up its address, for good.

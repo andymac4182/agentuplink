@@ -17,9 +17,16 @@
 //! they asked for, holds a place as well as anybody.  While there are others
 //! that is nobody's loss.  Once there are none, such a place goes to the next
 //! who comes from a site that has fewer ([`State::in_the_way`]).
+//!
+//! An app that a machine let in before can show that ([`Ticket`]).  Up to 16
+//! of a machine's places are for such apps.  They are lent to everyone else
+//! until one comes, and then somebody else's exchange ends, so that a crowd of
+//! strangers cannot keep it out ([`State::take_back`]).
+//!
+//! [`Ticket`]: tunnel_connector::Ticket
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     net::{IpAddr, Ipv6Addr},
     sync::Arc,
@@ -35,9 +42,10 @@ use tokio::{
     sync::{oneshot, watch},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::exchange::{Exchange, Sent, Upload};
+use crate::exchange::{Exchange, Sent, Upload, Why};
 
 /// The streams the edge's routes admit unless `[public]` says otherwise.
 pub const DEFAULT_STREAMS: usize = 512;
@@ -45,6 +53,8 @@ const RESERVED_PER_TENANT: usize = 32;
 const PER_ACCOUNT: usize = 128;
 /// Of the 64 streams a host takes.
 const PER_TUNNEL: usize = 48;
+/// Of these, for apps that show a ticket of the host's.
+const KNOWN_PER_TUNNEL: usize = 16;
 const PER_CLIENT: usize = 96;
 /// One client leaves a host's other clients some room.
 const PER_CLIENT_AND_TUNNEL: usize = 32;
@@ -121,10 +131,14 @@ enum Share {
     Streams,
     /// A place that only this tenant can have.
     Reserved(Uuid),
+    /// The same, and only lent unless it is for an app with a ticket.
+    Lent(Uuid),
     /// A place that any tenant can have.
     Common,
     Account(Uuid, Arc<str>),
     Tunnel(Uuid),
+    /// Apps with a ticket.  Nobody takes their places back.
+    KnownOfTunnel(Uuid),
     Client(Network),
     ClientOfTunnel(Network, Uuid),
     /// Only counted, for [`State::in_the_way`].
@@ -176,11 +190,34 @@ struct Request<'a> {
 }
 
 impl Request<'_> {
+    /// For an app with a ticket, whichever address it comes from.
+    fn known_place(&self) -> Wanted {
+        let site = Network::of(self.client).site();
+        Wanted {
+            either: vec![
+                Share::Reserved(self.tenant),
+                Share::Common,
+                Share::Lent(self.tenant),
+            ],
+            all: vec![
+                Share::Streams,
+                Share::KnownOfTunnel(self.tunnel),
+                Share::SiteOfTunnel(site, self.tunnel),
+                Share::Tunnel(self.tunnel),
+                Share::Account(self.tenant, self.account.into()),
+            ],
+        }
+    }
+
     /// The tenant's own place, or one that any tenant can have.
     fn place(&self) -> Wanted {
         let client = Network::of(self.client);
         Wanted {
-            either: vec![Share::Reserved(self.tenant), Share::Common],
+            either: vec![
+                Share::Reserved(self.tenant),
+                Share::Lent(self.tenant),
+                Share::Common,
+            ],
             all: vec![
                 Share::Streams,
                 Share::ClientOfTunnel(client, self.tunnel),
@@ -223,6 +260,8 @@ struct State {
     /// Those with a place whose client may keep the service waiting.
     exchanges: HashMap<u64, (Vec<Share>, Arc<Exchange>)>,
     exchanged: u64,
+    /// Those whose places were given on before they had left them.
+    taken_back: HashSet<u64>,
 }
 
 #[derive(Debug)]
@@ -239,10 +278,12 @@ impl State {
         let waiting = (WAITING / 2 / self.tenants).min(WAITING_RESERVED_PER_TENANT);
         match share {
             Share::Streams => self.public,
-            Share::Reserved(_) => reserved,
+            Share::Reserved(_) => reserved - reserved / 4,
+            Share::Lent(_) => reserved / 4,
             Share::Common => self.public - reserved * self.tenants,
             Share::Account(..) => PER_ACCOUNT,
             Share::Tunnel(_) => PER_TUNNEL,
+            Share::KnownOfTunnel(_) => KNOWN_PER_TUNNEL,
             Share::SiteOfTunnel(..) => usize::MAX,
             Share::Client(_) => PER_CLIENT,
             Share::ClientOfTunnel(..) => PER_CLIENT_AND_TUNNEL,
@@ -316,6 +357,79 @@ impl State {
             .max()?;
         // Nobody else gets the same one.
         self.exchanges.remove(&goes).map(|(_, exchange)| exchange)
+    }
+
+    /// Whose place could be taken back next, to make room for `wanted`: that of
+    /// a stranger who holds what is missing at the same machine or account, or
+    /// one that was only lent.  First whoever is slow, then those of a site
+    /// that has several, then who came last.
+    fn lent(&self, wanted: &Wanted) -> Option<u64> {
+        // Every stream of the relay's has one of `Streams`, whoever's it is.
+        let own = |share: &&Share| matches!(share, Share::Tunnel(_) | Share::Account(..));
+        let own = wanted.all.iter().filter(own);
+        let missing: Vec<_> = own.filter(|share| !self.is_free(share)).collect();
+        let no_pool = !wanted.either.iter().any(|share| self.is_free(share));
+        let of_the_tenant = |share: &Share| matches!(share, Share::Lent(_));
+        let lent = wanted.either.iter().find(|share| of_the_tenant(share));
+        let candidates = self.exchanges.iter().filter_map(|(number, it)| {
+            let (held, exchange) = it;
+            let known = |share: &Share| matches!(share, Share::KnownOfTunnel(_));
+            if held.iter().any(known) {
+                return None;
+            }
+            let gives = missing.iter().filter(|share| held.contains(share)).count();
+            let from_lent = no_pool && lent.is_some_and(|lent| held.contains(lent));
+            if gives == 0 && !from_lent {
+                return None;
+            }
+            let pool = no_pool && wanted.either.iter().any(|share| held.contains(share));
+            let slow = exchange.waits_for_client() == Some(true);
+            let several = Some(self.of_its_site(held)).filter(|theirs| *theirs >= SEVERAL);
+            Some((gives + usize::from(pool), slow, several, *number))
+        });
+        candidates.max().map(|(.., number)| number)
+    }
+
+    /// A place for an app with a ticket, and whose exchanges have to end for
+    /// it.  It has the place at once, and does not wait for them to leave.
+    fn take_back(&mut self, wanted: &Wanted) -> Option<(Vec<Share>, Vec<Arc<Exchange>>)> {
+        let of_known = |share: &&Share| matches!(share, Share::KnownOfTunnel(_));
+        if !wanted
+            .all
+            .iter()
+            .find(of_known)
+            .is_some_and(|it| self.is_free(it))
+        {
+            return None;
+        }
+        let mut gone = Vec::new();
+        let taken = loop {
+            if let Some(shares) = self.take(wanted) {
+                break Some(shares);
+            }
+            // One for each limit at most, and not many for one app.
+            let next = (gone.len() < wanted.all.len()).then(|| self.lent(wanted));
+            let Some(number) = next.flatten() else {
+                break None;
+            };
+            let Some((held, exchange)) = self.exchanges.remove(&number) else {
+                break None;
+            };
+            self.give_back(&held);
+            gone.push((number, held, exchange));
+        };
+        if let Some(shares) = taken {
+            self.taken_back
+                .extend(gone.iter().map(|(number, ..)| number));
+            let gone = gone.into_iter().map(|(.., exchange)| exchange);
+            return Some((shares, gone.collect()));
+        }
+        // It was not enough, so nobody has to go.
+        for (number, held, exchange) in gone {
+            self.add(&held);
+            self.exchanges.insert(number, (held, exchange));
+        }
+        None
     }
 
     fn add(&mut self, shares: &[Share]) {
@@ -427,6 +541,21 @@ impl Held {
         exchange
     }
 
+    /// When somebody else needs this place more.
+    pub(crate) async fn has_to_leave(&self) {
+        match &self.exchange {
+            Some((_, exchange)) => exchange.has_to_leave().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Cancel `carried` too when it has to leave.
+    pub(crate) fn ends(&self, carried: CancellationToken) {
+        if let Some((_, exchange)) = &self.exchange {
+            exchange.ends(carried);
+        }
+    }
+
     /// Hold on until a response's body has ended.
     pub fn until_sent(self, response: Response) -> Response {
         if let Some((_, exchange)) = &self.exchange {
@@ -447,6 +576,9 @@ impl Drop for Held {
         self.counts.change(|state| {
             if let Some((number, _)) = &self.exchange {
                 state.exchanges.remove(number);
+                if state.taken_back.remove(number) {
+                    return;
+                }
             }
             state.give_back(&self.shares);
         });
@@ -482,6 +614,7 @@ impl Shares {
                 waiters: 0,
                 exchanges: HashMap::new(),
                 exchanged: 0,
+                taken_back: HashSet::new(),
             }))),
             known: watch::Sender::new(HashMap::new()),
         }
@@ -501,6 +634,18 @@ impl Shares {
         shares.map(|shares| Held::new(&self.counts, shares))
     }
 
+    fn take_back(&self, wanted: &Wanted) -> Option<Held> {
+        let mut taken = None;
+        self.counts
+            .0
+            .send_modify(|state| taken = state.take_back(wanted));
+        let (shares, gone) = taken?;
+        for exchange in gone {
+            exchange.end(Why::TakenBack);
+        }
+        Some(Held::new(&self.counts, shares))
+    }
+
     /// One request of a client to a host, WebSockets included.
     pub fn stream(
         &self,
@@ -518,13 +663,15 @@ impl Shares {
         self.take(&request.place())
     }
 
-    /// As [`Self::stream`], after a wait for a place if there is none.
+    /// As [`Self::stream`], after a wait for a place if there is none.  An app
+    /// that the machine knows does not wait for strangers.
     pub async fn stream_soon(
         &self,
         client: IpAddr,
         tenant: Uuid,
         account: &str,
         tunnel: Uuid,
+        known: bool,
     ) -> Option<Held> {
         let request = Request {
             client,
@@ -532,6 +679,9 @@ impl Shares {
             account,
             tunnel,
         };
+        if known && let Some(place) = self.take_back(&request.known_place()) {
+            return Some(place);
+        }
         // Named before the steps that everyone else has to wait for.
         let wanted = request.place();
         if let Some(place) = self.take(&wanted) {
@@ -579,7 +729,7 @@ impl Shares {
         }
         let _line = line?;
         if let Some(exchange) = leaves {
-            exchange.end();
+            exchange.end(Why::Stalled);
         }
         tokio::time::timeout(WAIT, granted).await.ok()?.ok()
     }
@@ -688,11 +838,19 @@ mod tests {
         let client = ip("203.0.113.9");
         let soon = |shares: &Arc<Shares>| {
             let shares = shares.clone();
-            tokio::spawn(async move { shares.stream_soon(client, tenant, "ann", tunnel).await })
+            tokio::spawn(async move {
+                shares
+                    .stream_soon(client, tenant, "ann", tunnel, false)
+                    .await
+            })
         };
         let mut held = Vec::new();
         for _ in 0..PER_CLIENT_AND_TUNNEL {
-            held.push(shares.stream_soon(client, tenant, "ann", tunnel).await);
+            held.push(
+                shares
+                    .stream_soon(client, tenant, "ann", tunnel, false)
+                    .await,
+            );
         }
         assert!(held.iter().all(Option::is_some));
         let started = Instant::now();
@@ -770,7 +928,7 @@ mod tests {
             .map(|number| waits(&shares, network(1_000 + number), tenant, "ann", tunnel).unwrap())
             .collect();
         let new = ["198.51.100.7", "2001:db8:2::1"];
-        let new = new.map(|client| shares.stream_soon(ip(client), tenant, "ann", tunnel));
+        let new = new.map(|client| shares.stream_soon(ip(client), tenant, "ann", tunnel, false));
         let new = futures_util::future::join_all(new).await;
         assert!(new.iter().all(Option::is_some));
         assert_eq!(going.iter().filter(|it| it.is_finished()).count(), 2);
@@ -782,6 +940,98 @@ mod tests {
         drop(new);
         let state = shares.counts.0.borrow();
         assert!(state.taken.is_empty() && state.exchanges.is_empty());
+    }
+
+    /// A crowd from many addresses has all of a machine's places, and what a
+    /// ticket is good for: the first 16, at once, each from a stranger.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_with_a_ticket_takes_a_lent_place_back() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let (tenant, tunnel) = (Uuid::new_v4(), Uuid::new_v4());
+        let client = |n: usize| ip(&format!("198.51.100.{n}"));
+        let mut crowd = Vec::new();
+        for n in 0..PER_TUNNEL {
+            let mut held = shares.stream(client(n), tenant, "ann", tunnel).unwrap();
+            let exchange = held.exchange(&mut http::Request::new(Body::empty()));
+            crowd.push((held, exchange));
+        }
+        let ended = |crowd: &[(Held, Arc<Exchange>)]| {
+            let ended = crowd.iter().filter(|(_, it)| it.told().is_some());
+            ended.count()
+        };
+        let app = |known| shares.stream_soon(ip("203.0.113.1"), tenant, "ann", tunnel, known);
+        assert!(app(false).await.is_none());
+        let mut apps = Vec::new();
+        for n in 1..=KNOWN_PER_TUNNEL {
+            let started = Instant::now();
+            let mut held = app(true).await.expect("a place");
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            held.exchange(&mut http::Request::new(Body::empty()));
+            apps.push(held);
+            assert_eq!(ended(&crowd), n);
+        }
+        // Not one more, and no app for another.
+        assert!(app(true).await.is_none());
+        assert_eq!(ended(&crowd), KNOWN_PER_TUNNEL);
+        // Those that came last had to go.
+        assert!(crowd[0].1.told().is_none() && crowd[PER_TUNNEL - 1].1.told().is_some());
+        // They leave late, and give nothing back twice.
+        crowd.retain(|(_, exchange)| exchange.told().is_none());
+        assert!(app(false).await.is_none());
+        drop(apps.pop());
+        assert!(app(false).await.is_some());
+        drop((crowd, apps));
+        let state = shares.counts.0.borrow();
+        assert!(state.taken.is_empty() && state.taken_back.is_empty());
+        assert!(state.exchanges.is_empty());
+    }
+
+    /// Strangers at an account's other machines, and at a tenant's others,
+    /// leave room too.  Nobody loses a place to an app of another account, but
+    /// for the few that were only lent.
+    #[tokio::test(start_paused = true)]
+    async fn a_ticket_is_worth_a_place_when_the_rest_is_full_too() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let (tenant, tunnel) = (Uuid::new_v4(), Uuid::new_v4());
+        let open = |n: usize, account: &str, tunnel| {
+            let client = IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+            let mut held = shares.stream(client, tenant, account, tunnel)?;
+            let exchange = held.exchange(&mut http::Request::new(Body::empty()));
+            Some((held, exchange))
+        };
+        let machines = [tunnel, Uuid::new_v4(), Uuid::new_v4()];
+        let fill = |account: &str| -> Vec<_> {
+            let places = 0..PER_TUNNEL * machines.len();
+            places
+                .filter_map(|n| open(n, account, machines[n % machines.len()]))
+                .collect()
+        };
+        let app =
+            |account| shares.stream_soon(ip("203.0.113.1"), tenant, account, Uuid::new_v4(), true);
+        // The account has as many as it may, and room in the pool.
+        let of_ann = fill("ann");
+        assert_eq!(of_ann.len(), PER_ACCOUNT);
+        let ended = |all: &[(Held, Arc<Exchange>)]| {
+            let ended = all.iter().filter(|(_, it)| it.told().is_some());
+            ended.count()
+        };
+        let own = app("ann").await.expect("a place");
+        assert_eq!(ended(&of_ann), 1);
+        // Now nothing is left for anyone.
+        let mut others = Vec::new();
+        for n in 0..public(&shares) {
+            others.extend(open(n, &format!("account {n}"), Uuid::new_v4()));
+        }
+        let lent = shares.counts.0.borrow().limit(&Share::Lent(tenant));
+        let mut apps = Vec::new();
+        for n in 0..lent {
+            apps.push(app("bob").await.unwrap_or_else(|| panic!("number {n}")));
+        }
+        assert!(app("bob").await.is_none());
+        assert_eq!(ended(&of_ann) + ended(&others), 1 + lent);
+        drop((of_ann, own, others, apps));
+        let state = shares.counts.0.borrow();
+        assert!(state.taken.is_empty() && state.taken_back.is_empty());
     }
 
     /// Few uploads that move are nobody's to end, and nor is a request that
@@ -802,7 +1052,7 @@ mod tests {
             held.exchange(&mut http::Request::new(Body::empty()));
             waiting.push(held);
         }
-        let new = || shares.stream_soon(ip("198.51.100.7"), tenant, "ann", tunnel);
+        let new = || shares.stream_soon(ip("198.51.100.7"), tenant, "ann", tunnel, false);
         assert!(new().await.is_none());
         // Until one of them has stood still for too long.
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -825,7 +1075,7 @@ mod tests {
         account: &'a str,
         tunnel: Uuid,
     ) -> Option<impl Future<Output = Option<Held>> + 'a> {
-        let mut soon = Box::pin(shares.stream_soon(client, tenant, account, tunnel));
+        let mut soon = Box::pin(shares.stream_soon(client, tenant, account, tunnel, false));
         let line = shares.counts.0.borrow().line.len();
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         if let std::task::Poll::Ready(place) = soon.as_mut().poll(&mut context) {

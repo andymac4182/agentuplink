@@ -10,7 +10,7 @@ use std::{
     fmt,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -29,7 +29,7 @@ use sync_wrapper::SyncWrapper;
 use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use crate::{edge, share::Held};
+use crate::{edge, share::Held, tunnels::TunnelError};
 
 /// A client is slow that did nothing for this long, or less than [`SLOW`] in
 /// all that it was waited for in such a while.
@@ -100,6 +100,15 @@ impl Turn {
     }
 }
 
+/// Why an exchange ends before its time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Why {
+    /// Its client keeps the service waiting.
+    Stalled,
+    /// Its place was only lent, and an app that the machine knows has come.
+    TakenBack,
+}
+
 /// An answer on its way, with the place it is sent in.
 struct Answer {
     body: Body,
@@ -111,6 +120,9 @@ pub(crate) struct Exchange {
     upload: Turn,
     answer: Turn,
     leave: CancellationToken,
+    why: OnceLock<Why>,
+    /// Of a WebSocket that somebody else carries.
+    carried: OnceLock<CancellationToken>,
     /// Here, so that it can end while the client reads nothing: its connection
     /// asks for no more of it then.
     sent: watch::Sender<Option<SyncWrapper<Answer>>>,
@@ -133,6 +145,8 @@ impl Exchange {
             upload: Turn::default(),
             answer: Turn::default(),
             leave: CancellationToken::new(),
+            why: OnceLock::new(),
+            carried: OnceLock::new(),
             sent: watch::Sender::new(None),
         }
     }
@@ -154,15 +168,37 @@ impl Exchange {
     }
 
     /// End it, for somebody else to have its place.
-    pub(crate) fn end(&self) {
+    pub(crate) fn end(&self, why: Why) {
+        match why {
+            Why::Stalled => edge::count_stalled(),
+            Why::TakenBack => edge::count_taken_back(),
+        }
+        let _ = self.why.set(why);
         self.leave.cancel();
-        edge::count_stalled();
+        if let Some(carried) = self.carried.get() {
+            carried.cancel();
+        }
         drop(self.sent.send_replace(None));
+    }
+
+    pub(crate) fn has_to_leave(&self) -> WaitForCancellationFutureOwned {
+        self.leave.clone().cancelled_owned()
+    }
+
+    /// Cancel `carried` too when it ends early.
+    pub(crate) fn ends(&self, carried: CancellationToken) {
+        let carried = self.carried.get_or_init(|| carried);
+        if self.leave.is_cancelled() {
+            carried.cancel();
+        }
     }
 
     /// What its client hears, if it had to leave before there was an answer.
     pub(crate) fn told(&self) -> Option<Response> {
-        self.leave.is_cancelled().then(|| {
+        self.why.get().map(|why| {
+            if *why == Why::TakenBack {
+                return edge::unavailable(TunnelError::Busy);
+            }
             let mut response = (
                 StatusCode::REQUEST_TIMEOUT,
                 [
@@ -189,7 +225,7 @@ pub(crate) struct Upload {
 
 impl Upload {
     pub(crate) fn new(body: Body, exchange: Arc<Exchange>) -> Self {
-        let leave = Box::pin(exchange.leave.clone().cancelled_owned());
+        let leave = Box::pin(exchange.has_to_leave());
         Self {
             body,
             exchange,
@@ -241,6 +277,7 @@ impl Drop for Upload {
 /// What a client reads.  The answer itself is in its [`Exchange`].
 pub(crate) struct Sent {
     exchange: Arc<Exchange>,
+    leave: Pin<Box<WaitForCancellationFutureOwned>>,
     ended: bool,
 }
 
@@ -249,7 +286,11 @@ impl Sent {
         let ended = body.is_end_stream();
         let answer = Answer { body, _held: held };
         exchange.sent.send_replace(Some(SyncWrapper::new(answer)));
-        Self { exchange, ended }
+        Self {
+            leave: Box::pin(exchange.has_to_leave()),
+            exchange,
+            ended,
+        }
     }
 }
 
@@ -262,6 +303,8 @@ impl HttpBody for Sent {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         self.exchange.answer.is_services(self.exchange.now());
+        // Only to be woken: what is left of it is gone then.
+        let _ = self.leave.as_mut().poll(context);
         let mut ended = true;
         let mut frame = Poll::Ready(Some(Err(ENDED.into())));
         self.exchange.sent.send_if_modified(|sent| {

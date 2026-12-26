@@ -27,6 +27,7 @@ use rustls::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tunnel_connector::TICKET_HEADER;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -170,6 +171,16 @@ impl Connection {
         }
     }
 
+    /// To show the relay when it has no place left for this app, each of them
+    /// once ([`connect_websocket`]).  None before the first answer.
+    #[must_use]
+    pub fn tickets(&self) -> &[String] {
+        match self.answered.get() {
+            Some(Answer::Welcome { tickets, .. }) => tickets,
+            _ => &[],
+        }
+    }
+
     /// Send a request once there is room for it.  Its body is packed if the
     /// machine has said that it can unpack it and that is worth it, and the
     /// answer is as the service gave it.
@@ -180,7 +191,10 @@ impl Connection {
         &mut self,
         request: Request<Body>,
     ) -> io::Result<Response<BoxBody<Bytes, io::Error>>> {
-        let unpacks = matches!(self.answered.get(), Some(Answer::Welcome { zstd: true }));
+        let unpacks = matches!(
+            self.answered.get(),
+            Some(Answer::Welcome { zstd: true, .. })
+        );
         let (mut head, mut body) = request.into_parts();
         if unpacks
             && head.method != http::Method::CONNECT
@@ -234,6 +248,10 @@ pub async fn connect<S: Io + 'static>(
 /// round trip, and so does what the machine knows this app by, which keeps a
 /// crowd of strangers from pushing it out.
 ///
+/// `ticket` is for a second try after [`no_place_left`], and tells the relay
+/// that some app comes which the machine knows.  An app without any has that
+/// of its [`Invite`].
+///
 /// # Errors
 /// As [`connect`], or a relay that opens no WebSocket.
 pub async fn connect_websocket<S: Io + 'static>(
@@ -242,10 +260,15 @@ pub async fn connect_websocket<S: Io + 'static>(
     machine: Fingerprint,
     key: &AppKey,
     invite: Option<(&Invite, &str)>,
+    ticket: Option<&str>,
 ) -> io::Result<Connection> {
     let mut request = format!("wss://{hostname}{PATH}")
         .into_client_request()
         .map_err(io::Error::other)?;
+    if let Some(ticket) = ticket {
+        let ticket = ticket.parse().map_err(io::Error::other)?;
+        request.headers_mut().insert(TICKET_HEADER, ticket);
+    }
     let known_by = invite.map_or_else(
         || key.id(),
         |(invite, _)| Fingerprint::of(invite.secret().as_bytes()),
@@ -281,6 +304,22 @@ pub async fn connect_websocket<S: Io + 'static>(
     let connecting = connect(near, machine, key, invite, None);
     let (connection, ()) = tokio::try_join!(connecting, carried)?;
     Ok(connection)
+}
+
+/// Whether the relay had no place for this connection, which a ticket helps
+/// against.
+#[must_use]
+pub fn no_place_left(error: &io::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error;
+    let error = error.get_ref().and_then(|error| error.downcast_ref());
+    let Some(Error::Http(answer)) = error else {
+        return false;
+    };
+    let headers = answer.headers();
+    let busy = |name| headers.get(name).is_some_and(|code| code == "busy");
+    ["agent-uplink-error", "x-t3-relay-error"]
+        .into_iter()
+        .any(busy)
 }
 
 pub(crate) async fn connect_with<S: Io + 'static>(
@@ -379,11 +418,12 @@ impl<S: Io> Welcomed<S> {
             if answer.len() == wanted && wanted > 2 {
                 let said: Answer = serde_json::from_slice(&answer[2..])?;
                 self.answer = None;
-                let _ = self.answered.set(said);
-                return Poll::Ready(match said {
+                let let_in = match &said {
                     Answer::Welcome { .. } => Ok(()),
                     Answer::Refused { .. } => Err(io::ErrorKind::PermissionDenied.into()),
-                });
+                };
+                let _ = self.answered.set(said);
+                return Poll::Ready(let_in);
             }
             let mut rest = vec![0; wanted - answer.len()];
             let mut buffer = ReadBuf::new(&mut rest);

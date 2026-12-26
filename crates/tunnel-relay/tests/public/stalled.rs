@@ -12,7 +12,8 @@ use std::{
 use axum::{
     Router,
     body::Body,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, WebSocketUpgrade, ws::Message},
+    response::Response,
     routing::{get, post},
 };
 use bytes::Bytes;
@@ -23,6 +24,8 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
 };
 use tokio_rustls::client::TlsStream;
+use tunnel_connector::LoopbackOrigin;
+use tunnel_exit_node::connector::Sealing;
 
 use crate::{
     addresses,
@@ -30,10 +33,19 @@ use crate::{
 };
 
 /// What the relay carries to one machine at once.
-const PLACES: usize = 48;
+pub(crate) const PLACES: usize = 48;
 const BIG: usize = 64 << 20;
 
-type Client = TlsStream<TcpStream>;
+pub(crate) type Client = TlsStream<TcpStream>;
+
+/// Says something now and then, and hears nothing.
+async fn socket(upgrade: WebSocketUpgrade) -> Response {
+    upgrade.on_upgrade(|mut socket| async move {
+        while socket.send(Message::text("on\n")).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+}
 
 /// How many uploads the service got whole.
 type Whole = Arc<AtomicUsize>;
@@ -66,17 +78,24 @@ fn service(whole: Whole) -> Router {
         .route("/big", get(big))
         .route("/events", get(events))
         .route("/later", get(later))
+        .route("/socket", get(socket))
         .layer(DefaultBodyLimit::disable())
 }
 
-struct Scene {
-    deployment: Deployment,
-    running: Connector,
+pub(crate) struct Scene {
+    pub(crate) deployment: Deployment,
+    pub(crate) running: Connector,
     whole: Whole,
 }
 
 impl Scene {
     async fn set() -> Self {
+        Self::with(false).await
+    }
+
+    /// Whether the machine takes sealed connections too.  Its files are those
+    /// of `machine` in the deployment's directory.
+    pub(crate) async fn with(sealed: bool) -> Self {
         let deployment = Deployment::direct("").await;
         addresses::add_home(&deployment).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -89,7 +108,16 @@ impl Scene {
         let (token, _) = addresses::join(&home, &host, ("app", "service", None), ("ann", "yes"))
             .await
             .expect("an address");
-        let running = deployment.connect_host(&token);
+        let origin = LoopbackOrigin::new("127.0.0.1", port).expect("an origin");
+        let sealing = Sealing {
+            origin,
+            only: false,
+        };
+        let running = if sealed {
+            deployment.connect_sealed(&token, "machine", Some(sealing))
+        } else {
+            deployment.connect_host(&token)
+        };
         running.ready().await;
         host.stop();
         Self {
@@ -100,7 +128,7 @@ impl Scene {
     }
 
     /// Ask from an address of its own, and read nothing.
-    async fn asks(&self, from: [u8; 4], request: &str) -> Client {
+    pub(crate) async fn asks(&self, from: [u8; 4], request: &str) -> Client {
         let socket = TcpSocket::new_v4().expect("socket");
         // Little room, so that what is not read holds up the relay.
         socket.set_recv_buffer_size(1 << 14).expect("buffer");
@@ -128,7 +156,7 @@ impl Scene {
         clients
     }
 
-    async fn newcomer(&self) -> StatusCode {
+    pub(crate) async fn newcomer(&self) -> StatusCode {
         let home = self.deployment.tenant("home");
         home.at("app", Request::get("/")).await.status
     }
@@ -243,7 +271,7 @@ async fn a_busy_machine_cuts_nobody_off() {
 }
 
 /// Read up to `words`.
-async fn until(client: &mut Client, words: &str) {
+pub(crate) async fn until(client: &mut Client, words: &str) {
     let mut text = Vec::new();
     let mut chunk = [0; 4096];
     let reading = async {

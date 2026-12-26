@@ -274,7 +274,7 @@ impl Connector {
         let through = connection.proxy_address().map_err(failed)?;
         let joined = tokio::select! {
             () = stop.cancelled() => return Ok(()),
-            joined = join::join(&self.token, &self.key.request, self.tls.clone(), through) => joined,
+            joined = join::join(&self.token, &self.key.request, self.tls.clone(), through.clone()) => joined,
         };
         let configuration = joined.map_err(|error| match error {
             JoinError::Rejected(code) => Ended::Rejected(code),
@@ -321,6 +321,8 @@ impl Connector {
             origin: origin.url(),
         });
 
+        let telling = self.tell_door_key(shared, through);
+        let mut telling = std::pin::pin!(telling);
         let mut readiness = connection.readiness();
         loop {
             if let Readiness::Closed { reason } = &*readiness.borrow_and_update() {
@@ -336,6 +338,26 @@ impl Connector {
                     return Ok(());
                 }
                 changed = readiness.changed() => if changed.is_err() { return Ok(()) },
+                () = &mut telling => {}
+            }
+        }
+    }
+
+    /// Keep the relay told what this machine makes its apps' tickets with, for
+    /// as long as it is polled.  Without that apps come in as ever, but for
+    /// when strangers have all places.
+    async fn tell_door_key(&self, shared: &Shared, through: Option<(String, u16)>) {
+        let Some(sealed) = &shared.sealed else {
+            return std::future::pending().await;
+        };
+        let mut told = None;
+        loop {
+            let key = sealed.door_key_to_tell(told.as_ref()).await;
+            let telling =
+                join::tell_door_key(&self.token, key.clone(), self.tls.clone(), through.clone());
+            match telling.await {
+                Ok(()) => told = Some((key, Instant::now())),
+                Err(_) => tokio::time::sleep(sealed::TRY_AGAIN).await,
             }
         }
     }

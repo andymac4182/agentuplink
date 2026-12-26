@@ -17,6 +17,7 @@ use std::{
 };
 
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData};
+use tunnel_connector::DoorKey;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -193,6 +194,31 @@ impl Store {
             .map(|key| Fingerprint::of(&key.subject_public_key_info())))
     }
 
+    /// What this machine makes tickets with, made when there is none.
+    ///
+    /// # Errors
+    /// Files that cannot be used.
+    pub fn door(&self) -> Result<DoorKey> {
+        let path = self.door_at();
+        let read = || {
+            let Some(text) = found(read_private(&path))? else {
+                return Ok(None);
+            };
+            let key = DoorKey::decode(&text);
+            key.map(Some).ok_or_else(|| Error::other("not a door key"))
+        };
+        if let Some(key) = read()? {
+            return Ok(key);
+        }
+        self.write(&path, DoorKey::generate()?.encode().as_bytes(), false)?;
+        // As for the machine's key.
+        read()?.ok_or_else(|| Error::other("the door key is gone"))
+    }
+
+    fn door_at(&self) -> PathBuf {
+        self.0.join("door.key")
+    }
+
     pub(crate) fn set_hostname(&self, hostname: &str) -> Result<()> {
         self.write(&self.0.join("hostname"), hostname.as_bytes(), true)
     }
@@ -208,7 +234,7 @@ impl Store {
             return Ok(None);
         };
         self.forget_old_invites();
-        let invite = Invite::new(hostname, machine).map_err(Error::other)?;
+        let invite = Invite::new(hostname, machine, &self.door()?).map_err(Error::other)?;
         let waiting = Waiting {
             until: now() + valid.as_secs(),
         };
@@ -345,6 +371,8 @@ impl Store {
         }
         let removed = found(std::fs::remove_file(self.app(app)))?.is_some();
         found(std::fs::remove_file(self.unannounced_at(app)))?;
+        // Its tickets are nobody's then.  The other apps get new ones.
+        found(std::fs::remove_file(self.door_at()))?;
         Ok(removed)
     }
 }

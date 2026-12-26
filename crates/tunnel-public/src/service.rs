@@ -32,6 +32,7 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
+use tunnel_connector::{TICKET_HEADER, Ticket};
 use tunnel_identity::OnKeyProven;
 use zeroize::Zeroizing;
 
@@ -943,10 +944,16 @@ impl Front {
             request = Request::from_parts(parts, body);
         }
         let device = address.device_id;
+        // Between the app and this relay, and nobody else's to see.
+        let ticket = request.headers_mut().remove(TICKET_HEADER);
+        let known = match ticket.and_then(|ticket| Ticket::read(ticket.as_bytes())) {
+            Some(ticket) => tenant.store.made_by(device, &ticket).await,
+            None => false,
+        };
         let held = self
             .service
             .shares
-            .stream_soon(client.0, tenant.id, &address.account, device)
+            .stream_soon(client.0, tenant.id, &address.account, device, known)
             .await;
         let Some(held) = held else {
             return unavailable(TunnelError::Busy);

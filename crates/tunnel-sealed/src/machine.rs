@@ -15,7 +15,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::tungstenite::handshake;
-use tunnel_connector::LoopbackOrigin;
+use tunnel_connector::{DoorKey, LoopbackOrigin, TICKET_DAYS};
 
 use crate::{
     ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Refusal, Store,
@@ -43,6 +43,9 @@ const ASK_IF_THERE: Duration = Duration::from_secs(60);
 const STREAM_WINDOW: u32 = 8 << 20;
 const CONNECTION_WINDOW: u32 = 16 << 20;
 const STREAMS: u32 = 256;
+/// What an app gets with each connection.  It needs one for each time that it
+/// finds no place at the relay.
+const TICKETS: usize = 8;
 
 /// How an app's TLS begins, from the header of its request.
 fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
@@ -149,6 +152,27 @@ impl Machine {
         tokio::task::spawn_blocking(move || store.set_hostname(&hostname))
             .await
             .map_err(io::Error::other)?
+    }
+
+    /// What this machine makes tickets with, for its relay to know.
+    ///
+    /// # Errors
+    /// Files that cannot be used.
+    pub async fn door(&self) -> io::Result<DoorKey> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.door())
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// None when they cannot be made now: an app can do without.
+    async fn tickets(&self) -> Vec<String> {
+        let Ok(door) = self.door().await else {
+            return Vec::new();
+        };
+        let ticket = |_| door.ticket(TICKET_DAYS).ok();
+        let tickets = (0..TICKETS).filter_map(ticket);
+        tickets.map(|it| URL_SAFE_NO_PAD.encode(it)).collect()
     }
 
     /// Serve one connection that begins with a request for the WebSocket at
@@ -286,7 +310,10 @@ impl Machine {
         let unpacks = hello.zstd;
         let app = self.check(&exported, hello).await;
         let answer = match app {
-            Ok(_) => Answer::Welcome { zstd: true },
+            Ok(_) => Answer::Welcome {
+                zstd: true,
+                tickets: self.tickets().await,
+            },
             Err(why) => Answer::Refused { why },
         };
         timeout(STEP, write_frame(&mut tls, &answer))

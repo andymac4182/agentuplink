@@ -214,7 +214,7 @@ async fn open(
     invite: Option<&Invite>,
 ) -> io::Result<Connection> {
     let invite = invite.map(|invite| (invite, "Test"));
-    app::connect_websocket(io, HOST, machine, key, invite).await
+    app::connect_websocket(io, HOST, machine, key, invite, None).await
 }
 
 /// As an app that says nothing about itself with its request.  To the machine
@@ -422,7 +422,12 @@ async fn a_relay_cannot_let_itself_in() {
     let before = home.requests();
     // It knows the machine's key and address, and has a key of its own.
     let relay = AppKey::generate().unwrap();
-    let made_up = Invite::new(HOST.into(), home.machine.fingerprint()).unwrap();
+    let made_up = Invite::new(
+        HOST.into(),
+        home.machine.fingerprint(),
+        &home.store.door().unwrap(),
+    )
+    .unwrap();
     for (invite, why) in [
         (None, Refusal::NotApproved),
         (Some(&made_up), Refusal::InviteInvalid),

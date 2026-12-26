@@ -133,8 +133,8 @@ because a machine that knew it could make passes for another one.
 
 The relay carries only 48 streams to one machine at once, for everybody. It takes a stranger's back as soon as the
 machine has ended it, even if the stranger ignores that. Someone with enough addresses can still fill those 48
-faster than they are given back, as they can for any address of the relay's. [Places at the relay for apps that a
-machine knows](sealed-crowds.md) is a design against that.
+faster than they are given back, as they can for any address of the relay's. An app that the machine let in before
+gets a place all the same: it shows the relay [a ticket](sealed-crowds.md).
 
 | Limit | Value |
 | --- | --- |

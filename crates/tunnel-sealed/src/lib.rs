@@ -96,13 +96,17 @@ struct Hello {
     zstd: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
 enum Answer {
     Welcome {
         /// The machine can unpack bodies ([`packed`]).
         #[serde(default)]
         zstd: bool,
+        /// For the app to show the relay, each once, when no place is left at
+        /// this machine.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tickets: Vec<String>,
     },
     Refused {
         why: Refusal,

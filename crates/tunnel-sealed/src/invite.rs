@@ -4,6 +4,7 @@ use std::fmt;
 
 use aws_lc_rs::rand;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use tunnel_connector::{DoorKey, TICKET_LEN};
 use zeroize::Zeroizing;
 
 use crate::Fingerprint;
@@ -13,6 +14,10 @@ const SECRET_LEN: usize = 32;
 
 /// A machine's address, the key it must prove, and a secret that lets one app
 /// in once.  As text it is a link or a QR code.
+///
+/// The first half of the secret is a ticket ([`tunnel_connector::Ticket`]),
+/// which the app shows the relay when no place is left.  Only the other half
+/// is never the relay's to know, and there is a whole key's worth in it.
 ///
 /// It is no web address on purpose: a page of the relay's could read one that
 /// a browser opened.
@@ -45,9 +50,16 @@ impl fmt::Debug for Invite {
 }
 
 impl Invite {
-    pub(crate) fn new(hostname: String, machine: Fingerprint) -> Result<Self, InviteError> {
+    /// The ticket is good for today and tomorrow.
+    pub(crate) fn new(
+        hostname: String,
+        machine: Fingerprint,
+        door: &DoorKey,
+    ) -> Result<Self, InviteError> {
         let mut secret = Zeroizing::new([0; SECRET_LEN]);
         rand::fill(&mut *secret).map_err(|_| InviteError)?;
+        let ticket = door.ticket(1).map_err(|_| InviteError)?;
+        secret[..TICKET_LEN].copy_from_slice(&ticket);
         Ok(Self {
             hostname,
             machine,
@@ -57,6 +69,12 @@ impl Invite {
 
     pub(crate) fn secret(&self) -> String {
         URL_SAFE_NO_PAD.encode(*self.secret)
+    }
+
+    /// For [`crate::app::connect_websocket`].
+    #[must_use]
+    pub fn ticket(&self) -> String {
+        URL_SAFE_NO_PAD.encode(&self.secret[..TICKET_LEN])
     }
 
     #[must_use]
@@ -90,7 +108,12 @@ mod tests {
 
     #[test]
     fn an_invite_round_trips_and_hides_its_secret() {
-        let invite = Invite::new("app--home.example.test".into(), Fingerprint::of(b"k")).unwrap();
+        let invite = Invite::new(
+            "app--home.example.test".into(),
+            Fingerprint::of(b"k"),
+            &DoorKey::generate().unwrap(),
+        )
+        .unwrap();
         let text = invite.encode();
         assert_eq!(Invite::decode(&text).unwrap(), invite);
         assert!(!format!("{invite:?}").contains(&invite.secret()));
