@@ -1177,7 +1177,7 @@ fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
         error,
         PeerRuntimeError::Transport(
             PeerTransportError::Timeout | PeerTransportError::Quic(_) | PeerTransportError::H3(_)
-        )
+        ) | PeerRuntimeError::NotReached(_)
     )
 }
 
@@ -2211,20 +2211,20 @@ impl PeerRuntime {
                 // that would clear it again needs the same missing evidence.
                 // Every other transport error did reach, or fail to reach,
                 // the peer, and still marks the route.
-                if let Some(readiness) = &self.readiness
-                    && !matches!(error, PeerTransportError::PinsUnavailable)
-                {
-                    let error = error.into();
-                    self.withdraw_route(readiness, &readiness_target, &error)
-                        .await;
-                    return Err(error);
-                }
-                return Err(match error {
+                let says_nothing = matches!(error, PeerTransportError::PinsUnavailable);
+                let error = match error {
                     PeerTransportError::Timeout
                     | PeerTransportError::Quic(_)
                     | PeerTransportError::H3(_) => PeerRuntimeError::NotReached(error),
                     error => error.into(),
-                });
+                };
+                if let Some(readiness) = &self.readiness
+                    && !says_nothing
+                {
+                    self.withdraw_route(readiness, &readiness_target, &error)
+                        .await;
+                }
+                return Err(error);
             }
         };
         let identity = connection.peer_identity();
