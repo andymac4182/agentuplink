@@ -78,18 +78,20 @@ fn unmark_error(headers: &mut HeaderMap) {
 }
 
 /// What the edge did other than pass on the service's answer, by fixed names.
-/// All but the last are also what [`mark_error`] says.
-const OUTCOMES: [&str; 6] = [
+/// All but the last two are also what [`mark_error`] says.
+const OUTCOMES: [&str; 7] = [
     "device_offline",
     "service_unreachable",
     "device_timeout",
     "busy",
     STALLED,
     "sent_again",
+    "place_taken_back",
 ];
 /// A client that kept the service waiting lost its place to somebody else.
 pub const STALLED: &str = "client_stalled";
 const SENT_AGAIN: usize = 5;
+const TAKEN_BACK: usize = 6;
 static COUNTS: [AtomicU64; OUTCOMES.len()] = [const { AtomicU64::new(0) }; OUTCOMES.len()];
 
 fn count(outcome: usize) {
@@ -98,6 +100,11 @@ fn count(outcome: usize) {
 
 pub fn count_stalled() {
     count(4);
+}
+
+/// An app that a machine knows came when there was no place left.
+pub fn count_taken_back() {
+    count(TAKEN_BACK);
 }
 
 /// How often each came about in this process, by a fixed label.
@@ -143,7 +150,10 @@ impl Edge {
         request: Request<Body>,
     ) -> Result<Response, TunnelError> {
         match self.tunnels.http_proxy(tunnel_id).await {
-            Some(target) => self.send_to_proxy(target, request, None).await,
+            Some(target) => {
+                let ended = self.streams.clone();
+                self.send_to_proxy(target, request, (ended, None)).await
+            }
             None => self.send_on_stream(tunnel_id, request).await,
         }
     }
@@ -153,7 +163,7 @@ impl Edge {
         &self,
         target: HttpProxyTarget,
         mut request: Request<Body>,
-        held: Option<Arc<dyn Any + Send + Sync>>,
+        (ended, held): (CancellationToken, Option<Arc<dyn Any + Send + Sync>>),
     ) -> Result<Response, TunnelError> {
         // Any scheme and authority of the client's are not the service's.
         let path = request.uri().path_and_query().cloned();
@@ -166,7 +176,6 @@ impl Edge {
         if let Some(length) = length {
             headers.insert(header::CONTENT_LENGTH, length.into());
         }
-        let ended = self.streams.clone();
         let answer = self.tunnels.proxy(target, request, ended, held).await?;
         if answer.headers().contains_key(PASSED_ERROR) {
             return Err(TunnelError::OriginUnreachable);
@@ -243,13 +252,22 @@ impl Edge {
         mut held: Held,
     ) -> Response {
         let exchange = held.exchange(&mut request);
-        let answer = self
-            .forward_held(tunnel_id, public_host, request, client, trace_id, held)
-            .await;
-        match exchange.told() {
-            // Its request never ended, so nothing the service said is about it.
-            Some(told) if answer.headers().contains_key(ERROR[0]) => told,
-            _ => answer,
+        let answer = tokio::select! {
+            biased;
+            () = exchange.has_to_leave() => None,
+            answer = self
+                .forward_held(tunnel_id, public_host, request, client, trace_id, held) =>
+            {
+                Some(answer)
+            }
+        };
+        match answer {
+            Some(answer) if !answer.headers().contains_key(ERROR[0]) => answer,
+            // One that had to leave did not get to the service whole.
+            answer => exchange
+                .told()
+                .or(answer)
+                .unwrap_or_else(|| unavailable(TunnelError::Busy)),
         }
     }
 
@@ -327,7 +345,8 @@ impl Edge {
                 target.websockets && request.headers().contains_key(header::SEC_WEBSOCKET_KEY)
             });
         let Some(protocol) = websocket else {
-            return match self.send_to_proxy(target, request, None).await {
+            let ended = self.streams.clone();
+            return match self.send_to_proxy(target, request, (ended, None)).await {
                 Ok(mut response) => {
                     unmark_error(response.headers_mut());
                     held.until_sent(response)
@@ -338,8 +357,10 @@ impl Edge {
         let headers = request.headers_mut();
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(header::UPGRADE, protocol);
+        let ended = self.streams.child_token();
+        held.ends(ended.clone());
         match self
-            .send_to_proxy(target, request, Some(Arc::new(held)))
+            .send_to_proxy(target, request, (ended, Some(Arc::new(held))))
             .await
         {
             Ok(mut response) => {
@@ -372,6 +393,7 @@ async fn carry(
         };
         let (mut up, mut down) = (std::pin::pin!(up), std::pin::pin!(down));
         let ended = tokio::select! {
+            () = held.has_to_leave() => return,
             ended = &mut down => ended,
             ended = &mut up => match ended {
                 Ok(()) => down.await,
