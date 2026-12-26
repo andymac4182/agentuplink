@@ -510,6 +510,7 @@ async fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::udp::tests::{Breaking, End, breaking};
 
     #[test]
     fn one_sender_leaves_places_to_others() {
@@ -532,5 +533,76 @@ mod tests {
             assert!(room.take(sender(n)).is_some());
         }
         assert!(room.senders.len() <= 17, "{}", room.senders.len());
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// A listener that serves, with a connection on it.
+    async fn serving() -> (
+        tokio::task::JoinHandle<Result<(), Error>>,
+        Arc<Breaking>,
+        quinn::Connection,
+    ) {
+        let (endpoint, socket, config) = breaking();
+        let server = Server {
+            local: endpoint.local_addr().unwrap(),
+            endpoint,
+            room: Room::new(8),
+            profile: QuicProfile::from(WindowProfile::Standard).windows,
+        };
+        let address = server.local_addr();
+        let handler: Handler = Arc::new(|_| Box::pin(async {}));
+        let (stop, cancel) = (CancellationToken::new(), CancellationToken::new());
+        let serving = tokio::spawn(server.serve(handler, stop, cancel));
+        let dialler = udp::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let dialled = dialler
+            .connect_with(config, address, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        (serving, socket, dialled)
+    }
+
+    /// A relay whose HTTP/3 has gone quiet must not go on saying that it is
+    /// ready: a listener that returns while nobody stopped it ends the relay.
+    #[tokio::test]
+    async fn the_listener_ends_when_its_socket_fails() {
+        let (serving, socket, _dialled) = serving().await;
+        assert!(!serving.is_finished());
+        socket.end(End::Error);
+        let ended = timeout(LONG, serving).await.expect("it ends").unwrap();
+        assert!(matches!(ended, Err(Error::Closed)), "{ended:?}");
+    }
+
+    /// The reader's thread dies of a panic. That takes the process with it, so
+    /// the relay runs in a process of its own here.
+    #[cfg(unix)]
+    #[test]
+    fn a_panic_of_the_reader_ends_the_process() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const INSIDE: &str = "TUNNEL_MASQUE_TEST_READER_PANIC";
+        if std::env::var_os(INSIDE).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (_serving, socket, _dialled) = serving().await;
+                socket.end(End::Panic);
+                tokio::time::sleep(LONG).await;
+            });
+            // Quiet for all that time: the parent sees an ordinary end.
+            std::process::exit(0);
+        }
+        let name = "server::tests::a_panic_of_the_reader_ends_the_process";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(INSIDE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("the reader dies"), "{said}");
+        assert_eq!(output.status.signal(), Some(6), "{}: {said}", output.status);
     }
 }
