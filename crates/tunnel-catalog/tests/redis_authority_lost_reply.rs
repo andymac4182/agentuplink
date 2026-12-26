@@ -1213,12 +1213,20 @@ async fn a_batch_of_claims_with_lost_replies_is_unknown_to_every_caller() {
     let mut claims = JoinSet::new();
     for device in &devices {
         let (proxied, request) = (proxied.clone(), request(*device, "lost"));
-        claims
-            .spawn(async move { timeout(PROXY_IO_DEADLINE, proxied.claim_owner(&request)).await });
+        claims.spawn(async move {
+            let outcome = timeout(PROXY_IO_DEADLINE, proxied.claim_owner(&request)).await;
+            (request.device_id, outcome)
+        });
     }
+    // A claim that still waited for its turn was never sent, and says so.
+    let mut unsent = Vec::new();
     while let Some(outcome) = claims.join_next().await {
-        assert_typed_unknown(outcome.unwrap(), "owner claim");
+        match outcome.unwrap() {
+            (device, Ok(Err(CatalogError::Database(_)))) => unsent.push(device),
+            (_, outcome) => assert_typed_unknown(outcome, "owner claim"),
+        }
     }
+    assert!(unsent.len() < devices.len() - RUN);
     control.wait_selected_mutation().await;
     drop(proxied);
     proxy.shutdown().await;
@@ -1231,6 +1239,7 @@ async fn a_batch_of_claims_with_lost_replies_is_unknown_to_every_caller() {
             .await
             .unwrap();
         if let Some(owner) = owner {
+            assert!(!unsent.contains(device), "it was called unsent");
             assert_eq!(owner.token.session_id, format!("lost-{device}"));
             assert_eq!(owner.token.epoch, if *device == first { 2 } else { 1 });
             assert!(catalog.release_owner(&owner.token).await.unwrap());
