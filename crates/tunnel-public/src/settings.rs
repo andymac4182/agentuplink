@@ -66,6 +66,11 @@ pub struct TenantSettings {
     /// before, gets a byte stream for each connection as without the table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_proxy: Option<proxy::Options>,
+    /// Whether the bodies of those services may be compressed between the
+    /// relay and the device.  Only if this is true, unlike for the services
+    /// that the relay's operator adds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_body_zstd: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -290,6 +295,9 @@ impl TenantSettings {
                 return Err("[managed_devices] does nothing without an [adapter], whose apps prove which device they are on".into());
             }
         }
+        if self.http_body_zstd.is_some() && self.http_proxy.is_none() {
+            return Err("http_body_zstd does nothing without [http_proxy]: a byte stream is never compressed".into());
+        }
         if let Some(options) = &self.http_proxy {
             let checked = options.validate();
             checked.map_err(|error| format!("http_proxy: {error}"))?;
@@ -493,6 +501,17 @@ email_domains = ["@corp.example"]
         // An older relay can read what a tenant without the table is.
         let without = serde_json::to_value(read("").unwrap()).unwrap();
         assert!(without.get("http_proxy").is_none());
+        assert!(without.get("http_body_zstd").is_none());
+        for on in [true, false] {
+            let with = |table: &str| {
+                TenantSettings::parse(&format!(
+                    "label = \"home\"\nname = \"Home\"\nhttp_body_zstd = {on}\n[passkeys]\n{table}"
+                ))
+            };
+            let settings = with("[http_proxy]\npass_through = true\n").unwrap();
+            assert_eq!(settings.http_body_zstd, Some(on));
+            assert!(with("").is_err(), "a byte stream is never compressed");
+        }
         for wrong in [
             "[http_proxy]\n",
             "[http_proxy]\nwebsockets = true\n",

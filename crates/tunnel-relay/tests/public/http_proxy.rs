@@ -278,3 +278,79 @@ async fn devices_move_to_the_proxy_and_back_without_joining_anew() {
     host.stop();
     deployment.stop().await;
 }
+
+/// Streams of HTTP proxy services that this deployment's relay opened, by
+/// whether their service allows compressed bodies.  The device here is so near
+/// that a body can stay plain even so.
+async fn proxy_streams(deployment: &Deployment) -> (u64, u64) {
+    let request = Request::get("/metrics").body(Body::empty()).unwrap();
+    let answer = tower::ServiceExt::oneshot(deployment.relay().metrics_router(), request)
+        .await
+        .expect("metrics");
+    let text = axum::body::to_bytes(answer.into_body(), 1 << 22).await;
+    let text = String::from_utf8(text.unwrap().to_vec()).unwrap();
+    let count = |outcome: &str| -> u64 {
+        let name = format!("tunnel_relay_http_body_zstd_streams_total{{outcome=\"{outcome}\"}} ");
+        let line = text.lines().find_map(|line| line.strip_prefix(&name));
+        line.expect("the series").parse().expect("a count")
+    };
+    (count("selected") + count("near_exit"), count("not_allowed"))
+}
+
+/// An upload and a coded answer arrive as they were sent, compressed on the
+/// way only if the tenant's file says so.  A byte stream never is.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn bodies_of_the_proxy_are_compressed_only_if_the_tenant_asks() {
+    let upload = "{\"name\":\"a file\",\"lines\":[\"one\",\"two\"]}\n".repeat(4096);
+    for (first_line, table, compresses) in [
+        ("", HTTP_PROXY, false),
+        ("http_body_zstd = false\n", HTTP_PROXY, false),
+        ("http_body_zstd = true\n", HTTP_PROXY, true),
+        ("", "", false),
+    ] {
+        let deployment = Deployment::empty().await;
+        let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
+        let (native, _) = file.split_once("[adapter]").expect("an adapter");
+        let file = format!("{first_line}{native}\n{table}");
+        deployment.add_file("home", &file).await;
+        let home = deployment.tenant("home");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mut host = Host::start(&home.relay_url).await;
+        host.port = listener.local_addr().expect("address").port();
+        let (sender, mut seen) = mpsc::unbounded_channel();
+        let app = Router::new().fallback(origin).with_state(sender);
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await });
+        let asked = ("app", "service", None);
+        let (token, _) = addresses::join(&home, &host, asked, ("ann", "yes"))
+            .await
+            .expect("an address");
+        let running = deployment.connect_host(&token);
+        running.ready().await;
+
+        let name = format!("app--home.{DOMAIN}");
+        let request = Request::post("/upload").header("content-type", "application/json");
+        let answer = deployment.send(&name, request, upload.as_str()).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text());
+        assert_eq!(answer.body, GZIPPED, "a coded answer is left alone");
+        assert_eq!(answer.headers["content-encoding"], "gzip");
+        let (_, _, body) = seen.try_recv().expect("a request");
+        assert!(body == upload, "the upload changed");
+        let (allowed, refused) = proxy_streams(&deployment).await;
+        assert_eq!(
+            allowed > 0,
+            compresses,
+            "{first_line:?} {table:?}: {allowed}"
+        );
+        assert_eq!(
+            refused > 0,
+            !compresses,
+            "{first_line:?} {table:?}: {refused}"
+        );
+
+        serving.abort();
+        running.stop().await;
+        host.stop();
+        deployment.stop().await;
+    }
+}

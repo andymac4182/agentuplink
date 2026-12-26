@@ -447,6 +447,12 @@ websockets = true
 # request_body_bytes = 104857600
 ```
 
+Bodies stay plain in the tunnel, unlike those of a service that you add yourself.
+To [compress](http-proxy.md#compress-bodies-inside-the-tunnel) them, put
+`http_body_zstd = true` at the top of the tenant's file, beside `label`. Do not do
+that if the service answers with a secret beside text that an outsider can choose.
+Headers, WebSockets and bodies that have a coding already are always left alone.
+
 A device takes the settings when it connects. One that is connected already, or
 whose program is older, goes on with byte streams, and nobody has to join again.
 After a change of the settings, a device uses byte streams until it reconnects.

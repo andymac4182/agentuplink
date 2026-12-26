@@ -61,6 +61,8 @@ const SERVICE_TYPE: &str = "http-forward";
 const PROFILE_CAPABILITY: &str = "http_forward_profile";
 /// The capability that holds the settings of an `http-proxy-v1` service.
 const PROXY_OPTIONS_CAPABILITY: &str = "proxy_options";
+/// A record without it allows compressed bodies, so a refusal is written out.
+const BODY_ZSTD_CAPABILITY: &str = "http_body_zstd";
 /// In the constraints of the grant for a device's byte streams: the
 /// `http-proxy-v1` service that the device took when it last joined.  Whoever
 /// writes that grant without it, an older relay for one, ends its use.
@@ -190,6 +192,8 @@ pub struct Tunnels {
     token: watch::Sender<Option<(Arc<str>, DateTime<Utc>)>>,
     /// The settings of the devices' services, if they are HTTP proxies.
     http_proxy: Option<proxy::Options>,
+    /// Whether the bodies of the proxy services may be compressed.
+    body_zstd: bool,
     /// Which service each device took, as last read.
     taken: watch::Sender<HashMap<Uuid, (Option<Uuid>, Instant)>>,
 }
@@ -254,12 +258,18 @@ pub async fn revoke(
 }
 
 impl Tunnels {
-    pub fn new(relay: Arc<Relay>, tenant: Uuid, http_proxy: Option<proxy::Options>) -> Self {
+    pub fn new(
+        relay: Arc<Relay>,
+        tenant: Uuid,
+        http_proxy: Option<proxy::Options>,
+        body_zstd: bool,
+    ) -> Self {
         Self {
             relay,
             tenant,
             token: watch::Sender::new(None),
             http_proxy,
+            body_zstd,
             taken: watch::Sender::default(),
         }
     }
@@ -268,7 +278,10 @@ impl Tunnels {
     /// settings.  Its record is never changed: other settings make another.
     fn proxy_service(&self, device_id: Uuid) -> Option<HttpProxyService> {
         let options = self.http_proxy.clone()?;
-        let settings = serde_json::to_string(&options).ok()?;
+        let mut settings = serde_json::to_string(&options).ok()?;
+        if !self.body_zstd {
+            settings.push_str(":plain");
+        }
         Some(HttpProxyService {
             service_id: derived(&format!("public-proxy:{device_id}:{settings}")),
             options,
@@ -390,6 +403,9 @@ impl Tunnels {
         if let Some(service) = &http_proxy {
             let mut capabilities = json!({ PROFILE_CAPABILITY: proxy::PROFILE_ID });
             capabilities[PROXY_OPTIONS_CAPABILITY] = serde_json::to_value(&service.options)?;
+            if !self.body_zstd {
+                capabilities[BODY_ZSTD_CAPABILITY] = json!(false);
+            }
             self.serve(
                 address.device_id,
                 service.service_id,

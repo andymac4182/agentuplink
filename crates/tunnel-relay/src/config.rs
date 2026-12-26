@@ -3565,14 +3565,6 @@ profiles = ["http-proxy-v1"]
         }
     }
 
-    #[cfg(feature = "public")]
-    #[test]
-    fn public_listeners_never_compress_bodies() {
-        let input = format!("http_body_zstd = true\n{}", valid_toml());
-        let config = ServeConfig::parse(&input).unwrap();
-        assert!(!crate::public::edge_limits(&config).http_body_zstd);
-    }
-
     #[test]
     fn body_compression_skips_an_exit_nearer_than_the_operator_says() {
         for (line, millis) in [

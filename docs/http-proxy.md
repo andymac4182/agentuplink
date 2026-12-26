@@ -457,7 +457,7 @@ tunnel-relay set-body-zstd --config /etc/agent-tunnel/relay.toml \
 
 The next request follows it, with no restart. `--state on` turns it back on. A service that several devices share has a record for each of them, so run it once for each. For a new service, put `http_body_zstd = false` in its record.
 
-Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control, files and [public addresses](public-services.md) stay plain, whatever their record says. In a cluster, a call stays plain if the relay it enters or the relay that owns the exit has it off. Restart a relay or an exit after changing its own setting; it applies to new sessions.
+Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control and files stay plain, whatever their record says. So do [public addresses](public-services.md), unless a tenant with [`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy) asks for it. In a cluster, a call stays plain if the relay it enters or the relay that owns the exit has it off. Restart a relay or an exit after changing its own setting; it applies to new sessions.
 
 **When you upgrade a relay from a version where this was off by default:**
 
