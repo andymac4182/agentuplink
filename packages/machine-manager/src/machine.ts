@@ -7,14 +7,15 @@ export type State =
 
 export type Event =
   | 'started' | 'start_failed'
-  | 'pause' | 'paused' | 'stopped'
+  | 'pause' | 'stay' | 'paused' | 'stopped'
   | 'resume' | 'resumed' | 'resume_failed'
   | 'delete' | 'gone';
 
 const NEXT: Record<State, Partial<Record<Event, State>>> = {
   creating: { started: 'running', start_failed: 'failed', stopped: 'paused', delete: 'deleting' },
   running: { pause: 'pausing', stopped: 'paused', delete: 'deleting', gone: 'deleted' },
-  pausing: { paused: 'paused', stopped: 'paused', delete: 'deleting', gone: 'deleted' },
+  // Someone came back to it.
+  pausing: { stay: 'running', paused: 'paused', stopped: 'paused', delete: 'deleting', gone: 'deleted' },
   paused: { resume: 'resuming', delete: 'deleting', gone: 'deleted' },
   resuming: { resumed: 'running', resume_failed: 'paused', delete: 'deleting', gone: 'deleted' },
   // It may turn out to hold work that nobody was told about.
@@ -54,8 +55,6 @@ export interface Say {
   at: number;
   /** That work goes with it, or that nobody can tell. */
   wasTold: boolean;
-  /** Of the paused machine that they were told holds nothing. */
-  generation?: string;
 }
 
 /** Times are milliseconds since 1970. */
@@ -88,6 +87,8 @@ export interface MachineRecord {
   operationId: string;
   endsAt?: number;
   runningSince?: number;
+  /** When its time was last renewed.  What is due next counts from here, not from what people do. */
+  renewedAt?: number;
   /** When the machine last said that an agent works, or someone used it. */
   activeAt: number;
   busy: boolean;
