@@ -983,8 +983,29 @@ pub struct LimitsConfig {
     /// compressed until the relay and the service also turn it on. Set it to
     /// false to keep the decompressor out of use on this exit.
     pub http_body_zstd: bool,
+    /// How far one HTTP transfer's window may grow with its speed and
+    /// distance, in MiB, with a relay that offers the same. 0, the default,
+    /// offers nothing.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub http_flow_window_mib: u64,
+    /// What all transfers together may hold above their first windows, in
+    /// MiB. Memory is used only when a reader stops or a link is long.
+    #[serde(skip_serializing_if = "is_default_flow_credit")]
+    pub http_flow_credit_mib: u64,
     pub grant_timeout_ms: u64,
     pub operation_timeout_ms: u64,
+}
+
+/// The default of [`LimitsConfig::http_flow_credit_mib`]: two transfers can
+/// each fill 10 Gbit/s over 80 ms.
+pub const DEFAULT_HTTP_FLOW_CREDIT_MIB: u64 = 512;
+
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+const fn is_default_flow_credit(value: &u64) -> bool {
+    *value == DEFAULT_HTTP_FLOW_CREDIT_MIB
 }
 
 impl Default for LimitsConfig {
@@ -997,6 +1018,8 @@ impl Default for LimitsConfig {
             http_window_large_pool: false,
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: true,
+            http_flow_window_mib: 0,
+            http_flow_credit_mib: DEFAULT_HTTP_FLOW_CREDIT_MIB,
             grant_timeout_ms: DEFAULT_GRANT_TIMEOUT_MS,
             operation_timeout_ms: 30_000,
         }
@@ -1052,6 +1075,16 @@ impl LimitsConfig {
         if self.http_window_large_pool && self.http_window_kib.is_standard() {
             return Err(RuntimeConfigError::Invalid(
                 "limits.http_window_large_pool requires limits.http_window_kib = 512 or 1024",
+            ));
+        }
+        if self.http_flow_window_mib > tunnel_protocol::flow::MAX_FLOW_MIB {
+            return Err(RuntimeConfigError::Invalid(
+                "limits.http_flow_window_mib must be between 0 and 1024",
+            ));
+        }
+        if !(1..=1_048_576).contains(&self.http_flow_credit_mib) {
+            return Err(RuntimeConfigError::Invalid(
+                "limits.http_flow_credit_mib must be between 1 and 1048576",
             ));
         }
         if self.grant_timeout_ms == 0 || self.grant_timeout_ms > MAX_GRANT_TIMEOUT_MS {

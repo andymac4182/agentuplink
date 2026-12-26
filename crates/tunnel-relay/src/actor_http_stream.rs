@@ -27,9 +27,10 @@
 //!   rotation, and sends a scoped control `CANCEL` when a local
 //!   `RESET(CANCELLED)` has to wait behind that freeze.
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::watch;
 use tunnel_http_bridge::{Execution, PauseController, PauseSignal};
 use tunnel_http_forward::{HttpErrorCode, RecordTracker, TrackerSnapshot};
+use tunnel_protocol::flow::{FlowBudget, FlowCount, FlowHint, FlowLease, ReceiveFlow, SendFlow};
 use tunnel_protocol::{HttpWindow, ResultDetail, reset_reason};
 
 #[path = "actor_http_stream_state.rs"]
@@ -137,7 +138,9 @@ pub(crate) struct HttpStreamState {
     /// Fixed by OPEN. Credit advances by the bytes the reader consumes.
     receive_window: usize,
     /// What the relay's whole pool lends this stream for its wide window.
-    pub(super) wide_credit: Option<OwnedSemaphorePermit>,
+    pub(super) wide_credit: Option<FlowLease>,
+    /// Set when both peers offered windows that grow.
+    pub(super) flow: Option<StreamFlow>,
     buffered: usize,
     buffered_high_water: usize,
     parked_high_water: usize,
@@ -246,13 +249,11 @@ pub(super) enum LegacyBlock {
 /// What this relay may promise all its HTTP streams above the ordinary window
 /// (`http_wide_credit_mib`), one permit for each KiB.
 #[derive(Clone, Debug)]
-pub(super) struct WideCredit(Arc<Semaphore>);
+pub(super) struct WideCredit(FlowBudget);
 
 impl WideCredit {
     pub(super) fn new(mib: usize) -> Self {
-        Self(Arc::new(Semaphore::new(
-            mib.saturating_mul(1024).min(Semaphore::MAX_PERMITS),
-        )))
+        Self(FlowBudget::new((mib as u64).saturating_mul(1024 * 1024)))
     }
 
     /// The part of a window that is charged.
@@ -261,9 +262,68 @@ impl WideCredit {
     }
 
     /// Hold this many bytes, or `None` when the relay has promised the rest.
-    pub(super) fn take(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
-        let permits = u32::try_from(bytes.div_ceil(1024)).ok()?;
-        self.0.clone().try_acquire_many_owned(permits).ok()
+    pub(super) fn take(&self, bytes: usize) -> Option<FlowLease> {
+        let mut lease = self.0.lease(FlowCount::default(), FlowCount::default());
+        lease.take_exactly(bytes as u64).then_some(lease)
+    }
+}
+
+/// Growing windows on one device session ([`tunnel_protocol::flow`]).
+#[derive(Debug)]
+pub(super) struct SessionFlow {
+    maximum: u64,
+    budget: FlowBudget,
+    /// What this customer's transfers hold, over all its sessions.
+    tenant: FlowCount,
+    /// What the last long reply learned about this path.
+    hint: Option<FlowHint>,
+}
+
+impl SessionFlow {
+    pub(super) const fn maximum(&self) -> u64 {
+        self.maximum
+    }
+
+    /// The state of one stream. `session` is what its session's grown
+    /// windows hold together.
+    pub(super) fn start(&self, send: u64, receive: u64, session: &FlowCount) -> StreamFlow {
+        let lease = || self.budget.lease(self.tenant.clone(), session.clone());
+        StreamFlow {
+            receive: ReceiveFlow::new(receive, self.maximum, lease(), self.hint),
+            send: SendFlow::new(send, self.maximum, lease()),
+        }
+    }
+
+    pub(super) fn learn(&mut self, stream: &StreamFlow) {
+        // A short transfer never saw what the path can do.
+        if let Some(hint) = stream.receive.learned()
+            && stream.receive.has_grown()
+        {
+            self.hint = Some(hint);
+        }
+    }
+}
+
+/// One stream's growing windows, at the owner.
+#[derive(Debug)]
+pub(super) struct StreamFlow {
+    receive: ReceiveFlow,
+    send: SendFlow,
+}
+
+impl StreamFlow {
+    /// The request bytes and frames this stream may keep for a replay.
+    pub(super) fn replay_limits(&self) -> (usize, usize) {
+        (
+            usize::try_from(self.send.window()).unwrap_or(usize::MAX),
+            self.send.frames(),
+        )
+    }
+
+    /// The exit raised its credit.
+    pub(super) fn follow(&mut self, direction: &tunnel_protocol::DirectionState) {
+        self.send
+            .follow(direction.send_credit(), direction.acknowledged_bytes());
     }
 }
 
@@ -949,6 +1009,7 @@ impl HttpStreamState {
                 chunks: VecDeque::new(),
                 receive_window,
                 wide_credit: None,
+                flow: None,
                 buffered: 0,
                 buffered_high_water: 0,
                 parked_high_water: 0,
@@ -1095,7 +1156,12 @@ impl HttpStreamState {
         let Some(buffered) = self.buffered.checked_add(payload.len()) else {
             return false;
         };
-        if buffered > self.receive_window {
+        // A window that shrank still has its older credit outstanding, which
+        // the sequence state bounds.
+        if let Some(flow) = self.flow.as_mut() {
+            flow.receive
+                .arrived(std::time::Instant::now(), payload.len());
+        } else if buffered > self.receive_window {
             return false;
         }
         self.response_tracker.observe(&payload);
@@ -1242,7 +1308,11 @@ impl HttpStreamState {
             }
             self.buffered = self.buffered.saturating_sub(len);
             self.delivered_bytes = self.delivered_bytes.saturating_add(len as u64);
-            self.credit_owed = self.credit_owed.saturating_add(len as u64);
+            let credit = match self.flow.as_mut() {
+                Some(flow) => flow.receive.consumed(std::time::Instant::now(), len),
+                None => len as u64,
+            };
+            self.credit_owed = self.credit_owed.saturating_add(credit);
             return len;
         } else if let Ok(next) = self.receive.on_event(ReceiveEvent::DeliverFin) {
             if response.send(HttpRead::Fin).is_ok() {
@@ -1349,6 +1419,28 @@ const fn terminal_label(terminal: Option<Terminal>) -> Option<&'static str> {
 }
 
 impl RelayActor {
+    /// Let a request use the credit its exit has just raised.
+    pub(super) fn follow_http_credit(&mut self, key: &SessionKey, stream_id: u64) {
+        if let Some(stream) = self
+            .session_mut(key)
+            .and_then(|session| session.streams.get_mut(&stream_id))
+            && let Some(flow) = stream.http.as_mut().and_then(|http| http.flow.as_mut())
+        {
+            flow.follow(stream.sequence.direction(Direction::RelayToConnector));
+        }
+    }
+
+    /// Growing windows for a new session of this customer.
+    pub(super) fn session_flow(&mut self, tenant: Uuid, mib: u64) -> SessionFlow {
+        self.flow_tenants.retain(|_, held| held.is_shared());
+        SessionFlow {
+            maximum: mib * 1024 * 1024,
+            budget: self.wide_credit.0.clone(),
+            tenant: self.flow_tenants.entry(tenant).or_default().clone(),
+            hint: None,
+        }
+    }
+
     /// Take the next ordered read for an HTTP stream, or park the reader.
     pub(super) fn read_http_stream(
         &mut self,
@@ -1379,6 +1471,11 @@ impl RelayActor {
         let terminal = stream.terminal || stream.closed.is_cancelled();
         let len = http.serve_read(terminal, response);
         if len == 0 {
+            if let Some(session_flow) = session.http_flow.as_mut()
+                && let Some(flow) = stream.http.as_ref().and_then(|http| http.flow.as_ref())
+            {
+                session_flow.learn(flow);
+            }
             return;
         }
         release_m2_bytes(&session.queue_budget, stream, len);
@@ -1544,6 +1641,9 @@ impl RelayActor {
             stream.credit_reissue_pending = false;
             if let Some(http) = stream.http.as_mut() {
                 http.settle_credit();
+                if let Some(flow) = http.flow.as_mut() {
+                    flow.receive.announced(std::time::Instant::now(), limit);
+                }
             }
             return true;
         }
@@ -1563,6 +1663,27 @@ impl RelayActor {
         let Some(session) = self.session_mut(key) else {
             return;
         };
+        if session.http_flow.is_some() {
+            // Any later read or tick announces what a full queue refuses.
+            if let (Some(carrier), Some(stream)) =
+                (&session.active_carrier, session.streams.get_mut(&stream_id))
+                && stream.operation_id == operation_id
+                && !stream.terminal
+                && let Some(http) = stream.http.as_mut()
+                && let Some(flow) = http.flow.as_mut()
+            {
+                http.credit_owed += flow.receive.expect(declared);
+                let _ = Self::advertise_owed_http_credit(
+                    stream,
+                    stream_id,
+                    &carrier.tx,
+                    &session.queue_budget,
+                    session.key.epoch,
+                    session.generation,
+                );
+            }
+            return;
+        }
         if !session.http_response_growth || Self::rotation_frozen(session) {
             return;
         }

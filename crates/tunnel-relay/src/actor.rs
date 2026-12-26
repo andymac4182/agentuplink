@@ -3356,6 +3356,9 @@ pub(crate) struct QueueBudget {
 #[derive(Debug, Default)]
 struct QueueUsage {
     bytes: AtomicUsize,
+    /// What grown HTTP windows of this session hold. It comes out of the
+    /// relay's own budget, so it widens this one instead of filling it.
+    flow: tunnel_protocol::flow::FlowCount,
     waiting_http_bytes: AtomicUsize,
     room: Notify,
 }
@@ -3406,13 +3409,22 @@ impl QueueBudget {
     /// control replies).  Refused only once the total charge would exceed the
     /// full `limit`.
     fn reserve_control(&self, bytes: usize) -> bool {
-        match self.reserve_up_to(bytes, self.limit) {
+        match self.reserve_up_to(bytes, self.limit.saturating_add(self.flow_bytes())) {
             Some(used) => {
                 self.pressure.latch_bytes(used);
                 true
             }
             None => false,
         }
+    }
+
+    /// What this session's grown windows add to its bounds.
+    fn flow(&self) -> &tunnel_protocol::flow::FlowCount {
+        &self.usage.flow
+    }
+
+    fn flow_bytes(&self) -> usize {
+        usize::try_from(self.flow().bytes()).unwrap_or(usize::MAX)
     }
 
     pub(crate) fn release(&self, bytes: usize) {
@@ -3444,7 +3456,9 @@ impl QueueBudget {
 
     /// Greatest total charge at which a data-lane reservation is admitted.
     fn data_limit(&self) -> usize {
-        self.limit.saturating_sub(self.control_reserved)
+        self.limit
+            .saturating_sub(self.control_reserved)
+            .saturating_add(self.flow_bytes())
     }
 
     /// No data-lane headroom remains: any further data reservation, however
@@ -4988,6 +5002,8 @@ struct DeviceSession {
     http_openings: Reservations,
     /// Both peers allow one large reply to use more of the shared pool.
     http_response_growth: bool,
+    /// Both peers offered windows that grow with speed and distance.
+    http_flow: Option<http_stream::SessionFlow>,
     /// Both peers selected BODY_ZSTD records. Each HTTP stream still needs
     /// its own OPEN marker.
     http_body_zstd: bool,
@@ -5911,6 +5927,7 @@ impl RelayHandle {
             peer_fault_diagnostics: handle.peer_fault_diagnostics.clone(),
             http_forward_diagnostics: handle.http_forward_diagnostics.clone(),
             wide_credit,
+            flow_tenants: HashMap::new(),
             http_maintenance: HttpMaintenance::default(),
             cleanup: Some(cleanup),
             owner_backlog,
@@ -7236,6 +7253,8 @@ struct RelayActor {
     http_forward_diagnostics: HttpForwardDiagnostics,
     /// What may still be promised to HTTP streams above the ordinary window.
     wide_credit: http_stream::WideCredit,
+    /// What each customer's grown windows hold of it.
+    flow_tenants: HashMap<Uuid, tunnel_protocol::flow::FlowCount>,
     http_maintenance: HttpMaintenance,
     /// The owner cleanup worker and its dispatcher, as one value: present
     /// until `close_all` takes the worker to shut it down, absent after.
@@ -8637,6 +8656,16 @@ impl RelayActor {
                 &hello.features,
                 tunnel_protocol::HTTP_RESPONSE_GROWTH_FEATURE,
             );
+        let http_flow_mib = profile
+            .supports_rotation()
+            .then(|| {
+                tunnel_protocol::flow::negotiated_flow(
+                    self.options.limits.http_flow_window_mib,
+                    &hello.features,
+                )
+            })
+            .flatten();
+        let http_flow = http_flow_mib.map(|mib| self.session_flow(device_identity.tenant_id, mib));
         let http_reclaim = ReclaimWindow::negotiate(http_open_256, &hello.features);
         let http_body_zstd = crate::body_zstd::SessionOutcome::decide(
             profile.supports_rotation(),
@@ -8704,6 +8733,7 @@ impl RelayActor {
                 http_window_large_pool,
                 http_response_growth,
                 http_body_zstd: http_body_zstd.selected(),
+                http_flow_mib,
                 http_window_framing: http_stream::HttpWindows::framing_selected(
                     http_open_256,
                     &hello.features,
@@ -8901,6 +8931,7 @@ impl RelayActor {
                 ),
                 http_retirement: None,
                 http_response_growth,
+                http_flow,
                 http_body_zstd: http_body_zstd.selected(),
                 http_reclaim,
                 http_openings: Reservations::negotiated_profile(
@@ -10120,6 +10151,16 @@ impl RelayActor {
             limits.max_reorder_frames = tunnel_protocol::sequence::MAX_REORDER_FRAMES;
             limits.max_reorder_bytes = tunnel_protocol::HttpWindow::GROWN_BYTES;
         }
+        let http_flow = session
+            .http_flow
+            .as_ref()
+            .filter(|_| operation == HTTP_FORWARD_STREAM_OPERATION);
+        if let Some(flow) = http_flow {
+            // The stream's own flow bounds what it keeps.
+            limits = limits.for_flow(flow.maximum());
+        }
+        let http_flow = http_flow
+            .map(|flow| flow.start(send_window, receive_window, session.queue_budget.flow()));
         let sequence = match StreamState::with_credits_and_limits(
             stream_id,
             send_window,
@@ -10145,6 +10186,7 @@ impl RelayActor {
             );
             state.reserved_open = reserved.as_ref().map(|(_, _, shape)| *shape);
             state.wide_credit = wide_credit;
+            state.flow = http_flow;
             (Some(state), Some(watchers))
         } else {
             (None, None)
@@ -11758,7 +11800,7 @@ impl RelayActor {
             .sent_bytes()
             .checked_add(record_len_u64)
             .is_some_and(|attempted| attempted <= send_direction.send_credit())
-            && (!raw || Self::http_chunk_fits_replay(send_direction, record_len));
+            && (!raw || Self::http_chunk_fits_replay(stream, record_len));
         if !record_fits_credit {
             // Attribution only: the record is parked exactly as before, and
             // this marker records *why* it is parked so a terminal reached
@@ -12003,8 +12045,12 @@ impl RelayActor {
     /// Unlike an echo record, an HTTP write never waits for a response, so a
     /// chunk the replay buffer cannot retain parks until ACKs release it
     /// instead of failing the stream.
-    fn http_chunk_fits_replay(direction: &tunnel_protocol::DirectionState, len: usize) -> bool {
-        let limits = direction.limits();
+    fn http_chunk_fits_replay(stream: &M2Stream, len: usize) -> bool {
+        let direction = stream.sequence.direction(Direction::RelayToConnector);
+        let mut limits = direction.limits();
+        if let Some(flow) = stream.http.as_ref().and_then(|http| http.flow.as_ref()) {
+            (limits.max_replay_bytes, limits.max_replay_frames) = flow.replay_limits();
+        }
         direction
             .replay_bytes()
             .checked_add(len)
@@ -12050,7 +12096,7 @@ impl RelayActor {
                     let raw = stream.http.is_some();
                     let record_len = body.len().checked_add(if raw { 0 } else { 4 })?;
                     let direction = stream.sequence.direction(Direction::RelayToConnector);
-                    let fits_replay = !raw || Self::http_chunk_fits_replay(direction, record_len);
+                    let fits_replay = !raw || Self::http_chunk_fits_replay(stream, record_len);
                     // M6-C190 review: the writer slots a raw record needs,
                     // checked before the record is popped, so a retry against
                     // a still-full writer costs one comparison instead of a
@@ -21061,6 +21107,7 @@ impl RelayActor {
             self.flush_pending_terminal(&key, stream_id);
         }
         if let Some(stream_id) = retry_stream {
+            self.follow_http_credit(&key, stream_id);
             self.retry_pending_echo_records(&key, stream_id);
             // A WINDOW_UPDATE after activation may unblock a deferred terminal
             // that was held behind credit-bound records.
@@ -26326,6 +26373,7 @@ mod stream_identity_tests {
             freeze_timing: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
+            http_flow: None,
             http_body_zstd: false,
             http_reclaim: Default::default(),
             http_retirement: None,
@@ -26380,6 +26428,7 @@ mod stream_identity_tests {
             peer_fault_diagnostics: super::PeerFaultDiagnostics::default(),
             http_forward_diagnostics: super::HttpForwardDiagnostics::default(),
             wide_credit: super::http_stream::WideCredit::new(2_048),
+            flow_tenants: HashMap::new(),
             http_maintenance: super::HttpMaintenance::default(),
             cleanup: None,
             owner_backlog,
@@ -28465,6 +28514,7 @@ mod stream_identity_tests {
                     freeze_timing: Default::default(),
                     http_openings: Default::default(),
                     http_response_growth: false,
+                    http_flow: None,
                     http_body_zstd: false,
                     http_reclaim: Default::default(),
                     http_retirement: None,
@@ -32816,6 +32866,7 @@ mod stream_identity_tests {
             freeze_timing: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
+            http_flow: None,
             http_body_zstd: false,
             http_reclaim: Default::default(),
             http_retirement: None,

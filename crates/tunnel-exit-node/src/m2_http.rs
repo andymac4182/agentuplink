@@ -25,6 +25,9 @@ use tunnel_http_bridge::{
     HANDOFF_CAPACITY, PauseController, QueueStats, RecordTracker, ResetNotifier, SignaledReset,
     channel, detail_from_reason, pump_inbound, pump_outbound, reset_signal_pair, serve_prepared,
 };
+use tunnel_protocol::flow::{
+    FlowBudget, FlowCount, FlowHint, ReceiveFlow, SendFlow, negotiated_flow,
+};
 use tunnel_protocol::{ResultDetail, ResultStatus};
 
 use super::*;
@@ -256,6 +259,62 @@ pub(super) fn http_exchange_bounds(
     Some((config, backstop))
 }
 
+/// Windows that grow with a transfer's speed and distance, for one session
+/// ([`tunnel_protocol::flow`]).
+#[derive(Debug)]
+pub(super) struct SessionFlow {
+    maximum: u64,
+    budget: FlowBudget,
+    /// What all streams hold now.
+    held: FlowCount,
+    /// What the last long request learned about this path.
+    hint: Option<FlowHint>,
+}
+
+impl SessionFlow {
+    pub(super) fn negotiate(limits: &crate::LimitsConfig, features: &[String]) -> Option<Self> {
+        let mib = negotiated_flow(limits.http_flow_window_mib, features)?;
+        Some(Self {
+            maximum: mib * 1024 * 1024,
+            budget: FlowBudget::new(limits.http_flow_credit_mib.saturating_mul(1024 * 1024)),
+            held: FlowCount::default(),
+            hint: None,
+        })
+    }
+
+    pub(super) const fn maximum(&self) -> u64 {
+        self.maximum
+    }
+
+    pub(super) fn held(&self) -> usize {
+        usize::try_from(self.held.bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// One exit serves one customer, so its streams share the budget.
+    fn start(&self, send: u64, receive: u64) -> StreamFlow {
+        let lease = || self.budget.lease(FlowCount::default(), self.held.clone());
+        StreamFlow {
+            receive: ReceiveFlow::new(receive, self.maximum, lease(), self.hint),
+            send: SendFlow::new(send, self.maximum, lease()),
+        }
+    }
+
+    fn learn(&mut self, stream: &StreamFlow) {
+        // A short transfer never saw what the path can do.
+        if stream.receive.has_grown()
+            && let Some(hint) = stream.receive.learned()
+        {
+            self.hint = Some(hint);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StreamFlow {
+    receive: ReceiveFlow,
+    send: SendFlow,
+}
+
 /// Per-stream HTTP state held by the connector actor.
 pub(super) struct DeviceHttpState {
     chunks: VecDeque<Vec<u8>>,
@@ -285,6 +344,8 @@ pub(super) struct DeviceHttpState {
     /// A local replay ceiling for HTTP replies. Filesystem streams use
     /// the sequence limits directly.
     response_limit: Option<usize>,
+    /// Growth of both windows above the first ones, when negotiated.
+    flow: Option<StreamFlow>,
     receive_window: u64,
     /// This connector's writer freeze, observed by the bridge's clocks.
     freeze: PauseController,
@@ -393,6 +454,7 @@ impl DeviceHttpState {
             status_reported: false,
             parked_high_water: 0,
             response_limit: None,
+            flow: None,
             receive_window,
             freeze,
             request_tracker: RecordTracker::new(),
@@ -493,6 +555,10 @@ impl DeviceHttpState {
         self.request_tracker.observe(&payload);
         self.buffered = self.buffered.saturating_add(payload.len());
         self.buffered_high_water = self.buffered_high_water.max(self.buffered);
+        if let Some(flow) = self.flow.as_mut() {
+            flow.receive
+                .arrived(std::time::Instant::now(), payload.len());
+        }
         self.chunks.push_back(payload);
         self.wake_reader();
     }
@@ -746,6 +812,16 @@ impl M2Actor {
     /// never exceeds the owner's window. It reaches that window as the
     /// owner's acknowledgements and returned credit meet.
     pub(super) fn grow_response_limit(&mut self, stream_id: u64) {
+        if self.http_flow.is_some() {
+            if let Some(stream) = self.streams.get_mut(&stream_id)
+                && let Some(flow) = stream.http.as_mut().and_then(|http| http.flow.as_mut())
+            {
+                let sent = stream.sequence.direction(Direction::ConnectorToRelay);
+                flow.send
+                    .follow(sent.send_credit(), sent.acknowledged_bytes());
+            }
+            return;
+        }
         if !self.http_response_growth {
             return;
         }
@@ -894,6 +970,10 @@ impl M2Actor {
         });
         let mut state = DeviceHttpState::new(notifier, receive_window, freeze, Some(task));
         state.response_limit = Some(response_limit);
+        state.flow = self
+            .http_flow
+            .as_ref()
+            .map(|flow| flow.start(response_limit as u64, receive_window));
         state.dispatch_grant = dispatch_grant;
         state
     }
@@ -1203,6 +1283,16 @@ impl M2Actor {
             return Ok(());
         }
         let released = http.serve_read(reply);
+        let released = match http.flow.as_mut() {
+            Some(flow) if released > 0 => {
+                let credit = flow.receive.consumed(std::time::Instant::now(), released);
+                if let Some(session) = self.http_flow.as_mut() {
+                    session.learn(flow);
+                }
+                usize::try_from(credit).unwrap_or(usize::MAX)
+            }
+            _ => released,
+        };
         if released > 0 {
             let active_key = self.active.key.clone();
             self.defer_window_update(&active_key, stream_id, released)?;
@@ -1221,21 +1311,29 @@ impl M2Actor {
         let stream = self.streams.get(&stream_id)?;
         let direction = stream.sequence.direction(Direction::ConnectorToRelay);
         let limits = direction.limits();
+        let http = stream.http.as_ref();
+        let (max_replay_bytes, max_replay_frames) = match http.and_then(|http| http.flow.as_ref()) {
+            Some(flow) => (
+                usize::try_from(flow.send.window()).unwrap_or(usize::MAX),
+                flow.send.frames(),
+            ),
+            None => (
+                http.and_then(|http| http.response_limit)
+                    .map_or(limits.max_replay_bytes, |limit| {
+                        limit.min(limits.max_replay_bytes)
+                    }),
+                limits.max_replay_frames,
+            ),
+        };
         Some(WriteRoom {
             writes_frozen: self.admission.writes_frozen(),
             pending_output: has_pending_output_for_stream(&self.pending_outputs, stream_id),
             sent_bytes: direction.sent_bytes(),
             send_credit: direction.send_credit(),
             replay_bytes: direction.replay_bytes(),
-            max_replay_bytes: stream
-                .http
-                .as_ref()
-                .and_then(|http| http.response_limit)
-                .map_or(limits.max_replay_bytes, |limit| {
-                    limit.min(limits.max_replay_bytes)
-                }),
+            max_replay_bytes,
             replay_frames: direction.replay_len(),
-            max_replay_frames: limits.max_replay_frames,
+            max_replay_frames,
             retained_capacity: self
                 .ensure_bulk_retained_capacity(if parked { 0 } else { len })
                 .is_ok(),
@@ -1844,6 +1942,19 @@ impl M2Actor {
         http.cancel_received = true;
         http.abort(tunnel_protocol::reset_reason::CANCELLED, after_fin);
         http.task.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// The relay will be told this absolute credit limit for a request.
+    pub(super) fn http_credit_announced(&mut self, stream_id: u64, limit: u64) {
+        if self.http_flow.is_some()
+            && let Some(flow) = self
+                .streams
+                .get_mut(&stream_id)
+                .and_then(|stream| stream.http.as_mut())
+                .and_then(|http| http.flow.as_mut())
+        {
+            flow.receive.announced(std::time::Instant::now(), limit);
+        }
     }
 
     /// Deliver post-authorization request DATA to the HTTP reader.

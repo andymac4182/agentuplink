@@ -219,10 +219,10 @@ pub async fn run() -> Outcome {
             let mut command = options
                 .network
                 .command(4, &options.binaries[0].join("tunnel-exit-node"));
-            command
-                .args(["connect", "--config"])
-                .arg(&exit_config)
-                .env("RUST_LOG", "warn");
+            command.args(["connect", "--config"]).arg(&exit_config).env(
+                "RUST_LOG",
+                std::env::var("PATH_LOG").unwrap_or_else(|_| "warn".to_owned()),
+            );
             exit = Some(start(command, &shared.path("exit.log"))?);
         }
         let ask = async {

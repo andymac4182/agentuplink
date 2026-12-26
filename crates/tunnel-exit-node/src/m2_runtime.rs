@@ -591,6 +591,11 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
             features.push(tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE.to_owned());
         }
     }
+    if config.limits.http_flow_window_mib > 0 {
+        features.push(tunnel_protocol::flow::flow_feature(
+            config.limits.http_flow_window_mib,
+        ));
+    }
     // E1-41/E1-51: this connector can report a lost rotation candidate.  It
     // does so only on a session whose WELCOME lists the feature back.
     features.push(tunnel_protocol::ROTATE_CANDIDATE_FAILED_FEATURE.to_owned());
@@ -2424,6 +2429,8 @@ struct M2Actor {
     http_open_uploads: bool,
     /// Whether the owner can raise a large reply's credit after its head.
     http_response_growth: bool,
+    /// Set when both sides offered windows that grow.
+    http_flow: Option<m2_http::SessionFlow>,
     /// Whether both sides selected compressed HTTP bodies, and what became
     /// of each stream's marker.
     http_body_zstd: SessionBodyZstd,
@@ -2652,6 +2659,7 @@ async fn run_m2_session(
         &welcome,
         tunnel_protocol::HTTP_RESPONSE_GROWTH_FEATURE,
     )?;
+    let http_flow = m2_http::SessionFlow::negotiate(&config.limits, &welcome.supported_features);
     let http_open_uploads = accepted_small_256_extension(
         http_open_256_enabled,
         &welcome,
@@ -2769,6 +2777,7 @@ async fn run_m2_session(
         http_open_256_enabled,
         http_open_uploads,
         http_response_growth,
+        http_flow,
         http_body_zstd,
         http_reclaim_enabled,
         http_terminal_ack_enabled,
@@ -3593,7 +3602,17 @@ impl M2Actor {
         } else {
             0
         };
-        let maximum = self.config.limits.max_queue_bytes.saturating_sub(reserved);
+        // Grown windows come out of their own budget.
+        let maximum = self
+            .config
+            .limits
+            .max_queue_bytes
+            .saturating_sub(reserved)
+            .saturating_add(
+                self.http_flow
+                    .as_ref()
+                    .map_or(0, m2_http::SessionFlow::held),
+            );
         if self
             .aggregate_retained_bytes()
             .checked_add(additional)
@@ -6421,6 +6440,11 @@ impl M2Actor {
             limits.max_replay_frames = tunnel_protocol::sequence::MAX_REPLAY_FRAMES;
             limits.max_replay_bytes = tunnel_protocol::HttpWindow::GROWN_BYTES;
         }
+        if http_export.is_some()
+            && let Some(flow) = &self.http_flow
+        {
+            limits = limits.for_flow(flow.maximum());
+        }
         let sequence = StreamState::with_credits_and_limits(
             open.stream_id,
             initial_credit,
@@ -8513,6 +8537,13 @@ impl M2Actor {
         let mut awaited_close_fin = false;
         let mut awaited_close_record = false;
         if !confirmed {
+            // A grown window keeps arriving while its authorization is
+            // checked again.
+            let held_input_limit = self.config.limits.max_queue_bytes.saturating_add(
+                self.http_flow
+                    .as_ref()
+                    .map_or(0, m2_http::SessionFlow::held),
+            );
             while drain_ready
                 && let Some(ready_frame) =
                     stream.sequence.take_next_ready(Direction::RelayToConnector)
@@ -8533,9 +8564,7 @@ impl M2Actor {
                     }
                     FrameKind::Data => {
                         let payload = ready_frame.payload;
-                        if stream.pending_bytes.saturating_add(payload.len())
-                            > self.config.limits.max_queue_bytes
-                        {
+                        if stream.pending_bytes.saturating_add(payload.len()) > held_input_limit {
                             // Retain the existing queue-limit terminal classification.
                             return self
                                 .invalidate_stream(stream_id, M2_RESET_AUTH_EXPIRED)
@@ -9031,6 +9060,7 @@ impl M2Actor {
                     bytes_len: encoded_len,
                     budget,
                 }));
+                self.http_credit_announced(stream_id, limit);
                 if let Some(carrier) = self.carrier_for_key_mut(key)
                     && let Some(control) = carrier.pending_controls.get_mut(&stream_id)
                     && control.window_limit == pending.window_limit
@@ -12386,6 +12416,7 @@ mod tests {
             http_window_framing: false,
             http_open_uploads: false,
             http_response_growth: false,
+            http_flow: None,
             http_body_zstd: SessionBodyZstd::default(),
             http_open_enabled: false,
             http_open_256_enabled: false,

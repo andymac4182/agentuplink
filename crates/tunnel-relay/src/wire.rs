@@ -196,6 +196,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     pub http_response_growth: bool,
     /// BODY_ZSTD records, off unless this relay enables them.
     pub http_body_zstd: bool,
+    /// The largest growing window, in MiB, that both sides offered.
+    pub http_flow_mib: Option<u64>,
 }
 
 pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
@@ -267,6 +269,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
         welcome
             .supported_features
             .push(tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned());
+    }
+    if let Some(mib) = params.http_flow_mib {
+        welcome
+            .supported_features
+            .push(tunnel_protocol::flow::flow_feature(mib));
     }
     if let Some(feature) = params.http_window_feature {
         welcome

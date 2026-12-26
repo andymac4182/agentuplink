@@ -435,7 +435,10 @@ allowed_ports = [{ports}]
         relay.process = Some(
             binary()
                 .args(["serve", "--config", text(&relay.config)])
-                .env("RUST_LOG", "warn")
+                .env(
+                    "RUST_LOG",
+                    std::env::var("PATH_LOG").unwrap_or_else(|_| "warn".to_owned()),
+                )
                 .stdout(log(&output)?)
                 .stderr(log(&output)?)
                 .spawn()

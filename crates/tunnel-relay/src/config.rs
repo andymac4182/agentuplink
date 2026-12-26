@@ -133,6 +133,10 @@ pub struct RelayLimits {
     /// bounds it.  A stream that opens while it is used up gets the ordinary
     /// window for as long as it lasts.
     pub http_wide_credit_mib: usize,
+    /// How far one HTTP transfer's window may grow with its speed and
+    /// distance, in MiB, with an exit that offers the same. 0, the default,
+    /// offers nothing. What it grows by comes out of `http_wide_credit_mib`.
+    pub http_flow_window_mib: u64,
     pub operation_timeout: Duration,
 }
 
@@ -157,6 +161,7 @@ impl Default for RelayLimits {
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: false,
             http_wide_credit_mib: DEFAULT_HTTP_WIDE_CREDIT_MIB,
+            http_flow_window_mib: 0,
             operation_timeout: Duration::from_secs(30),
         }
     }
@@ -317,6 +322,11 @@ impl RelayLimits {
         if !(1..=1_048_576).contains(&self.http_wide_credit_mib) {
             return Err(ConfigError::Invalid(
                 "http_wide_credit_mib must be 1..=1048576",
+            ));
+        }
+        if self.http_flow_window_mib > tunnel_protocol::flow::MAX_FLOW_MIB {
+            return Err(ConfigError::Invalid(
+                "http_flow_window_mib must be 0..=1024",
             ));
         }
         if self.operation_timeout.is_zero() || self.operation_timeout > Duration::from_secs(300) {
@@ -1120,6 +1130,10 @@ pub struct ServeConfig {
     /// way, in MiB ([`RelayLimits::http_wide_credit_mib`]).
     #[serde(default = "default_http_wide_credit_mib")]
     pub http_wide_credit_mib: usize,
+    /// How far one HTTP transfer's window may grow, in MiB, or 0
+    /// ([`RelayLimits::http_flow_window_mib`]).
+    #[serde(default)]
+    pub http_flow_window_mib: u64,
     /// Opt in on new sessions only. Old exits retain their ordinary challenge.
     #[serde(default)]
     pub http_open_reservations: bool,
@@ -1665,6 +1679,7 @@ impl ServeConfig {
         limits.http_window_kib = self.http_window_kib;
         limits.http_window_large_pool = self.http_window_large_pool;
         limits.http_wide_credit_mib = self.http_wide_credit_mib;
+        limits.http_flow_window_mib = self.http_flow_window_mib;
         limits.http_open_reservations = self.http_open_reservations;
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;

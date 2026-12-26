@@ -82,6 +82,12 @@ pub const MAX_REORDER_FRAMES: usize = 128;
 /// Hard maximum negotiated receive-side payload bytes per direction.
 pub const MAX_REORDER_BYTES: usize = crate::HttpWindow::GROWN_BYTES;
 
+/// The same maximums for a session that negotiated growing credit
+/// ([`crate::flow`]).
+pub const MAX_FLOW_FRAMES: usize = 128 + 64 * crate::flow::MAX_FLOW_MIB as usize;
+/// See [`MAX_FLOW_FRAMES`].
+pub const MAX_FLOW_BYTES: usize = crate::flow::MAX_FLOW_MIB as usize * 1024 * 1024;
+
 impl Default for SequenceLimits {
     fn default() -> Self {
         Self {
@@ -94,6 +100,22 @@ impl Default for SequenceLimits {
 }
 
 impl SequenceLimits {
+    /// Room for windows of up to `bytes` in both directions. The caller
+    /// bounds what a stream really keeps ([`crate::flow`]).
+    #[must_use]
+    pub fn for_flow(self, bytes: u64) -> Self {
+        let frames = crate::flow::flow_frames(bytes).min(MAX_FLOW_FRAMES);
+        let bytes = usize::try_from(bytes)
+            .unwrap_or(usize::MAX)
+            .min(MAX_FLOW_BYTES);
+        Self {
+            max_replay_frames: self.max_replay_frames.max(frames),
+            max_replay_bytes: self.max_replay_bytes.max(bytes),
+            max_reorder_frames: self.max_reorder_frames.max(frames),
+            max_reorder_bytes: self.max_reorder_bytes.max(bytes),
+        }
+    }
+
     /// Construct explicit bounds for replay and receive-side buffering.
     #[must_use]
     pub const fn new(
@@ -112,22 +134,14 @@ impl SequenceLimits {
 
     fn validate(self) -> Result<(), SequenceError> {
         for (field, requested, maximum) in [
-            (
-                "max_replay_frames",
-                self.max_replay_frames,
-                MAX_REPLAY_FRAMES,
-            ),
-            ("max_replay_bytes", self.max_replay_bytes, MAX_REPLAY_BYTES),
+            ("max_replay_frames", self.max_replay_frames, MAX_FLOW_FRAMES),
+            ("max_replay_bytes", self.max_replay_bytes, MAX_FLOW_BYTES),
             (
                 "max_reorder_frames",
                 self.max_reorder_frames,
-                MAX_REORDER_FRAMES,
+                MAX_FLOW_FRAMES,
             ),
-            (
-                "max_reorder_bytes",
-                self.max_reorder_bytes,
-                MAX_REORDER_BYTES,
-            ),
+            ("max_reorder_bytes", self.max_reorder_bytes, MAX_FLOW_BYTES),
         ] {
             if requested > maximum {
                 return Err(SequenceError::LimitsExceeded {
@@ -370,6 +384,12 @@ impl DirectionState {
     #[must_use]
     pub const fn limits(&self) -> SequenceLimits {
         self.limits
+    }
+
+    /// Bytes the peer has acknowledged.
+    #[must_use]
+    pub const fn acknowledged_bytes(&self) -> u64 {
+        self.sent_bytes.saturating_sub(self.replay_bytes as u64)
     }
 
     #[must_use]
@@ -2844,7 +2864,7 @@ mod tests {
 
     #[test]
     fn negotiated_limits_cannot_remove_the_hard_bound() {
-        let oversized = SequenceLimits::new(MAX_REPLAY_FRAMES + 1, 8, 1, 8);
+        let oversized = SequenceLimits::new(MAX_FLOW_FRAMES + 1, 8, 1, 8);
         assert!(matches!(
             StreamState::with_limits(7, 8, oversized),
             Err(SequenceError::LimitsExceeded {
