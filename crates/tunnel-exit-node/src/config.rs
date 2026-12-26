@@ -2020,9 +2020,10 @@ env = { SYNTHETIC_SECRET = "synthetic-env-value" }
 
     const ACP_EXPORT: &str = "[exports.33333333-3333-4333-8333-333333333333]\ntype = \"http-forward\"\n\n[exports.33333333-3333-4333-8333-333333333333.acp]\nprofile = \"acp-http-v1\"\n\n[exports.33333333-3333-4333-8333-333333333333.acp.agent]\ncommand = \"/opt/synthetic/acp-agent\"\nargs = [\"agent\"]\nworkspace = \"/srv/synthetic-workspace\"\n";
 
-    /// The single `subscribe_ms` of v0.1.0 is refused by name.
+    /// The single `subscribe_ms` of v0.1.0 is refused, with its line. The error
+    /// never copies a name out of the file.
     #[test]
-    fn a_v0_1_acp_subscribe_ms_is_refused_by_name() {
+    fn a_v0_1_acp_subscribe_ms_is_refused_with_its_line() {
         let error = RuntimeConfig::parse(&host(&valid_toml().replace(
             "[exports.echo]\ntype = \"echo\"\ndevice_canary = \"fixture-one\"\n",
             &format!(
@@ -2031,7 +2032,8 @@ env = { SYNTHETIC_SECRET = "synthetic-env-value" }
         )))
         .expect_err("the old name is refused")
         .to_string();
-        assert!(error.contains("unknown field `subscribe_ms`"), "{error}");
+        assert!(error.contains("unknown field at line "), "{error}");
+        assert!(!error.contains("subscribe_ms"), "{error}");
     }
 
     #[test]

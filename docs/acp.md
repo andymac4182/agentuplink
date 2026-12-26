@@ -319,8 +319,8 @@ claim is still unclaimed.
   to `1..=600000`. They replace a single `subscribe_ms` that bounded both, so
   a test shortening the session window shortened the connection window with it
   and, on a loaded machine, the connection's window closed first for a reason
-  unrelated to what the test measured. `subscribe_ms` is now refused by name
-  as an unknown key: set both new keys to the value it had.
+  unrelated to what the test measured. `subscribe_ms` is now refused
+  as an unknown field, with its line: set both new keys to the value it had.
   `shortening_the_session_window_does_not_shorten_the_connection_window` sends
   the connection GET deliberately after a 200 ms session window and requires
   it served; the `m8c3` guard cases "the connection window has its own bound,
