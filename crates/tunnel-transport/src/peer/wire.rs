@@ -18,7 +18,7 @@ use http::Response;
 
 use super::{
     ClientRecvStream, ClientSendStream, PeerTransportError, ServerRecvStream, ServerSendStream,
-    classify_client_stream_error,
+    classify_client_stream_error, link, quic,
 };
 
 /// The reset for a request that found every stream place taken.
@@ -196,6 +196,8 @@ impl<S: H3Send> Drop for H3Tx<S> {
 pub(super) enum ClientTx {
     H3(H3Tx<ClientSendStream>),
     H2(h2::SendStream<Bytes>),
+    Link(link::Tx),
+    Quic(quic::Tx),
 }
 
 impl ClientTx {
@@ -207,6 +209,8 @@ impl ClientTx {
                 .await
                 .map_err(classify_client_stream_error),
             Self::H2(stream) => send_h2(stream, chunk).await,
+            Self::Link(tx) => tx.send(chunk).await,
+            Self::Quic(tx) => tx.send(chunk).await,
         }
     }
 
@@ -220,6 +224,8 @@ impl ClientTx {
             Self::H2(stream) => stream
                 .send_data(Bytes::new(), true)
                 .map_err(|error| classify_h2_error(&error)),
+            Self::Link(tx) => tx.finish(),
+            Self::Quic(tx) => tx.finish().await,
         }
     }
 
@@ -227,6 +233,8 @@ impl ClientTx {
         match self {
             Self::H3(tx) => tx.stop(h3::error::Code::H3_REQUEST_CANCELLED),
             Self::H2(stream) => stream.send_reset(h2::Reason::CANCEL),
+            Self::Link(tx) => tx.reset(link::CANCELLED),
+            Self::Quic(tx) => tx.reset(link::CANCELLED),
         }
     }
 }
@@ -242,6 +250,8 @@ pub(super) enum H2Response {
 pub(super) enum ClientRx {
     H3(ClientRecvStream),
     H2(H2Response),
+    Link(link::Rx),
+    Quic(quic::Rx),
 }
 
 impl ClientRx {
@@ -262,6 +272,8 @@ impl ClientRx {
                 *response = H2Response::Body(H2Body::new(body, *largest));
                 Ok(Response::from_parts(head, ()))
             }
+            Self::Link(rx) => rx.answer().await,
+            Self::Quic(rx) => rx.answer().await,
         }
     }
 
@@ -273,6 +285,8 @@ impl ClientRx {
                 .map_err(classify_client_stream_error)?
                 .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
             Self::H2(H2Response::Body(body)) => body.next().await,
+            Self::Link(rx) => rx.receive().await,
+            Self::Quic(rx) => rx.receive().await,
             Self::H2(_) => Err(ended()),
         }
     }
@@ -281,6 +295,8 @@ impl ClientRx {
         match self {
             Self::H3(stream) => stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED),
             Self::H2(response) => *response = H2Response::Ended,
+            Self::Link(rx) => rx.stop(link::CANCELLED),
+            Self::Quic(rx) => rx.stop(link::CANCELLED),
         }
     }
 }
@@ -296,6 +312,8 @@ pub(super) enum H2Reply {
 pub(super) enum ServerTx {
     H3(H3Tx<ServerSendStream>),
     H2(H2Reply),
+    Link(link::Tx),
+    Quic(quic::Tx),
 }
 
 fn server_error(error: impl std::fmt::Display) -> PeerTransportError {
@@ -328,6 +346,8 @@ impl ServerTx {
                 *reply = H2Reply::Body(body);
                 Ok(())
             }
+            Self::Link(tx) => tx.answer(&response).map_err(server_h2_error),
+            Self::Quic(tx) => tx.answer(&response).await.map_err(server_h2_error),
         }
     }
 
@@ -336,6 +356,8 @@ impl ServerTx {
             Self::H3(tx) => tx.stream.send_data(chunk).await.map_err(server_error),
             Self::H2(H2Reply::Body(body)) => send_h2(body, chunk).await.map_err(server_h2_error),
             Self::H2(H2Reply::Head(_)) => Err(ended()),
+            Self::Link(tx) => tx.send(chunk).await.map_err(server_h2_error),
+            Self::Quic(tx) => tx.send(chunk).await.map_err(server_h2_error),
         }
     }
 
@@ -355,11 +377,17 @@ impl ServerTx {
                 head.send_reset(h2::Reason::CANCEL);
                 Ok(())
             }
+            Self::Link(tx) => tx.finish().map_err(server_h2_error),
+            Self::Quic(tx) => tx.finish().await.map_err(server_h2_error),
         }
     }
 
     pub(super) fn cancel(&mut self) {
-        self.stop(h3::error::Code::H3_REQUEST_CANCELLED, h2::Reason::CANCEL);
+        self.stop(
+            h3::error::Code::H3_REQUEST_CANCELLED,
+            h2::Reason::CANCEL,
+            link::CANCELLED,
+        );
     }
 
     /// Refuse a request that was never dispatched.
@@ -367,14 +395,35 @@ impl ServerTx {
         self.stop(
             h3::error::Code::H3_REQUEST_REJECTED,
             h2::Reason::REFUSED_STREAM,
+            link::REFUSED,
         );
     }
 
-    fn stop(&mut self, h3: h3::error::Code, h2: h2::Reason) {
+    /// Refuse a request because every place is taken.
+    pub(super) fn turn_away(&mut self) {
+        self.stop(h3::error::Code::H3_REQUEST_REJECTED, busy(), link::BUSY);
+    }
+
+    /// Ready once the peer wants no answer any more.
+    pub(super) fn poll_gone(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        match self {
+            Self::H2(H2Reply::Head(head)) => head.poll_reset(context).map(|_| ()),
+            Self::H2(H2Reply::Body(body)) => body.poll_reset(context).map(|_| ()),
+            Self::Link(tx) => tx.poll_stopped(context),
+            Self::H3(_) | Self::Quic(_) => std::task::Poll::Pending,
+        }
+    }
+
+    fn stop(&mut self, h3: h3::error::Code, h2: h2::Reason, link: u32) {
         match self {
             Self::H3(tx) => tx.stop(h3),
             Self::H2(H2Reply::Head(head)) => head.send_reset(h2),
             Self::H2(H2Reply::Body(body)) => body.send_reset(h2),
+            Self::Link(tx) => tx.reset(link),
+            Self::Quic(tx) => tx.reset(link),
         }
     }
 }
@@ -383,6 +432,8 @@ pub(super) enum ServerRx {
     H3(ServerRecvStream),
     /// `None` once this side stopped reading.
     H2(Option<H2Body>),
+    Link(link::Rx),
+    Quic(quic::Rx),
 }
 
 impl ServerRx {
@@ -395,6 +446,8 @@ impl ServerRx {
                 .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
             Self::H2(Some(body)) => body.next().await.map_err(server_h2_error),
             Self::H2(None) => Err(ended()),
+            Self::Link(rx) => rx.receive().await.map_err(server_h2_error),
+            Self::Quic(rx) => rx.receive().await.map_err(server_h2_error),
         }
     }
 
@@ -402,6 +455,8 @@ impl ServerRx {
         match self {
             Self::H3(stream) => stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED),
             Self::H2(body) => *body = None,
+            Self::Link(rx) => rx.stop(link::CANCELLED),
+            Self::Quic(rx) => rx.stop(link::CANCELLED),
         }
     }
 
@@ -410,6 +465,8 @@ impl ServerRx {
         match self {
             Self::H3(stream) => stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED),
             Self::H2(body) => *body = None,
+            Self::Link(rx) => rx.stop(link::REFUSED),
+            Self::Quic(rx) => rx.stop(link::REFUSED),
         }
     }
 }

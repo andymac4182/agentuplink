@@ -13,7 +13,7 @@ pub fn load_peer_server_config_from_pem(
         certificate_pem,
         private_key_pem,
         peer_ca_pem,
-        &[b"h3"],
+        &[b"h3", b"agentuplink-calls/1"],
     )?;
     load_quinn_server_config(tls)
 }

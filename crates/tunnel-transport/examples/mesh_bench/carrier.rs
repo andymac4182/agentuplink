@@ -84,6 +84,7 @@ impl Tuning {
     fn limits(&self) -> PeerTransportLimits {
         let mut limits = PeerTransportLimits {
             max_streams_per_connection: self.streams,
+            calls_over_quic: self.mode == "calls-quic",
             ..PeerTransportLimits::default()
         };
         if self.connection_window > 0 {
@@ -820,7 +821,7 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
             },
         )?;
         let server = match carrier {
-            None | Some(PeerCarrier::Http3) => server,
+            None | Some(PeerCarrier::Http3 | PeerCarrier::CallsQuic) => server,
             Some(carrier) => server.with_tcp(PeerTcpListener::new(
                 TcpListener::bind(listen).await?,
                 pem.identity()?.tcp_server_config(&pem.ca)?,

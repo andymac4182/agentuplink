@@ -4805,6 +4805,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "crossbeam-queue",
  "futures-util",
  "h2",
  "h3",

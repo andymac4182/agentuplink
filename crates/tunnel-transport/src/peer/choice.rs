@@ -35,6 +35,8 @@ const HEAD_START: Duration = Duration::from_secs(1);
 /// How a client reaches a peer over one carrier.
 pub(super) enum Dialer {
     Quic,
+    /// Bare QUIC streams: the same endpoint, under another name in TLS.
+    CallsQuic(quinn::ClientConfig),
     Tcp(TcpDialer),
 }
 
@@ -42,6 +44,7 @@ impl Dialer {
     pub(super) const fn carrier(&self) -> PeerCarrier {
         match self {
             Self::Quic => PeerCarrier::Http3,
+            Self::CallsQuic(_) => PeerCarrier::CallsQuic,
             Self::Tcp(dialer) => dialer.carrier(),
         }
     }
@@ -243,6 +246,15 @@ impl PeerClient {
             .iter()
             .map(|carrier| match carrier {
                 PeerCarrier::Http3 => Ok(Dialer::Quic),
+                PeerCarrier::CallsQuic => {
+                    let mut tls = tls.clone();
+                    tls.alpn_protocols = vec![super::quic::ALPN.to_vec()];
+                    let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+                        .map_err(|error| PeerTransportError::Quic(error.to_string()))?;
+                    let mut config = quinn::ClientConfig::new(Arc::new(tls));
+                    self.limits.apply_to_client_config(&mut config)?;
+                    Ok(Dialer::CallsQuic(config))
+                }
                 carrier => TcpDialer::new(*carrier, source, tls.clone()).map(Dialer::Tcp),
             })
             .collect::<Result<_, _>>()?;

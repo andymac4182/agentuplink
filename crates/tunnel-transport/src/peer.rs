@@ -39,6 +39,8 @@ use crate::{
 };
 
 mod choice;
+mod link;
+mod quic;
 mod tcp;
 mod wire;
 
@@ -192,6 +194,8 @@ pub struct PeerTransportLimits {
     /// Whether requests to one destination are spread over several
     /// connections, as [`Self::spreading_over`] says.
     pub spread: bool,
+    /// Take bare calls over QUIC as well ([`PeerCarrier::CallsQuic`]).
+    pub calls_over_quic: bool,
     /// Receive window of one stream over TCP. Streams do not share a smaller
     /// one: a few that nobody reads would then hold back all the others.
     pub stream_window_bytes: usize,
@@ -235,6 +239,7 @@ impl Default for PeerTransportLimits {
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
             silence: None,
             spread: false,
+            calls_over_quic: false,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
             congestion: PeerCongestion::default(),
             preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
@@ -297,6 +302,7 @@ impl PeerTransportLimits {
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
             silence: None,
             spread: false,
+            calls_over_quic: false,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
             congestion: PeerCongestion::default(),
             preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
@@ -2034,6 +2040,8 @@ enum RequestSender {
         /// The largest body chunk to hand to a caller.
         largest: usize,
     },
+    Calls(link::Opener),
+    CallsQuic(quic::Opener),
 }
 
 impl RequestSender {
@@ -2065,6 +2073,14 @@ impl RequestSender {
                     ClientTx::H2(send),
                     ClientRx::H2(H2Response::Head(response, *largest)),
                 ))
+            }
+            Self::Calls(opener) => {
+                let (tx, rx) = opener.open(&request)?;
+                Ok((ClientTx::Link(tx), ClientRx::Link(rx)))
+            }
+            Self::CallsQuic(opener) => {
+                let (tx, rx) = opener.open(&request).await?;
+                Ok((ClientTx::Quic(tx), ClientRx::Quic(rx)))
             }
         }
     }
@@ -2409,6 +2425,8 @@ impl ClientConnection {
     fn peer_closes_over_tcp(&self) -> bool {
         match &self.sender {
             RequestSender::Http3 { .. } => false,
+            RequestSender::Calls(opener) => opener.is_leaving(),
+            RequestSender::CallsQuic(opener) => opener.is_leaving(),
             RequestSender::Http2 { sender, .. } => {
                 let mut context = std::task::Context::from_waker(std::task::Waker::noop());
                 let ready = sender.clone().poll_ready(&mut context);
@@ -3969,6 +3987,10 @@ impl PeerClient {
                 self.dial_tcp(dialer, destination, deadline, &cancel)
                     .await?
             }
+            choice::Dialer::CallsQuic(config) => {
+                self.dial_calls(config, destination, deadline, &cancel)
+                    .await?
+            }
             choice::Dialer::Quic => {
                 self.dial_quic(destination, deadline, &cancel, &phase, &stream_permits)
                     .await?
@@ -4002,12 +4024,19 @@ impl PeerClient {
             .snapshot()
             .verify(&identity)
             .map_err(map_probe_error)?;
-        let (sender, link, driver) = with_checkout_deadline(
-            &self.cancel,
-            deadline,
-            tcp::start_client(io, &self.limits, self.dialers.len() > 1),
-        )
-        .await??;
+        let several = self.dialers.len() > 1;
+        let (sender, link, driver) = if dialer.carrier() == PeerCarrier::CallsTls {
+            let started = tcp::start_calls(io, &self.limits, several);
+            let (opener, link, driver) =
+                with_checkout_deadline(&self.cancel, deadline, started).await??;
+            (RequestSender::Calls(opener), link, driver)
+        } else {
+            let started = tcp::start_client(io, &self.limits, several);
+            let (sender, link, driver) =
+                with_checkout_deadline(&self.cancel, deadline, started).await??;
+            let largest = self.limits.max_chunk_bytes;
+            (RequestSender::Http2 { sender, largest }, link, driver)
+        };
         let cancel = connection_cancel.clone();
         let driver_task = tokio::spawn(async move {
             tokio::select! {
@@ -4024,10 +4053,51 @@ impl PeerClient {
         Ok(Dialed {
             link: PeerLink::Tcp(link),
             identity,
-            sender: RequestSender::Http2 {
-                sender,
-                largest: self.limits.max_chunk_bytes,
-            },
+            sender,
+            driver_task,
+        })
+    }
+
+    /// Connect over QUIC for bare calls: the same checks as
+    /// [`Self::dial_quic`], without HTTP/3.
+    async fn dial_calls(
+        &self,
+        config: &quinn::ClientConfig,
+        destination: &PeerDestination,
+        deadline: Instant,
+        connection_cancel: &CancellationToken,
+    ) -> Result<Dialed, PeerTransportError> {
+        let failed = |error: String| PeerTransportError::Quic(error);
+        let connecting = self
+            .endpoint
+            .connect_with(
+                config.clone(),
+                destination.address,
+                &destination.server_name,
+            )
+            .map_err(|error| failed(error.to_string()))?;
+        let connection = with_checkout_deadline(&self.cancel, deadline, connecting)
+            .await?
+            .map_err(|error| failed(error.to_string()))?;
+        configure_quic_connection(&connection, &self.limits)?;
+        let identity = verified_peer_identity(&connection).map_err(map_probe_error)?;
+        if let Err(error) = self.pin_provider.snapshot().verify(&identity) {
+            connection.close(quinn::VarInt::from_u32(0), b"");
+            return Err(map_probe_error(error));
+        }
+        let opener = quic::Opener::new(connection.clone(), self.limits.max_chunk_bytes);
+        let (cancel, follow) = (connection_cancel.clone(), opener.clone().follow());
+        let driver_task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Ok(()),
+                result = follow => result,
+            }
+        });
+        Ok(Dialed {
+            link: PeerLink::Quic(connection),
+            identity,
+            sender: RequestSender::CallsQuic(opener),
             driver_task,
         })
     }
@@ -5473,6 +5543,25 @@ where
                         }
                     };
                     match connection {
+                        Established::Quic(connection) if quic::is_calls(&connection) => {
+                            if !limits.calls_over_quic {
+                                connection.close(quinn::VarInt::from_u32(0), b"not accepted");
+                                return Err(PeerTransportError::PolicyRejected);
+                            }
+                            tcp::serve_connection(
+                                tcp::over_quic(connection)?,
+                                &pin_provider,
+                                &limits,
+                                policy,
+                                handler,
+                                diagnostics_slot,
+                                connection_cancel,
+                                mode,
+                                planned,
+                                handshake_deadline,
+                            )
+                            .await
+                        }
                         Established::Quic(connection) => {
                             serve_incoming_connection(
                                 connection,

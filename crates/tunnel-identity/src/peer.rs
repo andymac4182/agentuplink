@@ -230,7 +230,9 @@ pub fn server_config(
             provider,
         )?)
         .with_cert_resolver(resolver);
-    config.alpn_protocols = vec![b"h3".to_vec()];
+    // The second is a trial's, and is refused after the handshake unless the
+    // relay accepts it (`PeerServer::accepting`).
+    config.alpn_protocols = vec![b"h3".to_vec(), b"agentuplink-calls/1".to_vec()];
     disable_server_resumption(&mut config);
     Ok(Arc::new(config))
 }
