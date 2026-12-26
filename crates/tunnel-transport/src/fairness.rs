@@ -26,6 +26,14 @@
 //! A `101 Switching Protocols` response never carries the close, and nothing
 //! is ever cut mid-response.  Outside pressure nothing changes.
 //!
+//! **Work.** Turnover is decided when a request is answered, so it does not
+//! reach a connection on which nothing is answered any more.  Under pressure
+//! a connection without work for [`ListenerTurnover::max_age`] is closed too.
+//! Work is a request that is being answered, an answer that waits for its own
+//! source, such as an event stream, or an answer of which the client takes at
+//! least [`WORK_BYTES`] in that time.  Such a connection is asked to finish
+//! first and closed at the next look, even if an answer is still untaken.
+//!
 //! **Hand-off.** A freed permit must reach a client that was waiting, not the
 //! recycled client's own immediate reconnect, which is usually already in the
 //! listen backlog when the permit frees.  So on a listener with turnover, a
@@ -50,13 +58,17 @@
 //! or payload is retained.
 
 use std::{
+    pin::Pin,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 
+use bytes::Buf;
+use hyper::body::{Body, Frame, SizeHint};
 use tokio_util::sync::CancellationToken;
 
 use mesh_transport::RecordSocketDiagnostics;
@@ -244,6 +256,10 @@ fn pack_episode_mark(episode: u64, requests_before_episode: u64) -> u64 {
     (episode << BASELINE_BITS) | requests_before_episode.min(BASELINE_MASK)
 }
 
+/// How much of its answers a client has to take for it to count as work.  A
+/// link that carries less than this in ten seconds is slower than any phone's.
+const WORK_BYTES: u64 = 16 * 1024;
+
 /// One served connection's turnover state.
 #[derive(Debug)]
 pub(crate) struct ConnectionTurnover {
@@ -258,6 +274,12 @@ pub(crate) struct ConnectionTurnover {
     episode_mark: AtomicU64,
     /// Set by the one response that recycles this connection.
     recycled: AtomicBool,
+    /// Requests being answered, and answers that wait for their source.
+    working: AtomicU32,
+    /// When there was last any work.
+    worked_ms: AtomicU64,
+    /// What the client took since then.
+    taken: AtomicU64,
     /// Cancelled once an HTTP/2 connection is to send GOAWAY.
     pub(crate) goaway: CancellationToken,
 }
@@ -272,6 +294,9 @@ impl ConnectionTurnover {
             requests: AtomicU64::new(0),
             episode_mark: AtomicU64::new(pack_episode_mark(0, 0)),
             recycled: AtomicBool::new(false),
+            working: AtomicU32::new(0),
+            worked_ms: AtomicU64::new(now_mark()),
+            taken: AtomicU64::new(0),
             goaway: CancellationToken::new(),
         })
     }
@@ -279,6 +304,52 @@ impl ConnectionTurnover {
     /// Count one dispatched request.
     pub(crate) fn on_request(&self) {
         self.requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Something is being worked on until the guard is dropped.
+    pub(crate) fn work(self: &Arc<Self>) -> Work {
+        self.working.fetch_add(1, Ordering::AcqRel);
+        Work(self.clone())
+    }
+
+    fn worked(&self) {
+        self.taken.store(0, Ordering::Release);
+        self.worked_ms.store(now_mark(), Ordering::Release);
+    }
+
+    fn client_took(&self, bytes: u64) {
+        if self.taken.fetch_add(bytes, Ordering::AcqRel) + bytes >= WORK_BYTES {
+            self.worked();
+        }
+    }
+
+    /// Whether the listener is full and there was no work here for too long.
+    fn is_idle_under_pressure(&self) -> bool {
+        let now = now_mark();
+        self.pressure.current(now).is_some()
+            && self.working.load(Ordering::Acquire) == 0
+            && Duration::from_millis(now.saturating_sub(self.worked_ms.load(Ordering::Acquire)))
+                >= self.policy.max_age
+    }
+
+    /// Resolves at a look at this connection that finds it without work while
+    /// the listener is full.
+    pub(crate) async fn idle_under_pressure(&self) {
+        let look =
+            (self.policy.max_age / 10).clamp(Duration::from_millis(50), Duration::from_secs(1));
+        loop {
+            tokio::time::sleep(look).await;
+            if self.is_idle_under_pressure() {
+                return;
+            }
+        }
+    }
+
+    /// The connection is closed for want of work.
+    pub(crate) fn closes_idle(&self) {
+        if !self.recycled.swap(true, Ordering::AcqRel) {
+            self.pressure.record_recycle();
+        }
     }
 
     /// Whether this connection is to close after the response now being
@@ -324,6 +395,79 @@ impl ConnectionTurnover {
         }
         self.pressure.record_recycle();
         true
+    }
+}
+
+/// Holds [`ConnectionTurnover::work`].
+pub(crate) struct Work(Arc<ConnectionTurnover>);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.0.worked();
+        self.0.working.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A response body that tells whether the client or its own source is slow.
+///
+/// Hyper asks for the next frame only when the client has room for it, so a
+/// body that was asked and has nothing waits for its source, and one that is
+/// not asked waits for the client.
+pub struct WatchedBody<B> {
+    body: B,
+    turnover: Option<Arc<ConnectionTurnover>>,
+    /// Asked, and waiting for the source.
+    waits: Option<Work>,
+    /// The last frame's size, taken once the next one is asked for.
+    handed: u64,
+}
+
+impl<B> WatchedBody<B> {
+    pub(crate) fn new(body: B, turnover: Option<Arc<ConnectionTurnover>>) -> Self {
+        Self {
+            body,
+            turnover,
+            waits: None,
+            handed: 0,
+        }
+    }
+}
+
+impl<B: Body + Unpin> Body for WatchedBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = &mut *self;
+        let Some(turnover) = &this.turnover else {
+            return Pin::new(&mut this.body).poll_frame(context);
+        };
+        if this.handed > 0 {
+            turnover.client_took(std::mem::take(&mut this.handed));
+        }
+        let polled = Pin::new(&mut this.body).poll_frame(context);
+        if polled.is_pending() && this.waits.is_none() {
+            this.waits = Some(turnover.work());
+        }
+        let frame = ready!(polled);
+        this.waits = None;
+        if let Some(Ok(frame)) = &frame
+            && let Some(data) = frame.data_ref()
+        {
+            this.handed = data.remaining() as u64;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 
