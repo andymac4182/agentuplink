@@ -5852,6 +5852,18 @@ where
                 requested_mode = PeerShutdownMode::PlannedDrain;
                 break;
             }
+            // Before the next one: it holds its memory until then, and there may
+            // always be a next one.
+            Some(result) = tasks.join_next() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(?error, "peer connection closed"),
+                    Err(error) => {
+                        supervisor_error = Some(PeerTransportError::Task(error));
+                        break;
+                    }
+                }
+            }
             incoming = async {
                 tokio::select! {
                     incoming = endpoint.accept() => incoming.map(|incoming| Incoming::Quic(Box::new(incoming))),
@@ -5962,16 +5974,6 @@ where
                         }
                     }
                 });
-            }
-            Some(result) = tasks.join_next() => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "peer connection closed"),
-                    Err(error) => {
-                        supervisor_error = Some(PeerTransportError::Task(error));
-                        break;
-                    }
-                }
             }
         }
     }
@@ -6101,6 +6103,18 @@ where
                 drain.on_event(DrainEvent::PlannedRequested);
                 break;
             }
+            // Before the next one: it holds its memory until then, and there may
+            // always be a next one.
+            Some(result) = stream_tasks.join_next() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer stream closed"),
+                    Err(error) => {
+                        connection_error = Some(PeerTransportError::Task(error));
+                        break;
+                    }
+                }
+            }
             result = h3_connection.accept() => {
                 let resolver = match result {
                     Ok(Some(resolver)) => resolver,
@@ -6161,16 +6175,6 @@ where
                     )
                     .await
                 });
-            }
-            Some(result) = stream_tasks.join_next() => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer stream closed"),
-                    Err(error) => {
-                        connection_error = Some(PeerTransportError::Task(error));
-                        break;
-                    }
-                }
             }
         }
     }
