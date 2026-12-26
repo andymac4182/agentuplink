@@ -22,6 +22,9 @@ use crate::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
+#[path = "peer_exit_group_tests.rs"]
+mod group;
+
 /// Long enough to see that nothing more happens.
 const QUIET: Duration = Duration::from_millis(600);
 const PERMITS: usize = 8;
@@ -48,19 +51,26 @@ impl ProxyIngress {
     }
 
     async fn with_slots(label: &str, wait: Duration, slots: usize) -> Self {
-        Self::build(label, wait, slots, false).await
+        Self::build(label, wait, slots, crate::RelayLimits::default()).await
     }
 
     /// Both relays, the exit and the service allow BODY_ZSTD records.
     async fn with_body_zstd(label: &str, wait: Duration) -> Self {
-        Self::build(label, wait, 1, true).await
+        let owner = crate::RelayLimits {
+            http_body_zstd: true,
+            ..crate::RelayLimits::default()
+        };
+        Self::build(label, wait, 1, owner).await
     }
 
-    async fn build(label: &str, wait: Duration, slots: usize, http_body_zstd: bool) -> Self {
-        let owner_limits = crate::config::RelayLimits {
-            http_body_zstd,
-            ..crate::config::RelayLimits::default()
-        };
+    async fn build(
+        label: &str,
+        wait: Duration,
+        slots: usize,
+        owner_limits: crate::RelayLimits,
+    ) -> Self {
+        let http_body_zstd = owner_limits.http_body_zstd;
+        let operation_timeout = owner_limits.operation_timeout;
         let relays = TwoRelays::start_with(label, owner_limits).await;
         relays
             .fixture
@@ -92,6 +102,7 @@ impl ProxyIngress {
             max_waiting_per_exit: Some(4),
             max_exit_wait: Some(wait),
             http_body_zstd,
+            operation_timeout,
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));

@@ -1,5 +1,5 @@
-//! Small local groups can read visibility, permissions and presence in
-//! one bounded script. This uses the same indices, scripts, decoders and
+//! An exit group reads visibility, permissions and presence in one bounded
+//! script. This uses the same indices, scripts, decoders and
 //! clocks as the separate reads. The group index only narrows candidates.
 use super::{
     AUTHORIZED_OWNER_SOURCE, AuthenticatedConsumer, CachedReadOnlyScript, CatalogError, DateTime,
@@ -7,17 +7,17 @@ use super::{
     parse_authorized_owner, parse_visibility_reply,
 };
 use crate::{Catalog, ServiceCandidates, ServiceOwnerQuery};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-// Keep at most the existing pair of member checks inside one Redis command.
+// Check at most the 32 members that a group may have inside one Redis command.
 // Larger or unfamiliar sets return the complete ordinary listing before
 // looking up any owner. One service filter means 8 device + 6 service fields.
 // ARGV[1..12] and KEYS[1..2] are exactly the normal visibility read.
 // ARGV[13..19] add read start, incarnation, run binding, owner key prefix,
-// operation, service type and one exact capability document. ARGV[20] is
-// an optional second document. ARGV[21] optionally narrows discovery to a
-// group. No policy decisions depend on Lua parsing the capability JSON.
+// operation, service type and one exact capability document, or nothing for
+// any. ARGV[20] is an optional second document. ARGV[21] optionally narrows
+// discovery to a group. No policy decisions depend on Lua parsing the capability JSON.
 static SOURCE: LazyLock<String> = LazyLock::new(|| {
     [
         "local function visible(KEYS, ARGV)\n",
@@ -32,16 +32,19 @@ if ARGV[21] and ARGV[21] ~= '' then
 end
 local list = visible(view, ARGV)
 local result = {{list}}
-if list[1] ~= 'ok' or (list[2] ~= '1' and list[2] ~= '2') then return result end
-local count = tonumber(list[2])
+local count = list[1] == 'ok' and tonumber(list[2]) or 0
+if count < 1 or count > 32 then return result end
 if #list ~= 2 + count * 14 then return result end
 local tenant, service = ARGV[2], ARGV[4]
 for i = 3, #list, 14 do
   if list[i] ~= tenant or list[i+7] ~= '1' or list[i+8] ~= service
      or list[i+9] ~= ARGV[18]
-     or (list[i+11] ~= ARGV[19] and list[i+11] ~= ARGV[20]) then return result end
+     or (ARGV[19] ~= '' and list[i+11] ~= ARGV[19] and list[i+11] ~= ARGV[20]) then return result end
 end
 local base = ARGV[1]
+-- Without capabilities the caller judges the members, so one that cannot be
+-- read is only named. Otherwise every member counts, and the read fails.
+local any = ARGV[19] == ''
 local args = {ARGV[7], ARGV[13], ARGV[10], ARGV[11], ARGV[14], ARGV[15], ARGV[17]}
 for i = 3, #list, 14 do
   local device = list[i+1]
@@ -49,7 +52,9 @@ for i = 3, #list, 14 do
   local keys = {grant, KEYS[2], KEYS[1], base .. 'device:' .. tenant .. ':' .. device,
     base .. 'service:' .. tenant .. ':' .. device .. ':' .. service,
     ARGV[16] .. device, KEYS[3], KEYS[4]}
-  local checked = check(keys, args)
+  local ok, checked = true, nil
+  if any then ok, checked = pcall(check, keys, args) else checked = check(keys, args) end
+  if not ok then checked = {{'unreadable'}} end
   table.insert(checked, 1, {device})
   result[#result + 1] = checked
 end
@@ -246,7 +251,7 @@ impl RedisCatalog {
                 .await?
                 .map(|consumer| (consumer, None)))
         };
-        if self.deployment_incarnation.is_none() || !(1..=2).contains(&query.capabilities.len()) {
+        if self.deployment_incarnation.is_none() || query.capabilities.len() > 2 {
             return identity_only().await;
         }
         let incarnation = self.configured_incarnation()?;
@@ -275,6 +280,8 @@ impl RedisCatalog {
             }
             args.push(encoded);
         }
+        // Nothing here accepts any capability document.
+        args.resize_with(args.len().max(19), String::new);
         if let Some(group) = query.group_id {
             args.resize_with(20, String::new);
             args.push(group.to_string());
@@ -343,11 +350,13 @@ fn parse_candidates(
     if checks.is_empty() {
         return Ok(ServiceCandidates::listed(visible));
     }
-    if checks.len() > 2 || checks.len() != visible.len() {
+    if checks.len() > crate::MAX_CHECKED_CANDIDATES || checks.len() != visible.len() {
         return Err(invalid());
     }
     let mut authorized = BTreeMap::new();
-    let mut previous = None;
+    let mut seen = BTreeSet::new();
+    let mut unreadable = BTreeSet::new();
+    let mut text = [0; uuid::fmt::Hyphenated::LENGTH];
     for (device, reply) in visible.iter().zip(checks) {
         let ([id], checked) = reply
             .split_first()
@@ -359,16 +368,16 @@ fn parse_candidates(
         let [service] = device.services.as_slice() else {
             return Err(invalid());
         };
-        if id != &device.device_id.to_string()
-            || previous == Some(device.device_id)
+        if id != device.device_id.hyphenated().encode_lower(&mut text)
+            || !seen.insert(device.device_id)
             || !device.lists_service(principal.tenant_id, device.device_id, query.service_id)
             || service.service_type != query.service_type
-            || !query.capabilities.contains(&service.capabilities)
+            || !(query.capabilities.is_empty()
+                || query.capabilities.contains(&service.capabilities))
         {
             return Err(invalid());
         }
-        previous = Some(device.device_id);
-        if let Some(pair) = parse_authorized_owner(
+        let read = parse_authorized_owner(
             checked,
             principal,
             device.device_id,
@@ -376,16 +385,23 @@ fn parse_candidates(
             query.operation,
             started,
             incarnation,
-        )? {
-            if pair.0.revision != device.grant_revision {
-                return Err(invalid());
+        );
+        match read {
+            Ok(None) => {}
+            Ok(Some(pair)) if pair.0.revision == device.grant_revision => {
+                authorized.insert(device.device_id, pair);
             }
-            authorized.insert(device.device_id, pair);
+            _ if query.capabilities.is_empty() => {
+                unreadable.insert(device.device_id);
+            }
+            Ok(Some(_)) => return Err(invalid()),
+            Err(error) => return Err(error),
         }
     }
     Ok(ServiceCandidates {
         visible,
         authorized: Some(authorized),
+        unreadable,
     })
 }
 
@@ -495,6 +511,23 @@ mod tests {
             let mut invalid = reply.clone();
             invalid[row][col][field] = value;
             assert!(parse(&invalid).is_err());
+            // Without capabilities the caller judges the member. Then a grant
+            // or an owner that cannot be read only names it, but a row for
+            // another device or service still fails the read.
+            let any = ServiceOwnerQuery {
+                capabilities: &[],
+                ..query
+            };
+            let read = parse_candidates(&invalid, &principal, any, started, "test");
+            match (row, col, field) {
+                (1, 2, _) | (0, 0, 8) => {
+                    let read = read.unwrap();
+                    assert_eq!(read.unreadable, BTreeSet::from([id]));
+                    assert!(read.authorized.unwrap().is_empty());
+                }
+                (0, 0, 13) => assert!(read.unwrap().unreadable.is_empty()),
+                _ => assert!(read.is_err()),
+            }
         }
         assert!(parse(&[]).is_err());
         assert!(parse(&[vec![listed.clone()], vec![]]).is_err());

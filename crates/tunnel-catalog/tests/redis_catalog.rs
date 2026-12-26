@@ -1650,10 +1650,9 @@ async fn redis_service_candidates_keep_visibility_and_owner_checks_atomic() {
     let check = async |who: &AuthenticatedConsumer, q: ServiceOwnerQuery<'_>| {
         lookup(who, q, Utc::now()).await.unwrap().unwrap()
     };
-    // Over the pair bound the caller must receive all three visible members.
     let listing = check(&principal, query).await;
     assert_eq!(listing.visible.len(), 3);
-    assert!(listing.authorized.is_none());
+    assert_eq!(listing.authorized.unwrap().len(), 3);
     catalog
         .revoke_grant(
             principal.tenant_id,
@@ -1782,6 +1781,16 @@ async fn redis_service_candidates_keep_visibility_and_owner_checks_atomic() {
             .unwrap();
     };
     change_b(&caps[1]).await;
+    // Without a list the caller judges them, and every owner is read.
+    let any = ServiceOwnerQuery {
+        capabilities: &[],
+        ..query
+    };
+    // The one it cannot read is named, and does not hide the others.
+    let judged = check(&principal, any).await;
+    assert_eq!(judged.unreadable, BTreeSet::from([a]));
+    assert_eq!(judged.visible.len(), 2);
+    assert!(judged.authorized.unwrap().keys().eq([&b]));
     let mixed = check(
         &principal,
         ServiceOwnerQuery {
@@ -1811,7 +1820,6 @@ async fn redis_service_candidates_keep_visibility_and_owner_checks_atomic() {
     let identity = &records.identities[0];
     for (authority, profiles) in [
         (&unbound, &caps[..]),
-        (&catalog, &caps[..0]),
         (&catalog, &three[..]),
         (&catalog, &large[..]),
     ] {
