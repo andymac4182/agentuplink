@@ -70,7 +70,7 @@ mod terminal_ack;
 pub(crate) use m2_http::HttpPoolScope;
 mod stream_state;
 use crate::http_forward::{HttpActorRequest, HttpHandlers};
-pub(crate) use candidate_redial::UpgradeRefusal;
+pub(crate) use candidate_redial::{NotOpened, UpgradeRefusal};
 use candidate_warm::{
     CandidateWarm, FillerWrite, WARM_CLOSE_LIMIT, WarmEvent, WarmReading, WarmTotals, WarmWriting,
 };
@@ -3893,6 +3893,7 @@ impl M2Actor {
             candidate_warm: self.warm_totals.snapshot(),
             control_queue: self.control_queue_counts,
             http_body_zstd: self.http_body_zstd.snapshot(),
+            tcp_start: self.config.connection.tcp_start_counts(),
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -9783,20 +9784,35 @@ impl M2Actor {
             // inside the sooner of this attempt's deadline and the ticket's
             // lifetime; see `candidate_redial`.  Every path that supersedes
             // the attempt aborts and joins this task first.
+            // M7-C260: a recovery candidate that did not reach a relay is
+            // redialled too.  A scheduled one is not: its old carrier still
+            // works, and the owner is told at once (E1-41).
+            let mut reach_within = candidate_redial::REACH;
+            let (data_url, tls, ticket, stop) = (&data_url, &tls, &ticket, &cancellation);
             let socket = candidate_redial::dial_outcome(
-                || async {
-                    let mut refusal = None;
-                    super::open_socket_noting_refusal(
-                        &data_url,
-                        tls.clone(),
-                        Some(&ticket),
-                        super::DATA_SUBPROTOCOL,
-                        MAX_FRAME_LEN,
-                        &cancellation,
-                        &mut refusal,
-                    )
-                    .await
-                    .map_err(|_| refusal)
+                || {
+                    let mut dial = super::reach::Dial {
+                        reach_within: recovery.then_some(reach_within),
+                        not_opened: None,
+                    };
+                    reach_within = reach_within.saturating_mul(2);
+                    async move {
+                        super::open_socket_noting_refusal(
+                            data_url,
+                            tls.clone(),
+                            Some(ticket),
+                            super::DATA_SUBPROTOCOL,
+                            MAX_FRAME_LEN,
+                            stop,
+                            &mut dial,
+                        )
+                        .await
+                        .map_err(|_| {
+                            dial.not_opened.filter(|reason| {
+                                recovery || *reason != candidate_redial::NotOpened::Unreached
+                            })
+                        })
+                    }
                 },
                 dial_timeout,
                 &cancellation,
@@ -12208,7 +12224,7 @@ mod tests {
         sync::{Notify, watch},
         time::timeout,
     };
-    use tokio_tungstenite::{WebSocketStream, accept_async, connect_async};
+    use tokio_tungstenite::{WebSocketStream, accept_async};
 
     const TEST_OWNER_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -22983,7 +22999,7 @@ mod tests {
             .map_err(|error| format!("test websocket listener should have an address: {error}"))?;
         let result = timeout(TEST_SETUP_TIMEOUT, async {
             let client = async {
-                connect_async(format!("ws://{address}"))
+                super::super::plain_test_socket(address)
                     .await
                     .map_err(|error| format!("test websocket client handshake failed: {error}"))
             };
@@ -23000,10 +23016,7 @@ mod tests {
         })
         .await
         .map_err(|_| "test websocket setup exceeded its bounded deadline".to_owned())??;
-        #[cfg(feature = "masque")]
-        return Ok((result.0.0.into(), result.1));
-        #[cfg(not(feature = "masque"))]
-        Ok((result.0.0, result.1))
+        Ok(result)
     }
 
     fn runtime_welcome() -> tunnel_protocol::Welcome {

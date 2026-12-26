@@ -55,6 +55,9 @@ pub(super) const DEVICES: Uuid = Uuid::nil();
 /// can read the claim meanwhile.
 pub(super) const CLAIMS: Uuid = Uuid::max();
 
+/// Hold this instead of a tenant to hold the answers to owner reads.
+pub(super) const OWNERS: Uuid = Uuid::from_u128(1);
+
 impl GatedCatalog {
     pub(super) fn new(inner: Arc<MemoryCatalog>) -> Self {
         Self {
@@ -372,7 +375,9 @@ impl Catalog for GatedCatalog {
         at: DateTime<Utc>,
     ) -> Result<Option<OwnerClaim>> {
         self.owner_reads.fetch_add(1, Ordering::AcqRel);
-        self.inner.current_owner(tenant, device, at).await
+        let owner = self.inner.current_owner(tenant, device, at).await;
+        self.wait_while_held(OWNERS).await;
+        owner
     }
 
     async fn issue_attachment_ticket(

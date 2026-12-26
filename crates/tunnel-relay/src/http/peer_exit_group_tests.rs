@@ -232,6 +232,43 @@ async fn a_grant_withdrawn_while_a_list_is_kept_holds_for_the_next_call() {
     assert!(other.open_within(QUIET).await.is_none(), "nothing was sent");
 }
 
+/// Two callers with the same grants take turns within a list's first half
+/// second. Each reads the group once and then goes by its own list. If they
+/// shared one, each would find the other's and read the group again.
+#[tokio::test]
+async fn a_kept_list_belongs_to_one_caller() {
+    let (mut ingress, _, mut other, selector) = listed("peer-group-list-callers").await;
+    ingress.relays.seed_a_member_without_a_grant().await;
+    ingress
+        .seed(CatalogFixture {
+            grants: vec![GrantSpec {
+                principal_id: stranger_id(),
+                ..proxy_grant(other.key.device_id)
+            }],
+            ..CatalogFixture::default()
+        })
+        .await;
+    let mut tokens = [SUBJECT, STRANGER].map(|who| ingress.relays.token_for(who));
+    let mut costs = Vec::new();
+    // Until a slow computer has done it in time.
+    for _ in 0..20 {
+        tokio::time::sleep(crate::config::MAX_EXIT_GROUP_LIST).await;
+        let started = Instant::now();
+        costs.clear();
+        for _ in 0..4 {
+            std::mem::swap(&mut ingress.relays.token, &mut tokens[0]);
+            costs.push(to_the_second(&ingress, &selector, &mut other).await);
+            std::mem::swap(&mut ingress.relays.token, &mut tokens[0]);
+            tokens.swap(0, 1);
+        }
+        if started.elapsed() < Duration::from_millis(500) {
+            break;
+        }
+    }
+    assert_eq!(costs, [(1, 0), (1, 0), (0, 1), (0, 1)]);
+    ingress.relays.shutdown().await;
+}
+
 /// The common read may bring exits of other groups, from an index that is not
 /// ready, and exits that can't take this call's workload. One of those that
 /// cannot be read stops no call, but one that could have taken it does.
@@ -559,6 +596,39 @@ async fn a_call_whose_way_failed_goes_to_another_exit_once() {
     assert_eq!((status, &body["code"]), (503, &"PEER_UNAVAILABLE".into()));
     assert!(off.here.open_within(QUIET).await.is_none());
     off.ingress.relays.shutdown().await;
+}
+
+/// Two exits are at the relay that is gone, and nothing says so yet. The call
+/// finds out twice, and does not go on to the exit here, which has a place.
+#[tokio::test]
+async fn a_call_moves_no_second_time() {
+    let mut group = Watched::moving("peer-group-moves-once", 1).await;
+    let id = group.selector.rsplit(' ').next().expect("the group");
+    let id = Uuid::parse_str(id).expect("the group");
+    let mut third = group.ingress.second_exit(Uuid::new_v4(), id).await;
+    // The next turns are those of the two there, whichever comes first.
+    loop {
+        let call = group.call().await;
+        let here = tokio::select! {
+            _ = group.here.answer_open() => true,
+            _ = group.there.answer_open() => false,
+            _ = third.answer_open() => false,
+        };
+        call.await.expect("an answer");
+        if here {
+            break;
+        }
+    }
+    group.ingress.relays.fixture.stop_server().await;
+    let (status, body) = group.call().await.await.expect("an answer");
+    assert_eq!((status, &body["code"]), (503, &"PEER_UNAVAILABLE".into()));
+    assert!(group.here.open_within(QUIET).await.is_none(), "it stopped");
+    // Both had their turn: the next call begins with the exit here.
+    let call = group.call().await;
+    group.here.answer_open().await;
+    assert_refused(&call.await.expect("an answer"), 503, "DEVICE_REJECTED", "");
+    group.settled().await;
+    group.ingress.relays.shutdown().await;
 }
 
 /// The other relay takes the call and resets it before any answer. The request

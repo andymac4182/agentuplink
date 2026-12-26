@@ -513,6 +513,72 @@ impl OidcVerifier {
         })
     }
 
+    /// Who a request says it is from, proven by the token's signature alone.
+    ///
+    /// It asks no catalog, so a request can be judged before it takes a place
+    /// on the relay, and one without a valid token never holds a place. The
+    /// check is made at once: it takes 20 to 40 us for a new token, and any
+    /// line for it could be filled with forged ones.
+    ///
+    /// The claims are not an identity yet: [`OidcVerifier::resolve_for_scope`]
+    /// or [`OidcVerifier::resolve_for_service`] reads that. The scopes are
+    /// judged there too, so a missing one is named only to a known consumer.
+    ///
+    /// A request that waited asks again: a key that was taken back and a token
+    /// that has expired since are refused then.
+    pub fn identify(&self, authorization: &str) -> Result<ValidatedClaims, OidcError> {
+        self.validate_token_claims(bearer_token(authorization)?)
+    }
+
+    /// Whether these claims hold every scope that such a request needs. This
+    /// says nothing yet about whether the deployment knows the consumer.
+    #[must_use]
+    pub fn holds_scopes(&self, claims: &ValidatedClaims, required_scope: Option<&str>) -> bool {
+        self.require_configured_scopes(claims).is_ok()
+            && required_scope.is_none_or(|scope| claims.scopes.contains(scope))
+    }
+
+    /// The consumer that [`OidcVerifier::identify`] proved.
+    pub async fn resolve(
+        &self,
+        catalog: &dyn Catalog,
+        claims: ValidatedClaims,
+        tenant_id: Option<Uuid>,
+    ) -> Result<AuthenticatedConsumer, OidcError> {
+        self.resolve_access(catalog, claims, tenant_id, None, None)
+            .await
+            .map(|(access, _)| access.consumer)
+    }
+
+    /// [`OidcVerifier::authenticate_for_scope`] for claims that
+    /// [`OidcVerifier::identify`] returned.
+    pub async fn resolve_for_scope(
+        &self,
+        catalog: &dyn Catalog,
+        claims: ValidatedClaims,
+        tenant_id: Option<Uuid>,
+        required_scope: &str,
+    ) -> Result<ValidatedAccessToken, OidcError> {
+        let scope = non_empty(required_scope.to_owned(), "OIDC scope")?;
+        self.resolve_access(catalog, claims, tenant_id, Some(&scope), None)
+            .await
+            .map(|(access, _)| access)
+    }
+
+    /// [`OidcVerifier::authenticate_for_service`] for claims that
+    /// [`OidcVerifier::identify`] returned.
+    pub async fn resolve_for_service(
+        &self,
+        catalog: &dyn Catalog,
+        claims: ValidatedClaims,
+        tenant_id: Option<Uuid>,
+        query: crate::ServiceQuery<'_>,
+    ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
+        let scope = non_empty(query.operation().to_owned(), "OIDC scope")?;
+        self.resolve_access(catalog, claims, tenant_id, Some(&scope), Some(query))
+            .await
+    }
+
     /// Validate and resolve a consumer identity for a tenant.  The tenant
     /// hint is checked against the catalog; no JWT tenant claim is trusted.
     pub async fn authenticate(
@@ -559,30 +625,9 @@ impl OidcVerifier {
         tenant_id: Option<Uuid>,
         query: crate::ServiceQuery<'_>,
     ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
-        let token = self.check_token(authorization, query.operation())?;
-        Self::resolve_for_service(catalog, token, tenant_id, query).await
-    }
-
-    /// The first half of [`Self::authenticate_for_service`]: everything about
-    /// the token that needs no catalog. It says nothing yet about whether the
-    /// deployment knows the consumer.
-    pub fn check_token(
-        &self,
-        authorization: &str,
-        required_scope: &str,
-    ) -> Result<CheckedToken, OidcError> {
-        let scope = non_empty(required_scope.to_owned(), "OIDC scope")?;
-        self.check_access(authorization, Some(&scope))
-    }
-
-    /// The second half: resolve the consumer afresh, together with `query`.
-    pub async fn resolve_for_service(
-        catalog: &dyn Catalog,
-        token: CheckedToken,
-        tenant_id: Option<Uuid>,
-        query: crate::ServiceQuery<'_>,
-    ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
-        Self::resolve_access(catalog, token, tenant_id, Some(query)).await
+        let scope = non_empty(query.operation().to_owned(), "OIDC scope")?;
+        self.authenticate_access(catalog, authorization, tenant_id, Some(&scope), Some(query))
+            .await
     }
 
     async fn authenticate_access(
@@ -593,34 +638,23 @@ impl OidcVerifier {
         required_scope: Option<&str>,
         query: Option<crate::ServiceQuery<'_>>,
     ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
-        let token = self.check_access(authorization, required_scope)?;
-        Self::resolve_access(catalog, token, tenant_id, query).await
-    }
-
-    fn check_access(
-        &self,
-        authorization: &str,
-        required_scope: Option<&str>,
-    ) -> Result<CheckedToken, OidcError> {
-        let token = bearer_token(authorization)?;
-        if token.len() > self.config.max_token_bytes {
-            return Err(OidcError::InvalidToken);
-        }
-        let claims = self.validate_token_claims(token)?;
-        // Only a signed token with every required scope can request a
-        // service read. An insufficient scope still takes the identity-only
-        // path. Defer that refusal until identity and expiry are checked.
-        let scoped = self.require_configured_scopes(&claims).is_ok()
-            && required_scope.is_none_or(|scope| claims.scopes.contains(scope));
-        Ok(CheckedToken { claims, scoped })
+        let claims = self.validate_token_claims(bearer_token(authorization)?)?;
+        self.resolve_access(catalog, claims, tenant_id, required_scope, query)
+            .await
     }
 
     async fn resolve_access(
+        &self,
         catalog: &dyn Catalog,
-        CheckedToken { claims, scoped }: CheckedToken,
+        claims: ValidatedClaims,
         tenant_id: Option<Uuid>,
+        required_scope: Option<&str>,
         query: Option<crate::ServiceQuery<'_>>,
     ) -> Result<(ValidatedAccessToken, Option<crate::ServiceRead>), OidcError> {
+        // Only a signed token with every required scope can request a
+        // service read. An insufficient scope still takes the identity-only
+        // path. Defer that refusal until identity and expiry are checked.
+        let scoped = self.holds_scopes(&claims, required_scope);
         let resolved = if let Some(query) = query.filter(|_| scoped) {
             catalog
                 .resolve_consumer_for_service(
@@ -647,24 +681,22 @@ impl OidcVerifier {
     }
 }
 
-/// A signed, unexpired token whose consumer has not been looked up. It
-/// authorizes nothing.
-#[derive(Clone, Debug)]
-pub struct CheckedToken {
-    claims: ValidatedClaims,
-    scoped: bool,
-}
-
-impl CheckedToken {
-    /// Issuer and subject, for a token that holds every required scope.
-    #[must_use]
-    pub fn identity(&self) -> Option<(&str, &str)> {
-        self.scoped
-            .then_some((&*self.claims.issuer, &*self.claims.subject))
-    }
-}
-
 impl ValidatedClaims {
+    /// Who this is, for sharing the relay's places between callers before
+    /// the catalog has said more.
+    #[must_use]
+    pub fn caller(&self) -> CallerKey {
+        let mut hash = Sha256::new();
+        for part in [&self.issuer, &self.subject] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        let digest: [u8; 32] = hash.finalize().into();
+        let mut key = [0; 16];
+        key.copy_from_slice(&digest[..16]);
+        CallerKey(key)
+    }
+
     // The catalog lookup is an await boundary. A token that expired
     // while it was in flight cannot create a usable relay identity.
     fn bind_consumer(
@@ -772,7 +804,20 @@ fn bearer_token(authorization: &str) -> Result<&str, OidcError> {
         .ok_or(OidcError::MissingBearer)
 }
 
+/// One issuer and subject, in 16 bytes. One person who belongs to two tenants
+/// is one caller, since only the catalog knows the tenant.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CallerKey([u8; 16]);
+
+impl fmt::Debug for CallerKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CallerKey")
+    }
+}
+
+/// Only a verifier makes these.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ValidatedClaims {
     pub issuer: String,
     pub subject: String,
@@ -1891,6 +1936,39 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         assert!(!remembered(&verifier, &forged));
     }
 
+    /// Tokens share a slot, and one that differs from the remembered one in a
+    /// single bit of its digest, wherever that is, never gets its claims.
+    #[test]
+    fn a_remembered_token_is_found_by_its_whole_digest() {
+        let key = EdKey::generate();
+        let verifier = OidcVerifier::new(config(vec![key.approved(ED_KID)])).expect("verifier");
+        let snapshot = verifier.current_key_snapshot().expect("fresh keys");
+        let digest: [u8; 32] = super::Sha256::digest(b"a token").into();
+        let claims = super::ValidatedClaims {
+            issuer: ISSUER.to_owned(),
+            subject: "the remembered one".to_owned(),
+            scopes: std::collections::BTreeSet::new(),
+            expires_at: Utc::now() + chrono::Duration::seconds(60),
+        };
+        super::VerifiedToken {
+            digest,
+            snapshot: snapshot.clone(),
+            verified_at: Utc::now(),
+            claims: claims.clone(),
+        }
+        .remember();
+        for byte in 0..digest.len() {
+            let mut other = digest;
+            // The highest bit does not choose the slot.
+            other[byte] ^= 0x80;
+            assert_eq!(super::verified_slot(&other), super::verified_slot(&digest));
+            let found = super::VerifiedToken::find(&other, &snapshot);
+            assert!(found.is_none(), "byte {byte} is not compared");
+        }
+        let found = super::VerifiedToken::find(&digest, &snapshot);
+        assert!(found.is_some_and(|found| found == claims));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn refreshable_rsa_snapshot_replaces_as_one_set_and_expires_absolutely() {
         // Snapshot freshness uses Tokio's monotonic clock. Exercise the exact
@@ -2009,5 +2087,46 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
             .await
             .expect("publisher closes after the verifier clones drop")
             .expect("closed waiter task");
+    }
+
+    #[test]
+    fn a_caller_is_its_issuer_and_subject_and_nothing_else() {
+        let caller = |issuer: &str, subject: &str, scope: &str, expires_in| {
+            super::ValidatedClaims {
+                issuer: issuer.to_owned(),
+                subject: subject.to_owned(),
+                scopes: [scope.to_owned()].into(),
+                expires_at: Utc::now() + chrono::Duration::seconds(expires_in),
+            }
+            .caller()
+        };
+        let one = caller("https://a", "one", "x", 10);
+        assert_eq!(one, caller("https://a", "one", "y", 900), "another token");
+        assert_ne!(one, caller("https://a", "two", "x", 10));
+        assert_ne!(one, caller("https://b", "one", "x", 10));
+        // Moving a character from one part to the other makes another caller.
+        assert_ne!(caller("ab", "c", "x", 10), caller("a", "bc", "x", 10));
+        assert_eq!(format!("{one:?}"), "CallerKey", "no trace of who it is");
+    }
+
+    /// Keys taken back while a request waits count for it.
+    #[tokio::test]
+    async fn a_request_that_waited_is_proven_by_the_keys_of_now() {
+        let fixture = RsaFixture::generate();
+        let (verifier, publisher) = OidcVerifier::new_refreshable(
+            config(vec![fixture.approved("old-kid")]),
+            Duration::from_secs(60),
+        )
+        .expect("refreshable RSA verifier");
+        let token = format!("Bearer {}", fixture.sign("old-kid", &claims()));
+        verifier.identify(&token).expect("a valid token");
+        verifier.identify(&token).expect("a remembered one");
+        publisher
+            .replace(vec![fixture.approved("new-kid")])
+            .expect("a new set");
+        rejects(verifier.identify(&token), unknown_key);
+        rejects(verifier.identify(""), |error| {
+            matches!(error, OidcError::MissingBearer)
+        });
     }
 }

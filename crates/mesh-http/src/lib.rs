@@ -260,15 +260,12 @@ fn reserve_counter(
     length: usize,
     maximum: usize,
 ) -> Result<(), LimitExceeded> {
-    counter
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            used.checked_add(length).filter(|&next| next <= maximum)
-        })
-        .map(|_| ())
-        .map_err(|used| LimitExceeded::Body {
+    mesh_cache::budget::try_reserve_acq_rel(counter, length, maximum).map_err(|used| {
+        LimitExceeded::Body {
             observed: used.saturating_add(length),
             maximum,
-        })
+        }
+    })
 }
 
 #[cfg(test)]

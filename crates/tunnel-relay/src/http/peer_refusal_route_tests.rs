@@ -13,7 +13,7 @@
 
 use super::*;
 
-use crate::http::gated_catalog::GatedCatalog;
+use crate::http::gated_catalog::{GatedCatalog, OWNERS};
 use crate::{
     actor::SessionKey,
     http::{ECHO_STREAM_SUBPROTOCOL, consumer_router_with_peer_and_barriers},
@@ -76,6 +76,8 @@ enum OwnerAnswers {
     Never(Arc<AtomicUsize>),
     /// As in production, with a catalog that cannot read a consumer.
     WithoutConsumers(Arc<OnceLock<Arc<GatedCatalog>>>),
+    /// As in production, with a catalog that a test can hold.
+    Held(Arc<OnceLock<Arc<GatedCatalog>>>),
 }
 
 struct Answering<H> {
@@ -86,7 +88,9 @@ struct Answering<H> {
 impl<H: PeerIngressHandler> PeerIngressHandler for Answering<H> {
     fn handle(&self, request: InboundPeerRequest) -> PeerIngressHandlerFuture {
         match self.answers.clone() {
-            OwnerAnswers::AtOnce | OwnerAnswers::WithoutConsumers(_) => self.inner.handle(request),
+            OwnerAnswers::AtOnce | OwnerAnswers::WithoutConsumers(_) | OwnerAnswers::Held(_) => {
+                self.inner.handle(request)
+            }
             OwnerAnswers::AfterTheRequest(first) => Box::pin(async move {
                 let (mut send, mut recv) = request.split();
                 let _ = first.send(recv.recv_message().await?);
@@ -148,6 +152,10 @@ impl TwoRelays {
                     OwnerAnswers::WithoutConsumers(slot) => {
                         let failing = Arc::new(GatedCatalog::failing_consumers(catalog));
                         slot.get_or_init(|| failing).clone()
+                    }
+                    OwnerAnswers::Held(slot) => {
+                        let held = Arc::new(GatedCatalog::new(catalog));
+                        slot.get_or_init(|| held).clone()
                     }
                     _ => catalog,
                 };
@@ -230,6 +238,7 @@ impl TwoRelays {
             "echo".to_owned(),
             // Selected only when the relay's own switch is on.
             tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned(),
+            tunnel_protocol::http_open::FEATURE.to_owned(),
         ];
         let registration = fixture
             .handle
@@ -332,23 +341,7 @@ impl TwoRelays {
                 .enter_rotation_freeze_for_test(self.key.clone())
                 .await;
         }
-        self.fixture
-            .handle
-            .inbound_control(
-                self.key.clone(),
-                ControlMessage::Rejected(Rejected::new(
-                    "peer-route-test-refusal",
-                    open.message_id.clone(),
-                    self.key.session_id.clone(),
-                    self.key.epoch,
-                    open.stream_id,
-                    open.operation_id.clone(),
-                    refusal.code(),
-                    refusal.reason(),
-                )),
-            )
-            .await
-            .expect("the connector's REJECTED is delivered");
+        self.refuse(&open, refusal).await;
         open
     }
 
@@ -372,6 +365,26 @@ impl TwoRelays {
         })
         .await
         .expect("the forwarded stream's OPEN is queued at the owner")
+    }
+
+    async fn refuse(&self, open: &tunnel_protocol::Open, refusal: OpenRefusal) {
+        self.fixture
+            .handle
+            .inbound_control(
+                self.key.clone(),
+                ControlMessage::Rejected(Rejected::new(
+                    "peer-route-test-refusal",
+                    open.message_id.clone(),
+                    self.key.session_id.clone(),
+                    self.key.epoch,
+                    open.stream_id,
+                    open.operation_id.clone(),
+                    refusal.code(),
+                    refusal.reason(),
+                )),
+            )
+            .await
+            .expect("the connector's REJECTED is delivered");
     }
 
     /// Open a consumer echo stream on the ingress.
@@ -975,11 +988,55 @@ async fn mpath01_a_failed_consumer_read_is_not_followed_by_an_owner_read() {
     relays.shutdown().await;
 }
 
+/// The owner's read of its own claim takes longer than that claim still lasts.
+/// It is judged when the answer is there, so this relay is no owner any more.
+#[tokio::test]
+async fn an_owner_whose_lease_ends_during_its_own_read_refuses_the_request() {
+    let slot = Arc::default();
+    let answers = OwnerAnswers::Held(Arc::clone(&slot));
+    let mut relays =
+        TwoRelays::start_answering("lease-ends", crate::RelayLimits::default(), answers).await;
+    relays
+        .lose_the_device_but_keep_an_owner_claim("lease-ends")
+        .await;
+    let catalog = &relays.fixture.catalog;
+    let owner = catalog
+        .current_owner(tenant_id(), device_id(), Utc::now())
+        .await
+        .expect("read the owner")
+        .expect("an owner");
+    let ends = Utc::now() + ChronoDuration::milliseconds(700);
+    assert!(
+        catalog
+            .renew_owner(&owner.token, ends)
+            .await
+            .expect("shorten the lease")
+    );
+    let held = slot.get().expect("the owner's catalog");
+    held.hold(OWNERS);
+    let release = async {
+        held.until_held(1).await;
+        assert!(Utc::now() < ends, "the owner read its claim while it held");
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        held.release(OWNERS);
+    };
+    let ((head, body), ()) = tokio::join!(relays.http_forward_answer(), release);
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}\n{body}");
+    assert_eq!(body["execution"], "not_dispatched", "{head}\n{body}");
+    let snapshot = relays.fixture.handle.snapshot().await.expect("snapshot");
+    assert_eq!(
+        snapshot.peer_fault_diagnostics.stage_counts.get("lease"),
+        Some(&1),
+        "refused for the lease, before the grant is read"
+    );
+    relays.shutdown().await;
+}
+
 // ---- M6-C147: no live owner is the device being offline --------------------
 
-const STRANGER: &str = "peer-refusal-stranger";
+pub(super) const STRANGER: &str = "peer-refusal-stranger";
 
-fn stranger_id() -> Uuid {
+pub(super) fn stranger_id() -> Uuid {
     Uuid::from_u128(0x2200_0000_0000_0000_0000_0000_0000_00c7)
 }
 
@@ -988,7 +1045,7 @@ type Answer = (u16, bool, serde_json::Value);
 
 impl TwoRelays {
     /// A second tenant member with no grant on the device.
-    async fn seed_a_member_without_a_grant(&self) {
+    pub(super) async fn seed_a_member_without_a_grant(&self) {
         let mut stranger = super::super::catalog_fixture(Utc::now());
         stranger.tenants.clear();
         stranger.devices.clear();
@@ -1017,7 +1074,7 @@ impl TwoRelays {
             .expect("seed the member without a grant");
     }
 
-    fn token_for(&self, subject: &str) -> String {
+    pub(super) fn token_for(&self, subject: &str) -> String {
         let mut header = Header::new(Algorithm::EdDSA);
         header.kid = Some("cleanup".to_owned());
         encode(

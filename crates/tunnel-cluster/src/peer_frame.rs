@@ -59,9 +59,13 @@ pub const MAX_DATA_RECORDS_PER_STREAM: usize = 3;
 /// connection byte budget.  This is an accounting consequence, not an
 /// independent record-count limit.
 pub const MAX_DATA_RECORDS_PER_CONNECTION: usize = 127;
-/// Maximum records in the connection-wide control forwarding class.
+/// Maximum records of the control forwarding class that one stream retains.
+///
+/// Every forwarded request starts with one, so a bound for a whole connection
+/// would refuse requests for what other streams hold.
 pub const MAX_CONTROL_RECORDS: usize = 16;
-/// Maximum charged bytes in the connection-wide control forwarding class.
+/// Maximum charged bytes of the control forwarding class that one stream
+/// retains.
 pub const MAX_CONTROL_BYTES: usize = 64 * 1024;
 
 /// Maximum number of records returned from one decoder call.
@@ -126,10 +130,9 @@ impl PeerRecordKind {
         matches!(self, Self::CompleteControlText | Self::Close)
     }
 
-    /// Whether this kind is charged to the connection-wide control class.
+    /// Whether this kind is charged to its stream's control class.
     ///
-    /// A keepalive is not: one idle forwarded data stream per device would
-    /// otherwise contend for the sixteen control slots of a connection.
+    /// A keepalive is not: it is no message of a device.
     fn is_control(self) -> bool {
         match self {
             Self::CompleteControlText | Self::Close => true,
@@ -256,9 +259,9 @@ pub struct ResourceUsage {
     pub records: usize,
     /// Complete device-data records charged on the connection.
     pub data_records: usize,
-    /// Control records charged on the connection.
+    /// Control records charged on all streams.
     pub control_records: usize,
-    /// Control bytes charged on the connection.
+    /// Control bytes charged on all streams.
     pub control_bytes: usize,
     /// Active stream slots charged on the connection.
     pub active_streams: usize,
@@ -355,6 +358,8 @@ struct StreamState {
     bytes: AtomicUsize,
     records: AtomicUsize,
     data_records: AtomicUsize,
+    control_records: AtomicUsize,
+    control_bytes: AtomicUsize,
 }
 
 impl StreamState {
@@ -363,8 +368,51 @@ impl StreamState {
             bytes: self.bytes.load(Ordering::Acquire),
             records: self.records.load(Ordering::Acquire),
             data_records: self.data_records.load(Ordering::Acquire),
+            control_records: self.control_records.load(Ordering::Acquire),
+            control_bytes: self.control_bytes.load(Ordering::Acquire),
             ..ResourceUsage::default()
         }
+    }
+
+    /// Charge control bytes to this stream, and note them on the connection.
+    fn take_control_bytes(&self, charged: usize) -> Result<(), ResourceError> {
+        acquire(
+            &self.control_bytes,
+            MAX_CONTROL_BYTES,
+            charged,
+            ResourceLimit::ControlBytes,
+        )?;
+        self.connection
+            .control_bytes
+            .fetch_add(charged, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn give_control_bytes(&self, charged: usize) {
+        self.control_bytes.fetch_sub(charged, Ordering::AcqRel);
+        self.connection
+            .control_bytes
+            .fetch_sub(charged, Ordering::AcqRel);
+    }
+
+    fn take_control_record(&self) -> Result<(), ResourceError> {
+        acquire(
+            &self.control_records,
+            MAX_CONTROL_RECORDS,
+            1,
+            ResourceLimit::ControlRecords,
+        )?;
+        self.connection
+            .control_records
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn give_control_record(&self) {
+        self.control_records.fetch_sub(1, Ordering::AcqRel);
+        self.connection
+            .control_records
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -419,6 +467,8 @@ impl ConnectionBudget {
                 bytes: AtomicUsize::new(0),
                 records: AtomicUsize::new(0),
                 data_records: AtomicUsize::new(0),
+                control_records: AtomicUsize::new(0),
+                control_bytes: AtomicUsize::new(0),
             }),
         })
     }
@@ -541,22 +591,12 @@ impl StreamBudget {
         }
 
         if kind.is_control() {
-            if let Err(error) = acquire(
-                &held.connection.control_records,
-                MAX_CONTROL_RECORDS,
-                1,
-                ResourceLimit::ControlRecords,
-            ) {
+            if let Err(error) = held.stream.take_control_record() {
                 held.release();
                 return Err(error);
             }
             held.control_records = true;
-            if let Err(error) = acquire(
-                &held.connection.control_bytes,
-                MAX_CONTROL_BYTES,
-                charged,
-                ResourceLimit::ControlBytes,
-            ) {
+            if let Err(error) = held.stream.take_control_bytes(charged) {
                 held.release();
                 return Err(error);
             }
@@ -615,12 +655,7 @@ impl StreamBudget {
         let connection = Arc::clone(&self.inner.connection);
         connection.take_bytes(bytes)?;
         let control_bytes = if kind.is_some_and(PeerRecordKind::is_control) {
-            if let Err(error) = acquire(
-                &connection.control_bytes,
-                MAX_CONTROL_BYTES,
-                bytes,
-                ResourceLimit::ControlBytes,
-            ) {
+            if let Err(error) = self.inner.take_control_bytes(bytes) {
                 connection.give_bytes(bytes);
                 return Err(error);
             }
@@ -636,9 +671,7 @@ impl StreamBudget {
         ) {
             connection.give_bytes(bytes);
             if control_bytes != 0 {
-                connection
-                    .control_bytes
-                    .fetch_sub(control_bytes, Ordering::AcqRel);
+                self.inner.give_control_bytes(control_bytes);
             }
             return Err(error);
         }
@@ -786,14 +819,10 @@ impl HeldReservation {
             self.connection.data_records.fetch_sub(1, Ordering::AcqRel);
         }
         if self.control_records {
-            self.connection
-                .control_records
-                .fetch_sub(1, Ordering::AcqRel);
+            self.stream.give_control_record();
         }
         if self.control_bytes {
-            self.connection
-                .control_bytes
-                .fetch_sub(self.charged, Ordering::AcqRel);
+            self.stream.give_control_bytes(self.charged);
         }
     }
 
@@ -875,12 +904,8 @@ impl Drop for Reservation {
             self.connection.data_records.fetch_sub(1, Ordering::AcqRel);
         }
         if self.kind.is_control() {
-            self.connection
-                .control_records
-                .fetch_sub(1, Ordering::AcqRel);
-            self.connection
-                .control_bytes
-                .fetch_sub(self.charged, Ordering::AcqRel);
+            self.stream.give_control_record();
+            self.stream.give_control_bytes(self.charged);
         }
     }
 }
@@ -918,11 +943,10 @@ impl Drop for CopyReservation {
             .expect("nonzero copy has connection")
             .give_bytes(self.bytes);
         if self.control_bytes != 0 {
-            self.connection
+            self.stream
                 .as_ref()
-                .expect("control copy has connection")
-                .control_bytes
-                .fetch_sub(self.control_bytes, Ordering::AcqRel);
+                .expect("control copy has stream")
+                .give_control_bytes(self.control_bytes);
         }
     }
 }
@@ -2365,6 +2389,24 @@ mod tests {
         drop(close_records);
         assert_eq!(budget.usage().control_bytes, 0);
         assert_eq!(budget.usage().control_records, 0);
+    }
+
+    #[test]
+    fn what_one_stream_holds_of_the_control_class_refuses_no_other() {
+        let budget = ConnectionBudget::new();
+        let envelope = [b'x'; 8 * 1024];
+        let kind = PeerRecordKind::CompleteControlText;
+        // Every stream at once, each with the largest envelope.
+        let held: Vec<_> = (0..MAX_CONCURRENT_STREAMS)
+            .map(|_| {
+                let stream = budget.open_stream().expect("stream");
+                stream.record_from_slice(kind, &envelope).expect("envelope")
+            })
+            .collect();
+        assert_eq!(budget.usage().control_records, MAX_CONCURRENT_STREAMS);
+        drop(held);
+        let usage = budget.usage();
+        assert_eq!((usage.control_records, usage.control_bytes), (0, 0));
     }
 
     #[test]

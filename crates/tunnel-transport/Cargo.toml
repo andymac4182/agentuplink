@@ -12,6 +12,7 @@ mesh-transport = { path = "../mesh-transport", features = ["pinned-origin"] }
 mesh-http = { path = "../mesh-http" }
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 tunnel-rush = { path = "../tunnel-rush" }
+tunnel-tcp-start = { path = "../tunnel-tcp-start" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 bytes = "1.12.2"
 futures-util = { version = "0.3.34", features = ["sink"] }

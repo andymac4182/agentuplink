@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use tunnel_catalog::{
     AuthenticatedConsumer, Catalog, DeviceService, DeviceSummary, OidcError, OidcVerifier,
     OwnerRead, ServiceCandidates, ServiceOwnerQuery, ServiceQuery, ServiceRead,
-    ValidatedAccessToken,
+    ValidatedAccessToken, ValidatedClaims,
 };
 use uuid::Uuid;
 
@@ -624,20 +624,22 @@ pub(super) async fn identify(
     state: &HttpState,
     oidc: &OidcVerifier,
     catalog: &dyn Catalog,
-    authorization: &str,
+    claims: ValidatedClaims,
     named: Named,
 ) -> Result<Admitted, OidcError> {
-    let token = oidc.check_token(authorization, crate::HTTP_FORWARD_OPERATION)?;
     let Named {
         group,
         service,
         workload,
     } = named;
     let admission = &state.scoped_admission;
-    let key = token
-        .identity()
-        .filter(|_| admission.keeps_groups)
-        .map(|who| Key::new(who, group, service, workload));
+    // A kept list belongs to the caller that these claims name.
+    let key = (admission.keeps_groups
+        && oidc.holds_scopes(&claims, Some(crate::HTTP_FORWARD_OPERATION)))
+    .then(|| {
+        let who = (&*claims.issuer, &*claims.subject);
+        Key::new(who, group, service, workload)
+    });
     if let Some(key) = key
         && let Some(list) = admission.kept_group(key).await
         && let Some((device_id, places)) = pick(state, &list).await
@@ -649,7 +651,7 @@ pub(super) async fn identify(
             operation: crate::HTTP_FORWARD_OPERATION,
             owner: true,
         };
-        let answer = OidcVerifier::resolve_for_service(catalog, token.clone(), None, query);
+        let answer = oidc.resolve_for_service(catalog, claims.clone(), None, query);
         let (caller, read) = match answer.await {
             Ok(answer) => answer,
             Err(error) => {
@@ -683,7 +685,9 @@ pub(super) async fn identify(
     }
     let (since, began) = (AuthorityReadStart::here(), tokio::time::Instant::now());
     let query = ServiceQuery::Group(group_query(service, group));
-    let (caller, read) = OidcVerifier::resolve_for_service(catalog, token, None, query).await?;
+    let (caller, read) = oidc
+        .resolve_for_service(catalog, claims, None, query)
+        .await?;
     let read = match read {
         Some(ServiceRead::Group(read)) => Some(read),
         Some(ServiceRead::Device(_)) | None => None,

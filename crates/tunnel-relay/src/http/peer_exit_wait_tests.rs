@@ -8,7 +8,7 @@
 use super::*;
 
 use crate::{
-    actor::{Custody, HttpRoute},
+    actor::{Custody, HttpOpening, HttpRoute},
     body_zstd::HopOutcome,
     http::{
         HttpState, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
@@ -87,6 +87,11 @@ impl ProxyIngress {
         let exit_group_list = owner_limits.exit_group_list;
         let exit_group_move = owner_limits.exit_group_move;
         let operation_timeout = owner_limits.operation_timeout;
+        let owner_limits = crate::RelayLimits {
+            // A busy test machine must change nothing.
+            http_body_zstd_max_busy_percent: 100,
+            ..owner_limits
+        };
         let relays = TwoRelays::start_with(label, owner_limits).await;
         relays
             .fixture
@@ -122,6 +127,8 @@ impl ProxyIngress {
             exit_group_list,
             exit_group_move,
             operation_timeout,
+            // A busy test machine must change nothing.
+            http_body_zstd_max_busy_percent: 100,
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));
@@ -170,8 +177,7 @@ impl ProxyIngress {
 
     /// Send one call and return once it waits for the slot.
     async fn waiting(&self) -> TcpStream {
-        self.send(&format!("x-exit-node-id: {}", device_id()), 1)
-            .await
+        self.send(&selector(), 1).await
     }
 
     /// Send one call for this exit or group and return once `calls` wait.
@@ -259,6 +265,10 @@ impl ProxyIngress {
         assert_eq!((totals.current, totals.outcomes), (0, expected));
         self.relays.shutdown().await;
     }
+}
+
+fn selector() -> String {
+    format!("x-exit-node-id: {}", device_id())
 }
 
 fn proxy_grant(device_id: Uuid) -> GrantSpec {
@@ -355,7 +365,7 @@ async fn a_forwarded_call_that_waited_outlasts_a_freeze_of_the_owner() {
         .map(|index| {
             let (owner, consumer, grant) = (owner.clone(), consumer.clone(), grant.clone());
             tokio::spawn(async move {
-                let route = HttpRoute::Forwarded(format!("held-{index}"));
+                let route = HttpRoute::Forwarded(format!("held-{index}"), HttpOpening::Ordinary);
                 let expires = Utc::now() + ChronoDuration::minutes(1);
                 let _ = owner
                     .open_http_stream(
@@ -615,6 +625,64 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     let exchanges = diagnostics.snapshot().exchanges;
     let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
     assert_eq!(labels, ["on"]);
+}
+
+/// A forwarded read opens on the exit's offer, as a call to the owner itself
+/// does, because the ingress says what the request will be. The exit then
+/// needs no second trip for the permission check.
+#[tokio::test]
+async fn wait02_a_forwarded_read_uses_the_exits_offer() {
+    use tunnel_protocol::{ControlMessage, Opened, http_open};
+    let owner_limits = crate::RelayLimits {
+        http_open_reservations: true,
+        ..crate::RelayLimits::default()
+    };
+    let wait = Duration::from_secs(5);
+    let mut ingress = ProxyIngress::build("peer-offer", wait, 2, owner_limits).await;
+    ingress.slots.clear();
+    let key = ingress.relays.key.clone();
+
+    let first = answer(ingress.send(&selector(), 0).await);
+    let open = ingress.relays.next_open().await;
+    assert_eq!(
+        open.metadata.get(http_open::BODYLESS_READ_KEY),
+        Some(&http_open::BODYLESS_READ.to_owned())
+    );
+    assert!(!open.metadata.contains_key(http_open::RESERVATION));
+    let mut opened = Opened::new(
+        "the-offer",
+        &open.message_id,
+        &key.session_id,
+        key.epoch,
+        open.stream_id,
+        &open.operation_id,
+        open.initial_receive_window,
+        open.initial_send_window,
+    );
+    opened.http_open_generation = Some(1);
+    ingress
+        .relays
+        .fixture
+        .handle
+        .inbound_control(key, ControlMessage::Opened(opened))
+        .await
+        .expect("OPENED is delivered");
+
+    let second = answer(ingress.send(&selector(), 0).await);
+    let open = ingress.relays.next_open().await;
+    assert_eq!(
+        open.metadata
+            .get(http_open::RESERVATION)
+            .map(String::as_str),
+        Some("the-offer")
+    );
+    // The exit still decides. It can refuse a call that names its offer.
+    let refusal = tunnel_protocol::open_refusal::EXPORT_NOT_ALLOWLISTED;
+    ingress.relays.refuse(&open, refusal).await;
+    let reply = second.await.expect("an answer");
+    assert_refused(&reply, 503, "DEVICE_REJECTED", "");
+    first.abort();
+    ingress.relays.shutdown().await;
 }
 
 /// Says so many times that a relay takes requests of this process, and then

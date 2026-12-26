@@ -34,7 +34,8 @@ one. If UDP is always blocked, `masque-h2` and `websocket` both skip the UDP pro
 
 ## How fast is each transport?
 
-See the [side-by-side measurements](http-distance.md) and
+See the [side-by-side measurements](http-distance.md),
+[links that lose packets](http-versions-with-loss.md) and how to
 [repeat the comparison](http-load.md#compare-websocket-with-masque).
 The HTTP caller can use HTTP/2 in all three tests. Its connection ends
 at the relay. Changing the exit transport changes the next leg.
@@ -185,8 +186,8 @@ the feature rejects those settings during validation. Profiles omitting
 `ConnectionHandle::transport()` in Rust.
 
 The binary package is `tunnel-exit-node` and the Rust library import is
-`tunnel_exit_node`; `tunnel_core` remains only the legacy configuration crate
-used by `check-config`. Older references to `tunnel-client` are historical
+`tunnel_exit_node`; `tunnel_core` holds only the rotation settings that the
+relay and the client share. Older references to `tunnel-client` are historical
 names, not an additional binary or transport.
 
 ```sh
@@ -222,8 +223,20 @@ and `device_masque_congestion` without `device_masque = true`. With `auto`,
 it takes effect if HTTP/3 is selected.
 
 In [paired tests at 200 ms](http-distance.md#http3-with-bbr), BBR carried three
-times the 64 KiB calls of CUBIC on a clean link. We have not tested how it
-shares a link with other traffic.
+times the 64 KiB calls of CUBIC on a clean link. **It does not share a link
+fairly.** Between two relays, the same HTTP/3 with BBR left other connections 1
+to 2% of the link: see
+[BBR beside other traffic](http-versions-with-loss.md#bbr-beside-other-traffic).
+An exit's uploads usually share a home or office line, so leave it off there.
+
+### Change how TCP connections start
+
+WebSocket and HTTP/2 MASQUE run on TCP. Their opt-in for long links is
+`tcp_slow_start` on the exit and `device_tcp_slow_start` on the relay
+([how to use it](long-distance-links.md#keep-a-cold-connection-ramping-up)).
+It is separate from the HTTP/3 setting above, and neither changes the other's
+transport. With `auto` you can set both, and the one for the selected transport
+takes effect.
 
 ### When auto can switch
 

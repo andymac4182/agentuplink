@@ -36,6 +36,8 @@ use super::{
 mod reserved_open_tests;
 #[path = "actor_response_handoff_tests.rs"]
 mod response_handoff_tests;
+#[path = "actor_silent_redis_tests.rs"]
+mod silent_redis_tests;
 
 const STREAM_COUNT: usize = 33;
 const SLOW_STREAMS: usize = 10;
@@ -345,7 +347,7 @@ impl HttpFixture {
                     grant.service_id,
                     grant,
                     Utc::now() + Duration::seconds(30),
-                    super::HttpRoute::Forwarded("second".to_owned()),
+                    super::HttpRoute::Forwarded("second".to_owned(), super::HttpOpening::Ordinary),
                     true,
                 )
                 .await

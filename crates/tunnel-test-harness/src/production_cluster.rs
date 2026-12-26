@@ -6441,6 +6441,7 @@ async fn start_relay(
         device_bind,
         device_masque: harness.device_masque,
         device_masque_congestion: Default::default(),
+        device_tcp_slow_start: Default::default(),
         cloudfront: None,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
@@ -6475,6 +6476,7 @@ async fn start_relay(
         },
         max_streams_per_device: tunnel_relay::RelayLimits::default().max_streams_per_device,
         max_pending_operations: tunnel_relay::RelayLimits::default().max_pending_operations,
+        max_waiting_calls: tunnel_relay::RelayLimits::default().max_waiting_calls,
         max_waiting_per_exit: None,
         exit_wait_ms: None,
         new_call_reserve: None,
@@ -6491,6 +6493,8 @@ async fn start_relay(
         http_body_zstd: tunnel_relay::RelayLimits::default().http_body_zstd,
         // Except that every exit here is near.
         http_body_zstd_min_rtt_ms: 0,
+        // And that a test machine is often busy.
+        http_body_zstd_max_busy_percent: 100,
         rotation: harness.rotation_config(),
         cluster: Some(cluster_config),
         recovery: None,
@@ -6585,6 +6589,7 @@ async fn start_relay(
                     capacity: Default::default(),
                     turnover: None,
                     stop_accepting: None,
+                    tcp_start: Default::default(),
                 },
                 device: AcceptedSocketOptions {
                     send_buffer_bytes: harness.device_send_buffer_bytes,
@@ -6593,6 +6598,7 @@ async fn start_relay(
                     capacity: Default::default(),
                     turnover: None,
                     stop_accepting: None,
+                    tcp_start: Default::default(),
                 },
                 consumer_upgrade_barrier,
                 consumer_peer_admission_barrier,
