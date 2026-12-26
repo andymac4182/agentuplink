@@ -100,6 +100,14 @@ With all callers on one relay, `"local-first"` leaves the exits of the others
 idle until the local one is overloaded. Use `"even"` where every exit should
 get the same share, for example to spread a cost.
 
+Known limits together with `share_exit_between_callers`, which `small-256`
+turns on:
+
+- A caller whose unanswered calls hold its whole share of an exit does not find
+  out whether that exit works again until one of them ends. Other callers do.
+- With such an exit in the group, a caller at its share of all the others is sent
+  to it instead of waiting for a free place on a good one.
+
 ### What it gains
 
 The same machine, three relays 0.5 ms apart there and back with one exit each,
