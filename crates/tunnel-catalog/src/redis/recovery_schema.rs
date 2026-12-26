@@ -2594,6 +2594,49 @@ mod tests {
         assert!(validate_observed_catalog(PREFIX, &address_catalog(DEVICE, "Not-A-Name")).is_err());
     }
 
+    /// Nothing writes the single-slot membership any more, but a store from
+    /// before the directory can hold it.  It passes alone and beside the
+    /// directory, outside the durable snapshot, and only in its own shape.
+    #[test]
+    fn the_replaced_membership_slot_is_accepted_alone_and_beside_the_directory() {
+        let expiring = |mut key: ObservedRedisKey| {
+            key.ttl_ms = 30_000;
+            key
+        };
+        let slot = expiring(hash(
+            "membership:operator:current",
+            &[("version", "9"), ("bytes", "signed")],
+        ));
+        let directory = expiring(hash("membership:operator:directory", &[("relay-a", "{}")]));
+        let base = generation(base_catalog(), "3");
+        let plain = validate_observed_catalog(PREFIX, &base).expect("base catalog");
+        for extra in [
+            vec![slot.clone()],
+            vec![directory.clone()],
+            vec![slot.clone(), directory],
+        ] {
+            let mut keys = base.clone();
+            keys.extend(extra);
+            let snapshot = validate_observed_catalog(PREFIX, &keys).expect("membership keys");
+            assert_eq!(snapshot, plain);
+        }
+        for broken in [
+            hash(
+                "membership:operator:current",
+                &[("version", "9"), ("bytes", "signed")],
+            ),
+            expiring(hash("membership:operator:current", &[("version", "9")])),
+            expiring(hash(
+                "membership:operator:current",
+                &[("version", "0"), ("bytes", "signed")],
+            )),
+        ] {
+            let mut keys = base.clone();
+            keys.push(broken);
+            assert!(validate_observed_catalog(PREFIX, &keys).is_err());
+        }
+    }
+
     #[test]
     fn unknown_namespace_key_is_rejected() {
         let mut keys = base_catalog();

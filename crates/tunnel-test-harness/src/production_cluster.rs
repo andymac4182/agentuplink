@@ -55,7 +55,7 @@ use tunnel_catalog::{
     SignedMembershipRecord as CatalogSignedMembershipRecord,
 };
 use tunnel_core::RotationConfig;
-use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus};
 use tunnel_relay::{
     CheckpointAuthority, CheckpointAuthorityError, CheckpointRequest, CheckpointResponse,
     ClusterConfig, ConsumerUpgradeBarrier, ControlAttachBarrier, ListenerSocketOptions,
@@ -2956,7 +2956,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await
@@ -3079,7 +3078,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile_b.config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await
@@ -4221,7 +4219,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await
@@ -4437,7 +4434,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await
@@ -5043,7 +5039,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: probe.recovery_config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await

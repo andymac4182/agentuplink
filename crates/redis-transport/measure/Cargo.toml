@@ -1,0 +1,19 @@
+# Not part of the workspace: it counts allocations with an allocator of its
+# own, which needs unsafe code, and it brings today's client to compare with.
+[package]
+name = "redis-transport-measure"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+redis = { version = "=1.8.5", default-features = false, features = ["script", "tls-rustls-webpki-roots", "tokio-comp", "tokio-rustls-comp"] }
+redis-transport = { path = ".." }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+tokio = { version = "=1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+
+[profile.release]
+debug = "line-tables-only"

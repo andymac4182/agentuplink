@@ -58,8 +58,6 @@ pub const SDK_VCS_COMMIT: &str = "ba6ead7e57b622fa7bc8ceb07c9c7a93dec3ddd0";
 /// The upstream commit `agent-client-protocol-schema` 1.25.0 was published
 /// from, from its own `.cargo_vcs_info.json`.
 pub const SCHEMA_VCS_COMMIT: &str = "2326d480c710350a8fc88c6b73e759befccec3f2";
-/// `github.com/agentclientprotocol/rust-sdk`.
-pub const SDK_REPOSITORY: &str = "https://github.com/agentclientprotocol/rust-sdk";
 
 /// The immutable commit of the upstream transport RFD this profile's HTTP
 /// shape was taken from, in `agentclientprotocol/agent-client-protocol`, path

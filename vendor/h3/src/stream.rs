@@ -446,8 +446,8 @@ impl<S, B> BufRecvStream<S, B> {
 }
 
 impl<S, B> BufRecvStream<S, B> {
-    pub(crate) fn get_ref(&self) -> &S {
-        &self.stream
+    pub(crate) fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
     }
 }
 

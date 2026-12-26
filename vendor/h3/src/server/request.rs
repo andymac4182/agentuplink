@@ -110,8 +110,8 @@ where
     B: Buf,
 {
     /// The transport's stream, for what only the transport can tell about it.
-    pub fn transport_stream(&self) -> &C::BidiStream {
-        self.frame_stream.stream.get_ref()
+    pub fn transport_stream(&mut self) -> &mut C::BidiStream {
+        self.frame_stream.stream.get_mut()
     }
 
     /// Reject this request without resolving its headers or dispatching it.
