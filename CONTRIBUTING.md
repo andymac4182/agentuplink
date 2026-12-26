@@ -22,25 +22,23 @@ verification; rerun the commands below with Rust 1.100.1. The [harness guide](do
 ## M1 boundaries
 
 The current executable/package is `tunnel-exit-node`, and its Rust library is
-imported as `tunnel_exit_node`. The `tunnel_core` import is retained only for
-the legacy `ClientConfig`/`RotationConfig` compatibility surface; it is not a
-second client executable, and `tunnel-client` is not a current command. The
-client has two configuration types. `tunnel-exit-node config check --config
-PATH` parses the live `RuntimeConfig`; the legacy `tunnel-exit-node check-config
-[PATH]` command parses `tunnel_core::ClientConfig` and its historical rotation
-fields. The client provisions a private key and CSR locally, relies on an
-approved external issuer, and imports only a matching certificate chain plus a
-separate server CA bundle. The default path opens one mTLS control WebSocket
-and one mTLS data WebSocket. The current opt-in `masque` feature can carry the
-same pair over direct H3/H2 CONNECT-UDP; WebSocket remains the compatibility
-default. The historical M1 path closes both on transport failure and requires
-a fresh session; it does not rotate data sockets or replay retained operations.
+imported as `tunnel_exit_node`. `tunnel_core` holds the rotation settings that
+the relay and the client share; it is not a second client executable, and
+`tunnel-client` is not a current command. `tunnel-exit-node config check
+--config PATH` parses the live `RuntimeConfig`. The client provisions a private
+key and CSR locally, relies on an approved external issuer, and imports only a
+matching certificate chain plus a separate server CA bundle. The default path
+opens one mTLS control WebSocket and one mTLS data WebSocket. The current
+opt-in `masque` feature can carry the same pair over direct H3/H2 CONNECT-UDP;
+WebSocket remains the compatibility default. The historical M1 path closes both
+on transport failure and requires a fresh session; it does not rotate data
+sockets or replay retained operations.
 
 The relay's `serve --config PATH` command reads its OIDC issuer/audience/JWKS,
 `redis_url`, `redis_namespace`, `deployment_incarnation`, and TLS paths before
-starting the consumer HTTPS and device mTLS listeners. Its `check-config [PATH]`
-command remains the legacy bootstrap validator. M1 exposes the synthetic `echo`
-export only. MCP, filesystem, ACP, and computer-use adapters are later
+starting the consumer HTTPS and device mTLS listeners. Its `check-serve-config
+--config PATH` command is the dry run for that file. M1 exposes the synthetic
+`echo` export only. MCP, filesystem, ACP, and computer-use adapters are later
 milestones.
 
 Direct device sockets and private relay-peer HTTP/3 use the AWS-LC provider,
@@ -81,10 +79,8 @@ cargo test --workspace --locked
 
 cargo run --locked -p tunnel-exit-node -- \
   config check --config examples/m1-client.toml
-cargo run --locked -p tunnel-exit-node -- \
-  check-config examples/client.toml
 cargo run --locked -p tunnel-relay -- \
-  check-config examples/relay.toml
+  check-serve-config --config examples/m1-relay.toml
 ```
 
 The configuration commands are read-only. `tunnel-relay serve` and client

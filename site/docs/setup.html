@@ -28,7 +28,7 @@ redis_namespace = "production"</code></pre>
     <p>Use a no-eviction policy and protect the catalog separately. The relay checks the primary run identity. A change requires the <a href="https://github.com/andymac4182/agentuplink/blob/main/docs/redis-tls.md">documented recovery process</a>. Reader, sharded and Serverless endpoints are outside this profile.</p>
     <pre><code>tunnel-relay \
   check-serve-config --config /absolute/path/relay.toml</code></pre>
-    <p>This dry run checks the serving configuration document. It does not read referenced credentials, connect to Redis, verify the deployment or provision authority records. The legacy <code>check-config</code> validates a different configuration type.</p>
+    <p>This dry run checks the serving configuration document. It does not read referenced credentials, connect to Redis, verify the deployment or provision authority records.</p>
     <h2>4. Configure the device</h2><p>Start from <code>examples/m1-client.toml</code>. Resolve certificate paths relative to the client configuration file. Replace the device ID, relay URL and all credential references.</p>
     <pre><code>device_id = "your-enrolled-device"
 relay_url = "wss://relay.example.test/v1/tunnel/control"

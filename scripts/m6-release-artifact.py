@@ -52,15 +52,13 @@ that is **not the build machine**.  Every check here therefore runs against the
                 because that needs running the file and `doctor` promises to
                 start nothing.  Executing it here is affordable and is the
                 whole point of checking at assembly time.
-  `cli`         `--help`, `--version`, both `check-config` forms and
+  `cli`         `--help`, `--version`, the client's `config check` and
                 `check-serve-config` on every bundled `*-relay.toml`,
                 executed from the unpacked bundle and asserting **content**,
                 not exit status.  An exit code of 0 from a binary that
                 printed nothing would pass an exit-status check.  The serving
-                dry run is separate because legacy `check-config` parses a
-                different type and cannot validate a serving document -- CI's
-                own comment records that an example failing relay startup
-                would otherwise ship green -- and it carries its own witness
+                dry run is there because an example failing relay startup
+                would otherwise ship green, and it carries its own witness
                 so a control corrupting a client example cannot credit it.
   `targets`     Which advertised set this bundle is one member of, read from
                 the owner's declaration rather than from anything in this
@@ -206,8 +204,6 @@ BUNDLE_BINARIES = ("tunnel-exit-node", "tunnel-relay", "tunnel-deadman", "tunnel
 # Configuration examples a tester needs in order to run the config checks at
 # all.  These are the same files CI dry-runs.
 BUNDLE_EXAMPLES = (
-    "client.toml",
-    "relay.toml",
     "m1-client.toml",
     "m1-relay.toml",
     # The CloudFront relay profile is the serving example named by
@@ -1323,23 +1319,8 @@ def check_cli(bundle: Path) -> Result:
                           witness="config-check-failed")
 
         relay = bundle / "bin" / "tunnel-relay"
-        completed = run([str(relay), "check-config",
-                         str(bundle / "examples" / "relay.toml")], cwd=work, env=env)
-        if completed.returncode != 0:
-            return Result("cli", False,
-                          summary=f"relay check-config on the bundled example exited "
-                                  f"{completed.returncode}: "
-                                  f"{(completed.stderr or completed.stdout)[:160]}",
-                          witness="config-check-failed")
-
         # **And every bundled serving example through `check-serve-config`.**
-        # `.github/workflows/ci.yml` documents why the previous line is not
-        # enough: legacy `check-config` parses a different type and cannot
-        # validate a serving document, "so without this step an example that
-        # fails relay startup ships green".  The bundle ships `m1-relay.toml`,
-        # which that workflow's `examples/*-relay.toml` glob selects, so
-        # stopping at `check-config` here would reproduce in the release gate
-        # exactly the hole CI added a step to close.
+        # Without this an example that fails relay startup ships green.
         serving = sorted((bundle / "examples").glob("*-relay.toml"))
         if not serving:
             return Result("cli", False,
@@ -1354,17 +1335,15 @@ def check_cli(bundle: Path) -> Result:
                               summary=f"relay check-serve-config on {example.name} exited "
                                       f"{completed.returncode}: "
                                       f"{(completed.stderr or completed.stdout)[:160]}",
-                              # A distinct witness from the two `check-config`
-                              # steps above, deliberately: sharing one would
-                              # let a control that corrupts a *client* example
-                              # credit the serving dry run it never reached,
-                              # and the serving dry run is the step that exists
-                              # because the others cannot validate a serving
-                              # document.
+                              # A distinct witness from the client's
+                              # `config check` above, deliberately: sharing one
+                              # would let a control that corrupts a *client*
+                              # example credit the serving dry run it never
+                              # reached.
                               witness="serving-config-check-failed")
 
     result = Result("cli", True,
-                    summary=f"{len(CLI_PROBES)} help/version probes, 2 config checks "
+                    summary=f"{len(CLI_PROBES)} help/version probes, 1 config check "
                             f"and {len(serving)} serving dry run(s), all from the "
                             f"unpacked bundle")
     result.note("each probe asserts an expected substring, not exit status alone")
@@ -2900,7 +2879,7 @@ def expect_red(check: str, bundle: Path, expected_witness: str, **kwargs) -> tup
 def control_checksum_flipped_byte(bundle: Path) -> tuple[bool, str]:
     with tempfile.TemporaryDirectory() as tmp:
         copy = copy_bundle(bundle, Path(tmp))
-        victim = copy / "examples" / "client.toml"
+        victim = copy / "examples" / "m1-client.toml"
         data = bytearray(victim.read_bytes())
         data[0] ^= 0x01
         victim.write_bytes(bytes(data))
@@ -2910,7 +2889,7 @@ def control_checksum_flipped_byte(bundle: Path) -> tuple[bool, str]:
 def control_checksum_removed_file(bundle: Path) -> tuple[bool, str]:
     with tempfile.TemporaryDirectory() as tmp:
         copy = copy_bundle(bundle, Path(tmp))
-        (copy / "examples" / "client.toml").unlink()
+        (copy / "examples" / "m1-client.toml").unlink()
         return expect_red("checksums", copy, "file-missing")
 
 

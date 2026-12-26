@@ -24,7 +24,6 @@ use std::{
 use tokio::net::TcpListener;
 use tracing_subscriber::{EnvFilter, fmt};
 use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
-use tunnel_core::RelayConfig;
 use tunnel_relay::{
     MembershipVersionStateIdentity, MembershipVersionStateStore, RelayOptions, ServeConfig,
     peer_rekey::{ConfiguredPeerRekey, ConfiguredPeerRekeyError, PeerRekey},
@@ -245,8 +244,8 @@ impl Error for ServeInterrupted {}
 /// print nothing. So a **first** stop request is acknowledged on stderr and
 /// the command runs to its own outcome, which is printed and sets the exit
 /// status as usual; a **second** abandons it at once with exit `130` and says
-/// the outcome is unknown. Read-only commands (`check-config`,
-/// `check-serve-config`, `recovery-observe`) are left at the default action:
+/// the outcome is unknown. Read-only commands
+/// (`check-serve-config`, `recovery-observe`) are left at the default action:
 /// there is nothing for a stop to damage.
 async fn run_to_completion<F, T>(name: &'static str, command: F) -> Result<T, Box<dyn Error>>
 where
@@ -327,15 +326,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
             if command == OsStr::new("demo-enrollment") && flag == OsStr::new("--settings") =>
         {
             run_to_completion("demo-enrollment", demo_enrollment::run(Path::new(path))).await?;
-        }
-        [command] if command == OsStr::new("check-config") => {
-            RelayConfig::default().validate()?;
-            println!("Default relay configuration is valid.");
-        }
-        [command, path] if command == OsStr::new("check-config") => {
-            let input = fs::read_to_string(path)?;
-            RelayConfig::parse(&input)?;
-            println!("Relay configuration is valid.");
         }
         [command, flag, path]
             if command == OsStr::new("check-serve-config") && flag == OsStr::new("--config") =>
@@ -481,7 +471,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
+                "usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
             );
         }
     }
@@ -490,10 +480,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
 /// Read-only dry run of the configuration `serve` actually serves with.
 ///
-/// `check-config` parses only the legacy `tunnel_core::RelayConfig`, which
-/// cannot even represent a serving document, so nothing validated
-/// `serve --config` input before startup.  This command closes that gap with
-/// the same `ServeConfig::parse` that `serve` calls first, so every rule
+/// It calls the same `ServeConfig::parse` that `serve` calls first, so every rule
 /// `serve` applies to the configuration document — the Redis authority
 /// namespace, the Redis TLS/scheme pairing, rotation timing, and the cluster
 /// and recovery cross-field rules — produces its verdict here.
@@ -1712,10 +1699,9 @@ impl ClusterServing {
 }
 
 /// Every subcommand `run` dispatches, for the subcommand `--help` arm.
-const RELAY_SUBCOMMANDS: [&str; 23] = [
+const RELAY_SUBCOMMANDS: [&str; 22] = [
     "public",
     "demo-enrollment",
-    "check-config",
     "check-serve-config",
     "check-credentials",
     "serve",
@@ -1741,9 +1727,8 @@ const RELAY_SUBCOMMANDS: [&str; 23] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
+         Usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
          --version                 Print the version and the source commit this binary was built from.\n\
-         check-config [PATH]       Validate legacy relay TOML without opening listeners.\n\
          demo-enrollment --settings PATH\n\
                                   Handle one HTTP demo approval over the private service socket.\n\
          check-serve-config --config PATH\n\

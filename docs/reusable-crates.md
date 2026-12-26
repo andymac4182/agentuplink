@@ -32,8 +32,7 @@ fit together and where each service crosses the private HTTP/3 link.
 | A T3 Connect server or client | [`t3-connect`](../crates/t3-connect/src/lib.rs) is such an adapter. Its `contract` module has T3 Code's wire types, signed tokens and DPoP proofs. | As above. |
 
 [`tunnel-core`](../crates/tunnel-core/src/lib.rs) is a small configuration
-library. It holds the bootstrap `ClientConfig` and `RelayConfig`, rotation
-settings and socket counts. The production configurations live with their
+library. It holds the rotation settings. The production configurations live with their
 runtimes. Adding every shared type to core would force a codec user to carry
 TOML parsing and couple unrelated release decisions. For relay or MASQUE builds outside
 this workspace, include the [transport patches](#distribution).

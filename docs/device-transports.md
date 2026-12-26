@@ -178,8 +178,8 @@ the feature rejects those settings during validation. Profiles omitting
 `ConnectionHandle::transport()` in Rust.
 
 The binary package is `tunnel-exit-node` and the Rust library import is
-`tunnel_exit_node`; `tunnel_core` remains only the legacy configuration crate
-used by `check-config`. Older references to `tunnel-client` are historical
+`tunnel_exit_node`; `tunnel_core` holds only the rotation settings that the
+relay and the client share. Older references to `tunnel-client` are historical
 names, not an additional binary or transport.
 
 ```sh

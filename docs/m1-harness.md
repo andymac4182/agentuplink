@@ -177,18 +177,10 @@ The example therefore places its placeholder credential files beneath
 in the foreground; `--json` is available on `config check` and `connect` for
 versioned structured diagnostics.
 
-The legacy command remains available for the bootstrap configuration type:
+The relay has a dry run for its serving configuration, and the command that
+serves with it:
 
 ```sh
-cargo run --locked -p tunnel-exit-node -- check-config examples/client.toml
-```
-
-`check-config` parses `tunnel_core::ClientConfig` and its historical rotation
-fields. It does not validate the M1 `RuntimeConfig`. The relay has the
-analogous legacy `check-config [PATH]` command and a separate runtime command:
-
-```sh
-cargo run --locked -p tunnel-relay -- check-config examples/relay.toml
 cargo run --locked -p tunnel-relay -- \
   check-serve-config --config examples/m1-relay.toml
 cargo run --locked -p tunnel-relay -- \
@@ -211,13 +203,7 @@ redacted field-level reason on stderr otherwise. Validating the referenced
 material is `serve`'s own startup work, so a successful dry run is evidence
 about the configuration document and not about the deployment's files.
 
-Use it, not `check-config`, for a serving document: the legacy
-`check-config [PATH]` parses `tunnel_core::RelayConfig`, which cannot represent
-a `ServeConfig` at all. `examples/m1-relay.toml` previously shipped
-`redis_namespace = "agent-tunnel/m1"`, a namespace the Redis authority refuses,
-so the `serve --config` command above failed at startup while CI's legacy
-`check-config examples/relay.toml` stayed green on a different file. CI now
-dry-runs every `examples/*-relay.toml`.
+CI dry-runs every `examples/*-relay.toml`.
 
 ## Fault injection and later milestones
 

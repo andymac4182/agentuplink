@@ -1,9 +1,7 @@
 //! Configuration owned by the runnable client.
 //!
-//! `tunnel_core::ClientConfig` is retained for the bootstrap `check-config`
-//! compatibility command.  A live connector uses [`RuntimeConfig`] instead:
-//! it contains the endpoint and credential references that are required to
-//! establish both mutually authenticated WebSockets.  The validated rotation
+//! [`RuntimeConfig`] contains the endpoint and credential references that are
+//! required to establish both mutually authenticated WebSockets.  The validated rotation
 //! policy is carried for the pending M2 runtime integration; this module does
 //! not itself schedule or perform data-socket handover.
 

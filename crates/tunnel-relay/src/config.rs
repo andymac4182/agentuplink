@@ -2058,8 +2058,8 @@ impl ServeConfig {
 
     /// Start both listener roles after the caller has constructed the durable
     /// catalog and OIDC verifier.  This helper is intentionally separate from
-    /// `check-config`; no command silently starts networking while checking a
-    /// file.
+    /// `check-serve-config`; no command silently starts networking while
+    /// checking a file.
     pub async fn start(
         &self,
         options: RelayOptions,

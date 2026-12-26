@@ -1,7 +1,6 @@
 use std::{
     env,
     ffi::OsString,
-    fs,
     path::{Path, PathBuf},
     process::ExitCode,
     time::SystemTime,
@@ -16,7 +15,6 @@ mod forward_command;
 mod join_command;
 
 use serde::Serialize;
-use tunnel_core::ClientConfig;
 use tunnel_exit_node::{
     ConnectConfig,
     credentials::{create_csr, import_certificate},
@@ -36,7 +34,6 @@ const DIAGNOSTICS_SCHEMA_VERSION: u8 = 1;
 enum Command {
     Help,
     Version,
-    LegacyCheckConfig(Option<PathBuf>),
     CheckRuntimeConfig {
         path: PathBuf,
         json: bool,
@@ -257,7 +254,6 @@ async fn run(command: Command) -> Result<(), CliError> {
             println!("tunnel-exit-node {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Command::LegacyCheckConfig(path) => run_legacy_check_config(path),
         Command::CheckRuntimeConfig { path, json } => {
             let _ = load_runtime_config(&path)?;
             if json {
@@ -679,35 +675,6 @@ async fn doctor_supervisor_ipc(path: &Path) -> doctor::CapabilityCheck {
             code: error.code(),
         },
     }
-}
-
-fn run_legacy_check_config(path: Option<PathBuf>) -> Result<(), CliError> {
-    match path {
-        None => {
-            ClientConfig::default()
-                .validate()
-                .map_err(|error| CliError::usage(error.to_string()))?;
-            println!(
-                "Default client configuration is valid. This command only checks configuration; use connect to start the tunnel."
-            );
-        }
-        Some(path) => {
-            let input = fs::read_to_string(path).map_err(|error| CliError {
-                cause: Cause::ConfigError,
-                message: format!("could not read legacy configuration: {error}"),
-                retryable: false,
-            })?;
-            ClientConfig::parse(&input).map_err(|error| CliError {
-                cause: Cause::ConfigError,
-                message: error.to_string(),
-                retryable: false,
-            })?;
-            println!(
-                "Client configuration is valid. This command only checks configuration; use connect to start the tunnel."
-            );
-        }
-    }
-    Ok(())
 }
 
 /// The process's stop requests, armed **before** anything else `connect`
@@ -1231,17 +1198,11 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         // exited 2). It prints the one usage text every subcommand shares
         // and exits 0, wherever the flag sits among the subcommand's
         // arguments -- except as the value of a flag that takes a PATH.
-        "check-config" | "config" | "connect" | "connector" | "credentials" | "doctor"
-        | "disconnect" | "demo" | "join" | "leave" | "allow" | "forward"
+        "config" | "connect" | "connector" | "credentials" | "doctor" | "disconnect" | "demo"
+        | "join" | "leave" | "allow" | "forward"
             if asks_for_help(&args[1..]) =>
         {
             Ok(Command::Help)
-        }
-        "check-config" => {
-            if args.len() > 2 {
-                return Err(CliError::usage("check-config accepts at most one PATH"));
-            }
-            Ok(Command::LegacyCheckConfig(args.get(1).map(PathBuf::from)))
         }
         "config" => parse_config_command(args),
         "connect" => parse_connect_command(args),
@@ -1582,7 +1543,6 @@ Usage:\n\
   tunnel-exit-node forward ADDRESS --to TARGET [--stdio] [--connect-to RELAY]\n\
   tunnel-exit-node forward ADDRESS --print-token\n\
   tunnel-exit-node forward ADDRESS --sign-out\n\
-  tunnel-exit-node check-config [PATH]\n\
   tunnel-exit-node config check --config PATH [--json]\n\
   tunnel-exit-node doctor --config PATH [--json]\n\
   tunnel-exit-node status --config PATH [--json]\n\
@@ -1844,7 +1804,6 @@ mod tests {
                 .iter()
                 .map(|word| word.trim_start_matches('[').trim_end_matches(']'))
                 .collect();
-            // `check-config [PATH]` brackets a positional, not a flag.
             let full: Vec<&str> = full.into_iter().filter(|word| !word.is_empty()).collect();
             parse_command(&argv(&full))
                 .unwrap_or_else(|error| panic!("`{line}` as written: {}", error.message));

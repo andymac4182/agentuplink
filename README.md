@@ -211,20 +211,16 @@ To build from source instead, install Rust through rustup; the repository pins R
 cargo build --workspace --locked --bins
 cargo run --locked -p tunnel-exit-node -- --help
 cargo run --locked -p tunnel-exit-node -- config check --config examples/m1-client.toml
-cargo run --locked -p tunnel-exit-node -- check-config examples/client.toml
-cargo run --locked -p tunnel-relay -- check-config examples/relay.toml
 cargo run --locked -p tunnel-relay -- check-serve-config --config examples/m1-relay.toml
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-The client `config check` command validates the M1 `RuntimeConfig`; the legacy
-`check-config` command validates the bootstrap `tunnel_core::ClientConfig` and
-its historical rotation fields. The relay's `check-serve-config --config PATH`
-is the dry run for the `ServeConfig` that `serve --config PATH` itself
-constructs, including the Redis authority namespace rule; the relay's legacy
-`check-config` parses a different type and cannot validate a serving document.
+The client `config check` command validates the M1 `RuntimeConfig`. The relay's
+`check-serve-config --config PATH` is the dry run for the `ServeConfig` that
+`serve --config PATH` itself constructs, including the Redis authority
+namespace rule.
 These validation commands are read-only: they open no socket, contact no Redis
 authority, and read no credential material. The M1 runtime path starts real
 HTTPS/WSS listeners only when `serve` or `connect` is run with credentials. The

@@ -83,7 +83,6 @@ CLIENT_SUBCOMMAND_HELP = (
     ["credentials", "--help"],
     ["credentials", "create", "--help"],
     ["credentials", "import", "--help"],
-    ["check-config", "--help"],
 )
 RELAY_SUBCOMMAND_HELP = (["serve", "--help"], ["check-serve-config", "--help"],
                          ["provision-catalog", "--help"], ["recover", "--help"])

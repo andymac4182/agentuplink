@@ -3,8 +3,8 @@
 //!
 //! `examples/m1-relay.toml` shipped a `redis_namespace` the Redis authority
 //! rejects, so the documented `serve --config examples/m1-relay.toml` failed at
-//! startup while the legacy `check-config` command — the only relay example
-//! check CI ran — stayed green on a different file. These tests close that
+//! startup while the only relay example check CI ran stayed green on a
+//! different file. These tests close that
 //! drift from two directions: the walk refuses an example nobody parses, and
 //! the glob assertion keeps the CI dry-run step's file selection in step with
 //! the classification table.
@@ -22,7 +22,6 @@ use std::{
     process::{Command, Output},
 };
 
-use tunnel_core::RelayConfig;
 use tunnel_public::TenantSettings;
 use tunnel_relay::{ServeConfig, provisioning::ProvisioningRecords};
 
@@ -37,9 +36,6 @@ enum ExampleParser {
     /// `tunnel_relay::ServeConfig`: the type `serve --config PATH` and the new
     /// `check-serve-config --config PATH` dry run both construct.
     RelayServe,
-    /// `tunnel_core::RelayConfig`: the legacy `check-config [PATH]` type. It
-    /// configures no listener and is not a serving document.
-    RelayLegacy,
     /// `tunnel_relay::provisioning::ProvisioningRecords`: the records document
     /// `provision-catalog --records PATH` reads (task row M6-C21).
     CatalogRecords,
@@ -57,7 +53,6 @@ enum ExampleParser {
 /// The walk asserts this table lists the directory exactly, so adding an
 /// example without classifying it fails here rather than shipping unvalidated.
 const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
-    ("client.toml", ExampleParser::Client),
     ("cloudfront-relay.toml", ExampleParser::RelayServe),
     ("http-proxy-client.toml", ExampleParser::Client),
     ("m1-client.toml", ExampleParser::Client),
@@ -71,7 +66,6 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("m6-catalog-mcp.toml", ExampleParser::CatalogRecords),
     ("m6-catalog-proxy.toml", ExampleParser::CatalogRecords),
     ("m7-cluster-relay.toml", ExampleParser::RelayServe),
-    ("relay.toml", ExampleParser::RelayLegacy),
     ("public-relay.toml", ExampleParser::RelayServe),
     ("public-t3-connect-tenant.toml", ExampleParser::PublicTenant),
     ("public-tenant.toml", ExampleParser::PublicTenant),
@@ -138,11 +132,6 @@ fn every_checked_in_example_is_classified_and_parsed_by_its_serving_parser() {
             ExampleParser::RelayServe => {
                 ServeConfig::parse(&input).unwrap_or_else(|error| {
                     panic!("example {name} is not a valid serving configuration: {error}")
-                });
-            }
-            ExampleParser::RelayLegacy => {
-                RelayConfig::parse(&input).unwrap_or_else(|error| {
-                    panic!("example {name} is not a valid legacy relay configuration: {error}")
                 });
             }
             ExampleParser::PublicTenant => {
@@ -278,17 +267,17 @@ fn check_serve_config_rejects_the_namespace_that_broke_the_documented_serve_comm
 }
 
 #[test]
-fn check_serve_config_rejects_a_legacy_relay_example_instead_of_serving_with_it() {
+fn check_serve_config_rejects_a_client_example() {
     let directory = examples_dir();
     let output = run_cli([
         OsStr::new("check-serve-config"),
         OsStr::new("--config"),
-        directory.join("relay.toml").as_os_str(),
+        directory.join("m1-client.toml").as_os_str(),
     ]);
     assert_eq!(
         output.status.code(),
         Some(1),
-        "the legacy relay starter is not a serving configuration"
+        "a client profile is not a serving configuration"
     );
 }
 
