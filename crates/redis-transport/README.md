@@ -84,4 +84,4 @@ The same with answers that take 2 ms longer:
 | GET 256 B, median us | 32 | 2,467 | 4,936 | 2,466 |
 | GET 256 B, commands/s | 512 | 193,979 | 115,952 | 184,032 |
 
-With 8 callers the scripts are 4 to 11 % slower than with redis-rs alone. Each client makes Redis read and write as often, and Redis has its core full then, but the cause is not proven.
+With 8 callers the scripts are 4 to 11 % slower than with redis-rs alone. Redis never rests then with either client, and with this one it spends 13 to 19 % more time in the kernel for each command. Most likely it has to wake the client's threads more often, as they are done sooner and sleep. Over loopback Redis pays for that itself, and over a network it does not.
