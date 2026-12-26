@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use super::{
     network::{Leg, Network},
-    run::{Options, Outcome},
+    run::{Options, Outcome, of_relay},
 };
 
 /// Below the ports Linux gives to outgoing connections.
@@ -315,8 +315,8 @@ allowed_ports = [{ports}]
                 trust = trust.display(),
                 authority = first + 1,
                 state = self.directory.display(),
-                extra = options.relay_settings,
-                cluster_extra = options.cluster_settings,
+                extra = of_relay(&options.relay_settings, usize::from(n)),
+                cluster_extra = of_relay(&options.cluster_settings, usize::from(n)),
             );
             write_private(&relay.config, config.as_bytes())?;
             self.relays.push(relay);

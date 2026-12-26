@@ -20,7 +20,7 @@ pub type Outcome<T = ()> = Result<T, String>;
 const USAGE: &str = "relay_path --tag NAMESPACES --directory NEW_DIRECTORY [--far caller,relay,exit] \
 [--through other|same] [--transport websocket|masque|masque-h2] [--http 1|2] \
 [--runs down|up|both|stall:BYTES:AT_ONCE,idle:SECONDS:1] [--rounds 3] [--relay-settings TOML] \
-[--cluster-settings TOML] [--exit-settings TOML] [--binaries target/release[,FOR_THE_SECOND]]";
+[--cluster-settings TOML] [--exit-settings TOML] [--binaries target/release[,SECOND_RELAY[,EXIT]]]; a line === in relay or cluster settings begins those of the second relay";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Way {
@@ -160,6 +160,17 @@ fn shared(directory: &std::path::Path) -> Outcome<Shared> {
     Ok(shared)
 }
 
+/// The settings of one relay, when the two differ.
+pub fn of_relay(settings: &str, index: usize) -> &str {
+    let mut parts = settings.split("===\n");
+    let first = parts.next().unwrap_or_default();
+    if index == 0 {
+        first
+    } else {
+        parts.next().unwrap_or(first)
+    }
+}
+
 fn say(event: &str, facts: serde_json::Value) {
     println!("{}", json!({"event": event, "facts": facts}));
 }
@@ -248,9 +259,14 @@ pub async fn run() -> Outcome {
             .as_mut()
             .is_none_or(|it| !matches!(it.0.try_wait(), Ok(None)))
         {
-            let mut command = options
-                .network
-                .command(4, &options.binaries[0].join("tunnel-exit-node"));
+            let mut command = options.network.command(
+                4,
+                &options
+                    .binaries
+                    .get(2)
+                    .unwrap_or(&options.binaries[0])
+                    .join("tunnel-exit-node"),
+            );
             command.args(["connect", "--config"]).arg(&exit_config).env(
                 "RUST_LOG",
                 std::env::var("PATH_LOG").unwrap_or_else(|_| "warn".to_owned()),
