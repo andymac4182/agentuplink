@@ -206,6 +206,7 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
         resources.devices.push(client_b);
 
         exercise_proxy(harness, &mut resources, services, consumer_addr).await?;
+        exercise_late_offer(harness, &mut resources, services, consumer_addr).await?;
         let relay = resources
             .relay
             .as_ref()
@@ -1036,6 +1037,91 @@ async fn exercise_http_open_v1(
     }
 
     Ok(())
+}
+
+/// The exit here gives a permission, and so an offer, only 250 ms, and the
+/// relay uses an offer for up to 500 ms. A read just before the end runs on
+/// the offer. One just after it is refused, opened once more without an
+/// offer, and runs once (task row WAIT-05).
+async fn exercise_late_offer(
+    harness: &RunningHarness,
+    resources: &mut ProxyResources,
+    services: ProxyServices,
+    consumer_addr: SocketAddr,
+) -> Result<()> {
+    const LIFETIME: Duration = Duration::from_millis(250);
+    const TRIES: usize = 10;
+    let missing = |what: &str| HarnessError::Process(format!("late offer: no {what}"));
+    let device = harness.topology.devices_a.get(1);
+    let device = device.ok_or_else(|| missing("second device"))?;
+    let caller = harness.topology.consumers_a.first();
+    let caller = &caller.ok_or_else(|| missing("caller"))?.name;
+    let upstream = resources.backend_b.as_ref();
+    let upstream = upstream.ok_or_else(|| missing("backend B"))?.address();
+    let edge = resources.edge.as_ref().ok_or_else(|| missing("edge"))?;
+    let edge_addr = edge.local_addr();
+    let mut connected = resources.devices.iter();
+    if connected.any(|connected| connected.device_id == device.id) {
+        resources.disconnect(device.id).await?;
+    }
+    let proxy = HttpProxyConfig {
+        upstream: format!("http://{upstream}"),
+        ..HttpProxyConfig::default()
+    };
+    let limits = LimitsConfig {
+        grant_timeout_ms: u64::try_from(LIFETIME.as_millis()).unwrap_or(u64::MAX),
+        ..LimitsConfig::default()
+    };
+    let replacement = connect_proxies(
+        harness,
+        device,
+        vec![(services.c, proxy)],
+        edge_addr,
+        limits,
+    )
+    .await?;
+    resources.devices.push(replacement);
+
+    let (mut before, mut after) = (0, 0);
+    // A slow computer can miss either side of the limit. Try again then.
+    for _ in 0..TRIES {
+        for (pause, late) in [
+            (Duration::from_millis(500), false),
+            (LIFETIME / 5, false),
+            (LIFETIME + Duration::from_millis(60), true),
+        ] {
+            tokio::time::sleep(pause).await;
+            let then = proxy_snapshot(resources, "late offer").await?;
+            let request = ProxyRequest::get(device.id, services.c, REQUEST_TARGET);
+            let reply = request_once(harness, consumer_addr, caller, request).await?;
+            require_status(&reply, StatusCode::OK, "late offer response")?;
+            let backend = resources.backend_b.as_mut();
+            let backend = backend.ok_or_else(|| missing("backend B"))?;
+            let observed = backend.next().await?;
+            assert_observed(&observed, "proxy-b", "GET", REQUEST_TARGET, &[])?;
+            require_backend_quiet(backend, "a late offer ran the call twice")?;
+            let now = proxy_snapshot(resources, "late offer").await?;
+            let more = |index: usize| now.http_openings[index] - then.http_openings[index];
+            let refused = now.http_open_refusals[0] - then.http_open_refusals[0];
+            // Each OPEN on an offer was used, or refused and opened again.
+            match (more(0), more(1), refused) {
+                (0, 1, 0) if !late => before += 1,
+                (1, 1, 1) => after += usize::from(late),
+                (1, 0, 0) | (0, 1, 0) => {}
+                other => {
+                    return Err(HarnessError::Http(format!(
+                        "late offer: ordinary, reserved and refused OPENs {other:?}"
+                    )));
+                }
+            }
+        }
+        if before > 0 && after > 0 {
+            return Ok(());
+        }
+    }
+    Err(HarnessError::Timeout(format!(
+        "late offer: {before} calls before the end of an offer and {after} after it"
+    )))
 }
 
 async fn proxy_snapshot(
@@ -1890,7 +1976,8 @@ async fn connect_device(
             },
         )
         .collect();
-    connect_proxies(harness, device, proxies, edge_addr).await
+    let limits = LimitsConfig::default();
+    connect_proxies(harness, device, proxies, edge_addr, limits).await
 }
 
 async fn connect_proxies(
@@ -1898,6 +1985,7 @@ async fn connect_proxies(
     device: &crate::DeviceFixture,
     proxies: Vec<(Uuid, HttpProxyConfig)>,
     edge_addr: SocketAddr,
+    limits: LimitsConfig,
 ) -> Result<ConnectedDevice> {
     let directory = tempfile::tempdir().map_err(HarnessError::Io)?;
     let certificate = directory.path().join("device-cert.pem");
@@ -1935,7 +2023,7 @@ async fn connect_proxies(
             pinned: None,
         },
         exports,
-        limits: LimitsConfig::default(),
+        limits,
         rotation: Default::default(),
         reconnect: Default::default(),
         supervisor: Default::default(),

@@ -754,7 +754,7 @@ pub(crate) struct HttpMaintenance {
     /// after every command and on the tick.  At most one entry per stream,
     /// so it is bounded by the stream tables; lookups are O(1) per session
     /// and O(log n) per stream.
-    pub(crate) writer_held: HashMap<SessionKey, std::collections::BTreeSet<u64>>,
+    pub(crate) writer_held: IssuedMap<SessionKey, std::collections::BTreeSet<u64>>,
     /// M6-C190: chunks a full writer queue parked (each chunk counted once,
     /// however many retries it took), for the relay snapshot and metrics.
     pub(crate) writer_parks_total: u64,

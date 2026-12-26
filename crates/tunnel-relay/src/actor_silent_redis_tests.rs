@@ -77,7 +77,7 @@ impl HttpFixture {
     }
 
     /// Of a session that rotates every ten seconds, with no attempt under way.
-    fn idle_rotation(&self) -> crate::actor::RotationRuntime {
+    fn idle_rotation(&self) -> Box<crate::actor::RotationRuntime> {
         use tunnel_protocol::rotation::RotationConfig;
         let attempt = self.next_attempt();
         let config = RotationConfig::new(10_000, 2_000, 5_000).expect("a policy");

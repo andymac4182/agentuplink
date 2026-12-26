@@ -2586,7 +2586,9 @@ pub(crate) fn open_refusal_close(open_refusal: Option<&str>) -> Option<(u16, &'s
             crate::actor::ROTATION_FREEZE_ECHO_CODE,
         )),
         "RESOURCE_EXHAUSTED" => Some((ROTATION_FREEZE_STREAM_CLOSE_CODE, "RESOURCE_EXHAUSTED")),
-        "DEVICE_REJECTED" => Some((DEVICE_REJECTED_STREAM_CLOSE_CODE, "DEVICE_REJECTED")),
+        "DEVICE_REJECTED" | crate::actor::OFFER_EXPIRED_CODE => {
+            Some((DEVICE_REJECTED_STREAM_CLOSE_CODE, "DEVICE_REJECTED"))
+        }
         _ => None,
     }
 }
@@ -6301,6 +6303,7 @@ fn serve_data(
     mut registration: DataRegistration,
     handle: Arc<RelayHandle>,
 ) -> impl Future<Output = ()> + Send {
+    let carrier = Arc::new(registration.carrier.clone());
     let place = registration.place.take();
     let cleanup = handle.data_cleanup_guard(registration.carrier.clone(), place);
     let warm = registration
@@ -6309,6 +6312,7 @@ fn serve_data(
         .map(|candidate| Box::new(warm::WarmSocket::new(&registration.carrier, candidate)));
     let mut task = DataSocketTask {
         socket,
+        carrier,
         registration,
         handle,
         warm,
@@ -6340,6 +6344,8 @@ const DATA_QUIET_AFTER: Duration = Duration::from_millis(500);
 
 struct DataSocketTask {
     socket: masque::DeviceSocket,
+    /// Goes with every frame, so it is shared and not copied.
+    carrier: Arc<crate::actor::CarrierKey>,
     registration: DataRegistration,
     handle: Arc<RelayHandle>,
     warm: Option<Box<warm::WarmSocket>>,
@@ -6416,6 +6422,7 @@ impl DataSocketTask {
     async fn busy(&mut self, mut woken: Option<DataEvent>) -> Option<TaskClosureCause> {
         let Self {
             socket,
+            carrier,
             registration,
             handle,
             warm,
@@ -6425,7 +6432,7 @@ impl DataSocketTask {
             cleanup: _,
         } = self;
         let handle = &**handle;
-        let carrier = &registration.carrier;
+        let carrier = &*carrier;
         let rx = &mut registration.rx;
         let ended = &registration.ended;
         let draining = &registration.draining;
@@ -6433,7 +6440,7 @@ impl DataSocketTask {
         let deliver = |inbound: warm::Inbound, bytes: bytes::Bytes| async move {
             match inbound {
                 warm::Inbound::Frame => {
-                    let _ = handle.inbound_data(carrier.clone(), bytes).await;
+                    let _ = handle.inbound_data(Arc::clone(carrier), bytes).await;
                 }
                 warm::Inbound::Filler => {}
                 warm::Inbound::BothDone => handle.warm_ready(carrier),

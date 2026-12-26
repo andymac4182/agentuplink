@@ -368,6 +368,21 @@ impl TwoRelays {
         .expect("the forwarded stream's OPEN is queued at the owner")
     }
 
+    /// How many more OPENs the owner has queued by now.
+    fn more_opens(&mut self) -> usize {
+        let mut opens = 0;
+        while let Ok(message) = self.control_rx.try_recv() {
+            let ControlOutbound::Text(text) = message else {
+                continue;
+            };
+            let (text, mut charge) = text.into_parts();
+            charge.release();
+            let message = wire::parse_control(text.as_bytes()).expect("control message");
+            opens += usize::from(matches!(message, ControlMessage::Open(_)));
+        }
+        opens
+    }
+
     async fn refuse(&self, open: &tunnel_protocol::Open, refusal: OpenRefusal) {
         self.fixture
             .handle

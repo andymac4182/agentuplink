@@ -229,6 +229,49 @@ fn http_open_anchor_indexes_release_and_expire_together() {
     );
 }
 
+/// A call that comes just before its offer ends is admitted. One that comes
+/// just after is refused in the exact words that let the relay open it once
+/// more (task row WAIT-05), and nothing of it is kept.
+#[tokio::test]
+async fn an_open_just_before_and_just_after_the_end_of_its_offer() {
+    const LIFETIME: Duration = Duration::from_secs(2);
+    for (age, admitted) in [
+        (LIFETIME - Duration::from_millis(400), true),
+        (LIFETIME, false),
+        (LIFETIME + Duration::from_millis(1), false),
+    ] {
+        let (mut actor, _key, _carrier, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        register_http_test_export(&mut actor);
+        actor.http_open_enabled = true;
+        let made = Instant::now().checked_sub(age).expect("instant");
+        let made_wall = SystemTime::now().checked_sub(age).expect("wall clock");
+        let expires = DualDeadline::new(made, made_wall, LIFETIME).expect("deadline");
+        actor.offer_http_open_anchor("anchor".to_owned(), 1, 1, expires);
+        let mut open = http_open(2, 1_024);
+        open.metadata.insert(
+            tunnel_protocol::http_open::RESERVATION.to_owned(),
+            "anchor".to_owned(),
+        );
+        actor
+            .handle_control(ControlMessage::Open(open))
+            .await
+            .expect("the session goes on");
+        let refusals: Vec<_> = drain_control_messages(&mut control)
+            .into_iter()
+            .filter_map(|message| match message {
+                ControlMessage::Rejected(rejected) => Some((rejected.code, rejected.reason)),
+                _ => None,
+            })
+            .collect();
+        let late = open_refusal::AUTHORIZATION_WINDOW_EXPIRED;
+        let expected = (late.code().to_owned(), late.reason().to_owned());
+        let expected = if admitted { vec![] } else { vec![expected] };
+        assert_eq!(refusals, expected, "{age:?}");
+        assert_eq!(actor.streams.contains_key(&2), admitted, "{age:?}");
+    }
+}
+
 #[tokio::test]
 async fn rejected_http_open_tombstone_blocks_late_data_and_reopen() {
     let (mut actor, key, mut carrier, mut control) =

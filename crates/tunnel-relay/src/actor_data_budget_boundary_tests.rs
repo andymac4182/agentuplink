@@ -910,7 +910,7 @@ async fn prepared_http_data_checks_a_full_replay_after_the_reader_consumes_it() 
     fixture
         .actor
         .handle(super::Command::InboundData {
-            carrier: fixture.carrier.clone(),
+            carrier: fixture.carrier.clone().into(),
             prepared: matching,
         })
         .await;
@@ -925,7 +925,7 @@ async fn prepared_http_data_checks_a_full_replay_after_the_reader_consumes_it() 
     fixture
         .actor
         .handle(super::Command::InboundData {
-            carrier: fixture.carrier.clone(),
+            carrier: fixture.carrier.clone().into(),
             prepared: conflicting,
         })
         .await;

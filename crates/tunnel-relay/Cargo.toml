@@ -19,6 +19,7 @@ bytes = "1.12.2"
 http = "1.6.0"
 http-body = "1.1.0"
 chrono = { version = "0.4.46", features = ["clock"] }
+foldhash = "0.2.0"
 futures-util = "0.3.34"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["http1", "server", "client"] }

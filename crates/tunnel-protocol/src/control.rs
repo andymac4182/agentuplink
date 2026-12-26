@@ -1587,7 +1587,9 @@ pub fn encode_control_with_roster_limit(
     maximum: usize,
 ) -> Result<Vec<u8>, ControlError> {
     message.validate_with_roster_limit(maximum)?;
-    let encoded = serde_json::to_vec(message).map_err(ControlError::Json)?;
+    // Room for an ordinary message, which grew seven times on the way.
+    let mut encoded = Vec::with_capacity(512);
+    serde_json::to_writer(&mut encoded, message).map_err(ControlError::Json)?;
     if encoded.len() > message.encoded_limit() {
         return Err(ControlError::MessageTooLarge {
             length: encoded.len(),
@@ -1615,10 +1617,10 @@ pub fn decode_control_with_roster_limit(
             maximum: MAX_CONTROL_MESSAGE_BYTES,
         });
     }
-    let message = match serde_json::from_slice(encoded) {
-        Ok(CallMessage(message)) => message,
-        // Also every message that is refused, so that the error is the same.
-        Err(_) => serde_json::from_slice(encoded).map_err(ControlError::Json)?,
+    let message = match tag_first::decode(encoded) {
+        Some(message) => message,
+        // Another order of fields, or a mistake: this path names it.
+        None => serde_json::from_slice(encoded).map_err(ControlError::Json)?,
     };
     message.validate_with_roster_limit(maximum)?;
     if encoded.len() > message.encoded_limit() {
@@ -1630,61 +1632,109 @@ pub fn decode_control_with_roster_limit(
     Ok(message)
 }
 
-/// A message that every call sends, read straight into its own type.
+/// Reads a message whose first field is `type`, which is how every sender
+/// here writes it.
 ///
-/// [`ControlMessage`] can have its `type` anywhere, so reading one first
-/// keeps every field in a tree and builds the message from that. Our own
-/// writer puts `type` first, and then the rest needs no tree. Anything else,
-/// other messages included, is an error here and is read the general way. The
-/// types refuse unknown fields, so a second `type` is one too.
-struct CallMessage(ControlMessage);
+/// The derived reader has to find the tag before it knows the message, so it
+/// first copies each field of the object into a tree of values. With the tag
+/// in front, the fields can go straight into the message. Any other input is
+/// left to the derived reader, so what is accepted and refused stays with it.
+mod tag_first {
+    use super::ControlMessage;
+    use serde::Deserialize;
+    use serde::de::value::MapAccessDeserializer;
+    use serde::de::{Error, MapAccess, Visitor};
 
-impl<'de> Deserialize<'de> for CallMessage {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct TypeFirst;
-
-        impl<'de> serde::de::Visitor<'de> for TypeFirst {
-            type Value = CallMessage;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a call's control message with its type first")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<CallMessage, A::Error> {
-                use serde::de::{Error as _, value::MapAccessDeserializer};
-                // An escaped string can't be borrowed: also an error here.
-                let Some(("type", kind)) = map.next_entry::<&str, &str>()? else {
-                    return Err(A::Error::custom("type is not first"));
-                };
-                let fields = MapAccessDeserializer::new(map);
-                Ok(CallMessage(match kind {
-                    "OPEN" => ControlMessage::Open(Open::deserialize(fields)?),
-                    "OPENED" => ControlMessage::Opened(Opened::deserialize(fields)?),
-                    "AUTHORIZATION_CHALLENGE" => ControlMessage::AuthorizationChallenge(
-                        AuthorizationChallenge::deserialize(fields)?,
-                    ),
-                    "AUTHORIZATION_CONFIRMED" => ControlMessage::AuthorizationConfirmed(
-                        AuthorizationConfirmed::deserialize(fields)?,
-                    ),
-                    "STREAM_FORGET" => {
-                        ControlMessage::StreamForget(StreamForget::deserialize(fields)?)
-                    }
-                    "HTTP_STREAM_FORGET" => {
-                        ControlMessage::HttpStreamForget(HttpStreamForget::deserialize(fields)?)
-                    }
-                    "STREAM_RECLAIMED" => {
-                        ControlMessage::StreamReclaimed(StreamReclaimed::deserialize(fields)?)
-                    }
-                    _ => return Err(A::Error::custom("not a call's message")),
-                }))
-            }
-        }
-
-        deserializer.deserialize_map(TypeFirst)
+    pub(super) fn decode(encoded: &[u8]) -> Option<ControlMessage> {
+        serde_json::from_slice::<TagFirst>(encoded)
+            .ok()
+            .map(|message| message.0)
     }
+
+    struct TagFirst(ControlMessage);
+
+    impl<'de> Deserialize<'de> for TagFirst {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_map(Message).map(Self)
+        }
+    }
+
+    #[derive(Deserialize)]
+    enum First {
+        #[serde(rename = "type")]
+        Type,
+    }
+
+    macro_rules! messages {
+        ($($name:ident),* $(,)?) => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+            enum Tag {
+                $($name),*
+            }
+
+            struct Message;
+
+            impl<'de> Visitor<'de> for Message {
+                type Value = ControlMessage;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a control message that begins with its type")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let Some((First::Type, tag)) = map.next_entry()? else {
+                        return Err(Error::missing_field("type"));
+                    };
+                    let fields = MapAccessDeserializer::new(map);
+                    match tag {
+                        $(Tag::$name => Deserialize::deserialize(fields).map(ControlMessage::$name)),*
+                    }
+                }
+            }
+        };
+    }
+
+    messages!(
+        Hello,
+        Welcome,
+        DataReady,
+        Open,
+        Opened,
+        Rejected,
+        Ping,
+        Pong,
+        Cancel,
+        ResultStatus,
+        GoAway,
+        AuthorizationChallenge,
+        AuthorizationConfirmed,
+        AuthorizationInvalidated,
+        OwnerFence,
+        OwnerFenced,
+        RotateRequest,
+        RotatePrepare,
+        RotateQuiesce,
+        RotateFrozen,
+        RotateDrained,
+        RotateCommit,
+        RotateCommitted,
+        RotateRetire,
+        RotateRetired,
+        RotateComplete,
+        RotateAbort,
+        RotateAborted,
+        RotateCandidateFailed,
+        RotateWarm,
+        StreamForget,
+        HttpStreamForget,
+        StreamReclaimed,
+        Resume,
+        Resumed,
+        RecoveryBegin,
+        RecoveryClosed,
+        PrincipalSessionsEnd,
+    );
 }
 
 /// Short aliases for function-oriented callers.
@@ -2352,6 +2402,61 @@ mod tests {
         RotationAttemptIdentity, StreamAck, StreamFence, StreamRoster,
     };
     use crate::sequence::Direction;
+
+    /// The short reader may leave an input to the derived one, never read it
+    /// differently.
+    #[test]
+    fn a_message_with_its_type_first_reads_as_the_derived_reader_reads_it() {
+        let opened = Opened::new("message", "reply \"\u{e9}\n", "session", 7, 9, "op", 1, 2);
+        let mut open = Open::new("m", "s", 7, 9, "op", "service", "http", 65_536, 65_536);
+        open.metadata.insert("key".to_owned(), "value".to_owned());
+        let mut hello = Hello::new("m", "connector", 1, 0);
+        hello.features = vec!["a".to_owned(), "b".to_owned()];
+        let samples = [
+            ControlMessage::Hello(hello),
+            ControlMessage::Open(open),
+            ControlMessage::Opened(opened),
+            ControlMessage::AuthorizationChallenge(AuthorizationChallenge::new(
+                "m", "s", 7, 9, "c", "n", "service", "digest", 3,
+            )),
+            ControlMessage::HttpStreamForget(HttpStreamForget::default()),
+        ];
+        let agree = |bytes: &[u8]| {
+            let derived = serde_json::from_slice::<ControlMessage>(bytes).ok();
+            let short = tag_first::decode(bytes);
+            if bytes.starts_with(br#"{"type":"#) || short.is_some() {
+                assert_eq!(short, derived, "{}", String::from_utf8_lossy(bytes));
+            }
+            derived.is_some()
+        };
+        for sample in samples {
+            let whole = serde_json::to_vec(&sample).unwrap();
+            assert_eq!(tag_first::decode(&whole).as_ref(), Some(&sample));
+            let text = String::from_utf8(whole.clone()).unwrap();
+            let (tag, rest) = text.split_once(',').unwrap();
+            let (tag, rest) = (&tag[1..], &rest[..rest.len() - 1]);
+            // The type last, twice, and not at all; a field twice; one more.
+            assert!(agree(format!("{{{rest},{tag}}}").as_bytes()));
+            for wrong in [
+                format!("{{{tag},{rest},{tag}}}"),
+                format!("{{{rest}}}"),
+                format!("{{{tag},{rest},{rest}}}"),
+                format!("{{{tag},{rest},\"more\":1}}"),
+                format!("{{{tag},{rest}}} x"),
+                format!("[{text}]"),
+            ] {
+                assert!(!agree(wrong.as_bytes()), "{wrong}");
+            }
+            for at in 0..whole.len() {
+                agree(&whole[..at]);
+                let mut changed = whole.clone();
+                for byte in *b"\"{}[]:,0-x\\ \0\xff" {
+                    changed[at] = byte;
+                    agree(&changed);
+                }
+            }
+        }
+    }
 
     fn result_status(detail: Option<ResultDetail>) -> ControlMessage {
         ControlMessage::ResultStatus(ResultStatus::new(
@@ -3139,8 +3244,8 @@ mod call_message_tests {
         ]
     }
 
-    fn read_directly(encoded: &str) -> Result<ControlMessage, serde_json::Error> {
-        serde_json::from_str(encoded).map(|CallMessage(message)| message)
+    fn read_directly(encoded: &str) -> Option<ControlMessage> {
+        tag_first::decode(encoded.as_bytes())
     }
 
     #[test]
@@ -3167,7 +3272,7 @@ mod call_message_tests {
                 .unwrap();
             // The type in another place is legal.
             let last = format!("{{{fields},{kind}}}");
-            assert!(read_directly(&last).is_err());
+            assert!(read_directly(&last).is_none());
             assert_eq!(
                 serde_json::from_str::<ControlMessage>(&last).unwrap(),
                 message
@@ -3182,7 +3287,7 @@ mod call_message_tests {
                 format!("{{{kind},{fields}"),
                 format!("{{{kind}}}"),
             ] {
-                assert!(read_directly(&refused).is_err(), "{refused}");
+                assert!(read_directly(&refused).is_none(), "{refused}");
                 let general = serde_json::from_str::<ControlMessage>(&refused).unwrap_err();
                 let Err(ControlError::Json(told)) = decode_control(refused.as_bytes()) else {
                     panic!("accepted {refused}");

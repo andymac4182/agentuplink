@@ -456,6 +456,10 @@ including time spent in queues. The first request after a quiet period
 or socket change and unbounded uploads use the ordinary challenge. A
 request that another relay forwards uses an offer too, when both relays
 have this version.
+A read that reaches the exit after its offer ended is refused there, and
+nothing of it runs. The relay then opens it once more in the ordinary way,
+with the token, grant and owner read again. Any other refusal, a second one
+and any doubt about whether the call ran are the caller's answer.
 
 **Exits in use.** Set `http_open_renew = true` as well to also spare the
 first request after a short pause that challenge. When a second eligible

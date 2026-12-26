@@ -23,7 +23,7 @@ use tokio_tungstenite::{
     },
 };
 use tunnel_catalog::{Catalog, GrantSpec, PermissionSet, ServiceSpec};
-use tunnel_exit_node::HttpProxyConfig;
+use tunnel_exit_node::{HttpProxyConfig, LimitsConfig};
 use tunnel_http_forward::proxy::{EXIT_NODE_ID, Options, SERVICE_ID};
 use tunnel_relay::{HttpForwardExports, HttpForwardServeConfig};
 use uuid::Uuid;
@@ -98,7 +98,14 @@ pub(crate) async fn exercise(
         (with_settings, proxy(options())),
         (plain, proxy(Options::default())),
     ];
-    let connected = connect_proxies(harness, device, proxies, device_addr).await?;
+    let connected = connect_proxies(
+        harness,
+        device,
+        proxies,
+        device_addr,
+        LimitsConfig::default(),
+    )
+    .await?;
     let result = async {
         for address in consumer_addrs {
             let consumer = Consumer {

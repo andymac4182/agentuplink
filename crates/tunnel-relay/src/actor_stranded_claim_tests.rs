@@ -115,15 +115,15 @@ async fn strand_register_resolved(
             device_id: DEVICE,
             tenant_id: Some(TENANT),
             spki: "stranded-claim-spki".into(),
-            hello: tunnel_protocol::Hello::new(
+            hello: Box::new(tunnel_protocol::Hello::new(
                 "stranded-claim",
                 DEVICE.to_string(),
                 u16::from(crate::PROTOCOL_MAJOR),
                 0,
-            ),
+            )),
             data_connection_id: "stranded-claim-data".into(),
             response,
-            owner_cleanup: handle.deposit_claim_for_test(guard).await,
+            owner_cleanup: Box::new(handle.deposit_claim_for_test(guard).await),
             result: Box::new(Err(RegisterControlFailure::OwnerBusy(Uuid::new_v4()))),
         })
         .await
@@ -253,15 +253,15 @@ async fn drop_queued_register_resolved_in_actor_field_order(
             device_id: DEVICE,
             tenant_id: Some(TENANT),
             spki: "queued-claim-spki".into(),
-            hello: tunnel_protocol::Hello::new(
+            hello: Box::new(tunnel_protocol::Hello::new(
                 "queued-claim",
                 DEVICE.to_string(),
                 u16::from(crate::PROTOCOL_MAJOR),
                 0,
-            ),
+            )),
             data_connection_id: "queued-claim-data".into(),
             response,
-            owner_cleanup: handle.deposit_claim_for_test(guard).await,
+            owner_cleanup: Box::new(handle.deposit_claim_for_test(guard).await),
             result: Box::new(Err(RegisterControlFailure::OwnerBusy(Uuid::new_v4()))),
         })
         .await

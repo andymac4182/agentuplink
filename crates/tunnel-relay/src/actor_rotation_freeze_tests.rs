@@ -3695,7 +3695,7 @@ async fn http_freeze_is_republished_only_on_its_own_sessions_transition() {
     let unrelated = super::DeviceScope::new(Uuid::from_u128(9_001), Uuid::from_u128(9_002));
 
     let inbound = super::Command::InboundData {
-        carrier: fixture.old_carrier.clone(),
+        carrier: fixture.old_carrier.clone().into(),
         prepared: super::prepare_carrier_data([]),
     };
     assert_eq!(
@@ -6397,7 +6397,7 @@ impl FreezeFixture {
                 result,
             } = command
             {
-                return (key, challenge, *result);
+                return (key, *challenge, *result);
             }
         }
     }
