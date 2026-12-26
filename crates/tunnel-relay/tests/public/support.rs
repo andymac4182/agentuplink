@@ -57,11 +57,14 @@ use uuid::Uuid;
 use crate::{cloudfront, provider::Provider};
 
 pub const DOMAIN: &str = "t3.test";
+/// The domain of a second shard, below the first one's.
+pub const SHARD: &str = "south.t3.test";
 pub const ENVIRONMENT_ID: &str = "env-one";
 pub const INCARNATION: &str = "test-1";
 
 /// A relay that serves nothing but T3 Connect, and who runs it.
 pub struct Deployment {
+    pub domain: &'static str,
     pub directory: PathBuf,
     pub provider: Provider,
     pub operator: Operator,
@@ -140,36 +143,67 @@ impl Deployment {
     /// With more settings at the top of the relay's configuration.
     pub async fn with(settings: &str) -> Self {
         let edge = std::env::var_os("T3_CONNECT_TEST_CLOUDFRONT").is_some();
-        Self::build(settings, "", edge).await
+        Self::build(DOMAIN, settings, "", edge).await
     }
 
     /// For a test that asks its relays itself, whatever is in front of others.
     pub async fn direct(settings: &str) -> Self {
-        Self::build(settings, "", false).await
+        Self::shard(DOMAIN, settings).await
+    }
+
+    /// One of several that know nothing of each other, with a domain of its
+    /// own.
+    pub async fn shard(domain: &'static str, settings: &str) -> Self {
+        Self::build(domain, settings, "", false).await
     }
 
     pub async fn behind_cloudfront() -> Self {
-        Self::build("", "", true).await
+        Self::build(DOMAIN, "", "", true).await
     }
 
     /// With settings of `[public.http_forward]`, and no tenant yet.
     pub async fn forwarding(settings: &str) -> Self {
         let table = format!("[public.http_forward]\n{settings}");
-        Self::build("", &table, false).await
+        Self::build(DOMAIN, "", &table, false).await
     }
 
     /// Where people may connect through their devices, and no tenant yet.
     pub async fn connecting(table: &str) -> Self {
         let edge = std::env::var_os("T3_CONNECT_TEST_CLOUDFRONT").is_some();
-        Self::build("", table, edge).await
+        Self::build(DOMAIN, "", table, edge).await
     }
 
     /// The same, for a cluster.
     pub async fn connecting_directly(settings: &str) -> Self {
-        Self::build(settings, "[public.connect]\n", false).await
+        Self::build(DOMAIN, settings, "[public.connect]\n", false).await
     }
 
-    async fn build(settings: &str, tables: &str, edge: bool) -> Self {
+    /// A second server for names of the first one's, with the same
+    /// certificates.  Devices open their sessions at `relay_name`, and
+    /// something in front decides whose the other names are.
+    pub async fn beside(first: &Self, relay_name: &str, table: &str) -> Self {
+        let table = format!("relay_name = \"{relay_name}\"\n{table}");
+        let mut second = Self::build(first.domain, "", &table, false).await;
+        second.stop_relay().await;
+        for file in ["ca.pem", "server.pem", "server-key.pem"] {
+            std::fs::copy(first.directory.join(file), second.directory.join(file)).expect("copy");
+        }
+        second.client_tls = first.client_tls.clone();
+        // It is part of every address.
+        let port = first.public_port();
+        second.config.public.as_mut().expect("table").public_port = port;
+        let (catalog, store) = open(&second.redis, &second.config.redis_namespace).await;
+        let table = second.config.public.clone().expect("table");
+        second.operator = Operator::new(table, store, catalog, public::adapters());
+        second.start_relay().await;
+        second
+    }
+
+    fn public_port(&self) -> u16 {
+        self.config.public.as_ref().expect("table").public_port
+    }
+
+    async fn build(domain: &'static str, settings: &str, tables: &str, edge: bool) -> Self {
         let _ = tunnel_identity::install_process_crypto_provider();
         let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL")
             .expect("these tests require TUNNEL_CATALOG_REDIS_URL");
@@ -183,11 +217,15 @@ impl Deployment {
         let ca = ca.self_signed(&ca_key).expect("CA");
         let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("issuer");
         let key = rcgen::KeyPair::generate().expect("server key");
-        let certificate =
-            rcgen::CertificateParams::new(vec!["localhost".to_owned(), format!("*.{DOMAIN}")])
-                .expect("names")
-                .signed_by(&key, &issuer)
-                .expect("server certificate");
+        let certificate = rcgen::CertificateParams::new(vec![
+            "localhost".to_owned(),
+            format!("*.{domain}"),
+            format!("*.home.{domain}"),
+            "*.shards.test".to_owned(),
+        ])
+        .expect("names")
+        .signed_by(&key, &issuer)
+        .expect("server certificate");
         let write = |name: &str, content: &str| {
             std::fs::write(directory.join(name), content).expect("write");
         };
@@ -210,7 +248,7 @@ redis_url = "rediss://not-used.invalid/"
 redis_namespace = "{namespace}"
 deployment_incarnation = "{INCARNATION}"
 [public]
-domain = "{DOMAIN}"
+domain = "{domain}"
 bind = "127.0.0.1:{bind}"
 public_port = {port}
 tls_cert_chain = "{directory}/server.pem"
@@ -257,6 +295,7 @@ state_dir = "{directory}/state"
             );
         }
         let mut deployment = Self {
+            domain,
             edge,
             viewer,
             directory,
@@ -389,9 +428,9 @@ web_origins = ["https://app.example.test"]
     }
 
     pub fn tenant(&self, label: &str) -> Tenant<'_> {
-        let host = format!("{label}.{DOMAIN}");
+        let host = format!("{label}.{}", self.domain);
         Tenant {
-            relay_url: format!("https://{host}:{}", self.address.port()),
+            relay_url: format!("https://{host}:{}", self.public_port()),
             host,
             deployment: self,
         }
