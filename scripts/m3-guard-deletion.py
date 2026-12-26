@@ -2227,10 +2227,10 @@ AUTHORIZATION_CASES: list[Case] = [
         [
             (
                 RELAY_FORWARD,
-                "                response\n"
-                "                    .headers_mut()\n"
-                "                    .insert(header::WWW_AUTHENTICATE, challenge);\n",
-                "                let _ = challenge;\n",
+                "        response\n"
+                "            .headers_mut()\n"
+                "            .insert(header::WWW_AUTHENTICATE, challenge);\n",
+                "        let _ = challenge;\n",
             )
         ],
         frozenset(

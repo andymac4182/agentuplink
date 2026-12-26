@@ -28,7 +28,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{timeout, timeout_at},
 };
-use tunnel_catalog::{DeviceListFilter, OidcError, OidcVerifier, SharedCatalog};
+use tunnel_catalog::{DeviceListFilter, OidcError, OidcVerifier, SharedCatalog, ValidatedClaims};
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProofRole,
 };
@@ -546,9 +546,12 @@ use crate::{
     wire::{self, MAX_BODY_BYTES, MAX_CONTROL_BYTES},
 };
 
+/// The bounded wait for one of the relay's own places.
+pub(crate) mod call_line;
 pub(crate) mod cloudfront;
 /// Key proof in protocol on the device routes (task row E1-04).
 pub(crate) mod device_proof;
+pub(crate) mod exit_load;
 mod exit_node_group;
 pub(crate) mod exit_wait;
 pub(crate) mod forward;
@@ -594,8 +597,12 @@ pub(crate) struct ScopedAdmission {
     relay: Arc<Semaphore>,
     /// Places for calls whose caller has left and whose exit has not answered.
     abandoned: Arc<Semaphore>,
+    /// Where calls wait when the relay itself is full.
+    line: call_line::CallLine,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
     signal: Arc<waiting::Signal>,
+    /// With `local-first` exit groups, the calls that one exit may run.
+    local_first: Option<usize>,
 }
 
 /// How many calls one exit may have open for each relay-wide permit that is
@@ -632,8 +639,15 @@ const SCOPED_ADMISSION_QUEUE: usize = 64;
 enum ScopedAdmissionRequest {
     Group(exit_node_group::Turn),
     Wait(waiting::Wait),
+    /// Count a call that another relay forwarded to an exit of this one.
+    Watch {
+        call: exit_load::Behind,
+        reply: oneshot::Sender<Arc<exit_load::CallWatch>>,
+    },
     Acquire {
         scope: OwnerScope,
+        /// For a call of the HTTP proxy, from whose answer groups learn.
+        service: Option<Uuid>,
         reply: oneshot::Sender<Option<ScopedAdmissionPermit>>,
     },
     #[cfg(test)]
@@ -663,6 +677,9 @@ impl ScopedAdmission {
             (limits.max_pending_operations, relay),
             limits.waiting_per_exit(),
             limits.permits_after_wait(),
+            limits.max_waiting_calls,
+            (limits.exit_groups == crate::config::ExitGroups::LocalFirst)
+                .then_some(limits.max_streams_per_device),
         )
     }
 
@@ -679,7 +696,7 @@ impl ScopedAdmission {
     fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
         // Nothing in these tests takes a relay-wide permit.
         let relay = Arc::new(Semaphore::new(global));
-        Self::build(per_owner, (global, relay), per_exit, global)
+        Self::build(per_owner, (global, relay), per_exit, global, 0, None)
     }
 
     fn build(
@@ -687,8 +704,11 @@ impl ScopedAdmission {
         (global, relay): (usize, Arc<Semaphore>),
         per_exit: usize,
         after_wait: usize,
+        waiting_calls: usize,
+        local_first: Option<usize>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            line: call_line::CallLine::new(Arc::clone(&relay), waiting_calls),
             relay,
             abandoned: Arc::new(Semaphore::new(
                 global.saturating_mul(ABANDONED_FOR_EACH_PERMIT),
@@ -698,12 +718,25 @@ impl ScopedAdmission {
             after_wait: Arc::new(Semaphore::new(after_wait.max(1))),
             requests: OnceLock::new(),
             signal: Arc::default(),
+            local_first,
         })
     }
 
     /// Places for calls whose caller has left.
     fn abandoned(&self) -> Arc<Semaphore> {
         Arc::clone(&self.abandoned)
+    }
+
+    /// Count a call that another relay forwarded to `exit`, with this relay's
+    /// own, for the choice in a group. `None` when calls take turns.
+    pub(crate) async fn watch(&self, call: exit_load::Behind) -> Option<Arc<exit_load::CallWatch>> {
+        self.local_first?;
+        let (reply, answer) = oneshot::channel();
+        self.requests()
+            .send(ScopedAdmissionRequest::Watch { call, reply })
+            .await
+            .ok()?;
+        answer.await.ok()
     }
 
     /// The effective per-scope bound after clamping.
@@ -721,6 +754,7 @@ impl ScopedAdmission {
                 self.waits,
                 Arc::clone(&self.relay),
                 Arc::clone(&self.signal),
+                self.local_first.map(exit_load::Loads::new),
             ));
             requests
         })
@@ -732,9 +766,27 @@ impl ScopedAdmission {
     /// `None` is also the answer if the registry task is gone, which only
     /// happens while its runtime shuts down.
     pub(crate) async fn try_acquire(&self, scope: OwnerScope) -> Option<ScopedAdmissionPermit> {
+        self.acquire(scope, None).await
+    }
+
+    /// As [`Self::try_acquire`], for a call of the HTTP proxy. How such calls
+    /// go counts for the choice in a group.
+    pub(crate) async fn try_call(&self, call: exit_load::Behind) -> Option<ScopedAdmissionPermit> {
+        self.acquire(call.exit, Some(call.service)).await
+    }
+
+    async fn acquire(
+        &self,
+        scope: OwnerScope,
+        service: Option<Uuid>,
+    ) -> Option<ScopedAdmissionPermit> {
         let (reply, answer) = oneshot::channel();
         self.requests()
-            .send(ScopedAdmissionRequest::Acquire { scope, reply })
+            .send(ScopedAdmissionRequest::Acquire {
+                scope,
+                service,
+                reply,
+            })
             .await
             .ok()?;
         answer.await.ok().flatten()
@@ -782,7 +834,9 @@ async fn run_scoped_admission(
     waits: waiting::WaitLimits,
     relay: Arc<Semaphore>,
     signal: Arc<waiting::Signal>,
+    mut loads: Option<exit_load::Loads>,
 ) {
+    let local_first = loads.is_some();
     let mut turns = exit_node_group::Turns::default();
     let mut waiters = waiting::Waiters::default();
     let mut scopes: HashMap<OwnerScope, Arc<Semaphore>> = HashMap::new();
@@ -814,8 +868,25 @@ async fn run_scoped_admission(
         if signal.departed.swap(false, Ordering::AcqRel) {
             waiters.prune();
         }
+        // Before the borrow of the loads below, which every permit needs.
+        let request = match request {
+            Some(ScopedAdmissionRequest::Watch { call, reply }) => {
+                if let Some(loads) = &mut loads {
+                    let _ = reply.send(loads.begin_any(call));
+                }
+                continue;
+            }
+            Some(ScopedAdmissionRequest::Group(mut turn)) => {
+                if let Some(loads) = &mut loads {
+                    turns.arrange(&mut turn, loads);
+                }
+                Some(ScopedAdmissionRequest::Group(turn))
+            }
+            request => request,
+        };
         short.set(false);
-        let mut acquire = |scope| {
+        // A place for a call to this service, or for a session.
+        let mut place = |scope, service: Option<Uuid>| {
             let semaphore = scopes
                 .entry(scope)
                 .or_insert_with(|| Arc::new(Semaphore::new(permits)));
@@ -830,27 +901,43 @@ async fn run_scoped_admission(
                 return None;
             }
             let permit = Arc::clone(semaphore).try_acquire_owned().ok()?;
+            let loads = loads.as_ref();
             Some(ScopedAdmissionPermit {
                 signal: Arc::clone(&signal),
                 permit: Some(permit),
                 after_wait: None,
+                watch: loads.zip(service).and_then(|(loads, service)| {
+                    loads.begin(exit_load::Behind {
+                        exit: scope,
+                        service,
+                    })
+                }),
+                _session: loads
+                    .filter(|_| service.is_none())
+                    .and_then(|loads| loads.begin_session(scope)),
             })
         };
         // Serve waiting calls first. A slot that none of them needs is then
         // free for the request below.
-        waiters.serve(&mut turns, &mut acquire);
+        waiters.serve(&mut turns, |call| place(call.exit, Some(call.service)));
         match request {
-            None => continue,
+            None | Some(ScopedAdmissionRequest::Watch { .. }) => continue,
             // A new call never takes a slot ahead of one that is waiting.
-            Some(ScopedAdmissionRequest::Group(turn)) => turns.reserve(turn, |scope| {
-                (!waiters.waits_for(scope))
-                    .then(|| acquire(scope))
-                    .flatten()
-            }),
+            Some(ScopedAdmissionRequest::Group(turn)) => {
+                turns.reserve(turn, local_first, |call| {
+                    (!waiters.waits_for(call.exit))
+                        .then(|| place(call.exit, Some(call.service)))
+                        .flatten()
+                });
+            }
             Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits),
-            Some(ScopedAdmissionRequest::Acquire { scope, reply }) => {
+            Some(ScopedAdmissionRequest::Acquire {
+                scope,
+                service,
+                reply,
+            }) => {
                 let permit = (!waiters.waits_for(scope))
-                    .then(|| acquire(scope))
+                    .then(|| place(scope, service))
                     .flatten();
                 // A caller that left drops the permit with the reply, which
                 // releases it and marks its entry for reclaim.
@@ -874,7 +961,7 @@ async fn run_scoped_admission(
                 continue;
             }
         }
-        waiters.serve(&mut turns, acquire);
+        waiters.serve(&mut turns, |call| place(call.exit, Some(call.service)));
     }
 }
 
@@ -887,6 +974,10 @@ pub(crate) struct ScopedAdmissionPermit {
     permit: Option<OwnedSemaphorePermit>,
     /// Held for as long as a call that waited runs.
     after_wait: Option<OwnedSemaphorePermit>,
+    /// Counts the call for the choice in a group, with `local-first`.
+    watch: Option<Arc<exit_load::CallWatch>>,
+    /// Counts what is no such call, for as long as it runs.
+    _session: Option<exit_load::Place>,
 }
 
 impl ScopedAdmissionPermit {
@@ -908,6 +999,60 @@ impl Drop for ScopedAdmissionPermit {
         }
         self.signal.released.fetch_add(1, Ordering::Release);
         self.signal.wake.notify_one();
+    }
+}
+
+impl HttpState {
+    /// Checks a call's token and gives it one of the relay's own places, after
+    /// a short wait if the relay is full.
+    pub(crate) async fn enter(
+        &self,
+        oidc: &OidcVerifier,
+        authorization: &str,
+    ) -> Result<(ValidatedClaims, OwnedSemaphorePermit), NotEntered> {
+        let claims = oidc.identify(authorization)?;
+        let line = &self.scoped_admission.line;
+        if let Some(place) = line.place_now() {
+            return Ok((claims, place));
+        }
+        let caller = claims.caller();
+        drop(claims);
+        let counters = self.handle.http_forward_diagnostics().call_waits();
+        let place = line.place_later(caller, counters).await;
+        let place = place.ok_or(NotEntered::Full)?;
+        // A relay that left its group during the wait passes no call on. The
+        // routes read this before the wait, and the owner of an exit on
+        // another relay reads its own side when the call gets there.
+        if !cluster_is_ready(self) {
+            return Err(NotEntered::Unready);
+        }
+        // In the meantime the token can have expired, or its key can have been
+        // withdrawn.
+        let claims = oidc.identify(authorization)?;
+        Ok((claims, place))
+    }
+}
+
+/// Why [`HttpState::enter`] turned a call away. Nothing reached an exit.
+pub(crate) enum NotEntered {
+    Full,
+    Unready,
+    Refused(OidcError),
+}
+
+impl From<OidcError> for NotEntered {
+    fn from(error: OidcError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl NotEntered {
+    fn response(&self, route: &'static str) -> Response {
+        match self {
+            Self::Full => admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
+            Self::Unready => cluster_unready_error(),
+            Self::Refused(error) => consumer_authentication_response(error, route),
+        }
     }
 }
 
@@ -1047,11 +1192,13 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
     readiness: crate::health::ReadinessChecks,
 ) -> Router {
     let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
+    let scoped_admission = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
+    let _ = handle.exit_counts().set(Arc::clone(&scoped_admission));
     let state = HttpState {
         handle,
         catalog: Some(catalog),
         oidc: Some(oidc),
-        scoped_admission: ScopedAdmission::for_limits(&limits, Arc::clone(&admission)),
+        scoped_admission,
         admission,
         connects: Arc::default(),
         limits: limits.clone(),
@@ -1308,10 +1455,11 @@ fn device_routes_and_state(
 }
 
 async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let (claims, _permit) = match enter(&state, &headers, "devices").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
-    let principal = match authenticate(&state, &headers, None, "devices").await {
+    let principal = match resolve(&state, claims, "devices").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -1337,10 +1485,11 @@ async fn list_services(
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let (claims, _permit) = match enter(&state, &headers, "services").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
-    let principal = match authenticate(&state, &headers, None, "services").await {
+    let principal = match resolve(&state, claims, "services").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -1397,19 +1546,31 @@ async fn echo(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let (claims, permit) = match enter(&state, &headers, "echo").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
+    // What a running call needs is large, and a waiting one does without it.
+    let target = (device, service);
+    Box::pin(echo_with_place(
+        state, headers, target, request, claims, permit,
+    ))
+    .await
+}
+
+async fn echo_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    request: Request,
+    claims: ValidatedClaims,
+    _permit: OwnedSemaphorePermit,
+) -> Response {
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AUTHORIZATION_UNAVAILABLE",
-            "catalog unavailable",
-            "not_dispatched",
-        );
+        return catalog_missing_response();
     };
     let validated = match oidc
-        .authenticate_for_scope(&**catalog, bearer(&headers), None, crate::ECHO_OPERATION)
+        .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
         .await
     {
         Ok(value) => value,
@@ -1772,19 +1933,30 @@ async fn echo_stream(
             "not_dispatched",
         );
     }
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let (claims, permit) = match enter(&state, &headers, "stream").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
+    let target = (device, service);
+    Box::pin(echo_stream_with_place(
+        state, headers, target, upgrade, claims, permit,
+    ))
+    .await
+}
+
+async fn echo_stream_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    upgrade: WebSocketUpgrade,
+    claims: ValidatedClaims,
+    permit: OwnedSemaphorePermit,
+) -> Response {
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AUTHORIZATION_UNAVAILABLE",
-            "catalog unavailable",
-            "not_dispatched",
-        );
+        return catalog_missing_response();
     };
     let validated = match oidc
-        .authenticate_for_scope(&**catalog, bearer(&headers), None, crate::ECHO_OPERATION)
+        .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
         .await
     {
         Ok(value) => value,
@@ -3075,29 +3247,42 @@ async fn service_and_grant_from_read(
     Ok((service_id, grant, capabilities))
 }
 
-async fn authenticate(
+/// Who sent the request, and its place on the relay.
+async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
-    scope: Option<&str>,
+    route: &'static str,
+) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
+    let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
+        return Err(catalog_missing_response());
+    };
+    state
+        .enter(oidc, bearer(headers))
+        .await
+        .map_err(|refused| refused.response(route))
+}
+
+/// The catalog's identity for the claims [`enter`] proved.
+async fn resolve(
+    state: &HttpState,
+    claims: tunnel_catalog::ValidatedClaims,
     route: &'static str,
 ) -> Result<tunnel_catalog::AuthenticatedConsumer, Response> {
-    let authorization = bearer(headers);
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
-        return Err(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AUTHORIZATION_UNAVAILABLE",
-            "catalog unavailable",
-            "not_dispatched",
-        ));
+        return Err(catalog_missing_response());
     };
-    match scope {
-        Some(scope) => oidc
-            .authenticate_for_scope(&**catalog, authorization, None, scope)
-            .await
-            .map(|value| value.consumer),
-        None => oidc.authenticate(&**catalog, authorization, None).await,
-    }
-    .map_err(|error| consumer_authentication_response(&error, route))
+    oidc.resolve(&**catalog, claims, None)
+        .await
+        .map_err(|error| consumer_authentication_response(&error, route))
+}
+
+fn catalog_missing_response() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "AUTHORIZATION_UNAVAILABLE",
+        "catalog unavailable",
+        "not_dispatched",
+    )
 }
 
 /// One consumer credential refusal, classified once for every route (task
@@ -3774,13 +3959,17 @@ fn cluster_unready_response(state: &HttpState) -> Option<Response> {
                 excused_routes = unready.routes.map(|routes| routes.excused_routes),
             );
         }
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "CLUSTER_UNREADY",
-            "cluster readiness unavailable",
-            "not_dispatched",
-        )
+        cluster_unready_error()
     })
+}
+
+fn cluster_unready_error() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "CLUSTER_UNREADY",
+        "cluster readiness unavailable",
+        "not_dispatched",
+    )
 }
 
 fn cluster_is_ready(state: &HttpState) -> bool {
@@ -4477,6 +4666,18 @@ async fn handle_peer_ingress_inner(
                 fault,
                 export,
                 connects,
+                match handle.exit_counts().get() {
+                    Some(counts) => {
+                        let exit = OwnerScope::new(destination.tenant_id, destination.device_id);
+                        counts
+                            .watch(crate::http::exit_load::Behind {
+                                exit,
+                                service: destination.service_id,
+                            })
+                            .await
+                    }
+                    None => None,
+                },
             )
             .await
         }
