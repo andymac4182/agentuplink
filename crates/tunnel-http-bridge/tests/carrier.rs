@@ -117,6 +117,48 @@ async fn ready_writes_stop_before_oversize_and_preserve_fin_then_reset() {
     assert_eq!(tx.available_credit(), 32);
 }
 
+/// A carrier that holds the handoff's credit for DATA, and whose FIN waits
+/// until all of that credit is back.
+struct FinAfterCredit(FrameSender);
+
+impl CarrierWriter for FinAfterCredit {
+    fn hold_handoff_credit(&self) -> bool {
+        true
+    }
+
+    async fn data(&mut self, _data: Bytes) -> Result<(), CarrierClosed> {
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<(), CarrierClosed> {
+        while self.0.available_credit() < 8 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok(())
+    }
+
+    async fn reset(&mut self, _detail: ResetDetail) {}
+}
+
+/// The last DATA goes with its FIN, but its credit never waits for that FIN:
+/// nothing can follow, so there is nothing to hold back.
+#[tokio::test(start_paused = true)]
+async fn a_fin_never_waits_for_the_credit_of_the_data_before_it() {
+    let (tx, rx, _) = channel(8);
+    tx.send_data(Bytes::from_static(b"the last")).await.unwrap();
+    tx.finish().unwrap();
+    let pump = tokio::spawn(pump_outbound(rx, FinAfterCredit(tx.clone())));
+    // The pump ends once every sender is gone, its writer's included.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tx.available_credit() < 8 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the credit comes back before the FIN is out");
+    pump.abort();
+}
+
 /// Records each call that a carrier would answer in a turn of its own.
 struct TurnWriter(tokio::sync::mpsc::UnboundedSender<(&'static str, Bytes)>);
 

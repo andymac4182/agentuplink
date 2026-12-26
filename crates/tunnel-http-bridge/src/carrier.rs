@@ -239,10 +239,11 @@ pub async fn pump_outbound<W: CarrierWriter>(
                 let credit = credit.filter(|_| writer.hold_handoff_credit());
                 if from_bridge.take_ready_fin() {
                     // With its FIN queued the direction is complete, and a
-                    // RESET from here on follows it in order.
-                    let accepted = writer.last(data).await;
+                    // RESET from here on follows it in order. No more DATA
+                    // can come, so its credit holds nothing back, and a FIN
+                    // must never wait for it.
                     drop(credit);
-                    if accepted.is_err() {
+                    if writer.last(data).await.is_err() {
                         return OutboundEnd::CarrierClosed;
                     }
                     fin_sent = true;
