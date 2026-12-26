@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use mesh_cache::expiry::ExpiryHint;
 use tokio::{sync::watch, time::Instant};
 
 pub mod threads;
@@ -42,11 +43,14 @@ const MOST: u64 = 1_000_000;
 const LATE: Duration = Duration::from_millis(100);
 /// Between two changes, so that a thousand late tasks count as one.
 const CHANGE: u64 = 50_000_000;
+/// How long whoever dials over TCP waits for its time: the same on every
+/// listener, because a crowd at one with more takes all times of the others.
+pub const PATIENCE: Duration = Duration::from_secs(3);
 /// No caller waits longer for its time.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
 /// As long as a relay waits for the second connection.
 const EXPECTED_FOR: Duration = Duration::from_secs(10);
-/// From here on the addresses that are done with are looked for each time.
+/// From here on remove expired addresses as soon as any can be due.
 const MOST_ADDRESSES: usize = 4_096;
 
 /// The handshakes of this process, whichever listener they come through.
@@ -207,7 +211,13 @@ impl Rush {
 
 /// The second connections that one listener's devices are about to make.
 #[derive(Clone, Debug, Default)]
-pub struct Expected(Arc<watch::Sender<HashMap<IpAddr, Due>>>);
+pub struct Expected(Arc<watch::Sender<Expectations>>);
+
+#[derive(Debug, Default)]
+struct Expectations {
+    addresses: HashMap<IpAddr, Due>,
+    expiry: ExpiryHint<Instant>,
+}
 
 /// How many are due from an address.
 #[derive(Debug)]
@@ -226,11 +236,17 @@ impl Expected {
     pub fn expect(&self, from: IpAddr) {
         let now = Instant::now();
         self.0.send_if_modified(|expected| {
-            if expected.len() >= MOST_ADDRESSES {
-                expected.retain(|_, one| one.until > now);
+            let Expectations { addresses, expiry } = expected;
+            if addresses.len() >= MOST_ADDRESSES && expiry.due(now) {
+                let mut live = ExpiryHint::default();
+                addresses.retain(|_, one| live.retain_if(now, one.until, || true));
+                *expiry = live;
             }
             let until = now + EXPECTED_FOR;
-            let one = expected.entry(from).or_insert(Due { count: 0, until });
+            // Times are sampled before entering the writer. A delayed caller
+            // can register an earlier deadline than the previous arrival.
+            expiry.observe(until);
+            let one = addresses.entry(from).or_insert(Due { count: 0, until });
             if one.until <= now {
                 one.count = 0;
             }
@@ -244,13 +260,13 @@ impl Expected {
     pub fn is_expected(&self, from: IpAddr) -> bool {
         let now = Instant::now();
         self.0.send_if_modified(|expected| {
-            let Some(one) = expected.get_mut(&from) else {
+            let Some(one) = expected.addresses.get_mut(&from) else {
                 return false;
             };
             let due = one.until > now;
             one.count -= 1;
             if !due || one.count == 0 {
-                expected.remove(&from);
+                expected.addresses.remove(&from);
             }
             due
         })
@@ -352,7 +368,34 @@ mod tests {
             due.expect(IpAddr::V4(n.into()));
             tokio::time::advance(EXPECTED_FOR / 1_000).await;
         }
-        assert!(due.0.borrow().len() <= MOST_ADDRESSES);
+        assert!(due.0.borrow().addresses.len() <= MOST_ADDRESSES);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_keeps_live_counts_and_sweeps_at_the_first_expiry() {
+        let due = Expected::default();
+        let address = |n: usize| IpAddr::V4((n as u32).into());
+        let start = Instant::now();
+        for n in 0..=MOST_ADDRESSES {
+            due.expect(address(n));
+        }
+        assert_eq!(due.0.borrow().addresses.len(), MOST_ADDRESSES + 1);
+        tokio::time::advance(EXPECTED_FOR / 2).await;
+        due.expect(address(0));
+        assert!(due.is_expected(address(1)));
+        assert_eq!(due.0.borrow().expiry.earliest(), Some(start + EXPECTED_FOR));
+        tokio::time::advance(EXPECTED_FOR / 2).await;
+        due.expect(address(1));
+        assert_eq!(due.0.borrow().addresses.len(), 2);
+        assert_eq!(
+            due.0.borrow().expiry.earliest(),
+            Some(start + EXPECTED_FOR + EXPECTED_FOR / 2)
+        );
+        assert!(due.is_expected(address(0)));
+        assert!(due.is_expected(address(0)));
+        assert!(!due.is_expected(address(0)));
+        assert!(due.is_expected(address(1)));
+        assert!(!due.is_expected(address(2)));
     }
 
     #[tokio::test(start_paused = true)]

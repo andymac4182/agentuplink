@@ -88,43 +88,41 @@ impl<T> Drop for Apart<T> {
     }
 }
 
-type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// A connection's own task, whose first turns do its handshake and all others
 /// carry calls.
-pub struct FirstTurns {
-    task: Option<Task>,
+pub struct FirstTurns<F> {
+    /// The task, and what starts it at home.
+    task: Option<(Task, F)>,
     left: u32,
-    home: Handle,
 }
 
 /// A handshake takes a QUIC connection three or four turns. One more than it
 /// needs costs nothing but its place.
 const TURNS: u32 = 6;
 
-impl FirstTurns {
-    /// Start `task` on the threads for handshakes and end it at `home`.
-    pub fn spawn(task: Task, home: &Handle) {
+impl<F: FnOnce(Task) + Send + Unpin + 'static> FirstTurns<F> {
+    /// Start `task` on the threads for handshakes, and hand it to `home` to be
+    /// started there after its first turns.
+    pub fn spawn(task: Task, home: F) {
         match handle() {
             Some(threads) => {
                 threads.spawn(Self {
-                    task: Some(task),
+                    task: Some((task, home)),
                     left: TURNS,
-                    home: home.clone(),
                 });
             }
-            None => {
-                home.spawn(task);
-            }
+            None => home(task),
         }
     }
 }
 
-impl Future for FirstTurns {
+impl<F: FnOnce(Task) + Unpin> Future for FirstTurns<F> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        let Some(task) = &mut self.task else {
+        let Some((task, _)) = &mut self.task else {
             return Poll::Ready(());
         };
         if task.as_mut().poll(context).is_ready() {
@@ -134,9 +132,9 @@ impl Future for FirstTurns {
         if self.left > 0 {
             return Poll::Pending;
         }
-        if let Some(task) = self.task.take() {
+        if let Some((task, home)) = self.task.take() {
             // Its first turn there asks to be woken there.
-            self.home.spawn(task);
+            home(task);
         }
         Poll::Ready(())
     }
@@ -205,7 +203,8 @@ mod tests {
             context.waker().wake_by_ref();
             Poll::Pending
         });
-        FirstTurns::spawn(Box::pin(task), &Handle::current());
+        let home = Handle::current();
+        FirstTurns::spawn(Box::pin(task), move |task| drop(home.spawn(task)));
         all.await.expect("all turns");
         let seen: Vec<_> = seen.iter().map(|name| name == "handshakes").collect();
         assert_eq!(seen, [vec![true; TURNS as usize], vec![false; 3]].concat());

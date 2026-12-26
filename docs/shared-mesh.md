@@ -1,6 +1,6 @@
 # Shared mesh components
 
-Agent Uplink owns five small workspace crates also usable from mount-rs
+Agent Uplink owns seven small workspace crates also usable from mount-rs
 with Cargo Git dependencies pinned to an immutable revision. Keep their
 manifests independent of workspace inheritance and check the Rust 1.95
 consumer before advancing the pin. These packages are unpublished.
@@ -16,6 +16,8 @@ behind it, through the last pending write (MPATH-03). The two 9P adapters use `n
 
 | Crate | Responsibility |
 | --- | --- |
+| [`mesh-cache`](../crates/mesh-cache/README.md) | Checked admission, expiry hints, lookup fronts, queued work, shared fills and a bounded in-memory byte store. Use with default features disabled for numeric limits alone. |
+| [`mesh-cache-distributed`](../crates/mesh-cache-distributed/README.md) | Pluggable L1 and backing stores, optional Redis, deadline-bounded peer reads, placement and batched hint refresh. |
 | `mesh-http` | Remove connection-specific headers, collect a bounded body, slice large owned records and reserve stream and connection bytes together. |
 | `mesh-transport` | Listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots, QUIC credit and HTTP/3 DATA transfers. |
 | `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
@@ -119,6 +121,7 @@ Run the shared tests from this checkout.
 
 ```sh
 cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-features
+cargo test --locked -p mesh-redis -p mesh-cache -p mesh-cache-distributed --all-features
 cargo test --locked -p ninep-wire -p tunnel-fs-ninep
 cargo test --locked -p tunnel-transport --test m6_listener_capacity --test m6_listener_turnover --test m7_listener_permits
 cargo test --locked -p tunnel-transport --test peer_stalls

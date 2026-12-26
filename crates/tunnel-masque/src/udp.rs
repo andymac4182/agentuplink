@@ -271,7 +271,8 @@ impl quinn::Runtime for OwnThread {
                 .map(mpsc::error::TrySendError::into_inner)
         };
         if let Some(task) = task {
-            FirstTurns::spawn(task, &self.connections);
+            let home = self.connections.clone();
+            FirstTurns::spawn(task, move |task| drop(home.spawn(task)));
         }
     }
 
