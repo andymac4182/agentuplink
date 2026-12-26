@@ -75,6 +75,25 @@ impl DeviceSocket {
         }
     }
 
+    /// What a WebSocket has ready behind the frame it just gave, without
+    /// waiting for more. `Some(None)` is the socket's end.
+    ///
+    /// Never anything from MASQUE: a write there hands on what it reads in
+    /// the meantime ([`Self::send_data`]), so the caller may hold nothing
+    /// back that would have to go first.
+    pub(super) async fn ready_frame(&mut self) -> Option<Option<Result<Message, ()>>> {
+        if matches!(self, Self::Masque(_)) {
+            return None;
+        }
+        std::future::poll_fn(|context| {
+            Poll::Ready(match Pin::new(&mut *self).poll_next(context) {
+                Poll::Ready(message) => Some(message),
+                Poll::Pending => None,
+            })
+        })
+        .await
+    }
+
     /// Send a queued frame, and with it what is queued behind it, up to about
     /// one TLS record: many small frames then cost one write instead of one
     /// each. It takes only what is there already, so a lone frame never

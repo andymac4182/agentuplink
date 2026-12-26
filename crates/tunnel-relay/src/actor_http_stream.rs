@@ -100,6 +100,8 @@ pub(crate) enum StreamTeardownCause {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum HttpRead {
     Data(Vec<u8>),
+    /// The last bytes of the direction, with the FIN that was behind them.
+    Last(Vec<u8>),
     Fin,
     Reset(u16),
     /// The stream is gone or was released locally.
@@ -1131,10 +1133,17 @@ impl HttpStreamState {
         true
     }
 
+    /// A reader waits here and there is something for it.
+    pub(super) fn has_for_waiting_reader(&self) -> bool {
+        self.reader.is_some() && (!self.chunks.is_empty() || self.receive.fin_received())
+    }
+
     /// Wake only after applying the whole ordered batch. The reader must
     /// come back through the actor to release bytes and advertise credit.
+    /// [`RelayActor::serve_due_readers`] spares it that trip where a command
+    /// brought the bytes.
     pub(super) fn wake_reader(&mut self) {
-        if (!self.chunks.is_empty() || self.receive.fin_received())
+        if self.has_for_waiting_reader()
             && let Some(reader) = self.reader.take()
         {
             let _ = reader.send(HttpRead::Data(Vec::new()));
@@ -1264,9 +1273,22 @@ impl HttpStreamState {
             let _ = response.send(HttpRead::Closed);
         } else if let Some(chunk) = self.chunks.pop_front() {
             let len = chunk.len();
-            if let Err(HttpRead::Data(chunk)) = response.send(HttpRead::Data(chunk)) {
+            let ended = if self.chunks.is_empty() {
+                self.receive.on_event(ReceiveEvent::DeliverFin).ok()
+            } else {
+                None
+            };
+            let read = if ended.is_some() {
+                HttpRead::Last(chunk)
+            } else {
+                HttpRead::Data(chunk)
+            };
+            if let Err(HttpRead::Data(chunk) | HttpRead::Last(chunk)) = response.send(read) {
                 self.chunks.push_front(chunk);
                 return 0;
+            }
+            if let Some(ended) = ended {
+                self.receive = ended;
             }
             self.buffered = self.buffered.saturating_sub(len);
             self.delivered_bytes = self.delivered_bytes.saturating_add(len as u64);
@@ -1378,7 +1400,44 @@ const fn terminal_label(terminal: Option<Terminal>) -> Option<&'static str> {
     }
 }
 
+/// The readers that a command's frames brought something for. They get it
+/// once the whole command is applied, its ACKs included.
+#[derive(Default)]
+pub(super) struct DueReaders {
+    /// A command is being applied that serves its readers at its end.
+    pub(super) held: bool,
+    /// Its streams with a waiting reader, all of one session.
+    streams: Vec<u64>,
+}
+
+impl DueReaders {
+    pub(super) fn note(&mut self, stream_id: u64) {
+        if !self.streams.contains(&stream_id) {
+            self.streams.push(stream_id);
+        }
+    }
+}
+
 impl RelayActor {
+    /// Give the readers that waited for this command's frames what came, as
+    /// if each had asked again just now: the same checks, the same release of
+    /// bytes and the same credit, without the trip there and back.
+    pub(super) fn serve_due_readers(&mut self, key: &SessionKey) {
+        self.due_readers.held = false;
+        while let Some(stream_id) = self.due_readers.streams.pop() {
+            let waiting = self
+                .session_mut(key)
+                .and_then(|session| session.streams.get_mut(&stream_id))
+                .and_then(|stream| {
+                    let reader = stream.http.as_mut()?.reader.take()?;
+                    Some((stream.operation_id.clone(), reader))
+                });
+            if let Some((operation_id, reader)) = waiting {
+                self.read_http_stream(key, stream_id, &operation_id, reader);
+            }
+        }
+    }
+
     /// Take the next ordered read for an HTTP stream, or park the reader.
     pub(super) fn read_http_stream(
         &mut self,
@@ -2408,7 +2467,7 @@ mod tests {
         assert_eq!(
             released,
             match &read {
-                Some(HttpRead::Data(bytes)) => bytes.len(),
+                Some(HttpRead::Data(bytes) | HttpRead::Last(bytes)) => bytes.len(),
                 _ => 0,
             }
         );
@@ -2437,16 +2496,14 @@ mod tests {
         };
         assert_eq!(first.as_ptr(), allocation);
         assert_eq!(first, vec![1; 32]);
-        assert_eq!(
-            read_now(&mut http, false),
-            Some(HttpRead::Data(vec![2; 16]))
-        );
-        assert_eq!(http.buffered(), 0);
 
+        // The last bytes and the FIN that goes with them stay together.
         let (tx, rx) = oneshot::channel();
         drop(rx);
         assert_eq!(http.serve_read(true, tx), 0);
-        assert_eq!(read_now(&mut http, true), Some(HttpRead::Fin));
+        assert_eq!(http.buffered(), 16);
+        assert_eq!(read_now(&mut http, true), Some(HttpRead::Last(vec![2; 16])));
+        assert_eq!(http.buffered(), 0);
         assert_eq!(read_now(&mut http, true), Some(HttpRead::Closed));
         assert_eq!(http.delivered_bytes, 48);
         assert_eq!(http.credit_owed(), 48);
@@ -2874,13 +2931,18 @@ mod tests {
     #[test]
     fn response_fin_is_a_half_close_delivered_after_buffered_bytes() {
         let (mut http, _) = state();
+        // A FIN that comes after its reader took the bytes comes alone, and
+        // not after a reader that has left.
         assert!(http.accept_data(b"abc".to_vec()));
+        assert_eq!(
+            read_now(&mut http, false),
+            Some(HttpRead::Data(b"abc".to_vec()))
+        );
         http.accept_fin();
         assert!(!http.completed(), "the owner has not finished its side");
-        assert!(matches!(
-            read_now(&mut http, false),
-            Some(HttpRead::Data(_))
-        ));
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        assert_eq!(http.serve_read(false, tx), 0);
         assert_eq!(read_now(&mut http, false), Some(HttpRead::Fin));
         // FIN is delivered once; a released stream then reads as closed.
         assert_eq!(read_now(&mut http, false), None);

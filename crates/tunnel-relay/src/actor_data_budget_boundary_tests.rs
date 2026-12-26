@@ -1318,7 +1318,7 @@ async fn synchronized_http_responses_repay_credit_once_after_queue_pressure() {
 }
 
 #[tokio::test]
-async fn parked_http_read_wakes_before_consumption_and_returns_credit_only_on_read() {
+async fn a_waiting_http_read_gets_the_chunk_and_its_credit_follows_the_ack() {
     let mut f = HttpFixture::new(1).await;
     let mut read = f.read(1);
     let (tx, mut unrelated) = oneshot::channel();
@@ -1327,12 +1327,14 @@ async fn parked_http_read_wakes_before_consumption_and_returns_credit_only_on_re
     let response = response_bytes();
     let (first, second) = response.split_at(tunnel_protocol::MAX_PAYLOAD_LEN);
     let controls = f.response_data(1, 1, first).await;
-    assert_eq!(read.try_recv(), Ok(HttpRead::Data(Vec::new())));
-    assert!(matches!(controls.as_slice(), [frame] if frame.kind == FrameKind::Ack));
-    assert_eq!(f.session_budget().0, first.len());
-    assert_eq!(f.read_chunk(1).await, first);
+    assert_eq!(read.try_recv(), Ok(HttpRead::Data(first.to_vec())));
+    assert!(matches!(
+        controls.as_slice(),
+        [ack, credit] if ack.kind == FrameKind::Ack && credit.kind == FrameKind::WindowUpdate
+    ));
     assert_eq!(f.session_budget().0, 0);
 
+    // With no reader waiting it stays charged, and its credit is kept back.
     let controls = f.response_data(1, 2, second).await;
     assert!(matches!(controls.as_slice(),[frame] if frame.kind == FrameKind::Ack));
     assert_eq!(f.session_budget().0, second.len());
@@ -1340,8 +1342,7 @@ async fn parked_http_read_wakes_before_consumption_and_returns_credit_only_on_re
 
     let mut fin = f.read(1);
     f.inbound(Frame::fin(EPOCH, GENERATION, 1, 3, 2)).await;
-    assert_eq!(fin.try_recv(), Ok(HttpRead::Data(Vec::new())));
-    assert_eq!(f.read(1).try_recv(), Ok(HttpRead::Fin));
+    assert_eq!(fin.try_recv(), Ok(HttpRead::Fin));
     assert!(
         f.drain_data()
             .iter()
@@ -1399,8 +1400,7 @@ async fn parked_http_read_owes_credit_behind_a_full_writer_ack() {
     f.fill_data_writer();
     let chunk = &response_bytes()[..tunnel_protocol::MAX_PAYLOAD_LEN];
     f.send_response_chunk(1, 1, chunk).await;
-    assert_eq!(read.try_recv(), Ok(HttpRead::Data(Vec::new())));
-    assert_eq!(f.take_chunk(1).await, chunk);
+    assert_eq!(read.try_recv(), Ok(HttpRead::Data(chunk.to_vec())));
     assert_eq!(
         f.stream(1).http.as_ref().unwrap().credit_owed(),
         chunk.len() as u64
@@ -2288,4 +2288,306 @@ async fn m4_47_malformed_frame_still_fences_session() {
             .map(|event| event.reason),
         Some("INVALID_FRAME")
     );
+}
+
+/// Everything that a row of frames may change and someone else can see.
+#[derive(Debug, PartialEq)]
+struct RowOutcome {
+    /// What each reader got, in order, with bytes joined: how they are cut
+    /// into reads is the only thing that a row may change.
+    read: Vec<(Vec<u8>, Option<HttpRead>)>,
+    /// The last ACK, the last credit and the terminal for each stream.
+    replies: Vec<(u64, u64, Vec<(FrameKind, u64)>)>,
+    credit_owed: Vec<Option<u64>>,
+    budget: (usize, usize),
+    ended: Option<String>,
+}
+
+/// Apply `frames` cut into commands of the given sizes, with a reader that
+/// asks again as soon as it got something, if `reading`.
+async fn row_outcome(frames: &[Vec<u8>], cuts: &[usize], reading: bool) -> RowOutcome {
+    let mut f = HttpFixture::new(2).await;
+    let mut waiting: Vec<_> = [1, 2].map(|id| reading.then(|| f.read(id))).into();
+    let mut read = vec![(Vec::new(), None), (Vec::new(), None)];
+    let mut replies = vec![(0, 0, Vec::new()), (0, 0, Vec::new())];
+    let mut rest = frames;
+    for &cut in cuts {
+        let (row, behind) = rest.split_at(cut);
+        rest = behind;
+        let mut batch = super::InboundBatch::new(&row[0]);
+        for bytes in &row[1..] {
+            assert!(batch.has_room(bytes.len()), "the test's rows fit");
+            batch.push(bytes);
+        }
+        f.actor
+            .handle(super::Command::InboundFrames {
+                carrier: f.carrier.clone(),
+                frames: batch.frames,
+            })
+            .await;
+        f.maintain_http().await;
+        for id in [1, 2] {
+            let slot = id as usize - 1;
+            while let Some(mut reader) = waiting[slot].take() {
+                match reader.try_recv() {
+                    Err(oneshot::error::TryRecvError::Empty) => {
+                        waiting[slot] = Some(reader);
+                        break;
+                    }
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        read[slot].1 = Some(HttpRead::Closed);
+                    }
+                    Ok(HttpRead::Data(bytes)) => {
+                        read[slot].0.extend(bytes);
+                        waiting[slot] = Some(f.read(id));
+                    }
+                    Ok(HttpRead::Last(bytes)) => {
+                        read[slot].0.extend(bytes);
+                        read[slot].1 = Some(HttpRead::Fin);
+                    }
+                    // As `ActorReader` reads a stream that a RESET ended.
+                    Ok(HttpRead::Closed) => {
+                        let reset = f.registration(id).peer_reset.borrow().clone();
+                        read[slot].1 = Some(
+                            reset.map_or(HttpRead::Closed, |reset| HttpRead::Reset(reset.reason)),
+                        );
+                    }
+                    Ok(end) => read[slot].1 = Some(end),
+                }
+            }
+        }
+        for frame in f.drain_data() {
+            let reply = &mut replies[frame.stream_id as usize - 1];
+            match frame.kind {
+                FrameKind::Ack => {
+                    assert!(frame.ack >= reply.0, "an ACK never goes back");
+                    reply.0 = frame.ack;
+                }
+                FrameKind::WindowUpdate => {
+                    assert!(frame.window >= reply.1, "credit never goes back");
+                    reply.1 = frame.window;
+                }
+                kind => reply.2.push((kind, frame.sequence)),
+            }
+        }
+    }
+    let scope = f.key.scope();
+    let ended = (!f.actor.sessions.contains_key(&scope)).then(|| {
+        let event = f
+            .actor
+            .session_terminal_events
+            .back()
+            .expect("why it ended");
+        event.reason.to_string()
+    });
+    let session = f.actor.sessions.get(&scope);
+    let credit_owed = [1, 2]
+        .map(|id| {
+            let stream = session?.streams.get(&id)?;
+            Some(stream.http.as_ref()?.credit_owed())
+        })
+        .into();
+    let budget = session.map_or((0, 0), |_| f.session_budget());
+    RowOutcome {
+        read,
+        replies,
+        credit_owed,
+        budget,
+        ended,
+    }
+}
+
+/// All ways to cut `len` frames into commands.
+fn all_cuts(len: usize) -> Vec<Vec<usize>> {
+    (0..1_u32 << (len - 1))
+        .map(|mask| {
+            let mut cuts = vec![1];
+            for place in 0..len - 1 {
+                if mask >> place & 1 == 1 {
+                    cuts.push(1);
+                } else {
+                    *cuts.last_mut().expect("one cut") += 1;
+                }
+            }
+            cuts
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn frames_in_one_command_do_what_they_do_one_by_one() {
+    let data = |stream, sequence, byte: u8, len| {
+        Frame::data(EPOCH, GENERATION, stream, sequence, 2, vec![byte; len])
+    };
+    let fin = |stream, sequence| Frame::fin(EPOCH, GENERATION, stream, sequence, 2);
+    let reset = |stream, sequence| {
+        Frame::reset(
+            EPOCH,
+            GENERATION,
+            stream,
+            sequence,
+            2,
+            reset_reason::ADAPTER_FAILURE,
+        )
+    };
+    let mut stale = data(1, 2, 7, 10);
+    stale.generation = GENERATION + 1;
+    let rows: [(&str, Vec<Frame>, Option<&str>); 9] = [
+        (
+            "two answers, one behind the other",
+            vec![data(1, 1, 1, 900), fin(1, 2), data(2, 1, 2, 40), fin(2, 2)],
+            None,
+        ),
+        (
+            "two answers in turns",
+            vec![
+                data(1, 1, 1, 900),
+                data(2, 1, 2, 40),
+                data(1, 2, 3, 100),
+                fin(2, 2),
+                fin(1, 3),
+            ],
+            None,
+        ),
+        (
+            "a reset before what it follows",
+            vec![reset(1, 2), data(2, 1, 9, 5), data(1, 1, 1, 10), fin(2, 2)],
+            None,
+        ),
+        (
+            "a reset behind bytes",
+            vec![data(1, 1, 1, 30), data(2, 1, 2, 40), reset(1, 2), fin(2, 2)],
+            None,
+        ),
+        (
+            "a reset behind a FIN",
+            vec![data(1, 1, 1, 30), fin(1, 2), reset(1, 3)],
+            None,
+        ),
+        (
+            "the same frame again",
+            vec![data(1, 1, 1, 30), data(1, 1, 1, 30), fin(1, 2), fin(1, 2)],
+            None,
+        ),
+        (
+            "a frame that contradicts an earlier one",
+            vec![data(1, 1, 1, 30), data(1, 1, 2, 30), data(2, 1, 2, 40)],
+            Some("INVALID_SEQUENCE"),
+        ),
+        (
+            "a frame of another carrier's time",
+            vec![data(1, 1, 1, 30), stale, data(2, 1, 2, 40)],
+            Some("STALE_DATA"),
+        ),
+        (
+            "a stream that nobody opened",
+            vec![data(2, 1, 2, 40), data(9, 1, 1, 30), fin(2, 2)],
+            Some("UNKNOWN_STREAM"),
+        ),
+    ];
+    for (name, row, ended) in rows {
+        let frames: Vec<_> = row.iter().map(|frame| frame.encode().unwrap()).collect();
+        for reading in [true, false] {
+            let alone = row_outcome(&frames, &vec![1; frames.len()], reading).await;
+            assert_eq!(alone.ended.as_deref(), ended, "{name}");
+            for cuts in all_cuts(frames.len()) {
+                let together = row_outcome(&frames, &cuts, reading).await;
+                if ended.is_some() {
+                    // The readers lose their session either way. How much
+                    // they got before that was a race, and still is.
+                    assert_eq!(together.ended, alone.ended, "{name}, cut {cuts:?}");
+                    assert_eq!(together.budget, alone.budget);
+                } else {
+                    assert_eq!(together, alone, "{name}, cut {cuts:?}, reading {reading}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answers_last_bytes_and_its_fin_reach_a_waiting_reader_in_one_go() {
+    let mut f = HttpFixture::new(1).await;
+    let mut read = f.read(1);
+    let data = Frame::data(EPOCH, GENERATION, 1, 1, 2, vec![5; 32]);
+    let fin = Frame::fin(EPOCH, GENERATION, 1, 2, 2);
+    let mut batch = super::InboundBatch::new(&data.encode().unwrap());
+    batch.push(&fin.encode().unwrap());
+    f.actor
+        .handle(super::Command::InboundFrames {
+            carrier: f.carrier.clone(),
+            frames: batch.frames,
+        })
+        .await;
+    assert_eq!(read.try_recv(), Ok(HttpRead::Last(vec![5; 32])));
+    f.drain_data();
+    assert_eq!(f.session_budget().0, 0);
+
+    // A reader that left in the meantime takes neither with it.
+    let mut f = HttpFixture::new(1).await;
+    drop(f.read(1));
+    f.inbound(Frame::data(EPOCH, GENERATION, 1, 1, 2, vec![5; 32]))
+        .await;
+    f.inbound(Frame::fin(EPOCH, GENERATION, 1, 2, 2)).await;
+    f.drain_data();
+    assert_eq!(f.session_budget().0, 32);
+    assert_eq!(f.read(1).try_recv(), Ok(HttpRead::Last(vec![5; 32])));
+    f.drain_data();
+    assert_eq!(f.session_budget().0, 0);
+}
+
+#[test]
+fn a_row_holds_no_more_bytes_than_one_frame_may_and_only_a_few_frames() {
+    let largest = vec![0; tunnel_protocol::frame::MAX_FRAME_LEN];
+    assert!(!super::InboundBatch::new(&largest).has_room(1));
+    let mut row = super::InboundBatch::new(&[0; 36]);
+    assert!(!row.has_room(largest.len() - 35));
+    assert!(row.has_room(largest.len() - 36));
+    for _ in 1..super::InboundBatch::FRAMES {
+        assert!(row.has_room(36));
+        row.push(&[0; 36]);
+    }
+    assert!(!row.has_room(0));
+}
+
+#[tokio::test]
+async fn frames_behind_a_revoked_session_or_a_retired_carrier_do_nothing() {
+    let frames = || {
+        let data = Frame::data(EPOCH, GENERATION, 1, 1, 2, vec![5; 32]);
+        let mut batch = super::InboundBatch::new(&data.encode().unwrap());
+        batch.push(&Frame::fin(EPOCH, GENERATION, 1, 2, 2).encode().unwrap());
+        batch.frames
+    };
+    // The session ended between the socket's read and the actor's turn.
+    let mut f = HttpFixture::new(1).await;
+    let mut read = f.read(1);
+    let key = f.key.clone();
+    f.actor.disconnect_control(key).await;
+    let carrier = f.carrier.clone();
+    f.actor
+        .handle(super::Command::InboundFrames {
+            carrier,
+            frames: frames(),
+        })
+        .await;
+    assert!(!matches!(
+        read.try_recv(),
+        Ok(HttpRead::Data(_) | HttpRead::Last(_) | HttpRead::Fin)
+    ));
+    // Frames of a socket that isn't the session's any more.
+    let mut f = HttpFixture::new(1).await;
+    let mut read = f.read(1);
+    let mut carrier = f.carrier.clone();
+    carrier.connection_id.push('x');
+    f.actor
+        .handle(super::Command::InboundFrames {
+            carrier,
+            frames: frames(),
+        })
+        .await;
+    assert!(matches!(
+        read.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(f.session_budget().0, 0);
 }
