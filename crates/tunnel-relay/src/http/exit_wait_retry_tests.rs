@@ -298,7 +298,7 @@ async fn a_caller_that_leaves_while_the_exit_recovers_gives_its_slot_back() {
     let scope = OwnerScope::new(stage.tenant, stage.device);
     let slot = timeout(BUDGET, async {
         loop {
-            if let Some(slot) = stage.scoped.try_acquire(scope).await {
+            if let Some(slot) = stage.scoped.try_acquire(scope, Uuid::nil()).await {
                 return slot;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -405,7 +405,11 @@ async fn a_group_call_moves_to_another_exit_when_its_exit_recovers() {
         .expect("seed the group");
     let mut other = Exit::connect(&stage, second).await;
     let scope = OwnerScope::new(stage.tenant, second);
-    let slot = stage.scoped.try_acquire(scope).await.expect("a free slot");
+    let slot = stage
+        .scoped
+        .try_acquire(scope, Uuid::nil())
+        .await
+        .expect("a free slot");
 
     let mut socket = TcpStream::connect(stage.address).await.expect("connect");
     let request = format!(

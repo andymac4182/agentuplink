@@ -113,6 +113,10 @@ pub struct RelayLimits {
     /// other tenants. Below `max_pending_operations`. `None` keeps one eighth
     /// of it. Zero turns this off.
     pub new_call_reserve: Option<usize>,
+    /// Keep places on an exit free for callers that have few calls open there,
+    /// see [`caller_may_take`]. `None` follows the profile: on for `small-256`,
+    /// off for 64 places, which stay as they were.
+    pub share_exit_between_callers: Option<bool>,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -143,6 +147,25 @@ pub struct RelayLimits {
     pub operation_timeout: Duration,
 }
 
+/// How many places of an exit one caller may hold for each that is free.
+const HELD_FOR_EACH_FREE_PLACE: usize = 3;
+
+/// Whether a caller with `held` calls open on an exit may open another while
+/// `free` of its places are free.
+///
+/// Alone a caller gets three quarters of the places: 192 of 256. The more
+/// callers are busy, the less each may hold. Only callers with a few calls each
+/// can take the last places. It ends no call.
+pub(crate) const fn caller_may_take(held: usize, free: usize) -> bool {
+    held < free.saturating_mul(HELD_FOR_EACH_FREE_PLACE)
+}
+
+/// The same for the calls that wait for a full exit. A caller with few calls
+/// open seldom waits, so one alone gets 15 of 16 places: 960 of 1,024.
+pub(crate) const fn caller_may_wait(waiting: usize, free: usize) -> bool {
+    waiting < free.saturating_mul(15)
+}
+
 impl Default for RelayLimits {
     fn default() -> Self {
         Self {
@@ -154,6 +177,7 @@ impl Default for RelayLimits {
             max_waiting_per_exit: None,
             max_exit_wait: None,
             new_call_reserve: None,
+            share_exit_between_callers: None,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -200,6 +224,13 @@ impl RelayLimits {
             .new_call_reserve
             .unwrap_or(self.max_pending_operations / NEW_CALL_RESERVE_PART);
         self.max_pending_operations.saturating_sub(reserve)
+    }
+
+    /// Whether one caller must leave places on an exit to others.
+    #[must_use]
+    pub fn shares_exits(&self) -> bool {
+        self.share_exit_between_callers
+            .unwrap_or(self.http_open_profile == HttpOpenProfile::Small256)
     }
 
     /// The most records one stream may have in flight. More relay-wide
@@ -1069,6 +1100,12 @@ pub struct ServeConfig {
     /// turns this off.
     #[serde(default)]
     pub new_call_reserve: Option<usize>,
+    /// Keep places on an exit free for callers with few calls open there. One
+    /// caller alone then gets three quarters of them. Absent, on for
+    /// `small-256` and off otherwise. Turn it off where one account makes the
+    /// calls of many people.
+    #[serde(default)]
+    pub share_exit_between_callers: Option<bool>,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1625,6 +1662,9 @@ impl ServeConfig {
         );
         // Here the larger value is the stricter one.
         limits.new_call_reserve = limits.new_call_reserve.max(self.new_call_reserve);
+        limits.share_exit_between_callers = self
+            .share_exit_between_callers
+            .or(limits.share_exit_between_callers);
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,

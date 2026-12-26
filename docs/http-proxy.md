@@ -329,6 +329,7 @@ at once.
 | Calls waiting for one exit of a tenant | 32 | 1,024 | `max_waiting_per_exit`, 0 to 4,096 |
 | Calls waiting for one tenant | 64 | 2,048 | Twice the limit for one exit |
 | Calls waiting on one relay | 128 | 4,096 | Four times the limit for one exit |
+| Places on an exit that one caller leaves to others | None | At least 64 of 256 | `share_exit_between_callers`. On for `small-256`, off otherwise. |
 | Relay-wide permits that calls which waited may not take | 16 of 128 | 64 of 512 | `new_call_reserve`, from 0 to below `max_pending_operations`. Default one eighth. |
 
 The relay refuses at once when a limit is reached. The `message` in the answer
@@ -354,6 +355,20 @@ relay to itself, set the reserve to `0`, or raise `max_pending_operations`.
 
 The reserve is not a limit for each tenant. One tenant can still fill the relay
 with calls to many exits that are not full.
+
+With `small-256` callers share an exit. A caller is one user of the catalog. It
+gets another place only while it holds fewer than three times the places that are
+free: 192 of 256 when it is alone, about 110 each when two are busy, and fewer as
+more join. So a caller whose calls hang, or who sends hundreds at once, cannot
+take the exit from the others. Its further calls wait like those for a full exit,
+calls of other callers pass them, and one caller gets at most 15 of 16 waiting
+places.
+The exit's owner applies it once more to the calls that come through all relays.
+No running call is ended. Set `share_exit_between_callers = false` where one
+account makes the calls of many people, for example a gateway in front of the
+relay. Calls through [public addresses](public-services.md) are not counted this
+way, because all their clients are one catalog user, and the edge has a limit for
+each client.
 
 When permits run short, the last ones go to exits with few open calls. An exit
 gets another call only while it has at most eight open for each permit that is

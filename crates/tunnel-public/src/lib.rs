@@ -62,4 +62,4 @@ pub use settings::{
 };
 pub use store::{Store, StoreError, StoreTls};
 pub use tenant::Tenant;
-pub use tunnels::{edge_profile, edge_verifier, proxy_profile};
+pub use tunnels::{edge_profile, edge_user, edge_verifier, proxy_profile};

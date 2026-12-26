@@ -197,6 +197,8 @@ fn use_wide_windows(limits: &mut RelayLimits) {
 /// that the share of one exit never refuses a call which the edge let in.
 fn admit_what_the_edge_does(limits: &mut RelayLimits, streams: usize) {
     limits.max_pending_operations = streams;
+    // Here all clients are one caller, and the edge shares places between them.
+    limits.share_exit_between_callers = Some(false);
     limits.max_pending_operations_per_owner = HTTP_OPEN_SMALL_256_PENDING_PER_OWNER;
 }
 
@@ -533,7 +535,9 @@ mod tests {
         /// What the relay takes for a call that has its place at the edge.
         async fn admit<Place>(&self, place: Place, exit: Uuid) -> impl Sized + use<Place> {
             let permit = self.relay.clone().try_acquire_owned().expect("a permit");
-            let slot = self.slots.try_acquire(OwnerScope::new(self.tenant, exit));
+            let slot = self
+                .slots
+                .try_acquire(OwnerScope::new(self.tenant, exit), Uuid::nil());
             (place, permit, slot.await.expect("a slot"))
         }
     }

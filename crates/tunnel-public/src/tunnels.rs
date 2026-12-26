@@ -210,7 +210,8 @@ fn derived(text: &str) -> Uuid {
 }
 
 /// The catalog's user for a tenant's edge.
-fn edge_user(tenant: Uuid) -> Uuid {
+#[must_use]
+pub fn edge_user(tenant: Uuid) -> Uuid {
     derived(&format!("public-edge:{tenant}"))
 }
 

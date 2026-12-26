@@ -2639,9 +2639,10 @@ struct Waited {
 async fn wait_for_exit(
     state: &HttpState,
     relay_permit: OwnedSemaphorePermit,
-    tenant: Uuid,
+    consumer: &tunnel_catalog::AuthenticatedConsumer,
     device: Uuid,
 ) -> Result<Waited, Response> {
+    let tenant = consumer.tenant_id;
     drop(relay_permit);
     let mut wait = ExitWait::begin(
         state.handle.http_forward_diagnostics(),
@@ -2654,7 +2655,7 @@ async fn wait_for_exit(
     );
     let selection = state
         .scoped_admission
-        .wait(tenant, vec![device], None, wait.deadline())
+        .wait(consumer.into(), vec![device], None, wait.deadline())
         .await
         .map_err(|refusal| wait_refused(&mut wait, refusal))?;
     wait.slot();
@@ -2685,7 +2686,7 @@ async fn wait_for_group(
     loop {
         let selection = state
             .scoped_admission
-            .wait(scope.tenant, exits, Some(scope), wait.deadline())
+            .wait(consumer.into(), exits, Some(scope), wait.deadline())
             .await
             .map_err(|refusal| wait_refused(&mut wait, refusal))?;
         wait.slot();
@@ -3193,12 +3194,16 @@ async fn http_forward_route_inner(
             let tenant = authorized.grant.tenant_id;
             match state
                 .scoped_admission
-                .try_acquire(OwnerScope::new(tenant, device_id))
+                .try_acquire(
+                    OwnerScope::new(tenant, device_id),
+                    validated.consumer.principal_id,
+                )
                 .await
             {
                 Some(permit) => permit,
                 None if proxy_path.is_some() => {
-                    let waited = wait_for_exit(&state, permit, tenant, device_id).await;
+                    let waited =
+                        wait_for_exit(&state, permit, &validated.consumer, device_id).await;
                     let Waited {
                         permit: relay,
                         selection,

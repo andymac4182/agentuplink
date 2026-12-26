@@ -9,7 +9,7 @@
 //! [`ScopedAdmission::resume`].
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -23,7 +23,7 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    OwnerScope, ScopedAdmission, ScopedAdmissionPermit, ScopedAdmissionRequest,
+    NoPlace, OwnerScope, ScopedAdmission, ScopedAdmissionPermit, ScopedAdmissionRequest,
     exit_node_group::{Scope, Selection, Turns},
 };
 
@@ -102,12 +102,28 @@ impl WaitRefusal {
     }
 }
 
+/// Who waits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Caller {
+    pub(super) tenant: Uuid,
+    pub(super) principal: Uuid,
+}
+
+impl From<&tunnel_catalog::AuthenticatedConsumer> for Caller {
+    fn from(consumer: &tunnel_catalog::AuthenticatedConsumer) -> Self {
+        Self {
+            tenant: consumer.tenant_id,
+            principal: consumer.principal_id,
+        }
+    }
+}
+
 /// The answer to one waiting call.
 pub(super) type Answer = Result<Selection, WaitRefusal>;
 
 /// One call asking to wait for the first free slot on any of `exits`.
 pub(super) struct Wait {
-    pub(super) tenant: Uuid,
+    pub(super) caller: Caller,
     pub(super) exits: Vec<Uuid>,
     /// The group whose round-robin position the chosen exit advances.
     pub(super) group: Option<Scope>,
@@ -121,7 +137,11 @@ pub(super) struct Wait {
 pub(super) struct Waiters {
     next: u64,
     calls: HashMap<u64, Wait>,
-    queues: HashMap<OwnerScope, VecDeque<u64>>,
+    /// Ids with their callers.
+    queues: HashMap<OwnerScope, VecDeque<(u64, Uuid)>>,
+    /// Exits whose waiting calls are all from callers that hold their share, as
+    /// of the last [`Self::serve`]. Free slots there are for others.
+    passed_over: HashSet<OwnerScope>,
     /// Waiting calls of each tenant that has any.
     tenants: HashMap<Uuid, usize>,
 }
@@ -129,7 +149,7 @@ pub(super) struct Waiters {
 impl Waiters {
     /// A free slot on this exit belongs to a call that is already waiting.
     pub(super) fn waits_for(&self, exit: OwnerScope) -> bool {
-        self.queues.contains_key(&exit)
+        self.queues.contains_key(&exit) && !self.passed_over.contains(&exit)
     }
 
     #[cfg(test)]
@@ -138,8 +158,11 @@ impl Waiters {
     }
 
     /// Queue the call on each exit that has room, or refuse it at once.
-    pub(super) fn join(&mut self, mut wait: Wait, limits: WaitLimits) {
-        let tenant = wait.tenant;
+    ///
+    /// Where callers share an exit, they share its waiting places too, so the
+    /// calls of one cannot fill the queue for the others.
+    pub(super) fn join(&mut self, mut wait: Wait, limits: WaitLimits, shared: bool) {
+        let Caller { tenant, principal } = wait.caller;
         // A caller that left before now may already have been counted out.
         // One that leaves later signals again.
         if wait.reply.is_closed() {
@@ -160,7 +183,11 @@ impl Waiters {
         wait.exits.retain(|&exit| {
             self.queues
                 .get(&OwnerScope::new(tenant, exit))
-                .is_none_or(|queue| queue.len() < limits.per_exit)
+                .is_none_or(|queue| {
+                    let free = limits.per_exit.saturating_sub(queue.len());
+                    let mine = || queue.iter().filter(|(_, who)| *who == principal).count();
+                    free > 0 && (!shared || crate::config::caller_may_wait(mine(), free))
+                })
         });
         if wait.exits.is_empty() {
             let _ = wait.reply.send(Err(WaitRefusal::ExitQueueFull));
@@ -172,7 +199,7 @@ impl Waiters {
             self.queues
                 .entry(OwnerScope::new(tenant, exit))
                 .or_default()
-                .push_back(id);
+                .push_back((id, principal));
         }
         self.calls.insert(id, wait);
         self.tenants.insert(tenant, waiting + 1);
@@ -192,16 +219,16 @@ impl Waiters {
 
     fn remove(&mut self, id: u64) -> Option<Wait> {
         let call = self.calls.remove(&id)?;
-        if let Some(waiting) = self.tenants.get_mut(&call.tenant) {
+        if let Some(waiting) = self.tenants.get_mut(&call.caller.tenant) {
             *waiting = waiting.saturating_sub(1);
             if *waiting == 0 {
-                self.tenants.remove(&call.tenant);
+                self.tenants.remove(&call.caller.tenant);
             }
         }
         for &exit in &call.exits {
-            let exit = OwnerScope::new(call.tenant, exit);
+            let exit = OwnerScope::new(call.caller.tenant, exit);
             if let Some(queue) = self.queues.get_mut(&exit) {
-                if let Ok(place) = queue.binary_search(&id) {
+                if let Ok(place) = queue.binary_search_by_key(&id, |(id, _)| *id) {
                     queue.remove(place);
                 }
                 if queue.is_empty() {
@@ -212,16 +239,35 @@ impl Waiters {
         Some(call)
     }
 
-    /// Hand every free slot to the call that has waited longest for it.
+    /// Hand every free slot to the call that has waited longest for it. Calls
+    /// whose caller holds its share are passed over and keep their place.
     pub(super) fn serve(
         &mut self,
         turns: &mut Turns,
-        mut acquire: impl FnMut(OwnerScope) -> Option<ScopedAdmissionPermit>,
+        mut acquire: impl FnMut(OwnerScope, Uuid) -> Result<ScopedAdmissionPermit, NoPlace>,
     ) {
+        self.passed_over.clear();
         let exits: Vec<_> = self.queues.keys().copied().collect();
         for exit in exits {
-            while let Some(&id) = self.queues.get(&exit).and_then(VecDeque::front) {
-                let Some(permit) = acquire(exit) else { break };
+            // A slot handed out leaves fewer free ones, so a caller that has
+            // its share still has it further back in the queue.
+            let mut at_share: Vec<Uuid> = Vec::new();
+            let mut place = 0;
+            while let Some(&(id, caller)) =
+                self.queues.get(&exit).and_then(|queue| queue.get(place))
+            {
+                if at_share.contains(&caller) {
+                    place += 1;
+                    continue;
+                }
+                let permit = match acquire(exit, caller) {
+                    Ok(permit) => permit,
+                    Err(NoPlace::Caller) => {
+                        at_share.push(caller);
+                        continue;
+                    }
+                    Err(NoPlace::Exit) => break,
+                };
                 let Some(call) = self.remove(id) else { break };
                 let device = exit.device_id;
                 // A caller that has just left drops the permit with the
@@ -231,6 +277,13 @@ impl Waiters {
                 {
                     turns.advance(group, device);
                 }
+            }
+            if self
+                .queues
+                .get(&exit)
+                .is_some_and(|queue| place == queue.len())
+            {
+                self.passed_over.insert(exit);
             }
         }
     }
@@ -260,7 +313,7 @@ impl ScopedAdmission {
     /// call in the queue. Either way the slot is not lost.
     pub(super) async fn wait(
         &self,
-        tenant: Uuid,
+        caller: Caller,
         exits: Vec<Uuid>,
         group: Option<Scope>,
         deadline: Instant,
@@ -275,7 +328,7 @@ impl ScopedAdmission {
             signal: Arc::clone(&self.signal),
         };
         let wait = Wait {
-            tenant,
+            caller,
             exits,
             group,
             reply,
@@ -356,6 +409,13 @@ mod tests {
         OwnerScope::new(id(TENANT), id(n))
     }
 
+    fn caller(tenant: u128, principal: u128) -> Caller {
+        Caller {
+            tenant: id(tenant),
+            principal: id(principal),
+        }
+    }
+
     /// Start a wait and return once the admission task has queued it.
     async fn queued(
         registry: &Arc<ScopedAdmission>,
@@ -366,7 +426,8 @@ mod tests {
         let exits = exits.iter().copied().map(id).collect();
         let call = Arc::clone(registry);
         let deadline = Instant::now() + MAX_WAIT;
-        let task = tokio::spawn(async move { call.wait(id(tenant), exits, None, deadline).await });
+        let task =
+            tokio::spawn(async move { call.wait(caller(tenant, 0), exits, None, deadline).await });
         until(|| async { registry.waiting().await == before + 1 }).await;
         task
     }
@@ -384,7 +445,7 @@ mod tests {
     async fn wait(registry: &ScopedAdmission, tenant: u128, exit: u128) -> Answer {
         let deadline = Instant::now() + MAX_WAIT;
         registry
-            .wait(id(tenant), vec![id(exit)], None, deadline)
+            .wait(caller(tenant, 0), vec![id(exit)], None, deadline)
             .await
     }
 
@@ -415,7 +476,7 @@ mod tests {
         let registry = registry(4);
         let mut held = Vec::new();
         for _ in 0..4 {
-            held.push(registry.try_acquire(exit(1)).await.unwrap());
+            held.push(registry.try_acquire(exit(1), Uuid::nil()).await.unwrap());
         }
         let first = queued(&registry, TENANT, &[1]).await;
         let second = queued(&registry, TENANT, &[1]).await;
@@ -424,7 +485,7 @@ mod tests {
         assert_eq!(first.device, id(1));
         assert!(!second.is_finished());
         // Neither a new call nor a full exit can overtake the second call.
-        assert!(registry.try_acquire(exit(1)).await.is_none());
+        assert!(registry.try_acquire(exit(1), Uuid::nil()).await.is_none());
         held.pop();
         let second = second.await.unwrap().expect("the second call is served");
         assert_eq!(registry.in_flight(exit(1)).await, 4);
@@ -436,13 +497,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_wait_ends_at_its_deadline_and_frees_its_place() {
         let registry = registry(1);
-        let held = registry.try_acquire(exit(1)).await.unwrap();
+        let held = registry.try_acquire(exit(1), Uuid::nil()).await.unwrap();
         let started = Instant::now();
         assert_eq!(refused(&registry, TENANT, 1).await, WaitRefusal::TimedOut);
         assert_eq!(started.elapsed(), MAX_WAIT);
         assert_eq!(registry.waiting().await, 0);
         drop(held);
-        assert!(registry.try_acquire(exit(1)).await.is_some());
+        assert!(registry.try_acquire(exit(1), Uuid::nil()).await.is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -450,7 +511,7 @@ mod tests {
         let registry = registry(4);
         let mut held = Vec::new();
         for _ in 0..4 {
-            held.push(registry.try_acquire(exit(1)).await.unwrap());
+            held.push(registry.try_acquire(exit(1), Uuid::nil()).await.unwrap());
         }
         let gone = queued(&registry, TENANT, &[1]).await;
         let next = queued(&registry, TENANT, &[1]).await;
@@ -470,7 +531,7 @@ mod tests {
         let registry = registry(2);
         let mut held = Vec::new();
         for n in [1, 1, 2, 2, 3, 3] {
-            held.push(registry.try_acquire(exit(n)).await.unwrap());
+            held.push(registry.try_acquire(exit(n), Uuid::nil()).await.unwrap());
         }
         let a = queued(&registry, TENANT, &[1]).await;
         let started = Instant::now();
@@ -485,8 +546,8 @@ mod tests {
         // Another tenant can run and wait, even on the same device id.
         let other = OwnerScope::new(id(9), id(1));
         let running = [
-            registry.try_acquire(other).await.unwrap(),
-            registry.try_acquire(other).await.unwrap(),
+            registry.try_acquire(other, Uuid::nil()).await.unwrap(),
+            registry.try_acquire(other, Uuid::nil()).await.unwrap(),
         ];
         let c = queued(&registry, 9, &[1]).await;
         drop((held, running));
@@ -502,7 +563,7 @@ mod tests {
         let mut held = Vec::new();
         for tenant in 1..=5 {
             let scope = OwnerScope::new(id(tenant), id(1));
-            held.push(registry.try_acquire(scope).await.unwrap());
+            held.push(registry.try_acquire(scope, Uuid::nil()).await.unwrap());
         }
         let mut calls = Vec::new();
         for tenant in 1..=4 {
@@ -521,20 +582,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn no_places_means_a_refusal_at_once() {
         let registry = ScopedAdmission::with_waiting(1, 64, 0);
-        let held = registry.try_acquire(exit(1)).await.unwrap();
+        let held = registry.try_acquire(exit(1), Uuid::nil()).await.unwrap();
         let started = Instant::now();
         assert_eq!(refused(&registry, TENANT, 1).await, WaitRefusal::Off);
         assert_eq!(started.elapsed(), Duration::ZERO);
         drop(held);
-        assert!(registry.try_acquire(exit(1)).await.is_some());
+        assert!(registry.try_acquire(exit(1), Uuid::nil()).await.is_some());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_thousand_places_fill_and_drain_in_order() {
         const PLACES: usize = 1_024;
         let registry = ScopedAdmission::with_waiting(1, 8_192, PLACES);
-        let held = registry.try_acquire(exit(1)).await.unwrap();
-        let other = registry.try_acquire(exit(2)).await.unwrap();
+        let held = registry.try_acquire(exit(1), Uuid::nil()).await.unwrap();
+        let other = registry.try_acquire(exit(2), Uuid::nil()).await.unwrap();
         let (served, mut order) = tokio::sync::mpsc::unbounded_channel();
         for n in 0..PLACES {
             let (call, served) = (Arc::clone(&registry), served.clone());
@@ -563,26 +624,26 @@ mod tests {
     async fn a_call_that_cannot_wait_gets_a_slot_no_waiting_call_needs() {
         let registry = registry(2);
         let held = [
-            registry.try_acquire(exit(1)).await.unwrap(),
-            registry.try_acquire(exit(1)).await.unwrap(),
+            registry.try_acquire(exit(1), Uuid::nil()).await.unwrap(),
+            registry.try_acquire(exit(1), Uuid::nil()).await.unwrap(),
         ];
         let call = queued(&registry, TENANT, &[1]).await;
         // Both slots free at once, before the admission task runs again.
         drop(held);
-        assert!(registry.try_acquire(exit(1)).await.is_some());
+        assert!(registry.try_acquire(exit(1), Uuid::nil()).await.is_some());
         assert!(call.await.unwrap().is_ok());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_caller_that_leaves_before_it_is_queued_takes_no_place() {
         let registry = registry(1);
-        let held = registry.try_acquire(exit(1)).await.unwrap();
+        let held = registry.try_acquire(exit(1), Uuid::nil()).await.unwrap();
         let (reply, answer) = oneshot::channel();
         drop(answer);
         registry
             .requests()
             .send(ScopedAdmissionRequest::Wait(Wait {
-                tenant: id(TENANT),
+                caller: caller(TENANT, 0),
                 exits: vec![id(1)],
                 group: None,
                 reply,
@@ -598,7 +659,7 @@ mod tests {
         let registry = registry(1);
         // Free the slot just before, at and just after the deadline.
         for (offset, certain) in [(999, Some(true)), (1_000, None), (1_001, Some(false))] {
-            let held = registry.try_acquire(exit(1)).await.unwrap();
+            let held = registry.try_acquire(exit(1), Uuid::nil()).await.unwrap();
             let call = queued(&registry, TENANT, &[1]).await;
             tokio::time::sleep(Duration::from_millis(offset)).await;
             drop(held);
@@ -625,13 +686,16 @@ mod tests {
         let registry = ScopedAdmission::with_waiting(1, 64, 8);
         let (mut admitted, mut timed_out) = (0, 0);
         for round in 0..200_u64 {
-            let held = registry.try_acquire(exit(1)).await.expect("the slot");
+            let held = registry
+                .try_acquire(exit(1), Uuid::nil())
+                .await
+                .expect("the slot");
             let deadline = Instant::now() + Duration::from_millis(3);
             let calls: Vec<_> = (0..8)
                 .map(|_| {
                     let registry = Arc::clone(&registry);
                     tokio::spawn(async move {
-                        let call = registry.wait(id(TENANT), vec![id(1)], None, deadline);
+                        let call = registry.wait(caller(TENANT, 0), vec![id(1)], None, deadline);
                         call.await.map(drop)
                     })
                 })
@@ -654,15 +718,93 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_group_call_takes_the_first_exit_with_a_free_slot() {
         let registry = registry(1);
-        let one = registry.try_acquire(exit(1)).await.unwrap();
-        let two = registry.try_acquire(exit(2)).await.unwrap();
+        let one = registry.try_acquire(exit(1), Uuid::nil()).await.unwrap();
+        let two = registry.try_acquire(exit(2), Uuid::nil()).await.unwrap();
         let call = queued(&registry, TENANT, &[1, 2]).await;
         drop(two);
         let served = call.await.unwrap().expect("exit two is free");
         assert_eq!(served.device, id(2));
         // Its place on the first exit is gone too.
         drop(one);
-        assert!(registry.try_acquire(exit(1)).await.is_some());
+        assert!(registry.try_acquire(exit(1), Uuid::nil()).await.is_some());
         assert_eq!(registry.waiting().await, 0);
+    }
+
+    #[test]
+    fn a_caller_alone_gets_three_quarters_and_a_few_leave_places_free() {
+        let fill = |callers: usize, places: usize| {
+            let mut held = vec![0; callers];
+            loop {
+                let before = held.iter().sum::<usize>();
+                for caller in 0..callers {
+                    let free = places - held.iter().sum::<usize>();
+                    held[caller] += usize::from(crate::config::caller_may_take(held[caller], free));
+                }
+                if held.iter().sum::<usize>() == before {
+                    return (held, places - before);
+                }
+            }
+        };
+        assert_eq!(fill(1, 256), (vec![192], 64));
+        assert_eq!(fill(1, 512), (vec![384], 128));
+        assert_eq!(fill(2, 256), (vec![110, 110], 36));
+        let (held, free) = fill(10, 256);
+        assert!(held.iter().all(|held| (24..=25).contains(held)), "{held:?}");
+        assert!(free >= 8, "{free}");
+        // Many callers with few calls each may fill it.
+        let (held, free) = fill(200, 256);
+        assert!(held.iter().all(|held| (1..=2).contains(held)) && free == 0);
+        assert!(!crate::config::caller_may_take(0, 0));
+    }
+
+    /// One caller holds its share and fills its part of the queue. Another one
+    /// still gets a slot at once, and the first gets one when its own ends.
+    #[tokio::test(start_paused = true)]
+    async fn one_caller_cannot_take_an_exit_from_the_others() {
+        let registry = ScopedAdmission::shared(16, 16);
+        let (busy, other) = (id(100), id(200));
+        let mut held = Vec::new();
+        while let Some(permit) = registry.try_acquire(exit(1), busy).await {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), 12);
+        let mut waiting = Vec::new();
+        let queue = |principal| {
+            let call = Arc::clone(&registry);
+            async move {
+                let deadline = Instant::now() + MAX_WAIT;
+                let who = caller(TENANT, principal);
+                call.wait(who, vec![id(1)], None, deadline).await
+            }
+        };
+        for place in 1..=15 {
+            waiting.push(tokio::spawn(queue(100)));
+            until(|| async { registry.waiting().await == place }).await;
+        }
+        assert!(matches!(queue(100).await, Err(WaitRefusal::ExitQueueFull)));
+
+        // The queue does not stand in the way of a caller with few calls.
+        let first = registry.try_acquire(exit(1), other).await.expect("a place");
+        let mut others = vec![first];
+        for _ in 0..2 {
+            others.push(queue(200).await.expect("a place").permit);
+        }
+        assert_eq!(registry.waiting().await, 15);
+        // Ending one of the busy caller's calls serves its longest waiting one
+        // only once it holds less than its share of what is free.
+        drop(others);
+        held.truncate(11);
+        let served = waiting.remove(0).await.unwrap().expect("its own place");
+        assert_eq!(registry.waiting().await, 14);
+        assert_eq!(registry.in_flight(exit(1)).await, 12);
+
+        // Its share is per exit, and nothing stays behind.
+        assert!(registry.try_acquire(exit(2), busy).await.is_some());
+        drop((held, served));
+        for call in waiting {
+            drop(call.await.unwrap().expect("free places"));
+        }
+        until(|| async { registry.tracked_scopes().await <= 1 }).await;
+        assert_eq!(registry.in_flight(exit(1)).await, 0);
     }
 }

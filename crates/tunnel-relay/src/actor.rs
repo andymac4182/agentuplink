@@ -345,6 +345,8 @@ const OWNER_FORGET_FAILURE_TIMEOUT: Duration = Duration::from_secs(5);
 // still arrive late.  The active stream ceiling is separately enforced
 // below, making this an explicit total-entry bound of at most 2 * N.
 const RETAINED_ECHO_STREAM_FACTOR: usize = 2;
+/// Places of an exit that has not agreed on more.
+const STANDARD_STREAMS_PER_EXIT: usize = 64;
 const AUTHORITY_UNAVAILABLE: &str = "AUTHORITY_UNAVAILABLE";
 /// Typed session close reason when this relay surrenders the device ownership
 /// it holds because its own served peer key is no longer approved by its own
@@ -7504,7 +7506,7 @@ impl RelayActor {
         if dedicated_http && session.http_openings.large_profile() {
             configured.min(crate::HTTP_OPEN_SMALL_256_STREAMS)
         } else {
-            configured.min(64)
+            configured.min(STANDARD_STREAMS_PER_EXIT)
         }
     }
 
@@ -10104,9 +10106,12 @@ impl RelayActor {
             Self::stream_limit_for_session(configured_stream_limit, session, dedicated_http);
         let mut windows = session.http_windows;
         let mut active_streams = 0;
+        let mut callers_streams = 0;
         for stream in session.streams.values() {
             let active = Self::occupies_connector_stream_slot(stream);
             active_streams += usize::from(active);
+            callers_streams +=
+                usize::from(active && stream.consumer.principal_id == consumer.principal_id);
             let Some(state) = &stream.http else { continue };
             // Extended HTTP retains the excess above each reserved floor
             // through FORGET. A terminal stream may still hold replay.
@@ -10122,7 +10127,17 @@ impl RelayActor {
         }
         let retained_stream_limit = stream_limit.saturating_mul(RETAINED_ECHO_STREAM_FACTOR);
         let journal_full = session.http_reclaim.full(session.streams.len());
+        // The relay that took the call keeps places free for other callers.
+        // Here the calls from all relays meet, so the same rule holds again.
+        let at_share = stream_limit > STANDARD_STREAMS_PER_EXIT
+            && self.options.limits.shares_exits()
+            && !crate::config::caller_may_take(
+                callers_streams,
+                stream_limit.saturating_sub(active_streams),
+            )
+            && !crate::is_public_edge(&consumer);
         if active_streams >= stream_limit
+            || at_share
             || session.streams.len() >= retained_stream_limit
             || journal_full
         {

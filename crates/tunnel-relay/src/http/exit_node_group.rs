@@ -30,7 +30,7 @@ const MAX_CURSORS: usize = 1024;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Scope {
     pub(super) tenant: Uuid,
-    principal: Uuid,
+    pub(super) principal: Uuid,
     pub(super) group: Uuid,
     pub(super) service: Uuid,
     pub(super) workload: bool,
@@ -78,7 +78,7 @@ impl Turns {
             tiers,
             reply,
         }: Turn,
-        mut acquire: impl FnMut(OwnerScope) -> Option<ScopedAdmissionPermit>,
+        mut acquire: impl FnMut(OwnerScope, Uuid) -> Option<ScopedAdmissionPermit>,
     ) {
         if reply.is_closed() {
             return;
@@ -95,7 +95,7 @@ impl Turns {
                 .map_or(0, |id| members.partition_point(|candidate| candidate <= id));
             let (before, after) = members.split_at(next);
             after.iter().chain(before).find_map(|&device| {
-                let permit = acquire(OwnerScope::new(scope.tenant, device))?;
+                let permit = acquire(OwnerScope::new(scope.tenant, device), scope.principal)?;
                 Some(Selection { device, permit })
             })
         });
@@ -688,7 +688,7 @@ mod tests {
         let group = scope();
         let [a, b, c] = [id(11), id(12), id(13)];
         let owner = |device| OwnerScope::new(group.tenant, device);
-        let pinned = registry.try_acquire(owner(a)).await.unwrap();
+        let pinned = registry.try_acquire(owner(a), Uuid::nil()).await.unwrap();
         for expected in [b, c, b, c] {
             let selected = registry
                 .reserve_now(group, [vec![a, b, c], vec![]])
@@ -704,7 +704,12 @@ mod tests {
                 registry.in_flight(owner(c)).await,
                 usize::from(expected == c)
             );
-            assert!(registry.try_acquire(owner(expected)).await.is_none());
+            assert!(
+                registry
+                    .try_acquire(owner(expected), Uuid::nil())
+                    .await
+                    .is_none()
+            );
         }
         // A different tenant can use the same UUID. A second principal in
         // this tenant cannot multiply the occupied owner's allowance.
@@ -737,7 +742,7 @@ mod tests {
             .unwrap();
         assert_eq!(selected.device, id(11));
         let pinned = registry
-            .try_acquire(OwnerScope::new(group.tenant, id(12)))
+            .try_acquire(OwnerScope::new(group.tenant, id(12)), Uuid::nil())
             .await
             .unwrap();
         assert!(

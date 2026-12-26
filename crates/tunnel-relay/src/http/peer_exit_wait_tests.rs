@@ -255,7 +255,12 @@ async fn hold_slots(
     let scope = OwnerScope::new(tenant_id(), exit);
     let mut held = Vec::new();
     for _ in 0..slots {
-        held.push(scoped.try_acquire(scope).await.expect("a free slot"));
+        held.push(
+            scoped
+                .try_acquire(scope, Uuid::nil())
+                .await
+                .expect("a free slot"),
+        );
     }
     held
 }
