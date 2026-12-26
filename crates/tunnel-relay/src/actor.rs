@@ -21707,7 +21707,7 @@ impl RelayActor {
                 .and_then(|session| session.streams.get(&received_stream_id))
                 .map(|stream| stream.operation_id.clone())
             && let Some(event) =
-                self.stream_terminal_receipt_event(key, &carrier, received_stream_id, &operation_id)
+                self.stream_terminal_receipt_event(key, carrier, received_stream_id, &operation_id)
         {
             self.retain_stream_terminal_receipt_event(event);
         }
