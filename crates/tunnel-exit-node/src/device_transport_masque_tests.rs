@@ -129,7 +129,7 @@ async fn check(case: Case) {
     ));
     let scenario = async {
         let cancel = CancellationToken::new();
-        let mut refusal = None;
+        let mut dial = crate::reach::Dial::default();
         let result = open_socket_noting_refusal(
             &control,
             transport.clone(),
@@ -137,7 +137,7 @@ async fn check(case: Case) {
             CONTROL_SUBPROTOCOL,
             MAX_CONTROL_MESSAGE_BYTES,
             &cancel,
-            &mut refusal,
+            &mut dial,
         )
         .await;
         match case {
@@ -152,14 +152,14 @@ async fn check(case: Case) {
                     DATA_SUBPROTOCOL,
                     MAX_FRAME_LEN,
                     &cancel,
-                    &mut refusal,
+                    &mut dial,
                 )
                 .await;
                 assert!(matches!(
                     result,
                     Err(ClientError::RetryAfter { status: 429, .. })
                 ));
-                let hint = refusal.unwrap();
+                let hint = refused(&dial);
                 assert_eq!((hint.status, hint.retry_after_ms), (429, Some(1_000)));
             }
             Case::Busy => {
@@ -167,7 +167,7 @@ async fn check(case: Case) {
                     result,
                     Err(ClientError::RetryAfter { status: 503, .. })
                 ));
-                assert_eq!(refusal.unwrap().status, 503);
+                assert_eq!(refused(&dial).status, 503);
             }
             Case::Unauthorized => {
                 assert!(matches!(
@@ -177,11 +177,11 @@ async fn check(case: Case) {
                         ..
                     })
                 ));
-                assert!(refusal.is_none());
+                assert!(dial.not_opened.is_none());
             }
             Case::LostResponse | Case::WrongIssuer => {
                 assert!(result.is_err());
-                assert!(refusal.is_none());
+                assert!(dial.not_opened.is_none());
             }
         }
         let count = match case {
@@ -203,6 +203,13 @@ async fn check(case: Case) {
 // Automatic fallback must trip the TCP listener on the exact QUIC port.
 // Let the OS select a usable TCP port first (some are reserved on Windows).
 // Only retry UDP listener setup, before any authentication or dial.
+fn refused(dial: &crate::reach::Dial) -> crate::m2_runtime::UpgradeRefusal {
+    match dial.not_opened {
+        Some(crate::m2_runtime::NotOpened::Refused(refusal)) => refusal,
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
 async fn bind_masque_listeners(tls: &Arc<rustls::ServerConfig>) -> (Server, TcpListener) {
     for _ in 0..16 {
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -314,7 +321,7 @@ async fn check_carrier_credit(
             DATA_SUBPROTOCOL,
             MAX_FRAME_LEN,
             &CancellationToken::new(),
-            &mut None,
+            &mut crate::reach::Dial::default(),
         )
         .await
         .unwrap();
