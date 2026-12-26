@@ -4661,7 +4661,7 @@ async fn handle_peer_device_control(
 
 /// As [`device_leaves`], for a device whose socket ends at another relay. The
 /// ingress is silent until it is answered, so its silence ends nothing here.
-async fn peer_device_leaves(
+pub(crate) async fn peer_device_leaves(
     recv: &mut crate::peer_runtime::InboundPeerRecv,
     early: &mut VecDeque<tunnel_cluster::peer_frame::PeerRecord>,
 ) {
@@ -5907,7 +5907,7 @@ async fn send_socket(socket: &mut WebSocket, message: Message) -> bool {
 /// How many messages of a device that is not admitted yet are kept. None is
 /// due before its welcome, and no released exit sends one, so a device that
 /// sends more is taken to have left. Pings don't count.
-const MOST_EARLY: usize = 4;
+pub(crate) const MOST_EARLY: usize = 4;
 
 /// Wait until the device closes its socket, or sends more than [`MOST_EARLY`]
 /// messages. What it sends before it is admitted is kept in `early`. The

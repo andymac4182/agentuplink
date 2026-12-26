@@ -523,3 +523,81 @@ fn signed_binding(identity: &TlsIdentity) -> VerifiedPeerBinding {
         .bind_peer(SOURCE_NODE, SOURCE_BOOT, &spki, now)
         .expect("authenticated source binding")
 }
+
+// --- Forwarded-path early-message guard (M6-C920), added as an independent
+// regression test. `device_leaves` (local) is covered by
+// `http::leaving_device_tests`; `peer_device_leaves` (forwarded) was not.
+struct EarlyHandler {
+    kept: mpsc::Sender<usize>,
+}
+
+impl PeerRequestHandler for EarlyHandler {
+    fn handle(
+        &self,
+        identity: TlsIdentity,
+        request: Request<()>,
+        stream: PeerServerStream,
+    ) -> PeerHandlerFuture {
+        let kept = self.kept.clone();
+        Box::pin(async move {
+            let (mut send, recv) = stream.split();
+            send.send_response(Response::new(())).await?;
+            let Receiver::Request(mut recv) = inbound_receiver(identity, request, recv, Admission::Absent)
+            else {
+                unreachable!("request direction");
+            };
+            let mut early = std::collections::VecDeque::new();
+            // Returns when the device closes, or on the record past MOST_EARLY.
+            crate::http::peer_device_leaves(&mut recv, &mut early).await;
+            kept.send(early.len()).await.expect("kept channel");
+            send.finish().await
+        })
+    }
+}
+
+fn complete_records(count: usize) -> Bytes {
+    let mut bytes = Vec::new();
+    for _ in 0..count {
+        bytes.extend_from_slice(&(BODY.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&[PeerRecordKind::ConsumerChunk.code(), 0, 0, 0]);
+        bytes.extend_from_slice(BODY);
+    }
+    Bytes::from(bytes)
+}
+
+#[tokio::test]
+async fn a_forwarded_device_that_sends_too_many_early_messages_is_not_admitted() {
+    let (kept_tx, mut kept_rx) = mpsc::channel(1);
+    let fixture = H3Fixture::new_with_handler(Arc::new(EarlyHandler { kept: kept_tx })).await;
+    let connection = fixture
+        .client_runtime
+        .client
+        .connect(fixture.destination())
+        .await
+        .expect("real mTLS connection");
+    let mut stream = connection
+        .open(H3Fixture::health_request())
+        .await
+        .expect("real H3 request");
+    // One valid early record past MOST_EARLY, before any admission.
+    stream
+        .send_chunk(complete_records(crate::http::MOST_EARLY + 1))
+        .await
+        .expect("request body");
+    stream.finish().await.expect("request FIN");
+    stream.recv_response().await.expect("response headers");
+    let kept = timeout(Duration::from_secs(3), kept_rx.recv())
+        .await
+        .expect("handler observation")
+        .expect("handler observation");
+    // The guard ends the wait at the record past MOST_EARLY without buffering
+    // it, so the device is treated as gone and at most MOST_EARLY are kept.
+    assert_eq!(
+        kept,
+        crate::http::MOST_EARLY,
+        "forwarded early-message guard must cap kept records at MOST_EARLY"
+    );
+    while stream.recv_chunk().await.expect("response FIN").is_some() {}
+    drop(connection);
+    fixture.shutdown().await;
+}
