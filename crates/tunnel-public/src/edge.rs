@@ -91,13 +91,19 @@ pub struct Edge {
     client: Client<TunnelConnector, Body>,
     /// Opens a connection for each request and keeps none.
     fresh: Client<TunnelConnector, Body>,
+    /// TRIAL, not for `main`: see `service.rs`.
+    pub tunnels: Arc<Tunnels>,
 }
 
 impl Edge {
     /// Every connection ends when `streams` is cancelled.
     pub fn new(tunnels: Arc<Tunnels>, streams: CancellationToken, settings: &HttpForward) -> Self {
-        let connector = TunnelConnector { tunnels, streams };
+        let connector = TunnelConnector {
+            tunnels: tunnels.clone(),
+            streams,
+        };
         Self {
+            tunnels,
             client: Client::builder(TokioExecutor::new())
                 .pool_idle_timeout(settings.idle_timeout())
                 .pool_timer(hyper_util::rt::TokioTimer::new())

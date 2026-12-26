@@ -356,6 +356,12 @@ async fn connection(
     let Some(tls) = tls else {
         return http(socket, peer, front, guard, stop).await;
     };
+    // TRIAL, not for `main`: TLS that names a machine and asks for a sealed
+    // connection goes on to it as it is.
+    if let Some(host) = passes_through(&socket).await {
+        let _ = front.pass_through(socket, &host).await;
+        return;
+    }
     let handshake = TlsAcceptor::from(tls).accept(socket);
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
@@ -502,7 +508,48 @@ struct Front {
     devices: Router,
 }
 
+/// TRIAL: the server name of such a connection, read without taking a byte.
+async fn passes_through(socket: &TcpStream) -> Option<String> {
+    let mut hello = vec![0; 4096];
+    let mut before = 0;
+    for _ in 0..200 {
+        let read = socket.peek(&mut hello).await.ok()?;
+        if read == before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            continue;
+        }
+        before = read;
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut &hello[..read]).ok()?;
+        if let Some(accepted) = acceptor.accept().ok()? {
+            let hello = accepted.client_hello();
+            let sealed = hello.alpn()?.any(|name| name == b"agentuplink-sealed/0");
+            return sealed.then(|| hello.server_name().map(str::to_owned))?;
+        }
+    }
+    None
+}
+
 impl Front {
+    async fn pass_through(&self, mut socket: TcpStream, host: &str) -> Option<()> {
+        let (name, tenant) = split_label(self.service.config.label_of(host)?)?;
+        let Found::Open(open) = self.registry.by_label(tenant) else {
+            return None;
+        };
+        let address = open.tenant.address(name).await.ok()??;
+        let mut stream = open
+            .tenant
+            .edge
+            .tunnels
+            .open(address.device_id)
+            .await
+            .ok()?;
+        tokio::io::copy_bidirectional(&mut socket, &mut stream)
+            .await
+            .ok()?;
+        Some(())
+    }
+
     async fn serve(
         &self,
         peer: SocketAddr,
