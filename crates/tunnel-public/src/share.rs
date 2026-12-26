@@ -74,6 +74,10 @@ impl fmt::Display for Network {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Share {
+    /// Every place that a client's stream has, whichever kind it is.  What is
+    /// kept for each tenant changes with their number, and those who came
+    /// before keep what they have.
+    Streams,
     /// A place that only this tenant can have.
     Reserved(Uuid),
     /// A place that any tenant can have.
@@ -171,7 +175,7 @@ impl Shares {
         let taken = self.counts.0.send_if_modified(|counts| {
             let fits = wanted
                 .iter()
-                .all(|(share, most)| counts.get(share).is_none_or(|count| count < most));
+                .all(|(share, most)| counts.get(share).copied().unwrap_or(0) < *most);
             if fits {
                 for (share, _) in &wanted {
                     *counts.entry(share.clone()).or_default() += 1;
@@ -229,6 +233,7 @@ impl Shares {
         let place = |place| {
             let mut wanted = vec![
                 place,
+                (Share::Streams, self.public),
                 (Share::Account(tenant, account.into()), PER_ACCOUNT),
                 (Share::Tunnel(tunnel), PER_TUNNEL),
                 (Share::Client(client), PER_CLIENT),
@@ -350,6 +355,42 @@ mod tests {
         assert_eq!(held.len(), shares.public - 2 * RESERVED_PER_TENANT);
         let kept: Vec<_> = (0..shares.public).filter_map(|n| open(modest, n)).collect();
         assert_eq!(kept.len(), RESERVED_PER_TENANT);
+    }
+
+    /// With so many tenants nothing is kept for each, and a limit of nothing
+    /// had let one through for each of them.
+    #[test]
+    fn more_tenants_than_places_get_no_place_each() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        shares.divide_between(shares.public);
+        let open = |n: usize| {
+            let client = IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+            shares.stream(client, Uuid::new_v4(), "ann", Uuid::new_v4())
+        };
+        let held: Vec<_> = (0..shares.public * 2).filter_map(open).collect();
+        assert_eq!(held.len(), shares.public);
+    }
+
+    /// What is kept for a tenant that has just come may be in use still.
+    #[test]
+    fn another_tenant_does_not_add_places() {
+        let shares = Shares::new(100, DEFAULT_STREAMS);
+        let open = |tenant, n: usize| {
+            let client = IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
+            shares.stream(client, tenant, &format!("account {n}"), Uuid::new_v4())
+        };
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut held: Vec<_> = (0..shares.public * 2)
+            .filter_map(|n| open(first, n))
+            .collect();
+        assert_eq!(held.len(), shares.public);
+        shares.divide_between(2);
+        assert!(open(second, 0).is_none());
+        // The first places that come back are the second tenant's.
+        held.truncate(shares.public - 5);
+        assert!(open(first, 0).is_none());
+        let kept: Vec<_> = (0..10).filter_map(|n| open(second, n)).collect();
+        assert_eq!(kept.len(), 5);
     }
 
     #[test]

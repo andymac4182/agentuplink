@@ -57,6 +57,19 @@ async function startHost(serverOptions = {}, hooks = {}) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// Keep the deadline live for a stuck operation, then let the worker exit.
+async function within(promise, ms, what) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not happen within ${ms} ms`)), ms)
+  })
+  try {
+    return await Promise.race([promise, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** Poll `read` until `done(value)`, for at most `ms`; returns the last value. */
 async function until(read, done, ms = 5000) {
   const deadline = Date.now() + ms
@@ -144,4 +157,4 @@ function connect(port) {
   }
 }
 
-module.exports = { addon, startHost, connect, sleep, until }
+module.exports = { addon, startHost, connect, sleep, until, within }

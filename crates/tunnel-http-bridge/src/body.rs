@@ -18,6 +18,33 @@ use tunnel_http_forward::HttpErrorCode;
 
 use crate::stream::QueueStats;
 
+/// Why a request body could not be collected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CollectError {
+    TooLarge,
+    Interrupted,
+}
+
+/// Read through the terminal frame, checking the cumulative byte limit before
+/// each append. Callers decide whether to reject a size hint before polling.
+pub async fn collect_limited<B>(body: B, limit: u64) -> Result<Bytes, CollectError>
+where
+    B: Body<Data = Bytes>,
+{
+    let mut body = std::pin::pin!(body);
+    let mut out = mesh_http::BoundedBody::new(usize::try_from(limit).unwrap_or(usize::MAX));
+    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        let frame = frame.map_err(|_| CollectError::Interrupted)?;
+        if let Ok(data) = frame.into_data() {
+            // The pump may have sliced a much larger DATA frame. Release
+            // that backing and any flow credit before polling again.
+            out.push_detached(data)
+                .map_err(|_| CollectError::TooLarge)?;
+        }
+    }
+    Ok(Bytes::from(out.into_vec()))
+}
+
 /// A body stream error.  It carries only the sanitized code.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BodyError {
@@ -294,6 +321,34 @@ impl Drop for ChannelBody {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn collecting_requires_a_clean_end_and_enforces_the_cumulative_limit() {
+        let data = Bytes::from(vec![7; 32]);
+        let ptr = data.as_ptr();
+        let result = collect_limited(ChannelBody::full(data), 32).await.unwrap();
+        assert_eq!(result.as_ptr(), ptr);
+
+        let (sender, body) = ChannelBody::channel(2, None, None);
+        sender.send(Bytes::from_static(b"abc")).await.unwrap();
+        sender.send(Bytes::from_static(b"de")).await.unwrap();
+        sender.finish();
+        assert_eq!(collect_limited(body, 5).await.unwrap().as_ref(), b"abcde");
+
+        let (sender, body) = ChannelBody::channel(2, None, None);
+        sender.send(Bytes::from_static(b"abc")).await.unwrap();
+        sender.send(Bytes::from_static(b"de")).await.unwrap();
+        sender.finish();
+        assert_eq!(collect_limited(body, 4).await, Err(CollectError::TooLarge));
+
+        let (sender, body) = ChannelBody::channel(1, Some(3), None);
+        sender.send(Bytes::from_static(b"abc")).await.unwrap();
+        drop(sender);
+        assert_eq!(
+            collect_limited(body, 3).await,
+            Err(CollectError::Interrupted)
+        );
+    }
 
     #[tokio::test]
     async fn cancelled_sends_and_discarded_chunks_release_queue_bytes() {

@@ -41,6 +41,8 @@ macro_rules! apply_params {
 
             /// Initial value for the maximum amount of data that can be sent on the connection
             initial_max_data(InitialMaxData) = 0,
+            /// Private peer flow policy version. Zero for ordinary QUIC.
+            shared_stream_version(SharedStreamVersion) = 0,
             /// Initial flow control limit for locally-initiated bidirectional streams
             initial_max_stream_data_bidi_local(InitialMaxStreamDataBidiLocal) = 0,
             /// Initial flow control limit for peer-initiated bidirectional streams
@@ -155,9 +157,10 @@ impl TransportParameters {
             initial_max_streams_bidi: config.max_concurrent_bidi_streams,
             initial_max_streams_uni: config.max_concurrent_uni_streams,
             initial_max_data: config.receive_window,
-            initial_max_stream_data_bidi_local: config.stream_receive_window,
-            initial_max_stream_data_bidi_remote: config.stream_receive_window,
-            initial_max_stream_data_uni: config.stream_receive_window,
+            shared_stream_version: VarInt::from_u32(u32::from(config.shared_stream_credit)),
+            initial_max_stream_data_bidi_local: config.stream_offer(),
+            initial_max_stream_data_bidi_remote: config.stream_offer(),
+            initial_max_stream_data_uni: config.stream_offer(),
             max_udp_payload_size: endpoint_config.max_udp_payload_size,
             max_idle_timeout: config.max_idle_timeout.unwrap_or(VarInt(0)),
             disable_active_migration: server_config.is_some_and(|c| !c.migration),
@@ -620,6 +623,8 @@ pub(crate) enum TransportParameterId {
     StatelessResetToken = 0x02,
     MaxUdpPayloadSize = 0x03,
     InitialMaxData = 0x04,
+    // Experimental peer extension. Never emitted on ordinary connections.
+    SharedStreamVersion = 0x2a4d_4553_4846_4c31,
     InitialMaxStreamDataBidiLocal = 0x05,
     InitialMaxStreamDataBidiRemote = 0x06,
     InitialMaxStreamDataUni = 0x07,
@@ -648,10 +653,11 @@ pub(crate) enum TransportParameterId {
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 21] = [
+    const SUPPORTED: [Self; 22] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
+        Self::SharedStreamVersion,
         Self::InitialMaxStreamDataBidiLocal,
         Self::InitialMaxStreamDataBidiRemote,
         Self::InitialMaxStreamDataUni,
@@ -687,6 +693,7 @@ impl TryFrom<u64> for TransportParameterId {
             id if Self::MaxIdleTimeout == id => Self::MaxIdleTimeout,
             id if Self::MaxUdpPayloadSize == id => Self::MaxUdpPayloadSize,
             id if Self::InitialMaxData == id => Self::InitialMaxData,
+            id if Self::SharedStreamVersion == id => Self::SharedStreamVersion,
             id if Self::InitialMaxStreamDataBidiLocal == id => Self::InitialMaxStreamDataBidiLocal,
             id if Self::InitialMaxStreamDataBidiRemote == id => {
                 Self::InitialMaxStreamDataBidiRemote
@@ -733,9 +740,38 @@ mod test {
     use super::*;
 
     #[test]
+    fn shared_stream_offer_preserves_legacy_headroom_and_explicit_limits() {
+        let mut config = TransportConfig::default();
+        let connection = 8 * 1024 * 1024 + 3072;
+        let burst = VarInt::from_u32(258 * 1024);
+        config
+            .max_concurrent_bidi_streams(128u32.into())
+            .max_concurrent_uni_streams(16u32.into())
+            .receive_window(VarInt::from_u64(connection).unwrap())
+            .stream_receive_window(burst);
+        assert_eq!(config.stream_offer(), burst);
+        config.share_stream_receive_window();
+        let initial = config.stream_offer().into_inner();
+        assert_eq!(initial, 50_639);
+        assert!(145 * initial + connection / 8 <= connection);
+
+        // Setting either window again restores ordinary QUIC behavior.
+        config.receive_window(4096u32.into());
+        assert_eq!(config.stream_offer(), burst);
+        config.share_stream_receive_window();
+        assert_eq!(config.stream_offer(), 1024u32.into());
+        config.stream_receive_window(2048u32.into());
+        assert_eq!(config.stream_offer(), 2048u32.into());
+        config.stream_receive_window(512u32.into());
+        config.share_stream_receive_window();
+        assert_eq!(config.stream_offer(), 512u32.into());
+    }
+
+    #[test]
     fn coding() {
         let mut buf = Vec::new();
         let params = TransportParameters {
+            shared_stream_version: 1u32.into(),
             initial_src_cid: Some(ConnectionId::new(&[])),
             original_dst_cid: Some(ConnectionId::new(&[])),
             initial_max_streams_bidi: 16u32.into(),
