@@ -23,6 +23,8 @@ export class OpenApp {
     let errors = "";
     let open = false;
     child.stderr.on("data", (text) => (errors += text));
+    // It may end while something is said to it.
+    child.stdin.on("error", () => {});
     readline.createInterface({ input: child.stdout }).on("line", (line) => {
       const said = JSON.parse(line);
       if (said.open) open = true;

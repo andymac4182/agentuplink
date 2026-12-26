@@ -34,7 +34,7 @@ const run = promisify(execFile);
 const HERE = ["use", "work", "machine"];
 const THERE = ["cloudfront", "relay", "redis", "remove", "reboot"];
 /** What needs a tenant's file, which a deployed relay's operator has. */
-const ITS_OWN = ["path", "tokens", "load", "hammer", "older"];
+const ITS_OWN = ["path", "tokens", "load", "busy", "hammer", "older"];
 /** By itself: it takes as long as `--hours` says, and people sign in for one. */
 const LONG = ["day"];
 /** By itself too, with programs built for it. */
@@ -112,6 +112,13 @@ class Redis {
     await exited;
   }
 }
+
+/** Redis does not answer for so many seconds, and has lost nothing after that. */
+const redisHangs = async (seconds) => {
+  redis.child.kill("SIGSTOP");
+  await delay(seconds * 1_000);
+  redis.child.kill("SIGCONT");
+};
 
 /** A machine's way to an address, which can go silent as a lost network does. */
 class Wire {
@@ -376,7 +383,20 @@ class Person extends T3Host {
       return (await uploader.upload(relativeUrl, size)).status;
     };
     const apps = Array.from({ length: count }, () => new OpenApp(this));
-    const did = { opened: 0, read: 0, uploaded: 0, interrupted: 0 };
+    const page = Buffer.from(Array.from({ length: 160_000 }, (_, at) => `line ${at} of a page that is previewed\n`).join(""));
+    const server = http.createServer((_, response) => response.end(page));
+    const port = await listen(server);
+    const digest = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+    const viewers = [new OpenApp(this), new OpenApp(this)];
+    const wrong = [];
+    /** A cut connection leaves the beginning of a page, and nothing else. */
+    const views = async (app) => {
+      const { status, bytes, digest: got } = await app.preview(port, "/");
+      const whole = status === 200 && bytes === page.length;
+      if (status === 200 && got !== digest(page.subarray(0, bytes))) wrong.push(`${bytes} bytes of the preview`);
+      assert.ok(whole, "the preview was cut off");
+    };
+    const did = { opened: 0, read: 0, uploaded: 0, previewed: 0, interrupted: 0 };
     let killing = true;
     /** What an app does when it is closed: open again, for as long as it takes. */
     const keep = async (app, act) => {
@@ -411,10 +431,30 @@ class Person extends T3Host {
         assert.equal(await sends(50 * MIB), 204);
         did.uploaded += 1;
       }),
+      ...viewers.map((app) =>
+        keep(app, async () => {
+          await views(app);
+          did.previewed += 1;
+        }),
+      ),
     ];
+    const all = [uploader, ...viewers, ...apps];
+    /** Every app is open, and has been at work for long enough to be in the middle of it. */
+    const atWork = async () => {
+      await until("every app is back", BACK, () => all.every((app) => app.child && !app.closed), 20);
+      const before = did.previewed;
+      await until("a preview comes through", BACK, () => did.previewed > before, 20);
+      await delay(700);
+    };
+    /** Whether anything was cut off, within the time that takes to show. */
+    const cutOff = async (seconds) => {
+      const before = did.interrupted;
+      const cut = () => all.some((app) => app.closed) || did.interrupted > before;
+      return await until("the apps are cut off", seconds, cut, 5).then(() => true, () => false);
+    };
     try {
       await delay(3_000);
-      await kill();
+      await kill(atWork, cutOff);
     } finally {
       killing = false;
     }
@@ -424,20 +464,34 @@ class Person extends T3Host {
     void Promise.all(busy).then(() => (ended = true));
     await until("no app hangs", BACK, () => ended);
     await until("every app works again", BACK, async () => {
-      await Promise.all([uploader, ...apps].map(async (app) => (app.child && !app.closed) || (await app.open())));
+      await Promise.all(all.map(async (app) => (app.child && !app.closed) || (await app.open())));
       return true;
     });
     await Promise.all(apps.map(async (app) => await app.call("server.getConfig")));
     const back = ((performance.now() - stopped) / 1000).toFixed(1);
     assert.equal(await sends(50 * MIB), 204);
     await reads(apps[0]);
-    for (const app of [uploader, ...apps]) app.close();
+    await Promise.all(viewers.map(views));
+    assert.deepEqual(wrong, []);
+    for (const app of all) app.close();
+    server.close();
+    server.closeAllConnections();
     await this.app.open();
     this.watch();
     const line = await this.last();
     await until("the terminal goes on", 10, async () => (await this.last()) > line);
-    const { opened, read, uploaded, interrupted } = did;
-    return `all back ${back} s after the last; ${opened} opened, ${read} conversations read, ${uploaded} uploads through, ${interrupted} interrupted`;
+    const { opened, read, uploaded, previewed, interrupted } = did;
+    return `all back ${back} s after the last; ${opened} opened, ${read} conversations read, ${uploaded} uploads and ${previewed} previews through, ${interrupted} interrupted`;
+  }
+
+  /** So many requests at the same moment, from one address: how many had which answer. */
+  async burst(count) {
+    const browser = this.stack.browser();
+    const ask = async () => (await browser.send(`${this.endpoint}api/auth/session`, "GET", {})).status;
+    const started = performance.now();
+    const statuses = await Promise.all(Array.from({ length: count }, ask));
+    const took = Math.round(performance.now() - started);
+    return { took, busy: statuses.filter((status) => status === 503).length, other: statuses.filter((status) => ![200, 401, 503].includes(status)) };
   }
 
   /** Whether requests to this machine go through the HTTP proxy. */
@@ -725,6 +779,46 @@ try {
     });
   }
 
+  if (wanted("busy")) {
+    await step("requests that find no place wait for one, and those over the limit are told", async () => {
+      await one.app.open();
+      const told = [];
+      for (let round = 0; round < 5; round += 1) {
+        const { took, busy, other } = await one.burst(55);
+        assert.deepEqual([busy, other], [0, []], "55 at once");
+        told.push(took);
+      }
+      const { took, busy, other } = await one.burst(200);
+      assert.deepEqual(other, []);
+      const after = await one.burst(20);
+      assert.deepEqual([after.busy, after.other], [0, []], "a place was not given back");
+      await one.app.call("server.getConfig");
+      return `55 at once answered in ${told.join(", ")} ms; of 200, ${busy} were refused, in ${took} ms`;
+    });
+    await step("Redis does not answer for 8 s, with one app open and the other closed", async () => {
+      two.app.close();
+      const back = await one.survives(() => redisHangs(8));
+      const started = performance.now();
+      await until("the other machine works", BACK, async () => (await two.connects(), true));
+      return `${back}; the other after ${((performance.now() - started) / 1000).toFixed(1)} s`;
+    });
+    await step("both machines come back at once while Redis does not answer", async () => {
+      const waits = [];
+      for (const seconds of [2, 5]) {
+        const back = one.survives(async () => {
+          await stack.stopServer("SIGKILL");
+          await stack.serve();
+          await redisHangs(seconds);
+        });
+        await back;
+        const started = performance.now();
+        await until("the other machine works", BACK, async () => (await two.connects(), true));
+        waits.push(`${await back}; the other after ${((performance.now() - started) / 1000).toFixed(1)} s`);
+      }
+      return waits.join(" | ");
+    });
+  }
+
   if (wanted("tokens")) {
     await step("what signs an app in crosses the tunnel as it is, and other bodies are compressed", async () => {
       const { relay } = stack;
@@ -796,7 +890,7 @@ try {
       await redis.stop("SIGKILL");
       await redis.start();
     };
-    await step("12 apps, uploads and long conversations while the relay, the connector and Redis are killed 12 times", () =>
+    await step("12 apps, uploads, previews and long conversations while the relay, the connector and Redis are killed 12 times", () =>
       one.hammered(async () => {
         const kills = [relay, connector, kept, relay, relay, () => Promise.all([relay(), connector()]), kept, connector, connector, relay, kept, relay];
         for (const [at, kill] of kills.entries()) {
@@ -808,6 +902,21 @@ try {
         }
       }, 12),
     );
+    await step("the same work is cut off in its middle, by each of the three, twice", async () => {
+      const waits = [];
+      const told = await one.hammered(async (atWork, cutOff) => {
+        await atWork();
+        for (const kill of [relay, connector, kept, relay, connector, kept]) {
+          const from = performance.now();
+          // Only a restart of Redis may pass unnoticed.
+          const [cut] = await Promise.all([cutOff(kill === kept ? 5 : 20), kill()]);
+          assert.ok(cut || kill === kept, "nothing was cut off");
+          await atWork();
+          waits.push(((performance.now() - from) / 1000).toFixed(1));
+        }
+      }, 12);
+      return `at work again after ${waits.join(", ")} s; ${told}`;
+    });
     await step("the other person's machine was not harmed", () => two.connects());
   }
 
