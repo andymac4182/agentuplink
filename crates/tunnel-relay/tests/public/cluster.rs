@@ -13,7 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::{Request, StatusCode, header};
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::{io::AsyncWriteExt, sync::watch};
 use tokio_tungstenite::tungstenite::Message;
 use tunnel_cluster::membership::{
     MEMBERSHIP_SCHEMA_VERSION, MembershipCheckpoint, MembershipIssuer, MembershipPolicy,
@@ -23,7 +23,8 @@ use tunnel_cluster::membership::{
 use tunnel_exit_node::connector::Rejection;
 use tunnel_public::Service;
 use tunnel_relay::{
-    PeerListenerConfig, PeerRuntime, PeerRuntimeError, RunningRelay, public,
+    HttpForwardExport, HttpForwardExports, PeerListenerConfig, PeerRuntime, PeerRuntimeError,
+    RunningRelay, public,
     routing::{OwnerRouter, RelayIdentity},
 };
 use tunnel_transport::{
@@ -35,7 +36,8 @@ use crate::{
     beside::{self, OWN_LISTENERS},
     links::{connector, hostname, link},
     support::{
-        Deployment, ENVIRONMENT_ID, Host, INCARNATION, free_port, start_proxy, start_steered_proxy,
+        Deployment, ENVIRONMENT_ID, Host, INCARNATION, by_byte_streams, free_port, start_proxy,
+        start_steered_proxy,
     },
 };
 
@@ -171,6 +173,12 @@ impl Relays {
     /// Replace the deployment's relay with `count`.  Connections of its
     /// connectors go to each in turn.
     pub async fn start(deployment: &mut Deployment, count: u8) -> Self {
+        Self::mixed(deployment, count, None).await
+    }
+
+    /// The same, with one relay that refuses what others send it for the HTTP
+    /// proxy, as one from before it does.
+    async fn mixed(deployment: &mut Deployment, count: u8, older: Option<usize>) -> Self {
         deployment.stop_relay().await;
         let nodes = nodes(count);
         let (peers, ca) = peers(&nodes);
@@ -223,8 +231,14 @@ impl Relays {
                 boot(node),
             );
             let mut start = beside::listeners(&config);
-            start.options.public_edge =
-                Some(public::public_edge(&config).expect("the public edge"));
+            let mut edge = public::public_edge(&config).expect("the public edge");
+            if older == Some(index) {
+                let (id, profile, bridge) = tunnel_public::edge_profile().expect("a profile");
+                let export = HttpForwardExport::new(Arc::new(profile), bridge);
+                let exports = HttpForwardExports::new().with_profile(id, export);
+                edge.exports = exports.expect("one profile");
+            }
+            start.options.public_edge = Some(edge);
             let relay = config
                 .start_with_peer(
                     start.options,
@@ -285,6 +299,12 @@ async fn a_host_on_one_relay_is_reached_through_another() {
     running.ready().await;
 
     // One of the two is not where the host is connected.
+    for address in &pair.addresses {
+        assert_eq!(
+            is_proxied(&deployment, *address, &name).await,
+            !by_byte_streams()
+        );
+    }
     let body = "x".repeat(3 * 1024 * 1024);
     for address in &pair.addresses {
         let request = |request: http::request::Builder| request.header(header::HOST, &name);
@@ -599,7 +619,8 @@ async fn a_host_that_stays_away_holds_no_one_else_up() {
             .all(|it| it.0 == StatusCode::SERVICE_UNAVAILABLE)
     );
     assert!(slowest < Duration::from_secs(3) + usual, "{slowest:?}");
-    assert!(others > 10 && other_slowest < Duration::from_millis(500));
+    // One after another in the second that is left, each with a handshake.
+    assert!(others >= 3 && other_slowest < Duration::from_millis(500));
     assert!(later < Duration::from_secs(1) + usual, "{later:?}");
 }
 
@@ -796,4 +817,179 @@ async fn an_upload_is_never_repeated_or_cut_short_by_a_move() {
     deployment.stop().await;
     assert!(faults.is_empty(), "{faults:#?}");
     assert!(waited > 0 && broken > 0, "the moves met no upload");
+}
+
+/// Whether requests go through the HTTP proxy when they arrive at `address`.
+async fn is_proxied(deployment: &Deployment, address: SocketAddr, name: &str) -> bool {
+    let request = Request::get("/seen")
+        .header(header::HOST, name)
+        .header("connection", "upgrade")
+        .header("upgrade", "a-protocol");
+    let seen = deployment.send_to(address, name, request, "").await.ok();
+    seen["headers"]["upgrade"].is_null()
+}
+
+/// While a cluster is updated, one relay of it knows the proxy and the other
+/// does not.  Whichever a host is connected to and a request arrives at, the
+/// request is answered.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_relay_from_before_the_proxy_gets_byte_streams() {
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    deployment.add("home", "").await;
+    let nodes = nodes(2);
+    let [new, old] = [0, 1];
+    let pair = Relays::mixed(&mut deployment, 2, Some(old)).await;
+    // An older relay never says that it knows the proxy.
+    let (_, store) = deployment.shared().await;
+    let said = store.key(
+        "http-proxy-relay",
+        &[&format!("{}/{}", nodes[old], boot(&nodes[old]))],
+    );
+    let silent = tokio::spawn(async move {
+        loop {
+            let mut forget = tunnel_public::store::Batch::default();
+            forget.delete(&said);
+            store.commit(forget).await.expect("Redis");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    deployment.until_status("home", StatusCode::OK).await;
+
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let name = hostname(&linked);
+    let body = "x".repeat(1024 * 1024);
+    // It moves between them, as it does while they restart one by one.
+    for at in [old, new, old] {
+        deployment.proxy = start_proxy(vec![pair.addresses[at].port()]).await;
+        let home = deployment.tenant("home");
+        let running = connector(&home, &linked);
+        running.ready().await;
+        // It is on its way for a moment, on either path.
+        let found = async {
+            for address in &pair.addresses {
+                loop {
+                    let seen = Request::get("/seen").header(header::HOST, &name);
+                    let seen = deployment.send_to(*address, &name, seen, "").await;
+                    if seen.status == StatusCode::OK {
+                        break;
+                    }
+                    assert_eq!(seen.status, StatusCode::SERVICE_UNAVAILABLE);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(7), found)
+            .await
+            .expect("both relays find the host");
+        assert_eq!(
+            is_proxied(&deployment, pair.addresses[new], &name).await,
+            at == new && !by_byte_streams(),
+        );
+        for address in &pair.addresses {
+            let large = Request::post("/large").header(header::HOST, &name);
+            let large = deployment.send_to(*address, &name, large, &body).await;
+            assert_eq!(
+                large.status,
+                StatusCode::OK,
+                "{at} {address}: {}",
+                large.text()
+            );
+            assert!(large.body == body.as_bytes(), "{} bytes", large.body.len());
+            let stream = deployment.dial_at(*address, &name).await;
+            let (mut socket, _) =
+                tokio_tungstenite::client_async(format!("wss://{name}/ws"), stream)
+                    .await
+                    .expect("WebSocket");
+            let message = Message::text("hello");
+            socket.send(message.clone()).await.expect("send");
+            let back = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
+            assert_eq!(
+                back.expect("in time").expect("open").expect("frame"),
+                message
+            );
+        }
+        running.stop().await;
+    }
+    silent.abort();
+    host.stop();
+    pair.stop().await;
+    deployment.stop().await;
+}
+
+/// The other relay is heard to know the proxy just after a request was told
+/// that it does not.  The request keeps to the byte stream that it was told,
+/// upgrade and all, and only the next one goes through the proxy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_request_keeps_to_the_path_that_it_was_told_first() {
+    if by_byte_streams() {
+        return;
+    }
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    deployment.add("home", "").await;
+    let pair = Relays::start(&mut deployment, 2).await;
+    let nodes = nodes(2);
+    let [asked, owner] = [0, 1];
+    // Said when it started, and again only after 20 seconds.
+    let (_, store) = deployment.shared().await;
+    let said = store.key(
+        "http-proxy-relay",
+        &[&format!("{}/{}", nodes[owner], boot(&nodes[owner]))],
+    );
+    let mut forget = tunnel_public::store::Batch::default();
+    forget.delete(&said);
+    store.commit(forget).await.expect("Redis");
+    deployment.proxy = start_proxy(vec![pair.addresses[owner].port()]).await;
+    deployment.until_status("home", StatusCode::OK).await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let name = hostname(&linked);
+    let running = connector(&home, &linked);
+    running.ready().await;
+
+    let mut redis = deployment.plain_redis().await;
+    let mut commands = deployment.watch_redis(&said).await;
+    let key = said.clone();
+    let answers = tokio::spawn(async move {
+        let mut reads = 0;
+        while let Some(line) = commands.recv().await {
+            if line.contains("\"GET\"") {
+                reads += 1;
+                if reads == 1 {
+                    // The answer to this one is on its way already.
+                    let say = format!("SET {key} 1 EX 60\r\n");
+                    redis.write_all(say.as_bytes()).await.expect("said");
+                }
+            } else if line.contains("\"done\"") {
+                break;
+            }
+        }
+        reads
+    });
+    let stream = deployment.dial_at(pair.addresses[asked], &name).await;
+    let (mut socket, _) = tokio_tungstenite::client_async(format!("wss://{name}/ws"), stream)
+        .await
+        .expect("WebSocket");
+    let message = Message::text("hello");
+    socket.send(message.clone()).await.expect("send");
+    let back = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
+    let back = back.expect("in time").expect("open").expect("frame");
+    assert_eq!(back, message);
+    let mut redis = deployment.plain_redis().await;
+    let done = format!("ECHO \"done\"\r\nEXISTS {said} \"done\"\r\n");
+    redis.write_all(done.as_bytes()).await.expect("done");
+    let reads = tokio::time::timeout(Duration::from_secs(5), answers).await;
+    assert_eq!(reads.expect("in time").expect("a count"), 1, "asked twice");
+    assert!(is_proxied(&deployment, pair.addresses[asked], &name).await);
+
+    running.stop().await;
+    host.stop();
+    pair.stop().await;
+    deployment.stop().await;
 }

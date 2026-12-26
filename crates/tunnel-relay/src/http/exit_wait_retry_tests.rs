@@ -436,7 +436,7 @@ async fn a_group_call_moves_to_another_exit_when_its_exit_recovers() {
         .await;
 }
 
-/// Write the service again, with or without its opt-in for BODY_ZSTD records.
+/// Write the service again, allowing or refusing BODY_ZSTD records.
 async fn seed_service(stage: &Stage, body_zstd: bool) {
     stage
         .catalog
@@ -568,11 +568,11 @@ async fn a_call_refused_in_a_freeze_still_opens_with_zstd_bodies() {
 }
 
 #[tokio::test]
-async fn a_call_refused_in_a_freeze_opens_plain_without_the_opt_in() {
+async fn a_call_refused_in_a_freeze_opens_plain_when_the_record_refuses() {
     call_opens_after_a_freeze(false, false).await;
 }
 
 #[tokio::test]
-async fn an_opt_in_withdrawn_during_a_freeze_opens_the_call_plain() {
+async fn a_record_that_refuses_during_a_freeze_opens_the_call_plain() {
     call_opens_after_a_freeze(true, false).await;
 }
