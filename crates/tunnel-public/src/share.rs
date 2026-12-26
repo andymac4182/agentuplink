@@ -763,7 +763,7 @@ mod tests {
     }
 
     /// Everyone waits for this one step.  Run it with `--release --ignored
-    /// --nocapture` for the numbers in docs/public-services.md.
+    /// --nocapture` for the numbers of M6-C896.
     #[tokio::test]
     #[ignore = "a measurement"]
     async fn how_long_a_place_takes_to_change_hands() {
