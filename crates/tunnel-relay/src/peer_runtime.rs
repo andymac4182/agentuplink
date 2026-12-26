@@ -410,6 +410,9 @@ pub enum PeerRuntimeError {
     PeerIdentityMismatch,
     /// A private peer transport operation failed.
     Transport(PeerTransportError),
+    /// There was no connection to the peer and none could be made, so nothing
+    /// was sent and nothing ran.
+    NotReached(PeerTransportError),
     /// The bounded envelope codec rejected the request.
     Envelope(tunnel_cluster::envelope::EnvelopeError),
     /// The bounded peer-record codec rejected a message.
@@ -458,7 +461,9 @@ impl fmt::Display for PeerRuntimeError {
             Self::PeerIdentityMismatch => {
                 formatter.write_str("peer identity does not match membership")
             }
-            Self::Transport(_) => formatter.write_str("peer transport failed"),
+            Self::Transport(_) | Self::NotReached(_) => {
+                formatter.write_str("peer transport failed")
+            }
             Self::Envelope(_) => formatter.write_str("peer envelope is invalid"),
             Self::Frame(_) => formatter.write_str("peer record is invalid"),
             Self::RemoteStatus(status) => {
@@ -566,6 +571,7 @@ fn attribute_admission_failure<T>(
                 | PeerTransportError::Quic(_)
                 | PeerTransportError::Cancelled,
             )
+            | PeerRuntimeError::NotReached(PeerTransportError::H3(_) | PeerTransportError::Quic(_))
             | PeerRuntimeError::Closed,
         ) if cancellation.trust_expired() => Err(PeerRuntimeError::MembershipExpired),
         other => other,
@@ -576,7 +582,7 @@ fn attribute_admission_failure<T>(
 /// without forwarding credentials, envelopes, or catalog details to a peer.
 fn peer_transport_error(error: PeerRuntimeError) -> PeerTransportError {
     match error {
-        PeerRuntimeError::Transport(error) => error,
+        PeerRuntimeError::Transport(error) | PeerRuntimeError::NotReached(error) => error,
         PeerRuntimeError::Closed | PeerRuntimeError::MembershipExpired => {
             PeerTransportError::Cancelled
         }
@@ -2133,7 +2139,12 @@ impl PeerRuntime {
                 {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
-                return Err(error.into());
+                return Err(match error {
+                    PeerTransportError::Timeout
+                    | PeerTransportError::Quic(_)
+                    | PeerTransportError::H3(_) => PeerRuntimeError::NotReached(error),
+                    error => error.into(),
+                });
             }
         };
         let identity = connection.peer_identity();
