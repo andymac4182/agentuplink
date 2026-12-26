@@ -223,9 +223,13 @@ impl Default for LastLook {
 
 impl LastLook {
     pub(crate) fn publish(&self, heard: Heard, received: u64) {
-        // First, because whoever reads `silent` compares with this.
-        self.received.store(received, Ordering::Release);
         let now = heard != Heard::Answering;
+        if now {
+            // First, because whoever reads `silent` compares with this.  A
+            // look that heard the peer leaves it alone: until `silent` says
+            // so too, the new count would make the peer look silent.
+            self.received.store(received, Ordering::Release);
+        }
         self.silent
             .send_if_modified(|silent| std::mem::replace(silent, now) != now);
     }
@@ -309,6 +313,31 @@ mod tests {
         };
         let waited = tokio::time::timeout(WHILE, last.silence(|| 8));
         assert!(tokio::join!(waited, later).0.is_ok());
+    }
+
+    /// Nor is it silent for whoever asks while a look publishes that it was
+    /// heard again.
+    #[test]
+    fn a_look_that_heard_the_peer_never_shows_it_silent() {
+        const LOOKS: u64 = 400_000;
+        let (last, arrived) = (LastLook::default(), AtomicU64::new(0));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                // Silent at every even count, heard again at every odd one.
+                for look in 0..LOOKS {
+                    arrived.store(look, Ordering::SeqCst);
+                    let heard = [Heard::Silent, Heard::Answering][usize::from(look % 2 == 1)];
+                    last.publish(heard, look);
+                }
+            });
+            loop {
+                let now = arrived.load(Ordering::SeqCst);
+                assert!(now % 2 == 0 || !last.is_silent(now), "at {now}");
+                if now == LOOKS - 1 {
+                    break;
+                }
+            }
+        });
     }
 
     /// When a peer that never answers is given up, if QUIC asks for the first
