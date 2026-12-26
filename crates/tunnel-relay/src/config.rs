@@ -641,6 +641,14 @@ pub struct ClusterConfig {
     #[serde(default = "default_tolerated_unreachable_peers")]
     pub tolerated_unreachable_peers: usize,
 
+    /// How long this relay may take, when it is told to stop, to let its exits
+    /// go to other relays first (task row M7-C266).  Each goes when nothing is
+    /// open on it, spread over the first half of the time; in the last quarter
+    /// the busy ones go too.  0, the default, closes all of them at once.  The
+    /// service manager has to allow for this and about ten seconds more.
+    #[serde(default)]
+    pub leave_seconds: u64,
+
     /// Up to how many connections this relay opens to its peers, and how many
     /// it takes from them (task row M7-C223).  Not set, there is one to each
     /// peer and room for 16.  Set, a relay opens another one to a peer when
@@ -858,6 +866,9 @@ impl ClusterConfig {
             return Err(ConfigError::Invalid(
                 "cluster.max_clock_skew_seconds must be 0..=5",
             ));
+        }
+        if self.leave_seconds > MAX_LEAVE_SECONDS {
+            return Err(ConfigError::Invalid("cluster.leave_seconds must be 0..=30"));
         }
         if self.tolerated_unreachable_peers >= tunnel_cluster::membership::MAX_AUTHORIZED_NODES {
             return Err(ConfigError::Invalid(
@@ -2563,6 +2574,9 @@ fn default_peer_drain_timeout_seconds() -> u64 {
 fn default_checkpoint_timeout_seconds() -> u64 {
     MAX_CLUSTER_CHECKPOINT_TIMEOUT_SECONDS
 }
+
+/// systemd's and Fly's limits on a stop in `deploy/` leave room for this.
+const MAX_LEAVE_SECONDS: u64 = 30;
 
 fn default_tolerated_unreachable_peers() -> usize {
     tunnel_cluster::membership::MAX_AUTHORIZED_NODES - 1

@@ -97,6 +97,8 @@ pub struct ClusterRelay {
     pub rekey: Arc<PeerRekey>,
     membership_handle: crate::MembershipRuntimeHandle,
     shutdown: CancellationToken,
+    /// How long the exits get to move before a stop.
+    leave: std::time::Duration,
     /// This process's liveness beacon (E1-14): refreshed by `beacon_task`
     /// until the relay has drained, then deleted by [`Self::shutdown`].
     liveness: Arc<RelayLiveness>,
@@ -133,10 +135,14 @@ impl ClusterRelay {
             rekey: _,
             membership_handle,
             shutdown,
+            leave,
             liveness,
             beacon_task,
             beacon_guard,
         } = self;
+        if !leave.is_zero() {
+            running.let_exits_go(leave).await;
+        }
         // Unready from here; a peer's probe is still answered until the
         // peer listener stops, after the departure marker (E1-39).
         peer_runtime.begin_ordered_stop();
@@ -764,6 +770,7 @@ pub async fn start_cluster(
         rekey,
         membership_handle,
         shutdown,
+        leave: Duration::from_secs(cluster.leave_seconds),
         liveness,
         beacon_task,
         beacon_guard,

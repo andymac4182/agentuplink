@@ -17,7 +17,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -881,6 +881,8 @@ pub struct PeerRuntime {
     waiting_places: Arc<Semaphore>,
     /// Ends every such wait when this relay stops.
     stopping: CancellationToken,
+    /// This relay lets its exits go and stops soon. It still serves.
+    leaving: Arc<AtomicBool>,
 }
 
 /// The value of [`PeerRuntime::records`].  A record is held from its first
@@ -1445,6 +1447,7 @@ impl PeerRuntime {
             budgets,
             waiting_places: Arc::new(Semaphore::new(MOVE_WAITING_PLACES)),
             stopping: CancellationToken::new(),
+            leaving: Arc::default(),
         }
     }
 
@@ -1562,6 +1565,7 @@ impl PeerRuntime {
     #[must_use]
     pub fn reports_ready(&self) -> bool {
         self.is_ready()
+            && !self.leaving.load(Ordering::Acquire)
             && self.readiness.as_ref().is_none_or(|readiness| {
                 self.required_route_targets()
                     .is_none_or(|targets| readiness.is_ready_for(&targets))
@@ -2332,6 +2336,12 @@ impl PeerRuntime {
     /// relay to another.  They hold no relay-wide permit meanwhile.
     pub(crate) fn waiting_place(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.waiting_places).try_acquire_owned().ok()
+    }
+
+    /// Answer `/readyz` not ready from here on and go on serving: this relay
+    /// lets its exits go before it stops (task row M7-C266).
+    pub fn begin_leaving(&self) {
+        self.leaving.store(true, Ordering::Release);
     }
 
     /// Resolves once this relay stops.  A request that only waits must not

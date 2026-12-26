@@ -1,0 +1,275 @@
+//! Letting the exits go before a planned stop (task row M7-C266).
+//!
+//! A relay that stops used to close all its exits at once, with whatever was
+//! open through them. With `cluster.leave_seconds` it first has that long to
+//! let them go one by one, each at a moment when nothing is open on it:
+//!
+//! 1. In the first half the exits that have nothing open go, spread evenly, so
+//!    the relays that take them are not asked for all of them at once.
+//! 2. In the third quarter an exit goes as soon as nothing is open on it.
+//! 3. In the last quarter the others go too, spread evenly, and what is still
+//!    open on them is cut.
+//!
+//! However many calls stay open, the time is over when it is over: the actor
+//! closes whatever is left, as it always did.
+
+use super::*;
+
+/// How often the actor looks for exits that may go.
+const STEP: Duration = Duration::from_millis(100);
+
+/// The reason in the last message to an exit whose relay stops.
+pub(super) const RELAY_STOPS: &str = "SHUTDOWN";
+
+pub(super) struct Leaving {
+    began: tokio::time::Instant,
+    window: Duration,
+    next: tokio::time::Instant,
+    /// How many exits there were when it began.
+    all: usize,
+    /// How many went with nothing open, and with something open.
+    idle: usize,
+    cut: usize,
+    /// How many were left when the last quarter began.
+    late: Option<usize>,
+    done: oneshot::Sender<ExitsLetGo>,
+}
+
+/// What became of the exits of a relay that stops.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExitsLetGo {
+    /// Went with nothing open.
+    pub idle: usize,
+    /// Went in the last quarter, with something still open.
+    pub cut: usize,
+}
+
+/// How many of `all` may have gone once `passed` of `whole` is over.
+fn share(all: usize, passed: Duration, whole: Duration) -> usize {
+    if passed >= whole {
+        return all;
+    }
+    let share = all as u128 * passed.as_millis() / whole.as_millis().max(1);
+    usize::try_from(share).unwrap_or(all)
+}
+
+impl Leaving {
+    fn new(
+        now: tokio::time::Instant,
+        window: Duration,
+        all: usize,
+        done: oneshot::Sender<ExitsLetGo>,
+    ) -> Self {
+        Self {
+            began: now,
+            window,
+            next: now,
+            all,
+            idle: 0,
+            cut: 0,
+            late: None,
+            done,
+        }
+    }
+
+    /// How many exits may go now: with nothing open, and with something open.
+    fn room(&mut self, now: tokio::time::Instant, left: usize) -> (usize, usize) {
+        let passed = now.saturating_duration_since(self.began);
+        let half = self.window / 2;
+        let idle = if passed >= half {
+            left
+        } else {
+            // One step ahead, so the first go at once.
+            share(self.all, passed + STEP, half).saturating_sub(self.idle)
+        };
+        let late = self.window * 3 / 4;
+        if passed < late {
+            return (idle, 0);
+        }
+        let all = *self.late.get_or_insert(left);
+        let gone = all.saturating_sub(left);
+        let cut = share(all, passed + STEP - late, self.window - late).saturating_sub(gone);
+        (idle, cut)
+    }
+}
+
+/// When the actor looks next.
+pub(super) fn next_step(leaving: &Option<Leaving>) -> Option<tokio::time::Instant> {
+    leaving.as_ref().map(|leaving| leaving.next)
+}
+
+impl RelayActor {
+    pub(super) fn begin_leaving(&mut self, window: Duration, done: oneshot::Sender<ExitsLetGo>) {
+        // Every exit's owner entry waits for its release from here on, as in
+        // `close_all`.
+        self.owner_backlog.lift_cap();
+        let now = tokio::time::Instant::now();
+        self.leaving = Some(Leaving::new(now, window, self.sessions.len(), done));
+    }
+
+    /// Whether an exit may no longer join this relay.
+    pub(super) fn is_leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    /// Whether `reason` lets what is queued for the exit out before its end.
+    pub(super) fn lets_the_queue_out(&self, reason: &str) -> bool {
+        self.stops_as_planned()
+            || (reason == RELAY_STOPS && self.is_leaving() && !self.has_met_a_fault())
+    }
+
+    pub(super) async fn let_exits_go(&mut self, now: tokio::time::Instant) {
+        let left = self.sessions.len();
+        let Some(leaving) = self.leaving.as_mut() else {
+            return;
+        };
+        let (idle, cut) = leaving.room(now, left);
+        leaving.next = now + STEP;
+        let (mut going, mut busy) = (Vec::new(), Vec::new());
+        for session in self.sessions.values() {
+            let (room, group) = if session.has_nothing_open() {
+                (idle, &mut going)
+            } else {
+                (cut, &mut busy)
+            };
+            if group.len() < room {
+                group.push(session.key.clone());
+            }
+        }
+        // An exit that went by itself counts towards those that may go.
+        busy.truncate(cut.saturating_sub(going.len()));
+        for key in going.iter().chain(&busy) {
+            self.close_session(key, RELAY_STOPS).await;
+        }
+        if let Some(leaving) = self.leaving.as_mut() {
+            leaving.idle += going.len();
+            leaving.cut += busy.len();
+        }
+        if self.sessions.is_empty()
+            && let Some(leaving) = self.leaving.as_mut()
+            && !leaving.done.is_closed()
+        {
+            let went = ExitsLetGo {
+                idle: leaving.idle,
+                cut: leaving.cut,
+            };
+            // The sender is used up; the actor stays closed to new exits.
+            let (used, _) = oneshot::channel();
+            let _ = std::mem::replace(&mut leaving.done, used).send(went);
+        }
+    }
+}
+
+impl DeviceSession {
+    /// Whether no call, socket or queued answer goes through this exit.
+    fn has_nothing_open(&self) -> bool {
+        // A stream stays here until the exit is told to forget it, so the last
+        // bytes of an answer have been read by then.
+        self.streams.is_empty() && self.pending.is_empty() && self.owed_acks.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaving(seconds: u64, all: usize) -> (Leaving, tokio::time::Instant) {
+        let now = tokio::time::Instant::now();
+        let window = Duration::from_secs(seconds);
+        (Leaving::new(now, window, all, oneshot::channel().0), now)
+    }
+
+    /// 20,000 quiet exits go evenly over half the time, never many at once.
+    #[test]
+    fn quiet_exits_go_evenly() {
+        let (mut leaving, began) = leaving(20, 20_000);
+        let mut left = 20_000;
+        for step in 0..100 {
+            let (idle, cut) = leaving.room(began + STEP * step, left);
+            assert!(idle <= 201 && cut == 0, "step {step}: {idle} and {cut}");
+            leaving.idle += idle;
+            left -= idle;
+        }
+        assert_eq!(left, 0);
+    }
+
+    /// Busy exits stay for three quarters of the time and then go evenly; at
+    /// the end nothing holds the relay any more.
+    #[test]
+    fn busy_exits_go_evenly_at_the_end() {
+        let (mut leaving, began) = leaving(20, 1_000);
+        let mut left = 1_000;
+        assert_eq!(
+            leaving.room(began + Duration::from_millis(14_900), left).1,
+            0
+        );
+        for step in 0..50 {
+            let at = began + Duration::from_secs(15) + STEP * step;
+            let (_, cut) = leaving.room(at, left);
+            assert!(cut <= 21, "step {step}: {cut}");
+            left -= cut;
+        }
+        assert_eq!(left, 0);
+    }
+
+    /// Late in the time an exit goes as soon as nothing is open on it, and one
+    /// that went by itself is not made up for by cutting another.
+    #[test]
+    fn an_exit_that_falls_quiet_goes_at_once() {
+        let (mut leaving, began) = leaving(20, 100);
+        assert_eq!(leaving.room(began + Duration::from_secs(10), 60), (60, 0));
+        assert_eq!(leaving.room(began + Duration::from_secs(15), 40).1, 0);
+        assert_eq!(leaving.room(began + Duration::from_millis(17_400), 20).1, 0);
+        assert_eq!(leaving.room(began + Duration::from_secs(20), 20).1, 20);
+    }
+
+    /// An exit with nothing open goes at once, and is told why. A busy one
+    /// stays until the last quarter. Then the relay is empty, says so, and has
+    /// taken no new exit meanwhile.
+    #[tokio::test]
+    async fn an_exit_goes_when_nothing_is_open_on_it() {
+        for busy in [false, true] {
+            let key = SessionKey {
+                tenant_id: Uuid::from_u128(1),
+                device_id: Uuid::from_u128(2),
+                session_id: "leaving".to_owned(),
+                epoch: 1,
+            };
+            let identity = stream_identity_tests::ec061_identity(&key, Utc::now());
+            let hello = stream_identity_tests::hello(key.device_id, "late");
+            let (mut actor, mut control) =
+                stream_identity_tests::admitted_control_actor(identity.clone(), key.clone());
+            if busy {
+                let owed = OwedAck {
+                    tx: mpsc::channel(1).0,
+                    generation: 1,
+                    sequence: 1,
+                };
+                let session = actor.session_mut(&key).expect("session");
+                session.owed_acks.insert(1, owed);
+            }
+            let (done, mut gone) = oneshot::channel();
+            let began = tokio::time::Instant::now();
+            actor.begin_leaving(Duration::from_secs(20), done);
+
+            actor.let_exits_go(began).await;
+            actor.let_exits_go(began + Duration::from_secs(14)).await;
+            assert_eq!(actor.sessions.is_empty(), !busy);
+            actor.let_exits_go(began + Duration::from_secs(20)).await;
+            assert!(actor.sessions.is_empty());
+            let went = gone.try_recv().expect("the relay is empty");
+            assert_eq!((went.idle, went.cut), if busy { (0, 1) } else { (1, 0) });
+
+            let Ok(ControlOutbound::Text(mut text)) = control.rx.try_recv() else {
+                panic!("the exit is told");
+            };
+            text.release();
+            assert!(String::from_utf8_lossy(text.as_bytes()).contains(RELAY_STOPS));
+
+            let (response, mut refused) = oneshot::channel();
+            let spki = identity.spki_fingerprint.clone();
+            actor.begin_register_forwarded_control(identity, spki, hello, response);
+            assert!(matches!(refused.try_recv(), Ok(Err(RelayError::Shutdown))));
+        }
+    }
+}
