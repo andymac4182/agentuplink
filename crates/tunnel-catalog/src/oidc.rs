@@ -1929,6 +1929,39 @@ MCowBQYDK2VwAyEA+0dizco+FMBvifqw1ZUJzKYN5gspRlxsvm+MudOfijQ=
         assert!(!remembered(&verifier, &forged));
     }
 
+    /// Tokens share a slot, and one that differs from the remembered one in a
+    /// single bit of its digest, wherever that is, never gets its claims.
+    #[test]
+    fn a_remembered_token_is_found_by_its_whole_digest() {
+        let key = EdKey::generate();
+        let verifier = OidcVerifier::new(config(vec![key.approved(ED_KID)])).expect("verifier");
+        let snapshot = verifier.current_key_snapshot().expect("fresh keys");
+        let digest: [u8; 32] = super::Sha256::digest(b"a token").into();
+        let claims = super::ValidatedClaims {
+            issuer: ISSUER.to_owned(),
+            subject: "the remembered one".to_owned(),
+            scopes: std::collections::BTreeSet::new(),
+            expires_at: Utc::now() + chrono::Duration::seconds(60),
+        };
+        super::VerifiedToken {
+            digest,
+            snapshot: snapshot.clone(),
+            verified_at: Utc::now(),
+            claims: claims.clone(),
+        }
+        .remember();
+        for byte in 0..digest.len() {
+            let mut other = digest;
+            // The highest bit does not choose the slot.
+            other[byte] ^= 0x80;
+            assert_eq!(super::verified_slot(&other), super::verified_slot(&digest));
+            let found = super::VerifiedToken::find(&other, &snapshot);
+            assert!(found.is_none(), "byte {byte} is not compared");
+        }
+        let found = super::VerifiedToken::find(&digest, &snapshot);
+        assert!(found.is_some_and(|found| found == claims));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn refreshable_rsa_snapshot_replaces_as_one_set_and_expires_absolutely() {
         // Snapshot freshness uses Tokio's monotonic clock. Exercise the exact
