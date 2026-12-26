@@ -12,7 +12,7 @@ from pathlib import Path
 
 CASES = {0: "GET 256 B", 1: "script, 3 x 256 B", 2: "32 pairs of integers", 5: "MGET 128 x 256 B", 9: "SET 4 KiB", 10: "64 x GET 256 B in one request"}
 CLIENTS = ["ours", "today", "plain"]
-CALLERS = [1, 64]
+CALLERS = [1, 64, 512]
 
 
 def instructions(program: Path, *arguments: object) -> int:
@@ -26,7 +26,7 @@ def instructions(program: Path, *arguments: object) -> int:
 
 
 def each(program: Path, client: str, case: int, callers: int) -> float:
-    short, long = 1024 // callers, 3072 // callers
+    short, long = max(1024 // callers, 8), max(3072 // callers, 24)
     counts = [instructions(program, client, case, callers, rounds) for rounds in (short, long)]
     return (counts[1] - counts[0]) / ((long - short) * callers)
 
