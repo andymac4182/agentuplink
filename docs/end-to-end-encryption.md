@@ -186,16 +186,18 @@ only the app that made it can open that. A removed app, or whoever comes with a 
 only twice a second between them all.
 
 **It holds a crowd to a fixed cost.** At most 80 connections are open that aren't let in yet, and 64 that are. While
-the 80 are taken, new ones wait with the operating system. The machine compares passes in memory and begins at most 8
-handshakes at once and 20 a second. That leaves a program that may open 256 files, as on macOS, more than 100 for the
-relay's way and for the service behind it. Each pass that comes is compared with those of all apps and links, so with
+the 80 are taken, new ones wait with the operating system. The machine compares passes in memory and begins at most 32
+handshakes at once and 20 a second. A program that may open 256 files, as on macOS, has more than 100 left, of which
+all apps together use at most 96 for the service behind it, by either way. Each pass that comes is compared with those of all apps and links, so with
 80 of them a stranger costs the machine about three times as much as with a few, and in a crowd an app may need a
 second try.
 
 **One app can only hold up itself.** Of those handshakes each app or link gets at most 2 at once and 4 a second, 6
 of them together after a quiet while. Nobody waits longer than a second for a turn: the machine closes the connection
 instead, and the app goes by the relay or asks again. Who leaves while waiting gives the turn back. An app that takes
-a turn and says nothing loses it after 5 seconds.
+a turn and says nothing loses it after 5 seconds, so it takes 16 such apps or links to hold all turns. Once inside,
+one app has at most 8 of the 64 places. An app needs two. Beyond that its new connections are closed, and it goes by
+the relay.
 
 **What an app gives away by looking.** Each time it connects or changes networks it asks at all addresses it knows for
 the machine. In a café somebody else can have `192.168.1.5`, or listen. They learn that address and port, and that

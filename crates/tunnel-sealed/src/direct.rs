@@ -10,16 +10,20 @@ use std::{
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-use crate::{Fingerprint, pass::Known};
+use crate::{Fingerprint, pass::Known, share::Each};
 
 /// Connections that are open and not in yet.  Each is a file, of which macOS
 /// allows a program 256, and the way by the relay needs some of the same.
 pub(crate) const ARRIVING: usize = 80;
-/// Connections of apps that are in.  An app has two.
+/// Connections of apps that are in.
 pub(crate) const INSIDE: usize = 64;
+/// Of one app.  It has two, and a few more while its network changes, until
+/// the machine notices that the old ones are gone.
+pub(crate) const INSIDE_OF_ONE: usize = 8;
 /// Handshakes at once.  Each costs a signature and a key exchange, and only
-/// those with a pass get this far.
-const AT_ONCE: usize = 8;
+/// those with a pass get this far.  One that says nothing keeps its turn for five
+/// seconds, so it takes 16 apps or links to hold all of these.
+const AT_ONCE: usize = 32;
 /// One after another, a second, and as many that may come together.
 const EVERY: Duration = Duration::from_millis(50);
 const TOGETHER: u32 = 40;
@@ -51,6 +55,7 @@ pub struct Place {
 pub(crate) struct Bounds {
     arriving: Arc<Semaphore>,
     inside: Arc<Semaphore>,
+    inside_of_one: Each,
     at_once: Arc<Semaphore>,
     pace: Pace,
     past: Pace,
@@ -153,6 +158,7 @@ impl Bounds {
         Self {
             arriving: of(ARRIVING),
             inside: of(INSIDE),
+            inside_of_one: Each::new(INSIDE_OF_ONE),
             at_once: of(AT_ONCE),
             pace: Pace::new(EVERY, TOGETHER),
             past: Pace::new(PAST_EVERY, PAST_TOGETHER),
@@ -169,9 +175,12 @@ impl Bounds {
         }
     }
 
-    /// `None` when all are taken.  Such an app goes by the relay.
-    pub(crate) fn inside(&self) -> Option<OwnedSemaphorePermit> {
-        self.inside.clone().try_acquire_owned().ok()
+    /// `None` when `app` has all that it may have, or all are taken.  Such an
+    /// app goes by the relay.
+    pub(crate) fn inside(&self, app: Fingerprint) -> Option<[OwnedSemaphorePermit; 2]> {
+        let of_one = self.inside_of_one.of(app).try_acquire_owned().ok()?;
+        let of_all = self.inside.clone().try_acquire_owned().ok()?;
+        Some([of_one, of_all])
     }
 
     /// Whether nobody came with this before.  `first` is how the TLS of `id`
@@ -257,6 +266,38 @@ mod tests {
         // Of one that is gone nothing stays.
         assert!(bounds.first_time(a, b"1", &both[..1]));
         assert_eq!(bounds.each.borrow().len(), 1);
+    }
+
+    #[test]
+    fn one_app_has_few_places_inside_and_gets_them_back() {
+        let (bounds, a) = (Bounds::new(), Fingerprint::of(b"a"));
+        let mut held: Vec<_> = (0..INSIDE_OF_ONE).map(|_| bounds.inside(a)).collect();
+        assert!(held.iter().all(Option::is_some));
+        assert!(bounds.inside(a).is_none());
+        held.pop();
+        assert!(bounds.inside(a).is_some());
+        // The others have the rest, and none of it was lost to those refused.
+        let others = (0..INSIDE - held.len()).map(|n| Fingerprint::of(&n.to_be_bytes()));
+        held.extend(others.map(|app| bounds.inside(app)));
+        assert!(held.iter().all(Option::is_some));
+        assert!(bounds.inside(Fingerprint::of(b"b")).is_none());
+    }
+
+    /// Those who say nothing keep their turns, and there is one more for an
+    /// app that comes meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn many_that_say_nothing_leave_a_turn_for_another() {
+        let bounds = Bounds::new();
+        let ids: Vec<_> = (0..16_u8).map(|n| Fingerprint::of(&[n])).collect();
+        let all = known(&ids);
+        assert!(ids.iter().all(|id| bounds.first_time(*id, b"0", &all)));
+        let mut held = Vec::new();
+        for id in &ids[..15] {
+            for _ in 0..AT_ONCE_OF_ONE {
+                held.push(bounds.handshake(*id).await.unwrap());
+            }
+        }
+        assert!(bounds.handshake(ids[15]).await.is_some());
     }
 
     #[tokio::test(start_paused = true)]

@@ -207,7 +207,12 @@ async fn hears(at: &str, asked: &[u8]) -> Vec<u8> {
 
 /// The request that `key` comes with, as somebody on the network reads it.
 /// It goes on to the machine when `at` says where that is.
-async fn read_on_the_way(at: Option<&str>, machine: Fingerprint, key: &AppKey) -> String {
+async fn read_on_the_way(
+    at: Option<&str>,
+    machine: Fingerprint,
+    key: &AppKey,
+    invite: Option<&Invite>,
+) -> String {
     let between = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let here = between.local_addr().unwrap().to_string();
     let reading = async {
@@ -225,7 +230,7 @@ async fn read_on_the_way(at: Option<&str>, machine: Fingerprint, key: &AppKey) -
         }
         String::from_utf8(asked).unwrap()
     };
-    let (opened, asked) = tokio::join!(open(&here, machine, key, None), reading);
+    let (opened, asked) = tokio::join!(open(&here, machine, key, invite), reading);
     assert_eq!(opened.is_ok(), at.is_some());
     asked
 }
@@ -246,10 +251,10 @@ async fn a_stranger_hears_nothing_at_all() {
     let (at, machine) = (desk.at.clone(), invite.machine);
     let mut app = open(&at, machine, &key, Some(&invite)).await.unwrap();
     assert_eq!(ask(&mut app).await.unwrap(), SECRET);
-    let used = read_on_the_way(Some(&at), machine, &key).await;
+    let used = read_on_the_way(Some(&at), machine, &key, None).await;
     // Nobody has seen this one, so nothing but what is changed in it is wrong.
-    let known = read_on_the_way(None, machine, &key).await;
-    let not_known = read_on_the_way(None, machine, &AppKey::generate().unwrap()).await;
+    let known = read_on_the_way(None, machine, &key, None).await;
+    let not_known = read_on_the_way(None, machine, &AppKey::generate().unwrap(), None).await;
     let (first, pass) = (
         header(&known, "x-sealed-hello"),
         header(&known, "x-sealed-pass"),
@@ -333,7 +338,7 @@ async fn strangers_on_the_network_keep_nobody_out() {
     let machine = desk.invite().machine;
     // A crowd that keeps coming: silent, with half a request, or with a pass
     // that the machine has to look up.
-    let request = read_on_the_way(None, machine, &AppKey::generate().unwrap()).await;
+    let request = read_on_the_way(None, machine, &AppKey::generate().unwrap(), None).await;
     let at: SocketAddr = desk.at.parse().unwrap();
     let crowd: Vec<_> = (0..50)
         .map(|number| {
@@ -413,7 +418,7 @@ async fn one_app_that_asks_all_the_time_holds_up_no_other() {
     assert_eq!(ask(&mut app).await.unwrap(), SECRET);
     let mut requests = Vec::new();
     for _ in 0..1_000 {
-        requests.push(read_on_the_way(None, machine, &key).await);
+        requests.push(read_on_the_way(None, machine, &key, None).await);
     }
 
     let (at, asked) = (desk.at.clone(), Arc::new(AtomicUsize::new(0)));
@@ -459,12 +464,63 @@ async fn one_app_that_says_nothing_holds_up_no_other() {
     assert_eq!(ask(&mut app).await.unwrap(), SECRET);
     let mut silent = Vec::new();
     for _ in 0..12 {
-        let request = read_on_the_way(None, machine, &key).await;
+        let request = read_on_the_way(None, machine, &key, None).await;
         let mut one = TcpStream::connect(&desk.at).await.unwrap();
         one.write_all(request.as_bytes()).await.unwrap();
         silent.push(one);
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
+    let took = another_gets_in(&desk).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
+/// The same of several, each with all the turns that it may have.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_apps_that_say_nothing_hold_up_no_other() {
+    let desk = Desk::new().await;
+    let mut silent = Vec::new();
+    for _ in 0..12 {
+        let invite = desk.invite();
+        let key = AppKey::generate().unwrap();
+        for _ in 0..3 {
+            let request = read_on_the_way(None, invite.machine, &key, Some(&invite)).await;
+            let mut one = TcpStream::connect(&desk.at).await.unwrap();
+            one.write_all(request.as_bytes()).await.unwrap();
+            silent.push(one);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let took = another_gets_in(&desk).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
+/// Two apps with as many connections as they get leave room for others.
+#[tokio::test(flavor = "multi_thread")]
+async fn apps_with_many_connections_leave_places_for_others() {
+    let desk = Desk::new().await;
+    let mut held = Vec::new();
+    // Both before anybody comes: the machine looks for new links only a few
+    // times a second.
+    for invite in [desk.invite(), desk.invite()] {
+        let key = AppKey::generate().unwrap();
+        let mut app = open(&desk.at, invite.machine, &key, Some(&invite))
+            .await
+            .unwrap();
+        ask(&mut app).await.unwrap();
+        held.push(app);
+        let mut inside = 1;
+        for _ in 0..12 {
+            // At the pace that the machine allows one app.
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            if let Ok(mut app) = open(&desk.at, invite.machine, &key, None).await
+                && ask(&mut app).await.is_ok()
+            {
+                inside += 1;
+                held.push(app);
+            }
+        }
+        assert_eq!(inside, 8);
+    }
     let took = another_gets_in(&desk).await;
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
@@ -485,13 +541,13 @@ async fn a_crowd_with_an_old_link_makes_no_request_good_again() {
     let mut other = open(&desk.at, machine, &gone, Some(&old)).await.unwrap();
     assert_eq!(ask(&mut other).await.unwrap(), SECRET);
 
-    let request = read_on_the_way(None, machine, &key).await;
+    let request = read_on_the_way(None, machine, &key, None).await;
     let heard = hears(&desk.at, request.as_bytes()).await;
     assert!(heard.starts_with(b"HTTP/1.1 101 "));
     // Those of an app that is removed meanwhile are known too, and many.
     assert!(desk.store().remove(gone.id()).unwrap());
     for _ in 0..PASSES_REMEMBERED {
-        let request = read_on_the_way(None, machine, &gone).await;
+        let request = read_on_the_way(None, machine, &gone, None).await;
         let mut one = TcpStream::connect(&desk.at).await.unwrap();
         let _ = one.write_all(request.as_bytes()).await;
         // Until it was read.
@@ -530,7 +586,7 @@ async fn a_flood_leaves_the_program_most_of_its_files() {
     let quiet = files();
 
     let (machine, key) = (Fingerprint::of(b"any"), AppKey::generate().unwrap());
-    let asks = read_on_the_way(None, machine, &key).await;
+    let asks = read_on_the_way(None, machine, &key, None).await;
     for asked in ["", "GET /agentuplink/sealed/0 HTTP/1.1\r\n", &asks] {
         let (mut held, mut most) = (Vec::new(), 0);
         for _ in 0..600 {

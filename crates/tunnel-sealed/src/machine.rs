@@ -381,7 +381,7 @@ impl Machine {
         };
         guest.is(app);
         // It gives back what it had to arrive with, and is counted here.
-        let inside = direct.map(|_| self.bounds.inside());
+        let inside = direct.map(|_| self.bounds.inside(app));
         if matches!(inside, Some(None)) {
             return Ended::Crowded;
         }
