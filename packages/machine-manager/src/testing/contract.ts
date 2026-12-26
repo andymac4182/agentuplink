@@ -177,7 +177,8 @@ export function driverContract(name: string, prepare: () => Promise<DriverSetup>
         t.skip('only the manager stops these');
         return;
       }
-      const short = await driver.create(request({ runUntil: inSeconds(3) }));
+      const wanted = request({ runUntil: inSeconds(3) });
+      const short = await driver.create(wanted);
       const renewed = await driver.create(request({ runUntil: inSeconds(3) }));
       await until(renewed.id, 'running');
       await driver.renew?.(renewed.id, inSeconds(600));
@@ -191,6 +192,10 @@ export function driverContract(name: string, prepare: () => Promise<DriverSetup>
       if (driver.renew !== undefined) {
         assert.equal((await driver.get(renewed.id)).state, 'running');
       }
+      // Its request again must not pass for a start that failed, or what is on it would go.
+      const again = await driver.create(wanted);
+      assert.equal(again.id, short.id);
+      assert.notEqual(again.isNew, true);
       if (driver.describe().pause !== null) {
         await driver.resume?.(short.id, inSeconds(600));
         await until(short.id, 'running');

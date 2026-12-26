@@ -110,7 +110,7 @@ export class FakeDriver implements MachineDriver {
         throw new DriverError('rejected', 'there is no such image');
       }
       this.#checkRoom();
-      return this.#shown(this.#provider.make(request));
+      return { ...this.#shown(this.#provider.make(request)), isNew: true };
     });
   }
 

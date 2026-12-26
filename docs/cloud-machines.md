@@ -175,8 +175,10 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
   the phones of anyone who has alerts on.
 - **A machine stops by itself** within 30 minutes if the manager is gone.
 - **The provider is asked again** until it has done what was wanted. A start that
-  cannot work, or that no provider has room for within 30 minutes, fails, and what
-  was begun is deleted.
+  cannot work, or that no provider has room for within 30 minutes, fails.
+- **What ran is never taken for a failed start.** If the manager was gone when a machine
+  started, it finds the machine later and keeps it, paused if its time ran out, as one that
+  nobody could look at.
 - **Each minute the list is compared** with what the provider has. A machine with our
   label that nobody knows is paused, and deleted after a day. A listing that fails
   changes nothing.
@@ -195,12 +197,13 @@ that the agents run as, and repositories belong in `/workspace` or the home fold
 It counts files that are not committed, commits, tags and stashes that no remote has,
 files that git was told not to check, a merge or rebase under way, and files that are in
 no repository. It looks at every repository, worktree and submodule. Only what a remote
-says that it has now counts as saved, its pull requests included. A remote on the machine
-itself does not count.
+says that it has now counts as saved, its pull requests included. A tag has to point at the
+same thing there. A remote on the machine itself does not count.
 
 A machine is kept whenever the answer is not a plain zero: a remote that does not answer,
 a repository that cannot be read, a look that takes over a minute, an agent that was still
-at work, or a provider that runs no programs.
+at work, or a provider that runs no programs. An answer counts only until the machine is
+asked to resume, or is found running.
 
 It does not see files that git ignores, such as `.env`, hidden files in the home folder,
 commits that only a reflog remembers, or a T3 Code conversation. These go with the machine.

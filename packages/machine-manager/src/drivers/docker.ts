@@ -188,7 +188,7 @@ export class DockerDriver implements MachineDriver {
     if (found.State.Status !== 'created') {
       return this.#machine(found);
     }
-    return this.#start(found.Id, request.runUntil);
+    return { ...(await this.#start(found.Id, request.runUntil)), isNew: true };
   }
 
   async get(id: string): Promise<Machine> {

@@ -127,7 +127,8 @@ function lookAtCommits(folder, name) {
       const [id, ref] = line.split('\t');
       there.add(id);
       if (ref?.startsWith('refs/tags/')) {
-        tagsThere.add(ref);
+        // With what it points at: a tag can be moved, or have another message.
+        tagsThere.add(line);
       }
     }
     // Someone may have added to a branch since, and what we have is then below its tip.
@@ -160,10 +161,10 @@ function lookAtCommits(folder, name) {
   ], [...heads, ...known.map((id) => `^${id}`), ''].join('\n')));
   add(missing, name, `${some(missing, 'commit')} not pushed`);
 
-  const refs = parts(git(folder, ['for-each-ref', '--format=%(refname)', 'refs/tags', 'refs/stash']), '\n');
-  const tags = refs.filter((ref) => ref.startsWith('refs/tags/') && !tagsThere.has(ref)).length;
+  const tags = parts(git(folder, ['for-each-ref', '--format=%(objectname)%09%(refname)', 'refs/tags']), '\n')
+    .filter((line) => !tagsThere.has(line)).length;
   add(tags, name, `${some(tags, 'tag')} not pushed`);
-  if (refs.includes('refs/stash')) {
+  if (git(folder, ['for-each-ref', 'refs/stash']) !== '') {
     const stashed = parts(git(folder, ['stash', 'list', '--format=%H']), '\n').length;
     add(stashed, name, `${some(stashed, 'stash', 'stashes')}`);
   }

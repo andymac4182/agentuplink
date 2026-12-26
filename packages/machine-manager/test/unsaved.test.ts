@@ -142,6 +142,21 @@ describe('looking for unsaved work', { skip: HOST === undefined && 'this compute
     );
   });
 
+  it('finds a tag that was moved, or has another message', () => {
+    git(app, 'tag', 'plain');
+    git(app, 'tag', '-am', 'one', 'noted');
+    git(app, 'push', '-q', '--tags');
+    finds(0);
+    commit(app, 'second');
+    git(app, 'push', '-q');
+    git(app, 'tag', '-f', 'plain');
+    finds(1, 'app: 1 tag not pushed');
+    git(app, 'tag', '-fam', 'two', 'noted', 'noted^{}');
+    finds(2, 'app: 2 tags not pushed');
+    git(app, 'push', '-qf', '--tags');
+    finds(0);
+  });
+
   it('finds a change that git was told not to see', () => {
     git(app, 'update-index', '--assume-unchanged', 'first');
     write(app, 'first', 'changed');

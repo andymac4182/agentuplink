@@ -41,6 +41,8 @@ export interface Machine {
   reason?: string;
   createdAt: Date;
   endsAt?: Date;
+  /** From `create`: this very call started it, so nobody can have worked on it yet. */
+  isNew?: boolean;
 }
 
 export interface MachinePage {

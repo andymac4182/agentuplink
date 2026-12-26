@@ -306,7 +306,7 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.equal(w.provider.countRunning(), 1);
   });
 
-  it('gives up on a start, leaves nothing behind and gives the money back', async (t) => {
+  it('gives up on a start and gives the money back, but keeps a machine that ran', async (t) => {
     const w = await world(t);
     const ann = w.person('ann');
     w.provider.fail('create', 'rejected');
@@ -319,8 +319,123 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     w.provider.fail('create', 'unavailable', { times: 100 });
     const two = await w.start(ann);
     await w.pass(45 * MINUTE);
-    assert.deepEqual([(await w.one(ann, two.id)).state, w.provider.held.size], ['failed', 0]);
-    assert.equal(await w.booked(), 0);
+    // It had started, so nobody can say what is on it.
+    const kept = await w.one(ann, two.id);
+    assert.deepEqual([kept.state, kept.reason, kept.unsaved], ['paused', 'time_ran_out', null]);
+    assert.deepEqual([w.provider.held.size, w.provider.countRunning()], [1, 0]);
+    assert.equal(await w.booked(), 0.2);
+  });
+
+  it('keeps a machine that ran and stopped while no manager was there', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    // The provider started it, and the manager died before it wrote that down.
+    w.provider.fail('create', 'uncertain', { isDone: true });
+    const { id } = await w.start(ann);
+    await w.manager.tick();
+    w.now += 3 * 60 * MINUTE;
+    w.provider.settle();
+    w.open();
+    await w.manager.tick();
+    const found = await w.one(ann, id);
+    assert.deepEqual([found.state, found.reason, found.unsaved], ['paused', 'time_ran_out', null]);
+    assert.equal(w.provider.held.size, 1);
+    assert.equal(await w.booked(), 0.2);
+    await assert.rejects(w.manager.remove(ann, id), refused('unsaved_work', { unsaved: null }));
+    await w.after(8 * DAY);
+    await w.manager.tick();
+    assert.equal(w.provider.held.size, 1);
+
+    await w.manager.resume(ann, id);
+    await w.manager.tick();
+    assert.equal((await w.one(ann, id)).state, 'running');
+  });
+
+  it('gives a machine it finds running the whole time', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    w.provider.fail('create', 'uncertain', { isDone: true });
+    const { id } = await w.start(ann);
+    await w.manager.tick();
+    w.now += 25 * MINUTE;
+    await w.open().tick();
+    await w.manager.report('acme', id, { busy: true });
+    w.now += 9 * MINUTE;
+    assert.equal(w.provider.countRunning(), 1);
+  });
+
+  it('keeps a machine that the provider makes after the start was given up', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    w.provider.fail('create', 'rejected');
+    const { id } = await w.start(ann);
+    await w.pass(MINUTE);
+    assert.equal((await w.one(ann, id)).state, 'failed');
+    w.provider.make({
+      operationId: `m-${id}`, owner: 'test.acme', image: { kind: 'oci', ref: 'x' },
+      size: { cpus: 1, memoryGb: 1, diskGb: 1, arch: 'x64' }, boot: '', runUntil: new Date(w.now + 30 * MINUTE),
+    });
+    await w.manager.sweep();
+    await w.manager.tick();
+    assert.deepEqual([(await w.one(ann, id)).state, w.provider.held.size, w.provider.countRunning()], ['paused', 1, 0]);
+  });
+
+  it('no longer believes a look once the machine may have run again', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const paused = async (): Promise<string> => {
+      const { id } = await w.running(ann);
+      finds(w, () => 0);
+      await w.manager.pause(ann, id);
+      await w.manager.tick();
+      assert.equal((await w.one(ann, id)).unsaved, 0);
+      return id;
+    };
+    const [unsure, woken] = [await paused(), await paused()];
+
+    // It resumes, its answer is lost, and the next answers are a no.
+    w.provider.fail('resume', 'uncertain', { isDone: true });
+    w.provider.fail('resume', 'rejected');
+    await w.manager.resume(ann, unsure);
+    await w.manager.tick();
+    await w.pass(MINUTE);
+    const back = await w.one(ann, unsure);
+    assert.deepEqual([back.state, back.unsaved], ['paused', null]);
+
+    // Someone woke the other at the provider.
+    const held = [...w.provider.held.values()].find(({ machine }) => machine.operationId === `m-${woken}`);
+    assert.ok(held !== undefined);
+    held.machine = { ...held.machine, state: 'running' };
+    held.endsAt = w.now + DAY;
+    w.now += MINUTE;
+    await w.manager.sweep();
+    assert.equal((await w.one(ann, woken)).unsaved, null);
+    assert.equal(w.provider.countRunning(), 0);
+    await w.after(8 * DAY);
+    await w.manager.tick();
+    assert.equal(w.provider.held.size, 2);
+  });
+
+  it('gives everyone a turn while hundreds of machines have gone quiet', async (t) => {
+    const w = await world(t, { idleMinutes: 60 });
+    await w.setUp('other');
+    const ann = w.person('ann');
+    const quiet = 210;
+    await Promise.all(Array.from({ length: quiet }, () => w.start(ann)));
+    await w.pass(2 * MINUTE);
+    assert.equal(w.provider.countRunning(), quiet);
+    for (const { id } of (await w.manager.list(ann)).machines) {
+      await w.manager.report('acme', id, { busy: true });
+    }
+    // Their agents never say that they stopped.
+    await w.pass(12 * MINUTE);
+    assert.equal((await w.store.due('acme', w.now, 1000)).length, 0);
+    const calls = w.provider.calls.length;
+    const [mine, theirs] = [await w.start(ann), await w.start(w.person('bob', 'other'))];
+    await w.manager.tick();
+    assert.equal((await w.one(ann, mine.id)).state, 'running');
+    assert.equal((await w.one(w.person('bob', 'other'), theirs.id)).state, 'running');
+    assert.equal(w.provider.calls.length - calls, 2);
   });
 
   it('is not done with a delete until the machine is gone', async (t) => {
@@ -488,6 +603,28 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.deepEqual((await w.manager.list(ann)).machines, []);
     assert.equal((await w.manager.changes(ann, { after: cursor })).reset, true);
     assert.equal((await w.manager.changes(ann, { after: told.cursor })).reset, false);
+  });
+
+  it('tells an app to read again when a machine is forgotten during its question', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    const { cursor } = await w.manager.list(ann);
+    await w.manager.remove(ann, id, { confirmed: ['unsaved_work'] });
+    await w.manager.tick();
+    await w.start(ann);
+    const gone = await w.store.machine('acme', id);
+    assert.ok(gone !== null);
+    // Between the list of what changed and the records themselves.
+    const read = w.store.machine.bind(w.store);
+    w.store.machine = async (tenant, wanted) => {
+      if (wanted === id) {
+        w.store.machine = read;
+        assert.equal(await w.store.forget('acme', gone), true);
+      }
+      return read(tenant, wanted);
+    };
+    assert.equal((await w.manager.changes(ann, { after: cursor })).reset, true);
   });
 
   it('answers in any process, and tells each of them of a change', async (t) => {

@@ -12,14 +12,14 @@ export type Event =
   | 'delete' | 'gone';
 
 const NEXT: Record<State, Partial<Record<Event, State>>> = {
-  creating: { started: 'running', start_failed: 'failed', delete: 'deleting' },
+  creating: { started: 'running', start_failed: 'failed', stopped: 'paused', delete: 'deleting' },
   running: { pause: 'pausing', stopped: 'paused', delete: 'deleting', gone: 'deleted' },
   pausing: { paused: 'paused', stopped: 'paused', delete: 'deleting', gone: 'deleted' },
   paused: { resume: 'resuming', delete: 'deleting', gone: 'deleted' },
   resuming: { resumed: 'running', resume_failed: 'paused', delete: 'deleting', gone: 'deleted' },
   deleting: { gone: 'deleted' },
   deleted: {},
-  failed: { delete: 'deleting', gone: 'deleted' },
+  failed: { stopped: 'paused', delete: 'deleting', gone: 'deleted' },
 };
 
 /** `null` when the event does not fit the state. */

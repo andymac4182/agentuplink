@@ -318,15 +318,16 @@ export class RedisStore implements Store {
 
   async changes(tenant: string, user: string | null, after: number): Promise<Changes> {
     const cursor = Number(await this.#redis.get(this.#key(tenant, 'version')) ?? 0);
+    const ids = after > cursor ? [] : await this.#redis.zRangeByScore(this.#whose(tenant, user), `(${after}`, '+inf');
+    const machines = await this.#read(tenant, ids);
+    // Read last: one that was forgotten during these reads is not among them.
     const forgotten = await this.#redis.hGet(
       this.#key(tenant, 'forgotten'),
       user === null ? 'all' : `user:${encodeURIComponent(user)}`,
     );
-    if (after > cursor || after < Number(forgotten ?? 0)) {
-      return { machines: [], cursor, reset: true };
-    }
-    const ids = await this.#redis.zRangeByScore(this.#whose(tenant, user), `(${after}`, '+inf');
-    return { machines: await this.#read(tenant, ids), cursor, reset: false };
+    return after > cursor || after < Number(forgotten ?? 0)
+      ? { machines: [], cursor, reset: true }
+      : { machines, cursor, reset: false };
   }
 
   async due(tenant: string, now: number, most: number): Promise<string[]> {
