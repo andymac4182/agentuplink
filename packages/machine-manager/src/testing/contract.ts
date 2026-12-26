@@ -138,8 +138,9 @@ export function driverContract(name: string, prepare: () => Promise<DriverSetup>
       // Neither wakes it.
       await driver.get(id);
       await listAll(driver, owner);
-      assert.equal((await driver.get(id)).state, 'paused');
-      await driver.pause?.(id);
+      const paused = await driver.get(id);
+      assert.equal(paused.state, 'paused');
+      assert.equal((await driver.pause?.(id))?.generation, paused.generation);
       await driver.resume?.(id, inSeconds(600));
       await until(id, 'running');
       if (setup.work !== undefined) {
@@ -147,6 +148,11 @@ export function driverContract(name: string, prepare: () => Promise<DriverSetup>
       }
       await driver.resume?.(id, inSeconds(600));
       assert.equal((await driver.get(id)).state, 'running');
+      if (paused.generation !== undefined) {
+        await driver.pause?.(id);
+        await until(id, 'paused');
+        assert.notEqual((await driver.get(id)).generation, paused.generation, 'nobody could tell that it ran');
+      }
     });
 
     it('runs a program on a machine', async (t) => {

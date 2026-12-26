@@ -5,16 +5,18 @@ import {
   type MachinePage, type Ran, checkCreate,
 } from '../driver.ts';
 
-interface Held {
+export interface Held {
   machine: Machine;
   owner: string;
   request: CreateRequest;
   endsAt: number;
   /** Survives a pause. */
   files: Map<string, string>;
+  /** How many times it began to run. */
+  runs: number;
 }
 
-type Call = 'create' | 'get' | 'list' | 'delete' | 'pause' | 'resume' | 'renew' | 'run';
+export type Call = 'create' | 'get' | 'list' | 'delete' | 'pause' | 'resume' | 'renew' | 'run';
 
 interface Fault {
   code: DriverErrorCode;
@@ -34,6 +36,10 @@ export class FakeProvider {
   description: Partial<DriverDescription> = {};
   /** What a program on a machine answers. */
   answer: (command: readonly string[], id: string) => Ran = () => ({ exitCode: 127, output: '' });
+  /** Starts that it said no to, or gave no answer to. */
+  readonly refused: CreateRequest[] = [];
+  /** What else happens there between any two calls. */
+  meanwhile: (before: Call, id?: string) => void = () => {};
   /** Holds up the calls of drivers with this key. */
   slow?: { key: string; until: Promise<void> };
   #made = 0;
@@ -49,6 +55,14 @@ export class FakeProvider {
       if (held.machine.state === 'running' && this.now() >= held.endsAt) {
         held.machine = { ...held.machine, state: 'paused', reason: 'time' };
       }
+    }
+  }
+
+  /** Anyone with the customer's account may do this too. */
+  wake(held: Held): void {
+    if (held.machine.state !== 'running') {
+      held.machine = { ...held.machine, state: 'running' };
+      held.runs += 1;
     }
   }
 
@@ -68,6 +82,7 @@ export class FakeProvider {
       request,
       endsAt: request.runUntil.getTime(),
       files: new Map(),
+      runs: 1,
     };
     this.held.set(id, held);
     return held;
@@ -103,7 +118,8 @@ export class FakeDriver implements MachineDriver {
 
   async create(request: CreateRequest): Promise<Machine> {
     checkCreate(request);
-    return this.#call('create', () => {
+    this.#provider.refused.push(request);
+    const made = await this.#call('create', () => {
       const known = [...this.#provider.held.values()].find((it) => it.request.operationId === request.operationId);
       if (known !== undefined) {
         return this.#shown(known);
@@ -114,10 +130,12 @@ export class FakeDriver implements MachineDriver {
       this.#checkRoom();
       return { ...this.#shown(this.#provider.make(request)), isNew: true };
     });
+    this.#provider.refused.splice(this.#provider.refused.indexOf(request), 1);
+    return made;
   }
 
   async get(id: string): Promise<Machine> {
-    return this.#call('get', () => this.#shown(this.#held(id)));
+    return this.#call('get', () => this.#shown(this.#held(id)), id);
   }
 
   async list({ owner, cursor }: { owner: string; cursor?: string }): Promise<MachinePage> {
@@ -135,7 +153,7 @@ export class FakeDriver implements MachineDriver {
   async delete(id: string): Promise<void> {
     return this.#call('delete', () => {
       this.#provider.held.delete(id);
-    });
+    }, id);
   }
 
   async pause(id: string): Promise<Machine> {
@@ -143,7 +161,7 @@ export class FakeDriver implements MachineDriver {
       const held = this.#held(id);
       held.machine = { ...held.machine, state: 'paused' };
       return this.#shown(held);
-    });
+    }, id);
   }
 
   async resume(id: string, until: Date): Promise<Machine> {
@@ -152,10 +170,10 @@ export class FakeDriver implements MachineDriver {
       if (held.machine.state !== 'running') {
         this.#checkRoom();
       }
-      held.machine = { ...held.machine, state: 'running' };
+      this.#provider.wake(held);
       held.endsAt = until.getTime();
       return this.#shown(held);
-    });
+    }, id);
   }
 
   async renew(id: string, until: Date): Promise<Machine> {
@@ -163,7 +181,7 @@ export class FakeDriver implements MachineDriver {
       const held = this.#held(id);
       held.endsAt = until.getTime();
       return this.#shown(held);
-    });
+    }, id);
   }
 
   async run(id: string, command: readonly string[]): Promise<Ran> {
@@ -172,7 +190,7 @@ export class FakeDriver implements MachineDriver {
         throw new DriverError('conflict', 'it does not run');
       }
       return this.#provider.answer(command, id);
-    });
+    }, id);
   }
 
   #checkRoom(): void {
@@ -190,13 +208,14 @@ export class FakeDriver implements MachineDriver {
     return held;
   }
 
-  #shown({ machine, endsAt }: Held): Machine {
+  #shown(held: Held): Machine {
     this.#provider.settle();
-    return { ...machine, endsAt: new Date(endsAt) };
+    return { ...held.machine, endsAt: new Date(held.endsAt), generation: `${held.machine.id}.${held.runs}` };
   }
 
-  async #call<T>(name: Call, work: () => T): Promise<T> {
+  async #call<T>(name: Call, work: () => T, id?: string): Promise<T> {
     this.#provider.calls.push(name);
+    this.#provider.meanwhile(name, id);
     if (this.#provider.slow?.key === this.#key) {
       await this.#provider.slow.until;
     }

@@ -42,7 +42,7 @@ export class World {
   }
 
   /** As after a restart: only Redis remembers. */
-  open(store = this.store): Manager {
+  open(store: RedisStore = this.store): Manager {
     this.manager = new Manager({
       store,
       vault: this.vault,

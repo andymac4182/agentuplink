@@ -17,7 +17,8 @@ const NEXT: Record<State, Partial<Record<Event, State>>> = {
   pausing: { paused: 'paused', stopped: 'paused', delete: 'deleting', gone: 'deleted' },
   paused: { resume: 'resuming', delete: 'deleting', gone: 'deleted' },
   resuming: { resumed: 'running', resume_failed: 'paused', delete: 'deleting', gone: 'deleted' },
-  deleting: { gone: 'deleted' },
+  // It may turn out to hold work that nobody was told about.
+  deleting: { gone: 'deleted', stopped: 'paused' },
   deleted: {},
   failed: { stopped: 'paused', delete: 'deleting', gone: 'deleted' },
 };
@@ -45,6 +46,16 @@ export interface Booking {
   micros: number;
   /** When the stretch began.  Absent until the machine has started. */
   from?: number;
+}
+
+/** A person's word that a machine goes (see `mayGo`). */
+export interface Say {
+  by: string;
+  at: number;
+  /** That work goes with it, or that nobody can tell. */
+  wasTold: boolean;
+  /** Of the paused machine that they were told holds nothing. */
+  generation?: string;
 }
 
 /** Times are milliseconds since 1970. */
@@ -81,6 +92,8 @@ export interface MachineRecord {
   activeAt: number;
   busy: boolean;
   pausedAt?: number;
+  /** The provider's word for the run that this pause ended. */
+  generation?: string;
   /** Files and commits that are nowhere else, as of the pause.  Absent when nobody could tell. */
   unsaved?: number;
   /** The same in words, as the machine put them. */
@@ -91,6 +104,8 @@ export interface MachineRecord {
   spentMicros: number;
   booking?: Booking;
 
+  /** Someone said that it goes.  Nothing else deletes a disk. */
+  said?: Say;
   /** Resume as soon as it has paused. */
   thenResume?: boolean;
   /** The provider has nothing of it any more. */

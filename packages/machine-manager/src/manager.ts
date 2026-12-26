@@ -17,8 +17,9 @@ import {
 } from './driver.ts';
 import { MachinesError } from './errors.ts';
 import {
-  type Event, type MachineRecord, type MachineView, type Reason, type Stored, microsFor, next, view,
+  type Event, type MachineRecord, type MachineView, type Reason, type Say, type Stored, microsFor, next, view,
 } from './machine.ts';
+import { type Verdict, mayGo } from './disposal.ts';
 import type { Vault } from './secrets.ts';
 import { type Findings, LOOK, findingsOf } from './unsaved.ts';
 import { NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
@@ -321,28 +322,58 @@ export class Manager {
   }
 
   async remove(caller: Caller, id: string, asked: Asked = {}): Promise<MachineView> {
-    const stored = await this.#store.machine(caller.tenant, id);
-    // What was true at the last pause says nothing about a machine that runs.
-    const found = stored?.record.state === 'running' && this.#mayTouch(caller, stored.record)
-      && !this.#isBusy(stored.record, this.#now()) && !asked.confirmed?.includes('unsaved_work')
-      ? await this.#look(stored.record, (await this.#account(caller.tenant))?.driver, LOOK_SECONDS_ASKED)
-      : {};
+    const isTold = asked.confirmed?.includes('unsaved_work') === true;
+    const before = await this.#store.machine(caller.tenant, id);
+    const found = before === null || isTold || !this.#mayTouch(caller, before.record) ? {}
+      : await this.#lookNow(before.record);
     return this.#ask(caller, id, asked, ({ record }, now) => {
       if (record.state === 'deleting' || record.state === 'deleted') {
         return null;
       }
       this.#checkBusy(record, now, asked);
-      const mayHoldWork = record.runningSince !== undefined || record.pausedAt !== undefined
-        // It joined, so it ran, though the provider has not said so yet.
-        || record.environmentId !== undefined;
-      const { unsaved, work } = record.state === 'paused' ? record : record.state === 'running' ? found : {} as Findings;
-      if (mayHoldWork && unsaved !== 0 && !asked.confirmed?.includes('unsaved_work')) {
+      const hasStarted = record.runningSince !== undefined || record.pausedAt !== undefined
+        // It joined or has a name there, so it may run, though the provider has not said so yet.
+        || record.environmentId !== undefined || record.providerId !== undefined;
+      // It was another machine that was looked at, if this one has run or paused since.
+      const isSame = before?.record.state === record.state && before.record.pausedAt === record.pausedAt;
+      if (hasStarted && !isTold && !(isSame && found.unsaved === 0)) {
         throw new MachinesError('unsaved_work', 'This machine may hold work that is nowhere else.', {
-          unsaved: unsaved ?? null, work: work ?? [],
+          unsaved: (isSame ? found.unsaved : undefined) ?? null, work: (isSame ? found.work : undefined) ?? [],
         });
       }
-      return { record: this.#to(record, 'delete', { reason: 'asked', dueAt: now }) };
+      const said: Say = {
+        by: caller.user, at: now, wasTold: isTold,
+        ...(record.state === 'paused' && record.generation !== undefined ? { generation: record.generation } : {}),
+      };
+      return { record: this.#to(record, 'delete', { said, reason: 'asked', dueAt: now }) };
     });
+  }
+
+  /** What would be lost with it now, as far as anyone can tell. */
+  async #lookNow(record: MachineRecord): Promise<Findings> {
+    const driver = (await this.#account(record.tenant))?.driver;
+    if (driver === undefined || record.providerId === undefined) {
+      return {};
+    }
+    if (record.state === 'running') {
+      return this.#isBusy(record, this.#now()) ? {} : this.#look(record, driver, LOOK_SECONDS_ASKED);
+    }
+    if (record.state !== 'paused') {
+      return {};
+    }
+    const { unsaved, work } = record;
+    const isProved = unsaved !== 0 || await this.#isPausedSince(record, driver);
+    return isProved ? { ...(unsaved === undefined ? {} : { unsaved }), ...(work === undefined ? {} : { work }) } : {};
+  }
+
+  /** Whether it has not run since the pause that the record speaks of. */
+  async #isPausedSince(record: MachineRecord, driver: MachineDriver): Promise<boolean> {
+    try {
+      const { state, generation } = await driver.get(record.providerId ?? '');
+      return state === 'paused' && generation !== undefined && generation === record.generation;
+    } catch {
+      return false;
+    }
   }
 
   // What the server says
@@ -381,9 +412,6 @@ export class Manager {
     for (const { record } of machines) {
       await this.#change(tenant, record.id, ({ record: found }, now) => {
         const isOnItsWay = found.state === 'resuming' || found.state === 'creating';
-        if (found.state === 'creating' && found.environmentId === undefined) {
-          return { record: this.#to(found, 'delete', { reason: 'person_left', dueAt: now }) };
-        }
         if (account?.can.pause == null || (found.state !== 'running' && !isOnItsWay)) {
           return null;
         }
@@ -498,10 +526,7 @@ export class Manager {
       throw new MachinesError('changed', 'The list has this machine again.');
     }
     try {
-      await account.driver.delete(found.id);
-      if (await this.#exists(account.driver, found.id)) {
-        throw new DriverError('unavailable', 'the machine is still there');
-      }
+      await this.#erase(account.driver, found.id);
     } catch (error) {
       this.#log('provider_error', { tenant: caller.tenant, state: 'unknown', code: driverError(error).code });
       throw new MachinesError('provider_unavailable', 'The provider did not delete it. Try again.');
@@ -646,11 +671,13 @@ export class Manager {
           await this.#doResume(record, account, settings);
           break;
         case 'paused':
-          await this.#tidy(record, account, settings);
+          await this.#remind(record, settings);
           break;
         case 'deleting':
-        case 'failed':
           await this.#doDelete(record, account, settings);
+          break;
+        case 'failed':
+          await this.#recheck(record, account, settings);
           break;
         case 'deleted':
           break;
@@ -673,9 +700,15 @@ export class Manager {
       await this.#save(record, { ...record, reason: 'provider_busy', dueAt: this.#now() + wait });
       return;
     }
-    let made = can.repeatSafeCreate === 'none' && record.tries > 0
+    let made = (can.repeatSafeCreate === 'none' && record.tries > 0) || record.reason === 'person_left'
       ? await this.#find(record, driver)
       : undefined;
+    if (made === undefined && record.reason === 'person_left') {
+      // Nobody is there to use it.
+      const { record: closed, booked } = this.#closed(record, this.#now());
+      await this.#save(record, this.#to(closed, 'start_failed', { tries: 0, dueAt: this.#now() }), booked);
+      return;
+    }
     const until = this.#now() + this.#window;
     made ??= await driver.create({
       operationId: record.operationId,
@@ -695,14 +728,16 @@ export class Manager {
       await this.#keepStopped(record, made, settings);
       return;
     }
+    if (made.state === 'paused' || made.state === 'failed') {
+      const { record: closed, booked } = this.#closed(record, this.#now());
+      await this.#save(record, this.#to(closed, 'start_failed', {
+        providerId: made.id, reason: 'start_failed', tries: 0,
+        detail: made.reason ?? `the machine is ${made.state} right after its start`,
+      }), booked);
+      return;
+    }
     if (made.state !== 'running') {
-      if (made.state !== 'paused' && made.state !== 'failed') {
-        throw new DriverError('unavailable', `the machine is ${made.state}`);
-      }
-      if (made.isNew === true) {
-        await driver.delete(made.id);
-      }
-      throw new DriverError('rejected', made.reason ?? `the machine is ${made.state} right after its start`);
+      throw new DriverError('unavailable', `the machine is ${made.state}`);
     }
     if (made.isNew !== true && driver.renew !== undefined) {
       // Its own time is from when it was first made.
@@ -715,13 +750,19 @@ export class Manager {
    * A machine that ran without the manager knowing.  Someone may have worked
    * on it, so it is kept like any other that nobody could look at.
    */
-  async #keepStopped(record: MachineRecord, made: Machine, settings?: CustomerSettings): Promise<void> {
+  async #keepStopped(
+    record: MachineRecord, made: Machine, settings?: CustomerSettings, found: Findings = {},
+  ): Promise<void> {
     const now = this.#now();
     const from = Math.min(made.createdAt.getTime(), now);
     const used = microsFor(record, Math.min(now, made.endsAt?.getTime() ?? from + this.#window) - from);
-    const kept = without(record, 'detail', 'booking', 'unsaved', 'work') as MachineRecord;
+    const reason = record.said !== undefined ? 'unsaved_work'
+      : record.state === 'failed' ? 'start_failed' : 'time_ran_out';
+    const kept = without(record, 'detail', 'booking', 'unsaved', 'work', 'generation', 'said') as MachineRecord;
     await this.#save(record, this.#to(kept, 'stopped', {
-      providerId: made.id, reason: 'time_ran_out', pausedAt: now, busy: false, tries: 0,
+      ...found,
+      ...(made.generation === undefined ? {} : { generation: made.generation }),
+      providerId: made.id, reason, pausedAt: now, busy: false, tries: 0,
       spentMicros: record.spentMicros + used, dueAt: now + this.#keepFor(settings),
     }), {
       month: record.booking?.month ?? monthOf(now), micros: used - (record.booking?.micros ?? 0),
@@ -735,7 +776,7 @@ export class Manager {
     // The month may be another one than when it was asked for.
     const booking = record.booking ?? { month: monthOf(now), micros: 0 };
     const micros = microsFor(record, until - now);
-    const started = this.#to(without(record, 'detail', 'pausedAt', 'unsaved', 'work') as MachineRecord, event, {
+    const started = this.#to(without(record, 'detail', 'pausedAt', 'unsaved', 'work', 'generation') as MachineRecord, event, {
       providerId: made.id,
       endsAt: until,
       runningSince: now,
@@ -812,6 +853,7 @@ export class Manager {
     const { record: closed, booked } = this.#closed(record, now);
     const done = this.#to(without(closed, 'detail', 'thenResume') as MachineRecord, 'paused', {
       ...found, pausedAt: now, busy: false, tries: 0, dueAt: now + this.#keepFor(settings),
+      ...(paused.generation === undefined ? {} : { generation: paused.generation }),
     });
     const saved = await this.#saveAt(record, done, booked);
     if (record.thenResume === true && saved !== null) {
@@ -845,42 +887,89 @@ export class Manager {
     await this.#runs(record, 'resumed', resumed, until, settings);
   }
 
-  /** A machine paused for too long goes, unless it may hold work. */
-  async #tidy(record: MachineRecord, { driver }: Account, settings?: CustomerSettings): Promise<void> {
-    const now = this.#now();
-    const goesAt = (record.pausedAt ?? now) + this.#keepFor(settings);
-    if (now < goesAt) {
-      await this.#save(record, { ...record, dueAt: goesAt });
-    } else if (record.unsaved === 0 && (await driver.get(record.providerId ?? '')).state === 'paused') {
-      await this.#save(record, this.#to(record, 'delete', { reason: 'expired', dueAt: now }));
-    } else {
-      await this.#save(record, { ...record, reason: 'unsaved_work', dueAt: now + DAY });
+  /** A machine paused for long stays, and its person is asked about it. */
+  async #remind(record: MachineRecord, settings?: CustomerSettings): Promise<void> {
+    const asksAt = (record.pausedAt ?? this.#now()) + this.#keepFor(settings);
+    await this.#save(record, this.#now() < asksAt
+      ? { ...record, dueAt: asksAt }
+      : { ...without(record, 'dueAt') as MachineRecord, reason: record.unsaved === 0 ? 'expired' : 'unsaved_work' });
+  }
+
+  /** What there is of a start that failed.  Whatever ran is kept. */
+  async #recheck(record: MachineRecord, { driver }: Account, settings?: CustomerSettings): Promise<void> {
+    const there = await this.#there(record, driver);
+    if (there?.state === 'running' || there?.state === 'paused') {
+      await this.#keepStopped(record, await this.#halted(driver, there), settings);
+      return;
     }
+    const now = this.#now();
+    await this.#save(record, there === undefined
+      ? { ...record, cleaned: true, dueAt: now + RECORD_KEPT }
+      : { ...record, providerId: there.id, dueAt: now + HOUR }, undefined, false);
   }
 
   /** Not done until the provider says that it has no such machine. */
   async #doDelete(record: MachineRecord, { driver }: Account, settings?: CustomerSettings): Promise<void> {
-    const there = record.state === 'failed' ? await this.#find(record, driver) : undefined;
-    if (there?.state === 'running' || there?.state === 'paused') {
-      // Its start had worked after all, and nobody asked to delete it.
-      await this.#keepStopped(record, there.state === 'running'
-        ? await driver.pause?.(there.id) ?? there
-        : there, settings);
-      return;
-    }
-    const found = record.providerId ?? there?.id ?? (await this.#find(record, driver))?.id;
-    if (found !== undefined) {
-      await driver.delete(found);
-      if (await this.#exists(driver, found)) {
-        throw new DriverError('unavailable', 'the machine is still there');
-      }
-    }
-    const now = this.#now();
-    if (record.state === 'failed') {
-      await this.#save(record, { ...record, cleaned: true, dueAt: now + RECORD_KEPT });
+    const there = await this.#there(record, driver);
+    if (there !== undefined && !(await this.#destroy(record, driver, there, settings))) {
       return;
     }
     await this.#gone(record, record.reason);
+  }
+
+  /** The machine as it is now, asked for once, so that what is decided is about what was seen. */
+  async #there(record: MachineRecord, driver: MachineDriver): Promise<Machine | undefined> {
+    if (record.providerId === undefined) {
+      return this.#find(record, driver);
+    }
+    try {
+      const found = await driver.get(record.providerId);
+      return found.state === 'deleted' ? undefined : found;
+    } catch (error) {
+      if (driverError(error).code === 'not_found') {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  /** Delete it if it may go, and keep it otherwise.  `true` once it is gone. */
+  async #destroy(
+    record: MachineRecord, driver: MachineDriver, there: Machine, settings?: CustomerSettings,
+  ): Promise<boolean> {
+    const { verdict, found } = await this.#judge(record, driver, there);
+    if (verdict === 'delete') {
+      await this.#erase(driver, there.id);
+      return true;
+    }
+    if (verdict === 'wait') {
+      throw new DriverError('unavailable', `the machine is ${there.state}`);
+    }
+    await this.#keepStopped(record, await this.#halted(driver, there), settings, found);
+    return false;
+  }
+
+  async #judge(
+    record: MachineRecord, driver: MachineDriver, there: Machine,
+  ): Promise<{ verdict: Verdict; found: Findings }> {
+    const verdict = mayGo(record.said, there);
+    if (verdict !== 'look') {
+      return { verdict, found: {} };
+    }
+    const found = await this.#look({ ...record, providerId: there.id }, driver, LOOK_SECONDS);
+    return { verdict: mayGo(record.said, there, found.unsaved ?? null), found };
+  }
+
+  async #halted(driver: MachineDriver, there: Machine): Promise<Machine> {
+    return there.state === 'running' ? await driver.pause?.(there.id) ?? there : there;
+  }
+
+  /** The one call that deletes a disk.  Whoever calls it has a person's word (`mayGo`). */
+  async #erase(driver: MachineDriver, id: string): Promise<void> {
+    await driver.delete(id);
+    if (await this.#exists(driver, id)) {
+      throw new DriverError('unavailable', 'the machine is still there');
+    }
   }
 
   async #exists(driver: MachineDriver, id: string): Promise<boolean> {
@@ -984,33 +1073,39 @@ export class Manager {
     const { machines } = await this.#store.machines(tenant, null);
     const known = new Map(machines.map(({ record }) => [record.operationId, record]));
     const strangers = new Set<string>();
+    const seen = new Set((await this.#store.unknown(tenant)).map(({ id }) => id));
     for (const machine of there) {
       const record = known.get(machine.operationId)
         // It may have been asked for since the list was read.
         ?? (await this.#store.machine(tenant, idOf(machine.operationId)))?.record;
       if (record === undefined) {
         strangers.add(machine.id);
-        await this.#stranger(tenant, driver, machine);
-      } else if (record.cleaned === true && record.reason === 'removed_at_provider') {
-        // The provider did not show it for a while.  Nobody asked to delete it.
-        strangers.add(machine.id);
-        await this.#stranger(tenant, driver, machine);
+        await this.#stranger(tenant, driver, machine, seen.has(machine.id));
       } else if (record.cleaned === true && record.state === 'failed') {
-        // The provider made it after all, so its clean-up starts again.
-        await this.#save(record, { ...without(record, 'cleaned') as MachineRecord, dueAt: startedAt });
+        // The provider made it after all.
+        await this.#save(record, { ...without(record, 'cleaned') as MachineRecord, providerId: machine.id, dueAt: startedAt });
       } else if (record.cleaned === true) {
-        await driver.delete(machine.id);
+        const { verdict } = await this.#judge(record, driver, machine);
+        if (verdict === 'delete') {
+          await this.#erase(driver, machine.id);
+        } else {
+          strangers.add(machine.id);
+          await this.#stranger(tenant, driver, machine, seen.has(machine.id));
+        }
       } else if (record.state === 'running' && machine.state === 'paused' && record.updatedAt < startedAt) {
         await this.#stoppedByItself(record);
-      } else if (record.state === 'paused' && machine.state === 'running' && record.updatedAt < startedAt) {
+      } else if (record.state === 'paused' && record.updatedAt < startedAt
+        && (machine.state === 'running'
+          || (machine.generation !== undefined && machine.generation !== record.generation))) {
         // Whatever it did since, its pause did not see.
-        const unknown = without(record, 'unsaved', 'work') as MachineRecord;
-        if (await this.#saveAt(record, unknown) !== null) {
+        const unknown = without(record, 'unsaved', 'work', 'generation') as MachineRecord;
+        const isKnown = record.unsaved === undefined && record.generation === undefined;
+        if ((isKnown || await this.#saveAt(record, unknown) !== null) && machine.state === 'running') {
           await driver.pause?.(machine.id);
         }
       }
     }
-    for (const { id } of await this.#store.unknown(tenant)) {
+    for (const id of seen) {
       if (!strangers.has(id)) {
         await this.#store.forgetUnknown(tenant, id);
       }
@@ -1029,9 +1124,8 @@ export class Manager {
    * A machine with our label that the list does not have.  The list may be an
    * empty or an older one, so only an admin decides that it goes.
    */
-  async #stranger(tenant: string, driver: MachineDriver, machine: Machine): Promise<void> {
-    const known = (await this.#store.unknown(tenant)).some(({ id }) => id === machine.id);
-    if (!known) {
+  async #stranger(tenant: string, driver: MachineDriver, machine: Machine, isKnown: boolean): Promise<void> {
+    if (!isKnown) {
       await this.#store.saveUnknown(tenant, {
         id: machine.id,
         operationId: machine.operationId,
@@ -1127,7 +1221,7 @@ export class Manager {
     const micros = microsFor(record, this.#window);
     return {
       // It may run even if the provider says no, so what its pause found no longer counts.
-      record: this.#to(without(record, 'reason', 'detail', 'unsaved', 'work') as MachineRecord, 'resume', {
+      record: this.#to(without(record, 'reason', 'detail', 'unsaved', 'work', 'generation') as MachineRecord, 'resume', {
         activeAt: now, tries: 0, dueAt: now, booking: { month, micros },
       }),
       limits: this.#limits(limits),
