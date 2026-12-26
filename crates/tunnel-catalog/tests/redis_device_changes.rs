@@ -264,6 +264,12 @@ async fn every_writer_names_the_devices_it_changed_and_no_other_moves_the_number
         hears!(bed, "add_service", catalog.add_service(&service)),
         nothing
     );
+    let quiet = serde_json::json!({"operations":["echo:invoke"],"quiet":true});
+    let replaced = catalog.replace_service_capabilities(&service, &quiet);
+    assert_eq!(
+        hears!(bed, "replace_service_capabilities", replaced),
+        nothing
+    );
     let person = UserRecord {
         user_id: Uuid::new_v4(),
         display_name: "another".into(),

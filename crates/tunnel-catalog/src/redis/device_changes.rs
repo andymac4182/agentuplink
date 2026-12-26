@@ -296,6 +296,7 @@ mod tests {
             ("SCRIPT_ADD_USER_BODY", Kept),
             ("SCRIPT_ADD_DEVICE_BODY", Kept),
             ("SCRIPT_ADD_SERVICE_BODY", Kept),
+            ("SCRIPT_REPLACE_SERVICE_CAPABILITIES_BODY", Kept),
             ("SCRIPT_ADD_ADDRESS_BODY", Kept),
             ("SCRIPT_MOVE_ADDRESS_BODY", Kept),
             ("SCRIPT_BEGIN_REBUILD", Kept),

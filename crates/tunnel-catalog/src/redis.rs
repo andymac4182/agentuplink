@@ -5868,7 +5868,7 @@ if decimal_compare(h(KEYS[7], 'version'), ARGV[3]) ~= 0 then return {'changed'} 
 local version = decimal_increment(ARGV[3])
 if not version then return {'overflow'} end
 redis.call('HSET', KEYS[7], 'capabilities', ARGV[4], 'version', version)
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok', version}
 "#;
 
