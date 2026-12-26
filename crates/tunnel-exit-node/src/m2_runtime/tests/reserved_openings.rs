@@ -1,5 +1,6 @@
 //! Opening offers, independent carrier arrival, cancellation and expiry.
 use super::*;
+use crate::m2_runtime::reserved_openings::HTTP_OPEN_ANCHOR_LIFETIME;
 
 #[path = "cancel_reservations.rs"]
 mod cancel_reservations;
@@ -830,7 +831,9 @@ async fn confirmation_waits_for_a_queued_reserved_open_and_is_applied_once_admit
     assert!(actor.openings.pending_auth.is_empty());
 }
 
-fn sent_offers(control: &mut mpsc::Receiver<ControlWrite>) -> Vec<tunnel_protocol::HttpOpenOffer> {
+fn sent_offers(
+    control: &mut mpsc::Receiver<crate::QueuedMessage>,
+) -> Vec<tunnel_protocol::HttpOpenOffer> {
     drain_control_messages(control)
         .into_iter()
         .filter_map(|message| match message {

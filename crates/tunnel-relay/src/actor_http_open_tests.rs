@@ -389,7 +389,7 @@ async fn a_grant_removed_between_a_renewed_offer_and_its_use_runs_nothing() {
         else {
             panic!("the stream must be admitted locally");
         };
-        fixture.registrations.push(registration);
+        fixture.registrations.push(*registration);
         let ControlMessage::Open(open) = fixture.recv_control().await else {
             panic!("expected OPEN");
         };
@@ -475,7 +475,7 @@ async fn an_offer_that_was_not_asked_for_is_never_used() {
         else {
             panic!("expected ordinary HTTP admission");
         };
-        fixture.registrations.push(registration);
+        fixture.registrations.push(*registration);
         let ControlMessage::Open(open) = fixture.recv_control().await else {
             panic!("expected OPEN");
         };

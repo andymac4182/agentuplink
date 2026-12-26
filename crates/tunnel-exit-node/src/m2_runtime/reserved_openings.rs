@@ -5,7 +5,7 @@
 use super::*;
 
 // Both clocks start at issuance. The owner has a shorter selection window.
-const HTTP_OPEN_ANCHOR_LIFETIME: Duration = tunnel_protocol::http_open::MAX_LIFETIME;
+pub(super) const HTTP_OPEN_ANCHOR_LIFETIME: Duration = tunnel_protocol::http_open::MAX_LIFETIME;
 const HTTP_OPEN_MAX_ANCHORS: usize = tunnel_protocol::http_open::SLOTS as usize;
 
 impl M2Actor {
