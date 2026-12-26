@@ -6,8 +6,11 @@ review of the encryption.
 
 - `storm.mjs [CONNECTIONS] [SEED]`: does one of sixteen things to one TLS record of each connection, 24 at a time.
   Each answer has to be whole and the right one, or an error. The app has to work again afterwards.
+  `STRIP=1` makes the relay drop what the app says with its request.
 - `rude.mjs`: floods, huge messages, odd answers and silence below the encryption.
 - `heal.mjs`: how long a silence at each stage lasts for the app.
+- `crowd.mjs [STRANGERS]`: strangers who come back without end, and an app 170 ms away that links and comes back
+  meanwhile, with its pass and without.
 - `sizes.mjs`: what crosses the network for a chat, with encryption off, on, and with other ways to compress.
 - `speed.mjs`: time to the first byte and for 5 MB each way, plain and sealed, on a pretended road.
 
@@ -42,3 +45,6 @@ A chat of 4,000 small messages (2.9 MB) is 501 KB plain and 639 KB sealed; a lon
 207 KB. T3 Code's own WebSocket compression does that, and nothing is packed twice.
 
 After zstd inside and the shorter opening, 1,200 more connections of `storm.mjs`: no wrong or half answer.
+
+With the pass, 900 connections and 200 with `STRIP=1`: the same. Against 160 strangers, some 7,000 connections a second,
+the app linked and came back 12 times of 12. Without a pass it got in 0 times of 44.

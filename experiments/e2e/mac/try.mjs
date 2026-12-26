@@ -200,6 +200,9 @@ try {
     return said;
   });
   await step("8 a relay that goes silent, then comes back", async () => {
+    // The app waits longer after each failure, and forgets the ones of the case before only after a steady while.
+    await delay(35_000);
+    await linked(30);
     stack.child.kill("SIGSTOP");
     try { await says("that it is gone", /No encrypted connection to [^|]*|did not answer|Reconnecting/, 90); }
     finally { stack.child.kill("SIGCONT"); }

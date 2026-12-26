@@ -9,6 +9,8 @@ const req = createRequire(createRequire(`${T3}/package.json`).resolve("@effect/p
 const { WebSocketServer, WebSocket } = req("ws");
 const TRIALS = Number(process.argv[2] ?? 600), SEED = Number(process.argv[3] ?? Math.floor(Math.random() * 2 ** 31));
 console.log("seed", SEED);
+// A relay that drops what the app says with its request. The machine has room for only a few such strangers at once.
+const STRIP = process.env.STRIP === "1";
 const rng = (s) => () => { s |= 0; s = (s + 0x6d2b79f5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
 // The service: says what it got, in chunks with no length, so that only a proper end says it is whole.
@@ -30,9 +32,9 @@ let plans = new Map(); // by port path header: SNI cannot tell, so one listener 
 const tls = { key: fs.readFileSync(new URL("k.pem", import.meta.url)), cert: fs.readFileSync(new URL("c.pem", import.meta.url)) };
 let machinePort;
 function relay(plan) {
-  const server = https.createServer(tls); const wss = new WebSocketServer({ server, perMessageDeflate: false }); const open = new Set();
-  wss.on("connection", (app) => {
-    open.add(app); const m = new WebSocket(`ws://127.0.0.1:${machinePort}/agentuplink/sealed/0`, { perMessageDeflate: false }); open.add(m);
+  const server = https.createServer(tls); const wss = new WebSocketServer({ server, perMessageDeflate: false }); if (!STRIP) wss.on("headers", (said) => said.push("x-sealed-hello: read")); const open = new Set();
+  wss.on("connection", (app, asked) => {
+    open.add(app); const m = new WebSocket(`ws://127.0.0.1:${machinePort}/agentuplink/sealed/0`, { perMessageDeflate: false, headers: STRIP ? {} : { "x-sealed-hello": asked.headers["x-sealed-hello"], "x-sealed-pass": asked.headers["x-sealed-pass"] } }); open.add(m);
     const early = []; const seen = [[], []]; plan.lane = (plan.lane ?? -1) + 1; const mine = plan.lane === plan.hit;
     const way = (dir, from, to) => {
       let buf = Buffer.alloc(0), count = 0, held = null, dead = false, queue = Promise.resolve(); const R = rng(plan.seed + dir);
@@ -127,6 +129,6 @@ async function trial(seed, app) {
 const apps = []; for (let i = 0; i < 6; i++) { const { key, secret } = await link(); const appKey = generateAppKey(); const road = await relay({ seed: 1, act: "none", R: rng(1) }); const g = await openSealedGateway({ machine: { hostname: `localhost:${road.port}`, key }, appKey, invite: { secret, name: "t" } }); await g.open(); g.close(); road.close(); apps.push({ key, appKey }); }
 await trial(1, { ...apps[0], keep: true });
 const began = Date.now(); let next = 0;
-await Promise.all(Array.from({ length: 24 }, async (_, w) => { while (next < TRIALS) { const s = SEED + next++; try { await trial(s, apps[w % 6]); } catch (e) { bad.push(`seed ${s}: ${e.stack}`); } } }));
+await Promise.all(Array.from({ length: STRIP ? 6 : 24 }, async (_, w) => { while (next < TRIALS) { const s = SEED + next++; try { await trial(s, apps[w % 6]); } catch (e) { bad.push(`seed ${s}: ${e.stack}`); } } }));
 console.log(JSON.stringify(count)); console.log(`${TRIALS} in ${(Date.now() - began) / 1000}s, ${bad.length} bad`); console.log(bad.slice(0, 25).join("\n"));
 machine.kill(); process.exit(bad.length ? 1 : 0);
