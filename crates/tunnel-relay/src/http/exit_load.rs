@@ -26,7 +26,7 @@ use super::OwnerScope;
 
 /// Fewer unanswered calls than this are no reason to leave this relay, unless
 /// they fill half of what its exit may run.
-const DEEP: u32 = 4;
+const DEEP: u32 = 3;
 /// How long news of an exit elsewhere counts, and the least silence with
 /// calls unanswered that makes an exit look dead. An owner's lease is always
 /// longer, and an exit whose lease has ended is no member of the choice.
@@ -82,6 +82,9 @@ pub(crate) struct ExitLoad {
     silent_from: AtomicU64,
     /// Microseconds to the first byte lately, and 0 before the first one.
     first_byte: AtomicU32,
+    /// The quickest of them lately, which is what a call takes that waits for
+    /// no other.
+    quickest: AtomicU32,
     /// The share of calls that failed lately, of [`WHOLE`].
     failing: AtomicU32,
     /// The calls of others there, as the owner said, and when.
@@ -109,6 +112,7 @@ struct View {
     /// Microseconds to the first byte, or the present silence if longer.
     /// `None` when nothing recent is known.
     first_byte: Option<u64>,
+    quickest: u64,
     /// It runs as many calls as it may.
     full: bool,
     standing: Standing,
@@ -137,6 +141,7 @@ impl ExitLoad {
             unanswered: AtomicU32::new(0),
             silent_from: AtomicU64::new(0),
             first_byte: AtomicU32::new(0),
+            quickest: AtomicU32::new(0),
             failing: AtomicU32::new(0),
             others: AtomicU32::new(0),
             others_open: AtomicU32::new(0),
@@ -184,6 +189,7 @@ impl ExitLoad {
     fn belongs_to(&self, epoch: u64) {
         if self.epoch.swap(epoch, Relaxed) != epoch {
             self.first_byte.store(0, Relaxed);
+            self.quickest.store(0, Relaxed);
             self.failing.store(0, Relaxed);
             self.told_at.store(0, Relaxed);
             self.told_began.store(0, Relaxed);
@@ -241,6 +247,7 @@ impl ExitLoad {
             unanswered: own.saturating_add(of_others(&self.others)),
             open,
             first_byte,
+            quickest: u64::from(self.quickest.load(Relaxed)),
             full: open >= places,
             standing,
         }
@@ -310,6 +317,14 @@ impl CallWatch {
                     // Up quickly and down slowly.
                     old if took > old => old + (took - old) / 4,
                     old => old - (old - took) / 10,
+                })
+            });
+            let usual = self.exit.first_byte.load(Relaxed);
+            let _ = self.exit.quickest.try_update(Relaxed, Relaxed, |old| {
+                Some(match old {
+                    0 => took,
+                    // It rises slowly, so that a service may become slower.
+                    old => took.min(old + usual.saturating_sub(old).div_ceil(100)),
                 })
             });
         }
@@ -500,19 +515,26 @@ impl Loads {
     }
 }
 
-/// Whether a call should leave this relay's exit for the other one: this one
-/// must have no place left, or be deeper in work and slower or near its limit.
+/// Whether a call should leave this relay's exit for the other one. This one
+/// must have no place left, or be deeper in work and show it: calls take
+/// longer than they need there, or longer than at the other, or fill half of
+/// its places. A queue here must still cost more than the other exit does
+/// when nothing waits there.
 fn overloaded(here: &View, there: &View, places: u32) -> bool {
     if here.full || there.full {
         return !there.full;
     }
     let deep = DEEP.min(places / 2).max(1);
-    let deeper = here.unanswered >= deep && here.unanswered > 2 * there.unanswered + 1;
-    let slower = match (here.first_byte, there.first_byte) {
-        (Some(here), Some(there)) => here > there,
-        _ => true,
+    let twice = |of: &View| of.unanswered.saturating_mul(2);
+    let deeper = here.unanswered >= deep && twice(here) > twice(there) + there.unanswered + 2;
+    if !deeper {
+        return false;
+    }
+    let (Some(takes), Some(other)) = (here.first_byte, there.first_byte) else {
+        return true;
     };
-    deeper && (slower || here.open >= places / 2)
+    let shows = 2 * takes > 3 * here.quickest || takes > other;
+    here.open >= places / 2 || (shows && there.quickest < takes)
 }
 
 /// The call finds out about an exit, see [`Loads::order`].

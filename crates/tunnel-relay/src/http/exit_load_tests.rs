@@ -66,8 +66,8 @@ impl Relay {
         let mut told = call.tell();
         told.unanswered += others;
         told.open += others;
+        // Its caller leaves at once, which says nothing of the exit's speed.
         call.hear(told);
-        call.answered(false);
     }
 }
 
@@ -78,7 +78,7 @@ async fn a_call_stays_here_until_the_exit_is_deep_in_work_and_the_other_is_not()
     relay.answered(HERE, 20 * MS, false).await;
     relay.answered(THERE, 5 * MS, false).await;
     let mut held = Vec::new();
-    for unanswered in 0..4 {
+    for unanswered in 0..3 {
         relay.told(THERE, 0);
         assert_eq!(relay.first(), HERE, "{unanswered} unanswered");
         held.push(relay.to(HERE));
@@ -109,7 +109,38 @@ async fn a_call_does_not_leave_for_an_exit_that_takes_longer_all_the_same() {
     assert_eq!(relay.first(), THERE);
 }
 
-/// With few places the depth of four never comes, and long answered calls
+/// The service here takes as long as it always does, however many calls it
+/// works on. There is no queue to leave.
+#[tokio::test(start_paused = true)]
+async fn many_calls_that_do_not_wait_for_each_other_are_no_overload() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    relay.answered(HERE, 20 * MS, false).await;
+    relay.answered(THERE, 22 * MS, false).await;
+    let mut running = std::collections::VecDeque::new();
+    for now in 0..500 {
+        relay.told(THERE, 0);
+        let (exit, call) = relay.call();
+        assert_eq!(exit, HERE, "call {now}");
+        running.push_back(call);
+        if running.len() == 20 {
+            running.pop_front().unwrap().answered(false);
+        }
+        advance(MS).await;
+    }
+    // Now each takes half as long again, and one more leaves for it.
+    for _ in 0..40 {
+        let call = running.pop_front().unwrap();
+        advance(MS).await;
+        call.answered(false);
+        running.push_back(relay.to(HERE));
+        advance(MS).await;
+    }
+    relay.told(THERE, 0);
+    assert_eq!(relay.first(), THERE);
+}
+
+/// With few places the depth of three never comes, and long answered calls
 /// leave none unanswered.
 #[tokio::test(start_paused = true)]
 async fn a_full_exit_never_keeps_a_call_here() {
