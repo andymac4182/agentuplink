@@ -89,7 +89,7 @@ fn exchange(credit: usize) -> (Exchange, crate::FrameReceiver) {
 }
 
 fn encoder(declared: Option<u64>) -> Option<Encoder> {
-    Encoder::for_body(true, &HeaderMap::new(), declared)
+    Encoder::for_body(true, false, &HeaderMap::new(), declared)
 }
 
 /// Pump source chunks and return every DATA write, END excluded.
@@ -362,7 +362,7 @@ fn only_some_bodies_are_tried() {
     let tried = |name: http::HeaderName, value: &'static str| {
         let mut headers = HeaderMap::new();
         headers.insert(name, HeaderValue::from_static(value));
-        Encoder::for_body(true, &headers, None).is_some()
+        Encoder::for_body(true, false, &headers, None).is_some()
     };
     for (value, expected) in [
         ("application/json", true),
@@ -391,10 +391,13 @@ fn only_some_bodies_are_tried() {
     }
     assert!(tried(header::CONTENT_ENCODING, "Identity"));
     assert!(!tried(header::CONTENT_ENCODING, "gzip"));
+    assert!(!tried(header::SET_COOKIE, "a=1"));
+    assert!(!tried(header::CACHE_CONTROL, "private, no-store"));
     let none = HeaderMap::new();
-    assert!(Encoder::for_body(false, &none, None).is_none());
-    assert!(Encoder::for_body(true, &none, Some(511)).is_none());
-    assert!(Encoder::for_body(true, &none, Some(512)).is_some());
+    assert!(Encoder::for_body(false, false, &none, None).is_none());
+    assert!(Encoder::for_body(true, false, &none, Some(511)).is_none());
+    assert!(Encoder::for_body(true, false, &none, Some(512)).is_some());
+    assert!(Encoder::for_body(true, true, &none, None).is_none());
 }
 
 #[tokio::test]

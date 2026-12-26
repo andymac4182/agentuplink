@@ -686,7 +686,7 @@ test('compression counters are read as differences with every label', async () =
     response.end(SERIES + ['raw_bytes', 'wire_bytes', 'records'].map((name, i) =>
       family(name, 'direction', ['compress', 'expand'], n * (i + 1))).join('') +
       family('misses', 'reason', ['little_saving', 'over_ratio', 'compressor_failed', 'unexpected_frame'], 4 * n) +
-      family('untried', 'reason', ['short_body', 'compressed_type', 'short_chunk'], 5 * n) +
+      family('untried', 'reason', ['short_body', 'compressed_type', 'short_chunk', 'private'], 5 * n) +
       family('failures', 'reason', ['corrupt', 'local', 'header', 'not_negotiated'], 0) +
       family('streams', 'outcome', ['selected', 'not_allowed', 'session_off', 'near_exit'], 6 * n));
   });

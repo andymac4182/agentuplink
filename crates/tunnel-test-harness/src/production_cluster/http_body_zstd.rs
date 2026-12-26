@@ -1,4 +1,4 @@
-//! Compressed HTTP bodies (`http-body-zstd-v1`) from a consumer to an HTTP
+//! Compressed HTTP bodies (`http-body-zstd-v2`) from a consumer to an HTTP
 //! origin and back: real relays over Redis and HTTP/3, the real exit with its
 //! configured HTTP proxy, and a real origin server.
 //!

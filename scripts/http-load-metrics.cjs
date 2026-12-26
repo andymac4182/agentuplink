@@ -40,7 +40,7 @@ const HTTP_COUNTERS = new Map([
   ['tunnel_relay_http_body_zstd_misses_total',
     {path:'bodyZstdMisses', label:'reason', keys:['little_saving', 'over_ratio', 'compressor_failed', 'unexpected_frame']}],
   ['tunnel_relay_http_body_zstd_untried_total',
-    {path:'bodyZstdUntried', label:'reason', keys:['short_body', 'compressed_type', 'short_chunk']}],
+    {path:'bodyZstdUntried', label:'reason', keys:['short_body', 'compressed_type', 'short_chunk', 'private']}],
   ['tunnel_relay_http_body_zstd_failures_total',
     {path:'bodyZstdFailures', label:'reason', keys:['corrupt', 'local', 'header', 'not_negotiated']}],
   ['tunnel_relay_http_body_zstd_streams_total',

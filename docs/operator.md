@@ -2166,7 +2166,7 @@ peer-fault series count only what the relay's diagnostics already record.
 | --- | --- |
 | `raw_bytes_total{direction}`, `wire_bytes_total{direction}`, `records_total{direction}` | Compressed records, before and after compression. In a relay, `compress` is requests and `expand` is responses |
 | `misses_total{reason}` | Pieces tried and sent plain. `little_saving`: saved less than a sixteenth. `over_ratio`: shrank beyond the 32:1 limit, as very repetitive content does. `compressor_failed`: zstd failed here, usually for lack of memory. `unexpected_frame`: zstd wrote a form that the receiver would refuse |
-| `untried_total{reason}` | Sent plain without trying. `short_body`: the body declares under 512 bytes. `compressed_type`: an image, archive or other compressed format. `short_chunk`: the source gave under 512 bytes at once, as a stream of chat tokens does |
+| `untried_total{reason}` | Sent plain without trying. `short_body`: the body declares under 512 bytes. `compressed_type`: an image, archive or other compressed format. `short_chunk`: the source gave under 512 bytes at once, as a stream of chat tokens does. `private`: a sign-in, token or key call, or an answer with `Set-Cookie` or `no-store` |
 | `failures_total{reason}` | Received records that ended their call. `corrupt`: bad content. `header`: a size or ratio limit was broken. `not_negotiated`: the stream had not agreed to compressed records. `local`: this process could not make a decompressor, usually for lack of memory |
 | `sessions_total{outcome}` | New exit sessions: `selected`, `relay_off`, `no_rotation`, `not_offered`, `offered_twice` |
 | `streams_total{outcome}` | HTTP streams this relay opened as owner: `selected`, `not_allowed`, `session_off`, `near_exit` |

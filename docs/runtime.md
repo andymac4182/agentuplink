@@ -326,7 +326,7 @@ They carry identifiers, counters, durations and the cause's code and bounded mes
 
 **Filler on rotation candidates (M6-C824).** Every `connect-status` event carries `candidate_warm`: `ramps_started`, `ramps_finished`, `ramps_slow` (finished early because rounds became slow), `largest_round` (bytes) and the filler `bytes_sent` and `bytes_received` in this session. A change in it alone does not print an event. The supervisor's `status` answer carries the same object as `session.candidate_warm`. Both are additive within schema version 1. See `ROTATE_WARM` in [protocol.md](protocol.md#control-messages).
 
-**Compressed HTTP bodies (M6-C867).** The exit offers `http-body-zstd-v1` unless `limits.http_body_zstd = false`. The offer alone compresses nothing: the relay must select the feature, and then mark each stream of a service that allows it. After a zstd security advisory, set the limit to false and restart the exit; its decompressor is then never used.
+**Compressed HTTP bodies (M6-C867).** The exit offers `http-body-zstd-v2` unless `limits.http_body_zstd = false`. The offer alone compresses nothing: the relay must select the feature, and then mark each stream of a service that allows it. After a zstd security advisory, set the limit to false and restart the exit; its decompressor is then never used.
 
 Every `connect-status` event carries `http_body_zstd`, and the supervisor's `status` answer carries the same object as `session.http_body_zstd`. Both are additive within schema version 1.
 
@@ -339,7 +339,7 @@ Every `connect-status` event carries `http_body_zstd`, and the supervisor's `sta
 | `expanded_records`, `expanded_raw_bytes`, `expanded_wire_bytes` | process | request records, before and after expansion |
 | `compressed_records`, `compressed_raw_bytes`, `compressed_wire_bytes` | process | response records, before and after compression |
 | `misses_little_saving`, `misses_over_ratio`, `misses_compressor_failed`, `misses_unexpected_frame` | process | pieces tried and sent plain: they saved less than a sixteenth, they shrank beyond the 32:1 limit, zstd failed (usually for lack of memory), or it wrote a form the relay would refuse |
-| `untried_short_bodies`, `untried_compressed_types`, `untried_short_chunks` | process | sent plain without trying: bodies that declare under 512 bytes, bodies in a compressed format, and chunks under 512 bytes |
+| `untried_short_bodies`, `untried_compressed_types`, `untried_short_chunks`, `untried_private_bodies` | process | sent plain without trying: bodies that declare under 512 bytes, bodies in a compressed format, chunks under 512 bytes, and bodies that may hold a password, a session or a token |
 | `corrupt_records`, `bad_headers`, `not_negotiated_records`, `local_failures` | process | received records with bad content, with a header that breaks a size or ratio limit, on a stream that had not agreed to them, or that the exit had no memory to expand; each ends its call |
 
 The first wrong marker, refused record or `misses_compressor_failed` of each kind prints one event; later ones do not. Each refused record also prints an `http-body-zstd-refused` line on stderr with its session, stream and service, at most 5 per session in 10 seconds. A process that also hosts a relay reports both together in the process fields.

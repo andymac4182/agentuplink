@@ -276,7 +276,7 @@ impl Outcomes {
                 epoch = key.epoch,
                 outcome = outcome.label(),
                 phase = "http_body_zstd_session",
-                "the exit named http-body-zstd-v1 more than once in HELLO, so its HTTP bodies stay uncompressed; update the exit",
+                "the exit named http-body-zstd-v2 more than once in HELLO, so its HTTP bodies stay uncompressed; update the exit",
             );
             return;
         }
@@ -350,7 +350,8 @@ mod tests {
     fn a_session_needs_the_relay_switch_ordered_streams_and_one_offer() {
         let one = vec![HTTP_BODY_ZSTD_FEATURE.to_owned()];
         let two = [one.clone(), one.clone()].concat();
-        let other = vec!["http-body-zstd-v2".to_owned()];
+        // An exit from before it knew which bodies must stay plain.
+        let other = vec!["http-body-zstd-v1".to_owned()];
         for (rotation, enabled, features, expected) in [
             (true, true, &one, SessionOutcome::Selected),
             (true, false, &one, SessionOutcome::RelayOff),
