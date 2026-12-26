@@ -2032,15 +2032,16 @@ async fn ticket_bound_to_other_identity_or_connection_is_rejected_without_burnin
     assert!(!fixture.actor.tickets.contains_key(&ticket));
 }
 
-#[tokio::test]
-async fn stale_generation_initial_ticket_is_rejected_before_data_ready() {
+/// An admitted session that has no data socket yet, and its exit.
+async fn session_waiting_for_its_first_data_socket()
+-> (RelayActor, ControlRegistration, DeviceIdentity) {
     let (fixture, device_id, tenant_id, _tenant_b, spki, _other_spki) = shared_device_fixture();
     let catalog = Arc::new(MemoryCatalog::new());
     catalog
         .seed_fixture(&fixture)
         .await
         .expect("seed shared-device fixture");
-    let session_id = "ec041-stale-initial-session".to_owned();
+    let session_id = "first-data-socket-session".to_owned();
     let claim = catalog
         .claim_owner(&OwnerClaimRequest {
             deployment_incarnation: "test-incarnation".to_owned(),
@@ -2064,11 +2065,55 @@ async fn stale_generation_initial_ticket_is_rejected_before_data_ready() {
         .await
         .expect("resolve device")
         .expect("device identity");
-    let (mut actor, mut control) = admitted_control_actor(device.clone(), key.clone());
+    let (mut actor, control) = admitted_control_actor(device.clone(), key.clone());
     let shared: SharedCatalog = catalog.clone();
     actor.catalog = shared;
     let owner = actor.sessions[&key.scope()].owner.clone();
     assert_eq!(owner, claim.token);
+    (actor, control, device)
+}
+
+/// Keep a first ticket for `connection_id` of generation 1.
+fn first_ticket(
+    actor: &mut RelayActor,
+    key: &SessionKey,
+    spki: &str,
+    connection_id: &str,
+) -> String {
+    let now = Utc::now();
+    let ticket = "a-first-ticket".to_owned();
+    actor.tickets.insert(
+        ticket.clone(),
+        Ticket {
+            value: ticket.clone(),
+            tenant_id: key.tenant_id,
+            device_id: key.device_id,
+            spki: spki.to_owned(),
+            session_id: key.session_id.clone(),
+            epoch: key.epoch,
+            generation: 1,
+            welcome_message_id: "a-welcome".to_owned(),
+            connection_id: connection_id.to_owned(),
+            issued_at_wall: now,
+            expires_at_wall: now + Duration::seconds(10),
+            expires_at: Instant::now() + wire::TICKET_TTL,
+            phase: super::TicketPhase::Issued,
+            owner: actor.sessions[&key.scope()].owner.clone(),
+            kind: super::TicketKind::Initial,
+            catalog_purpose: String::new(),
+            binding_digest: String::new(),
+            locator_digest: String::new(),
+            authority: super::TicketAuthority::Relay,
+        },
+    );
+    ticket
+}
+
+#[tokio::test]
+async fn stale_generation_initial_ticket_is_rejected_before_data_ready() {
+    let (mut actor, mut control, device) = session_waiting_for_its_first_data_socket().await;
+    let key = control.key.clone();
+    let spki = device.spki_fingerprint.clone();
     // A committed rotation moved the session to generation 2 while a stale
     // initial-generation ticket is still retained; no carrier is active.
     {
@@ -2078,32 +2123,7 @@ async fn stale_generation_initial_ticket_is_rejected_before_data_ready() {
         session.connection_id = "committed-connection".to_owned();
         assert!(session.data_tx().is_none());
     }
-    let now = Utc::now();
-    let stale_ticket = "stale-initial-ticket".to_owned();
-    actor.tickets.insert(
-        stale_ticket.clone(),
-        Ticket {
-            value: stale_ticket.clone(),
-            tenant_id,
-            device_id,
-            spki: spki.clone(),
-            session_id: key.session_id.clone(),
-            epoch: key.epoch,
-            generation: 1,
-            welcome_message_id: "stale-welcome".to_owned(),
-            connection_id: "initial-connection".to_owned(),
-            issued_at_wall: now,
-            expires_at_wall: now + Duration::seconds(10),
-            expires_at: Instant::now() + wire::TICKET_TTL,
-            phase: super::TicketPhase::Issued,
-            owner: owner.clone(),
-            kind: super::TicketKind::Initial,
-            catalog_purpose: String::new(),
-            binding_digest: String::new(),
-            locator_digest: String::new(),
-            authority: super::TicketAuthority::Relay,
-        },
-    );
+    let stale_ticket = first_ticket(&mut actor, &key, &spki, "initial-connection");
 
     let (response, receiver) = oneshot::channel();
     actor.begin_attach_forwarded_data(device, spki, stale_ticket.clone(), response);
@@ -2129,4 +2149,52 @@ async fn stale_generation_initial_ticket_is_rejected_before_data_ready() {
     assert!(session.active_carrier.is_none());
     assert_eq!(session.generation, 2);
     assert_eq!(session.connection_id, "committed-connection");
+}
+
+/// A relay that cannot read an exit's data ticket, or its owner, says so at
+/// once: it ends the session. The exit waits on the control socket, and without
+/// this it stood there for ten seconds (task row M6-C939).
+#[tokio::test]
+async fn a_refused_first_data_socket_ends_its_session_at_once() {
+    let (mut actor, control, device) = session_waiting_for_its_first_data_socket().await;
+    let key = control.key.clone();
+    let spki = device.spki_fingerprint.clone();
+    let ticket = first_ticket(&mut actor, &key, &spki, "test-data");
+
+    // Someone else with that ticket ends nothing.
+    let mut other = device.clone();
+    other.spki_fingerprint = "someone-else".to_owned();
+    let (response, receiver) = oneshot::channel();
+    actor
+        .handle(Command::AttachForwardedData {
+            device: other,
+            spki: "someone-else".to_owned(),
+            ticket: ticket.clone(),
+            response,
+        })
+        .await;
+    assert!(receiver.await.expect("an answer").is_err());
+    assert!(actor.sessions.contains_key(&key.scope()));
+
+    let held = actor.tickets[&ticket].clone();
+    let failed = |ticket: Ticket, response| Command::AttachResolved {
+        spki: spki.clone(),
+        ticket,
+        path: super::DataPath::Forwarded,
+        response,
+        result: Box::new(Err("the catalog did not answer".to_owned())),
+    };
+
+    // Nor does a ticket of another connection than the session's own.
+    let mut earlier = held.clone();
+    earlier.connection_id = "an-earlier-connection".to_owned();
+    let (response, receiver) = oneshot::channel();
+    actor.handle(failed(earlier, response)).await;
+    assert!(receiver.await.expect("an answer").is_err());
+    assert!(actor.sessions.contains_key(&key.scope()));
+
+    let (response, receiver) = oneshot::channel();
+    actor.handle(failed(held, response)).await;
+    assert!(receiver.await.expect("an answer").is_err());
+    assert!(!actor.sessions.contains_key(&key.scope()));
 }
