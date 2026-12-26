@@ -270,9 +270,9 @@ fn way_back(exits: &[Arc<Exit>], stopped: u64) -> serde_json::Value {
 /// Answered, failed and the median, every five seconds after the stop.
 fn course(samples: &[Sample], from: u64, to: u64) -> Vec<serde_json::Value> {
     (from..to)
-        .step_by(5_000)
+        .step_by(1_000)
         .map(|at| {
-            let span = summary(samples, at, (at + 5_000).min(to), None);
+            let span = summary(samples, at, (at + 1_000).min(to), None);
             let count = |name: &str| span[name].as_u64().unwrap_or(0);
             let answered = count("answered");
             json!([
@@ -631,7 +631,7 @@ pub async fn run() -> Outcome {
         "after_in_the_first_group": summary(&samples, stopped, ended, Some(0)),
         "after_in_the_others": summary(&samples, stopped, ended, Some(1)),
         "last_10_seconds": summary(&samples, ended.saturating_sub(10_000), ended, None),
-        "every_5_seconds_answered_failed_p50": course(&samples, stopped, ended),
+        "every_second_answered_failed_p50": course(&samples, stopped, ended),
         "most_waiting_at_once": waiting.most.load(Relaxed),
         "stop": options.stop, "process_ended_after_ms": stop_ms,
         "exits_up_at_the_least": least, "exits_up_at_the_end": online,

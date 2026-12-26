@@ -1546,6 +1546,43 @@ impl PeerRuntime {
         }
     }
 
+    /// Whether the last pass left a required route without an answer, where
+    /// unreachable peers are tolerated.
+    pub(crate) fn misses_a_route(&self) -> bool {
+        self.readiness.as_ref().is_some_and(|readiness| {
+            let routes = readiness.snapshot();
+            readiness.tolerates_unreachable() && routes.reachable_routes < routes.required_routes
+        })
+    }
+
+    /// Whether one of `targets` that the last pass did not reach answers now.
+    pub(crate) async fn unreachable_route_answers(&self, targets: Vec<PeerRouteTarget>) -> bool {
+        let Some(readiness) = &self.readiness else {
+            return false;
+        };
+        let missing = targets.into_iter().filter(|target| {
+            readiness
+                .route_readiness(target.node_id())
+                .is_none_or(|route| {
+                    !matches!(
+                        route.state,
+                        PeerProbeState::Reachable | PeerProbeState::CapacityExhausted
+                    )
+                })
+        });
+        let expires_at = TokioInstant::now() + Duration::from_secs(1);
+        let answers = stream::iter(missing.map(|target| async move {
+            self.probe_route_until(&target, expires_at, &mut false)
+                .await
+                .is_ok()
+        }))
+        .buffer_unordered(MAX_CONCURRENT_PEER_PROBES)
+        .any(|answers| async move { answers });
+        tokio::time::timeout_at(expires_at, answers)
+            .await
+            .unwrap_or(false)
+    }
+
     /// Replace the required route set from current verified membership and
     /// probe it with bounded authenticated mTLS connections.  A failure is
     /// retained in readiness even when this method returns the first typed
