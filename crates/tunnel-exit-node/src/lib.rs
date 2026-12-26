@@ -3097,7 +3097,7 @@ mod tests {
         );
         #[cfg(target_os = "linux")]
         {
-            // And with a limit on what waits unsent in the kernel (M6-C931).
+            // And with a limit on what waits unsent in the kernel (M6-C948).
             limit_unsent(&socket);
             let MaybeTlsStream::Plain(tcp) = device_stream(&socket) else {
                 panic!("a plain test socket");
