@@ -4466,6 +4466,7 @@ dependencies = [
  "rustls-webpki",
  "sha2",
  "thiserror 2.0.21",
+ "tokio",
  "x509-parser",
 ]
 

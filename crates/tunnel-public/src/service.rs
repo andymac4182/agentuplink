@@ -32,7 +32,7 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
-use tunnel_identity::OnKeyProven;
+use tunnel_identity::{OnKeyProven, rush::HANDSHAKES};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -56,6 +56,8 @@ use crate::{
 /// The sockets of connectors that have are bounded by their own share.
 pub(crate) const MAX_CONNECTIONS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// For a handshake to start, after a place was found for its connection.
+const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(3);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests still running when the relay stops get this long.
 const DRAIN: Duration = Duration::from_secs(5);
@@ -449,6 +451,14 @@ async fn accept(
     }
 }
 
+/// Whether there is time for one more handshake, or will be soon.
+async fn may_start() -> bool {
+    let came = tokio::time::Instant::now();
+    // How long this takes shows how far behind the relay is.
+    tokio::task::yield_now().await;
+    HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await
+}
+
 /// A connection to the listener that is for CONNECT alone.
 async fn to_connect(
     socket: TcpStream,
@@ -458,6 +468,9 @@ async fn to_connect(
     places: Arc<Places>,
     stop: CancellationToken,
 ) {
+    if !may_start().await {
+        return;
+    }
     let handshake = TlsAcceptor::from(tls).accept(socket);
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
@@ -501,6 +514,9 @@ async fn connection(
     let Some(tls) = tls else {
         return http(socket, peer, None, front, places, stop).await;
     };
+    if !may_start().await {
+        return;
+    }
     let handshake = TlsAcceptor::from(tls).accept(socket);
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;

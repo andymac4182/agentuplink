@@ -1,0 +1,184 @@
+//! When a relay may start one more TLS handshake (M6-C924).
+//!
+//! Each takes a millisecond or more of the processor, and whoever dials gives
+//! up after a few seconds.  Started all at once, thousands of handshakes share
+//! the processor, every one of them takes longer than that, and the relay is
+//! busy with work that nobody waits for any more.
+//!
+//! So each asks for a time to start.  While tasks run when they are due the
+//! times come closer together, and while they run late they move apart.  Only
+//! the relay's own delay counts: a distant device is slow without the relay
+//! being busy, and a stranger that never answers takes no time from anyone.
+
+use std::{
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
+use tokio::time::Instant;
+
+/// So many start at any moment without a wait.
+const AT_ONCE: u64 = 64;
+/// The time between two handshakes: at first, at least and at most.
+const FIRST: u64 = 1_000_000;
+const SHORTEST: u64 = 50_000;
+const LONGEST: u64 = 3_000_000;
+/// A task that runs this much after it was due shows that the relay is behind.
+const LATE: Duration = Duration::from_millis(100);
+/// Between two changes, so that a thousand late tasks count as one.
+const CHANGE: u64 = 50_000_000;
+
+/// The handshakes of this process, whichever listener they come through.
+pub static HANDSHAKES: LazyLock<Rush> = LazyLock::new(Rush::new);
+
+/// The times that the handshakes of a process start at.
+#[derive(Debug)]
+pub struct Rush {
+    since: Instant,
+    /// All in nanoseconds, the times counted from `since`.
+    next: AtomicU64,
+    between: AtomicU64,
+    changed: AtomicU64,
+}
+
+impl Rush {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            next: AtomicU64::new(0),
+            between: AtomicU64::new(FIRST),
+            changed: AtomicU64::new(0),
+        }
+    }
+
+    fn time(&self, at: Instant) -> u64 {
+        let since = at.saturating_duration_since(self.since).as_nanos();
+        // So that the first few find times that were not used.
+        u64::try_from(since)
+            .unwrap_or(u64::MAX)
+            .saturating_add(AT_ONCE * LONGEST)
+    }
+
+    /// Wait for the time to start a handshake that came at `came`.  `false`,
+    /// mostly at once, when that is more than `patience` away: the caller is
+    /// better off asking again than waiting for an answer that comes too late.
+    pub async fn may_start(&self, came: Instant, patience: Duration) -> bool {
+        let mut due = came;
+        loop {
+            let now = Instant::now();
+            let late = now.saturating_duration_since(due) >= LATE;
+            let Some(wait) = self.reserve(now, came + patience, late) else {
+                return false;
+            };
+            if wait.is_zero() && !late {
+                return true;
+            }
+            due = now + wait;
+            tokio::time::sleep_until(due).await;
+            if due.elapsed() < LATE {
+                self.change(Instant::now(), false);
+                return true;
+            }
+        }
+    }
+
+    /// How long until the next free time, which is taken, if it is not after
+    /// `last`.
+    fn reserve(&self, now: Instant, last: Instant, late: bool) -> Option<Duration> {
+        if late {
+            self.change(now, true);
+        }
+        let (at, last) = (self.time(now), self.time(last));
+        let between = self.between.load(Relaxed);
+        // What was not used is kept for a moment, for as many as may start at
+        // once.
+        let earliest = at.saturating_sub(AT_ONCE * between);
+        let taken = self
+            .next
+            .try_update(Relaxed, Relaxed, |next| {
+                let mine = next.max(earliest);
+                (mine <= last && at <= last).then(|| mine + between)
+            })
+            .ok()?;
+        Some(Duration::from_nanos(taken.max(earliest).saturating_sub(at)))
+    }
+
+    /// Times move apart faster than together: a relay that is behind has to
+    /// finish what it has started first.
+    fn change(&self, now: Instant, late: bool) {
+        let now = self.time(now);
+        let due = self.changed.try_update(Relaxed, Relaxed, |changed| {
+            (now >= changed.saturating_add(CHANGE)).then_some(now)
+        });
+        if due.is_ok() {
+            let between = self.between.load(Relaxed);
+            let between = if late {
+                between / 4 * 5
+            } else {
+                between / 10 * 9
+            };
+            self.between
+                .store(between.clamp(SHORTEST, LONGEST), Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const PATIENCE: Duration = Duration::from_secs(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_few_start_at_once() {
+        let rush = Rush::new();
+        let began = Instant::now();
+        for _ in 0..=AT_ONCE {
+            assert!(rush.may_start(Instant::now(), PATIENCE).await);
+        }
+        assert!(began.elapsed() <= Duration::from_millis(1));
+        assert!(rush.may_start(Instant::now(), PATIENCE).await);
+        assert!(began.elapsed() >= Duration::from_nanos(FIRST / 2));
+    }
+
+    /// More come than can start within their patience.  The rest are told at
+    /// once, and the next are told sooner or later as the relay is quick.
+    #[tokio::test(start_paused = true)]
+    async fn who_would_wait_too_long_is_told_at_once() {
+        let rush = Arc::new(Rush::new());
+        let came = Instant::now();
+        let mut all = tokio::task::JoinSet::new();
+        for _ in 0..5_000 {
+            let rush = Arc::clone(&rush);
+            all.spawn(async move { (rush.may_start(came, PATIENCE).await, came.elapsed()) });
+        }
+        let mut started = 0;
+        while let Some(result) = all.join_next().await {
+            match result.unwrap() {
+                (true, _) => started += 1,
+                (false, waited) => assert!(waited.is_zero(), "{waited:?}"),
+            }
+        }
+        assert!((1_000..1_100).contains(&started), "{started}");
+        // All of them ran when they were due, so the next need not wait long.
+        assert!(rush.between.load(Relaxed) < FIRST / 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_is_behind_starts_fewer() {
+        let rush = Rush::new();
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_millis(200)).await;
+            let came = Instant::now().checked_sub(LATE).unwrap();
+            rush.reserve(Instant::now(), came + PATIENCE, true);
+        }
+        assert_eq!(rush.between.load(Relaxed), LONGEST);
+        // One that came too long ago is not started for nobody.
+        let came = Instant::now().checked_sub(PATIENCE * 2).unwrap();
+        assert!(!rush.may_start(came, PATIENCE).await);
+    }
+}

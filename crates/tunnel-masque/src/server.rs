@@ -374,10 +374,11 @@ impl Server {
                     let handler=handler.clone();
                     let local=self.local;
                     let token=cancel.clone();
+                    let came=tokio::time::Instant::now();
                     tasks.spawn(async move {
                         tokio::select!{
                             ()=token.cancelled()=>{},
-                            _=connection(incoming,local,handler,profile,place)=>{},
+                            _=connection(incoming,came,local,handler,profile,place)=>{},
                         }
                     });
                 }
@@ -406,11 +407,21 @@ async fn next(driver: &mut Driver) -> Result<(http::Request<()>, ServerStream), 
 
 async fn connection(
     incoming: quinn::Incoming,
+    came: tokio::time::Instant,
     local: SocketAddr,
     handler: Handler,
     server_profile: WindowProfile,
     place: Place,
 ) -> Result<(), Error> {
+    // A device takes two seconds of silence for a relay that is not there. One
+    // that is told that there is no place asks again.
+    if !tunnel_identity::rush::HANDSHAKES
+        .may_start(came, Duration::from_secs(1))
+        .await
+    {
+        incoming.refuse();
+        return Ok(());
+    }
     let occupied = Occupied::new(place);
     let setup = async {
         let quic = incoming.await.map_err(|_| Error::Transport)?;

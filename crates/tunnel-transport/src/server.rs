@@ -1,6 +1,7 @@
 //! Bounded TLS acceptor and Axum connection supervisor.
 
 use std::{sync::Arc, time::Duration};
+use tunnel_identity::rush::HANDSHAKES;
 
 use axum::{Extension, Router};
 use hyper_util::{
@@ -529,7 +530,12 @@ async fn serve_with_listener_options_and_mode(
                 let turnover = turnover.map(|policy| {
                     crate::fairness::ConnectionTurnover::new(policy, pressure.clone())
                 });
+                let came = tokio::time::Instant::now();
                 tasks.spawn(async move {
+                    if !HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await {
+                        tracing::debug!(%remote_addr, "too busy for one more handshake");
+                        return Ok(());
+                    }
                     if let Err(error) = serve_connection(
                         (stream, remote_addr),
                         permit,
@@ -1024,6 +1030,10 @@ where
 /// at once. Tokio's own number is 1,024, and Linux takes no more than
 /// `net.core.somaxconn`.
 const LISTEN_BACKLOG: u32 = 4_096;
+
+/// How long a connection may wait for its handshake to start. A device gives
+/// up after ten seconds, and the handshake has to fit in too.
+const HANDSHAKE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// Open a public listener.
 ///
