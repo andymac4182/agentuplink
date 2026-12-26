@@ -556,6 +556,12 @@ which check failed. The relay's log does: one `consumer request refused` line
 per refusal, naming the route and the stage (section 5, M6-C52). The project
 ships no issuer and no token tool.
 
+The relay checks a token's signature, issuer, audience and expiry before the
+request takes one of its places (M6-C944). So on a full relay a request without a
+valid token still gets `401`, and only a valid one gets `429 ADMISSION_LIMIT`.
+Whether the user is known and the token has the route's scope needs the catalog,
+so that is said only to a request with a place.
+
 Keep private keys owner-only and outside source control. Use separate CAs for
 server identity, device clients and cluster peers
 ([runtime.md](runtime.md#device-authentication-contract)).
@@ -1818,6 +1824,16 @@ listener now requires ML-DSA-65 for every certificate in its chain, where a
 relay built before that accepted RSA and ECDSA. Without this check the first
 sign is a relay that exits on every start. `check-serve-config` does not
 cover it, because it reads no credential.
+
+**Save the settings for cloud machines once more (T3C-61).** This is only for a
+tenant whose admin set up [cloud machines](cloud-machines.md) before providers
+described their own sizes. After the machine manager's upgrade nobody of that
+tenant can start a new machine until an admin opens **Machines and limits** in
+T3 Code's settings, looks at the sizes and presses **Save**, or sends the
+settings again with `PUT /v1/machine-settings`. Until then the apps say so, and
+the call that starts a machine answers `settings_outdated`. Machines that exist
+go on, and can be paused, resumed and deleted. Upgrade the apps too: an older
+one that asks for a size of a name that is gone gets `size_gone`.
 
 **Look for settings that no longer load (M6-C899).** A relay or an exit node
 whose file still has one of these refuses to start. Before step 1 run the

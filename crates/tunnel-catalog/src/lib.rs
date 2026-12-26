@@ -20,8 +20,8 @@ pub use error::{
 };
 pub use memory::MemoryCatalog;
 pub use oidc::{
-    ApprovedJwk, DEFAULT_OIDC_LEEWAY_SECONDS, MAX_OIDC_LEEWAY_SECONDS, OidcConfig, OidcError,
-    OidcKeyPublisher, OidcVerifier, ValidatedAccessToken, ValidatedClaims,
+    ApprovedJwk, CallerKey, DEFAULT_OIDC_LEEWAY_SECONDS, MAX_OIDC_LEEWAY_SECONDS, OidcConfig,
+    OidcError, OidcKeyPublisher, OidcVerifier, ValidatedAccessToken, ValidatedClaims,
 };
 pub use recovery::{
     RecoveryApproval, RecoveryApprovalIssuer, RecoveryApprovalVerifier, RecoveryError,
