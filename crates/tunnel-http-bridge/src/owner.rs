@@ -11,7 +11,7 @@ use http_body::Body;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tunnel_http_forward::{
     HttpErrorCode, Method, ResponseEvent, ResponseHead, ResponseReader, requires_zero_body,
 };
@@ -36,12 +36,21 @@ use crate::{BridgeConfig, Profile};
 pub struct ExchangeHandle {
     task: JoinHandle<ExchangeReport>,
     consumer: CancellationToken,
+    settled: CancellationToken,
 }
 
 impl ExchangeHandle {
     /// Cancel the exchange as a consumer disconnect would.
     pub fn cancel(&self) {
         self.consumer.cancel();
+    }
+
+    /// Resolves once nobody waits for this exchange any more: it completed,
+    /// failed, or its consumer left. [`Self::report`] can take until the
+    /// exchange's deadline after that, because what a silent device may still
+    /// send is awaited and dropped.
+    pub fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.settled.clone().cancelled_owned()
     }
 
     /// Wait for both directions to reach a terminal state.
@@ -231,10 +240,13 @@ fn rejected(
         progress_expired: None,
         body_zstd: None,
     };
+    let settled = CancellationToken::new();
+    settled.cancel();
     (
         gateway_response(status, code, execution),
         ExchangeHandle {
             task: tokio::spawn(async move { report }),
+            settled,
             consumer: CancellationToken::new(),
         },
     )
@@ -357,6 +369,8 @@ where
     // its guard is dropped when the task ends, however it ends.
     let ended = CancellationToken::new();
     let run_ended = ended.clone().drop_guard();
+    let settled = CancellationToken::new();
+    let run_settled = settled.clone().drop_guard();
     let exchange = run(
         Arc::clone(&owner),
         ingress.record,
@@ -368,6 +382,7 @@ where
         config,
         answer,
         from_device,
+        run_settled,
     );
     let task = tokio::spawn(async move {
         let _run_ended = run_ended;
@@ -375,6 +390,7 @@ where
     });
     let handle = ExchangeHandle {
         task,
+        settled,
         consumer: consumer.clone(),
     };
     // Created here, not inside the future, so that dropping a head future
@@ -429,6 +445,7 @@ async fn run<B>(
     config: BridgeConfig,
     answer: Option<BodyZstdAnswer>,
     from_device: FrameReceiver,
+    settled: DropGuard,
 ) -> ExchangeReport
 where
     B: Body<Data = Bytes> + Send + 'static,
@@ -485,6 +502,7 @@ where
                 owner.fail(Origin::Upstream, HttpErrorCode::DeadlineExceeded);
             }
         }
+        drop(settled);
     };
     tokio::join!(pumps, watchdog);
     exchange.report()

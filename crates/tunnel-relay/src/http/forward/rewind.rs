@@ -8,14 +8,15 @@
 
 use std::{
     collections::VecDeque,
+    future::Future as _,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    task::{Context, Poll, Waker, ready},
+    task::{Context, Poll, ready},
 };
 
 use axum::body::Body;
 use bytes::Bytes;
 use http_body::{Body as _, Frame, SizeHint};
+use tokio::sync::oneshot;
 
 /// How much is kept. Once this much has been taken, the rest waits for the
 /// owner's answer. Only 16 KiB may go to the owner before it.
@@ -49,31 +50,37 @@ impl Kept {
     }
 }
 
-struct Shared {
-    /// `None` once the body was taken back, or left to its reader for good.
+/// The reader's side. It owns the body, and gives it back when it is told to,
+/// or when it is dropped before the owner has answered.
+struct Lent {
+    /// `None` once it was given back.
     body: Option<Rewound>,
     kept: VecDeque<Kept>,
     kept_bytes: usize,
     /// The caller broke the body off, or it held something that is not kept.
     broken: bool,
-    released: bool,
-    reader: Option<Waker>,
+    /// `None` once nothing more has to be kept.
+    loan: Option<Loan>,
 }
 
-/// The reader's side.
-struct Lent {
-    shared: Arc<Mutex<Shared>>,
-    /// The body itself, from when nothing more has to be kept.
-    own: Option<Rewound>,
+struct Loan {
+    /// A message asks for the body. An end without one releases it.
+    asked: oneshot::Receiver<()>,
+    back: oneshot::Sender<Rewound>,
 }
 
 /// The side that may take the body back. Dropping it lets the reader go on
 /// without a copy.
-pub(super) struct Rewind(Arc<Mutex<Shared>>);
+pub(super) struct Rewind {
+    ask: oneshot::Sender<()>,
+    back: oneshot::Receiver<Rewound>,
+}
 
 /// Lend `body` out, to be taken back or released.
 pub(super) fn lend(body: Body) -> (Body, Rewind) {
-    let shared = Arc::new(Mutex::new(Shared {
+    let (ask, asked) = oneshot::channel();
+    let (give, back) = oneshot::channel();
+    let lent = Lent {
         body: Some(Rewound {
             first: VecDeque::new(),
             rest: body,
@@ -81,47 +88,19 @@ pub(super) fn lend(body: Body) -> (Body, Rewind) {
         kept: VecDeque::new(),
         kept_bytes: 0,
         broken: false,
-        released: false,
-        reader: None,
-    }));
-    let lent = Lent {
-        shared: Arc::clone(&shared),
-        own: None,
+        loan: Some(Loan { asked, back: give }),
     };
-    (Body::new(lent), Rewind(shared))
-}
-
-fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
+    (Body::new(lent), Rewind { ask, back })
 }
 
 impl Rewind {
-    /// The whole body again, as it was lent. Its reader gets an error. `None`
-    /// if the caller broke it off.
-    pub(super) fn take_back(self) -> Option<Body> {
-        let mut shared = lock(&self.0);
-        if shared.broken {
-            return None;
-        }
-        let mut body = shared.body.take()?;
-        let mut first = std::mem::take(&mut shared.kept);
-        first.append(&mut body.first);
-        body.first = first;
-        Some(Body::new(body))
-    }
-}
-
-impl Drop for Rewind {
-    fn drop(&mut self) {
-        let reader = {
-            let mut shared = lock(&self.0);
-            shared.released = true;
-            shared.kept = VecDeque::new();
-            shared.reader.take()
-        };
-        if let Some(reader) = reader {
-            reader.wake();
-        }
+    /// The whole body again, as it was lent. A reader that is still there
+    /// gets an error. `None` if the caller broke the body off, or if the
+    /// reader neither reads nor ends.
+    pub(super) async fn take_back(self) -> Option<Body> {
+        let _ = self.ask.send(());
+        let back = tokio::time::timeout(super::RELAY_TERMINAL_GRACE, self.back);
+        Some(Body::new(back.await.ok()?.ok()?))
     }
 }
 
@@ -163,43 +142,47 @@ impl http_body::Body for Lent {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        if self.own.is_none() {
-            let shared = Arc::clone(&self.shared);
-            let mut shared = lock(&shared);
-            if !shared.released {
-                return shared.poll_kept(cx);
+        let this = &mut *self;
+        if let Some(loan) = &mut this.loan {
+            match Pin::new(&mut loan.asked).poll(cx) {
+                Poll::Pending => return this.poll_kept(cx),
+                Poll::Ready(Ok(())) => this.give_back(),
+                Poll::Ready(Err(_)) => {
+                    this.loan = None;
+                    this.kept = VecDeque::new();
+                }
             }
-            self.own = shared.body.take();
         }
-        match &mut self.own {
-            Some(own) => Pin::new(own).poll_frame(cx),
+        match &mut this.body {
+            Some(body) => Pin::new(body).poll_frame(cx),
             None => Poll::Ready(Some(Err(taken_back()))),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        match &self.own {
-            Some(own) => own.is_end_stream(),
-            None => lock(&self.shared)
-                .body
-                .as_ref()
-                .is_some_and(Rewound::is_end_stream),
-        }
+        self.body.as_ref().is_some_and(Rewound::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        match &self.own {
-            Some(own) => own.size_hint(),
-            None => lock(&self.shared)
-                .body
-                .as_ref()
-                .map(Rewound::size_hint)
-                .unwrap_or_default(),
-        }
+        self.body
+            .as_ref()
+            .map(Rewound::size_hint)
+            .unwrap_or_default()
     }
 }
 
-impl Shared {
+impl Lent {
+    fn give_back(&mut self) {
+        let (Some(loan), Some(mut body)) = (self.loan.take(), self.body.take()) else {
+            return;
+        };
+        if !self.broken {
+            self.kept.append(&mut body.first);
+            body.first = std::mem::take(&mut self.kept);
+            let _ = loan.back.send(body);
+        }
+    }
+
     /// The next frame, of which a copy stays here.
     fn poll_kept(
         &mut self,
@@ -209,7 +192,7 @@ impl Shared {
             return Poll::Ready(Some(Err(taken_back())));
         };
         if self.kept_bytes >= KEEP_BYTES && !body.is_end_stream() {
-            self.reader = Some(cx.waker().clone());
+            // The owner's answer wakes the reader.
             return Poll::Pending;
         }
         let frame = match ready!(Pin::new(body).poll_frame(cx)) {
@@ -234,6 +217,12 @@ impl Shared {
     }
 }
 
+impl Drop for Lent {
+    fn drop(&mut self) {
+        self.give_back();
+    }
+}
+
 fn taken_back() -> axum::Error {
     axum::Error::new(std::io::Error::other("the request body was taken back"))
 }
@@ -254,22 +243,38 @@ mod tests {
         body.collect().await.expect("a whole body").to_bytes()
     }
 
+    /// Whether the reader still reads, or has ended already.
     #[tokio::test]
     async fn a_body_taken_back_is_whole_again_however_much_was_read() {
         let whole = bytes(chunks(100)).await;
-        for read in [0, 1, 7, 64] {
+        for (read, reads_on) in [(0, false), (1, true), (7, false), (64, true)] {
             let (mut lent, rewind) = lend(chunks(100));
             for _ in 0..read {
                 lent.frame().await.expect("a frame").expect("no error");
             }
+            let reader = async {
+                if reads_on {
+                    assert!(lent.frame().await.expect("an end").is_err());
+                } else {
+                    drop(lent);
+                }
+            };
+            let (back, ()) = tokio::join!(rewind.take_back(), reader);
             // And once more, because an exit can move twice.
-            let (mut again, second) = lend(rewind.take_back().expect("whole"));
-            assert!(lent.frame().await.expect("an end").is_err());
+            let (mut again, second) = lend(back.expect("whole"));
             for _ in 0..read / 2 {
                 again.frame().await.expect("a frame").expect("no error");
             }
-            assert_eq!(bytes(second.take_back().expect("whole")).await, whole);
+            drop(again);
+            let back = second.take_back().await.expect("whole");
+            assert_eq!(bytes(back).await, whole);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_neither_reads_nor_ends_is_not_waited_for_long() {
+        let (_lent, rewind) = lend(chunks(3));
+        assert!(rewind.take_back().await.is_none());
     }
 
     #[tokio::test]
@@ -295,7 +300,8 @@ mod tests {
         let (mut lent, rewind) = lend(Body::from_stream(stream::iter(parts)));
         assert!(lent.frame().await.expect("a frame").is_ok());
         assert!(lent.frame().await.expect("an error").is_err());
-        assert!(rewind.take_back().is_none());
+        drop(lent);
+        assert!(rewind.take_back().await.is_none());
     }
 
     #[tokio::test]
@@ -305,7 +311,8 @@ mod tests {
         let mut lent = lent;
         lent.frame().await.expect("a frame").expect("no error");
         assert!(lent.is_end_stream());
-        let back = rewind.take_back().expect("whole");
+        drop(lent);
+        let back = rewind.take_back().await.expect("whole");
         assert!(!back.is_end_stream());
         assert_eq!(back.size_hint().exact(), Some(5));
         let (empty, _rewind) = lend(Body::empty());

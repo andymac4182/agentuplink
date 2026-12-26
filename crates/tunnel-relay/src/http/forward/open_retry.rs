@@ -113,7 +113,7 @@ impl OpenRefusal {
 
     /// Whether an exit on its way to another relay gives this answer. Nothing
     /// was sent to it.
-    fn while_moving(&self) -> bool {
+    pub(super) fn while_moving(&self) -> bool {
         matches!(
             self,
             Self::Local(RelayError::OwnerNotReady | RelayError::DeviceOffline)
