@@ -1,9 +1,10 @@
 /** A provider that exists only in memory, and fails when it is told to. */
 
 import {
-  type CreateRequest, type DriverDescription, DriverError, type DriverErrorCode, type Machine, type MachineDriver,
-  type MachinePage, type Ran, checkCreate,
+  type CreateRequest, type DriverDescription, DriverError, type DriverErrorCode, type Image, type Machine,
+  type MachineDriver, type MachinePage, type Ran, agreed, checkCreate,
 } from '../driver.ts';
+import { SizeForm, type SizeValues, type Sizing } from '../size.ts';
 
 export interface Held {
   machine: Machine;
@@ -16,7 +17,7 @@ export interface Held {
   runs: number;
 }
 
-export type Call = 'create' | 'get' | 'list' | 'delete' | 'pause' | 'resume' | 'renew' | 'run';
+export type Call = 'sizing' | 'create' | 'get' | 'list' | 'delete' | 'pause' | 'resume' | 'renew' | 'run';
 
 interface Fault {
   code: DriverErrorCode;
@@ -34,10 +35,18 @@ export class FakeProvider {
   running = Infinity;
   pageSize = 2;
   description: Partial<DriverDescription> = {};
+  /** How it lets one say how large a machine is. */
+  sizing: (asked: SizeValues, image: Image) => Sizing = (asked) => {
+    const form = new SizeForm(asked);
+    const cpus = form.number('cpus', { min: 1, max: 32, usual: 4 });
+    const memoryGb = form.number('memoryGb', { min: 1, max: 128, unit: 'GB', usual: 8 });
+    const diskGb = form.number('diskGb', { min: 1, max: 1000, unit: 'GB', optional: true });
+    return form.done({ cpus, memoryGb, diskGb, arch: 'x64' }, cpus * 0.1);
+  };
   /** What a program on a machine answers. */
-  answer: (command: readonly string[], id: string) => Ran = () => ({ exitCode: 127, output: '' });
+  answer: (command: readonly string[], id: string, as?: string) => Ran = () => ({ exitCode: 127, output: '' });
   /** The same for programs that take their time. */
-  answers?: (command: readonly string[], id: string) => Promise<Ran>;
+  answers?: (command: readonly string[], id: string, as?: string) => Promise<Ran>;
   /** Starts that it said no to, or gave no answer to. */
   readonly refused: CreateRequest[] = [];
   /** What else happens there between any two calls. */
@@ -78,7 +87,8 @@ export class FakeProvider {
     const id = `fake-${this.#made}`;
     const held: Held = {
       machine: {
-        id, operationId: request.operationId, state: 'running', createdAt: new Date(this.now()), size: request.size,
+        id, operationId: request.operationId, state: 'running', createdAt: new Date(this.now()),
+        size: this.sizing(request.size, request.image).size,
       },
       owner: request.owner,
       request,
@@ -112,14 +122,20 @@ export class FakeDriver implements MachineDriver {
       idleStop: 'none',
       outboundUdp: 'unknown',
       machineIdentity: false,
+      runsAsOthers: true,
       limits: {},
-      price: { currency: 'USD', perHour: ({ cpus }) => cpus * 0.1, checkedOn: '2026-12-26' },
+      pricesCheckedOn: '2026-12-26',
       ...this.#provider.description,
     };
   }
 
+  async sizing(image: Image, asked: SizeValues): Promise<Sizing> {
+    return this.#call('sizing', () => this.#provider.sizing(asked, image));
+  }
+
   async create(request: CreateRequest): Promise<Machine> {
     checkCreate(request);
+    agreed(this.#provider.sizing(request.size, request.image));
     this.#provider.refused.push(request);
     const made = await this.#call('create', () => {
       const known = [...this.#provider.held.values()].find((it) => it.request.operationId === request.operationId);
@@ -186,14 +202,14 @@ export class FakeDriver implements MachineDriver {
     }, id);
   }
 
-  async run(id: string, command: readonly string[]): Promise<Ran> {
+  async run(id: string, command: readonly string[], _seconds: number, as?: string): Promise<Ran> {
     const said = await this.#call('run', () => {
       if (this.#held(id).machine.state !== 'running') {
         throw new DriverError('conflict', 'it does not run');
       }
-      return this.#provider.answers === undefined ? this.#provider.answer(command, id) : null;
+      return this.#provider.answers === undefined ? this.#provider.answer(command, id, as) : null;
     }, id);
-    return said ?? await this.#provider.answers?.(command, id) ?? { exitCode: 127, output: '' };
+    return said ?? await this.#provider.answers?.(command, id, as) ?? { exitCode: 127, output: '' };
   }
 
   #checkRoom(): void {

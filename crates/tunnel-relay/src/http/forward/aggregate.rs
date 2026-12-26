@@ -29,6 +29,19 @@ use tunnel_cluster::peer_frame::CONNECTION_BYTE_BUDGET;
 /// The aggregate bound per direction per peer, in encoded hop bytes.
 pub const HOP_AGGREGATE_BYTES: usize = CONNECTION_BYTE_BUDGET / 2;
 
+/// What every stream may send to a peer that has not admitted it yet (task
+/// row MPATH-02).  The peer reads none of it until then.
+pub(crate) const EARLY_HOP_BYTES: usize = 16 * 1024;
+/// What such streams may send beyond [`EARLY_HOP_BYTES`], together (task row
+/// WAIT-03).  The first to ask get it.  The others wait for their answer.
+pub(crate) const EARLY_POOL_BYTES: usize = 1024 * 1024;
+/// A full peer connection of streams without an answer leaves its admitted
+/// streams a quarter of the bound: more than five full windows.
+const _: () = assert!(
+    EARLY_HOP_BYTES * tunnel_cluster::peer_frame::MAX_CONCURRENT_STREAMS + EARLY_POOL_BYTES
+        <= HOP_AGGREGATE_BYTES / 4 * 3
+);
+
 /// The shared counters for one remote peer.
 ///
 /// The two directions are independent of each other, and each direction's
@@ -44,6 +57,72 @@ pub(crate) struct HopAggregate {
     receive_high_water: AtomicU64,
     changed: Notify,
     limit: u64,
+    /// Bytes of [`EARLY_POOL_BYTES`] in use.
+    early: AtomicU64,
+}
+
+/// One stream's part of [`EARLY_POOL_BYTES`], until its peer answers.
+///
+/// Its writer claims and its reader settles, at any moment, so either may be
+/// first.  Both change `held` with one atomic step.  A writer that claims
+/// after the reader has settled sees `answered` and settles again.  Every
+/// claimed byte therefore goes back exactly once.
+#[derive(Debug)]
+pub(crate) struct EarlyRoom {
+    aggregate: Arc<HopAggregate>,
+    held: AtomicU64,
+    answered: AtomicBool,
+}
+
+impl EarlyRoom {
+    pub(crate) fn new(aggregate: Arc<HopAggregate>, answered: bool) -> Self {
+        Self {
+            aggregate,
+            held: AtomicU64::new(0),
+            answered: AtomicBool::new(answered),
+        }
+    }
+
+    /// Whether the stream may have `in_flight` bytes on the way now, of a
+    /// window of `window` once its peer has admitted it.
+    pub(crate) fn allows(&self, in_flight: u64, window: u64) -> bool {
+        if in_flight > window {
+            return false;
+        }
+        if self.answered.load(Ordering::Acquire) {
+            return true;
+        }
+        let missing =
+            in_flight.saturating_sub(EARLY_HOP_BYTES as u64 + self.held.load(Ordering::Acquire));
+        if missing == 0 {
+            return true;
+        }
+        if !self.aggregate.claim_early(missing) {
+            return false;
+        }
+        self.held.fetch_add(missing, Ordering::AcqRel);
+        if self.answered.load(Ordering::Acquire) {
+            self.settle();
+        }
+        true
+    }
+
+    /// The peer has admitted the stream: its whole window is open.
+    pub(crate) fn admitted(&self) {
+        self.answered.store(true, Ordering::Release);
+        self.settle();
+    }
+
+    fn settle(&self) {
+        let held = self.held.swap(0, Ordering::AcqRel);
+        saturating_release(&self.aggregate.early, held);
+    }
+}
+
+impl Drop for EarlyRoom {
+    fn drop(&mut self) {
+        self.settle();
+    }
 }
 
 impl HopAggregate {
@@ -55,7 +134,17 @@ impl HopAggregate {
             receive_high_water: AtomicU64::new(0),
             changed: Notify::new(),
             limit: limit as u64,
+            early: AtomicU64::new(0),
         })
+    }
+
+    fn claim_early(&self, bytes: u64) -> bool {
+        self.early
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+                    .filter(|next| *next <= EARLY_POOL_BYTES as u64)
+            })
+            .is_ok()
     }
 
     /// Wait until `cost` more in-flight bytes fit, then charge them.
@@ -248,6 +337,66 @@ mod tests {
         assert!(!aggregate.acquire_send(50, async {}).await);
         assert_eq!(aggregate.current().0, 90);
         assert_eq!(aggregate.high_water().0, 100);
+    }
+
+    const WINDOW: u64 = super::super::PEER_HOP_WINDOW_BYTES as u64;
+
+    #[test]
+    fn wait03_streams_without_an_answer_share_one_early_pool() {
+        let aggregate = HopAggregate::new(HOP_AGGREGATE_BYTES);
+        let early = || aggregate.early.load(Ordering::Acquire);
+        let room = || EarlyRoom::new(Arc::clone(&aggregate), false);
+        let floor = EARLY_HOP_BYTES as u64;
+
+        // A small call takes nothing from the pool.
+        let small = room();
+        assert!(small.allows(floor, WINDOW));
+        assert_eq!(early(), 0);
+
+        // An upload takes what it needs, up to its window and no more.
+        let first = room();
+        assert!(first.allows(floor + 100, WINDOW));
+        assert_eq!(early(), 100);
+        assert!(first.allows(WINDOW, WINDOW));
+        assert_eq!(early(), WINDOW - floor);
+        assert!(!first.allows(WINDOW + 1, WINDOW));
+        assert_eq!(early(), WINDOW - floor);
+
+        // Others get full windows while the pool lasts, and then the floor.
+        let others: Vec<_> = (0..20).map(|_| room()).collect();
+        let full = others
+            .iter()
+            .filter(|room| room.allows(WINDOW, WINDOW))
+            .count();
+        assert_eq!(full as u64 + 1, EARLY_POOL_BYTES as u64 / (WINDOW - floor));
+        assert!(others.iter().all(|room| room.allows(floor, WINDOW)));
+        assert!(early() <= EARLY_POOL_BYTES as u64);
+
+        // An answer returns a stream's part once, and opens its window.
+        let before = early();
+        first.admitted();
+        assert_eq!(early(), before - (WINDOW - floor));
+        assert!(first.allows(WINDOW, WINDOW));
+        first.admitted();
+        drop(first);
+        assert_eq!(early(), before - (WINDOW - floor));
+        // So does the end of one that never got an answer.
+        drop(others);
+        assert_eq!(early(), 0);
+    }
+
+    /// The writer claims while the reader learns the answer.
+    #[test]
+    fn wait03_a_claim_that_races_the_answer_is_returned() {
+        let aggregate = HopAggregate::new(HOP_AGGREGATE_BYTES);
+        for _ in 0..2_000 {
+            let room = EarlyRoom::new(Arc::clone(&aggregate), false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| assert!(room.allows(WINDOW, WINDOW)));
+                scope.spawn(|| room.admitted());
+            });
+            assert_eq!(aggregate.early.load(Ordering::Acquire), 0);
+        }
     }
 
     #[test]

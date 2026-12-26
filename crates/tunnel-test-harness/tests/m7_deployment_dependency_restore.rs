@@ -10,7 +10,10 @@
 //! withdrawal with liveness intact; the relay's own typed
 //! `AUTHORITY_UNAVAILABLE` close of the pre-fault device session, observed
 //! both as the client's clean control close and as the relay's structured
-//! `owner_check_failed`/`session_closed` diagnostics for that exact session;
+//! `idle_identity_recheck_failed` (or `owner_check_failed`) and
+//! `session_closed` diagnostics for that exact session, no later than the
+//! relay may hold a session through a gap (M6-C906), during which it already
+//! refuses calls;
 //! the typed `CLUSTER_UNREADY` admission boundary; catalog reconnection to
 //! the same verified Redis primary with readiness recovery; the fenced stale
 //! owner token clearing only by lease expiry; and a fresh authenticated
@@ -66,6 +69,12 @@ use common::{
 
 const PROCESS_DEADLINE: Duration = Duration::from_secs(8);
 const DEPENDENCY_DEADLINE: Duration = Duration::from_secs(20);
+/// The relay holds a session whose Redis gives no answer for at most 21
+/// seconds after its last lease renewal (the 30-second owner lease less its
+/// safety margin), and the last renewal came before the loss. The rest is for
+/// the close to reach the client on a slow machine. A session that is still
+/// there at the end goes on without its authority.
+const HELD_SESSION_CLOSE_DEADLINE: Duration = Duration::from_secs(25);
 const CLIENT_DEADLINE: Duration = Duration::from_secs(20);
 const ECHO_DEADLINE: Duration = Duration::from_secs(20);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
@@ -81,6 +90,9 @@ const RELAY_EVIDENCE_DEADLINE: Duration = Duration::from_secs(5);
 const RELAY_LOG_FILTER: &str = "info";
 /// The relay's closed terminal reason for a failed owner/authority check.
 const DEPENDENCY_CLOSE_REASON: &str = "AUTHORITY_UNAVAILABLE";
+/// The phase of a held session whose authority stayed away until its hold
+/// ran out. The silence has no single operation to name.
+const HOLD_RAN_OUT_PHASE: &str = "idle_identity_recheck_failed";
 /// The relay maintenance operations that can observe the injected loss.
 const DEPENDENCY_CLOSE_OPERATIONS: &[&str] = &["resolve_device", "renew_owner"];
 /// The relay authority-failure categories that a severed or stalled Redis
@@ -198,12 +210,20 @@ async fn run_restoration_gate() -> Result<()> {
         expect_echo(&fixture, "before-redis-loss").await?;
 
         fixture.proxy.set_available(false)?;
+        let lost = tokio::time::Instant::now();
         wait_for_unready(relay, &fixture).await?;
+        // The relay may hold the session for a while, but gives it no work.
+        let held = attempt_echo(&fixture, "while-session-held").await?;
+        validate_unready_boundary(&held)?;
         // The relay must itself close the pre-fault device session once its
-        // owner/authority maintenance check fails. Observe that close before
-        // stopping the handle so a clean cancellation cannot stand in for it.
-        let client_close_reason =
-            wait_for_dependency_close(client.as_ref().expect("device client retained")).await?;
+        // hold runs out. Observe that close before stopping the handle so a
+        // clean cancellation cannot stand in for it.
+        let client_close_reason = wait_for_dependency_close(
+            client.as_ref().expect("device client retained"),
+            lost + HELD_SESSION_CLOSE_DEADLINE,
+        )
+        .await?;
+        let closed_after_ms = lost.elapsed().as_millis();
         let blocked = attempt_echo(&fixture, "while-redis-unready").await?;
         let blocked_boundary = validate_unready_boundary(&blocked)?;
 
@@ -259,15 +279,15 @@ async fn run_restoration_gate() -> Result<()> {
             )));
         }
         eprintln!(
-            "scope=configured_process_redis_restoration same_pid=true live_after_fault=true ready_withdrawn=true ready_restored=true authenticated_echo_before=true blocked_echo_status={} blocked_code={} blocked_execution={} blocked_body_len={} no_premature_dispatch={} dependency_close_reason={} dependency_close_operation={} dependency_close_category={} client_close_reason={:?} client_close_detail={:?} stale_owner_cleared_ms={} fresh_owner_epoch={} authenticated_echo_after=true",
+            "scope=configured_process_redis_restoration same_pid=true live_after_fault=true ready_withdrawn=true ready_restored=true authenticated_echo_before=true blocked_echo_status={} blocked_code={} blocked_execution={} blocked_body_len={} no_premature_dispatch={} dependency_close_reason={} dependency_close_cause={} closed_after_ms={} client_close_reason={:?} client_close_detail={:?} stale_owner_cleared_ms={} fresh_owner_epoch={} authenticated_echo_after=true",
             blocked_boundary.status,
             blocked_boundary.code,
             blocked_boundary.execution,
             blocked_boundary.body_len,
             blocked_boundary.no_premature_dispatch,
             relay_close.reason,
-            relay_close.operation,
-            relay_close.category,
+            relay_close.cause,
+            closed_after_ms,
             client_close_reason,
             CLIENT_CONTROL_CLOSE_DETAIL,
             stale_owner_cleared_ms,
@@ -757,9 +777,11 @@ async fn wait_for_client_ready(
 /// loss.  The client reports a relay-initiated control close as
 /// `Readiness::Closed` with its typed transport reason; any other terminal
 /// reason, or no close before the bounded deadline, fails the gate.
-async fn wait_for_dependency_close(client: &tunnel_exit_node::ConnectionHandle) -> Result<String> {
+async fn wait_for_dependency_close(
+    client: &tunnel_exit_node::ConnectionHandle,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
     let mut readiness = client.readiness();
-    let deadline = tokio::time::Instant::now() + DEPENDENCY_DEADLINE;
     loop {
         let state = readiness.borrow().clone();
         if let Readiness::Closed { reason } = state {
@@ -838,8 +860,8 @@ async fn stop_dependency_closed_client(
 /// The relay's typed close evidence for one exact device session.
 struct RelayDependencyClose {
     reason: &'static str,
-    operation: String,
-    category: String,
+    /// The hold's phase, or `operation/category` of the check that failed.
+    cause: String,
 }
 
 /// Bounded structured fields of one relay JSON log line, or `None` when the
@@ -861,11 +883,13 @@ fn field_str<'a>(
 }
 
 /// Wait for the relay's own structured diagnostics to attribute the close of
-/// the exact pre-fault session to a failed authority check.  The relay logs
-/// `owner_check_failed` with its closed reason/operation/category vocabulary
-/// and then `session_closed`; both must name this session, epoch and device,
-/// and the reason must be the authority-loss reason rather than a fence,
-/// revocation or protocol close.
+/// the exact pre-fault session to its lost authority.  The relay logs why it
+/// gave the session up and then `session_closed`; both must name this session,
+/// epoch and device, and the reason must be the authority-loss reason rather
+/// than a fence, revocation or protocol close.  A session that was held until
+/// its time ran out has the phase `idle_identity_recheck_failed`.  One whose
+/// check or renewal failed for good has `owner_check_failed` with its closed
+/// operation/category vocabulary.
 async fn wait_for_relay_dependency_close(
     process: &ManagedProcess,
     session: &SessionInfo,
@@ -877,6 +901,7 @@ async fn wait_for_relay_dependency_close(
         let stderr = process.stderr();
         let stderr = String::from_utf8_lossy(&stderr);
         let mut check_failed: Option<(String, String)> = None;
+        let mut hold_ran_out = false;
         let mut closed = false;
         let mut other_reasons = Vec::new();
         for fields in stderr.lines().filter_map(relay_log_fields) {
@@ -901,6 +926,13 @@ async fn wait_for_relay_dependency_close(
                     Some(other) => other_reasons.push(format!("owner_check_failed:{other}")),
                     None => other_reasons.push("owner_check_failed:missing".to_owned()),
                 },
+                Some(HOLD_RAN_OUT_PHASE) => match reason.as_deref() {
+                    Some(DEPENDENCY_CLOSE_REASON) => hold_ran_out = true,
+                    other => other_reasons.push(format!(
+                        "{HOLD_RAN_OUT_PHASE}:{}",
+                        other.unwrap_or("missing")
+                    )),
+                },
                 Some("session_closed") => match reason.as_deref() {
                     Some(DEPENDENCY_CLOSE_REASON) => closed = true,
                     Some(other) => other_reasons.push(format!("session_closed:{other}")),
@@ -916,6 +948,12 @@ async fn wait_for_relay_dependency_close(
             )));
         }
         let check_failed_seen = check_failed.is_some();
+        if hold_ran_out && closed {
+            return Ok(RelayDependencyClose {
+                reason: DEPENDENCY_CLOSE_REASON,
+                cause: HOLD_RAN_OUT_PHASE.to_owned(),
+            });
+        }
         if let Some((operation, category)) = check_failed
             && closed
         {
@@ -931,13 +969,12 @@ async fn wait_for_relay_dependency_close(
             }
             return Ok(RelayDependencyClose {
                 reason: DEPENDENCY_CLOSE_REASON,
-                operation,
-                category,
+                cause: format!("{operation}/{category}"),
             });
         }
         if Instant::now() >= deadline {
             return Err(HarnessError::Timeout(format!(
-                "relay diagnostics did not record the {DEPENDENCY_CLOSE_REASON} close of the pre-fault session (check_failed={check_failed_seen} session_closed={closed})"
+                "relay diagnostics did not record the {DEPENDENCY_CLOSE_REASON} close of the pre-fault session (check_failed={check_failed_seen} hold_ran_out={hold_ran_out} session_closed={closed})"
             )));
         }
         sleep(Duration::from_millis(50)).await;
