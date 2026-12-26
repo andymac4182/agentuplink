@@ -943,7 +943,7 @@ async fn partial_data_end(end: UploadEnd) -> TestResult {
         let mut sibling = connection.open(request("sibling")).await?;
         sibling.finish().await?;
         assert!(sibling.recv_response().await?.status().is_success());
-        let raw = &connection.inner.connection;
+        let raw = connection.inner.connection.quic();
         let _rx = partial_upload(raw, end, prefix.notified()).await?;
         if matches!(end, UploadEnd::Truncated) {
             return Ok(());
