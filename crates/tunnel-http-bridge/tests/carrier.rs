@@ -117,6 +117,70 @@ async fn ready_writes_stop_before_oversize_and_preserve_fin_then_reset() {
     assert_eq!(tx.available_credit(), 32);
 }
 
+/// Records each call that a carrier would answer in a turn of its own.
+struct TurnWriter(tokio::sync::mpsc::UnboundedSender<(&'static str, Bytes)>);
+
+impl CarrierWriter for TurnWriter {
+    fn ready_data_limit(&self) -> usize {
+        HANDOFF_CAPACITY
+    }
+
+    async fn data(&mut self, data: Bytes) -> Result<(), CarrierClosed> {
+        self.0.send(("data", data)).map_err(|_| CarrierClosed)
+    }
+
+    async fn last(&mut self, data: Bytes) -> Result<(), CarrierClosed> {
+        self.0.send(("last", data)).map_err(|_| CarrierClosed)
+    }
+
+    async fn finish(&mut self) -> Result<(), CarrierClosed> {
+        self.0
+            .send(("finish", Bytes::new()))
+            .map_err(|_| CarrierClosed)
+    }
+
+    async fn reset(&mut self, _: ResetDetail) {
+        let _ = self.0.send(("reset", Bytes::new()));
+    }
+}
+
+/// An answer that is ready as a whole is one write with its FIN. One whose
+/// FIN isn't there yet goes out at once, and a RESET after the FIN follows it.
+#[tokio::test]
+async fn a_whole_answer_is_one_write_with_its_fin() {
+    let (tx, rx, stats) = channel(32);
+    for part in ["head", "body", "end"] {
+        tx.send_data(Bytes::from_static(part.as_bytes()))
+            .await
+            .unwrap();
+    }
+    tx.finish().unwrap();
+    assert!(tx.reset(CANCELLED));
+    let (turns, mut taken) = tokio::sync::mpsc::unbounded_channel();
+    let end = pump_outbound(rx, TurnWriter(turns)).await;
+    assert_eq!(end, OutboundEnd::Reset(CANCELLED));
+    assert_eq!(
+        taken.recv().await,
+        Some(("last", Bytes::from_static(b"headbodyend")))
+    );
+    assert_eq!(taken.recv().await, Some(("reset", Bytes::new())));
+    assert_eq!(taken.recv().await, None);
+    assert_eq!((stats.queued(), tx.available_credit()), (0, 32));
+
+    let (tx, rx, _) = channel(32);
+    let (turns, mut taken) = tokio::sync::mpsc::unbounded_channel();
+    let pump = tokio::spawn(pump_outbound(rx, TurnWriter(turns)));
+    tx.send_data(Bytes::from_static(b"event")).await.unwrap();
+    assert_eq!(
+        taken.recv().await,
+        Some(("data", Bytes::from_static(b"event")))
+    );
+    tx.finish().unwrap();
+    drop(tx);
+    assert_eq!(taken.recv().await, Some(("finish", Bytes::new())));
+    assert_eq!(pump.await.unwrap(), OutboundEnd::Finished);
+}
+
 #[tokio::test]
 async fn ready_writes_hold_all_charges_until_admission_or_reset() {
     let (tx, rx, stats) = channel(10);

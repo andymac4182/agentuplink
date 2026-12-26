@@ -24620,6 +24620,7 @@ mod tests {
                             .handle_http_request(HttpActorRequest::Write {
                                 stream_id: 1,
                                 data: vec![3; len],
+                                fin: false,
                                 reply: write,
                             })
                             .await

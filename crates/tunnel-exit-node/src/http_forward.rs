@@ -571,6 +571,8 @@ pub(crate) enum HttpActorRequest {
     Write {
         stream_id: u64,
         data: Vec<u8>,
+        /// FIN follows these bytes.
+        fin: bool,
         reply: oneshot::Sender<bool>,
     },
     Finish {
@@ -639,8 +641,12 @@ pub(crate) struct DeviceWriter<S> {
     pub(crate) stream_id: u64,
 }
 
-impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
-    fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
+impl<S: ActorSink> DeviceWriter<S> {
+    fn write(
+        &self,
+        data: Bytes,
+        fin: bool,
+    ) -> impl Future<Output = Result<(), CarrierClosed>> + Send + use<S> {
         let sink = self.sink.clone();
         let stream_id = self.stream_id;
         async move {
@@ -649,6 +655,7 @@ impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
                 .send(HttpActorRequest::Write {
                     stream_id,
                     data: tunnel_http_bridge::carrier::into_payload(data),
+                    fin,
                     reply,
                 })
                 .await
@@ -660,6 +667,23 @@ impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
                 _ => Err(CarrierClosed),
             }
         }
+    }
+}
+
+impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
+    /// A small response is ready as a whole. Its head, body and END then
+    /// take one turn of the actor and one frame. The handoff's credit bounds
+    /// the total below the first window.
+    fn ready_data_limit(&self) -> usize {
+        tunnel_http_bridge::HANDOFF_CAPACITY
+    }
+
+    fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
+        self.write(data, false)
+    }
+
+    fn last(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
+        self.write(data, true)
     }
 
     fn finish(&mut self) -> impl Future<Output = Result<(), CarrierClosed>> + Send {

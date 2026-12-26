@@ -640,6 +640,7 @@ async fn recovery_activation_retries_parked_http_data_and_fin_immediately() {
         .handle_http_request(crate::http_forward::HttpActorRequest::Write {
             stream_id: 1,
             data: vec![9; 8],
+            fin: false,
             reply: write_reply,
         })
         .await

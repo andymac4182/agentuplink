@@ -1014,8 +1014,9 @@ impl M2Actor {
             HttpActorRequest::Write {
                 stream_id,
                 data,
+                fin,
                 reply,
-            } => self.http_write(stream_id, data, reply).await,
+            } => self.http_write(stream_id, data, fin, reply).await,
             HttpActorRequest::Finish { stream_id, reply } => {
                 self.http_finish(stream_id, reply).await
             }
@@ -1258,6 +1259,7 @@ impl M2Actor {
         &mut self,
         stream_id: u64,
         data: Vec<u8>,
+        fin: bool,
         reply: oneshot::Sender<bool>,
     ) -> Result<(), ClientError> {
         let writable = self.streams.get(&stream_id).is_some_and(|stream| {
@@ -1278,6 +1280,7 @@ impl M2Actor {
         // rest parks like a write without credit (task row M6-C277).
         let data = if self.http_write_fits(stream_id, data.len(), false) {
             match self.emit_parked_chunks(stream_id, data).await {
+                Ok(None) if fin => return self.http_finish(stream_id, reply).await,
                 Ok(None) => {
                     let _ = reply.send(true);
                     return Ok(());
@@ -1308,6 +1311,14 @@ impl M2Actor {
             .get_mut(&stream_id)
             .and_then(|stream| stream.http.as_mut())
         {
+            // The FIN queues behind the parked bytes, and its reply answers
+            // for both.
+            Some(http) if fin => {
+                http.park_write(data, oneshot::channel().0);
+                if let Some(reply) = http.defer_finish(reply) {
+                    let _ = reply.send(false);
+                }
+            }
             Some(http) => http.park_write(data, reply),
             None => {
                 let _ = reply.send(false);
@@ -2535,7 +2546,7 @@ mod tests {
         actor.http_read(1, tx).await.unwrap();
         assert!(matches!(rx.try_recv(), Ok(DeviceRead::Data(bytes)) if bytes == [7; 16]));
         let (tx, mut rx) = oneshot::channel();
-        actor.http_write(1, vec![9; 8], tx).await.unwrap();
+        actor.http_write(1, vec![9; 8], false, tx).await.unwrap();
         assert_eq!(rx.try_recv(), Ok(true));
         assert!(!updates.has_changed().unwrap());
 
@@ -2625,7 +2636,10 @@ mod tests {
             super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
         actor.streams.insert(1, http_stream(Some(state().0)));
         let (reply, mut result) = oneshot::channel();
-        actor.http_write(1, vec![7; 2000], reply).await.unwrap();
+        actor
+            .http_write(1, vec![7; 2000], false, reply)
+            .await
+            .unwrap();
         assert!(matches!(
             result.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
@@ -2659,7 +2673,7 @@ mod tests {
             .await
             .unwrap();
         let (write, mut reply) = oneshot::channel();
-        actor.http_write(1, vec![9; 8], write).await.unwrap();
+        actor.http_write(1, vec![9; 8], false, write).await.unwrap();
         assert_eq!(reply.try_recv(), Ok(true));
         assert!(!updates.has_changed().unwrap());
         let retained = actor.aggregate_retained_bytes();
@@ -2858,6 +2872,48 @@ mod tests {
         }
     }
 
+    /// A last write that has to wait parks with its FIN behind it, and its
+    /// one reply comes when both are out.
+    #[tokio::test]
+    async fn a_parked_last_write_keeps_its_fin_and_answers_once() {
+        let (mut actor, key, mut carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.streams.insert(1, http_stream(Some(state().0)));
+        let (reply, mut written) = oneshot::channel();
+        // The stream has 1,024 bytes of credit.
+        actor
+            .handle_http_request(HttpActorRequest::Write {
+                stream_id: 1,
+                data: vec![9; 2_000],
+                fin: true,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(written.try_recv().is_err() && carrier.try_recv().is_err());
+        assert!(!actor.streams[&1].output.fin());
+        actor
+            .handle_frame(key, tunnel_protocol::Frame::window_update(1, 1, 1, 4_096))
+            .await
+            .unwrap();
+        assert_eq!(written.try_recv(), Ok(true));
+        let mut kinds = Vec::new();
+        while let Ok(CarrierCommand::Frame(frame)) = carrier.try_recv() {
+            kinds.push(tunnel_protocol::Frame::decode(&frame.bytes).unwrap().kind);
+        }
+        assert_eq!(kinds, [FrameKind::Data, FrameKind::Fin]);
+
+        // An abort answers a parked last write with a failure.
+        actor.streams.insert(3, http_stream(Some(state().0)));
+        let (reply, mut written) = oneshot::channel();
+        actor
+            .http_write(3, vec![9; 2_000], true, reply)
+            .await
+            .unwrap();
+        actor.http_abort(3, M2_RESET_PROTOCOL);
+        assert_eq!(written.try_recv(), Ok(false));
+    }
+
     /// Task row M6-C277: an actor whose carrier refuses bulk frames (only
     /// its reserved slots are free) and whose bounded pending-output queue
     /// has `free_pending` slots left, with HTTP stream 1 holding `parked`
@@ -2889,6 +2945,7 @@ mod tests {
             .handle_http_request(HttpActorRequest::Write {
                 stream_id: 1,
                 data: parked.clone(),
+                fin: false,
                 reply: write,
             })
             .await
@@ -3232,6 +3289,7 @@ mod tests {
             .handle_http_request(HttpActorRequest::Write {
                 stream_id: 1,
                 data: data.clone(),
+                fin: false,
                 reply: write,
             })
             .await;
@@ -3282,6 +3340,7 @@ mod tests {
             .handle_http_request(HttpActorRequest::Write {
                 stream_id: 1,
                 data: vec![7; 10],
+                fin: false,
                 reply: write,
             })
             .await
@@ -3941,6 +4000,7 @@ mod tests {
             .handle_http_request(HttpActorRequest::Write {
                 stream_id: 1,
                 data: data.clone(),
+                fin: false,
                 reply: write,
             })
             .await
@@ -4089,7 +4149,7 @@ mod tests {
         // The reply cannot fit even as a parked write. Preserve the
         // control reserve for its single RESET and release the request.
         let (tx, rx) = oneshot::channel();
-        actor.http_write(1, vec![5; 180], tx).await.unwrap();
+        actor.http_write(1, vec![5; 180], false, tx).await.unwrap();
         assert!(!rx.await.unwrap());
         assert_eq!(reset_frames(&mut carrier).len(), 1);
         assert_eq!(drain_spill(&mut actor, &mut control).len(), 1);
@@ -4259,11 +4319,11 @@ mod tests {
         http.response_limit = Some(256);
         actor.streams.insert(1, http_stream(Some(http)));
         let (tx, rx) = oneshot::channel();
-        actor.http_write(1, vec![1; 256], tx).await.unwrap();
+        actor.http_write(1, vec![1; 256], false, tx).await.unwrap();
         assert!(rx.await.unwrap());
         assert!(matches!(receiver.try_recv(), Ok(CarrierCommand::Frame(_))));
         let (tx, mut rx) = oneshot::channel();
-        actor.http_write(1, vec![2; 256], tx).await.unwrap();
+        actor.http_write(1, vec![2; 256], false, tx).await.unwrap();
         assert!(matches!(
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)

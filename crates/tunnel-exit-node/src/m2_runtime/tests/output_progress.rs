@@ -352,6 +352,7 @@ async fn progress_retries_parked_http_data_and_fin_after_same_stream_prefix() {
         .handle_http_request(HttpActorRequest::Write {
             stream_id: 1,
             data: vec![0x02, 0x03],
+            fin: false,
             reply: write,
         })
         .await

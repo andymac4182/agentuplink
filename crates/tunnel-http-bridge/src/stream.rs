@@ -612,6 +612,24 @@ impl FrameReceiver {
         Bytes::from(joined)
     }
 
+    /// Take the FIN if it is the next queued item, without waiting.
+    pub(crate) fn take_ready_fin(&mut self) -> bool {
+        if self.pending.is_none() {
+            self.pending = self.rx.try_recv().ok();
+        }
+        if !matches!(
+            self.pending,
+            Some(Envelope {
+                frame: Some(Frame::Fin),
+                ..
+            })
+        ) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+
     /// Terminal discard after a local failure: consume in-flight peer frames
     /// without delivering them until the peer's own FIN, RESET or carrier
     /// loss, so the peer learns of the reset in order instead of seeing its
