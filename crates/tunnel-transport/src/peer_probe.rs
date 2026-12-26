@@ -186,6 +186,15 @@ pub async fn serve_peer_probe(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            // Before the next one: it holds its memory until then, and there may
+            // always be a next one.
+            Some(result) = tasks.join_next() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer probe connection closed"),
+                    Err(error) => return Err(PeerProbeError::Task(error)),
+                }
+            }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
                 let permit = match permits.clone().try_acquire_owned() {
@@ -206,13 +215,6 @@ pub async fn serve_peer_probe(
                         serve_incoming_connection(connection, &approved_pins, &limits, connection_cancel).await
                     }).await.map_err(|_| PeerProbeError::Timeout)?
                 });
-            }
-            Some(result) = tasks.join_next() => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer probe connection closed"),
-                    Err(error) => return Err(PeerProbeError::Task(error)),
-                }
             }
         }
     }

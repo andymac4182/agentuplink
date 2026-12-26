@@ -87,7 +87,7 @@ T3 Code and the connector. Its build folder needs a Linux build of T3 Code from
 server, and the `tunnel-exit-node` of this repository:
 
 ```sh
-cp packages/machine-manager/machine/{Dockerfile,start.mjs,access.mjs} target/debug/tunnel-exit-node "$BUILD"
+cp packages/machine-manager/machine/{Dockerfile,start.mjs,access.mjs,setup.mjs} target/debug/tunnel-exit-node "$BUILD"
 docker build -t agentuplink-t3-machine "$BUILD"      # which also has t3/, unpacked
 TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379 \
   node scripts/t3-connect/machine.mjs agentuplink-t3-machine ../t3code
@@ -171,6 +171,83 @@ the App at GitHub. Whoever leaves the team has their machines paused, which ends
 The manager has only been tested with a pretend GitHub, which checks signatures, tokens and
 real `git` requests as GitHub's documents describe them.
 
+## How large a machine is
+
+Providers let one say this in quite different ways. Some take any number of processors and any
+memory, some have a list, and some hold the memory to a ratio of the processors. So each
+provider describes its own inputs, and an app shows them without knowing the rules:
+
+```json
+{ "inputs": [
+    { "id": "kind", "label": "Kind of CPU", "kind": "choice", "value": "performance",
+      "options": [{ "value": "shared", "label": "Shared" }, { "value": "performance", "label": "Performance" }] },
+    { "id": "memoryGb", "label": "Memory", "kind": "number", "value": 16,
+      "min": 16, "max": 64, "step": 2, "unit": "GB", "optional": false } ],
+  "changed": ["memoryGb"],
+  "size": { "cpus": 8, "memoryGb": 16, "diskGb": null, "arch": "x64" },
+  "estimatedUsdPerHour": 0.43, "limitUsdPerHour": null }
+```
+
+- **There are two kinds:** a `choice` from a list, and a `number` with a least, a most and steps.
+  An `optional` number may be `null`, for whatever the provider gives.
+- **After each change the app asks again** with `{ "values": { "kind": "performance", … } }`, and
+  shows what comes back. `changed` names what no longer fitted and became the nearest that does.
+  The limits of an input depend only on those before it, so nothing jumps above the one that
+  someone just changed.
+- **`id` is for the app's own words.** Apps translate `size`, `cpus`, `memoryGb`, `diskGb` and
+  `arch`, and show `label` for any other.
+- **A provider may have no inputs,** as when a template already has its size.
+
+`size` of `POST /v1/machines` is either such `values` or the name of a size in the settings.
+Nobody gets another size than they asked for: it is refused with `unsupported` and the `inputs`.
+
+An admin decides who may use them. With no `sizes` in the settings, people set the inputs
+themselves. Once an admin names some, as `{ "usual": { "values": { … } } }`, people choose from
+those, unless `ownSizes` is `true`. `limits.usdPerHour` holds either to a price for one machine.
+The price of a named size is from the day that it or the provider's key was last saved.
+
+Settings that the first version saved have no prices, so nobody can start a machine with them:
+the answer is `settings_outdated`, and `/v1/machine-options` and an admin's
+`/v1/machine-settings` say `needsSaving`. Machines that exist go on. An admin sees the nearest
+sizes that the provider has, and only has to save them. `size_gone` is the answer to a name
+that is not in the settings any more.
+
+## What a repository runs first
+
+A repository can say in its `t3.json` what a new copy of it needs, as T3 Code has it for
+worktrees: the first of `scripts` with `runOnWorktreeCreate`. On a cloud machine **it runs only
+after the machine's person has read that command and said yes**. Nobody can say it for them,
+an admin neither.
+
+The list has it as `setup`, with the `command` and a `state`: `asks`, `approved`, `running`,
+`done`, `failed` with an `exitCode` (`null` when it was cut off), `skipped` or `unsupported`.
+`POST /v1/machines/{id}/setup` answers with the same `command`, `run` and perhaps `remember`.
+What runs is that text, whatever the file says by then. With `remember` the same command of the
+same repository runs on that person's next machines without a question, for 90 days after they
+last said so, until they answer one with `"run": false` or leave the team. That is a yes to the
+command and not to what it leads to: `npm ci` runs whatever the repository names that day.
+
+**It cannot read a token, or the person's sign-ins.** It runs as another user of the image,
+`setup`, with an environment of its own:
+
+- The agents' home folder, the programs that hold the tokens, and what the machine was started
+  with are closed to it. It has the network, as any program there.
+- It gets a copy of the repository in the repository's place, and not the repository. If it
+  could change files that belong to the agents' user, it could make a folder that git trusts,
+  with settings that start a program when T3 Code looks at it.
+- When it is over, or after half an hour, every program of that user is ended. Only then does
+  the machine take over what it made: new files, and new content of files that were there. The
+  history, git's settings and whatever it deleted stay as they were.
+- What it printed is on the machine, in `/tmp/agentuplink-setup/log`.
+
+After that its files are part of the repository's folder like any other. An agent that runs the
+repository's tests runs its code as the agents' user, who can ask for the tokens.
+
+While it runs the machine counts as busy. A machine that loses its power meanwhile puts the
+repository back when it runs again, and the setup is `failed`. A command that cannot be shown as
+it is, because it is over 2,000 characters or has characters that hide or turn text, is
+`unsupported`, and so is every one at a provider that cannot run a program as another user.
+
 ## Its AI provider
 
 Each customer adds **an API key of their own**, and the agents on its machines work with it.
@@ -241,13 +318,15 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 
 | Call | What it does |
 | --- | --- |
-| `GET /v1/machine-options` | Sizes with an estimated price, repositories, limits |
+| `GET /v1/machine-options` | Sizes that an admin named with an estimated price, whether people may say one themselves (`ownSizes`), repositories, limits, and whether the asker is an admin (`isAdmin`), who can set them up |
+| `POST /v1/machine-size` | The provider's own [inputs for a size](#how-large-a-machine-is), as they are after `values` |
 | `POST /v1/machines` | Asks for a machine: `requestId`, `size`, `repository`, `branch`, `prompt`, `startedFrom` |
 | `GET /v1/machines` | The person's machines, and a `cursor` |
 | `GET /v1/machines/changes?after=` | Waits up to 25 seconds for the next change after a cursor. `reset` means: read the list again |
 | `POST /v1/machines/{id}/pause`, `/resume`, `/extend` | |
+| `POST /v1/machines/{id}/setup` | The person's answer to [what the repository wants to run](#what-a-repository-runs-first) |
 | `DELETE /v1/machines/{id}` | Refuses with `unsaved_work` unless nothing would be lost, and says what in `work`. A paused machine always needs the confirmation |
-| `GET`, `PUT /v1/machine-settings` | Admins: sizes, image, repositories, limits, idle time |
+| `GET`, `PUT /v1/machine-settings` | Admins: sizes, whether people may say one themselves, image, repositories, limits, idle time. `GET` also says which cloud and AI providers there are to choose from (`offers`) |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
 | `GET`, `PUT`, `DELETE /v1/machine-github` | Admins: the customer's own [GitHub App](#its-repository), and what it opens |
 | `PUT`, `DELETE /v1/machine-ai-keys/{provider}` | Admins: the customer's own key at an [AI provider](#its-ai-provider) |
@@ -274,7 +353,7 @@ told and wants it anyway. An admin's `?everyone=1` lists the whole team's.
 
 A refusal has an `error` for the app to put into words: `limit_reached`,
 `budget_reached`, `repository_not_allowed`, `busy`, `unsaved_work`, `changed`,
-`not_set_up`, `provider_refused`, `provider_unavailable`, `machines_exist`,
+`not_set_up`, `settings_outdated`, `size_gone`, `provider_refused`, `provider_unavailable`, `machines_exist`,
 `github_refused`, `github_unavailable`, `ai_refused`, `ai_unavailable`, `unsupported`, `forbidden`, `not_found`, `invalid`,
 `unavailable`.
 
@@ -405,7 +484,7 @@ own records it needs Redis persistence.
 
 ## Adding a provider
 
-A driver has five calls: `describe`, `create`, `get`, `list` and `delete`. It adds
+A driver has six calls: `describe`, `sizing`, `create`, `get`, `list` and `delete`. It adds
 `pause`, `resume`, `renew` and `run` where the provider can. [`driver.ts`](../packages/machine-manager/src/driver.ts)
 says what each has to promise. Then it passes the shared tests:
 
@@ -413,9 +492,25 @@ says what each has to promise. Then it passes the shared tests:
 import { driverContract } from '@agentuplink/machine-manager/testing';
 ```
 
-They ask for the same machine twice, lose an answer, start a second manager, delete
+`sizing` gives the [inputs for a size](#how-large-a-machine-is), what they come to and the price
+for an hour. With `SizeForm` it reads like the provider's own rules:
+
+```ts
+async sizing(image, asked) {
+  const form = new SizeForm(asked);
+  const cpus = form.number('cpus', { min: 1, max: 8, usual: 2 });
+  const memoryGb = form.number('memoryGb', { min: cpus * 2, max: cpus * 8, step: 2, unit: 'GB', usual: cpus * 4 });
+  return form.done({ cpus, memoryGb, diskGb: null, arch: 'x64' }, cpus * 0.05);
+}
+```
+
+`create` refuses what `sizing` would change. An input has to be one that the provider holds to.
+Docker has none for the disk on most computers: many of its ways to store files take a size and
+then do not hold to it, as we saw a container with 100 MB write 300.
+
+The tests set every input to each of its ends, ask for the same machine twice, lose an answer, start a second manager, delete
 twice, pause with work on the disk, tell one run from the next, let a machine's time run out with no manager, run a
-program, and check each error. They fail if anything is left at the provider.
+program, run one as another user, and check each error. They fail if anything is left at the provider.
 
 ## How many machines
 
