@@ -4293,7 +4293,7 @@ async fn handle_peer_ingress_inner(
 ) -> Result<(), PeerRuntimeError> {
     let envelope = request.envelope().clone();
     let destination = envelope.destination.clone();
-    let now = Utc::now();
+    let started = crate::routing::AuthorityReadStart::here();
     // Every refusal before the stream is split is answered on this request's
     // own stream (task row M7-C110); see `reject_owner_changed`.
     // A permitted consumer's read brings the ownership with it.  Any other
@@ -4319,10 +4319,13 @@ async fn handle_peer_ingress_inner(
         Some(read) => Ok(read.0),
         None => {
             catalog
-                .current_owner(destination.tenant_id, destination.device_id, now)
+                .current_owner(destination.tenant_id, destination.device_id, started.now())
                 .await
         }
     };
+    // The reads can take a while.  What they found is judged when they are
+    // done, not when they began.
+    let now = started.now();
     let owner = match owner {
         Ok(Some(owner)) => owner,
         Ok(None) => {
@@ -4393,14 +4396,13 @@ async fn handle_peer_ingress_inner(
 
     match envelope.request.clone() {
         InternalRequest::DeviceControl(request_body) => {
-            let device =
-                match resolve_peer_device(&catalog, &request_body.authentication, now).await {
-                    Ok(device) => device,
-                    Err(error) => {
-                        refuse_peer_admission(request, &error).await;
-                        return Err(error);
-                    }
-                };
+            let device = match resolve_peer_device(&catalog, &request_body.authentication).await {
+                Ok(device) => device,
+                Err(error) => {
+                    refuse_peer_admission(request, &error).await;
+                    return Err(error);
+                }
+            };
             handle_peer_device_control(
                 request,
                 handle.clone(),
@@ -4411,14 +4413,13 @@ async fn handle_peer_ingress_inner(
             .await
         }
         InternalRequest::DeviceData(request_body) => {
-            let device =
-                match resolve_peer_device(&catalog, &request_body.authentication, now).await {
-                    Ok(device) => device,
-                    Err(error) => {
-                        refuse_peer_admission(request, &error).await;
-                        return Err(error);
-                    }
-                };
+            let device = match resolve_peer_device(&catalog, &request_body.authentication).await {
+                Ok(device) => device,
+                Err(error) => {
+                    refuse_peer_admission(request, &error).await;
+                    return Err(error);
+                }
+            };
             handle_peer_device_data(request, handle.clone(), device, fault).await
         }
         InternalRequest::ConsumerStreams(request_body)
@@ -4548,11 +4549,11 @@ async fn refuse_peer_admission(request: InboundPeerRequest, error: &PeerRuntimeE
 async fn resolve_peer_device(
     catalog: &SharedCatalog,
     authentication: &tunnel_cluster::envelope::DeviceAuthenticationContext,
-    now: chrono::DateTime<Utc>,
 ) -> Result<tunnel_catalog::DeviceIdentity, PeerRuntimeError> {
     let certificate = &authentication.certificate;
+    let started = crate::routing::AuthorityReadStart::here();
     let device = catalog
-        .resolve_device(&certificate.spki_fingerprint, now)
+        .resolve_device(&certificate.spki_fingerprint, started.now())
         .await
         .map_err(|_| PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned()))?
         .ok_or_else(|| {
@@ -4564,7 +4565,7 @@ async fn resolve_peer_device(
         || !device.device_active
         || !device.credential_active
         || device.credential_revoked_at.is_some()
-        || device.expires_at <= now
+        || device.expires_at <= started.now()
     {
         return Err(PeerRuntimeError::Membership(
             "device credential is not active".to_owned(),

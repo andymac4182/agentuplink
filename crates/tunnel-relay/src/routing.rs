@@ -780,19 +780,18 @@ where
     }
 
     /// [`Self::resolve`], also returning the wall time the route is known
-    /// at: the caller's `now` for a cached route, and for a catalog read the
-    /// caller's time plus the lookup's monotonic duration.  A caller that
-    /// binds a remote read afterwards ([`Self::bind_remote`]) must cache it
-    /// from that time, not from before the lookup, or a slow read would
-    /// receive a cache lifetime its lease no longer covers.
+    /// at: the caller's time plus how long the cache or the catalog took.  A
+    /// caller that binds a remote read afterwards ([`Self::bind_remote`]) must
+    /// cache it from that time, not from before the lookup, or a slow read
+    /// would receive a cache lifetime its lease no longer covers.
     pub(crate) async fn resolve_observed(
         &self,
         scope: OwnerScope,
         now: DateTime<Utc>,
         destination: Option<&VerifiedPeerBinding>,
     ) -> Result<(OwnerRoute, DateTime<Utc>), OwnerRoutingError> {
-        if let Some(route) = self.try_cached(scope, now, destination).await {
-            return Ok((route, now));
+        if let Some(cached) = self.try_cached(scope, now, destination).await {
+            return Ok(cached);
         }
         self.lookup_observed(scope, now, destination).await
     }
@@ -896,6 +895,7 @@ where
         Ok(self
             .try_cached(scope, observed_at, Some(binding))
             .await
+            .map(|(cached, _)| cached)
             .filter(|cached| cached.owner_token().epoch >= route.owner_token().epoch)
             .unwrap_or(route))
     }
@@ -991,20 +991,25 @@ where
         self.cache.send(RouteCacheCommand::Clear).await;
     }
 
+    /// The cached route, and the wall time at which it still held.
     async fn try_cached(
         &self,
         scope: OwnerScope,
         now: DateTime<Utc>,
         destination: Option<&VerifiedPeerBinding>,
-    ) -> Option<OwnerRoute> {
-        let monotonic_now = Instant::now();
+    ) -> Option<(OwnerRoute, DateTime<Utc>)> {
+        let asked = Instant::now();
         // The cache task drops an entry whose owner lease has expired.
         let entry = self.cache.lookup(scope, now).await?;
+        // The task may have been behind, or this one woken late. Everything
+        // below is judged when the answer is here, not when it was asked for.
+        let monotonic_now = Instant::now();
+        let now = wall_after(now, monotonic_now.duration_since(asked));
         // Keep an expired observation as a generation fence until the owner
         // lease itself expires.  Otherwise a delayed, lower-epoch catalog
         // response could repopulate the cache after the short route TTL and
         // resurrect a predecessor during a handover.
-        if monotonic_now >= entry.expires_at {
+        if monotonic_now >= entry.expires_at || entry.owner.lease_expires_at <= now {
             return None;
         }
 
@@ -1020,13 +1025,12 @@ where
                 // cached owner; a different boot/node must not reuse it.
                 return None;
             }
-            return Some(OwnerRoute::Remote {
-                owner: entry.owner,
-                peer: Some(binding.clone()),
-            });
+            let peer = Some(binding.clone());
+            let owner = entry.owner;
+            return Some((OwnerRoute::Remote { owner, peer }, now));
         }
 
-        Some(OwnerRoute::Local { owner: entry.owner })
+        Some((OwnerRoute::Local { owner: entry.owner }, now))
     }
 
     fn classify(
@@ -1610,7 +1614,7 @@ pub(crate) mod tests {
             )
             .await;
 
-        let route = router
+        let (route, _) = router
             .try_cached(scope, now, None)
             .await
             .expect("newer route remains cached");
@@ -1678,6 +1682,46 @@ pub(crate) mod tests {
         );
         assert!(router.try_cached(scope, now, None).await.is_none());
         assert!(router.cache.peek(scope).await.is_some());
+    }
+
+    /// The cache's task can be behind, and then the answer is as old as the
+    /// wait: what expired meanwhile is no route any more.
+    #[tokio::test]
+    async fn a_route_that_expires_while_its_lookup_waits_is_not_used() {
+        const TTL: Duration = Duration::from_millis(40);
+        let now = Utc::now();
+        let scope = OwnerScope::new(Uuid::from_u128(1), Uuid::from_u128(2));
+        let lease = now + ChronoDuration::seconds(30);
+        let router = OwnerRouter::with_cache_ttl(
+            Arc::new(TestDirectory::new(owner_with_epoch(
+                "node-a", "boot-a", 2, lease,
+            ))),
+            identity(),
+            TTL,
+        )
+        .expect("cache policy");
+        let release = router.stall(false).await;
+        let mut other = owner_with_epoch("node-a", "boot-a", 1, lease).token;
+        other.device_id = Uuid::from_u128(3);
+        router
+            .cache_owner(
+                scope,
+                owner_with_epoch("node-a", "boot-a", 1, lease),
+                now,
+                None,
+            )
+            .await;
+        let cached = router.resolve(scope, now, None).await.expect("a route");
+        assert_eq!(cached.owner_token().epoch, 1, "fresh, so from the cache");
+        router
+            .cache
+            .send(RouteCacheCommand::Leave(Box::new(other)))
+            .await;
+        let (route, ()) = tokio::join!(router.resolve(scope, now, None), async {
+            tokio::time::sleep(TTL * 2).await;
+            drop(release);
+        });
+        assert_eq!(route.expect("a route").owner_token().epoch, 2);
     }
 
     #[tokio::test]

@@ -14,9 +14,11 @@ what each costs and how it was measured.
 | It passes only unencrypted HTTP/1.1, with WebSockets | `http1-plain` |
 | A firewall lets through only TLS that announces HTTP/1.1 | `http1` |
 
-On a link of 20 ms or more that can lose packets, also set
-`peer_congestion = "bbr"`. It matters far more than the HTTP version: see
-[the results](#results).
+On a link of 20 ms or more that can lose packets, `peer_congestion = "bbr"`
+matters far more than the HTTP version: see [the results](#results). **Set it
+only where the relays have the whole path to themselves.** On a shared link it
+leaves almost nothing to other traffic, your own exits included: see
+[BBR beside other traffic](http-versions-with-loss.md#bbr-beside-other-traffic).
 
 ```toml
 [cluster]
@@ -53,14 +55,49 @@ your own server reads the same settings: see the
   `peer_transport` on each. Relays from before December 26, 2026 take only
   HTTP/3, so keep it in the list until they are gone.
 
-The list is in your order. A relay does not measure which one is faster.
+The list is in your order. To let each relay measure its links and choose, use
+`"auto"`.
+
+### Let the relay choose
+
+`peer_transport = "auto"` is off by default and is still being measured under
+changing links. It means:
+
+- HTTP/3 connections stand between the relays as with the default. Where UDP
+  does not get through, everything goes over HTTP/2.
+- While a link is **near and clean**, calls take an HTTP/2 connection beside
+  them, since that is less work for both relays. When the link stops being so,
+  new calls take HTTP/3 again. Open ones end where they began, and none is sent
+  twice. A call never waits for that second connection.
+- What can stay open for long always takes HTTP/3: the data connection of an
+  exit, WebSockets, CONNECT and event streams.
+
+| | Calls go to HTTP/2 | Calls go back to HTTP/3 |
+| --- | --- | --- |
+| Round trip | under 3 ms | over 6 ms in five looks |
+| Packets lost, both ways | under 1 in 50,000, over 300,000 packets and a minute | lost some in three looks, and 1 in 10,000 or more since the first of them |
+| No answer from the other relay | | two looks |
+
+A relay looks at each link once a second, and leaves out one that carries fewer
+than 100 packets. Loss is judged by packets and not by time, because a few
+packets cannot show a rate that low. At 1 in 10,000 a link with 10,000 packets
+a second is left after about 3 seconds, and one with 100 after about 5 minutes.
+After each return the next try waits twice as long, from one minute up to 30.
+
+Each relay counts what it sends, and tells the other when that asks. An older
+relay does not, and keeps HTTP/3. So does every relay on macOS and Windows,
+where the counts of a TCP connection cannot be read. `peer_accept` is HTTP/3
+and HTTP/2 unless you set it. A relay that takes no HTTP/2 stays on HTTP/3.
 
 ### See what is in use
 
 The log line `chose how to reach a relay peer` names the peer, the transport,
 the one before it and the preferred one, each time that changes. The metric
 `tunnel_relay_peer_connections{transport="http2"}` counts the connections over
-each listed transport.
+each listed transport. With `"auto"`,
+`tunnel_relay_peer_transport_choices{transport="http2",why="near_and_clean"}`
+counts the other relays whose calls take that transport for that reason, and a
+log line says each change with the reason and the round trip.
 
 ### How many calls
 
@@ -112,7 +149,8 @@ how the sender reacts to loss decides nearly everything.
 
 These numbers are from commit `67972212`, before HTTP/3 between relays got a
 smaller window for each stream, which slows one large HTTP/3 transfer. The
-others had 1.25 MB then and have 384 KiB now.
+others had 1.25 MB then and have 384 KiB now. For later numbers with 0 to 3%
+loss see [HTTP versions on links that lose packets](http-versions-with-loss.md).
 
 ### Far links
 
@@ -170,7 +208,9 @@ Those two transfers together, MB/s:
   for 4 MiB. Linux gives at most `net.core.rmem_max`, so
   [raise it](#tune-the-hosts).
 - **BBR** was 9 to 40 times faster at 80 ms with loss, on every version.
-  CUBIC takes each lost packet for a full network.
+  CUBIC takes each lost packet for a full network. It takes that
+  speed [from others on the same link](http-versions-with-loss.md#bbr-beside-other-traffic)
+  too.
 - **With BBR and loss, HTTP/3 has the lower delays.** On TCP one lost packet
   holds back every call behind it. HTTP/3 delays only the call that lost it.
 - **At 200 ms HTTP/3's small calls wait for a free stream.** A connection
@@ -286,7 +326,9 @@ TCP with a tuned host and 4 MiB for UDP.
 What this does not show:
 
 - **Real networks.** Loss came at random, not in bursts, and the rate never
-  changed. BBR was not run beside other traffic on the same link.
+  changed.
+- **BBR beside other traffic,** which is
+  [a run of its own](http-versions-with-loss.md#bbr-beside-other-traffic).
 - **Network cards** that do part of the work, and hosts with many cores.
 - **Whole relays at these loads.** The harness runs three real relays on each
   version and checks that they work, not how fast.

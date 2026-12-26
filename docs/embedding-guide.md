@@ -253,7 +253,7 @@ allowed_ports = [8443]                           # default [8443]; must contain 
 # require_private_ip = true                      # default; must stay true when allowed_hosts is empty
 
 # What the instances use between them (relay-mesh-http.md). Every instance must accept what the others use.
-# peer_transport = "http3"                       # or http2, http1, http2-plain, http1-plain, or a list, the preferred one first
+# peer_transport = "http3"                       # or http2, http1, http2-plain, http1-plain, a list, the preferred one first, or "auto"
 # peer_accept = ["http3"]                        # absent = what peer_transport names
 # peer_congestion = "cubic"                      # or bbr, for long links that lose packets
 
