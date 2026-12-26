@@ -2809,9 +2809,10 @@ impl PeerExchange {
         route_hook: Option<Arc<RouteUnreachableHook>>,
     ) -> Result<Self, PeerRuntimeError> {
         let (mut send, recv) = stream.split();
-        let budget = connection_budget
-            .open_stream()
-            .map_err(PeerFrameError::from)?;
+        // No room for the envelope is no room for the request: nothing of it
+        // has been sent, and the caller hears that.
+        let full = |_| PeerRuntimeError::Transport(PeerTransportError::Capacity);
+        let budget = connection_budget.open_stream().map_err(full)?;
         let admission_cancellation = admission_context
             .as_ref()
             .map(PeerAdmissionCancellation::token);
@@ -2824,7 +2825,10 @@ impl PeerExchange {
                 },
             ));
         }
-        let record = budget.encode_parts(PeerRecordKind::CompleteControlText, &[&bytes])?;
+        let record = match budget.encode_parts(PeerRecordKind::CompleteControlText, &[&bytes]) {
+            Err(PeerFrameError::Resource(error)) => return Err(full(error)),
+            encoded => encoded?,
+        };
         if let Err(error) =
             send_record(&mut send, &budget, &record, admission_context.as_ref()).await
         {

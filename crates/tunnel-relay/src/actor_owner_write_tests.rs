@@ -1077,8 +1077,11 @@ async fn an_idle_session_without_an_answer_ends_before_its_lease() {
     let mut fixture = owned_session_fixture("held-to-the-end").await;
     let key = fixture.key.clone();
     eligible_identity_round(&mut fixture);
-    leave_lease_time(&mut fixture, Duration::from_millis(700));
-    let safe_end = Instant::now() + Duration::from_millis(700);
+    // The checks come after 0, then at most 250 and 750 ms. The next pause is
+    // 750 ms or more, too long for this lease, so half a second stays spare.
+    let left = Duration::from_millis(1_300);
+    leave_lease_time(&mut fixture, left);
+    let safe_end = Instant::now() + left;
     fixture.catalog.set_owner_read(OwnerReadMode::TimeOut);
     fixture
         .actor
