@@ -340,10 +340,20 @@ pub async fn run() -> Outcome {
         .flatten()
         .map(|it| it.errors.load(Relaxed))
         .sum();
+    let carried = || {
+        let sum = |way: usize| {
+            let of =
+                |it: &Arc<Targets>| (it.carried[way].load(Relaxed), it.reads[way].load(Relaxed));
+            let each = all_targets.iter().map(of);
+            each.fold((0, 0), |sum, it| (sum.0 + it.0, sum.1 + it.1))
+        };
+        [sum(0), sum(1)]
+    };
     say(
         "exits",
         json!({"up": up(&all_exits), "of_each": options.exits,
             "ramp_seconds": (now() - ramp) as f64 / 1_000.0, "failed_attempts": errors,
+            "each_exit_sent_and_received_bytes_to_connect": carried().map(|it| it.0 / total as u64),
             "memory_mib_redis_authority_relays": groups.iter().map(Group::memory).collect::<Vec<_>>(),
             "spread": spread(&groups[0]).await}),
     );
@@ -380,8 +390,19 @@ pub async fn run() -> Outcome {
     sleep(Duration::from_secs(3)).await;
     let steady = now();
     let before: Vec<_> = groups.iter().map(Group::cpu).collect();
+    let carried_before = carried();
     let half = Duration::from_secs(options.seconds / 2);
     sleep(half).await;
+    let per_exit: Vec<_> = carried()
+        .iter()
+        .zip(carried_before)
+        .map(|(now, then)| {
+            let each = |count: u64| {
+                (count as f64 / total as f64 / half.as_secs_f64() * 100.0).round() / 100.0
+            };
+            [each(now.0 - then.0), each(now.1 - then.1)]
+        })
+        .collect();
     let stopped = now();
     let cores: Vec<Vec<f64>> = groups
         .iter()
@@ -398,7 +419,8 @@ pub async fn run() -> Outcome {
         .collect();
     say(
         "steady",
-        json!({"up": up(&all_exits), "cores_redis_authority_relays": cores}),
+        json!({"up": up(&all_exits), "cores_redis_authority_relays": cores,
+            "each_exit_sent_and_received_bytes_and_reads_a_second": per_exit}),
     );
 
     let mut back = None;
