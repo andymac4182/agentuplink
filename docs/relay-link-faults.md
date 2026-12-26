@@ -9,8 +9,9 @@ With `cluster.tolerated_unreachable_peers = 1`, and the same over HTTP/3, HTTP/2
 | The link | Calls over it | All other calls |
 | --- | --- | --- |
 | cut for 12 s, both ways | fail within 1.6 s, then at once; back 0.2 to 0.7 s after the cut ends | none failed |
-| cut for 2 s, every 5 s | half of them answered, where the link was good 53% of the time | none failed |
+| cut for 2 s, every 5 s | 36 to 60% answered, where the link was good 53% of the time; back 0.3 s after each cut over HTTP/3, and after 0.5 to 2 s over TCP | none failed |
 | loses 5% in spells of about 0.2 s | 94% answered | none failed |
+| drops all UDP, with `["http3", "http2"]` as transports | go over HTTP/2 after 2.4 s | none failed |
 | one relay frozen for 2 or 6 s | those the frozen relay still answers wait for it; the others fail within 1.7 s, then at once | none failed between the other two |
 
 Before these changes, over HTTP/2, a call on a dead link waited up to 15 s, and the link stayed out of use for up to 12 s after it worked again.
@@ -60,7 +61,7 @@ Loss in one direction only slows what is sent that way: with 1% on the way of th
 ## Packets that are too large
 
 - **UDP.** When a path begins to drop packets over 1,300 bytes, HTTP/3 finds out by itself: no call failed, and the slowest took 90 ms. A path that does not carry 1,200 bytes carries no QUIC at all.
-- **TCP.** When a path drops large packets and no router says so, a connection over HTTP/2 or HTTP/1.1 stops, and new ones do not get through their handshake. The link stays out of use until the path is repaired. Linux finds the size by itself with `net.ipv4.tcp_mtu_probing = 1` on the hosts, which is off by default.
+- **TCP.** When a path drops large packets and no router says so, a connection over HTTP/2 or HTTP/1.1 stops, and new ones do not get through their handshake. The link stays out of use until the path is repaired. Linux finds the size by itself with `net.ipv4.tcp_mtu_probing = 1` on the hosts, which is off by default: with it the link worked again after 6 s.
 
 ## Not measured
 
