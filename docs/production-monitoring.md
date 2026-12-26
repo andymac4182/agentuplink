@@ -597,6 +597,16 @@ tunnel_relay_actor_maintenance_queued
 tunnel_relay_actor_maintenance_in_flight
 ```
 
+Open streams renew their permission in Redis about every second. These two
+count the renewals that got no answer at first, and those of them that a
+repeated read answered in time. The difference is the streams that ended for
+want of an answer:
+
+```promql
+tunnel_relay_actor_stream_renewals_unanswered_total
+tunnel_relay_actor_stream_renewals_answered_late_total
+```
+
 The `AgentUplinkLeaseRenewalLate` warning flags a reachable relay when
 any sample in the last minute shows a confirmed lease at least 22 s old.
 This threshold leaves 8 s on the standard 30 s lease at the instant of

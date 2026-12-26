@@ -1,6 +1,8 @@
 # Design: ride out a short Redis gap (T3C-60)
 
-Status: proposed, not built. Decisions for the owner are at the end.
+Status: part 1 is built on the branch `claude/redis-gap-streams` and waits for
+review. Part 2 is not built; it belongs to the work on `claude/redis-use`.
+Decisions for the owner are at the end.
 
 A restart of Redis takes a fraction of a second, but it can cut off apps and
 machines. Two reads of Redis are to blame, and either one is enough:
@@ -28,8 +30,23 @@ Redis (`run_changed`), and its sessions end as they do now.
 - Ten restarts of an empty Redis on the same Mac took 151 to 181 ms each. The
   tracker called the gap "a second", which was a guess and too long.
 
-**Not known: which of the two reads cut the apps off.** The relay's log showed
-sessions ended by a failed check. Nobody counted streams that ended alone.
+- With 20,000 idle exits a restart drops about 1,700. Nearly all of those that
+  the relay ended failed in the **lease renewal** while Redis was loading
+  (`renew_owner`, `redis_backend`), not in the device read. That fits the
+  arithmetic: each lease is renewed every 10 s, so about 2,000 renewals fall
+  into any one second. `scripts/relay-fleet.py` repeats it with `--faults redis-restart,redis-restart:3,redis-pause:4`.
+
+**Both reads cut apps off, about equally often.** 24 open streams went through
+a relay while its connections to Redis were cut for 0.3 s, eight times:
+
+| | Gaps | Streams still open | Renewals that got no answer |
+| --- | --- | --- | --- |
+| The session's own check failed | 4 | 0 of 96 | 16 |
+| It did not, with part 1 | 4 | 96 of 96 | 50, all answered by a repeat |
+| It did not, without part 1 | 1 | 19 of 24 | 5, each ended its stream |
+
+So part 1 alone helps in about half of such gaps, and part 2 is needed for the
+others (`open_streams_outlast_a_short_gap` in `failures.rs`).
 
 ## What happens now
 
@@ -58,16 +75,47 @@ until the first of these, and then refuses as now:
   request arrived.
 
 Neither moves. For HTTP that leaves about 1.0 to 1.5 s, less the time to
-reconnect. Each try is a new read and is judged like the first. A refusal ends
-the stream at once. The tries of all streams share a fixed number of turns, as
-the checks of held sessions do. The first permission of a new stream is not
+reconnect. This helps when a read fails *at once*: the connection is refused or
+lost, or Redis is loading, as in a restart. A read that Redis never answers
+fails after 2 s, and with the default window no time is left then. A Redis that
+is only silent for a shorter time answers the first read late, as now. Each try is a new read and is judged like the first. A refusal ends
+the stream at once. The tries of all streams share 64 turns, and shutdown ends them. The first permission of a new stream is not
 repeated: that request fails as now, `not_dispatched`.
 
 This needs no change in the exit, so released connectors gain from it too.
 
+**What counts as "no answer"** is one function for both parts,
+`CatalogError::is_no_answer`: no connection, a lost one, a reply that broke
+off, no reply in time, or `LOADING`. A write whose reply was lost is not in it, because it may have been
+done.
+
+**A Redis run whose proof is under way is no answer either.** A new connection
+proves the run before any read uses it. Reads wait for that, and time out if it
+takes too long, so they never see a proof that is not finished. Only a proof
+that *failed* is an answer.
+
+**Counted:** `tunnel_relay_actor_stream_renewals_unanswered_total` and
+`…_answered_late_total`, where an answer is the grant or a refusal. The
+difference is the streams that ended for want of an answer, or because the
+proof of a new Redis run failed.
+
 ## Part 2: sessions
 
-Two changes to the hold of M6-C894 (`actor_idle_identity.rs`).
+This part builds on the change number (M6-C900) and extends the hold of
+M6-C894 (`actor_idle_identity.rs`).
+
+**Most sessions need no hold in a short gap.** With the change number, one
+answer of Redis every half second confirms all settled sessions. So a session's
+*last confirmed read* is the newer of two times: when its own read was asked
+for, and when the last such answer was asked for that left it settled. An
+answer holds for 1.25 s. In a gap shorter than that only these are touched: a
+session whose own read or lease renewal falls into the gap, and one that is not
+settled. An unanswered change number ends nothing by itself.
+
+**A renewal that Redis refused with `LOADING` was never done.** The same goes
+for one that found no connection. Nothing is unknown then, the lease is as old
+as before, and the renewal is due again. The device still has to be confirmed.
+This is what drops the 1,700.
 
 **It starts for every kind of silence, not only a late reply.**
 
@@ -75,13 +123,14 @@ Two changes to the hold of M6-C894 (`actor_idle_identity.rs`).
 | --- | --- | --- |
 | Connection refused or lost, or no reply in time | no answer | hold |
 | Redis says `LOADING` (reading its file after a restart) | no answer | hold |
-| `run_changed`, `continuity`, `persistence`, `unbound` | not proven to be our Redis | end |
+| The proof of a new Redis run is under way | no answer | hold |
+| The proof failed: `run_changed`, `continuity`, `persistence`, `unbound` | not our Redis | end |
 | Device, credential, owner, node fence or incarnation differs | refused | end |
 | Any other error | not understood | end |
 
 `LOADING` needs a category of its own. Today it counts as `redis_backend`,
-together with errors that must end the session. Part 1 uses the same table.
-`read_until` needs the same change, or a refused connection during a hold still
+together with errors that must end the session. Part 1 uses the same table,
+through `is_no_answer`. `read_until` needs the same change, or a refused connection during a hold still
 ends the session.
 
 A renewal that was sent and lost its answer starts a hold too, and the hold
@@ -121,7 +170,9 @@ Everything else stays as M6-C894 has it:
 
 - Nothing new is admitted, and only a confirmed device, credential, owner and
   lease ends the hold.
-- It lasts at most until the lease minus its 9 s margin, the credential, or
+- **An idle session is held to the safe end of its lease**, as now. A shorter
+  limit, such as 5 s, would drop every idle exit when Redis is away for 10 s.
+- That is the lease minus its 9 s margin, or earlier if the credential ends or
   the next scheduled rotation is due. With a 30 s lease that is about 11 s
   after a refused connection and 5 to 9 s after a silent check. It is 3 s or
   less with the shortest lease (18 s), or if a rotation is due.
@@ -135,7 +186,8 @@ are.
 ### What operators see
 
 - One log line when a gap starts and one when it ends, with counts of sessions
-  held, confirmed and ended and of streams kept and ended.
+  held, confirmed and ended and of streams kept and ended. Part 1 only has its
+  two counters, because this line belongs to the relay's round of checks.
 - Metrics for the same counts.
 - A session that ends at the limit still says `AUTHORITY_UNAVAILABLE`.
 
@@ -151,7 +203,8 @@ are.
   for about 3 s by default, and its empty session until the hold ends.
   M6-C894 already allows the second.
 - **A Redis with old data.** The connection proves the restart before any read
-  runs on it. A Redis that fails the proof ends the session.
+  runs on it. While that is under way nothing is taken for true, and a Redis
+  that fails the proof ends the session.
 
 ## Not covered
 
@@ -175,18 +228,21 @@ Both exist today. They are read from the code, not reproduced.
 
 ## Build order
 
-1. **Measure.** Count which read ends what, and time the gap, in the limits
-   test on today's main.
-2. **Part 1**, alone, then measure again.
-3. **Part 2**, with both weaknesses.
+1. **Part 1**, with its counters: `claude/redis-gap-streams`. It leaves
+   `finish_maintenance_round` and `pump_maintenance` alone.
+2. **Part 2**, with both weaknesses and the rule that ends streams: on
+   `claude/redis-use`, which changes those two functions already.
 
 ## Tests
 
 All are short.
 
+Part 1 has `actor_renewal_repeat_tests.rs`, `only_silence_is_no_answer` and
+the 0.3 s gap above. For part 2:
+
 1. Actor tests with a catalog that can be told to fail:
-   - each row of the failure table, for a stream's renewal, for a check alone
-     and for a check with a lease renewal;
+   - each row of the failure table, for a check alone and for a check with a
+     lease renewal, and a proof that is still under way;
    - every limit, including an 18 s lease and an answer that comes too late;
    - a device revoked, a credential replaced and an owner changed in the gap;
    - a stream ends when its permission does, even if the device keeps sending
@@ -197,7 +253,8 @@ All are short.
    open. After 4 s the stream has ended and the session has not. After 30 s
    both have ended.
 3. `accept.mjs limits`, with a new check that a restart cuts off no app.
-4. Load: 20,000 sessions and a 0.5 s gap; count what was kept and lost.
+4. Load: 20,000 sessions and the three faults above; count what was kept and
+   lost, against the 1,700 of today.
 5. The usual full checks with the M7 harness, because this changes when a
    session ends.
 

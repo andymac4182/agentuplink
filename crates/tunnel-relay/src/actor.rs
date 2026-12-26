@@ -100,6 +100,8 @@ mod freeze_hold;
 mod idle_identity;
 #[path = "actor_late_resets.rs"]
 mod late_resets;
+#[path = "actor_renewal_repeat.rs"]
+mod renewal_repeat;
 use freeze_hold::sleep_until_hold_deadline;
 pub(crate) use freeze_hold::{ROTATION_FREEZE_ECHO_CODE, ROTATION_FREEZE_RETRY_AFTER_MS};
 
@@ -3892,15 +3894,13 @@ enum ResponseFrameUpdate {
     Invalid,
 }
 
-type ChallengeAuthorizationResult = Result<
-    (
-        Option<GrantSnapshot>,
-        Option<tunnel_catalog::OwnerClaim>,
-        Option<DeviceIdentity>,
-        Option<Instant>,
-    ),
-    String,
->;
+type ChallengeAuthority = (
+    Option<GrantSnapshot>,
+    Option<tunnel_catalog::OwnerClaim>,
+    Option<DeviceIdentity>,
+    Option<Instant>,
+);
+type ChallengeAuthorizationResult = Result<ChallengeAuthority, String>;
 
 type RegisterResolvedResult = Result<
     (
@@ -5584,6 +5584,10 @@ pub(crate) struct ActorLoad {
     maintenance_oldest_confirmed_lease_age_millis: AtomicU64,
     maintenance_queued: AtomicU64,
     maintenance_in_flight: AtomicU64,
+    /// Renewals of a stream's permission whose first read got no answer, and
+    /// those of them that a later read answered (T3C-60).
+    renewals_unanswered: AtomicU64,
+    renewals_answered_late: AtomicU64,
 }
 
 impl ActorLoad {
@@ -5691,6 +5695,10 @@ pub(crate) struct ActorLoadSnapshot {
     /// Current actor-owned maintenance backlog and authority in-flight count.
     pub(crate) maintenance_queued: u64,
     pub(crate) maintenance_in_flight: u64,
+    /// Renewals of a stream's permission whose first read got no answer, and
+    /// those of them that a later read answered.
+    pub(crate) renewals_unanswered: u64,
+    pub(crate) renewals_answered_late: u64,
 }
 
 /// A read-only hint. Only normal stream admission can reserve a slot.
@@ -6026,6 +6034,9 @@ impl RelayHandle {
             maintenance_in_flight: 0,
             idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
                 idle_identity::RECHECKS_IN_FLIGHT,
+            )),
+            renewal_repeat_turns: Arc::new(tokio::sync::Semaphore::new(
+                renewal_repeat::REPEATS_IN_FLIGHT,
             )),
             admission_turns: Arc::new(tokio::sync::Semaphore::new(MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
@@ -7023,6 +7034,11 @@ impl RelayHandle {
                 .actor_load
                 .maintenance_in_flight
                 .load(Ordering::Relaxed),
+            renewals_unanswered: self.actor_load.renewals_unanswered.load(Ordering::Relaxed),
+            renewals_answered_late: self
+                .actor_load
+                .renewals_answered_late
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -7401,6 +7417,8 @@ struct RelayActor {
     maintenance_in_flight: usize,
     /// [`idle_identity::RECHECKS_IN_FLIGHT`] turns.
     idle_rechecks: Arc<tokio::sync::Semaphore>,
+    /// [`renewal_repeat::REPEATS_IN_FLIGHT`] turns.
+    renewal_repeat_turns: Arc<tokio::sync::Semaphore>,
     /// [`MAX_ADMISSIONS_IN_FLIGHT`] turns.
     admission_turns: Arc<tokio::sync::Semaphore>,
     /// Bounded relay-local latches for rotation deadlines that caused a
@@ -18984,9 +19002,8 @@ impl RelayActor {
         self.spawn_challenge_read(key, challenge, consumer, service_id, read_started_at, spki);
     }
 
-    /// Read the grant, owner and identity for one challenge. Redis takes
-    /// one snapshot, anchored at the original read start even on a cold
-    /// script cache. The actor still checks all three before confirming.
+    /// Read the grant, owner and identity for one challenge. The actor still
+    /// checks all three before confirming.
     fn spawn_challenge_read(
         &mut self,
         key: SessionKey,
@@ -18996,47 +19013,18 @@ impl RelayActor {
         read_started_at: chrono::DateTime<Utc>,
         spki: String,
     ) {
-        let catalog = self.catalog.clone();
+        let read = renewal_repeat::ChallengeRead {
+            catalog: self.catalog.clone(),
+            consumer,
+            device_id: key.device_id,
+            service_id,
+            spki,
+        };
+        let repeats = self.renewal_repeats(&key, &challenge);
         let command_tx = self.command_tx.clone();
         let cancel = self.options.shutdown.clone();
         self.spawn_background(async move {
-            let result = async {
-                let started = Instant::now();
-                let at = tunnel_catalog::wall_clock_since(read_started_at);
-                let snapshot = catalog
-                    .authorize_device_challenge(
-                        &consumer,
-                        key.device_id,
-                        service_id,
-                        &spki,
-                        read_started_at,
-                        at,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let Some(snapshot) = snapshot else {
-                    return Ok((None, None, None, None));
-                };
-                let owner_deadline = snapshot.owner.as_ref().and_then(|claim| {
-                    // Neither queueing nor a wall clock adjustment during
-                    // the read may extend the owner's usable lease.
-                    let deadline = |anchor: Instant, wall: chrono::DateTime<Utc>| {
-                        (claim.lease_expires_at - wall)
-                            .to_std()
-                            .ok()?
-                            .checked_sub(OWNER_LEASE_SAFETY_MARGIN)
-                            .and_then(|remaining| anchor.checked_add(remaining))
-                    };
-                    Some(deadline(started, at)?.min(deadline(Instant::now(), Utc::now())?))
-                });
-                Ok((
-                    Some(snapshot.grant),
-                    snapshot.owner,
-                    snapshot.identity,
-                    owner_deadline,
-                ))
-            }
-            .await;
+            let result = read.answer(read_started_at, repeats).await;
             send_background_command(
                 &cancel,
                 &command_tx,
@@ -26681,6 +26669,9 @@ mod stream_identity_tests {
             maintenance_in_flight: 0,
             idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
                 super::idle_identity::RECHECKS_IN_FLIGHT,
+            )),
+            renewal_repeat_turns: Arc::new(tokio::sync::Semaphore::new(
+                super::renewal_repeat::REPEATS_IN_FLIGHT,
             )),
             admission_turns: Arc::new(tokio::sync::Semaphore::new(super::MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
@@ -36999,6 +36990,10 @@ mod challenge_mismatch_tests;
 #[cfg(test)]
 #[path = "actor_clean_close_refresh_tests.rs"]
 mod clean_close_refresh_tests;
+
+#[cfg(test)]
+#[path = "actor_renewal_repeat_tests.rs"]
+mod renewal_repeat_tests;
 
 #[cfg(test)]
 #[path = "actor_unary_challenge_freshness_tests.rs"]

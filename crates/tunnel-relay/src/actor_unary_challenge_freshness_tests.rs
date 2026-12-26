@@ -32,16 +32,16 @@ use super::{
 
 const STREAM_ID: u64 = 1;
 
-struct Admitted {
-    actor: RelayActor,
+pub(super) struct Admitted {
+    pub(super) actor: RelayActor,
     control_rx: mpsc::Receiver<ControlOutbound>,
     _data_rx: mpsc::Receiver<super::DataOutbound>,
     response_rx: oneshot::Receiver<EchoOutcome>,
     catalog: MemoryCatalog,
     consumer: AuthenticatedConsumer,
-    grant: GrantSnapshot,
+    pub(super) grant: GrantSnapshot,
     service_id: Uuid,
-    key: SessionKey,
+    pub(super) key: SessionKey,
 }
 
 fn control_messages(rx: &mut mpsc::Receiver<ControlOutbound>) -> Vec<ControlMessage> {
@@ -57,7 +57,7 @@ fn control_messages(rx: &mut mpsc::Receiver<ControlOutbound>) -> Vec<ControlMess
 
 /// A unary echo admitted on an M2 session and answered by no challenge yet,
 /// whose admission read is six seconds old: past the catalog's bound.
-async fn admitted_six_seconds_ago() -> Admitted {
+pub(super) async fn admitted_six_seconds_ago() -> Admitted {
     let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
     let catalog = MemoryCatalog::new();
     catalog.seed_fixture(&fixture).await.expect("seed fixture");
@@ -130,7 +130,7 @@ async fn admitted_six_seconds_ago() -> Admitted {
 
 /// The device's challenge for the admitted echo, matching the admission
 /// snapshot's revision and digest; returns the authorization read's result.
-async fn challenge(admitted: &mut Admitted) -> Command {
+pub(super) async fn challenge(admitted: &mut Admitted) -> Command {
     let challenge = AuthorizationChallenge::new(
         "m6c180-auth",
         admitted.key.session_id.clone(),

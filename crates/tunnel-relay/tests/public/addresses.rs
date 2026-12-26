@@ -85,7 +85,7 @@ pub async fn join(
     ask(home, host, (name, access, webhooks), decide).await
 }
 
-fn host_of(name: &str) -> String {
+pub fn host_of(name: &str) -> String {
     format!("{name}--home.{DOMAIN}")
 }
 

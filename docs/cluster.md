@@ -117,6 +117,13 @@ session and the frozen stream context before confirming. A script cache
 miss keeps the original read start and deadline. Embedded catalogs that
 implement the individual reads can use the sequential trait default.
 
+A stream that renews its permission has that read repeated if Redis gives no
+answer: at most every 100 ms, and only until its present permission or the
+window of the challenge ends. Each repeat is a fresh read with the same
+checks. An error that is an answer, such as another Redis run, is final. A
+new stream's first read and a unary echo's are not repeated (T3C-60,
+[redis-gap.md](redis-gap.md)).
+
 On a negotiated [HTTP opening](protocol.md#reserved-http-openings), the exit
 can supply the random challenge seed on an earlier authenticated `OPENED`.
 The owner still executes this same atomic read for the new stream. It
