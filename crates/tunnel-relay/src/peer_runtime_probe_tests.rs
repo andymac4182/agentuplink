@@ -937,6 +937,90 @@ async fn real_h3_probe_has_one_deadline_after_cached_connection_blackhole() {
     fixture.shutdown().await;
 }
 
+/// **M7-C241.** The log names the peer whose link stopped working, once, and
+/// says when it works again.
+#[tokio::test]
+async fn the_log_names_the_peer_whose_link_stopped_and_came_back() {
+    let mut log = crate::actor::CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.writer())
+        .with_env_filter("tunnel_relay=info")
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;
+    let runtime = &fixture.client_runtime;
+    let refresh = || runtime.refresh_required_routes(vec![fixture.target.clone()]);
+    refresh().await.expect("the route works");
+    let error = PeerRuntimeError::Transport(PeerTransportError::Silent);
+    for _ in 0..3 {
+        withdraw_failed_route(&fixture.client_readiness, None, &fixture.target, &error).await;
+    }
+    refresh().await.expect("the route works again");
+
+    let text = log.text();
+    let lines = |words: &str| -> Vec<&str> { text.lines().filter(|l| l.contains(words)).collect() };
+    let lost = lines("the link to a relay peer does not work");
+    assert_eq!(lost.len(), 1, "{text}");
+    let back = lines("the link to a relay peer works again");
+    assert_eq!(back.len(), 1, "{text}");
+    for line in [lost[0], back[0]] {
+        assert!(line.contains(fixture.target.node_id()), "{line}");
+        // Private addresses stay out of the logs (`verify-m7-c11-diagnostics`).
+        assert!(!line.contains(fixture.target.peer_endpoint()), "{line}");
+    }
+    assert!(lost[0].contains("peer stopped answering"), "{text}");
+    fixture.shutdown().await;
+}
+
+/// **M7-C242.** A route lost for a moment is proven again without waiting for
+/// the next refresh pass, and one that stays lost is asked again each second.
+#[tokio::test]
+async fn a_lost_route_is_proven_again_about_a_second_after_it_works() {
+    let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;
+    fixture
+        .client_runtime
+        .refresh_required_routes(vec![fixture.target.clone()])
+        .await
+        .expect("the route works");
+    let stop = CancellationToken::new();
+    let retrying = Arc::clone(&fixture.client_runtime).retry_lost_routes(stop.clone());
+    let retrying = tokio::spawn(retrying);
+    let ready_within = async |limit: Duration| {
+        timeout(limit, async {
+            while !fixture.client_readiness.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    };
+
+    // One request failed, although the peer is there.
+    assert!(
+        fixture
+            .client_readiness
+            .mark_route_unreachable(&fixture.target)
+            .await
+    );
+    assert!(!fixture.client_readiness.is_ready());
+    assert!(ready_within(Duration::from_millis(900)).await);
+
+    // The peer does not answer for a while.
+    fixture.set_mode(ProbeMode::Blackhole);
+    fixture
+        .client_readiness
+        .mark_route_unreachable(&fixture.target)
+        .await;
+    assert!(!ready_within(Duration::from_secs(2)).await);
+    fixture.set_mode(ProbeMode::Runtime);
+    assert!(ready_within(Duration::from_secs(2)).await);
+
+    stop.cancel();
+    retrying.await.expect("the retries end");
+    fixture.shutdown().await;
+}
+
 #[tokio::test]
 async fn real_h3_stream_capacity_failure_withdraws_and_recovers_readiness() {
     let fixture = H3Fixture::new(ProbeMode::Runtime, 1).await;

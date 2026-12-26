@@ -1686,6 +1686,9 @@ struct ProductionRelay {
     device_socket_diagnostics: Option<AcceptedSocketDiagnostics>,
     peer_refresh_cancel: CancellationToken,
     peer_refresh: Option<JoinHandle<()>>,
+    /// Taken by each pass of `peer_refresh`, and by a gate that needs none
+    /// meanwhile ([`ProductionRelay::hold_peer_refresh`]).
+    peer_refresh_turn: Arc<tokio::sync::Semaphore>,
     /// This relay's live peer-key rotation coordinator (M8-C45).  Every
     /// production fixture relay serves and dials through a replaceable
     /// identity slot, exactly as `tunnel-relay serve` does, so any of them can
@@ -1902,6 +1905,15 @@ pub(crate) fn require_peer_fault_stage(
 }
 
 impl ProductionRelay {
+    /// Let no readiness pass of this relay run until the answer is dropped.
+    /// One that is under way ends first.
+    async fn hold_peer_refresh(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.peer_refresh_turn)
+            .acquire_owned()
+            .await
+            .map_err(|error| HarnessError::Process(format!("holding the peer refresh: {error}")))
+    }
+
     fn consumer_addr(&self) -> Result<SocketAddr> {
         self.running
             .as_ref()
@@ -2737,6 +2749,7 @@ impl ProductionCluster {
                 Arc::clone(&relay.peer_runtime),
                 relay.node_id.clone(),
                 relay.peer_capacity,
+                Arc::clone(&relay.peer_refresh_turn),
                 FIXTURE_PEER_REFRESH_INTERVAL,
                 cancel.clone(),
             ));
@@ -6653,6 +6666,7 @@ async fn start_relay(
         device_socket_diagnostics,
         peer_refresh_cancel: CancellationToken::new(),
         peer_refresh: None,
+        peer_refresh_turn: Arc::new(tokio::sync::Semaphore::new(1)),
         rekey,
         liveness,
         departure_barrier,
@@ -7186,6 +7200,7 @@ async fn peer_refresh_loop(
     peer: Arc<PeerRuntime>,
     local_node_id: String,
     configured_capacity: usize,
+    turn: Arc<tokio::sync::Semaphore>,
     interval: Duration,
     shutdown: CancellationToken,
 ) {
@@ -7195,6 +7210,10 @@ async fn peer_refresh_loop(
         tokio::select! {
             _ = shutdown.cancelled() => break,
             _ = ticker.tick() => {
+                let _turn = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    turn = turn.acquire() => turn,
+                };
                 // Pin publication is driven by verified membership invalidation
                 // above.  Avoid refreshing it here so a focused key-revocation
                 // fixture can hold an explicit withdrawal until restoration;
