@@ -419,6 +419,7 @@ type SupervisorJoin = JoinHandle<Result<(), ClientError>>;
 // During the handshake the caller answers Ping directly. Once the
 // two halves separate, heartbeats are the carrier's responsibility.
 fn split_device_socket(socket: ClientWebSocket) -> (ClientSink, ClientStream) {
+    limit_unsent(&socket);
     #[cfg(feature = "masque")]
     let socket = {
         let mut socket = socket;
@@ -428,6 +429,30 @@ fn split_device_socket(socket: ClientWebSocket) -> (ClientSink, ClientStream) {
         socket
     };
     socket.split()
+}
+
+/// Leave what cannot be sent yet in this process and not in the kernel, where
+/// it can be megabytes that every small frame waits behind. What is on its
+/// way is not limited, so a transfer keeps its speed. Only Linux has a safe
+/// call for it.
+fn limit_unsent(socket: &ClientWebSocket) {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        const UNSENT_BYTES: u32 = 128 * 1024;
+        #[cfg(feature = "masque")]
+        let ClientWebSocket::WebSocket(socket) = socket else {
+            return;
+        };
+        let tcp = match socket.get_ref() {
+            MaybeTlsStream::Plain(stream) => stream,
+            MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
+            _ => return,
+        };
+        // A hint: a socket that declines it works as it did before.
+        let _ = socket2::SockRef::from(tcp).set_tcp_notsent_lowat(UNSENT_BYTES);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let _ = socket;
 }
 
 fn socket_local_addr(socket: &ClientWebSocket) -> Option<SocketAddr> {
@@ -3938,6 +3963,15 @@ fn socket_nodelay(socket: &ClientWebSocket) -> Option<bool> {
     tcp.nodelay().ok()
 }
 
+#[cfg(all(test, target_os = "linux"))]
+fn device_stream(socket: &ClientWebSocket) -> &MaybeTlsStream<tokio::net::TcpStream> {
+    #[cfg(feature = "masque")]
+    let ClientWebSocket::WebSocket(socket) = socket else {
+        panic!("a WebSocket");
+    };
+    socket.get_ref()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4116,6 +4150,16 @@ mod tests {
             Some(true),
             "device WebSockets must be opened with TCP_NODELAY set"
         );
+        #[cfg(target_os = "linux")]
+        {
+            // And with a limit on what waits unsent in the kernel (M6-C931).
+            limit_unsent(&socket);
+            let MaybeTlsStream::Plain(tcp) = device_stream(&socket) else {
+                panic!("a plain test socket");
+            };
+            let unsent = socket2::SockRef::from(tcp).tcp_notsent_lowat();
+            assert_eq!(unsent.expect("read the limit"), 128 * 1024);
+        }
         drop(socket);
         server.await.expect("server task");
     }

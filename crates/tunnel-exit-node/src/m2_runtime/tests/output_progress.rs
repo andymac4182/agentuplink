@@ -3,7 +3,7 @@ use super::*;
 use futures_util::FutureExt as _;
 use tokio::sync::{mpsc, oneshot};
 
-fn confirmed_stream(stream_id: u64) -> M2Stream {
+pub(super) fn confirmed_stream(stream_id: u64) -> M2Stream {
     let mut stream = test_stream();
     stream.sequence = StreamState::new(stream_id, 65_536).expect("test sequence");
     stream.auth.transition(AuthEvent::Confirm).expect("confirm");

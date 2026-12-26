@@ -158,6 +158,13 @@ const M2_RECLAIM_BATCH_THRESHOLD: usize = 16;
 const M2_RECOVERY_RESET_FENCED_SUCCESSOR: &str = "fenced_successor_activated";
 const M2_EVENT_CAPACITY: usize = 256;
 const M2_CARRIER_QUEUE_FRAMES: usize = 128;
+/// Large DATA waits with its own stream while this much is queued for the
+/// writer, so that a frame of another stream has little ahead of it: at
+/// 300 Mbit/s this is 7 ms (M6-C931). The writer sends it in less time than
+/// the actor may need to queue more, so it doesn't slow a transfer down.
+const M2_BULK_QUEUE_BYTES: usize = 256 * 1024;
+/// DATA with a larger payload than this is part of a transfer.
+const M2_SMALL_PAYLOAD_BYTES: usize = 4 * 1024;
 // **Who answers the relay's WebSocket Ping** (task row E1-28): the WebSocket
 // layer, once, and nothing in this module.
 //
@@ -9632,6 +9639,11 @@ impl M2Actor {
             }
         };
         let admitted = (|| {
+            if frame.payload.len() > M2_SMALL_PAYLOAD_BYTES
+                && self.data_budget.current() >= M2_BULK_QUEUE_BYTES
+            {
+                return Err(ClientError::QueueLimit);
+            }
             // Replay keeps the original payload while the carrier owns an
             // encoded copy. Testing the two lengths independently can spend
             // the same remaining space twice and starve the next request.
@@ -12263,6 +12275,7 @@ async fn close_carrier(mut carrier: Carrier) -> ClosureEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod bulk_queue;
     pub(super) mod c240_actor_loop;
     mod c240_queue_boundary;
     #[path = "candidate_warm.rs"]

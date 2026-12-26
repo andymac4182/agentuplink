@@ -1,4 +1,4 @@
-//! Queued frames for one exit are written together (M6-C926).
+//! Queued frames for one exit are written together (M6-C930).
 use std::{
     convert::Infallible,
     pin::Pin,

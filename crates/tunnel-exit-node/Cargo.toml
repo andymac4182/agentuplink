@@ -69,6 +69,10 @@ tunnel-fs-provider = { path = "../tunnel-fs-provider" }
 # The resolver is Unix-only, for the reason gate 2 records: filesystem
 # exports are declared unsupported on Windows, where `tunnel-fs-host`
 # compiles to that declaration alone and this connector serves no session.
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+# Limits what the kernel keeps unsent of a device socket (M6-C931).
+socket2 = { version = "0.6.7", features = ["all"] }
+
 [target.'cfg(unix)'.dependencies]
 tunnel-fs-host = { path = "../tunnel-fs-host" }
 # The guided demo uses a hidden terminal prompt, parses the local CSR
