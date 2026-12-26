@@ -30,12 +30,7 @@ pub struct Environment {
     pub endpoint_key: Option<String>,
 }
 
-impl Environment {
-    /// Whether this server carries the traffic.
-    pub fn is_managed(&self) -> bool {
-        self.endpoint_key.is_some()
-    }
-}
+impl Environment {}
 
 /// An environment as its key proves it.  Anyone can claim an id, so an id
 /// alone identifies nothing.
@@ -173,8 +168,8 @@ impl Records {
             let owner = self
                 .load::<EnvironmentOwner>(&owner_key, "environment")
                 .await?;
-            let loaded = self.load_account(change.user_id).await?;
-            let mut account = loaded.value.clone().unwrap_or_default();
+            let mut loaded = self.load_account(change.user_id).await?;
+            let mut account = loaded.value.take().unwrap_or_default();
             let existing = account.environments.remove(change.identity.environment_id);
             if existing
                 .as_ref()
@@ -275,8 +270,8 @@ impl Records {
     ) -> Result<Option<Environment>, StoreError> {
         let account_key = self.account_key(user_id);
         for _ in 0..ATTEMPTS {
-            let loaded = self.load_account(user_id).await?;
-            let mut account = loaded.value.clone().unwrap_or_default();
+            let mut loaded = self.load_account(user_id).await?;
+            let mut account = loaded.value.take().unwrap_or_default();
             let Some(link) = account.environments.remove(environment_id) else {
                 return Ok(None);
             };
@@ -325,8 +320,8 @@ impl Records {
     ) -> Result<Option<Environment>, StoreError> {
         let key = self.account_key(user_id);
         for _ in 0..ATTEMPTS {
-            let loaded = self.load_account(user_id).await?;
-            let mut account = loaded.value.clone().unwrap_or_default();
+            let mut loaded = self.load_account(user_id).await?;
+            let mut account = loaded.value.take().unwrap_or_default();
             let Some(environment) = account.environments.get_mut(environment_id) else {
                 return Ok(None);
             };

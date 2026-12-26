@@ -1,7 +1,14 @@
 //! A catalog whose grant reads can be held, so a test can keep calls in the
 //! middle of their checks while they hold their permits.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -22,7 +29,11 @@ pub(super) struct GatedCatalog {
     /// Each held tenant with the number of reads that may still pass.
     held: watch::Sender<BTreeMap<Uuid, usize>>,
     reads: watch::Sender<usize>,
+    claims: AtomicUsize,
 }
+
+/// Hold this instead of a tenant to hold the reads of device identities.
+pub(super) const DEVICES: Uuid = Uuid::nil();
 
 impl GatedCatalog {
     pub(super) fn new(inner: Arc<MemoryCatalog>) -> Self {
@@ -30,6 +41,7 @@ impl GatedCatalog {
             inner,
             held: watch::Sender::new(BTreeMap::new()),
             reads: watch::Sender::new(0),
+            claims: AtomicUsize::new(0),
         }
     }
 
@@ -51,7 +63,27 @@ impl GatedCatalog {
         });
     }
 
-    /// Return once this many grant reads are held.
+    /// How many owner claims were made.
+    pub(super) fn claims(&self) -> usize {
+        self.claims.load(Ordering::Acquire)
+    }
+
+    async fn wait_while_held(&self, key: Uuid) {
+        let mut held = self.held.subscribe();
+        let mut hold = false;
+        self.held.send_modify(|held| {
+            if let Some(passes) = held.get_mut(&key) {
+                hold = *passes == 0;
+                *passes = passes.saturating_sub(1);
+            }
+        });
+        if hold {
+            let _read = HeldRead::new(&self.reads);
+            let _ = held.wait_for(|held| !held.contains_key(&key)).await;
+        }
+    }
+
+    /// Return once this many reads are held.
     pub(super) async fn until_held(&self, reads: usize) {
         let mut now = self.reads.subscribe();
         let reached = now.wait_for(|now| *now == reads);
@@ -87,20 +119,7 @@ impl Catalog for GatedCatalog {
         read_started_at: DateTime<Utc>,
         at: DateTime<Utc>,
     ) -> Result<Option<GrantSnapshot>> {
-        let mut held = self.held.subscribe();
-        let mut hold = false;
-        self.held.send_modify(|held| {
-            if let Some(passes) = held.get_mut(&principal.tenant_id) {
-                hold = *passes == 0;
-                *passes = passes.saturating_sub(1);
-            }
-        });
-        if hold {
-            let _read = HeldRead::new(&self.reads);
-            let _ = held
-                .wait_for(|held| !held.contains_key(&principal.tenant_id))
-                .await;
-        }
+        self.wait_while_held(principal.tenant_id).await;
         self.inner
             .authorize(principal, device_id, service_id, read_started_at, at)
             .await
@@ -111,6 +130,7 @@ impl Catalog for GatedCatalog {
         spki: &str,
         at: DateTime<Utc>,
     ) -> Result<Option<DeviceIdentity>> {
+        self.wait_while_held(DEVICES).await;
         self.inner.resolve_device(spki, at).await
     }
 
@@ -172,6 +192,7 @@ impl Catalog for GatedCatalog {
     }
 
     async fn claim_owner(&self, request: &OwnerClaimRequest) -> Result<OwnerClaim> {
+        self.claims.fetch_add(1, Ordering::AcqRel);
         self.inner.claim_owner(request).await
     }
 

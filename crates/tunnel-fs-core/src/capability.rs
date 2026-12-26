@@ -364,18 +364,6 @@ impl Primitive {
         }
     }
 
-    /// Whether this primitive is session lifecycle rather than filesystem work.
-    ///
-    /// Lifecycle primitives require no capability, but they are reachable only
-    /// inside a session, and a session is admitted only for a non-empty grant.
-    #[must_use]
-    pub const fn is_session_lifecycle(self) -> bool {
-        matches!(
-            self,
-            Self::Version | Self::Attach | Self::Flush | Self::Clunk
-        )
-    }
-
     /// Whether performing this primitive can change the host.
     ///
     /// This is what decides whether a refusal needs an [`crate::Outcome`] at

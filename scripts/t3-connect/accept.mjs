@@ -34,14 +34,15 @@ const run = promisify(execFile);
 const HERE = ["use", "work", "machine"];
 const THERE = ["cloudfront", "relay", "redis", "remove", "reboot"];
 /** What needs a tenant's file, which a deployed relay's operator has. */
-const ITS_OWN = ["path"];
+const ITS_OWN = ["path", "tokens", "load", "busy", "hammer", "older"];
 /** By itself: it takes as long as `--hours` says, and people sign in for one. */
 const LONG = ["day"];
 /** By itself too, with programs built for it. */
 const SHORT = ["limits"];
 const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [--hours N] [PART ...]
 parts: ${[...HERE, ...ITS_OWN, ...THERE, ...LONG, ...SHORT].join(", ")}
-With --deployed only ${HERE.join(", ")} run by themselves, ${THERE.join(", ")} need --on-host, and ${ITS_OWN} cannot run.
+With --deployed only ${HERE.join(", ")} run by themselves, ${THERE.join(", ")} need --on-host, and ${ITS_OWN.join(", ")} cannot run.
+"older" needs T3_CONNECT_OLDER_BINARIES, directories with an older tunnel-relay each, and ":" between them.
 "day" goes alone, for 25 hours or --hours.  So does "limits", with programs built with \`short-limits\`.`;
 const string = { type: "string" };
 const options = { deployed: string, "on-host": string, ca: string, hours: { ...string, default: "25" } };
@@ -51,6 +52,7 @@ const wrong =
   !checkout ||
   named.some((part) => ![...HERE, ...ITS_OWN, ...THERE, ...LONG, ...SHORT].includes(part)) ||
   !(Number(given.hours) > 0) ||
+  (named.includes("older") && !process.env.T3_CONNECT_OLDER_BINARIES) ||
   ([...LONG, ...SHORT].some((part) => named.includes(part)) && named.length > 1) ||
   (given.deployed && named.some((part) => [...ITS_OWN, ...SHORT].includes(part))) ||
   (!given.deployed && (given["on-host"] || given.ca)) ||
@@ -59,7 +61,9 @@ if (wrong) {
   console.error(usage);
   process.exit(2);
 }
-const parts = named.length > 0 ? named : given.deployed ? HERE : [...HERE, ...ITS_OWN, ...THERE];
+const older = (process.env.T3_CONNECT_OLDER_BINARIES ?? "").split(":").filter(Boolean);
+const ownParts = ITS_OWN.filter((part) => part !== "older" || older.length > 0);
+const parts = named.length > 0 ? named : given.deployed ? HERE : [...HERE, ...ownParts, ...THERE];
 const t3code = path.resolve(checkout);
 const root = path.resolve(import.meta.dirname, "../..");
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
@@ -101,13 +105,20 @@ class Redis {
     );
   }
 
-  async stop() {
+  async stop(signal = "SIGTERM") {
     if (!this.child || this.child.exitCode !== null || this.child.signalCode !== null) return;
     const exited = new Promise((resolve) => this.child.once("exit", resolve));
-    this.child.kill("SIGTERM");
+    this.child.kill(signal);
     await exited;
   }
 }
+
+/** Redis does not answer for so many seconds, and has lost nothing after that. */
+const redisHangs = async (seconds) => {
+  redis.child.kill("SIGSTOP");
+  await delay(seconds * 1_000);
+  redis.child.kill("SIGCONT");
+};
 
 /** A machine's way to an address, which can go silent as a lost network does. */
 class Wire {
@@ -172,6 +183,8 @@ class App {
     let errors = "";
     let open = false;
     child.stderr.on("data", (text) => (errors += text));
+    // It may end while something is said to it.
+    child.stdin.on("error", () => {});
     readline.createInterface({ input: child.stdout }).on("line", (line) => {
       const said = JSON.parse(line);
       if (said.open) open = true;
@@ -203,7 +216,7 @@ class App {
   }
 
   async #answer(id, what, seconds) {
-    const answer = await until(what, seconds, () => this.#answers.get(id) ?? this.closed);
+    const answer = await until(what, seconds, () => this.#answers.get(id) ?? this.closed, 5);
     if (answer === this.closed) throw new Error(`${what}: the app was closed`);
     return { ...answer, values: this.#values.get(id) };
   }
@@ -392,6 +405,181 @@ class Person extends T3Host {
     return `closed ${closed} times and open again each time, up to line ${line}; this computer slept ${slept} times`;
   }
 
+  async sends(size) {
+    const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: size };
+    const { relativeUrl } = await this.app.call("attachments.createUploadUrl", file);
+    return await this.app.upload(relativeUrl, size);
+  }
+
+  /** Many apps at once, whose terminals answer while large files go up. */
+  async crowd(count) {
+    await this.app.open();
+    const apps = Array.from({ length: count }, () => new App(this));
+    try {
+      await Promise.all(apps.map((app) => app.open()));
+      const terminals = await Promise.all(
+        apps.map(async (app, at) => {
+          const terminal = { threadId: "accept", terminalId: `crowd-${at}` };
+          await app.call("terminal.open", { ...terminal, cwd: this.directory, cols: 80, rows: 24 });
+          return { app, terminal, shown: app.subscribe("terminal.attach", terminal) };
+        }),
+      );
+      const took = [];
+      let busy = true;
+      const typing = terminals.map(async ({ app, terminal, shown }, at) => {
+        for (let line = 0; busy || line < 20; line += 1) {
+          const started = performance.now();
+          await app.call("terminal.write", { ...terminal, data: `echo $((${line} + 100000))-${at}-\n` });
+          await until("a terminal answers", 15, () => JSON.stringify(shown).includes(`${line + 100000}-${at}-`), 10);
+          took.push(performance.now() - started);
+        }
+      });
+      const sent = await Promise.all([0, 1, 2].map(() => this.sends(50 * MIB))).finally(() => (busy = false));
+      assert.deepEqual(sent.map(({ status }) => status), [204, 204, 204]);
+      await Promise.all(typing);
+      took.sort((a, b) => a - b);
+      const at = (part) => took[Math.floor((took.length - 1) * part)].toFixed(0);
+      assert.ok(took.at(-1) < 5_000, `a line took ${at(1)} ms`);
+      return `${took.length} lines, half within ${at(0.5)} ms, the slowest ${at(1)} ms`;
+    } finally {
+      for (const app of apps) app.close();
+    }
+  }
+
+  /**
+   * Everything a person does at once, while things are killed one after another
+   * and sooner than they recover.  Then all of it has to work by itself.
+   */
+  async hammered(kill, count) {
+    await this.app.open();
+    const threadId = await this.converse();
+    const reads = async (app) => {
+      const values = app.subscribe("orchestration.subscribeThread", { threadId, eventLogId: "none", acceptBoundedSnapshot: true });
+      await until("the conversation shows", 30, () => values.length > 0 || app.closed, 20);
+      const end = JSON.stringify(values);
+      const cursor = end.match(/"historyCursor":"([^"]+)"/)?.[1];
+      assert.ok(cursor, "the conversation has no beginning");
+      const all = end + JSON.stringify(await app.history(threadId, cursor));
+      assert.equal(new Set(all.match(/message-\d+ /g)).size, 200);
+    };
+    const uploader = new App(this);
+    const sends = async (size) => {
+      const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: size };
+      const { relativeUrl } = await uploader.call("attachments.createUploadUrl", file);
+      return (await uploader.upload(relativeUrl, size)).status;
+    };
+    const apps = Array.from({ length: count }, () => new App(this));
+    const page = Buffer.from(Array.from({ length: 160_000 }, (_, at) => `line ${at} of a page that is previewed\n`).join(""));
+    const server = http.createServer((_, response) => response.end(page));
+    const port = await listen(server);
+    const digest = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+    const viewers = [new App(this), new App(this)];
+    const wrong = [];
+    /** A cut connection leaves the beginning of a page, and nothing else. */
+    const views = async (app) => {
+      const { status, bytes, digest: got } = await app.preview(port, "/");
+      const whole = status === 200 && bytes === page.length;
+      if (status === 200 && got !== digest(page.subarray(0, bytes))) wrong.push(`${bytes} bytes of the preview`);
+      assert.ok(whole, "the preview was cut off");
+    };
+    const did = { opened: 0, read: 0, uploaded: 0, previewed: 0, interrupted: 0 };
+    let killing = true;
+    /** What an app does when it is closed: open again, for as long as it takes. */
+    const keep = async (app, act) => {
+      while (killing) {
+        try {
+          if (!app.child || app.closed) {
+            await app.open();
+            did.opened += 1;
+          }
+          await act(app);
+        } catch {
+          did.interrupted += 1;
+          await delay(200);
+        }
+      }
+    };
+    const terminal = { threadId: "accept", terminalId: "counter" };
+    const busy = [
+      ...apps.map((app, at) =>
+        keep(app, async () => {
+          if (at % 4 === 0) {
+            await reads(app);
+            did.read += 1;
+          } else {
+            const shown = app.subscribe("terminal.attach", terminal);
+            await until("the terminal shows", 15, () => app.closed || JSON.stringify(shown).includes("count-"), 20);
+            await delay(500);
+          }
+        }),
+      ),
+      keep(uploader, async () => {
+        assert.equal(await sends(50 * MIB), 204);
+        did.uploaded += 1;
+      }),
+      ...viewers.map((app) =>
+        keep(app, async () => {
+          await views(app);
+          did.previewed += 1;
+        }),
+      ),
+    ];
+    const all = [uploader, ...viewers, ...apps];
+    /** Every app is open, and has been at work for long enough to be in the middle of it. */
+    const atWork = async () => {
+      await until("every app is back", BACK, () => all.every((app) => app.child && !app.closed), 20);
+      const before = did.previewed;
+      await until("a preview comes through", BACK, () => did.previewed > before, 20);
+      await delay(700);
+    };
+    /** Whether anything was cut off, within the time that takes to show. */
+    const cutOff = async (seconds) => {
+      const before = did.interrupted;
+      const cut = () => all.some((app) => app.closed) || did.interrupted > before;
+      return await until("the apps are cut off", seconds, cut, 5).then(() => true, () => false);
+    };
+    try {
+      await delay(3_000);
+      await kill(atWork, cutOff);
+    } finally {
+      killing = false;
+    }
+    const stopped = performance.now();
+    // An act that hangs instead of failing shows here.
+    let ended = false;
+    void Promise.all(busy).then(() => (ended = true));
+    await until("no app hangs", BACK, () => ended);
+    await until("every app works again", BACK, async () => {
+      await Promise.all(all.map(async (app) => (app.child && !app.closed) || (await app.open())));
+      return true;
+    });
+    await Promise.all(apps.map(async (app) => await app.call("server.getConfig")));
+    const back = ((performance.now() - stopped) / 1000).toFixed(1);
+    assert.equal(await sends(50 * MIB), 204);
+    await reads(apps[0]);
+    await Promise.all(viewers.map(views));
+    assert.deepEqual(wrong, []);
+    for (const app of all) app.close();
+    server.close();
+    server.closeAllConnections();
+    await this.app.open();
+    this.watch();
+    const line = await this.last();
+    await until("the terminal goes on", 10, async () => (await this.last()) > line);
+    const { opened, read, uploaded, previewed, interrupted } = did;
+    return `all back ${back} s after the last; ${opened} opened, ${read} conversations read, ${uploaded} uploads and ${previewed} previews through, ${interrupted} interrupted`;
+  }
+
+  /** So many requests at the same moment, from one address: how many had which answer. */
+  async burst(count) {
+    const browser = this.stack.browser();
+    const ask = async () => (await browser.send(`${this.endpoint}api/auth/session`, "GET", {})).status;
+    const started = performance.now();
+    const statuses = await Promise.all(Array.from({ length: count }, ask));
+    const took = Math.round(performance.now() - started);
+    return { took, busy: statuses.filter((status) => status === 503).length, other: statuses.filter((status) => ![200, 401, 503].includes(status)) };
+  }
+
   /** Whether requests to this machine go through the HTTP proxy. */
   async proxied() {
     const { status } = await this.stack.browser().send(`${this.endpoint}api/auth/session`, "PROPFIND", {});
@@ -442,13 +630,17 @@ class Person extends T3Host {
     return "a page, and 8 MiB six times at once";
   }
 
-  /** A long conversation, as T3 Code brings in those of Claude Code. */
-  async converse(count, bytes) {
+  /** A long conversation, as T3 Code brings in those of Claude Code.  One is enough. */
+  async converse() {
+    return (this.conversation ??= await this.#converse(200, 60_000));
+  }
+
+  async #converse(count, bytes) {
+    const sessionId = crypto.randomUUID();
     const project = path.join(this.directory, "project");
     fs.mkdirSync(project);
     const folder = path.join(this.directory, ".claude/projects", project.replaceAll(/[^A-Za-z0-9]/g, "-"));
     fs.mkdirSync(folder, { recursive: true });
-    const sessionId = crypto.randomUUID();
     const start = Date.now() - count * 10_000;
     const lines = Array.from({ length: count }, (_, at) => {
       const type = at % 2 ? "assistant" : "user";
@@ -581,19 +773,14 @@ try {
 
   if (wanted("use")) {
     await step("a file of 50 MiB, the largest T3 Code takes, is uploaded", async () => {
-      const send = async (size) => {
-        const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: size };
-        const { relativeUrl } = await one.app.call("attachments.createUploadUrl", file);
-        return await one.app.upload(relativeUrl, size);
-      };
-      const { status } = await send(50 * MIB);
+      const { status } = await one.sends(50 * MIB);
       assert.equal(status, 204);
-      const refused = await send(60 * MIB);
+      const refused = await one.sends(60 * MIB);
       assert.equal(refused.status, 413);
       return `a larger one is told: ${refused.body}`;
     });
     await step("a conversation of 200 messages and 12 MB is read to its beginning", async () => {
-      const threadId = await one.converse(200, 60_000);
+      const threadId = await one.converse();
       const asked = { threadId, eventLogId: "none", acceptBoundedSnapshot: true };
       const started = performance.now();
       const values = one.app.subscribe("orchestration.subscribeThread", asked);
@@ -628,11 +815,11 @@ try {
     await step("a linked machine moves between the HTTP proxy and byte streams, and back", async () => {
       const { proxied } = stack;
       const { environmentId, endpoint } = one;
+      // Off and on again are at once for a machine that has taken the service
+      // already; any other takes it when it connects again.
       const settled = (on) => until(`it goes ${on ? "through the proxy" : "as byte streams"}`, 30, async () => (await one.proxied()) === on);
       const told = [];
       await settled(proxied);
-      // Off is at once.  So is on for a machine that has taken the service
-      // already; any other takes it when it connects again.
       told.push(`off: ${await one.survives(() => stack.throughProxy(false))}`);
       await settled(false);
       await one.app.open();
@@ -649,6 +836,235 @@ try {
       await settled(proxied);
       const [listed] = await one.client("list");
       assert.deepEqual([listed.environmentId, listed.endpoint.httpBaseUrl], [environmentId, endpoint]);
+      return told.join("; ");
+    });
+  }
+
+  if (wanted("load")) {
+    await step("12 apps, each with its own terminal, stay quick beside three uploads of 50 MiB", () => one.crowd(12));
+    await step("the relay restarts while an upload is on its way", async () => {
+      await one.app.open();
+      const sending = new App(one);
+      await sending.open();
+      let arrived = 0;
+      const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: 50 * MIB };
+      const cut = (async () => {
+        for (;;) {
+          const { relativeUrl } = await sending.call("attachments.createUploadUrl", file);
+          assert.equal((await sending.upload(relativeUrl, file.sizeBytes)).status, 204);
+          arrived += 1;
+        }
+      })().catch(() => {});
+      await delay(1_000);
+      const back = await one.survives(() => stack.breaks("relay"));
+      await cut;
+      sending.close();
+      const { status } = await one.sends(50 * MIB);
+      assert.equal(status, 204);
+      return `${back}; ${arrived} arrived before, one was cut off, and the next one arrived`;
+    });
+  }
+
+  if (wanted("busy")) {
+    await step("requests that find no place wait for one, and those over the limit are told", async () => {
+      await one.app.open();
+      const told = [];
+      for (let round = 0; round < 5; round += 1) {
+        const { took, busy, other } = await one.burst(55);
+        assert.deepEqual([busy, other], [0, []], "55 at once");
+        told.push(took);
+      }
+      const { took, busy, other } = await one.burst(200);
+      assert.deepEqual(other, []);
+      const after = await one.burst(20);
+      assert.deepEqual([after.busy, after.other], [0, []], "a place was not given back");
+      await one.app.call("server.getConfig");
+      return `55 at once answered in ${told.join(", ")} ms; of 200, ${busy} were refused, in ${took} ms`;
+    });
+    await step("Redis does not answer for 8 s, with one app open and the other closed", async () => {
+      two.app.close();
+      const back = await one.survives(() => redisHangs(8));
+      const started = performance.now();
+      await until("the other machine works", BACK, async () => (await two.connects(), true));
+      return `${back}; the other after ${((performance.now() - started) / 1000).toFixed(1)} s`;
+    });
+    await step("both machines come back at once while Redis does not answer", async () => {
+      const waits = [];
+      for (const seconds of [2, 5]) {
+        const back = one.survives(async () => {
+          await stack.stopServer("SIGKILL");
+          await stack.serve();
+          await redisHangs(seconds);
+        });
+        await back;
+        const started = performance.now();
+        await until("the other machine works", BACK, async () => (await two.connects(), true));
+        waits.push(`${await back}; the other after ${((performance.now() - started) / 1000).toFixed(1)} s`);
+      }
+      return waits.join(" | ");
+    });
+  }
+
+  if (wanted("tokens")) {
+    await step("what signs an app in crosses the tunnel as it is, and other bodies are compressed", async () => {
+      const { relay } = stack;
+      // Compress for a machine on this computer too.
+      await stack.restartWith("http_body_zstd_min_rtt_ms = 0");
+      await until("the machine is back", BACK, async () => (await one.app.open(), true));
+      const browser = stack.browser();
+      const counted = async (act) => {
+        const name = "tunnel_relay_http_body_zstd";
+        const read = async () => {
+          const all = await stack.metrics();
+          const raw = (direction) => all[`${name}_raw_bytes_total{direction="${direction}"}`];
+          return { up: raw("compress"), down: raw("expand"), left: all[`${name}_untried_total{reason="private"}`] };
+        };
+        const before = await read();
+        const answer = await act();
+        const after = await read();
+        return { answer, ...Object.fromEntries(Object.entries(after).map(([key, value]) => [key, value - before[key]])) };
+      };
+      // As T3 Code's apps pair, but without asking for an answer that T3 Code compresses.
+      const code = new URL(await one.pairing()).hash.slice("#token=".length);
+      const kind = "urn:ietf:params:oauth";
+      const signed = await counted(() =>
+        browser.post(`${one.endpoint}oauth/token`, {
+          grant_type: `${kind}:grant-type:token-exchange`,
+          subject_token: code,
+          subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
+          requested_token_type: `${kind}:token-type:access_token`,
+        }),
+      );
+      const { status, headers, body } = signed.answer;
+      assert.equal(status, 200, body.slice(0, 200));
+      const { access_token: token } = JSON.parse(body);
+      assert.ok(token && !headers["content-encoding"]);
+      const authorization = `Bearer ${token}`;
+      const ticket = await counted(() => browser.send(`${one.endpoint}api/auth/websocket-ticket`, "POST", { authorization }));
+      assert.equal(ticket.answer.status, 200);
+      for (const { up, down } of [signed, ticket]) assert.deepEqual({ up, down }, { up: 0, down: 0 });
+      const folder = path.join(one.directory, "titled");
+      fs.mkdirSync(folder);
+      // Not too regular either: what shrinks to less than a 32nd is sent plain.
+      const words = (count) => Array.from({ length: count }, () => `one of many words ${crypto.randomUUID()}`).join(" ");
+      await one.project(folder, words(40));
+      const text = JSON.stringify({ text: words(100) });
+      const other = await counted(async () => {
+        await browser.send(`${one.endpoint}api/projects/mutate`, "POST", { "content-type": "application/json" }, text);
+        return await browser.send(`${one.endpoint}api/projects`, "GET", { authorization });
+      });
+      assert.equal(other.answer.status, 200);
+      const bytes = other.answer.body.length;
+      if (stack.proxied && !stack.plain) {
+        assert.equal(signed.left, 1, "the relay did not see that it was a sign-in");
+        assert.equal(other.up, text.length);
+        assert.ok(other.down > 512, `${bytes} bytes of an ordinary answer, and ${other.down} compressed`);
+      } else assert.deepEqual([other.up, other.down], [0, 0]);
+      await stack.restartWith(relay);
+      await until("the machine is back", BACK, async () => (await one.app.open(), true));
+      return `a token answer of ${body.length} bytes, none compressed; beside it ${other.up} bytes up and ${other.down} of ${bytes} down were`;
+    });
+  }
+
+  if (wanted("hammer")) {
+    const relay = async () => {
+      await stack.stopServer("SIGKILL");
+      await stack.serve();
+    };
+    const connector = async () => process.kill(await one.connector(), "SIGKILL");
+    const kept = async () => {
+      await redis.stop("SIGKILL");
+      await redis.start();
+    };
+    await step("12 apps, uploads, previews and long conversations while the relay, the connector and Redis are killed 12 times", () =>
+      one.hammered(async () => {
+        const kills = [relay, connector, kept, relay, relay, () => Promise.all([relay(), connector()]), kept, connector, connector, relay, kept, relay];
+        for (const [at, kill] of kills.entries()) {
+          await kill().catch((error) => {
+            // The connector may not be back from the last time.
+            if (!/no connector runs|ESRCH/.test(error.message)) throw error;
+          });
+          await delay(300 + ((at * 700) % 2_500));
+        }
+      }, 12),
+    );
+    await step("the same work is cut off in its middle, by each of the three, twice", async () => {
+      const waits = [];
+      const told = await one.hammered(async (atWork, cutOff) => {
+        await atWork();
+        for (const kill of [relay, connector, kept, relay, connector, kept]) {
+          const from = performance.now();
+          // Only a restart of Redis may pass unnoticed.
+          const [cut] = await Promise.all([cutOff(kill === kept ? 5 : 20), kill()]);
+          assert.ok(cut || kill === kept, "nothing was cut off");
+          await atWork();
+          waits.push(((performance.now() - from) / 1000).toFixed(1));
+        }
+      }, 12);
+      return `at work again after ${waits.join(", ")} s; ${told}`;
+    });
+    await step("the other person's machine was not harmed", () => two.connects());
+  }
+
+  if (wanted("older")) {
+    await step("the relay goes back to an older one and forward again with chats open", async () => {
+      const { binaries } = stack;
+      const told = [];
+      for (const directory_ of older) {
+        for (const [program, on] of [[path.resolve(directory_), false], [binaries, stack.proxied]]) {
+          let watching = false;
+          const swap = async () => {
+            await until("the other app watches too", 20, () => watching, 20);
+            await stack.stopServer();
+            stack.program = program;
+            await stack.serve();
+          };
+          const others = two.survives(async () => {
+            // One of the two breaks the relay for both.
+            watching = true;
+            while (stack.program !== program) await delay(20);
+          });
+          const back = await one.survives(swap);
+          await others;
+          assert.equal(await one.proxied(), on, "it went the other way");
+          const { status } = await one.sends(20 * MIB);
+          assert.equal(status, 204);
+          await Promise.all(both.map((person) => person.connects()));
+          told.push(`${path.basename(program)}: ${back}`);
+        }
+      }
+      return told.join("; ");
+    });
+    await step("an older relay refuses a file with the new line, says so, and serves again without it", async () => {
+      const { binaries, plain } = stack;
+      stack.program = binaries;
+      const told = [];
+      for (const directory_ of older) {
+        stack.plain = true;
+        await stack.update();
+        await one.connects();
+        await stack.stopServer();
+        stack.program = path.resolve(directory_);
+        await stack.serve();
+        const front = async () => (await stack.browser().send(stack.relayUrl, "GET", {})).status;
+        const status = await front();
+        assert.ok(status >= 400, `an older relay answered ${status}`);
+        const log = fs.readFileSync(path.join(stack.directory, "relay.log"), "utf8");
+        assert.match(log, /settings cannot be read.*http_body_zstd/);
+        const started = performance.now();
+        stack.plain = false;
+        await stack.update();
+        await until("the older relay serves again", BACK, async () => (await front()) === 200);
+        await Promise.all(both.map((person) => person.connects()));
+        const back = ((performance.now() - started) / 1000).toFixed(1);
+        told.push(`${path.basename(directory_)}: ${status}, and both machines back ${back} s after the line went`);
+        await stack.stopServer();
+        stack.program = binaries;
+        stack.plain = plain;
+        await stack.serve();
+        await stack.update();
+        await Promise.all(both.map((person) => person.connects()));
+      }
       return told.join("; ");
     });
   }
@@ -682,7 +1098,11 @@ try {
   await breaks("redis", "Redis restarts and keeps its data");
   if (wanted("remove")) {
     await step("a person who is removed loses everything at once, and nobody else does", async () => {
-      await Promise.all(both.map((person) => person.app.open()));
+      // What broke before may still be coming back for one of them.
+      await until("both apps open", BACK, async () => {
+        await Promise.all(both.map((person) => person.app.open()));
+        return true;
+      });
       await stack.breaks("remove");
       await until("what they had open closes", 10, () => two.app.closed);
       await assert.rejects(two.signIn(), "they signed in again");

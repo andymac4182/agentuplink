@@ -40,6 +40,7 @@ command starts it again later without asking.
 | `--access members` | Everyone who may sign in to the tenant can open it. |
 | `--access service` | Anyone can. The service has to sign people in itself. |
 | `--webhooks /hooks` | Anyone can `POST` below this path. Requests wait while the machine is away. |
+| `--sealed on` | An experiment, off by default: also take [connections that the relay cannot read](end-to-end-encryption.md#the-machines-end). `only` refuses all others. |
 
 `tunnel-exit-node leave https://home.example.com --name app` ends the address and
 frees its name. The key and the token are in `~/.agent-uplink`, or in
@@ -437,8 +438,21 @@ These limits are fixed:
 ### As a service of the HTTP proxy
 
 The relay's [HTTP proxy](http-proxy.md) can carry the requests in place of byte
-streams. It is off until the tenant's file has a table with the [settings of a
-service](http-proxy.md#settings-of-a-service):
+streams. For a tenant with [T3 Connect](t3-connect.md) it does without a setting.
+To go back to byte streams, add this to the tenant's file and run
+`tunnel-relay public update`:
+
+```toml
+[http_proxy]
+enabled = false
+```
+
+Every device is back within seconds, connected or not, and what is open stays
+open. Take the table out to turn it on again.
+
+Any other tenant has byte streams until its file has a table with the [settings
+of a service](http-proxy.md#settings-of-a-service). For one with T3 Connect the
+table replaces the settings that come with it:
 
 ```toml
 [http_proxy]
@@ -447,13 +461,31 @@ websockets = true
 # request_body_bytes = 104857600
 ```
 
+Bodies then cross the tunnel [compressed](http-proxy.md#compress-bodies-inside-the-tunnel).
+Headers, sign-in and token answers, answers that set a cookie, WebSockets and
+bodies that have a coding already are always left alone. If the service answers
+with a secret beside text that an outsider can choose, put
+`http_body_zstd = false` at the top of the tenant's file, beside `label`. The next
+call follows it. Upgrade every relay first: an older one refuses the file.
+
 A device takes the settings when it connects. One that is connected already, or
 whose program is older, goes on with byte streams, and nobody has to join again.
 After a change of the settings, a device uses byte streams until it reconnects.
-Without the table every device is back to them within seconds.
 
-Every relay of a cluster needs a version that knows the table. Take it out before
-you go back to an older relay, which would stop serving the tenant.
+**A cluster with relays of two versions.** A request goes through the proxy only
+if the relay that the device is connected to has said in Redis that it knows it.
+So you can update relays one by one: devices at an older one have byte streams.
+The relay asks again right before it opens the request at the other one. If the
+device has just gone to an older relay, the caller gets 503 and nothing is sent
+there. A further try of a request that waits for the device begins only before its
+wait ends. This limit is for further tries: the first one can begin a moment after
+it, if its answer from Redis came just in time.
+
+**Going back to an older relay.** Without the table and `http_body_zstd` there is
+nothing to undo. Take both out first, also `enabled = false`: an older relay does
+not know them and stops serving that tenant, with the reason in its log, until they
+are gone. The same holds in a cluster while one relay is older.
+
 `idle_timeout_seconds` and `idle_connections` are about byte streams only.
 [Why, what it costs and what comes next](t3-on-http-proxy.md).
 
@@ -547,6 +579,8 @@ tunnel-exit-node connector --version  # {"protocol":1,"version":"..."}
 | `RELAY_CONNECTOR_STATE_DIR` | A private directory for the device's key |
 | `RELAY_CONNECTOR_PROXY` | Optional, `http://host:port` |
 | `NODE_EXTRA_CA_CERTS` | Optional PEM, trusted beside the public CAs |
+| `RELAY_CONNECTOR_SEALED` | Optional: `off` (the default), `on` or `only`. Take [connections that the relay cannot read](end-to-end-encryption.md#the-machines-end), an experiment |
+| `RELAY_CONNECTOR_SEALED_ORIGIN` | The loopback address those lead to, such as `127.0.0.1:3000`. Needed unless that is off |
 
 Standard output has one JSON object on each line and nothing else. Standard
 error is text for people and has no meaning. A reader ignores events and
@@ -559,6 +593,8 @@ members it does not know, so version 1 can grow.
 | `disconnected` | `code`: `relay_unavailable`, `session_failed` or `session_ended`; `retryInMs` | The session ended; the connector retries by itself |
 | `origin` | `origin` | The relay moved the service to another loopback address |
 | `rejected` | `code`: `token_unknown`, `device_revoked`, or `key_replaced` when another machine joined with this token later | Only a new token helps. The connector keeps retrying slowly |
+| `sealed` | `key`, `only` | The machine takes connections that the relay cannot read. `key` is the fingerprint of its key |
+| `app_approved` | `id`, `name` | An app used an invite. The name is what the app calls itself |
 | `heartbeat` | `connected` | Every 15 seconds. Three missing ones mean that it hangs |
 
 The connector ends on `SIGTERM`, or when its standard input closes if it was
@@ -741,7 +777,8 @@ counts against several shares, and one over any of them gets 503:
 | One client, an IPv4 address or an IPv6 /64 | 96 |
 | One client at one device | 32 |
 
-Clients have three quarters of the streams. What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A socket that
+Clients have three quarters of the streams. What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A WebSocket gives its stream back once
+its service has ended it, whether or not the client takes notice. A socket that
 says it is a connector and has not proved a key counts against its network's
 share when a connector has enrolled from there, and against one small share for
 all other networks when none has. Once the key is proved, the socket counts

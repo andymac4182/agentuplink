@@ -51,10 +51,10 @@ use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
     Addressed, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter,
     ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin,
-    OutboundEnd, Outcome, PauseController, PauseSignal, Profile, QueueStats, ResetDetail,
-    ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel, detail_from_reason,
-    detail_from_status, gateway_status, pump_inbound, pump_outbound, rejection_response,
-    reset_reason_for, reset_signal_pair,
+    OutboundEnd, Outcome, PauseController, PauseSignal, PlainBodies, Profile, QueueStats,
+    ResetDetail, ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel,
+    detail_from_reason, detail_from_status, gateway_status, pump_inbound, pump_outbound,
+    rejection_response, reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -327,10 +327,7 @@ impl HttpForwardExports {
         // No other profile can turn this on, whatever its record says: T3
         // Connect bodies, for one, carry whole requests with credentials.
         export.body_zstd = id == tunnel_http_forward::proxy::PROFILE_ID
-            && crate::provisioning::opted_in(
-                capabilities,
-                crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY,
-            );
+            && crate::provisioning::allows_body_zstd(capabilities);
         export.interposer = self.interposer.clone();
         Some(export)
     }
@@ -2749,7 +2746,7 @@ fn prepare_forward(
     let AuthorizedForward {
         service_id,
         grant,
-        export,
+        mut export,
     } = authorized;
     let &ForwardTarget {
         exports,
@@ -2890,6 +2887,8 @@ fn prepare_forward(
         limits
     };
     let exchange_deadline = tokio::time::Instant::now() + config.discard_bound();
+    // Whoever sends the call can want plain bodies too, not only the service.
+    export.body_zstd &= parts.extensions.get::<PlainBodies>().is_none();
     let prepared = PreparedForward {
         parts,
         scope: OwnerScope::new(grant.tenant_id, device_id),
@@ -3204,6 +3203,7 @@ async fn http_forward_route_inner(
                     return response;
                 }
             };
+        let tried = known_route.is_some();
         let route = match known_route.take() {
             Some(route) => route,
             None => match owner_route(&state, prepared.scope).await {
@@ -3216,6 +3216,34 @@ async fn http_forward_route_inner(
                 }
             },
         };
+        // The owner can have changed since the sender chose this way for it.
+        if let Some((_, route @ OwnerRoute::Remote { .. })) = &route
+            && let Some(relays) = addressed.as_ref().and_then(|it| it.relays.as_ref())
+        {
+            let takes = relays.take_it(route.node_id(), route.boot_id());
+            // The answer can take longer than a call that waits has left, and
+            // no further try begins after that.
+            let takes = match wait.as_ref().map(ExitWait::deadline) {
+                Some(deadline) => tokio::time::timeout_at(deadline, takes)
+                    .await
+                    .ok()
+                    .filter(|_| !tried || tokio::time::Instant::now() < deadline),
+                None => Some(takes.await),
+            };
+            if takes != Some(true) {
+                let response = gateway_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PEER_UNAVAILABLE",
+                    "not_dispatched",
+                );
+                match (&mut wait, takes) {
+                    (Some(wait), None) => wait.end(WaitOutcome::ExitNotReady),
+                    (Some(wait), Some(_)) => wait.refused(response.status()),
+                    (None, _) => {}
+                }
+                return response;
+            }
+        }
         admission_us += proxy_stage_us(&mut stage_start);
         let refusal = match open_exchange(
             &state,
@@ -5534,9 +5562,9 @@ mod tests {
     }
 
     #[test]
-    fn only_an_http_proxy_service_can_opt_into_body_compression() {
+    fn an_http_proxy_service_compresses_bodies_unless_its_record_refuses() {
         use tunnel_http_forward::proxy::{PROFILE_ID, policies};
-        // An embedder's own bridge setting must not count as an opt-in.
+        // An embedder's own bridge setting must not count for other profiles.
         let preset = || {
             HttpForwardExport::new(
                 Arc::new(policies(1024, 1024).unwrap()),
@@ -5549,6 +5577,7 @@ mod tests {
             "acp-http-v1",
             "computer-v1",
             "t3-connect-v1",
+            "byte-stream-v1",
             "custom",
         ];
         let mut exports = HttpForwardExports::new()
@@ -5564,9 +5593,10 @@ mod tests {
             }
             exports.select(&caps).unwrap().body_zstd
         };
-        assert!(selected(PROFILE_ID, Some(serde_json::json!(true))));
+        for on in [None, Some(serde_json::json!(true))] {
+            assert!(selected(PROFILE_ID, on.clone()), "{on:?}");
+        }
         for off in [
-            None,
             Some(serde_json::json!(false)),
             Some(serde_json::json!("true")),
             Some(serde_json::json!("v1")),
@@ -5577,7 +5607,9 @@ mod tests {
             assert!(!selected(PROFILE_ID, off.clone()), "{off:?}");
         }
         for id in others {
-            assert!(!selected(id, Some(serde_json::json!(true))), "{id}");
+            for value in [None, Some(serde_json::json!(true))] {
+                assert!(!selected(id, value), "{id}");
+            }
         }
     }
 

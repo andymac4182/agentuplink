@@ -36,6 +36,17 @@ pub enum Event {
     Heartbeat {
         connected: bool,
     },
+    /// It takes connections that the relay cannot read, and proves this key
+    /// on them.
+    Sealed {
+        key: String,
+        only: bool,
+    },
+    /// An app used an invite.
+    AppApproved {
+        id: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -110,6 +121,20 @@ mod tests {
             (
                 Event::Heartbeat { connected: true },
                 r#"{"event":"heartbeat","connected":true}"#,
+            ),
+            (
+                Event::Sealed {
+                    key: "k".into(),
+                    only: true,
+                },
+                r#"{"event":"sealed","key":"k","only":true}"#,
+            ),
+            (
+                Event::AppApproved {
+                    id: "i".into(),
+                    name: "Phone".into(),
+                },
+                r#"{"event":"app_approved","id":"i","name":"Phone"}"#,
             ),
         ] {
             assert_eq!(serde_json::to_string(&event).expect("JSON"), line);

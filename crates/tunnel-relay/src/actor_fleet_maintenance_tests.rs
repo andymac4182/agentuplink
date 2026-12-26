@@ -29,6 +29,7 @@ fn epoch_key(index: usize) -> MaintenanceEpochKey {
         scope: key(index).scope(),
         last_lease_renewal: Instant::now(),
         owner_write_unknown: false,
+        settled: false,
     }
 }
 
@@ -649,6 +650,133 @@ async fn result_callbacks_refill_the_cap_without_waiting_for_a_tick() {
     assert_eq!(actor.maintenance_backlog.len(), 0);
 }
 
+/// A change that names no device, as one by an older release, starts the read
+/// of all devices with the answer, and the last is read three rounds later. No
+/// round reads more than its quarter for it (M6-C900).
+#[tokio::test]
+async fn a_change_without_a_name_is_read_in_quarters_that_start_with_the_answer() {
+    const DEVICES: usize = 300;
+    let mut actor = actor_with_sessions(DEVICES);
+    // Take each read that was queued or sent, as if it was answered at once.
+    let answer = async |actor: &mut RelayActor| {
+        let mut read = HashSet::new();
+        while actor.maintenance_in_flight > 0 {
+            let sent: Vec<_> = actor
+                .sessions
+                .values()
+                .filter(|session| session.lease_maintenance.is_in_flight())
+                .map(|session| (session.key.clone(), session.identity.clone()))
+                .collect();
+            for (key, identity) in sent {
+                read.insert(key.device_id);
+                actor
+                    .finish_maintenance(key, None, Ok(Some(identity)))
+                    .await;
+            }
+        }
+        assert_eq!(actor.maintenance_backlog.len(), 0);
+        read
+    };
+    let any = |number| {
+        let mark = tunnel_catalog::DeviceChangeMark {
+            redis_run: "run".into(),
+            number,
+        };
+        Ok(Some(tunnel_catalog::DeviceChanges {
+            mark,
+            devices: None,
+            more: false,
+        }))
+    };
+    let mut seen = HashSet::new();
+    for round in 0..4 {
+        actor.tick().await;
+        if round == 0 {
+            // The tick took a quarter before the answer, so that is all.
+            assert_eq!(answer(&mut actor).await.len(), DEVICES / 4);
+            actor.finish_device_changes(Instant::now(), any(1));
+            assert_eq!(answer(&mut actor).await.len(), 0);
+        }
+        answer(&mut actor).await;
+    }
+    actor.tick().await;
+    answer(&mut actor).await;
+    // All are settled but two, whose turn it is anyway. That round's quarter
+    // is a whole one all the same, or two would be left for a fifth round.
+    for index in [7, 250] {
+        let session = actor.sessions.get_mut(&key(index).scope()).unwrap();
+        session.settled = Default::default();
+    }
+    actor.tick().await;
+    assert_eq!(answer(&mut actor).await.len(), 2);
+    actor.finish_device_changes(Instant::now(), any(2));
+    for round in 0..4 {
+        if round > 0 {
+            actor.tick().await;
+        }
+        let read = answer(&mut actor).await;
+        assert_eq!(read.len(), DEVICES / 4, "round {round}");
+        seen.extend(read);
+    }
+    assert_eq!(seen.len(), DEVICES);
+}
+
+/// As many idle devices as there are slots have a lookup that timed out, and
+/// a renewal is due: it goes at once (M6-C894).
+#[tokio::test]
+async fn held_idle_devices_leave_every_slot_to_renewals() {
+    let mut actor = actor_with_sessions(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT);
+    let capacity = actor.maintenance_backlog_capacity();
+    let (data, _data) = tokio::sync::mpsc::channel(1);
+    let (control, _control) = tokio::sync::mpsc::channel(1);
+    let mut keys = Vec::new();
+    for session in actor.sessions.values_mut() {
+        session.control_tx = control.clone();
+        session.attach_data_for_test(data.clone());
+        keys.push(session.key.clone());
+    }
+    for key in &keys {
+        let backlog = &mut actor.maintenance_backlog;
+        assert!(backlog.enqueue_recheck(key.clone(), capacity));
+    }
+    actor.pump_maintenance();
+    let busy = key(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT);
+    let mut other = actor_with_sessions(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT + 1);
+    let mut session = other.sessions.remove(&busy.scope()).unwrap();
+    session.last_lease_renewal -= actor.options.owner_lease / 2;
+    let due = session.last_lease_renewal;
+    actor.sessions.insert(busy.scope(), session);
+    actor
+        .maintenance_backlog
+        .enqueue_due(busy.clone(), due, capacity);
+    actor.pump_maintenance();
+    let renewing = |actor: &RelayActor| {
+        actor.sessions[&busy.scope()]
+            .lease_maintenance
+            .is_in_flight()
+    };
+    assert!(!renewing(&actor), "every slot is taken");
+
+    for (held, key) in keys.iter().enumerate() {
+        let timed_out = super::MaintenanceAuthorityFailure {
+            operation: super::MaintenanceAuthorityOperation::ResolveDevice,
+            category: super::MaintenanceAuthorityCategory::Timeout,
+            elapsed_ms: 1,
+            unknown_cause: None,
+        };
+        actor
+            .finish_maintenance(key.clone(), None, Err(timed_out))
+            .await;
+        let session = &actor.sessions[&key.scope()];
+        let until = session.lease_maintenance.identity_recheck_deadline();
+        assert!(until.is_some(), "it is held");
+        assert!(renewing(&actor), "the first free slot is the renewal's");
+        // The held ones and the renewal, each once.
+        let left = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT - held;
+        assert_eq!(actor.maintenance_in_flight, left);
+    }
+}
+
 #[tokio::test]
 async fn promoted_recheck_is_counted_by_operation_and_preserves_cursor_semantics() {
     let promoted_key = key(0);
@@ -709,7 +837,11 @@ async fn promoted_recheck_is_counted_by_operation_and_preserves_cursor_semantics
         .identity
         .clone();
     actor
-        .finish_maintenance(promoted_key, Some(Ok(true)), Ok(Some(promoted_identity)))
+        .finish_maintenance(
+            promoted_key,
+            Some((Instant::now(), Ok(true))),
+            Ok(Some(promoted_identity)),
+        )
         .await;
     assert_eq!(
         actor
@@ -812,7 +944,11 @@ async fn maintenance_outcome_counters_require_a_live_exact_session() {
         unknown_cause: None,
     };
     actor
-        .finish_maintenance(key.clone(), Some(Err(unknown)), Err(timeout))
+        .finish_maintenance(
+            key.clone(),
+            Some((Instant::now(), Err(unknown))),
+            Err(timeout),
+        )
         .await;
     assert_eq!(
         actor
@@ -860,7 +996,11 @@ async fn maintenance_outcome_counters_require_a_live_exact_session() {
         unknown_cause: None,
     };
     actor
-        .finish_maintenance(key.clone(), Some(Err(renew_error)), Err(timeout))
+        .finish_maintenance(
+            key.clone(),
+            Some((Instant::now(), Err(renew_error))),
+            Err(timeout),
+        )
         .await;
     assert_eq!(
         actor
@@ -890,7 +1030,7 @@ async fn maintenance_outcome_counters_require_a_live_exact_session() {
     renew_actor
         .finish_maintenance(
             renew_key.clone(),
-            Some(Err(renew_error)),
+            Some((Instant::now(), Err(renew_error))),
             Ok(Some(renew_identity)),
         )
         .await;

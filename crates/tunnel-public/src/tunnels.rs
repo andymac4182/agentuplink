@@ -40,11 +40,12 @@ use tunnel_connector::{
     LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TARGET_HEADER, Target, TunnelIo,
     bridge_config, certificate_pem, profile, write_channel,
 };
-use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice};
+use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies, Relays};
 use tunnel_http_forward::{Profile, proxy};
 use uuid::Uuid;
 
 use crate::{
+    cluster::Cluster,
     digest::sha256,
     jwt::SigningKey,
     keys::{Keys, State},
@@ -181,6 +182,8 @@ pub struct Relay {
     pub edge_key: SigningKey,
     /// Until the connector has dialed the service.
     pub open_timeout: Duration,
+    /// The other relays of the cluster, if there is one.
+    pub cluster: Option<Arc<Cluster>>,
 }
 
 /// One tenant's view of the relay.  Nothing here can name another tenant.
@@ -190,6 +193,10 @@ pub struct Tunnels {
     token: watch::Sender<Option<(Arc<str>, DateTime<Utc>)>>,
     /// The settings of the devices' services, if they are HTTP proxies.
     http_proxy: Option<proxy::Options>,
+    /// Whether the bodies of the proxy services may be compressed.  Asked for
+    /// with each call, so a change needs no new service and no device to
+    /// connect again.
+    body_zstd: bool,
     /// Which service each device took, as last read.
     taken: watch::Sender<HashMap<Uuid, (Option<Uuid>, Instant)>>,
 }
@@ -254,12 +261,18 @@ pub async fn revoke(
 }
 
 impl Tunnels {
-    pub fn new(relay: Arc<Relay>, tenant: Uuid, http_proxy: Option<proxy::Options>) -> Self {
+    pub fn new(
+        relay: Arc<Relay>,
+        tenant: Uuid,
+        http_proxy: Option<proxy::Options>,
+        body_zstd: bool,
+    ) -> Self {
         Self {
             relay,
             tenant,
             token: watch::Sender::new(None),
             http_proxy,
+            body_zstd,
             taken: watch::Sender::default(),
         }
     }
@@ -570,6 +583,11 @@ impl Tunnels {
     /// which service.  `None` means a byte stream for each connection.
     pub async fn http_proxy(&self, tunnel_id: Uuid) -> Option<HttpProxyTarget> {
         let service_id = self.taken_service(tunnel_id).await?;
+        if let Some(cluster) = &self.relay.cluster
+            && !cluster.can_proxy(self.tenant, tunnel_id).await
+        {
+            return None;
+        }
         Some(HttpProxyTarget {
             device_id: tunnel_id,
             service_id,
@@ -593,7 +611,11 @@ impl Tunnels {
             bearer: self.token().ok_or(TunnelError::Down)?,
             ended: ended.clone(),
             held,
+            relays: self.relay.cluster.clone().map(|it| it as Arc<dyn Relays>),
         });
+        if !self.body_zstd {
+            request.extensions_mut().insert(PlainBodies);
+        }
         let answer = tokio::select! {
             biased;
             () = ended.cancelled() => return Err(TunnelError::Down),

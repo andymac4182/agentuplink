@@ -43,13 +43,13 @@ use t3_connect::contract::{
     time::iso,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{CatalogFixture, RedisCatalog};
-use tunnel_exit_node::connector::{self, ConnectorOptions, Event, Observer, Rejection};
+use tunnel_exit_node::connector::{self, ConnectorOptions, Event, Observer, Rejection, Sealing};
 use tunnel_public::{Operator, Service, Store, StoreTls};
 use tunnel_relay::{RunningRelay, ServeConfig, public};
 use uuid::Uuid;
@@ -58,10 +58,17 @@ use crate::{cloudfront, provider::Provider};
 
 pub const DOMAIN: &str = "t3.test";
 pub const ENVIRONMENT_ID: &str = "env-one";
-/// The settings with which a tenant's services are HTTP proxies.
-/// `T3_CONNECT_TEST_HTTP_PROXY=1` gives them to every tenant of these tests.
+/// The settings that T3 Connect gives a tenant's services, for one without it.
 pub const HTTP_PROXY: &str = "[http_proxy]\npass_through = true\nwebsockets = true";
+/// What turns them off.  `T3_CONNECT_TEST_BYTE_STREAMS=1` does for every
+/// tenant of these tests that has T3 Connect.
+pub const BYTE_STREAMS: &str = "[http_proxy]\nenabled = false";
 pub const INCARNATION: &str = "test-1";
+
+/// Whether tenants get [`BYTE_STREAMS`].
+pub fn by_byte_streams() -> bool {
+    std::env::var_os("T3_CONNECT_TEST_BYTE_STREAMS").is_some()
+}
 
 /// A relay that serves nothing but T3 Connect, and who runs it.
 pub struct Deployment {
@@ -309,6 +316,36 @@ state_dir = "{directory}/state"
         (Arc::new(catalog), store)
     }
 
+    /// Every command from now on that Redis gets with this in it, as it says
+    /// them itself.
+    pub async fn watch_redis(&self, wanted: &str) -> mpsc::UnboundedReceiver<String> {
+        let mut redis = self.plain_redis().await;
+        redis.write_all(b"MONITOR\r\n").await.expect("asked");
+        let mut lines = tokio::io::BufReader::new(redis).lines();
+        assert_eq!(
+            lines.next_line().await.expect("read").as_deref(),
+            Some("+OK")
+        );
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let wanted = wanted.to_owned();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains(&wanted) && sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        receiver
+    }
+
+    /// A connection to Redis with nothing of the relay's in between.
+    pub async fn plain_redis(&self) -> TcpStream {
+        let address = self.redis.trim_start_matches("redis://");
+        TcpStream::connect(address.trim_end_matches('/'))
+            .await
+            .expect("Redis")
+    }
+
     pub fn relay(&self) -> &RunningRelay {
         &self.running.as_ref().expect("it runs").1
     }
@@ -352,11 +389,7 @@ kind = "t3-connect"
 web_origins = ["https://app.example.test"]
 "#,
             issuer = self.provider.issuer,
-            http_proxy = if std::env::var_os("T3_CONNECT_TEST_HTTP_PROXY").is_some() {
-                HTTP_PROXY
-            } else {
-                ""
-            },
+            http_proxy = if by_byte_streams() { BYTE_STREAMS } else { "" },
         )
     }
 
@@ -473,6 +506,22 @@ web_origins = ["https://app.example.test"]
 
     /// Start it on the machine of that name.
     pub fn connect_machine(&self, token: &str, machine: &str) -> Connector {
+        // Nothing else may change when a machine also takes connections that
+        // the relay cannot read, so every test can run with that on.
+        let sealing = std::env::var_os("T3_CONNECT_TEST_SEALED").map(|_| Sealing {
+            origin: tunnel_connector::LoopbackOrigin::new("127.0.0.1", 9).expect("an origin"),
+            only: false,
+        });
+        self.connect_sealed(token, machine, sealing)
+    }
+
+    /// Start it with connections that the relay cannot read, or without.
+    pub fn connect_sealed(
+        &self,
+        token: &str,
+        machine: &str,
+        sealing: Option<Sealing>,
+    ) -> Connector {
         let stop = CancellationToken::new();
         let (sender, events) = mpsc::unbounded_channel();
         let connected = watch::Sender::new(false);
@@ -482,6 +531,7 @@ web_origins = ["https://app.example.test"]
             extra_ca_file: Some(self.directory.join("ca.pem")),
             proxy: Some(self.proxy.clone()),
             allow_file: Some(self.directory.join(format!("{machine}.toml"))),
+            sealing,
         };
         let observer = Arc::new(Events {
             sender,

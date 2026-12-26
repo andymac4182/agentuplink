@@ -11,7 +11,7 @@ const run = promisify(execFile);
 
 export const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-export async function until(what, seconds, probe) {
+export async function until(what, seconds, probe, pause = 500) {
   const deadline = Date.now() + seconds * 1000;
   let last;
   while (Date.now() < deadline) {
@@ -21,7 +21,7 @@ export async function until(what, seconds, probe) {
     } catch (error) {
       last = error;
     }
-    await delay(500);
+    await delay(pause);
   }
   throw new Error(`${what}: not within ${seconds} s (last: ${last?.message ?? JSON.stringify(last)})`);
 }
@@ -136,8 +136,8 @@ export class T3Host {
     return output;
   }
 
-  /** `t3 serve`, up to its machine being online. */
-  async start() {
+  /** `t3 serve`, up to its machine being online, if the relay can tell. */
+  async start(online = true) {
     const port = await new Promise((resolve) => {
       const server = net.createServer().listen(0, "127.0.0.1", () => {
         const { port } = server.address();
@@ -158,7 +158,7 @@ export class T3Host {
     });
     this.environmentId = listed.environmentId;
     this.endpoint = listed.endpoint.httpBaseUrl;
-    await this.online();
+    if (online) await this.online();
   }
 
   async online(seconds = 60) {

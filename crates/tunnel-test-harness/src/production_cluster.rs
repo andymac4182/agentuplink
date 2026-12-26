@@ -55,7 +55,7 @@ use tunnel_catalog::{
     SignedMembershipRecord as CatalogSignedMembershipRecord,
 };
 use tunnel_core::RotationConfig;
-use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus};
 use tunnel_relay::{
     CheckpointAuthority, CheckpointAuthorityError, CheckpointRequest, CheckpointResponse,
     ClusterConfig, ConsumerUpgradeBarrier, ControlAttachBarrier, ListenerSocketOptions,
@@ -2956,7 +2956,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await
@@ -3079,7 +3078,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile_b.config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await
@@ -4221,7 +4219,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await
@@ -4437,7 +4434,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await
@@ -5043,7 +5039,6 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: probe.recovery_config.clone(),
                 cancellation: CancellationToken::new(),
-                profile: TransportProfile::M2,
             }),
         )
         .await
@@ -6415,7 +6410,10 @@ async fn start_relay(
         http_window_large_pool: false,
         http_wide_credit_mib: tunnel_relay::DEFAULT_HTTP_WIDE_CREDIT_MIB,
         http_open_profile: Default::default(),
-        http_body_zstd: false,
+        // As an operator who sets nothing gets it.
+        http_body_zstd: tunnel_relay::RelayLimits::default().http_body_zstd,
+        // Except that every exit here is near.
+        http_body_zstd_min_rtt_ms: 0,
         rotation: harness.rotation_config(),
         cluster: Some(cluster_config),
         recovery: None,

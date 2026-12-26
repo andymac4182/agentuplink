@@ -1665,6 +1665,7 @@ DOCS_SHAPE_ONLY_PERMITTED = {
     ("tunnel-relay", "add-device"),
     ("tunnel-relay", "add-service"),
     ("tunnel-relay", "set-grant"),
+    ("tunnel-relay", "set-body-zstd"),
     ("tunnel-relay", "revoke-grant"),
     ("tunnel-relay", "revoke-device"),
     ("tunnel-relay", "revoke-credential"),
@@ -1672,6 +1673,9 @@ DOCS_SHAPE_ONLY_PERMITTED = {
     # authority; `scripts/m6-redis-restart-verify.sh` runs it against a Redis
     # it restarts, with cargo-built binaries.
     ("tunnel-relay", "rebind-redis-run"),
+    # M6-C900: has every relay read its devices again, through the Redis
+    # authority.
+    ("tunnel-relay", "recheck-devices"),
 }
 #: Flags that make a permitted command runnable offline, so a shape-only
 #: command carrying one is a demoted executable command.
@@ -1702,7 +1706,9 @@ DOCS_PINNED_SECTIONS: dict[str, tuple[int, int, int]] = {
     # runs, one of them a two-line refusal), 9 assertions, and the seven
     # Redis-writing day-2 commands as shape-only.
     # Point the rehearsal configuration at its generated public device CA.
-    "2. Credential provisioning": (45, 51, 9),
+    # M6-C867 added `set-body-zstd`, which writes to Redis, as shape-only, and
+    # M6-C900 `recheck-devices`.
+    "2. Credential provisioning": (45, 51, 11),
     # M6-C23 (reconnect): section 3.1's unreachable-relay rehearsal now
     # appends a bounded `[reconnect]` table (`printf`, exit status only) and
     # shows the backoff events of one retry (five assertion lines), then the
@@ -2258,6 +2264,7 @@ DOCS_REDIS_EXECUTED = {
     ("tunnel-relay", "add-device"),
     ("tunnel-relay", "add-service"),
     ("tunnel-relay", "set-grant"),
+    ("tunnel-relay", "set-body-zstd"),
     ("tunnel-relay", "revoke-grant"),
     ("tunnel-relay", "revoke-device"),
     ("tunnel-relay", "revoke-credential"),
@@ -2275,6 +2282,8 @@ DOCS_REDIS_EXPECT = {
     "add-device": (0, ["Added to namespace", "device=", "credential="]),
     "add-service": (0, ["Added to namespace", "service="]),
     "set-grant": (0, ["grant in namespace", "revision="]),
+    # The guide's second service is an echo service.
+    "set-body-zstd": (1, ["set-body-zstd refused", "nothing to change"]),
     "revoke-grant": (0, ["Revoked grant in namespace"]),
     "revoke-device": (0, ["Revoked device in namespace"]),
     "revoke-credential": (1, ["revoke-credential refused"]),

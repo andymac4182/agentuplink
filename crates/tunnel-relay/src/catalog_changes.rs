@@ -63,7 +63,7 @@
 //! record written here is therefore used by the next registration or request
 //! with no restart.  A revoked grant refuses the next request; a revoked
 //! device or credential also closes its live session at the owner actor's
-//! next maintenance re-check (a 500 ms tick, at most 64 sessions a tick).
+//! next maintenance tick (500 ms), which reads the devices that changed first.
 //!
 //! Output carries identifiers, the SPKI pin and timestamps only; no record
 //! body, certificate, key or token is printed or logged.
@@ -276,7 +276,7 @@ struct NewService {
     #[serde(default)]
     proxy_options: Option<tunnel_http_forward::proxy::Options>,
     #[serde(default)]
-    http_body_zstd: bool,
+    http_body_zstd: Option<bool>,
     #[serde(default)]
     fs_case_sensitivity: Option<String>,
 }
@@ -617,7 +617,6 @@ impl ServicePlan {
             crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY,
             crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY,
             crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY,
-            crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY,
             crate::FS_CASE_SENSITIVITY_CAPABILITY,
         ] {
             if let Some(value) = self
@@ -631,6 +630,9 @@ impl ServicePlan {
                 summary.push_str(&format!(" {capability}=true"));
             }
         }
+        summary.push_str(&crate::provisioning::body_zstd_summary(
+            &self.service.capabilities,
+        ));
         summary.push_str(&crate::provisioning::proxy_options_summary(
             &self.service.capabilities,
         ));
@@ -792,11 +794,14 @@ fn credential_write_error(plan: &CredentialPlan, error: CatalogError) -> Provisi
 }
 
 const ADD_USER_USAGE: &str = "add-user requires --config PATH --records PATH [--dry-run]";
+const RECHECK_USAGE: &str = "recheck-devices requires --config PATH";
 const ADD_DEVICE_USAGE: &str = "add-device requires --config PATH --records PATH [--dry-run]";
 const ADD_CREDENTIAL_USAGE: &str =
     "add-credential requires --config PATH --records PATH [--dry-run]";
 const ADD_SERVICE_USAGE: &str = "add-service requires --config PATH --records PATH [--dry-run]";
 const SET_GRANT_USAGE: &str = "set-grant requires --config PATH --records PATH [--dry-run]";
+const SET_BODY_ZSTD_USAGE: &str = "set-body-zstd requires --config PATH --tenant UUID \
+     --device UUID --service UUID --state on|off [--dry-run]";
 const REVOKE_GRANT_USAGE: &str = "revoke-grant requires --config PATH --tenant UUID --user UUID \
      --device UUID --service UUID [--dry-run]";
 const REVOKE_DEVICE_USAGE: &str =
@@ -829,6 +834,24 @@ pub async fn rebuild_exit_node_group_index(args: &[OsString]) -> Result<String, 
         .map_err(|error| refused("rebuild-exit-node-group-index", "group index", error))?;
     Ok(format!(
         "Rebuilt {count} exit group memberships in namespace {}.",
+        config.redis_namespace
+    ))
+}
+
+/// `tunnel-relay recheck-devices`, for whoever changed a record by hand: the
+/// catalog's own commands tell the relays which device to look at (M6-C900).
+pub async fn recheck_devices(args: &[OsString]) -> Result<String, Box<dyn Error>> {
+    let [flag, path] = args else {
+        return Err(ProvisioningError::Usage(RECHECK_USAGE).into());
+    };
+    if flag != "--config" || path.is_empty() {
+        return Err(ProvisioningError::Usage(RECHECK_USAGE).into());
+    }
+    let config = load_config(Path::new(path))?;
+    let checked = connect(&config).await?.recheck_devices().await;
+    checked.map_err(|error| refused("recheck-devices", "devices", error))?;
+    Ok(format!(
+        "Every relay checks its connected devices of namespace {} now.",
         config.redis_namespace
     ))
 }
@@ -1033,6 +1056,87 @@ pub async fn set_grant(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     ))
 }
 
+/// Take `--state on|off` out of the arguments.
+fn take_state(args: &[OsString]) -> Result<(bool, Vec<OsString>), ProvisioningError> {
+    let usage = || ProvisioningError::Usage(SET_BODY_ZSTD_USAGE);
+    let at = args
+        .iter()
+        .position(|argument| argument == "--state")
+        .ok_or_else(usage)?;
+    let state = match args.get(at + 1).and_then(|value| value.to_str()) {
+        Some("on") => true,
+        Some("off") => false,
+        _ => return Err(usage()),
+    };
+    let mut rest = args.to_vec();
+    rest.drain(at..at + 2);
+    Ok((state, rest))
+}
+
+/// The service's capabilities with body compression allowed or refused.
+fn with_body_zstd(
+    service: &ServiceSpec,
+    allowed: bool,
+) -> Result<serde_json::Value, ProvisioningError> {
+    let profile = service
+        .capabilities
+        .get(crate::http::forward::HTTP_FORWARD_PROFILE_CAPABILITY)
+        .and_then(serde_json::Value::as_str);
+    if service.service_type != crate::HTTP_FORWARD_SERVICE_TYPE
+        || profile != Some(tunnel_http_forward::proxy::PROFILE_ID)
+    {
+        return Err(ProvisioningError::Records(format!(
+            "set-body-zstd refused for service {}: only an \"http-proxy-v1\" service \
+             compresses bodies, so there is nothing to change",
+            service.service_id
+        )));
+    }
+    let mut capabilities = service.capabilities.clone();
+    capabilities[crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY] = allowed.into();
+    Ok(capabilities)
+}
+
+/// `tunnel-relay set-body-zstd`: allow or refuse compressed HTTP bodies for
+/// one service of one device (M6-C867).  Returns the line to print.
+pub async fn set_body_zstd(args: &[OsString]) -> Result<String, Box<dyn Error>> {
+    let (allowed, args) = take_state(args)?;
+    let arguments = parse_arguments(
+        &args,
+        SET_BODY_ZSTD_USAGE,
+        false,
+        &["--tenant", "--device", "--service"],
+    )?;
+    let config = load_config(&arguments.config)?;
+    let (tenant, device, service) = (
+        arguments.id("--tenant"),
+        arguments.id("--device"),
+        arguments.id("--service"),
+    );
+    let summary =
+        format!("tenant={tenant} device={device} service={service} http_body_zstd={allowed}");
+    if arguments.dry_run {
+        return Ok(dry_run_line(&config, "set-body-zstd", &summary));
+    }
+    let catalog = connect(&config).await?;
+    let what = || format!("active service (device={device} service={service})");
+    let record = catalog
+        .read_service(tenant, device, service)
+        .await
+        .map_err(|error| refused("set-body-zstd", &what(), error))?
+        .filter(|record| record.active)
+        .ok_or_else(|| not_found("set-body-zstd", what(), CatalogError::NotFound))?;
+    let capabilities = with_body_zstd(&record, allowed)?;
+    let version = catalog
+        .replace_service_capabilities(&record, &capabilities)
+        .await
+        .map_err(|error| not_found("set-body-zstd", what(), error))?;
+    Ok(format!(
+        "Changed service in namespace {}: {summary} version={version}. New requests follow it \
+         now; a request already admitted keeps what it started with.",
+        config.redis_namespace
+    ))
+}
+
 fn not_found(command: &str, what: String, error: CatalogError) -> ProvisioningError {
     match error {
         CatalogError::NotFound => {
@@ -1146,6 +1250,64 @@ mod tests {
     const USER: &str = "6f1d7a3e-0b0c-4c1e-9f55-1a2b3c4d5e02";
     const DEVICE: &str = "6f1d7a3e-0b0c-4c1e-9f55-1a2b3c4d5e03";
     const SERVICE: &str = "6f1d7a3e-0b0c-4c1e-9f55-1a2b3c4d5e04";
+
+    #[test]
+    fn body_compression_is_changed_only_on_an_http_proxy_service() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        for (list, expected) in [
+            (&["--state", "on", "--dry-run"][..], Some((true, 1))),
+            (&["--config", "a", "--state", "off"], Some((false, 2))),
+            (&["--state"], None),
+            (&["--state", "true"], None),
+            (&["--config", "a"], None),
+        ] {
+            let taken = take_state(&args(list)).ok();
+            assert_eq!(
+                taken.map(|(on, rest)| (on, rest.len())),
+                expected,
+                "{list:?}"
+            );
+        }
+        // A second --state is left over, and no flag has that name.
+        let (_, rest) = take_state(&args(&["--state", "on", "--state", "off"])).unwrap();
+        assert!(parse_arguments(&rest, SET_BODY_ZSTD_USAGE, false, &[]).is_err());
+
+        let service = |service_type: &str, capabilities| ServiceSpec {
+            tenant_id: Uuid::nil(),
+            device_id: Uuid::nil(),
+            service_id: Uuid::nil(),
+            service_type: service_type.into(),
+            display_name: String::new(),
+            capabilities,
+            version: 1,
+            active: true,
+        };
+        let proxy = service(
+            "http-forward",
+            serde_json::json!({
+                "operations": ["http:invoke"],
+                "http_forward_profile": "http-proxy-v1",
+                "proxy_options": {"cookies": true},
+            }),
+        );
+        for allowed in [true, false] {
+            let changed = with_body_zstd(&proxy, allowed).unwrap();
+            assert_eq!(crate::provisioning::allows_body_zstd(&changed), allowed);
+            let mut expected = proxy.capabilities.clone();
+            expected["http_body_zstd"] = allowed.into();
+            assert_eq!(changed, expected, "nothing else changes");
+        }
+        for other in [
+            service("echo", serde_json::json!({"operations": ["echo:invoke"]})),
+            service(
+                "http-forward",
+                serde_json::json!({"http_forward_profile": "mcp-2025-11-25"}),
+            ),
+        ] {
+            let error = with_body_zstd(&other, false).unwrap_err().to_string();
+            assert!(error.contains("nothing to change"), "{error}");
+        }
+    }
 
     #[test]
     fn arguments_require_each_flag_once_and_refuse_anything_else() {
@@ -1664,7 +1826,11 @@ mod tests {
                 .to_string()
                 .contains("applies only")
         );
-        for (field, expected) in [("", false), ("http_body_zstd = true\n", true)] {
+        for (field, expected) in [
+            ("", None),
+            ("http_body_zstd = false\n", Some(false)),
+            ("http_body_zstd = true\n", Some(true)),
+        ] {
             let service = write(
                 &dir.0,
                 "proxy-body-zstd.toml",
@@ -1678,9 +1844,14 @@ mod tests {
                 plan.service
                     .capabilities
                     .get(crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY),
-                expected.then_some(&serde_json::Value::Bool(true))
+                expected.map(serde_json::Value::Bool).as_ref()
             );
-            assert_eq!(plan.summary().contains("http_body_zstd=true"), expected);
+            for value in [true, false] {
+                assert_eq!(
+                    plan.summary().contains(&format!(" http_body_zstd={value}")),
+                    expected == Some(value)
+                );
+            }
         }
         let mcp_zstd = write(
             &dir.0,
