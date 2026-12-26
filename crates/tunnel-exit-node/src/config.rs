@@ -59,11 +59,11 @@ pub struct RuntimeConfig {
     /// Stable local device/connector label.  The relay binds its authoritative
     /// identity to the client certificate, not this label.
     pub device_id: String,
-    /// Relay device WebSocket endpoint.  M1 accepts only `wss://` URLs.
+    /// Relay device WebSocket endpoint.  Only `wss://` URLs are accepted.
     pub relay_url: String,
     /// Local client certificate and private key plus the relay trust bundle.
     pub credentials: CredentialConfig,
-    /// Named local exports.  M1 supports the synthetic `echo` export only.
+    /// Local exports by service identifier.
     pub exports: BTreeMap<String, ExportConfig>,
     /// Hard local resource limits.
     pub limits: LimitsConfig,
@@ -723,7 +723,7 @@ impl CredentialConfig {
     }
 }
 
-/// The only local service exposed by M1.
+/// One local service that this connector exposes.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExportConfig {
@@ -945,19 +945,18 @@ impl Default for ExportConfig {
     }
 }
 
-/// Local export kind supported by the M1 client.
+/// Kind of a local export.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExportKind {
     Echo,
     /// An `http-forward/1` export.  It is admitted only when an in-process
-    /// handler is registered for the same service identifier; the M1 profile
-    /// never admits it.
+    /// handler is registered for the same service identifier.
     #[serde(rename = "http-forward")]
     HttpForward,
     /// A filesystem export serving 9P2000.L over one logical stream (M4 gate
     /// 4).  It is admitted only when an `[exports.<service>.fs]` table names a
-    /// root this connector can open; the M1 profile never admits it.
+    /// root this connector can open.
     #[serde(rename = "fs")]
     Fs,
 }
