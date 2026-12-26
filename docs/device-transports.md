@@ -140,7 +140,7 @@ waits, and the kernel drops what does not fit. That does not limit the queue
 of one slow connection. How packets leave is the same as
 [between relays](relay-mesh-http.md#how-they-are-built). The [open-file warning](operator.md)
 includes room for upgraded WebSockets as well. With the defaults the
-warning threshold is 2,216 descriptors, or 2,217 with MASQUE enabled.
+warning threshold is 2,728 descriptors, or 2,729 with MASQUE enabled.
 
 The [20,000-exit trial](exit-fleets.md#20000-online-exits-on-ec2) used
 WebSockets. A [mixed fleet of 20,000](relay-capacity.md) with 2,500 exits

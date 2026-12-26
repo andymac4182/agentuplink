@@ -209,8 +209,9 @@ pub(crate) async fn fs_route(
     if !cluster_is_ready(&state) {
         return cluster_unready_fs_error();
     }
+    let connection = request.extensions().get().cloned();
     if !is_upgrade(&headers) {
-        return serve_descriptor(state, headers, device, service).await;
+        return serve_descriptor(state, connection, headers, device, service).await;
     }
     // Built only for a request that actually asked to upgrade, because
     // `WebSocketUpgrade` has no optional extractor in this Axum version and a
@@ -232,7 +233,7 @@ pub(crate) async fn fs_route(
                 );
             }
         };
-    upgrade_session(state, headers, device, service, upgrade).await
+    upgrade_session(state, connection, headers, device, service, upgrade).await
 }
 
 /// Whether this request asked to upgrade to WebSocket.
@@ -300,6 +301,7 @@ fn cluster_unready_fs_error() -> Response {
 /// Who sent the request, and its place on the relay.
 async fn enter(
     state: &HttpState,
+    connection: Option<&tunnel_transport::ConnectionStanding>,
     headers: &HeaderMap,
 ) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
     let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
@@ -310,7 +312,7 @@ async fn enter(
         ));
     };
     state
-        .enter(oidc, bearer(headers))
+        .enter(oidc, bearer(headers), connection)
         .await
         .map_err(|refused| match refused {
             NotEntered::Refused(error) => refused_credential(&error),
@@ -517,11 +519,12 @@ async fn availability(state: &HttpState, tenant: Uuid, device_id: Uuid) -> Avail
 
 pub(super) async fn serve_descriptor(
     state: HttpState,
+    connection: Option<tunnel_transport::ConnectionStanding>,
     headers: HeaderMap,
     device: String,
     service: String,
 ) -> Response {
-    let (claims, permit) = match enter(&state, &headers).await {
+    let (claims, permit) = match enter(&state, connection.as_ref(), &headers).await {
         Ok(entered) => entered,
         Err(response) => return response,
     };
@@ -603,6 +606,7 @@ fn export_identity(admitted: &Admitted) -> Option<ExportIdentity> {
 
 pub(super) async fn upgrade_session(
     state: HttpState,
+    connection: Option<tunnel_transport::ConnectionStanding>,
     headers: HeaderMap,
     device: String,
     service: String,
@@ -617,7 +621,7 @@ pub(super) async fn upgrade_session(
             "the agent-tunnel.9p.v1 subprotocol is required",
         );
     }
-    let (claims, permit) = match enter(&state, &headers).await {
+    let (claims, permit) = match enter(&state, connection.as_ref(), &headers).await {
         Ok(entered) => entered,
         Err(response) => return response,
     };

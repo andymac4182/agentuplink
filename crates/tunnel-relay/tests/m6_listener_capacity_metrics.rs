@@ -63,15 +63,29 @@ consumer_tls_private_key = "consumer-key.pem"
     .expect("serving configuration")
 }
 
-fn oidc() -> Arc<OidcVerifier> {
-    let jwk = ApprovedJwk::from_ed25519_der("m6-c154", &[0_u8; 32]).expect("test OIDC key");
+/// The verifier, and a token that it accepts.
+fn oidc() -> (Arc<OidcVerifier>, String) {
+    let signing = KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("token key");
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    header.kid = Some("m6-c154".to_owned());
+    let claims = serde_json::json!({
+        "iss": "https://issuer.example.test/",
+        "sub": "caller",
+        "aud": "agent-tunnel",
+        "exp": chrono::Utc::now().timestamp() + 60,
+    });
+    let key = jsonwebtoken::EncodingKey::from_ed_der(signing.serialized_der());
+    let token = jsonwebtoken::encode(&header, &claims, &key).expect("test token");
+    let jwk =
+        ApprovedJwk::from_ed25519_der("m6-c154", signing.public_key_raw()).expect("test OIDC key");
     let config = OidcConfig::new(
         "https://issuer.example.test/",
         ["agent-tunnel".to_owned()],
         vec![jwk],
     )
     .expect("test OIDC config");
-    Arc::new(OidcVerifier::new(config).expect("verifier"))
+    let verifier = OidcVerifier::new(config).expect("verifier");
+    (Arc::new(verifier), token)
 }
 
 /// A self-signed server certificate for `localhost`: `(certificate, key)` PEM.
@@ -136,7 +150,7 @@ fn refusals(metrics: &str, listener: &str) -> TestResult<u64> {
     Ok(line.trim().parse()?)
 }
 
-/// `LIMIT` handshaken connections hold every consumer permit; each of
+/// `LIMIT` connections of a known caller hold every consumer permit; each of
 /// `OVER_LIMIT` further connections is answered `503 CONNECTION_LIMIT`, and
 /// the scraped consumer counter rises by exactly `OVER_LIMIT` while the
 /// device counter does not move.
@@ -176,6 +190,7 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
     let metrics_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let metrics = metrics_listener.local_addr()?;
 
+    let (verifier, token) = oidc();
     let config = serve_config();
     assert_eq!(
         config.listener_options()?.consumer.capacity.max_connections,
@@ -183,7 +198,7 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
     );
     let running = config
         .start(
-            RelayOptions::new(oidc()),
+            RelayOptions::new(verifier),
             Arc::new(MemoryCatalog::new()),
             consumer_listener,
             device_listener,
@@ -197,16 +212,23 @@ async fn over_limit_consumer_connections_are_counted_in_the_scraped_series() -> 
     let consumer_before = refusals(&before, "consumer")?;
     let device_before = refusals(&before, "device")?;
 
-    // A permit is taken at accept and held through the handshake and the
-    // wait for a first request (15 s by default), so a handshaken connection
-    // that sends nothing holds its permit for the whole test.
+    // A connection whose request carried a good token keeps its permit for
+    // `listener_turnover_max_age_seconds` (10 s by default) without another
+    // request. One that didn't would give it to the next connection.
     let mut held = Vec::new();
     for _ in 0..LIMIT {
-        held.push(
-            timeout(BUDGET, handshake(consumer, client_config.clone()))
-                .await
-                .map_err(|_| "a connection within the limit was not served")??,
+        let mut stream = timeout(BUDGET, handshake(consumer, client_config.clone()))
+            .await
+            .map_err(|_| "a connection within the limit was not served")??;
+        let ask = format!(
+            "GET /v1/devices HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
         );
+        stream.write_all(ask.as_bytes()).await?;
+        // The catalog doesn't know this caller, but its token is good.
+        let mut status = [0; 12];
+        timeout(BUDGET, stream.read_exact(&mut status)).await??;
+        assert_eq!(&status, b"HTTP/1.1 401");
+        held.push(stream);
     }
 
     for index in 0..OVER_LIMIT {

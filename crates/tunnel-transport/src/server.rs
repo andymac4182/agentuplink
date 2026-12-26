@@ -172,6 +172,12 @@ pub struct AcceptedSocketOptions {
     /// the default, never recycles a connection; the relay sets it on the
     /// public consumer listener only.
     pub turnover: Option<crate::ListenerTurnover>,
+    /// While the listener is full, close a connection that has not shown who
+    /// it is from, so that a new one gets its place (M6-C946). A verified
+    /// client certificate shows it. Without one each request carries a
+    /// [`crate::ConnectionStanding`], and whoever knows the caller has to say
+    /// so there.
+    pub strangers_make_room: bool,
     /// Stop accepting without stopping serving (E1-33).  When this token is
     /// cancelled the listening socket is closed at once, so a new connection
     /// is refused by the operating system, and every connection already
@@ -441,10 +447,100 @@ async fn serve_with_listener_options_and_mode(
     let pressure =
         crate::fairness::ListenerPressure::new(listener_name, socket_options.diagnostics.clone());
 
+    // Without a refusal margin nothing over the limit is accepted.
+    let makes_room = socket_options.strangers_make_room && capacity.refusal_margin > 0;
+    let mut room = makes_room.then(|| {
+        crate::room::Room::<(TcpStream, std::net::SocketAddr)>::new(
+            capacity.max_connections,
+            capacity.refusal_margin,
+        )
+    });
+
     let stop_accepting = socket_options.stop_accepting.clone();
     let tcp_start = &socket_options.tcp_start;
     let mut accepting_stopped = false;
+    // One that waited in `room` hears why, if a refusal slot is free.
+    let refuse = |stream| {
+        let slot = refusals.clone().try_acquire_owned().ok()?;
+        Some(refuse_over_limit(
+            stream,
+            slot,
+            acceptor.clone(),
+            child_cancel.child_token(),
+            capacity,
+            timeouts,
+            listener_name,
+            socket_options.diagnostics.clone(),
+            pressure.clone(),
+        ))
+    };
+    let serve = |stream: TcpStream,
+                 remote_addr: std::net::SocketAddr,
+                 permit,
+                 placed: Option<crate::room::Placed>| {
+        let routes = AuthenticatedRoutes {
+            router: router.clone(),
+            route_mode: route_mode.clone(),
+            tcp_start: tcp_start.clone(),
+        };
+        let turnover = turnover.map(|policy| {
+            let standing = placed.as_ref().map(|placed| placed.0.clone());
+            crate::fairness::ConnectionTurnover::new(policy, pressure.clone(), standing)
+        });
+        let came = tokio::time::Instant::now();
+        let second = second.clone();
+        let acceptor = acceptor.clone();
+        let cancel = child_cancel.child_token();
+        async move {
+            let expected = second.is_expected(remote_addr.ip());
+            if expected {
+                HANDSHAKES.started();
+            } else if !HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await {
+                tracing::debug!(%remote_addr, "too busy for one more handshake");
+                return Ok(());
+            }
+            if let Some(placed) = &placed {
+                placed.0.starts();
+            }
+            let second = (!expected).then_some(second);
+            let served = serve_with_standing(
+                (stream, remote_addr),
+                permit,
+                acceptor,
+                routes,
+                cancel,
+                timeouts,
+                listener_name,
+                turnover,
+                second,
+                placed,
+            );
+            if let Err(error) = served.await {
+                tracing::debug!(%remote_addr, ?error, "TLS/HTTP connection closed");
+            }
+            Ok::<(), TransportError>(())
+        }
+    };
+    let mut turn = None;
     loop {
+        // Only on a listener that makes room: the connections that wait for a
+        // place are here, and not in tasks of their own.
+        if let (Some(turn), Some(room)) = (turn.take(), &mut room) {
+            let refused = match turn {
+                Turn::Free(permit) => {
+                    if let Some(((stream, remote_addr), placed)) = room.next() {
+                        pressure.record_handoff();
+                        tasks.spawn(serve(stream, remote_addr, permit, Some(placed)));
+                    }
+                    None
+                }
+                Turn::Due => room.due(&pressure, refusals.available_permits() > 0),
+            };
+            if let Some(answer) = refused.and_then(|(stream, _)| refuse(stream)) {
+                tasks.spawn(answer);
+            }
+            continue;
+        }
         // M6-C153: take a slot before accepting.  While neither a connection
         // permit nor a refusal slot is free the listener does not accept, so
         // the kernel listen backlog holds the connection; an accepted socket
@@ -463,7 +559,11 @@ async fn serve_with_listener_options_and_mode(
                 }
                 continue;
             }
-            slot = next_slot(&permits, &refusals) => slot,
+            next = next_turn(room.as_ref(), &permits, &refusals) => {
+                turn = Some(next);
+                continue;
+            }
+            slot = next_slot(&permits, &refusals, room.as_ref()) => slot,
         };
         let Some(slot) = slot else { break };
         let (stream, remote_addr) = tokio::select! {
@@ -479,6 +579,10 @@ async fn serve_with_listener_options_and_mode(
                     first_error = Some(error);
                     break;
                 }
+                continue;
+            }
+            next = next_turn(room.as_ref(), &permits, &refusals) => {
+                turn = Some(next);
                 continue;
             }
             result = listener.accept() => match result {
@@ -522,7 +626,12 @@ async fn serve_with_listener_options_and_mode(
                 }
                 Err(_) => Slot::Refuse(refusal),
             },
-            serve => serve,
+            // Those that wait already come first.
+            Slot::Wait if room.as_ref().is_some_and(|room| !room.is_wanted()) => permits
+                .clone()
+                .try_acquire_owned()
+                .map_or(Slot::Wait, Slot::Serve),
+            slot => slot,
         };
         if let Err(error) = configure_accepted_socket(&stream, &socket_options, remote_addr) {
             first_error = Some(error);
@@ -531,42 +640,19 @@ async fn serve_with_listener_options_and_mode(
         let acceptor = acceptor.clone();
         let connection_cancel = child_cancel.child_token();
         match slot {
+            Slot::Wait => {
+                pressure.record_full();
+                let turned_away = room.as_mut().and_then(|room| {
+                    room.waits((stream, remote_addr), remote_addr.ip(), &pressure)
+                });
+                if let Some(answer) = turned_away.and_then(|(stream, _)| refuse(stream)) {
+                    tasks.spawn(answer);
+                }
+            }
             Slot::Serve(permit) => {
-                let routes = AuthenticatedRoutes {
-                    router: router.clone(),
-                    route_mode: route_mode.clone(),
-                    tcp_start: tcp_start.clone(),
-                };
-                let turnover = turnover.map(|policy| {
-                    crate::fairness::ConnectionTurnover::new(policy, pressure.clone())
-                });
-                let came = tokio::time::Instant::now();
-                let second = second.clone();
-                tasks.spawn(async move {
-                    let expected = second.is_expected(remote_addr.ip());
-                    if expected {
-                        HANDSHAKES.started();
-                    } else if !HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await {
-                        tracing::debug!(%remote_addr, "too busy for one more handshake");
-                        return Ok(());
-                    }
-                    if let Err(error) = serve_connection(
-                        (stream, remote_addr),
-                        permit,
-                        acceptor,
-                        routes,
-                        connection_cancel,
-                        timeouts,
-                        listener_name,
-                        turnover,
-                        (!expected).then_some(second),
-                    )
-                    .await
-                    {
-                        tracing::debug!(%remote_addr, ?error, "TLS/HTTP connection closed");
-                    }
-                    Ok::<(), TransportError>(())
-                });
+                let placed = room.as_mut().map(|room| room.placed(remote_addr.ip()));
+                pressure.gave_place();
+                tasks.spawn(serve(stream, remote_addr, permit, placed));
             }
             Slot::Refuse(refusal) => {
                 pressure.record_full();
@@ -592,9 +678,10 @@ async fn serve_with_listener_options_and_mode(
                             // The refusal slot is not needed any more.
                             drop(refusal);
                             pressure.record_handoff();
-                            let turnover =
-                                crate::fairness::ConnectionTurnover::new(policy, pressure);
-                            if let Err(error) = serve_connection(
+                            let turnover = crate::fairness::ConnectionTurnover::new(
+                                policy, pressure, None,
+                            );
+                            if let Err(error) = serve_with_standing(
                                 (stream, remote_addr),
                                 permit,
                                 acceptor,
@@ -604,6 +691,7 @@ async fn serve_with_listener_options_and_mode(
                                 listener_name,
                                 Some(turnover),
                                 None,
+                                None,
                             )
                             .await
                             {
@@ -612,31 +700,18 @@ async fn serve_with_listener_options_and_mode(
                             return Ok(());
                         }
                     }
-                    let _refusal = refusal;
-                    if let Some(diagnostics) = &diagnostics {
-                        diagnostics.record_capacity_refusal();
-                    }
-                    pressure.record_refusal();
-                    if let Some(suppressed) = CAPACITY_REFUSAL_LOG.admit(listener_name) {
-                        tracing::info!(
-                            phase = "listener_capacity",
-                            listener = listener_name,
-                            max_connections = capacity.max_connections,
-                            suppressed,
-                            "refusing connection over the listener connection limit"
-                        );
-                    }
-                    refuse_connection(
+                    refuse_over_limit(
                         stream,
+                        refusal,
                         acceptor,
                         connection_cancel,
-                        capacity.refusal_timeout,
+                        capacity,
                         timeouts,
                         listener_name,
-                        &TLS_REFUSAL_LOG,
+                        diagnostics,
+                        pressure,
                     )
-                    .await;
-                    Ok::<(), TransportError>(())
+                    .await
                 });
             }
         }
@@ -676,19 +751,51 @@ async fn serve_with_listener_options_and_mode(
     first_error.map_or(Ok(()), Err)
 }
 
+/// What there is to do for the connections that wait for a place.
+enum Turn {
+    /// A place is free.
+    Free(tokio::sync::OwnedSemaphorePermit),
+    /// One has waited for long enough, or a stranger has had its time.
+    Due,
+}
+
+/// Never resolves while no connection waits.
+async fn next_turn<C>(
+    room: Option<&crate::room::Room<C>>,
+    permits: &Arc<tokio::sync::Semaphore>,
+    refusals: &tokio::sync::Semaphore,
+) -> Turn {
+    let can_answer = refusals.available_permits() > 0;
+    let Some(due) = room.and_then(|room| room.next_due(can_answer)) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        biased;
+        Ok(permit) = permits.clone().acquire_owned() => Turn::Free(permit),
+        () = tokio::time::sleep_until(due) => Turn::Due,
+    }
+}
+
 /// A connection permit, or a slot to answer one connection over the limit.
 enum Slot {
     Serve(tokio::sync::OwnedSemaphorePermit),
     Refuse(tokio::sync::OwnedSemaphorePermit),
+    /// On a listener that makes room: the connection waits for a place.
+    Wait,
 }
 
 /// Wait for a connection permit, or failing that a refusal slot, preferring a
 /// permit.  `None` only if a semaphore was closed, which this module never
 /// does.
-async fn next_slot(
+async fn next_slot<C>(
     permits: &Arc<tokio::sync::Semaphore>,
     refusals: &Arc<tokio::sync::Semaphore>,
+    room: Option<&crate::room::Room<C>>,
 ) -> Option<Slot> {
+    if let Some(room) = room {
+        room.may_accept().await;
+        return Some(Slot::Wait);
+    }
     if let Ok(permit) = permits.clone().try_acquire_owned() {
         return Some(Slot::Serve(permit));
     }
@@ -751,6 +858,45 @@ fn connection_limit_router() -> Router {
         let _ = axum::body::to_bytes(request.into_body(), MAX_REFUSAL_BODY_BYTES).await;
         connection_limit_response(version)
     })
+}
+
+/// Count and answer one connection over the limit. `_slot` is its refusal slot.
+#[allow(clippy::too_many_arguments)]
+async fn refuse_over_limit(
+    stream: TcpStream,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    acceptor: TlsAcceptor,
+    cancel: CancellationToken,
+    capacity: ListenerCapacity,
+    timeouts: ListenerTimeouts,
+    listener: &'static str,
+    diagnostics: Option<AcceptedSocketDiagnostics>,
+    pressure: Arc<crate::fairness::ListenerPressure>,
+) -> Result<(), TransportError> {
+    if let Some(diagnostics) = &diagnostics {
+        diagnostics.record_capacity_refusal();
+    }
+    pressure.record_refusal();
+    if let Some(suppressed) = CAPACITY_REFUSAL_LOG.admit(listener) {
+        tracing::info!(
+            phase = "listener_capacity",
+            listener,
+            max_connections = capacity.max_connections,
+            suppressed,
+            "refusing connection over the listener connection limit"
+        );
+    }
+    refuse_connection(
+        stream,
+        acceptor,
+        cancel,
+        capacity.refusal_timeout,
+        timeouts,
+        listener,
+        &TLS_REFUSAL_LOG,
+    )
+    .await;
+    Ok(())
 }
 
 /// Serve one over-capacity connection: TLS, one `503 CONNECTION_LIMIT`
@@ -1083,6 +1229,38 @@ pub fn listen(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(LISTEN_BACKLOG)
 }
 
+/// [`serve_connection`] until the connection has to give its place up.
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_standing(
+    socket: (TcpStream, std::net::SocketAddr),
+    permit: tokio::sync::OwnedSemaphorePermit,
+    acceptor: TlsAcceptor,
+    routes: AuthenticatedRoutes,
+    cancel: CancellationToken,
+    timeouts: ListenerTimeouts,
+    listener: &'static str,
+    turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
+    second: Option<Expected>,
+    placed: Option<crate::room::Placed>,
+) -> Result<(), TransportError> {
+    let mut routes = routes;
+    let standing = placed.as_ref().map(|placed| placed.0.clone());
+    if let Some(standing) = &standing {
+        routes.router = routes.router.layer(Extension(standing.clone()));
+    }
+    let served = serve_connection(
+        socket, permit, acceptor, routes, cancel, timeouts, listener, turnover, second, standing,
+    );
+    let Some(placed) = placed else {
+        return served.await;
+    };
+    tokio::select! {
+        biased;
+        () = placed.0.told_to_leave() => Ok(()),
+        result = served => result,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection(
     socket: (TcpStream, std::net::SocketAddr),
@@ -1096,7 +1274,14 @@ async fn serve_connection(
     turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
     // Where to say that a device's second connection is due.
     second: Option<Expected>,
+    standing: Option<crate::ConnectionStanding>,
 ) -> Result<(), TransportError> {
+    // `false` once the listener has given the place away.
+    let shown = || {
+        standing
+            .as_ref()
+            .is_none_or(crate::ConnectionStanding::has_shown_who_it_is)
+    };
     let AuthenticatedRoutes {
         router,
         route_mode,
@@ -1113,6 +1298,9 @@ async fn serve_connection(
             return Ok(());
         };
         let identity = verified_identity(&tls)?;
+        if identity.is_some() && !shown() {
+            return Ok(());
+        }
         let credit = credit.connection(tls.get_ref().1.alpn_protocol());
         return serve_authenticated_io(
             tls,
@@ -1135,6 +1323,9 @@ async fn serve_connection(
         ListenerRouteMode::PinnedOrigin(pins) => {
             if let Err(reason) = verify_origin_peer_pin(&tls_stream, &pins) {
                 tracing::debug!(reason, "origin TLS peer rejected before HTTP serving");
+                return Ok(());
+            }
+            if !shown() {
                 return Ok(());
             }
             // Record only the first authenticated origin connection in this
@@ -1161,6 +1352,9 @@ async fn serve_connection(
         }
         ListenerRouteMode::Direct(h2, credit) => {
             let identity = verified_identity(&tls_stream)?;
+            if identity.is_some() && !shown() {
+                return Ok(());
+            }
             if let Some(second) = second
                 && identity
                     .as_ref()
@@ -2152,6 +2346,7 @@ mod tests {
                 listener: None,
                 capacity: ListenerCapacity::default(),
                 turnover: None,
+                strangers_make_room: false,
                 stop_accepting: None,
                 tcp_start: TcpStart::default(),
             },
@@ -2206,6 +2401,7 @@ mod tests {
                 listener: None,
                 capacity: ListenerCapacity::default(),
                 turnover: None,
+                strangers_make_room: false,
                 stop_accepting: None,
                 tcp_start: TcpStart::default(),
             },
@@ -2272,6 +2468,7 @@ mod tests {
                     ..ListenerCapacity::default()
                 },
                 turnover: None,
+                strangers_make_room: false,
                 stop_accepting: None,
                 tcp_start: TcpStart::default(),
             },
@@ -2339,6 +2536,7 @@ mod tests {
                 listener: None,
                 capacity: ListenerCapacity::default(),
                 turnover: None,
+                strangers_make_room: false,
                 stop_accepting: None,
                 tcp_start: TcpStart::default(),
             },
