@@ -1,4 +1,4 @@
-# Design: ride out a short Redis gap (T3C-64)
+# Design: ride out a short Redis gap (T3C-67)
 
 Status: both parts are built, on the branch `claude/redis-use`. The owner chose
 to keep machines in use connected (decision 1 at the end). Part 2 is M6-C905

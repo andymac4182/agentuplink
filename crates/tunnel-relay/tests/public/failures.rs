@@ -336,7 +336,7 @@ async fn counters<const N: usize>(deployment: &Deployment, names: [&str; N]) -> 
     })
 }
 
-/// T3C-64: a gap that is shorter than their permission ends no stream, and not
+/// T3C-67: a gap that is shorter than their permission ends no stream, and not
 /// the session with all of them either.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]

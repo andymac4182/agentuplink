@@ -392,7 +392,7 @@ impl CatalogError {
     }
 
     /// Whether the authority gave no answer, so that a read may be repeated
-    /// (T3C-64): no connection, a lost one, a reply that broke off (`Parse`, for
+    /// (T3C-67): no connection, a lost one, a reply that broke off (`Parse`, for
     /// which a lane gives its connection up too), no reply in time, or a Redis
     /// that is still loading its data.  A lane whose new Redis run is not proven
     /// yet lets its callers wait, and they time out.  Everything else is an
@@ -569,7 +569,7 @@ mod tests {
         );
     }
 
-    /// T3C-64: what may be repeated, and what is an answer or not understood.
+    /// T3C-67: what may be repeated, and what is an answer or not understood.
     #[test]
     fn only_silence_is_no_answer() {
         let dns: RedisError = io::Error::other(super::DnsLookupFailed).into();

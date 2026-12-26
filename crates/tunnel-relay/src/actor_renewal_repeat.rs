@@ -1,6 +1,6 @@
 //! An open stream renews its permission with one read of the catalog. When
 //! that read gets no answer, it is repeated while the permission that the
-//! stream already has lasts (T3C-64, `docs/redis-gap.md`).
+//! stream already has lasts (T3C-67, `docs/redis-gap.md`).
 //!
 //! No permission lasts longer by this. Each repeat is a new read with a start
 //! of its own, judged like the first, and the window of the challenge goes on

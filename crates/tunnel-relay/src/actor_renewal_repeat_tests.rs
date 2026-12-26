@@ -1,4 +1,4 @@
-//! T3C-64: a renewal that gets no answer is read again, and only that, and
+//! T3C-67: a renewal that gets no answer is read again, and only that, and
 //! only while the stream's own permission and the challenge's window last.
 //! What counts as no answer is `only_silence_is_no_answer` in the catalog.
 

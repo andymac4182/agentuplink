@@ -121,7 +121,7 @@ A stream that renews its permission has that read repeated if Redis gives no
 answer: at most every 100 ms, and only until its present permission or the
 window of the challenge ends. Each repeat is a fresh read with the same
 checks. An error that is an answer, such as another Redis run, is final. A
-new stream's first read and a unary echo's are not repeated (T3C-64,
+new stream's first read and a unary echo's are not repeated (T3C-67,
 [redis-gap.md](redis-gap.md)).
 
 On a negotiated [HTTP opening](protocol.md#reserved-http-openings), the exit

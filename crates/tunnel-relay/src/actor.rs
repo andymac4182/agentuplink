@@ -518,7 +518,7 @@ impl MaintenanceAuthorityCategory {
     }
 
     /// Redis said nothing, neither yes nor no, so asking again may tell
-    /// (T3C-64). What proved to be another Redis, or is not understood, is not
+    /// (T3C-67). What proved to be another Redis, or is not understood, is not
     /// among these. A write that failed so was never sent: one that was sent
     /// and lost its answer is `OutcomeUnknown`.
     fn is_silence(self) -> bool {
@@ -5610,7 +5610,7 @@ pub(crate) struct ActorLoad {
     maintenance_queued: AtomicU64,
     maintenance_in_flight: AtomicU64,
     /// Renewals of a stream's permission whose first read got no answer, and
-    /// those of them that a later read answered (T3C-64).
+    /// those of them that a later read answered (T3C-67).
     renewals_unanswered: AtomicU64,
     renewals_answered_late: AtomicU64,
 }
@@ -33494,7 +33494,7 @@ mod stream_identity_tests {
         }
     }
 
-    /// Streams and sessions take the same errors for silence (T3C-64). What
+    /// Streams and sessions take the same errors for silence (T3C-67). What
     /// is not an I/O error is in `only_silence_is_no_answer` of the catalog.
     #[test]
     fn a_session_and_its_streams_agree_on_what_is_no_answer() {
