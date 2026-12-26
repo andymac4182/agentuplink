@@ -36,6 +36,8 @@ use tunnel_transport::{
 
 const SERVER_NAME: &str = "relay.test";
 const CANARY: &[u8] = b"synthetic-canary-that-must-not-show";
+/// How a `/fail` request ends.
+const ONE_OF_MANY: &str = "one of many";
 const PATIENCE: Duration = Duration::from_secs(10);
 
 const TCP: [PeerCarrier; 4] = [
@@ -234,6 +236,12 @@ impl Server {
                         "/count" => {
                             count.fetch_add(1, Ordering::SeqCst);
                             echo(stream).await
+                        }
+                        "/fail" => {
+                            // Answered in full, and then it says so.
+                            count.fetch_add(1, Ordering::SeqCst);
+                            echo(stream).await?;
+                            Err(PeerTransportError::H3(ONE_OF_MANY.to_owned()))
                         }
                         "/keep" => {
                             // Done with the request, but not with its place.
@@ -2020,4 +2028,86 @@ fn carriers_are_named_in_configuration() {
     }
     assert!("h2c".parse::<PeerCarrier>().is_err());
     assert_eq!(PeerCarrier::default(), PeerCarrier::Http3);
+}
+
+/// Counts what a server says about the `/fail` requests it lets go of.
+struct LetGo(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for LetGo {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Find(bool);
+        impl tracing::field::Visit for Find {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 |= format!("{value:?}").contains(ONE_OF_MANY);
+            }
+        }
+        let mut find = Find(false);
+        event.record(&mut find);
+        self.0.fetch_add(usize::from(find.0), Ordering::SeqCst);
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Each ended request holds a few KiB until its connection lets go of it, so
+/// that has to happen while others keep coming.  `peer/tcp.rs` tests the same
+/// for the other carriers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ended_requests_are_let_go_while_others_keep_coming() -> TestResult {
+    const REQUESTS: usize = 4_000;
+    let let_go = Arc::new(AtomicUsize::new(0));
+    // Only this test asks for `/fail`.
+    tracing::subscriber::set_global_default(LetGo(let_go.clone()))?;
+    let pki = Pki::new();
+    let (one, two) = (pki.relay("relay-one"), pki.relay("relay-two"));
+    let accepts = [PeerCarrier::Http3];
+    let server = Server::start(
+        &pki,
+        &one,
+        pins(&[&one, &two]),
+        PeerTransportLimits::default(),
+        &accepts,
+    )
+    .await?;
+    // Frames written ahead and answers left alone: a peer that asks as fast as
+    // it can.
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(
+        pki.identity(&two)
+            .quinn_client_config(pki.ca.pem().as_bytes())?,
+    );
+    let connection = endpoint.connect(server.udp, SERVER_NAME)?.await?;
+    let mut control = connection.open_uni().await?;
+    // The control stream, and SETTINGS that say nothing.
+    control.write_all(&[0, 4, 0]).await?;
+    let mut fields = vec![0, 0, 0xd1, 0xd7];
+    for (name, value) in [(0x50, SERVER_NAME), (0x51, "/fail")] {
+        fields.extend([name, u8::try_from(value.len())?]);
+        fields.extend(value.as_bytes());
+    }
+    let mut request = vec![1, u8::try_from(fields.len())?];
+    request.extend(fields);
+    let (mut answers, mut most) = (Vec::with_capacity(REQUESTS), 0);
+    for _ in 0..REQUESTS {
+        let (mut send, answer) = timeout(PATIENCE, connection.open_bi()).await??;
+        send.write_all(&request).await?;
+        send.finish()?;
+        answers.push(answer);
+        let gone = let_go.load(Ordering::SeqCst);
+        most = most.max(server.counted.load(Ordering::SeqCst).saturating_sub(gone));
+    }
+    assert!(most <= 256, "{most} ended requests were held");
+    connection.close(0_u32.into(), b"");
+    server.stop().await
 }

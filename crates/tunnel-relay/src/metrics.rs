@@ -1276,6 +1276,18 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     );
     counter(
         &mut out,
+        "tunnel_relay_actor_pauses_total",
+        "Policy/maintenance ticks that came at least 5 s late, because the relay or its computer stood still.",
+        load.pauses,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_actor_longest_pause_milliseconds",
+        "The longest such delay since the relay started, in milliseconds.",
+        load.longest_pause_millis,
+    );
+    counter(
+        &mut out,
         "tunnel_relay_actor_stream_renewals_unanswered_total",
         "Renewals of an open stream's permission whose first read got no answer from the authority.",
         load.renewals_unanswered,

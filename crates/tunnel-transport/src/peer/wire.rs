@@ -214,7 +214,7 @@ impl ClientTx {
         match self {
             Self::H3(tx) => {
                 let finished = tx.stream.finish().await;
-                tx.ended = finished.is_ok();
+                tx.ended |= finished.is_ok();
                 finished.map_err(classify_client_stream_error)
             }
             Self::H2(stream) => stream
@@ -343,7 +343,7 @@ impl ServerTx {
         match self {
             Self::H3(tx) => {
                 let finished = tx.stream.finish().await;
-                tx.ended = finished.is_ok();
+                tx.ended |= finished.is_ok();
                 finished.map_err(server_error)
             }
             Self::H2(H2Reply::Body(body)) => {
