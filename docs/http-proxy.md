@@ -177,11 +177,26 @@ before, and not a byte came for this request.
 
 At a public address the relay does the same when an exit's connection ends with a
 request on its way, for example because the exit goes to another relay of the
-cluster. It sends a GET or HEAD without a body once more, to the relay that the exit
-is at by then. Any other request without a body goes once more only if the service has
-certainly not seen it. A request with a body, and an upgrade that the service may have
-seen, is never repeated: its sender gets 502 or 503. Both tries together have the 300
-seconds of one call until an answer begins.
+cluster. The relay that the client asked decides, and it sends a request at most twice:
+
+| Request | The service has certainly not seen it | The service may have seen it |
+| --- | --- | --- |
+| GET or HEAD, no body, no `Upgrade` | once more | once more |
+| Any other method, no body | once more | never |
+| With `Upgrade`, a WebSocket's too | once more, through the proxy only | never |
+| With a body, whatever the method | never | never |
+
+- "Certainly" is what the exit's relay says: `not_dispatched`. Without that word the
+  service may have seen the request.
+- Only a request without an answer goes again. Once the head of an answer is here, the
+  client gets that answer. If it breaks off later, the client sees it break off.
+- The second try goes to the relay where the exit is by then, and waits for it as any
+  request does, for up to two seconds.
+- If the second try brings no answer either, the client gets what the first one came to:
+  502, and there is no third.
+- Both tries together have the 300 seconds of one call until an answer begins.
+- A public address names one exit. A call to an [exit group](#active-active-client-groups) can't come
+  this way, so a group's own second choice never adds to these two tries.
 
 ## Safe curl request
 

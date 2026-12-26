@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -16,7 +16,10 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 use serde_json::json;
-use tokio::{io::AsyncWriteExt, sync::watch};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt},
+    sync::watch,
+};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tunnel_cluster::membership::{
@@ -39,6 +42,7 @@ use tunnel_transport::{
 use crate::{
     beside::{self, OWN_LISTENERS},
     links::{connector, hostname, link},
+    passkeys,
     support::{
         Answer, Deployment, ENVIRONMENT_ID, Host, INCARNATION, by_byte_streams, free_port,
         start_proxy, start_steered_proxy,
@@ -169,6 +173,8 @@ fn bindings(nodes: &[String], peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBi
 /// Relays that serve one deployment together.
 pub struct Relays {
     relays: Vec<(Service, RunningRelay)>,
+    peers: Vec<Peer>,
+    bindings: Arc<RwLock<BTreeMap<String, VerifiedPeerBinding>>>,
     /// Where each serves T3 Connect.
     pub addresses: Vec<SocketAddr>,
 }
@@ -186,9 +192,11 @@ impl Relays {
         deployment.stop_relay().await;
         let nodes = nodes(count);
         let (peers, ca) = peers(&nodes);
-        let bindings = Arc::new(bindings(&nodes, &peers));
+        let bindings = Arc::new(RwLock::new(bindings(&nodes, &peers)));
         let mut all = Self {
             relays: Vec::new(),
+            peers: Vec::new(),
+            bindings: bindings.clone(),
             addresses: Vec::new(),
         };
         for (index, node) in nodes.iter().enumerate() {
@@ -226,7 +234,7 @@ impl Relays {
                     .expect("a router"),
                 ),
                 Arc::new(move |node: &str, _boot: &str, _now| {
-                    let binding = known.get(node).cloned();
+                    let binding = known.read().expect("bindings").get(node).cloned();
                     async move {
                         binding.ok_or_else(|| PeerRuntimeError::Membership("unknown".to_owned()))
                     }
@@ -267,8 +275,15 @@ impl Relays {
             all.addresses.push(service.address());
             all.relays.push((service, relay));
         }
+        all.peers = peers;
         deployment.proxy = start_proxy(all.addresses.iter().map(SocketAddr::port).collect()).await;
         all
+    }
+
+    /// Sign the membership again, for relays that run longer than it lasts.
+    fn renew(&self) {
+        let nodes = nodes(u8::try_from(self.peers.len()).expect("a few"));
+        *self.bindings.write().expect("bindings") = bindings(&nodes, &self.peers);
     }
 
     /// Stop the first as an update does; the others go on.
@@ -1306,5 +1321,41 @@ async fn paused_readers_hold_up_nobody_between_relays() {
     running.stop().await;
     host.stop();
     pair.stop().await;
+    deployment.stop().await;
+}
+
+/// Not a test of its own: three relays for `accept.mjs --cluster`, which
+/// starts this and says on stdin whom to invite.  They stop with stdin.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "serves scripts/t3-connect/accept.mjs --cluster"]
+async fn relays_for_t3_code() {
+    if std::env::var_os("T3_CONNECT_CLUSTER").is_none() {
+        return;
+    }
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    let settings = deployment.operator.add(&passkeys::file("home")).await;
+    deployment.until_status("home", StatusCode::OK).await;
+    let relays = Relays::start(&mut deployment, 3).await;
+    deployment.until_status("home", StatusCode::OK).await;
+    let ports: Vec<_> = relays.addresses.iter().map(SocketAddr::port).collect();
+    let say = |value: serde_json::Value| println!("cluster {value}");
+    say(json!({
+        "settings": settings.expect("a tenant"),
+        "ca": deployment.directory.join("ca.pem"),
+        "ports": ports,
+    }));
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut renew = tokio::time::interval(Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let Some(person) = line.expect("stdin") else { break };
+                let invited = deployment.operator.invite("home", &person, None).await;
+                say(json!({ "invited": invited.expect("an invitation") }));
+            }
+            _ = renew.tick() => relays.renew(),
+        }
+    }
+    relays.stop().await;
     deployment.stop().await;
 }
