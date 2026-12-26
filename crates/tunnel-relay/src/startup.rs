@@ -194,18 +194,23 @@ fn bind_peer_socket(address: std::net::SocketAddr) -> Result<std::net::UdpSocket
     })
 }
 
-/// Start the private peer listener's QUIC endpoint on [`bind_peer_socket`]'s
-/// socket; otherwise as `quinn::Endpoint::server`.
-fn bind_peer_endpoint(
-    config: quinn::ServerConfig,
+/// Start a QUIC endpoint for relay peers on [`bind_peer_socket`]'s socket: the
+/// listener with a server configuration, or the one that only dials.
+///
+/// The socket holds what arrives while the relay is busy, and the system
+/// drops the rest. Its usual 200 KiB is less than one burst of a fast link,
+/// and QUIC slows down for every loss.
+fn peer_endpoint(
+    config: Option<quinn::ServerConfig>,
     address: std::net::SocketAddr,
 ) -> Result<quinn::Endpoint, StartupError> {
     let socket = bind_peer_socket(address)?;
+    tunnel_masque::grow_udp_buffers(&socket);
     let runtime = quinn::default_runtime()
         .ok_or("no async runtime is available for the cluster peer listener")?;
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
-        Some(config),
+        config,
         socket,
         runtime,
     )?)
@@ -511,9 +516,9 @@ pub async fn start_cluster(
         &options.node_id,
     )
     .await?;
-    let peer_server_endpoint = bind_peer_endpoint(peer_server_config, cluster.peer_bind)?;
+    let peer_server_endpoint = peer_endpoint(Some(peer_server_config), cluster.peer_bind)?;
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
-    let mut peer_client_endpoint = quinn::Endpoint::client(client_bind)?;
+    let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
     peer_client_endpoint.set_default_client_config(peer_client_config);
     let peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
