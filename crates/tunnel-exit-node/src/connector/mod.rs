@@ -35,8 +35,8 @@ pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder
 pub use sealed::Sealing;
 
 use crate::{
-    ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LimitsConfig,
-    LocalExport, LocalExportKind, Readiness,
+    ClientError, ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth,
+    LimitsConfig, LocalExport, LocalExportKind, Readiness,
     credentials::PinnedCredentials,
     http_forward::{HttpExport, HttpHandlers},
 };
@@ -52,6 +52,14 @@ const FIRST_SPREAD: Duration = Duration::from_secs(3);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Between attempts with a token the relay rejected.
 const REJECTED_DELAY: Duration = Duration::from_secs(60);
+/// The most between attempts while the relay says that this device is still
+/// connected, and for how long after a session of this process that is
+/// believed.  A relay that was lost keeps its claim for up to 30 seconds more,
+/// and whoever waits twice as long each time is told of its end up to half a
+/// minute late.  Shorter than this makes thousands of devices that lost one
+/// relay ask the others more often than it brings them back sooner.
+const BUSY_MAX: Duration = Duration::from_secs(10);
+const BUSY_FOR: Duration = Duration::from_secs(60);
 /// A session this old is no part of a row of short ones.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 const STOP_BUDGET: Duration = Duration::from_secs(4);
@@ -204,10 +212,16 @@ async fn serve(
     };
 
     let mut waits = Waits::default();
+    // When this process last had a session.
+    let mut had_one: Option<Instant> = None;
     while !stop.is_cancelled() {
         let mut connected = None;
         let ended = connector.one_session(shared, &mut connected, stop).await;
         shared.connected.send_replace(false);
+        let served = connected.map(|since| since.elapsed());
+        if served.is_some() {
+            had_one = Some(Instant::now());
+        }
         if stop.is_cancelled() {
             break;
         }
@@ -216,8 +230,9 @@ async fn serve(
                 shared.observer.event(&Event::Rejected { code });
                 jittered(REJECTED_DELAY)
             }
-            Ended::Disconnected(code, detail) => {
-                let delay = waits.pause(connected.map(|since| since.elapsed()));
+            Ended::Disconnected(code, detail, busy) => {
+                let most = wait(BACKOFF_MAX, busy, had_one.map(|it| it.elapsed()));
+                let delay = waits.pause(served, most);
                 shared.observer.note(&detail);
                 shared.observer.event(&Event::Disconnected {
                     code,
@@ -232,6 +247,15 @@ async fn serve(
         }
     }
     Ok(())
+}
+
+/// How long to wait at most, `since` this process had a session, if it did.
+fn wait(backoff: Duration, busy: bool, since: Option<Duration>) -> Duration {
+    if busy && since.is_some_and(|since| since < BUSY_FOR) {
+        backoff.min(BUSY_MAX)
+    } else {
+        backoff
+    }
 }
 
 /// Between half and the whole of `delay`, so connectors that lost one relay
@@ -263,13 +287,13 @@ impl Default for Waits {
 
 impl Waits {
     /// The same as [`Self::next`], so spread that a fleet does not come back
-    /// all at once.
-    fn pause(&mut self, served: Option<Duration>) -> Duration {
+    /// all at once, and `most` at most.
+    fn pause(&mut self, served: Option<Duration>, most: Duration) -> Duration {
         match self.next(served) {
             BACKOFF_BASE if served.is_some() => {
                 FIRST_SPREAD.mul_f64(f64::from(random_byte()) / 255.0)
             }
-            wait => jittered(wait),
+            wait => jittered(wait.min(most)),
         }
     }
 
@@ -291,11 +315,17 @@ impl Waits {
 
 enum Ended {
     Rejected(Rejection),
-    Disconnected(Disconnect, String),
+    /// The last says whether the relay refused the device as still connected.
+    Disconnected(Disconnect, String, bool),
 }
 
 fn failed(error: impl std::fmt::Display) -> Ended {
-    Ended::Disconnected(Disconnect::SessionFailed, error.to_string())
+    Ended::Disconnected(Disconnect::SessionFailed, error.to_string(), false)
+}
+
+fn refused(error: ClientError) -> Ended {
+    let busy = matches!(error, ClientError::OwnerBusy);
+    Ended::Disconnected(Disconnect::SessionFailed, error.to_string(), busy)
 }
 
 struct Connector {
@@ -315,7 +345,9 @@ impl Connector {
         stop: &CancellationToken,
     ) -> Ended {
         match self.session(shared, connected, stop).await {
-            Ok(()) => Ended::Disconnected(Disconnect::SessionEnded, "the session ended".into()),
+            Ok(()) => {
+                Ended::Disconnected(Disconnect::SessionEnded, "the session ended".into(), false)
+            }
             Err(ended) => ended,
         }
     }
@@ -339,7 +371,7 @@ impl Connector {
         let configuration = joined.map_err(|error| match error {
             JoinError::Rejected(code) => Ended::Rejected(code),
             JoinError::Unavailable(detail) => {
-                Ended::Disconnected(Disconnect::RelayUnavailable, detail)
+                Ended::Disconnected(Disconnect::RelayUnavailable, detail, false)
             }
         })?;
         shared.origin.send_replace(Some(configuration.origin));
@@ -365,13 +397,13 @@ impl Connector {
         }
         let mut connection = crate::connect_with_http_handlers(options, handlers)
             .await
-            .map_err(failed)?;
+            .map_err(refused)?;
         tokio::select! {
             () = stop.cancelled() => {
                 let _ = tokio::time::timeout(STOP_BUDGET, connection.stop()).await;
                 return Ok(());
             }
-            ready = connection.wait_ready() => ready.map_err(failed)?,
+            ready = connection.wait_ready() => ready.map_err(refused)?,
         };
         shared.connected.send_replace(true);
         *connected = Some(Instant::now());
@@ -391,6 +423,7 @@ impl Connector {
                 return Err(Ended::Disconnected(
                     Disconnect::SessionEnded,
                     format!("the session ended: {reason}"),
+                    false,
                 ));
             }
             tokio::select! {
@@ -487,6 +520,37 @@ mod tests {
         .expect("public CAs");
     }
 
+    /// The attempts in each of the first two minutes after `since`, when all
+    /// waits are the shortest or the longest that the jitter gives.
+    fn attempts(busy: bool, had_one: bool, shortest: bool) -> [usize; 2] {
+        let (mut at, mut backoff) = (Duration::ZERO, BACKOFF_BASE);
+        let mut minutes = [0; 2];
+        while let Some(minute) = minutes.get_mut(at.as_secs() as usize / 60) {
+            *minute += 1;
+            let most = wait(backoff, busy, had_one.then_some(at));
+            at += if shortest { most / 2 } else { most };
+            backoff = (backoff * 2).min(BACKOFF_MAX);
+        }
+        minutes
+    }
+
+    #[test]
+    fn a_lost_relays_claim_is_asked_about_often_and_not_for_ever() {
+        // As ever: a start while another process or relay has the device, and
+        // whatever else is wrong.
+        for (busy, had_one) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(attempts(busy, had_one, false), [6, 2]);
+            assert_eq!(attempts(busy, had_one, true), [8, 4]);
+        }
+        // After a session of its own, and for a minute only.
+        assert_eq!(attempts(true, true, false), [9, 2]);
+        assert_eq!(attempts(true, true, true), [15, 4]);
+        assert!(matches!(
+            refused(ClientError::OwnerBusy),
+            Ended::Disconnected(Disconnect::SessionFailed, _, true)
+        ));
+    }
+
     #[test]
     fn an_old_outage_does_not_hold_up_the_next_return() {
         let mut waits = Waits::default();
@@ -512,7 +576,7 @@ mod tests {
                 let (mut waits, mut now) = (Waits::default(), Duration::ZERO);
                 while let Some(knocks) = knocks.get_mut(now.as_secs() as usize) {
                     *knocks += 1;
-                    now += served.unwrap_or_default() + waits.pause(served);
+                    now += served.unwrap_or_default() + waits.pause(served, BACKOFF_MAX);
                 }
             }
             let busiest = knocks[120..].iter().max().expect("seconds");
@@ -526,7 +590,7 @@ mod tests {
         let served = Some(Duration::from_secs(3_600));
         let mut tries = [0_u32; 31];
         for _ in 0..20_000 {
-            let pause = Waits::default().pause(served);
+            let pause = Waits::default().pause(served, BACKOFF_MAX);
             tries[pause.as_millis() as usize / 100] += 1;
         }
         let busiest = tries.iter().max().expect("tenths");
