@@ -12,7 +12,7 @@ measurements, every limit on the way, and what a small server can hold.
 max_devices = 21000
 max_devices_per_user = 64
 max_pending_operations = 4096
-listener_max_connections = 1024
+listener_max_connections = 4096
 http_wide_credit_mib = 2048
 ```
 
@@ -36,7 +36,10 @@ sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
   relay. 1,000 calls a second that take a second each need 1,000. One exit
   still gets no more than `max_pending_operations_per_owner`.
 * `listener_max_connections` is for connections that are being set up. It
-  sets how many exits can come back at once after a restart.
+  sets how many exits can come back at once after a restart. With 1,024, 2,515
+  connections were refused while 11,000 HTTP/3 exits joined, and none with 4,096.
+  Strangers can fill these places too, so set no more than the relay has MiB of
+  memory: 1,024 for 1 GB. See [strangers](#strangers-beside-real-exits).
 * `http_wide_credit_mib` bounds the memory that the relay promises to HTTP
   bodies beyond 128 KiB each way. A stream that finds it used up runs with the
   ordinary window, so nothing fails; long links get slower.
@@ -126,6 +129,23 @@ the task that owns the sessions needs 0.08 ms. So 1,000 joins a second over HTTP
 about three cores of the relay. A fleet of 20,000 in the mix above takes about
 145 s of processor time with its exits, more than 30 s on four cores that
 they share with the relay.
+
+### Strangers beside real exits
+
+Exits joined at 150 a second while 4,096 connections said hello and nothing
+more, each again after ten seconds. All places were open to them
+(`listener_max_connections = 4096`).
+
+| Strangers | Where | Memory for each (KiB) | What the exits noticed |
+| --- | --- | ---: | --- |
+| 4,096 with other people's addresses | HTTP/3, before M6-C919 | 127 | 238 failed attempts among 2,000 exits |
+| The same | HTTP/3 | They get a quarter of the places | Nothing |
+| 4,096 from 1,000 addresses | WebSocket, HTTP/2 | about 32 | 1,055 failed attempts; 1,500 exits took 34 s to join, 10 at the rate they were started |
+| 4,096 from 1,000 addresses | Public addresses | about 30 | 1,000 machines took 22 s to join, 7 at the rate they were started |
+| 1,500 from one address | Public addresses | about 30 | Nothing: they joined in 8 s |
+
+So a flood from many real addresses still slows down who joins over TCP. Exits
+that are connected do not use these places.
 
 ### Why a returning exit does a whole handshake
 

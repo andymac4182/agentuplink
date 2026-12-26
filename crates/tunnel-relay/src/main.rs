@@ -1237,6 +1237,18 @@ async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error
     Ok((catalog, continuity))
 }
 
+/// What this computer has, or this container when that is less. Linux alone.
+fn memory_mib() -> Option<u64> {
+    let all = fs::read_to_string("/proc/meminfo").ok()?;
+    let all = all
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let all: u64 = all.trim().strip_suffix(" kB")?.parse().ok()?;
+    let own = fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
+    let own = own.and_then(|own| own.trim().parse::<u64>().ok());
+    Some((all / 1024).min(own.map_or(u64::MAX, |own| own / 1024 / 1024)))
+}
+
 async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     // First, so a relay that then fails to start has still said which code
     // refused: a deploy of the wrong commit is found in the first log line.
@@ -1251,6 +1263,9 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     // M6-C155: an open-file limit below what the listeners can hold turns a
     // connection flood into EMFILE at accept; say so before serving.
     if let Some(warning) = config.descriptor_limit_warning(soft_descriptor_limit()) {
+        eprintln!("{warning}");
+    }
+    if let Some(warning) = config.listener_memory_warning(memory_mib()) {
         eprintln!("{warning}");
     }
     // A relay for public addresses alone has no consumers of its own to verify.
