@@ -158,6 +158,11 @@ impl Server {
                             mut stream: tunnel_transport::PeerServerStream| {
             let mut release = release.clone();
             async move {
+                // Read the request to its end before answering.  A handler that
+                // returns first drops its receive half, whose STOP_SENDING can
+                // reach the client before the client's own `finish`, which then
+                // fails with "Remote reset: 0x0", as in M7-C117.
+                while stream.recv_chunk().await?.is_some() {}
                 if request.uri().path() == "/hold" {
                     while !*release.borrow() {
                         release
