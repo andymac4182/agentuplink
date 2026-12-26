@@ -1,10 +1,10 @@
 //! A bounded in-process stand-in for one direction of a logical tunnel
 //! stream.
 //!
-//! DATA is charged byte-for-byte against a credit semaphore that is released
+//! DATA is charged byte-for-byte against a credit budget that is released
 //! only when the receiver takes the frame, so a sender cannot outrun its
 //! receiver.  FIN and RESET are ordered behind earlier DATA but use two
-//! reserved queue slots, so exhausted byte credit can never block them.  Any
+//! reserved positions, so exhausted byte credit can never block them.  Any
 //! RESET also raises an out-of-band [`ResetSignal`], standing in for scoped
 //! control cancellation: a receiver stalled on its own downstream can stop
 //! work before the queued RESET reaches it, even when the RESET is queued
@@ -12,12 +12,13 @@
 
 use core::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc};
+use tunnel_http_forward::HttpErrorCode;
 
-use crate::status::ResetDetail;
+use crate::status::{Execution, ResetDetail};
 
 /// Budget for an immutable HTTP response window at OPEN. The owner
 /// advertises the grant. The exit independently bounds its replay, even
@@ -245,9 +246,39 @@ impl fmt::Debug for Frame {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SignaledReset {
     pub detail: ResetDetail,
-    /// The peer had already queued FIN for this direction, so every earlier
-    /// DATA frame of the direction is complete.
+    /// The peer committed FIN before requesting this RESET. Earlier
+    /// admitted DATA must drain in order, even if another sender is
+    /// still publishing it when this signal arrives.
     pub after_fin: bool,
+}
+
+impl SignaledReset {
+    // Local atomic snapshot only. The upper five bits are the one-based
+    // error index (zero means no signal), then execution and after_fin.
+    // The ordered RESET may replace an earlier out-of-band notification.
+    fn pack(self) -> u8 {
+        const _: () = assert!(HttpErrorCode::ALL.len() < 32);
+        let index = HttpErrorCode::ALL
+            .iter()
+            .position(|code| *code == self.detail.code)
+            .expect("every HTTP error has a code");
+        ((index as u8 + 1) << 3) | (self.detail.execution.to_u8() << 1) | u8::from(self.after_fin)
+    }
+
+    fn unpack(word: u8) -> Option<Self> {
+        let index = (word >> 3).checked_sub(1)?;
+        Some(Self {
+            detail: ResetDetail {
+                code: HttpErrorCode::ALL[usize::from(index)],
+                execution: Execution::from_u8((word >> 1) & 3),
+            },
+            after_fin: word & 1 != 0,
+        })
+    }
+
+    fn before_fin(self) -> Option<ResetDetail> {
+        (!self.after_fin).then_some(self.detail)
+    }
 }
 
 /// Byte accounting for the queue, for tests and diagnostics.
@@ -258,13 +289,14 @@ pub struct QueueStats {
 }
 
 impl QueueStats {
-    /// DATA bytes currently queued.
+    /// DATA bytes charged to the queue, including pending publication
+    /// and retained carrier handoffs.
     #[must_use]
     pub fn queued(&self) -> usize {
         self.queued.load(Ordering::Relaxed)
     }
 
-    /// The largest number of DATA bytes ever queued at once.
+    /// The largest number of DATA bytes charged at once.
     #[must_use]
     pub fn high_water(&self) -> usize {
         self.high_water.load(Ordering::Relaxed)
@@ -280,26 +312,187 @@ impl QueueStats {
     }
 }
 
-pub(crate) struct Envelope {
-    frame: Option<Frame>,
-    len: usize,
+// A direction starts with an atomic byte budget. On the first blocked
+// send it switches permanently to Tokio's weighted FIFO. QUEUED freezes
+// the atomic count so it can seed exactly the unspent bytes. A concurrent
+// return either reduces that count before the switch or pays the FIFO.
+const USED: u64 = u32::MAX as u64;
+const QUEUED: u64 = USED + 1;
+const CLOSED: u64 = QUEUED << 1;
+
+struct Credits {
+    state: AtomicU64,
+    capacity: usize,
     stats: Arc<QueueStats>,
-    credit: Option<OwnedSemaphorePermit>,
+    queue: Semaphore,
 }
 
-impl Drop for Envelope {
+// One Arc per queued DATA covers both credit and queue statistics.
+struct Charge {
+    owner: Arc<Credits>,
+    len: usize,
+}
+
+impl Drop for Charge {
     fn drop(&mut self) {
-        self.stats.sub(self.len);
+        if self.len == 0 {
+            return;
+        }
+        self.owner.stats.sub(self.len);
+        self.owner.release(self.len);
     }
 }
 
-const OPEN: u8 = 0;
-const FIN: u8 = 1;
-const RESET: u8 = 2;
+impl Credits {
+    fn available(&self) -> usize {
+        let state = self.state.load(Ordering::Acquire);
+        if state & QUEUED != 0 {
+            return self.queue.available_permits();
+        }
+        self.capacity - (state & USED) as usize
+    }
+
+    fn charge(self: &Arc<Self>, len: usize) -> Charge {
+        self.stats.add(len);
+        Charge {
+            owner: Arc::clone(self),
+            len,
+        }
+    }
+
+    fn try_charge(self: &Arc<Self>, len: usize) -> Result<Option<Charge>, SendError> {
+        debug_assert!((1..=self.capacity).contains(&len));
+        let mut seen = self.state.load(Ordering::Acquire);
+        loop {
+            if seen & CLOSED != 0 {
+                return Err(SendError::Closed);
+            }
+            if seen & QUEUED != 0 {
+                match self.queue.try_acquire_many(len as u32) {
+                    Ok(permit) => {
+                        permit.forget();
+                        return Ok(Some(self.charge(len)));
+                    }
+                    Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(None),
+                    Err(tokio::sync::TryAcquireError::Closed) => return Err(SendError::Closed),
+                }
+            }
+            if seen + len as u64 > self.capacity as u64 {
+                return Ok(None);
+            }
+            match self.state.compare_exchange_weak(
+                seen,
+                seen + len as u64,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Some(self.charge(len))),
+                Err(actual) => seen = actual,
+            }
+        }
+    }
+
+    #[cold]
+    async fn wait(self: &Arc<Self>, len: usize) -> Result<Charge, SendError> {
+        match self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |seen| {
+                (seen & (QUEUED | CLOSED) == 0).then_some(seen | QUEUED)
+            }) {
+            Ok(used) => self.queue.add_permits(self.capacity - used as usize),
+            Err(seen) if seen & CLOSED != 0 => return Err(SendError::Closed),
+            Err(_) => {}
+        }
+        // Charge owns the return of these bytes. There is no await between
+        // acquiring the permit and transferring its responsibility.
+        let permit = self
+            .queue
+            .acquire_many(len as u32)
+            .await
+            .map_err(|_| SendError::Closed)?;
+        permit.forget();
+        Ok(self.charge(len))
+    }
+
+    fn release(&self, len: usize) {
+        let mut seen = self.state.load(Ordering::Acquire);
+        loop {
+            if seen & QUEUED != 0 {
+                self.queue.add_permits(len);
+                return;
+            }
+            debug_assert!((seen & USED) >= len as u64);
+            match self.state.compare_exchange_weak(
+                seen,
+                seen - len as u64,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => seen = actual,
+            }
+        }
+    }
+
+    fn close(&self) {
+        let before = self.state.fetch_or(CLOSED, Ordering::AcqRel);
+        if before & (CLOSED | QUEUED) == QUEUED {
+            self.queue.close();
+        }
+    }
+}
+
+pub(crate) struct Envelope {
+    frame: Option<Frame>,
+    credit: Option<Charge>,
+}
+
+// One word orders all clones. A DATA publication starts only after
+// obtaining its entire byte charge and ends immediately after the FIFO
+// send. No publisher ever waits for another publisher or for byte credit.
+// The last active publisher inherits any pending terminal frames.
+const FIN: u64 = 1;
+const FIN_PUBLISHED: u64 = 2;
+const RESET: u64 = 4;
+const TERMINAL: u64 = FIN | RESET;
+const SIGNAL_SHIFT: u32 = 8;
+const SIGNAL_MASK: u64 = 0xff << SIGNAL_SHIFT;
+const PUBLISHER: u64 = 1 << 16;
 
 struct SenderState {
-    state: AtomicU8,
-    signal: watch::Sender<Option<SignaledReset>>,
+    publication: AtomicU64,
+    changed: Notify,
+}
+
+impl SenderState {
+    fn new() -> Self {
+        Self {
+            publication: AtomicU64::new(0),
+            changed: Notify::new(),
+        }
+    }
+
+    fn terminated(&self) -> bool {
+        self.publication.load(Ordering::Acquire) & TERMINAL != 0
+    }
+
+    fn notify_first(&self, reset: SignaledReset) {
+        let signal = u64::from(reset.pack()) << SIGNAL_SHIFT;
+        if self
+            .publication
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & SIGNAL_MASK == 0).then_some(state | signal)
+            })
+            .is_ok()
+        {
+            self.changed.notify_waiters();
+        }
+    }
+
+    fn current(&self) -> Option<SignaledReset> {
+        let state = self.publication.load(Ordering::Acquire);
+        SignaledReset::unpack((state >> SIGNAL_SHIFT) as u8)
+    }
 }
 
 /// Why a send did not happen.
@@ -315,11 +508,46 @@ pub enum SendError {
 /// each emitted at most once however many tasks hold a clone.
 #[derive(Clone)]
 pub struct FrameSender {
-    tx: mpsc::Sender<Envelope>,
-    credit: Arc<Semaphore>,
+    tx: mpsc::UnboundedSender<Envelope>,
+    credit: Arc<Credits>,
     capacity: usize,
     state: Arc<SenderState>,
-    stats: Arc<QueueStats>,
+}
+
+struct Publishing<'a>(&'a FrameSender);
+
+impl Publishing<'_> {
+    fn send(self, data: Bytes, credit: Charge) -> Result<(), SendError> {
+        debug_assert_eq!(credit.len, data.len());
+        self.0
+            .tx
+            .send(Envelope {
+                frame: Some(Frame::Data(data)),
+                credit: Some(credit),
+            })
+            .map_err(|_| SendError::Closed)
+    }
+}
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        let before = self
+            .0
+            .state
+            .publication
+            .fetch_sub(PUBLISHER, Ordering::AcqRel);
+        debug_assert!(before >= PUBLISHER);
+        if before & TERMINAL == 0 || before >= 2 * PUBLISHER {
+            return;
+        }
+        // Exactly one transition takes the publisher count to zero after
+        // admission closes. Its owner hands off FIN before any later RESET.
+        if before & FIN != 0 {
+            let _ = self.0.publish_fin();
+        } else {
+            self.0.publish_reset();
+        }
+    }
 }
 
 impl FrameSender {
@@ -331,7 +559,7 @@ impl FrameSender {
     /// [`SendError::Closed`] when the receiver is gone.
     pub async fn send_data(&self, mut data: Bytes) -> Result<(), SendError> {
         while !data.is_empty() {
-            if self.state.state.load(Ordering::SeqCst) != OPEN {
+            if self.state.terminated() {
                 return Err(SendError::Terminated);
             }
             let take = data.len().min(self.capacity);
@@ -343,46 +571,29 @@ impl FrameSender {
             } else {
                 data.split_to(take)
             };
-            // `capacity` is clamped to u32 at construction.
-            let permits = u32::try_from(take).map_err(|_| SendError::Closed)?;
-            let credit = Arc::clone(&self.credit)
-                .acquire_many_owned(permits)
-                .await
-                .map_err(|_| SendError::Closed)?;
-            if self.state.state.load(Ordering::SeqCst) != OPEN {
-                return Err(SendError::Terminated);
-            }
-            self.stats.add(take);
-            let envelope = Envelope {
-                frame: Some(Frame::Data(chunk)),
-                len: take,
-                stats: Arc::clone(&self.stats),
-                credit: Some(credit),
+            // Keep the cooperative yield point of the original semaphore
+            // for a long split send to a concurrently draining receiver.
+            tokio::task::consume_budget().await;
+            let credit = match self
+                .credit
+                .try_charge(take)
+                .map_err(|_| self.admission_error())?
+            {
+                Some(charge) => charge,
+                None => self
+                    .credit
+                    .wait(take)
+                    .await
+                    .map_err(|_| self.admission_error())?,
             };
-            // Every queued DATA holds at least one byte permit, and the
-            // channel has `capacity + 2` slots.  The fast path therefore
-            // normally succeeds without polling an async send future.  A
-            // cloned sender can still consume the last slot concurrently, so
-            // retain the awaited fallback for that race.
-            match self.tx.try_send(envelope) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(SendError::Closed);
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(envelope)) => {
-                    self.tx
-                        .send(envelope)
-                        .await
-                        .map_err(|_| SendError::Closed)?;
-                }
-            }
+            self.begin_data()?.send(chunk, credit)?;
         }
         Ok(())
     }
 
     /// Try to queue one DATA item without entering an async wait.  `Ok(None)`
-    /// means the item was queued.  `Ok(Some(data))` means that no credit or
-    /// queue slot was available and the caller should use [`Self::send_data`]
+    /// means the item was queued.  `Ok(Some(data))` means that insufficient
+    /// credit was available and the caller should use [`Self::send_data`]
     /// for the bounded wait.  A chunk larger than this direction's credit is
     /// also returned unchanged so the async path can split it.
     pub(crate) fn try_send_data(&self, data: Bytes) -> Result<Option<Bytes>, SendError> {
@@ -392,76 +603,128 @@ impl FrameSender {
         if data.len() > self.capacity {
             return Ok(Some(data));
         }
-        if self.state.state.load(Ordering::SeqCst) != OPEN {
+        if self.state.terminated() {
             return Err(SendError::Terminated);
         }
-        let permits = u32::try_from(data.len()).map_err(|_| SendError::Closed)?;
-        let credit = match Arc::clone(&self.credit).try_acquire_many_owned(permits) {
-            Ok(credit) => credit,
-            Err(tokio::sync::TryAcquireError::NoPermits) => return Ok(Some(data)),
-            Err(tokio::sync::TryAcquireError::Closed) => return Err(SendError::Closed),
+        let Some(credit) = self
+            .credit
+            .try_charge(data.len())
+            .map_err(|_| self.admission_error())?
+        else {
+            return Ok(Some(data));
         };
-        if self.state.state.load(Ordering::SeqCst) != OPEN {
-            return Err(SendError::Terminated);
-        }
-        let len = data.len();
-        self.stats.add(len);
-        let envelope = Envelope {
-            frame: Some(Frame::Data(data)),
-            len,
-            stats: Arc::clone(&self.stats),
-            credit: Some(credit),
-        };
-        match self.tx.try_send(envelope) {
-            Ok(()) => Ok(None),
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Err(SendError::Closed),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(mut envelope)) => {
-                let data = match envelope.frame.take() {
-                    Some(Frame::Data(data)) => data,
-                    _ => return Err(SendError::Closed),
-                };
-                drop(envelope);
-                Ok(Some(data))
-            }
+        self.begin_data()?.send(data, credit)?;
+        Ok(None)
+    }
+
+    fn admission_error(&self) -> SendError {
+        if self.state.terminated() {
+            SendError::Terminated
+        } else {
+            SendError::Closed
         }
     }
 
-    /// Queue the ordered FIN.
+    fn begin_data(&self) -> Result<Publishing<'_>, SendError> {
+        self.state
+            .publication
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if state & TERMINAL == 0 {
+                    state.checked_add(PUBLISHER)
+                } else {
+                    None
+                }
+            })
+            .map_err(|_| SendError::Terminated)?;
+        Ok(Publishing(self))
+    }
+
+    /// Close admission and schedule FIN behind previously admitted DATA.
+    /// Success commits FIN. If another clone is publishing, its last send
+    /// queues FIN and [`Self::fin_sent`] may still be false on return.
     ///
     /// # Errors
-    /// [`SendError::Terminated`] if FIN or RESET was already sent, or
+    /// [`SendError::Terminated`] if FIN or RESET was already requested, or
     /// [`SendError::Closed`] when the receiver is gone.
     pub fn finish(&self) -> Result<(), SendError> {
-        if self
-            .state
-            .state
-            .compare_exchange(OPEN, FIN, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(SendError::Terminated);
+        if self.request_fin()? {
+            self.publish_fin()
+        } else if self.tx.is_closed() {
+            Err(SendError::Closed)
+        } else {
+            Ok(())
         }
-        self.tx
-            .try_send(self.envelope(Frame::Fin))
-            .map_err(|_| SendError::Closed)
     }
 
-    /// Queue RESET at most once, using reserved capacity.  Returns whether
-    /// this call emitted it.
-    pub fn reset(&self, detail: ResetDetail) -> bool {
-        let previous = self.state.state.swap(RESET, Ordering::SeqCst);
-        if previous == RESET {
-            return false;
+    // True only if this caller owns publication. A blocked sender waiting
+    // for credit has no publication claim and must wake on termination.
+    fn request_fin(&self) -> Result<bool, SendError> {
+        let before = self
+            .state
+            .publication
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & TERMINAL == 0).then_some(state | FIN)
+            })
+            .map_err(|_| SendError::Terminated)?;
+        self.credit.close();
+        Ok(before < PUBLISHER)
+    }
+
+    fn publish_fin(&self) -> Result<(), SendError> {
+        self.tx
+            .send(Self::terminal(None))
+            .map_err(|_| SendError::Closed)?;
+        // A racing RESET either observes FIN_PUBLISHED and sends itself,
+        // or this publication observes RESET and sends it. Never both.
+        let before = self
+            .state
+            .publication
+            .fetch_or(FIN_PUBLISHED, Ordering::AcqRel);
+        if before & RESET != 0 {
+            self.publish_reset();
         }
-        // Every emitted RESET is signalled.  A RESET queued behind FIN still
-        // cancels a receiver that is stalled and cannot reach the queue.
-        self.state.signal.send_replace(Some(SignaledReset {
-            detail,
-            after_fin: previous == FIN,
-        }));
-        // A closed receiver needs no RESET; a full queue is impossible
-        // because two slots are reserved for FIN and RESET.
-        let _ = self.tx.try_send(self.envelope(Frame::Reset(detail)));
+        Ok(())
+    }
+
+    /// Request RESET at most once. Signal cancellation immediately, even
+    /// when DATA or FIN is still being published by a different clone.
+    pub fn reset(&self, detail: ResetDetail) -> bool {
+        let packed = u64::from(
+            SignaledReset {
+                detail,
+                after_fin: false,
+            }
+            .pack(),
+        );
+        let Ok(before) =
+            self.state
+                .publication
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    if state & RESET != 0 {
+                        return None;
+                    }
+                    // The low bit of the packed signal records a prior FIN.
+                    let signal = packed | u64::from(state & FIN != 0);
+                    Some((state & !SIGNAL_MASK) | RESET | (signal << SIGNAL_SHIFT))
+                })
+        else {
+            return false;
+        };
+        self.state.changed.notify_waiters();
+        if before & FIN == 0 {
+            self.credit.close();
+            if before < PUBLISHER {
+                self.publish_reset();
+            }
+        } else if before & FIN_PUBLISHED != 0 {
+            self.publish_reset();
+        }
         true
+    }
+
+    fn publish_reset(&self) {
+        let reset = self.state.current().expect("RESET includes its signal");
+        let _ = self.tx.send(Self::terminal(Some(reset.detail)));
     }
 
     /// Raise the peer-RESET signal without queuing a frame or changing this
@@ -472,13 +735,7 @@ impl FrameSender {
     /// [`Self::reset`]) still arrive in sequence.  Only the first signal is
     /// kept.
     pub fn signal_reset(&self, reset: SignaledReset) {
-        self.state.signal.send_if_modified(|current| {
-            if current.is_some() {
-                return false;
-            }
-            *current = Some(reset);
-            true
-        });
+        self.state.notify_first(reset);
     }
 
     /// Resolves once the receiver is gone.
@@ -496,15 +753,15 @@ impl FrameSender {
     /// diagnostics and tests.
     #[must_use]
     pub fn fin_sent(&self) -> bool {
-        self.state.state.load(Ordering::SeqCst) == FIN
+        self.state.publication.load(Ordering::Acquire) & (FIN_PUBLISHED | RESET) == FIN_PUBLISHED
     }
 
-    /// DATA credit available right now: a send no larger than this does not
-    /// wait. Lets a sender size a piece to whatever credit the peer has
-    /// granted, so that any grant at all is progress (task row M4-21).
+    /// Unused DATA credit, including after closure. On an open direction
+    /// a sender can size its next piece to the current grant (M4-21).
+    /// Another sender can claim this credit before the next send.
     #[must_use]
     pub fn available_credit(&self) -> usize {
-        self.credit.available_permits()
+        self.credit.available()
     }
 
     /// DATA credit capacity: a send no larger than this is one queue item,
@@ -514,11 +771,9 @@ impl FrameSender {
         self.capacity
     }
 
-    fn envelope(&self, frame: Frame) -> Envelope {
+    fn terminal(reset: Option<ResetDetail>) -> Envelope {
         Envelope {
-            frame: Some(frame),
-            len: 0,
-            stats: Arc::clone(&self.stats),
+            frame: Some(reset.map_or(Frame::Fin, Frame::Reset)),
             credit: None,
         }
     }
@@ -547,12 +802,21 @@ impl Receiving {
 
 /// The receiving half.
 pub struct FrameReceiver {
-    rx: mpsc::Receiver<Envelope>,
+    rx: mpsc::UnboundedReceiver<Envelope>,
+    credit: Arc<Credits>,
     // A terminal or a chunk which would exceed a carrier's batch limit.
     // It still owns its queue charge and is always returned before rx.
     pending: Option<Envelope>,
-    signal: watch::Receiver<Option<SignaledReset>>,
+    signal: ResetSignal,
     phase: Receiving,
+}
+
+impl Drop for FrameReceiver {
+    fn drop(&mut self) {
+        // A carrier may still hold dequeued permits. Wake blocked senders
+        // now, even if that handoff has not finished releasing its bytes.
+        self.credit.close();
+    }
 }
 
 impl FrameReceiver {
@@ -594,30 +858,32 @@ impl FrameReceiver {
         };
         let mut tail = [Bytes::new(), Bytes::new(), Bytes::new()];
         for chunk in &mut tail {
-            if head.len >= limit {
+            if credit.len >= limit {
                 break;
             }
             let Ok(mut next) = self.rx.try_recv() else {
                 break;
             };
-            if next.len == 0 || next.len > limit - head.len {
+            let Some(charge) = next.credit.as_mut() else {
+                self.pending = Some(next);
+                break;
+            };
+            if charge.len > limit - credit.len {
                 self.pending = Some(next);
                 break;
             }
-            // Only DATA carries a nonzero byte charge and all envelopes
-            // in this channel use the same semaphore and stats.
             let Some(Frame::Data(data)) = next.frame.take() else {
-                unreachable!("only DATA has nonzero length")
+                unreachable!("only DATA has credit")
             };
-            credit.merge(next.credit.take().expect("charged DATA has a permit"));
-            head.len += std::mem::take(&mut next.len);
+            debug_assert!(Arc::ptr_eq(&credit.owner, &charge.owner));
+            credit.len += std::mem::take(&mut charge.len);
             *chunk = data;
         }
-        if first.len() == head.len {
+        if first.len() == credit.len {
             return first;
         }
         let mut joined = Vec::from(first);
-        joined.reserve_exact(head.len - joined.len());
+        joined.reserve_exact(credit.len - joined.len());
         for chunk in tail {
             joined.extend_from_slice(&chunk);
         }
@@ -639,43 +905,61 @@ impl FrameReceiver {
     /// A handle that resolves when the peer emits RESET.
     #[must_use]
     pub fn reset_signal(&self) -> ResetSignal {
-        ResetSignal {
-            rx: self.signal.clone(),
-        }
+        self.signal.clone()
     }
 }
 
-/// Resolves once the peer has queued a RESET.
+/// Resolves once the peer has requested a RESET.
 #[derive(Clone)]
 pub struct ResetSignal {
-    rx: watch::Receiver<Option<SignaledReset>>,
+    state: Arc<SenderState>,
 }
 
 impl ResetSignal {
     /// Wait for any peer RESET, including one queued after FIN.  Pends
     /// forever if none arrives.
     pub async fn wait(&mut self) -> SignaledReset {
-        if let Ok(value) = self.rx.wait_for(Option::is_some).await
-            && let Some(reset) = *value
-        {
-            return reset;
-        }
-        std::future::pending().await
+        self.wait_for(Some).await
     }
 
     /// Wait for a peer RESET queued before its FIN.  A receiver delivering a
     /// direction the peer already finished uses this, so a later RESET never
     /// truncates bytes the peer completed; it sees that RESET in order.
     pub async fn wait_before_fin(&mut self) -> ResetDetail {
-        if let Ok(value) = self
-            .rx
-            .wait_for(|reset| reset.is_some_and(|reset| !reset.after_fin))
-            .await
-            && let Some(reset) = *value
-        {
-            return reset.detail;
+        self.wait_for(SignaledReset::before_fin).await
+    }
+
+    async fn wait_for<T>(&self, ready: impl Fn(SignaledReset) -> Option<T>) -> T {
+        loop {
+            // notify_waiters covers a Notified from creation. A reset
+            // between this load and the first poll cannot be missed.
+            let changed = self.state.changed.notified();
+            if let Some(value) = self.state.current().and_then(&ready) {
+                return value;
+            }
+            changed.await;
         }
-        std::future::pending().await
+    }
+
+    /// Give a pre-FIN reset priority over each poll, without registering
+    /// a wakeup for every already-queued frame or immediately ready write.
+    pub(crate) async fn until_reset<F: Future>(&self, work: F) -> Result<F::Output, ResetDetail> {
+        use std::{future::poll_fn, pin::pin, task::Poll};
+
+        let mut work = pin!(work);
+        let mut reset = pin!(self.wait_for(SignaledReset::before_fin));
+        poll_fn(|cx| {
+            if let Some(detail) = self.state.current().and_then(SignaledReset::before_fin) {
+                return Poll::Ready(Err(detail));
+            }
+            if let Poll::Ready(value) = work.as_mut().poll(cx) {
+                return Poll::Ready(Ok(value));
+            }
+            // If the operation blocked, recheck the sticky signal and
+            // register for changes, including a reset during that poll.
+            reset.as_mut().poll(cx).map(Err)
+        })
+        .await
     }
 }
 
@@ -683,51 +967,58 @@ impl ResetSignal {
 /// that learn of a peer RESET out of band (ahead of ordered delivery).
 #[derive(Clone)]
 pub struct ResetNotifier {
-    tx: Arc<watch::Sender<Option<SignaledReset>>>,
+    state: Arc<SenderState>,
 }
 
 impl ResetNotifier {
     /// Record the peer RESET.  Only the first notification is kept.
     pub fn notify(&self, reset: SignaledReset) {
-        self.tx.send_if_modified(|current| {
-            if current.is_some() {
-                return false;
-            }
-            *current = Some(reset);
-            true
-        });
+        self.state.notify_first(reset);
     }
 }
 
 /// A standalone out-of-band RESET signal pair.
 #[must_use]
 pub fn reset_signal_pair() -> (ResetNotifier, ResetSignal) {
-    let (tx, rx) = watch::channel(None);
-    (ResetNotifier { tx: Arc::new(tx) }, ResetSignal { rx })
+    let state = Arc::new(SenderState::new());
+    (
+        ResetNotifier {
+            state: Arc::clone(&state),
+        },
+        ResetSignal { state },
+    )
 }
 
 /// Build one bounded direction with `capacity_bytes` of DATA credit
-/// (clamped to 1..=u32::MAX).
+/// (clamped to 1..=u32::MAX and the platform semaphore limit).
 #[must_use]
 pub fn channel(capacity_bytes: usize) -> (FrameSender, FrameReceiver, Arc<QueueStats>) {
-    let capacity = capacity_bytes.clamp(1, u32::MAX as usize);
-    let (tx, rx) = mpsc::channel(capacity + 2);
-    let (signal_tx, signal_rx) = watch::channel(None);
+    let capacity = capacity_bytes.clamp(1, (u32::MAX as usize).min(Semaphore::MAX_PERMITS));
+    // This FIFO is bounded by construction. Each DATA (including an
+    // in-progress send by a clone) owns at least one of `capacity` byte
+    // permits. Only the single FIN and RESET transitions bypass credit.
+    // A second semaphore for `capacity + 2` slots would take Tokio's
+    // waiter lock on every dequeue without ever rejecting a frame.
+    let (tx, rx) = mpsc::unbounded_channel();
     let stats = Arc::new(QueueStats::default());
     let sender = FrameSender {
         tx,
-        credit: Arc::new(Semaphore::new(capacity)),
-        capacity,
-        state: Arc::new(SenderState {
-            state: AtomicU8::new(OPEN),
-            signal: signal_tx,
+        credit: Arc::new(Credits {
+            state: AtomicU64::new(0),
+            capacity,
+            stats: Arc::clone(&stats),
+            queue: Semaphore::new(0),
         }),
-        stats: Arc::clone(&stats),
+        capacity,
+        state: Arc::new(SenderState::new()),
     };
     let receiver = FrameReceiver {
         rx,
+        credit: Arc::clone(&sender.credit),
         pending: None,
-        signal: signal_rx,
+        signal: ResetSignal {
+            state: Arc::clone(&sender.state),
+        },
         phase: Receiving::Open,
     };
     (sender, receiver, stats)
@@ -736,8 +1027,6 @@ pub fn channel(capacity_bytes: usize) -> (FrameSender, FrameReceiver, Arc<QueueS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::Execution;
-    use tunnel_http_forward::HttpErrorCode;
 
     #[test]
     fn response_windows_leave_room_for_all_slots_even_during_churn() {
@@ -1100,6 +1389,525 @@ mod tests {
         }
         assert_eq!(Receiving::Open.after(&reset()), Receiving::Reset);
         assert_eq!(Receiving::Reset.after(&reset()), Receiving::Reset);
+    }
+
+    const CANCELED: ResetDetail = ResetDetail {
+        code: HttpErrorCode::Cancelled,
+        execution: Execution::Unknown,
+    };
+
+    #[tokio::test]
+    async fn last_of_two_publishers_places_fin_then_reset_after_all_data() {
+        let (tx, mut rx, stats) = channel(4);
+        let other = tx.clone();
+        let first = tx.credit.try_charge(2).unwrap().unwrap();
+        let a = tx.begin_data().unwrap();
+        let second = other.credit.try_charge(2).unwrap().unwrap();
+        let b = other.begin_data().unwrap();
+        tx.finish().unwrap();
+        assert!(!tx.fin_sent());
+        assert!(other.reset(CANCELED));
+        assert!(rx.reset_signal().wait().await.after_fin);
+        assert_eq!(
+            tx.try_send_data(Bytes::from_static(b"x")),
+            Err(SendError::Terminated)
+        );
+        assert_eq!(other.finish(), Err(SendError::Terminated));
+        assert!(!tx.reset(CANCELED));
+        assert!(rx.rx.is_empty());
+        b.send(Bytes::from_static(b"cd"), second).unwrap();
+        assert_eq!(rx.rx.len(), 1);
+        a.send(Bytes::from_static(b"ab"), first).unwrap();
+        assert_eq!(rx.rx.len(), 4);
+        assert_eq!(
+            rx.recv().await,
+            Some(Frame::Data(Bytes::from_static(b"cd")))
+        );
+        assert_eq!(
+            rx.recv().await,
+            Some(Frame::Data(Bytes::from_static(b"ab")))
+        );
+        assert_eq!(rx.recv().await, Some(Frame::Fin));
+        assert_eq!(rx.recv().await, Some(Frame::Reset(CANCELED)));
+        assert_eq!(rx.recv().await, None);
+        assert_eq!((stats.queued(), tx.available_credit()), (0, 4));
+    }
+
+    #[tokio::test]
+    async fn a_reset_in_the_fin_publication_gap_is_signaled_now_and_queued_second() {
+        let (tx, mut rx, _) = channel(1);
+        assert!(tx.request_fin().unwrap());
+        assert!(tx.clone().reset(CANCELED));
+        assert!(rx.rx.is_empty());
+        assert_eq!(
+            rx.reset_signal().wait().await,
+            SignaledReset {
+                detail: CANCELED,
+                after_fin: true
+            }
+        );
+        tx.publish_fin().unwrap();
+        assert_eq!(rx.recv().await, Some(Frame::Fin));
+        assert_eq!(rx.recv().await, Some(Frame::Reset(CANCELED)));
+        assert!(rx.rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pre_fin_reset_interrupts_a_waiter_before_the_admitted_data_is_published() {
+        let (tx, mut rx, stats) = channel(1);
+        let credit = tx.credit.try_charge(1).unwrap().unwrap();
+        let held = tx.begin_data().unwrap();
+        let mut signal = rx.reset_signal();
+        let mut stopped = std::pin::pin!(signal.wait_before_fin());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(stopped.as_mut().poll(&mut cx).is_pending());
+        assert!(tx.clone().reset(CANCELED));
+        assert_eq!(
+            stopped.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(CANCELED)
+        );
+        assert_eq!(tx.finish(), Err(SendError::Terminated));
+        assert!(rx.rx.is_empty());
+        held.send(Bytes::from_static(b"x"), credit).unwrap();
+        assert_eq!(rx.recv().await, Some(Frame::Data(Bytes::from_static(b"x"))));
+        assert_eq!(rx.recv().await, Some(Frame::Reset(CANCELED)));
+        assert_eq!((stats.queued(), tx.available_credit()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn receiver_drop_or_abandoned_claim_cannot_strand_publication_or_credit() {
+        for abort in [false, true] {
+            let (tx, mut rx, stats) = channel(1);
+            let credit = tx.credit.try_charge(1).unwrap().unwrap();
+            let held = tx.begin_data().unwrap();
+            tx.finish().unwrap();
+            assert!(tx.reset(CANCELED));
+            if abort {
+                drop((held, credit));
+                assert_eq!(rx.recv().await, Some(Frame::Fin));
+                assert_eq!(rx.recv().await, Some(Frame::Reset(CANCELED)));
+            } else {
+                drop(rx);
+                assert_eq!(
+                    held.send(Bytes::from_static(b"x"), credit),
+                    Err(SendError::Closed)
+                );
+                assert!(tx.is_closed());
+            }
+            assert_eq!(tx.state.publication.load(Ordering::Acquire) / PUBLISHER, 0);
+            assert_eq!((stats.queued(), tx.available_credit()), (0, 1));
+        }
+        let (tx, rx, _) = channel(1);
+        drop(rx);
+        assert_eq!(tx.finish(), Err(SendError::Closed));
+    }
+
+    #[tokio::test]
+    async fn pending_credit_waiters_end_on_fin_or_reset_without_a_dequeue() {
+        for finish in [false, true] {
+            let (tx, mut rx, stats) = channel(4);
+            tx.send_data(Bytes::from_static(b"abc")).await.unwrap();
+            let mut large = std::pin::pin!(tx.send_data(Bytes::from_static(b"wxyz")));
+            let mut small = std::pin::pin!(tx.send_data(Bytes::from_static(b"!")));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(large.as_mut().poll(&mut cx).is_pending());
+            assert!(small.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(tx.available_credit(), 0);
+            let terminal = if finish {
+                tx.finish().unwrap();
+                Frame::Fin
+            } else {
+                assert!(tx.reset(CANCELED));
+                Frame::Reset(CANCELED)
+            };
+            for pending in [large.as_mut(), small.as_mut()] {
+                assert_eq!(
+                    pending.poll(&mut cx),
+                    std::task::Poll::Ready(Err(SendError::Terminated))
+                );
+            }
+            assert_eq!((stats.queued(), tx.available_credit()), (3, 1));
+            assert_eq!(
+                rx.recv().await,
+                Some(Frame::Data(Bytes::from_static(b"abc")))
+            );
+            assert_eq!(rx.recv().await, Some(terminal));
+            assert_eq!((stats.queued(), tx.available_credit()), (0, 4));
+        }
+    }
+
+    #[tokio::test]
+    async fn racing_clones_never_publish_data_after_fin_or_reset_before_fin() {
+        for _ in 0..32 {
+            let (tx, mut rx, stats) = channel(1);
+            let gate = std::sync::Barrier::new(3);
+            let (data, fin, reset) = std::thread::scope(|scope| {
+                let data = scope.spawn(|| {
+                    let sender = tx.clone();
+                    gate.wait();
+                    sender.try_send_data(Bytes::from_static(b"x"))
+                });
+                let fin = scope.spawn(|| {
+                    let sender = tx.clone();
+                    gate.wait();
+                    sender.finish()
+                });
+                let reset = scope.spawn(|| {
+                    let sender = tx.clone();
+                    gate.wait();
+                    sender.reset(CANCELED)
+                });
+                (
+                    data.join().unwrap(),
+                    fin.join().unwrap(),
+                    reset.join().unwrap(),
+                )
+            });
+            assert!(reset);
+            drop(tx);
+            assert_eq!(rx.reset_signal().wait().await.after_fin, fin.is_ok());
+            match data {
+                Ok(None) => {
+                    assert_eq!(rx.recv().await, Some(Frame::Data(Bytes::from_static(b"x"))))
+                }
+                Err(SendError::Terminated) => {}
+                other => panic!("unexpected DATA result {other:?}"),
+            }
+            match fin {
+                Ok(()) => assert_eq!(rx.recv().await, Some(Frame::Fin)),
+                Err(SendError::Terminated) => {}
+                other => panic!("unexpected FIN result {other:?}"),
+            }
+            assert_eq!(rx.recv().await, Some(Frame::Reset(CANCELED)));
+            assert_eq!(rx.recv().await, None);
+            assert!(rx.rx.is_empty());
+            assert_eq!(stats.queued(), 0);
+        }
+    }
+
+    #[test]
+    fn atomic_reset_round_trips_every_detail_and_fin_position() {
+        assert_eq!(SignaledReset::unpack(0), None);
+        for code in HttpErrorCode::ALL {
+            for execution in [
+                Execution::NotDispatched,
+                Execution::Dispatched,
+                Execution::Unknown,
+            ] {
+                for after_fin in [false, true] {
+                    let reset = SignaledReset {
+                        detail: ResetDetail { code, execution },
+                        after_fin,
+                    };
+                    assert_eq!(SignaledReset::unpack(reset.pack()), Some(reset));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_ordered_reset_can_supersede_an_early_signal() {
+        let (sender, receiver, _) = channel(1);
+        let mut signal = receiver.reset_signal();
+        let early = SignaledReset {
+            detail: ResetDetail {
+                code: HttpErrorCode::StreamInterrupted,
+                execution: Execution::Unknown,
+            },
+            after_fin: true,
+        };
+        let ordered = SignaledReset {
+            detail: ResetDetail {
+                code: HttpErrorCode::Cancelled,
+                execution: Execution::Dispatched,
+            },
+            after_fin: false,
+        };
+        sender.signal_reset(early);
+        sender.signal_reset(ordered);
+        assert_eq!(signal.wait().await, early);
+        assert_eq!(signal.until_reset(std::future::ready(7)).await, Ok(7));
+        let mut other = signal.clone();
+        let mut blocked = std::pin::pin!(other.wait_before_fin());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(blocked.as_mut().poll(&mut cx).is_pending());
+        assert!(sender.reset(ordered.detail));
+        sender.signal_reset(early);
+        assert_eq!(signal.wait().await, ordered);
+        assert_eq!(
+            blocked.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(ordered.detail)
+        );
+    }
+
+    #[test]
+    fn only_stalled_work_registers_a_reset_waiter() {
+        use std::future::poll_fn;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let (notifier, signal) = reset_signal_pair();
+        let ready = poll_fn(|_| {
+            assert_eq!(Arc::strong_count(&wakes), 2);
+            Poll::Ready(5)
+        });
+        assert_eq!(
+            pin!(signal.until_reset(ready)).as_mut().poll(&mut cx),
+            Poll::Ready(Ok(5))
+        );
+
+        let reset = SignaledReset {
+            detail: ResetDetail {
+                code: HttpErrorCode::Cancelled,
+                execution: Execution::Unknown,
+            },
+            after_fin: false,
+        };
+        let mut polled = false;
+        let stalled = poll_fn(|_| {
+            assert!(!polled, "priority reset must prevent another poll");
+            polled = true;
+            Poll::<()>::Pending
+        });
+        let mut work = pin!(signal.until_reset(stalled));
+        assert!(work.as_mut().poll(&mut cx).is_pending());
+        notifier.notify(reset);
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert_eq!(work.as_mut().poll(&mut cx), Poll::Ready(Err(reset.detail)));
+
+        // The signal arrives during the first poll, before registration.
+        let (notifier, signal) = reset_signal_pair();
+        let racing = poll_fn(|_| {
+            notifier.notify(reset);
+            Poll::<()>::Pending
+        });
+        assert_eq!(
+            pin!(signal.until_reset(racing)).as_mut().poll(&mut cx),
+            Poll::Ready(Err(reset.detail))
+        );
+    }
+
+    #[tokio::test]
+    async fn ready_frames_and_terminal_delivery_never_enter_the_wait_queue() {
+        let (sender, mut receiver, stats) = channel(4);
+        for _ in 0..128 {
+            sender.send_data(Bytes::from_static(b"abcd")).await.unwrap();
+            assert_eq!(sender.available_credit(), 0);
+            assert_eq!(stats.queued(), 4);
+            assert!(matches!(receiver.recv().await, Some(Frame::Data(_))));
+            assert_eq!(sender.available_credit(), 4);
+        }
+        sender.finish().unwrap();
+        assert_eq!(receiver.recv().await, Some(Frame::Fin));
+        drop(receiver);
+        assert_eq!(sender.credit.state.load(Ordering::Relaxed) & QUEUED, 0);
+        assert_eq!(stats.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_large_waiter_releases_the_next_turn_without_a_dequeue() {
+        let (sender, mut receiver, stats) = channel(4);
+        sender.send_data(Bytes::from_static(b"abc")).await.unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let byte = Bytes::from_static(b"x");
+        let mut small = std::pin::pin!(sender.send_data(byte.clone()));
+        {
+            let mut large = std::pin::pin!(sender.send_data(Bytes::from_static(b"1234")));
+            assert!(large.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(sender.available_credit(), 0);
+            assert_eq!(sender.try_send_data(byte.clone()), Ok(Some(byte.clone())));
+            assert!(small.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(small.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(())));
+        assert_eq!(stats.queued(), 4);
+        assert_eq!(
+            receiver.recv().await,
+            Some(Frame::Data(Bytes::from_static(b"abc")))
+        );
+        assert_eq!(receiver.recv().await, Some(Frame::Data(byte)));
+        assert_eq!(stats.queued(), 0);
+        assert_eq!(sender.available_credit(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_partial_return_never_lets_a_short_writer_cut_in_line() {
+        let (sender, mut receiver, stats) = channel(4);
+        for part in ["a", "bcd"] {
+            sender
+                .send_data(Bytes::from_static(part.as_bytes()))
+                .await
+                .unwrap();
+        }
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut large = std::pin::pin!(sender.send_data(Bytes::from_static(b"1234")));
+        let mut small = std::pin::pin!(sender.send_data(Bytes::from_static(b"y")));
+        assert!(large.as_mut().poll(&mut cx).is_pending());
+        assert!(small.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            receiver.recv().await,
+            Some(Frame::Data(Bytes::from_static(b"a")))
+        );
+        assert!(small.as_mut().poll(&mut cx).is_pending());
+        assert!(large.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            receiver.recv().await,
+            Some(Frame::Data(Bytes::from_static(b"bcd")))
+        );
+        assert!(small.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(large.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(())));
+        assert!(small.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            receiver.recv().await,
+            Some(Frame::Data(Bytes::from_static(b"1234")))
+        );
+        assert_eq!(small.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(())));
+        assert_eq!(
+            receiver.recv().await,
+            Some(Frame::Data(Bytes::from_static(b"y")))
+        );
+        assert_eq!(stats.high_water(), 4);
+        assert_eq!(stats.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_merged_handoff_can_span_the_switch_to_weighted_waits() {
+        let (sender, mut receiver, stats) = channel(8);
+        for part in ["abc", "def"] {
+            sender
+                .send_data(Bytes::from_static(part.as_bytes()))
+                .await
+                .unwrap();
+        }
+        {
+            let mut waiting = std::pin::pin!(sender.send_data(Bytes::from_static(b"wxyz")));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(sender.available_credit(), 0);
+        }
+        assert_eq!(sender.available_credit(), 2);
+        assert_eq!(sender.try_send_data(Bytes::from_static(b"gh")), Ok(None));
+        let (Frame::Data(first), mut held) = receiver.recv_credited().await.unwrap() else {
+            panic!("expected DATA");
+        };
+        let joined = receiver.join_ready_data(first, &mut held, 8);
+        assert_eq!(joined, &b"abcdefgh"[..]);
+        assert_eq!(sender.available_credit(), 0);
+        assert_eq!(stats.queued(), 8);
+        drop(held);
+        assert_eq!(sender.available_credit(), 8);
+        assert_eq!(stats.queued(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_returns_and_first_wait_conserve_capacity() {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            for _ in 0..16 {
+                let (sender, mut receiver, stats) = channel(11);
+                let mut writers = tokio::task::JoinSet::new();
+                for len in 1..=8 {
+                    let sender = sender.clone();
+                    writers.spawn(async move {
+                        for _ in 0..16 {
+                            sender
+                                .send_data(Bytes::from_static(&b"abcdefgh"[..len]))
+                                .await
+                                .unwrap();
+                        }
+                    });
+                }
+                let mut counts = [0; 8];
+                for _ in 0..8 * 16 {
+                    let Some(Frame::Data(bytes)) = receiver.recv().await else {
+                        panic!("expected DATA");
+                    };
+                    counts[bytes.len() - 1] += 1;
+                }
+                while let Some(result) = writers.join_next().await {
+                    result.unwrap();
+                }
+                assert_eq!(counts, [16; 8]);
+                assert!(stats.high_water() <= 11);
+                assert_eq!(stats.queued(), 0);
+                assert_eq!(sender.available_credit(), 11);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_byte_frames_from_clones_leave_room_for_both_terminals() {
+        const CAPACITY: usize = 65;
+        let (sender, mut receiver, stats) = channel(CAPACITY);
+        let byte = Bytes::from_static(b"x");
+        std::thread::scope(|workers| {
+            for _ in 0..4 {
+                let sender = sender.clone();
+                let byte = byte.clone();
+                workers.spawn(move || {
+                    for _ in 0..CAPACITY {
+                        if sender.try_send_data(byte.clone()).unwrap().is_some() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(sender.available_credit(), 0);
+        assert_eq!(stats.queued(), CAPACITY);
+        assert_eq!(stats.high_water(), CAPACITY);
+        assert_eq!(receiver.rx.len(), CAPACITY);
+        assert_eq!(sender.try_send_data(Bytes::new()), Ok(None));
+        assert_eq!(sender.try_send_data(byte.clone()), Ok(Some(byte.clone())));
+        let detail = ResetDetail {
+            code: HttpErrorCode::Cancelled,
+            execution: Execution::Unknown,
+        };
+        sender.clone().finish().unwrap();
+        assert_eq!(sender.finish(), Err(SendError::Terminated));
+        assert!(sender.reset(detail));
+        assert!(!sender.clone().reset(detail));
+        assert_eq!(receiver.rx.len(), CAPACITY + 2);
+        for _ in 0..CAPACITY {
+            assert_eq!(receiver.recv().await, Some(Frame::Data(byte.clone())));
+        }
+        assert_eq!(receiver.recv().await, Some(Frame::Fin));
+        assert_eq!(receiver.recv().await, Some(Frame::Reset(detail)));
+        assert_eq!(receiver.recv().await, None);
+        assert_eq!(stats.queued(), 0);
+        assert_eq!(sender.available_credit(), CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn receiver_drop_wakes_senders_while_the_carrier_still_holds_credit() {
+        let (sender, mut receiver, stats) = channel(1);
+        let byte = Bytes::from_static(b"x");
+        sender.send_data(byte.clone()).await.unwrap();
+        let (_, held) = receiver.recv_credited().await.unwrap();
+        let mut blocked = std::pin::pin!(sender.send_data(byte.clone()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(blocked.as_mut().poll(&mut cx).is_pending());
+        drop(receiver);
+        assert!(sender.is_closed());
+        assert_eq!(
+            blocked.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(SendError::Closed))
+        );
+        assert_eq!(stats.queued(), 1);
+        drop(held);
+        assert_eq!(stats.queued(), 0);
+        assert_eq!(sender.try_send_data(byte), Err(SendError::Closed));
     }
 
     #[tokio::test]

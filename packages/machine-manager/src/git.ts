@@ -1,5 +1,7 @@
 /** What the manager and a machine say to each other about its repository (machine/access.mjs). */
 
+import { type SetupSaid, setupSaid } from './setup.ts';
+
 /** Where a machine image has it. */
 export const MACHINE_ACCESS: readonly string[] = ['node', '/opt/agentuplink/access.mjs'];
 
@@ -21,6 +23,7 @@ export interface GitSaid {
   checkout?: Checkout;
   /** Whether the ticket was good for a token. */
   hasAccess?: boolean;
+  setup: SetupSaid;
 }
 
 const CHECKOUTS: readonly unknown[] = ['waiting', 'ready', 'no_access', 'failed'] satisfies Checkout[];
@@ -31,11 +34,12 @@ export function gitSaid(output: string): GitSaid {
   try {
     said = JSON.parse(output);
   } catch {
-    return {};
+    return { setup: {} };
   }
-  const { checkout, hasAccess } = (typeof said === 'object' && said !== null ? said : {}) as Record<string, unknown>;
+  const { checkout, hasAccess, setup } = (typeof said === 'object' && said !== null ? said : {}) as Record<string, unknown>;
   return {
     ...(CHECKOUTS.includes(checkout) ? { checkout: checkout as Checkout } : {}),
     ...(typeof hasAccess === 'boolean' ? { hasAccess } : {}),
+    setup: setupSaid(setup),
   };
 }

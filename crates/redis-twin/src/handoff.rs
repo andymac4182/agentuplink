@@ -416,9 +416,12 @@ impl Producer {
 
 impl Drop for Packet {
     fn drop(&mut self) {
-        // A failed send, cancellation, deadline, or shutdown drops a packet
-        // that was never published. Notify exactly as for an empty cell.
-        if let Some(cell) = self.owner.take() {
+        // A failed send, deadline or shutdown still owes a live receiver a
+        // wake. Only Ticket::drop sets CANCELLED, and it owns detaching the
+        // task in that case. Avoid cloning the signal or waking it again.
+        if let Some(cell) = self.owner.take()
+            && cell.state.load(Ordering::Acquire) & CANCELLED == 0
+        {
             signal(cell);
         }
     }
@@ -459,19 +462,21 @@ impl Ticket {
         self.cell.as_ref().expect("active receiver")
     }
 
-    fn withdraw(&self) -> Error {
+    fn withdraw(&self) {
         let cell = self.cell();
+        if cell.ready.posted.load(Ordering::Acquire) {
+            return;
+        }
         let before = cell.state.fetch_or(CANCELLED, Ordering::AcqRel);
+        // A parked packet or an outstanding wire reply may outlive this
+        // caller. It must not retain its task until the driver reaches it.
+        // A racing post may already have detached the waker to wake it.
+        cell.ready.waker.take();
         let indexed = before >> 2;
-        if indexed != 0 && before & CANCELLED == 0 && !cell.ready.posted.load(Ordering::Acquire) {
+        if indexed != 0 && !cell.ready.posted.load(Ordering::Acquire) {
             self.cache
                 .cancellations
                 .mark(indexed - 1, before & SENT != 0);
-        }
-        if before & SENT == 0 {
-            Error::NotDispatched
-        } else {
-            Error::OutcomeUnknown
         }
     }
 
@@ -498,7 +503,13 @@ impl Ticket {
         let cell = Arc::get_mut(self.cell.as_mut().expect("active receiver"))
             .expect("producer released its reference before signalling");
         let Some(packet) = cell.packet.get_mut() else {
-            return Err(self.withdraw());
+            // The producer is gone. The dispatch bit is final, so a
+            // timeout needs neither an atomic cancellation nor a hint.
+            return Err(if *cell.state.get_mut() & SENT == 0 {
+                Error::NotDispatched
+            } else {
+                Error::OutcomeUnknown
+            });
         };
         self.reusable = true;
         packet.output.take().expect("one receiver per packet")
@@ -537,6 +548,46 @@ impl Drop for Ticket {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn abandoning_a_suspended_caller_releases_its_waker_before_the_producer() {
+        use std::task::{Context, Wake, Waker};
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let cache = Cache::new(1);
+        for state in [QUEUED, position(0), position(0) | SENT] {
+            let (mut ticket, producer) = cache.checkout(cache.try_reserve().unwrap().unwrap(), 16);
+            if state & SENT != 0 {
+                assert!(producer.commit_at(None, 0));
+            } else if state != QUEUED {
+                assert!(producer.park(0));
+            }
+            let calls = Arc::new(Count(AtomicUsize::new(0)));
+            {
+                let waker = Waker::from(calls.clone());
+                let mut receive = std::pin::pin!(ticket.receive());
+                assert!(
+                    receive
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            assert_eq!(Arc::strong_count(&calls), 2);
+            drop(ticket);
+            assert!(producer.is_closed());
+            assert_eq!(Arc::strong_count(&calls), 1);
+            assert!(cache.try_reserve().unwrap().is_some());
+            let signal = producer.cell().ready.clone();
+            drop(producer);
+            assert!(!signal.posted.load(Ordering::Relaxed));
+            assert_eq!(calls.0.load(Ordering::Relaxed), 0);
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_recycled_slot_never_consumes_a_previous_notification() {

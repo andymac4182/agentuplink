@@ -166,6 +166,9 @@ impl Server {
                             .map_err(|_| PeerTransportError::Cancelled)?;
                     }
                 }
+                // An answer before the request's end can stop the client in
+                // the middle of its `finish` ("Remote reset: 0x0", M7-C117).
+                while stream.recv_chunk().await?.is_some() {}
                 let response = Response::builder()
                     .status(StatusCode::OK)
                     .body(())

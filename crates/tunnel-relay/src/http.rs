@@ -28,7 +28,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{timeout, timeout_at},
 };
-use tunnel_catalog::{DeviceListFilter, OidcError, OidcVerifier, SharedCatalog};
+use tunnel_catalog::{DeviceListFilter, OidcError, OidcVerifier, SharedCatalog, ValidatedClaims};
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProofRole,
 };
@@ -546,6 +546,8 @@ use crate::{
     wire::{self, MAX_BODY_BYTES, MAX_CONTROL_BYTES},
 };
 
+/// The bounded wait for one of the relay's own places.
+pub(crate) mod call_line;
 pub(crate) mod cloudfront;
 /// Key proof in protocol on the device routes (task row E1-04).
 pub(crate) mod device_proof;
@@ -597,6 +599,8 @@ pub(crate) struct ScopedAdmission {
     relay: Arc<Semaphore>,
     /// Places for calls whose caller has left and whose exit has not answered.
     abandoned: Arc<Semaphore>,
+    /// Where calls wait when the relay itself is full.
+    line: call_line::CallLine,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
     signal: Arc<waiting::Signal>,
     /// With `local-first` exit groups, the calls that one exit may run.
@@ -677,6 +681,7 @@ impl ScopedAdmission {
             limits.waiting_per_exit(),
             limits.permits_after_wait(),
             limits.shares_exits(),
+            limits.max_waiting_calls,
             (limits.exit_groups == crate::config::ExitGroups::LocalFirst)
                 .then_some(limits.max_streams_per_device),
         )
@@ -695,7 +700,7 @@ impl ScopedAdmission {
     fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
         // Nothing in these tests takes a relay-wide permit.
         let relay = Arc::new(Semaphore::new(global));
-        Self::build(per_owner, (global, relay), per_exit, global, false, None)
+        Self::build(per_owner, (global, relay), per_exit, global, false, 0, None)
     }
 
     /// As [`Self::with_waiting`], with places kept free for other callers.
@@ -708,6 +713,7 @@ impl ScopedAdmission {
             per_exit,
             per_owner,
             true,
+            0,
             None,
         )
     }
@@ -718,9 +724,11 @@ impl ScopedAdmission {
         per_exit: usize,
         after_wait: usize,
         shared: bool,
+        waiting_calls: usize,
         local_first: Option<usize>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            line: call_line::CallLine::new(Arc::clone(&relay), waiting_calls),
             relay,
             shared,
             abandoned: Arc::new(Semaphore::new(
@@ -1136,6 +1144,60 @@ impl Drop for ScopedAdmissionPermit {
     }
 }
 
+impl HttpState {
+    /// Checks a call's token and gives it one of the relay's own places, after
+    /// a short wait if the relay is full.
+    pub(crate) async fn enter(
+        &self,
+        oidc: &OidcVerifier,
+        authorization: &str,
+    ) -> Result<(ValidatedClaims, OwnedSemaphorePermit), NotEntered> {
+        let claims = oidc.identify(authorization)?;
+        let line = &self.scoped_admission.line;
+        if let Some(place) = line.place_now() {
+            return Ok((claims, place));
+        }
+        let caller = claims.caller();
+        drop(claims);
+        let counters = self.handle.http_forward_diagnostics().call_waits();
+        let place = line.place_later(caller, counters).await;
+        let place = place.ok_or(NotEntered::Full)?;
+        // A relay that left its group during the wait passes no call on. The
+        // routes read this before the wait, and the owner of an exit on
+        // another relay reads its own side when the call gets there.
+        if !cluster_is_ready(self) {
+            return Err(NotEntered::Unready);
+        }
+        // In the meantime the token can have expired, or its key can have been
+        // withdrawn.
+        let claims = oidc.identify(authorization)?;
+        Ok((claims, place))
+    }
+}
+
+/// Why [`HttpState::enter`] turned a call away. Nothing reached an exit.
+pub(crate) enum NotEntered {
+    Full,
+    Unready,
+    Refused(OidcError),
+}
+
+impl From<OidcError> for NotEntered {
+    fn from(error: OidcError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl NotEntered {
+    fn response(&self, route: &'static str) -> Response {
+        match self {
+            Self::Full => admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
+            Self::Unready => cluster_unready_error(),
+            Self::Refused(error) => consumer_authentication_response(error, route),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct HttpState {
     pub(crate) handle: RelayHandle,
@@ -1531,10 +1593,11 @@ fn device_routes_and_state(
 }
 
 async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let (claims, _permit) = match enter(&state, &headers, "devices").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
-    let principal = match authenticate(&state, &headers, None, "devices").await {
+    let principal = match resolve(&state, claims, "devices").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -1560,10 +1623,11 @@ async fn list_services(
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let (claims, _permit) = match enter(&state, &headers, "services").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
-    let principal = match authenticate(&state, &headers, None, "services").await {
+    let principal = match resolve(&state, claims, "services").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -1620,19 +1684,31 @@ async fn echo(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let (claims, permit) = match enter(&state, &headers, "echo").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
+    // What a running call needs is large, and a waiting one does without it.
+    let target = (device, service);
+    Box::pin(echo_with_place(
+        state, headers, target, request, claims, permit,
+    ))
+    .await
+}
+
+async fn echo_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    request: Request,
+    claims: ValidatedClaims,
+    _permit: OwnedSemaphorePermit,
+) -> Response {
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AUTHORIZATION_UNAVAILABLE",
-            "catalog unavailable",
-            "not_dispatched",
-        );
+        return catalog_missing_response();
     };
     let validated = match oidc
-        .authenticate_for_scope(&**catalog, bearer(&headers), None, crate::ECHO_OPERATION)
+        .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
         .await
     {
         Ok(value) => value,
@@ -1998,19 +2074,30 @@ async fn echo_stream(
             "not_dispatched",
         );
     }
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let (claims, permit) = match enter(&state, &headers, "stream").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
+    let target = (device, service);
+    Box::pin(echo_stream_with_place(
+        state, headers, target, upgrade, claims, permit,
+    ))
+    .await
+}
+
+async fn echo_stream_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    upgrade: WebSocketUpgrade,
+    claims: ValidatedClaims,
+    permit: OwnedSemaphorePermit,
+) -> Response {
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AUTHORIZATION_UNAVAILABLE",
-            "catalog unavailable",
-            "not_dispatched",
-        );
+        return catalog_missing_response();
     };
     let validated = match oidc
-        .authenticate_for_scope(&**catalog, bearer(&headers), None, crate::ECHO_OPERATION)
+        .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
         .await
     {
         Ok(value) => value,
@@ -3304,29 +3391,42 @@ async fn service_and_grant_from_read(
     Ok((service_id, grant, capabilities))
 }
 
-async fn authenticate(
+/// Who sent the request, and its place on the relay.
+async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
-    scope: Option<&str>,
+    route: &'static str,
+) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
+    let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
+        return Err(catalog_missing_response());
+    };
+    state
+        .enter(oidc, bearer(headers))
+        .await
+        .map_err(|refused| refused.response(route))
+}
+
+/// The catalog's identity for the claims [`enter`] proved.
+async fn resolve(
+    state: &HttpState,
+    claims: tunnel_catalog::ValidatedClaims,
     route: &'static str,
 ) -> Result<tunnel_catalog::AuthenticatedConsumer, Response> {
-    let authorization = bearer(headers);
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
-        return Err(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AUTHORIZATION_UNAVAILABLE",
-            "catalog unavailable",
-            "not_dispatched",
-        ));
+        return Err(catalog_missing_response());
     };
-    match scope {
-        Some(scope) => oidc
-            .authenticate_for_scope(&**catalog, authorization, None, scope)
-            .await
-            .map(|value| value.consumer),
-        None => oidc.authenticate(&**catalog, authorization, None).await,
-    }
-    .map_err(|error| consumer_authentication_response(&error, route))
+    oidc.resolve(&**catalog, claims, None)
+        .await
+        .map_err(|error| consumer_authentication_response(&error, route))
+}
+
+fn catalog_missing_response() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "AUTHORIZATION_UNAVAILABLE",
+        "catalog unavailable",
+        "not_dispatched",
+    )
 }
 
 /// One consumer credential refusal, classified once for every route (task
@@ -4003,13 +4103,17 @@ fn cluster_unready_response(state: &HttpState) -> Option<Response> {
                 excused_routes = unready.routes.map(|routes| routes.excused_routes),
             );
         }
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "CLUSTER_UNREADY",
-            "cluster readiness unavailable",
-            "not_dispatched",
-        )
+        cluster_unready_error()
     })
+}
+
+fn cluster_unready_error() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "CLUSTER_UNREADY",
+        "cluster readiness unavailable",
+        "not_dispatched",
+    )
 }
 
 fn cluster_is_ready(state: &HttpState) -> bool {
@@ -4526,7 +4630,7 @@ async fn handle_peer_ingress_inner(
 ) -> Result<(), PeerRuntimeError> {
     let envelope = request.envelope().clone();
     let destination = envelope.destination.clone();
-    let now = Utc::now();
+    let started = crate::routing::AuthorityReadStart::here();
     // Every refusal before the stream is split is answered on this request's
     // own stream (task row M7-C110); see `reject_owner_changed`.
     // A permitted consumer's read brings the ownership with it.  Any other
@@ -4552,10 +4656,13 @@ async fn handle_peer_ingress_inner(
         Some(read) => Ok(read.0),
         None => {
             catalog
-                .current_owner(destination.tenant_id, destination.device_id, now)
+                .current_owner(destination.tenant_id, destination.device_id, started.now())
                 .await
         }
     };
+    // The reads can take a while.  What they found is judged when they are
+    // done, not when they began.
+    let now = started.now();
     let owner = match owner {
         Ok(Some(owner)) => owner,
         Ok(None) => {
@@ -4626,14 +4733,13 @@ async fn handle_peer_ingress_inner(
 
     match envelope.request.clone() {
         InternalRequest::DeviceControl(request_body) => {
-            let device =
-                match resolve_peer_device(&catalog, &request_body.authentication, now).await {
-                    Ok(device) => device,
-                    Err(error) => {
-                        refuse_peer_admission(request, &error).await;
-                        return Err(error);
-                    }
-                };
+            let device = match resolve_peer_device(&catalog, &request_body.authentication).await {
+                Ok(device) => device,
+                Err(error) => {
+                    refuse_peer_admission(request, &error).await;
+                    return Err(error);
+                }
+            };
             handle_peer_device_control(
                 request,
                 handle.clone(),
@@ -4644,14 +4750,13 @@ async fn handle_peer_ingress_inner(
             .await
         }
         InternalRequest::DeviceData(request_body) => {
-            let device =
-                match resolve_peer_device(&catalog, &request_body.authentication, now).await {
-                    Ok(device) => device,
-                    Err(error) => {
-                        refuse_peer_admission(request, &error).await;
-                        return Err(error);
-                    }
-                };
+            let device = match resolve_peer_device(&catalog, &request_body.authentication).await {
+                Ok(device) => device,
+                Err(error) => {
+                    refuse_peer_admission(request, &error).await;
+                    return Err(error);
+                }
+            };
             handle_peer_device_data(request, handle.clone(), device, fault).await
         }
         InternalRequest::ConsumerStreams(request_body)
@@ -4793,11 +4898,11 @@ async fn refuse_peer_admission(request: InboundPeerRequest, error: &PeerRuntimeE
 async fn resolve_peer_device(
     catalog: &SharedCatalog,
     authentication: &tunnel_cluster::envelope::DeviceAuthenticationContext,
-    now: chrono::DateTime<Utc>,
 ) -> Result<tunnel_catalog::DeviceIdentity, PeerRuntimeError> {
     let certificate = &authentication.certificate;
+    let started = crate::routing::AuthorityReadStart::here();
     let device = catalog
-        .resolve_device(&certificate.spki_fingerprint, now)
+        .resolve_device(&certificate.spki_fingerprint, started.now())
         .await
         .map_err(|_| PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned()))?
         .ok_or_else(|| {
@@ -4809,7 +4914,7 @@ async fn resolve_peer_device(
         || !device.device_active
         || !device.credential_active
         || device.credential_revoked_at.is_some()
-        || device.expires_at <= now
+        || device.expires_at <= started.now()
     {
         return Err(PeerRuntimeError::Membership(
             "device credential is not active".to_owned(),
@@ -6481,7 +6586,7 @@ where
 
 fn peer_transport_diagnostic_outcome(error: &PeerRuntimeError) -> PeerTransportDiagnosticOutcome {
     match error {
-        PeerRuntimeError::Transport(error) => match error {
+        PeerRuntimeError::Transport(error) | PeerRuntimeError::NotReached(error) => match error {
             PeerTransportError::Timeout | PeerTransportError::Silent => {
                 PeerTransportDiagnosticOutcome::TimedOut
             }
@@ -6633,7 +6738,8 @@ fn peer_failure_response(error: PeerRuntimeError) -> Response {
             "PEER_UNTRUSTED",
             "not_dispatched",
         ),
-        PeerRuntimeError::Transport(PeerTransportError::GoAway) => (
+        PeerRuntimeError::NotReached(_)
+        | PeerRuntimeError::Transport(PeerTransportError::GoAway) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "PEER_UNAVAILABLE",
             "not_dispatched",
@@ -8442,6 +8548,22 @@ mod tests {
                 .expect("transport capacity response JSON");
         assert_eq!(transport_capacity_body["code"], "PEER_UNAVAILABLE");
         assert_eq!(transport_capacity_body["execution"], "not_dispatched");
+
+        // Without a connection nothing was sent. The same errors on one that
+        // was open say nothing about what the owner did.
+        let refused = || tunnel_transport::PeerTransportError::Quic("refused".to_owned());
+        for (error, execution) in [
+            (PeerRuntimeError::NotReached(refused()), "not_dispatched"),
+            (PeerRuntimeError::Transport(refused()), "unknown"),
+        ] {
+            let answer = peer_failure_response(error);
+            assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(answer.into_body(), 1024).await;
+            let body: serde_json::Value =
+                serde_json::from_slice(&body.expect("body")).expect("JSON");
+            assert_eq!(body["code"], "PEER_UNAVAILABLE");
+            assert_eq!(body["execution"], execution);
+        }
     }
 
     #[tokio::test]
