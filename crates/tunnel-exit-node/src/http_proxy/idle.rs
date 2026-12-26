@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -17,7 +17,7 @@ use http_body::{Body, Frame, SizeHint};
 use hyper::{body::Incoming, client::conn::http1::SendRequest};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::watch,
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -131,40 +131,53 @@ struct Idle {
     key: Key,
     connection: Connection,
     expires: Instant,
-    // Count returned connections waiting in the mailbox too.
-    _slot: OwnedSemaphorePermit,
 }
 
-enum Command {
-    Return(Idle),
-    Take(Key, oneshot::Sender<Option<Connection>>),
+impl Idle {
+    fn kept(&self, now: Instant) -> bool {
+        now < self.expires && self.connection.viable(now)
+    }
+}
+
+/// The parked connections, each taken and returned in one step by the
+/// exchange itself. They had a task of their own before, which every call
+/// woke twice and waited for once.
+#[derive(Default)]
+struct Parked {
+    idle: Vec<Idle>,
+    /// A task drops what expires. It runs only while something is parked.
+    swept: bool,
 }
 
 pub(super) struct Pool {
-    slots: Arc<Semaphore>,
-    actor: OnceLock<mpsc::Sender<Command>>,
+    parked: Arc<watch::Sender<Parked>>,
 }
 
 impl Default for Pool {
     fn default() -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(MAX_IDLE)),
-            actor: OnceLock::new(),
+            parked: Arc::new(watch::Sender::new(Parked::default())),
         }
     }
 }
 
 impl Pool {
-    pub(super) async fn take(&self, key: Key, approved: &ApprovedAddresses) -> Option<Connection> {
-        let actor = self.actor.get()?;
-        let (tx, rx) = oneshot::channel();
-        actor.try_send(Command::Take(key, tx)).ok()?;
-        let connection = rx.await.ok()??;
+    pub(super) fn take(&self, key: Key, approved: &ApprovedAddresses) -> Option<Connection> {
+        let now = Instant::now();
+        let mut found = None;
+        self.parked.send_if_modified(|parked| {
+            found = parked
+                .idle
+                .iter()
+                .rposition(|entry| {
+                    entry.key == key && entry.kept(now) && entry.connection.sender.is_ready()
+                })
+                .map(|index| parked.idle.swap_remove(index).connection);
+            // Nobody watches: this only changes the list.
+            false
+        });
         // DNS may have changed while the connection was idle.
-        (approved.contains(connection.address)
-            && connection.viable(Instant::now())
-            && connection.sender.is_ready())
-        .then_some(connection)
+        found.filter(|connection| approved.contains(connection.address))
     }
 
     fn put(&self, key: Key, mut connection: Connection) {
@@ -175,49 +188,47 @@ impl Pool {
         if !connection.viable(now) || !connection.sender.is_ready() {
             return;
         }
-        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
-            return;
-        };
-        let actor = self.actor.get_or_init(|| {
-            let (tx, rx) = mpsc::channel(MAX_IDLE * 2);
-            tokio::spawn(own_idle(rx));
-            tx
-        });
-        let _ = actor.try_send(Command::Return(Idle {
+        let mut entry = Some(Idle {
             key,
             expires: (now + IDLE_FOR).min(connection.created + MAX_AGE),
             connection,
-            _slot: slot,
-        }));
+        });
+        let mut sweep = false;
+        let mut dropped = Vec::new();
+        self.parked.send_if_modified(|parked| {
+            if parked.idle.len() >= MAX_IDLE {
+                dropped.extend(parked.idle.extract_if(.., |entry| !entry.kept(now)));
+            }
+            if parked.idle.len() < MAX_IDLE {
+                parked.idle.extend(entry.take());
+                sweep = !std::mem::replace(&mut parked.swept, true);
+            }
+            false
+        });
+        if sweep {
+            tokio::spawn(sweep_idle(Arc::downgrade(&self.parked)));
+        }
     }
 }
 
-async fn own_idle(mut rx: mpsc::Receiver<Command>) {
-    let mut idle = Vec::<Idle>::with_capacity(MAX_IDLE);
-    loop {
-        let next = idle.iter().map(|entry| entry.expires).min();
-        let message = if let Some(at) = next {
-            tokio::time::timeout_at(at, rx.recv()).await
-        } else {
-            Ok(rx.recv().await)
-        };
+/// Drop each parked connection when it expires, and end with the last one or
+/// with the export.
+async fn sweep_idle(parked: Weak<watch::Sender<Parked>>) {
+    while let Some(pool) = parked.upgrade() {
         let now = Instant::now();
-        idle.retain(|entry| now < entry.expires && entry.connection.viable(now));
-        match message {
-            Err(_) => continue,
-            Ok(None) => return,
-            Ok(Some(Command::Take(key, reply))) => {
-                let found = idle
-                    .iter()
-                    .rposition(|entry| entry.key == key && entry.connection.sender.is_ready());
-                let _ = reply.send(found.map(|index| idle.swap_remove(index).connection));
-            }
-            Ok(Some(Command::Return(entry))) => {
-                if now < entry.expires && entry.connection.viable(now) {
-                    idle.push(entry);
-                }
-            }
-        }
+        let mut dropped = Vec::new();
+        let mut next = None;
+        pool.send_if_modified(|parked| {
+            dropped.extend(parked.idle.extract_if(.., |entry| !entry.kept(now)));
+            next = parked.idle.iter().map(|entry| entry.expires).min();
+            parked.swept = next.is_some();
+            false
+        });
+        drop((dropped, pool));
+        let Some(next) = next else {
+            return;
+        };
+        tokio::time::sleep_until(next).await;
     }
 }
 

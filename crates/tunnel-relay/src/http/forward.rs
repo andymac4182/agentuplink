@@ -53,8 +53,9 @@ use tunnel_http_bridge::{
     CarrierWriter, ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError,
     HANDOFF_CAPACITY, InboundEnd, Origin, OutboundEnd, Outcome, PauseController, PauseSignal,
     PendingHead, PlainBodies, Profile, QueueStats, ResetDetail, ResetNotifier, ResetSignal,
-    SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status, gateway_status,
-    pump_inbound, pump_outbound, rejection_response, reset_reason_for, reset_signal_pair,
+    SignaledReset, begin_normalized, channel, detail_from_reason, detail_from_status,
+    gateway_status, normalize::IngressRequest, pump_inbound, pump_outbound, rejection_response,
+    reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -2855,14 +2856,19 @@ struct PreparedForward {
     service_id: Uuid,
     export: HttpForwardExport,
     config: BridgeConfig,
-    /// The body length the head declares.
-    declared: Option<u64>,
+    /// What the exit gets of `parts`, which stay as they are from here on.
+    ingress: IngressRequest,
     exchange_deadline: tokio::time::Instant,
 }
 
 impl PreparedForward {
+    /// The body length the head declares.
+    const fn declared(&self) -> Option<u64> {
+        self.ingress.head.body_length
+    }
+
     fn opening(&self, is_http_proxy: bool, body: &axum::body::Body) -> HttpOpening {
-        match (is_http_proxy, &self.parts.method, self.declared) {
+        match (is_http_proxy, &self.parts.method, self.declared()) {
             (false, _, _) => HttpOpening::Ordinary,
             (true, &http::Method::GET | &http::Method::HEAD, None | Some(0))
                 if http_body::Body::is_end_stream(body) =>
@@ -2978,21 +2984,21 @@ fn prepare_forward(
     // A head the bridge would refuse is refused here, before any owner
     // route, peer stream or tunnel stream exists: a malformed or forbidden
     // head must not amplify into peer→owner→device admission work.
-    let declared =
-        match tunnel_http_bridge::normalize::request_head(&parts, &export.profile.request) {
-            Ok(normalized) => normalized.head.body_length,
-            Err(error) => {
-                state
-                    .handle
-                    .http_forward_diagnostics()
-                    .record_ingress_rejection();
-                return Err(ingress_head_rejection(
-                    error,
-                    &parts.headers,
-                    &export.profile.request.headers,
-                ));
-            }
-        };
+    let ingress = match tunnel_http_bridge::normalize::request_head(&parts, &export.profile.request)
+    {
+        Ok(ingress) => ingress,
+        Err(error) => {
+            state
+                .handle
+                .http_forward_diagnostics()
+                .record_ingress_rejection();
+            return Err(ingress_head_rejection(
+                error,
+                &parts.headers,
+                &export.profile.request.headers,
+            ));
+        }
+    };
 
     // The exchange never outlives the consumer's verified token.
     let token_remaining = (validated.expires_at - Utc::now())
@@ -3035,7 +3041,7 @@ fn prepare_forward(
         service_id,
         export,
         config,
-        declared,
+        ingress,
         exchange_deadline,
     };
     Ok((prepared, grant))
@@ -3146,7 +3152,7 @@ async fn http_forward_route_inner(
 
 /// A call whose caller is known and which has one of the relay's places.
 struct KnownCall {
-    exports: HttpForwardExports,
+    exports: Arc<HttpForwardExports>,
     target: PublicForwardTarget,
     addressed: Option<Addressed>,
     claims: tunnel_catalog::ValidatedClaims,
@@ -3591,10 +3597,10 @@ async fn forward_known_call(
         service_id,
         export,
         config,
-        declared,
+        ingress,
         exchange_deadline: _,
     } = prepared;
-    let write_mode = ActorWriteMode::for_request(is_http_proxy, declared);
+    let write_mode = ActorWriteMode::for_request(is_http_proxy, ingress.head.body_length);
     let request = http::Request::from_parts(parts, body);
     let diagnostics = state.handle.http_forward_diagnostics().clone();
 
@@ -3629,7 +3635,8 @@ async fn forward_known_call(
     let (writer, reader, signal_task, freeze) = carriers(&state.handle, registration, write_mode);
     let outbound = tokio::spawn(pump_outbound(to_device_rx, writer));
     let inbound = tokio::spawn(pump_inbound(reader, from_device_tx));
-    let (exchange, head) = begin_paused(
+    let (exchange, head) = begin_normalized(
+        ingress,
         request,
         export.profile,
         config.with_body_zstd(body_zstd),
@@ -3786,7 +3793,7 @@ async fn forward_remote(
         service_id: _,
         export,
         config,
-        declared: _,
+        ingress,
         exchange_deadline,
     } = prepared;
     // Whatever goes to an owner before its answer can be taken back until then.
@@ -3857,7 +3864,8 @@ async fn forward_remote(
     let outbound = tokio::spawn(pump_outbound(to_device_rx, hop_writer));
     let inbound = tokio::spawn(pump_inbound(hop_reader, from_device_tx));
     request.extensions_mut().insert(body_zstd.clone());
-    let (exchange, mut head) = begin_paused(
+    let (exchange, mut head) = begin_normalized(
+        ingress,
         request,
         export.profile,
         config.with_body_zstd(body_zstd.get() != Some(false)),
@@ -4753,6 +4761,7 @@ pub(crate) async fn handle_peer_http_stream(
 mod tests {
     use super::*;
     use tunnel_cluster::peer_frame::StreamBudget;
+    use tunnel_http_bridge::begin_paused;
 
     /// What the caller of a call to a silent exit leaves behind.
     #[derive(Clone, Copy, Debug)]

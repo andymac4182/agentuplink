@@ -54,7 +54,8 @@ pub use carrier::{
 pub use device::{HandlerCancellation, serve, serve_paused, serve_prepared};
 pub use normalize::NormalizeError;
 pub use owner::{
-    ExchangeHandle, PendingHead, begin_paused, forward, forward_paused, rejection_response,
+    ExchangeHandle, PendingHead, begin_normalized, begin_paused, forward, forward_paused,
+    rejection_response,
 };
 pub use progress::{
     MAX_PROGRESS_BUDGET, PauseController, PauseSignal, ProgressBudgets, ProgressKind,
@@ -120,6 +121,7 @@ pub struct BridgeConfig {
     response_head: Option<Duration>,
     progress: ProgressBudgets,
     body_zstd: bool,
+    handler_in_place: bool,
 }
 
 impl Default for BridgeConfig {
@@ -130,6 +132,7 @@ impl Default for BridgeConfig {
             response_head: None,
             progress: ProgressBudgets::default(),
             body_zstd: false,
+            handler_in_place: false,
         }
     }
 }
@@ -157,6 +160,23 @@ impl BridgeConfig {
     #[must_use]
     pub const fn body_zstd(&self) -> bool {
         self.body_zstd
+    }
+
+    /// Run the handler in the exchange's own task, which saves starting one
+    /// and passing the request and the response between the two. For a
+    /// handler that only waits: one that computes or blocks holds up its own
+    /// exchange's deadline and cancellation. Off by default.
+    #[must_use]
+    pub const fn with_handler_in_place(self, handler_in_place: bool) -> Self {
+        Self {
+            handler_in_place,
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn handler_in_place(&self) -> bool {
+        self.handler_in_place
     }
 
     /// Set the absolute application deadline for the whole exchange.  It

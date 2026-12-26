@@ -11,7 +11,7 @@ use crate::{
     actor::{Custody, HttpOpening, HttpRoute},
     body_zstd::HopOutcome,
     http::{
-        HttpState, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
+        HttpState, HttpStateFields, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
         exit_node_group::group_capabilities,
         exit_wait::WaitOutcome,
         exit_wait_retry_tests::Exit,
@@ -118,7 +118,7 @@ impl ProxyIngress {
         let admission = Arc::new(Semaphore::new(PERMITS));
         let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
         let gate = Arc::new(GatedCatalog::new(relays.fixture.catalog.clone()));
-        let state = HttpState {
+        let state = HttpState::from(HttpStateFields {
             handle: Arc::new(relays.ingress.clone()),
             catalog: Some(gate.clone()),
             oidc: Some(Arc::clone(&relays.oidc)),
@@ -129,9 +129,9 @@ impl ProxyIngress {
             consumer_upgrade_barrier: None,
             peer_admission_barrier: None,
             control_attach_barrier: None,
-            http_forward: Some(proxy_exports()),
+            http_forward: Some(Arc::new(proxy_exports())),
             device_key_proof: None,
-        };
+        });
         let router = axum::Router::new()
             .fallback(crate::http::forward::http_proxy_route)
             .with_state(state);

@@ -77,8 +77,8 @@ pub trait CarrierWriter: Send + 'static {
     }
 
     /// Maximum size of a write combining already queued DATA. Only byte
-    /// streams which hold handoff credit may opt in. A single original
-    /// chunk always passes unchanged even when larger than this limit.
+    /// streams may opt in. A single original chunk always passes unchanged
+    /// even when larger than this limit.
     fn ready_data_limit(&self) -> usize {
         0
     }
@@ -88,6 +88,15 @@ pub trait CarrierWriter: Send + 'static {
     /// bridge resets before FIN; the writer must then still accept
     /// [`CarrierWriter::reset`] and must never emit a partial chunk.
     fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send;
+
+    /// Send the direction's last DATA with the FIN that is already queued
+    /// behind it, resolving once the carrier accepted both.
+    fn last(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
+        async move {
+            self.data(data).await?;
+            self.finish().await
+        }
+    }
 
     /// Send FIN after every accepted DATA chunk.
     fn finish(&mut self) -> impl Future<Output = Result<(), CarrierClosed>> + Send;
@@ -180,6 +189,7 @@ pub async fn pump_outbound<W: CarrierWriter>(
 ) -> OutboundEnd {
     let signal = from_bridge.reset_signal();
     let mut fin_sent = false;
+    let ready_data_limit = writer.ready_data_limit().min(HANDOFF_CAPACITY);
     loop {
         let frame = if fin_sent {
             from_bridge.recv_credited().await
@@ -193,7 +203,6 @@ pub async fn pump_outbound<W: CarrierWriter>(
             }
         };
         let (frame, credit) = frame.unzip();
-        let mut credit = credit.filter(|_| writer.hold_handoff_credit());
         match frame {
             None if fin_sent => return OutboundEnd::Finished,
             None => {
@@ -206,13 +215,26 @@ pub async fn pump_outbound<W: CarrierWriter>(
                 return OutboundEnd::Abandoned;
             }
             Some(Frame::Data(data)) => {
-                let limit = writer.ready_data_limit().min(HANDOFF_CAPACITY);
+                let mut credit = credit;
                 let data = match &mut credit {
-                    Some(head) if data.len() < limit => {
-                        from_bridge.join_ready_data(data, head, limit)
+                    Some(head) if data.len() < ready_data_limit => {
+                        from_bridge.join_ready_data(data, head, ready_data_limit)
                     }
                     _ => data,
                 };
+                let credit = credit.filter(|_| writer.hold_handoff_credit());
+                if from_bridge.take_ready_fin() {
+                    // With its FIN queued the direction is complete, and a
+                    // RESET from here on follows it in order. No more DATA
+                    // can come, so its credit holds nothing back, and a FIN
+                    // must never wait for it.
+                    drop(credit);
+                    if writer.last(data).await.is_err() {
+                        return OutboundEnd::CarrierClosed;
+                    }
+                    fin_sent = true;
+                    continue;
+                }
                 let write = signal.until_reset(writer.data(data)).await;
                 drop(credit);
                 match write {

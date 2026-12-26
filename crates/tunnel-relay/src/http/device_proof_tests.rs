@@ -667,7 +667,7 @@ async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) ->
     });
     Relay {
         address,
-        mtls_admission: state.admission,
+        mtls_admission: state.admission.clone(),
         handle,
         catalog,
         authority,

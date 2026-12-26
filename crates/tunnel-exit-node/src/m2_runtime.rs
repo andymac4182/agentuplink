@@ -2341,6 +2341,13 @@ fn parse_echo_records(
 }
 
 impl M2Stream {
+    /// The whole request is here, and it was at most [`SMALL_REQUEST`].
+    fn whole_small_request(&self) -> bool {
+        let request = self.sequence.direction(Direction::RelayToConnector);
+        request.receive_terminal_sequence() == Some(request.recv_contiguous())
+            && request.received_bytes() <= SMALL_REQUEST
+    }
+
     fn can_refresh_authorization(&self) -> bool {
         matches!(
             self.operation.as_str(),
@@ -2561,6 +2568,14 @@ struct M2Actor {
     /// by the noncritical control writer. Kept sorted for deterministic
     /// bounded batches and retried on the ordinary deadline tick.
     pending_http_reclaims: BTreeSet<u64>,
+    /// Streams whose waiting reader may have something to read. Emptied at
+    /// the end of every turn; see `serve_due_readers`.
+    due_readers: Vec<u64>,
+    /// Ended streams that owe their carrier nothing any more; see
+    /// `refresh_forget_proofs_of`.
+    due_proofs: Vec<u64>,
+    /// A frame of this turn changed the status; see `publish_frame_status`.
+    status_due: bool,
     /// When this session first refused an OPEN because its retention (the
     /// OPEN journal, or the retained stream table full of terminal streams)
     /// was exhausted, reset by the next reclamation (task row M7-C95).
@@ -2610,6 +2625,18 @@ struct PendingCriticalControl {
     deadline: DualDeadline,
     bytes: usize,
 }
+
+/// How many more queued messages one turn of the session's loop handles, and
+/// for how long after its begin it starts another. Control (a revocation is
+/// one) and the deadlines wait for the message in hand, as they always did,
+/// and for no more than this time besides. A stop is looked for before each
+/// message.
+const READY_BATCH: usize = 16;
+const READY_TIME: Duration = Duration::from_micros(250);
+/// The largest request, head and body, whose last ACK may wait for the answer.
+/// The relay keeps the bytes until then: 256 calls are 512 KiB of its 64 MiB
+/// at the largest window, 64 are 128 KiB of its 4 MiB at the smallest.
+const SMALL_REQUEST: u64 = 2 * 1024;
 
 mod admission;
 mod authorization_refresh;
@@ -2864,6 +2891,9 @@ async fn run_m2_session(
         pending_retire: None,
         pending_forgets: BTreeMap::new(),
         pending_http_reclaims: BTreeSet::new(),
+        due_readers: Vec::new(),
+        due_proofs: Vec::new(),
+        status_due: false,
         open_retention_exhausted_since: None,
         open_retention_paused_at: None,
         #[cfg(test)]
@@ -3008,13 +3038,21 @@ async fn run_m2_session(
                 }
             }
             Some(request) = http_requests_rx.recv() => {
+                let turn = Instant::now();
                 if let Err(error) = actor.handle_http_request(request).await {
+                    break Err(error);
+                }
+                if let Err(error) = actor.drain_ready(turn, &mut http_requests_rx, &mut events_rx).await {
                     break Err(error);
                 }
             }
             event = events_rx.recv() => {
                 let Some(event) = event else { break Err(ClientError::Transport { scope: "data actor", detail: "event channel closed".to_owned() }); };
+                let turn = Instant::now();
                 if let Err(error) = actor.handle_event(event).await {
+                    break Err(error);
+                }
+                if let Err(error) = actor.drain_ready(turn, &mut http_requests_rx, &mut events_rx).await {
                     break Err(error);
                 }
             }
@@ -3022,13 +3060,11 @@ async fn run_m2_session(
             // retries the queue below and cancels this capacity reservation.
             () = writer_wait.changed(&actor.active, &actor.data_budget), if writer_wait != WriterWait::Idle => {}
         }
-        if let Err(error) = actor.progress_http_openings().await {
+        if let Err(error) = actor.finish_step().await {
             break Err(error);
         }
-        if actor.openings.retire_failed {
-            break Err(ClientError::Protocol(
-                "HTTP opening escrow could not be reset during admission freeze".to_owned(),
-            ));
+        if let Err(error) = actor.serve_due_readers().await {
+            break Err(error);
         }
         writer_wait =
             if actor.pending_outputs.is_empty() && actor.active.pending_controls.is_empty() {
@@ -3039,6 +3075,7 @@ async fn run_m2_session(
                     Err(error) => break Err(error),
                 }
             };
+        actor.publish_due_status();
         #[cfg(test)]
         tests::c240_actor_loop::observe(&actor, None);
     };
@@ -3753,23 +3790,34 @@ impl M2Actor {
     /// Ordinary HTTP counters are sampled on the maintenance tick by
     /// flush_maintenance_outputs, even if no new frames arrive. Keep control,
     /// terminals, and the entire handover immediately visible.
-    fn publish_frame_status(&self, id: u64, kind: FrameKind) {
+    ///
+    /// Outside a handover the frames of one turn share the snapshot at its
+    /// end: a small call has several, and nobody can act on the ones between.
+    fn publish_frame_status(&mut self, id: u64, kind: FrameKind) {
+        if self.rotation.phase() != RotationPhase::Active || self.recovery.is_some() {
+            self.publish_status();
+            return;
+        }
         if matches!(
             kind,
             FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate
-        ) && self.rotation.phase() == RotationPhase::Active
-            && self.recovery.is_none()
-            && self.streams.get(&id).is_some_and(|s| {
-                s.operation == HTTP_FORWARD_OPERATION
-                    && s.is_http()
-                    && !s.terminal()
-                    && s.auth.is_current()
-                    && !s.input.reset()
-            })
-        {
+        ) && self.streams.get(&id).is_some_and(|s| {
+            s.operation == HTTP_FORWARD_OPERATION
+                && s.is_http()
+                && !s.terminal()
+                && s.auth.is_current()
+                && !s.input.reset()
+        }) {
             return;
         }
-        self.publish_status();
+        self.status_due = true;
+    }
+
+    /// Publish what the frames of this turn changed.
+    fn publish_due_status(&mut self) {
+        if std::mem::take(&mut self.status_due) {
+            self.publish_status();
+        }
     }
 
     fn connection_status(&self) -> ConnectionStatus {
@@ -5026,6 +5074,53 @@ impl M2Actor {
         };
         if let Some(reply) = reply {
             self.send_critical_control(reply, None)?;
+        }
+        Ok(())
+    }
+
+    /// What every handled message is followed by.
+    async fn finish_step(&mut self) -> Result<(), ClientError> {
+        self.progress_http_openings().await?;
+        if self.openings.retire_failed {
+            return Err(ClientError::Protocol(
+                "HTTP opening escrow could not be reset during admission freeze".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Handle what is queued already behind the message that began `turn`, up
+    /// to [`READY_BATCH`] more and within [`READY_TIME`], before the loop
+    /// looks at its other sources again. Looking costs more than most
+    /// messages do. Requests go first, as in the loop.
+    async fn drain_ready(
+        &mut self,
+        turn: Instant,
+        requests: &mut mpsc::Receiver<HttpActorRequest>,
+        events: &mut mpsc::Receiver<ActorEvent>,
+    ) -> Result<(), ClientError> {
+        for _ in 0..READY_BATCH {
+            if self.cancellation.is_cancelled() || turn.elapsed() >= READY_TIME {
+                break;
+            }
+            // `try_recv` never yields. Without this a full queue would keep the
+            // worker thread for many turns in a row, and every other task of
+            // that thread would wait. Nothing is taken yet, so nothing is lost.
+            tokio::task::consume_budget().await;
+            let request = requests.try_recv();
+            let event = match &request {
+                Ok(_) => None,
+                Err(_) => events.try_recv().ok(),
+            };
+            if request.is_err() && event.is_none() {
+                break;
+            }
+            self.finish_step().await?;
+            if let Ok(request) = request {
+                self.handle_http_request(request).await?;
+            } else if let Some(event) = event {
+                self.handle_event(event).await?;
+            }
         }
         Ok(())
     }
@@ -6832,6 +6927,8 @@ impl M2Actor {
                         }
                         if let Some(http) = stream.http.as_mut() {
                             http.note_confirmation(deadline.min(stream.auth.operation_deadline));
+                            // It can hold input from before the challenge.
+                            self.due_readers.push(stream_id);
                         }
                         (std::mem::take(&mut stream.pending), stream.pending_bytes)
                     }
@@ -7399,7 +7496,7 @@ impl M2Actor {
         // itself on barriers.  A reset barrier is re-queued when its proof
         // completes (`refresh_pending_forget_proofs`) or by the deadline tick
         // (task row M6-C159).
-        self.refresh_pending_forget_proofs()?;
+        self.refresh_forget_proofs_of(&[])?;
         self.queue_pending_forget_barriers(vec![stream_id])?;
         self.publish_status();
         Ok(())
@@ -7872,9 +7969,24 @@ impl M2Actor {
     /// 110 -- 126 of 128 journal entries held by FORGETs with no barrier
     /// queued (measured locally and on hosted Linux).
     fn refresh_pending_forget_proofs(&mut self) -> Result<(), ClientError> {
+        let stream_ids = self.pending_forgets.keys().copied().collect::<Vec<_>>();
+        self.refresh_forget_proofs_of(&stream_ids)
+    }
+
+    /// [`Self::refresh_pending_forget_proofs`] for the streams named, and for
+    /// those whose own deferred ACK or window has gone out since.
+    ///
+    /// A data frame changes the proof of its own stream alone. Looking at
+    /// every ended call for every frame cost more the busier an exit was. The
+    /// tick still looks at all of them, and it alone gives one up.
+    fn refresh_forget_proofs_of(&mut self, stream_ids: &[u64]) -> Result<(), ClientError> {
         let mut converged = Vec::new();
         let now = Instant::now();
-        for (&stream_id, pending) in &self.pending_forgets {
+        let due = std::mem::take(&mut self.due_proofs);
+        for stream_id in stream_ids.iter().chain(&due).copied() {
+            let Some(pending) = self.pending_forgets.get(&stream_id) else {
+                continue;
+            };
             let Some(deadline) = pending.proof.deadline() else {
                 continue;
             };
@@ -8082,7 +8194,8 @@ impl M2Actor {
         key: Option<&CarrierKey>,
     ) -> Result<(), ClientError> {
         self.retarget_pending_forgets_to_live_carriers();
-        self.refresh_pending_forget_proofs()?;
+        // The proofs of the streams found ready are checked in full below.
+        self.refresh_forget_proofs_of(&[])?;
         let phase = self.rotation.phase();
         let ready = self
             .pending_forgets
@@ -8687,7 +8800,24 @@ impl M2Actor {
                             .get(&stream_id)
                             .is_some_and(|peer| peer.last_emitted == received_cursor)
                 });
-            if (replay_fence || matches!(frame_kind, FrameKind::Fin | FrameKind::Reset))
+            // While the answer to an HTTP request is still to come, its first
+            // frame can carry that ACK as well: the owner's proof also waits
+            // for this connector's own terminal, and that frame acknowledges
+            // all that was received. An answer that takes longer than a tick
+            // leaves the ACK to the tick. Until then the relay keeps the
+            // request's bytes, so only a small request may wait.
+            let rides_with_the_answer = frame_kind == FrameKind::Fin
+                && self.rotation.phase() == RotationPhase::Active
+                && self.recovery.is_none()
+                && self.streams.get(&stream_id).is_some_and(|stream| {
+                    stream.operation == HTTP_FORWARD_OPERATION
+                        && !stream.output.fin()
+                        && !stream.output.reset()
+                        && stream.whole_small_request()
+                });
+            if (replay_fence
+                || matches!(frame_kind, FrameKind::Fin | FrameKind::Reset)
+                    && !rides_with_the_answer)
                 && !has_pending_output_for_stream(&self.pending_outputs, stream_id)
             {
                 self.flush_pending_carrier_controls_matching(&key, Some(stream_id))?;
@@ -8710,7 +8840,7 @@ impl M2Actor {
         // the next 100 ms deadline tick, which otherwise holds every such
         // FORGET's journal entry that long and caps one device near 128
         // entries per tick (task row M6-C159, measured on hosted Linux).
-        self.refresh_pending_forget_proofs()?;
+        self.refresh_forget_proofs_of(&[stream_id])?;
         self.publish_frame_status(stream_id, status_kind);
         Ok(())
     }
@@ -8788,10 +8918,12 @@ impl M2Actor {
                 "window update for unknown stream".to_owned(),
             ));
         };
-        let mut current = stream
-            .sequence
-            .direction(Direction::RelayToConnector)
-            .receive_credit();
+        let incoming = stream.sequence.direction(Direction::RelayToConnector);
+        if incoming.receive_terminal_sequence() == Some(incoming.recv_contiguous()) {
+            // Everything has arrived. The relay has no use for more credit.
+            return Ok(());
+        }
+        let mut current = incoming.receive_credit();
         // A replacement can still owe the previous limit. Add each fresh
         // release once to the largest outstanding limit, never to a stale
         // copy of the last advertised credit (M6-C561).
@@ -9067,6 +9199,9 @@ impl M2Actor {
                     .is_some_and(|control| control.is_empty())
             {
                 carrier.pending_controls.remove(&stream_id);
+                if self.pending_forgets.contains_key(&stream_id) {
+                    self.due_proofs.push(stream_id);
+                }
             }
         }
         Ok(())
@@ -9364,7 +9499,7 @@ impl M2Actor {
             && self
                 .streams
                 .get(&stream_id)
-                .is_some_and(M2Stream::is_streaming)
+                .is_some_and(|stream| stream.is_streaming())
         {
             return Err(ClientError::Protocol(
                 "echo record output exceeded bound".to_owned(),
@@ -9535,6 +9670,38 @@ impl M2Actor {
         Ok(())
     }
 
+    /// Every frame acknowledges what was received before it, so for a small
+    /// request that is whole an ACK that waited on the same carrier has
+    /// nothing left to say. During a request it has: a relay that holds a
+    /// chunk back for room sends it on an ACK frame, not on the ACK in DATA.
+    fn settle_carried_ack(&mut self, stream_id: u64, ack: u64) {
+        if !self
+            .streams
+            .get(&stream_id)
+            .is_some_and(|stream| stream.whole_small_request())
+        {
+            return;
+        }
+        let std::collections::btree_map::Entry::Occupied(mut control) =
+            self.active.pending_controls.entry(stream_id)
+        else {
+            return;
+        };
+        if control
+            .get()
+            .acknowledged
+            .is_some_and(|waiting| waiting <= ack)
+        {
+            control.get_mut().acknowledged = None;
+        }
+        if control.get().is_empty() {
+            control.remove();
+            if self.pending_forgets.contains_key(&stream_id) {
+                self.due_proofs.push(stream_id);
+            }
+        }
+    }
+
     fn emit_output_now(&mut self, output: &mut PendingOutput) -> Result<(), ClientError> {
         let critical = matches!(
             output.kind,
@@ -9679,6 +9846,7 @@ impl M2Actor {
             bytes_len: encoded_len,
             budget,
         }));
+        self.settle_carried_ack(output.stream_id, ack);
         self.publish_frame_status(output.stream_id, output.kind);
         Ok(())
     }
@@ -11417,7 +11585,7 @@ impl M2Actor {
             && self
                 .streams
                 .get(&stream_id)
-                .is_some_and(M2Stream::awaiting_initial_http_grant);
+                .is_some_and(|stream| stream.awaiting_initial_http_grant());
         // A stream may be invalidated while its bounded first-flight frames
         // still await the actor's escrow-drain turn.  The terminal RESET
         // below is the visible refusal; clear private escrow without emitting
@@ -12500,6 +12668,9 @@ mod tests {
             pending_retire: None,
             pending_forgets: BTreeMap::new(),
             pending_http_reclaims: BTreeSet::new(),
+            due_readers: Vec::new(),
+            due_proofs: Vec::new(),
+            status_due: false,
             open_retention_exhausted_since: None,
             open_retention_paused_at: None,
             #[cfg(test)]
@@ -14962,7 +15133,8 @@ mod tests {
                 frames.push(Frame::decode(&frame.bytes).expect("deferred frame should decode"));
             }
         }
-        assert_eq!(frames.len(), 5);
+        // No ACK of its own: the first retained DATA acknowledges all three.
+        assert_eq!(frames.len(), 4);
         assert_eq!(frames[0].kind, FrameKind::Data);
         assert_eq!(frames[1].kind, FrameKind::Data);
         assert_eq!(frames[2].kind, FrameKind::Fin);
@@ -14971,11 +15143,10 @@ mod tests {
         assert_eq!(frames[2].sequence, 3);
         assert_eq!(frames[0].payload, first);
         assert_eq!(frames[1].payload, second);
-        assert_eq!(frames[3].kind, FrameKind::Ack);
-        assert_eq!(frames[3].ack, 3);
-        assert_eq!(frames[4].kind, FrameKind::WindowUpdate);
+        assert!(frames[..3].iter().all(|frame| frame.ack == 3));
+        assert_eq!(frames[3].kind, FrameKind::WindowUpdate);
         assert_eq!(
-            frames[4].window,
+            frames[3].window,
             1_024 + first.len() as u64 + second.len() as u64
         );
     }
@@ -24692,6 +24863,7 @@ mod tests {
                             .handle_http_request(HttpActorRequest::Write {
                                 stream_id: 1,
                                 data: vec![3; len],
+                                fin: false,
                                 reply: write,
                             })
                             .await

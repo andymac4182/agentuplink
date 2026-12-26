@@ -458,7 +458,7 @@ async fn a_no_store_body_of_unknown_length_starts_plain() {
             let mut expected = None;
             for piece in chunks
                 .iter()
-                .flat_map(|chunk| chunk.chunks(MAX_BODY_PAYLOAD_LEN))
+                .flat_map(|chunk| chunk.chunks(crate::pump::BODY_CHUNK_LEN))
             {
                 let begin = at.max(START);
                 at += piece.len();
@@ -469,7 +469,7 @@ async fn a_no_store_body_of_unknown_length_starts_plain() {
             assert_eq!(first, expected, "{total} bytes in frames of {size}");
             let plain: usize = chunks
                 .iter()
-                .flat_map(|chunk| chunk.chunks(MAX_BODY_PAYLOAD_LEN))
+                .flat_map(|chunk| chunk.chunks(crate::pump::BODY_CHUNK_LEN))
                 .map(|piece| piece.len() + RECORD_HEADER_LEN)
                 .sum();
             let sent: usize = writes.iter().map(Bytes::len).sum();
