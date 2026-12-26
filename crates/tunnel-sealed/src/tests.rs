@@ -33,6 +33,7 @@ use crate::{
 
 mod crowd;
 mod review;
+mod share;
 mod smaller;
 mod storm;
 

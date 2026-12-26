@@ -151,6 +151,7 @@ gets a place all the same: it shows the relay [a ticket](sealed-crowds.md).
 | The other side of a WebSocket after one side ended | 5 seconds |
 | A plain request without an answer | None of its own. It ends when the app gives up on it or its connection ends, and an app that is gone without a word is noticed within 2 minutes |
 | Requests at once on one connection | 256 |
+| Connections to the service that one app may have open, over all of its own, and all apps together | 48 and 96. A request beyond that waits for one, and gets 503 after 10 seconds. An open WebSocket is one of them, and one that no request uses is closed after 4 seconds |
 | Bytes in flight for one request, for one connection | 8 MiB, 16 MiB |
 
 ### Not there
