@@ -11,9 +11,10 @@
 import { request as httpRequest } from 'node:http';
 
 import {
-  type CreateRequest, type DriverDescription, DriverError, MAX_OUTPUT_BYTES, type Machine, type MachineDriver,
-  type MachinePage, type MachineState, type Ran, type Size, checkCreate,
+  type CreateRequest, type DriverDescription, DriverError, type Image, MAX_OUTPUT_BYTES, type Machine,
+  type MachineDriver, type MachinePage, type MachineState, type Ran, agreed, checkCreate,
 } from '../driver.ts';
+import { type Size, SizeForm, type SizeValues, type Sizing } from '../size.ts';
 
 const API = '/v1.44';
 const OWNER = 'dev.agentuplink.owner';
@@ -108,6 +109,14 @@ function stateOf(status: string): MachineState {
   }
 }
 
+interface Info {
+  Architecture: string;
+  NCPU: number;
+  MemTotal: number;
+  Driver: string;
+  DriverStatus?: [string, string][] | null;
+}
+
 function messageOf(body: string): string {
   try {
     const { message } = JSON.parse(body) as { message?: unknown };
@@ -159,33 +168,52 @@ export class DockerDriver implements MachineDriver {
       idleStop: 'none',
       outboundUdp: 'yes',
       machineIdentity: false,
+      runsAsOthers: true,
       limits: {},
-      price: { currency: 'USD', perHour: () => 0, checkedOn: '2026-12-26' },
+      pricesCheckedOn: '2026-12-26',
     };
+  }
+
+  async sizing(image: Image, asked: SizeValues): Promise<Sizing> {
+    if (image.kind !== 'oci') {
+      throw new DriverError('unsupported', 'Docker runs only images of its own kind');
+    }
+    const reply = await this.#call('GET', '/info');
+    if (reply.status !== 200) {
+      throw this.#failure(reply);
+    }
+    const { Architecture, NCPU, MemTotal, Driver, DriverStatus } = JSON.parse(reply.body) as Info;
+    // Some of the other ways to store files take a size and then do not hold to it.
+    const isDiskHeld = ['btrfs', 'zfs', 'devicemapper'].includes(Driver)
+      || (Driver === 'overlay2' && (DriverStatus ?? []).some(([name, value]) => name === 'Backing Filesystem' && value === 'xfs'));
+    const form = new SizeForm(asked);
+    const cpus = form.number('cpus', { min: 1, max: NCPU, usual: 4 });
+    const memoryGb = form.number('memoryGb', { min: 1, max: MemTotal / 1024 ** 3, unit: 'GB', usual: 8 });
+    const diskGb = isDiskHeld ? form.number('diskGb', { min: 5, max: 1024, unit: 'GB', optional: true }) : null;
+    return form.done({ cpus, memoryGb, diskGb, arch: /^(?:aarch64|arm64)/u.test(Architecture) ? 'arm64' : 'x64' }, 0);
   }
 
   async create(request: CreateRequest): Promise<Machine> {
     checkCreate(request);
-    if (request.image.kind !== 'oci') {
-      throw new DriverError('unsupported', 'Docker takes only oci images');
-    }
+    const size = agreed(await this.sizing(request.image, request.size));
     const command = await this.#commandOf(request.image.ref);
-    const memory = Math.round(request.size.memoryGb * 1024 ** 3);
+    const memory = Math.round(size.memoryGb * 1024 ** 3);
     const made = await this.#call('POST', `/containers/create?name=${NAME}${request.operationId}`, {
       Image: request.image.ref,
       Entrypoint: ['/bin/sh', '-c', GUARD, 'machine'],
       Cmd: command,
       Env: [`AGENTUPLINK_BOOT=${request.boot}`],
       Labels: {
-        [OWNER]: request.owner, [OPERATION]: request.operationId, [SIZE]: JSON.stringify(request.size),
+        [OWNER]: request.owner, [OPERATION]: request.operationId, [SIZE]: JSON.stringify(size),
       },
       HostConfig: {
         Init: true,
-        NanoCpus: Math.round(request.size.cpus * 1e9),
+        NanoCpus: Math.round(size.cpus * 1e9),
         Memory: memory,
         MemorySwap: memory,
         PidsLimit: 4096,
         SecurityOpt: ['no-new-privileges:true'],
+        ...(size.diskGb === null ? {} : { StorageOpt: { size: `${size.diskGb}G` } }),
         ...(this.#network === undefined ? {} : { NetworkMode: this.#network }),
       },
     });
@@ -273,10 +301,12 @@ export class DockerDriver implements MachineDriver {
     return { ...this.#machine(found), endsAt: until };
   }
 
-  async run(id: string, command: readonly string[], seconds: number): Promise<Ran> {
+  async run(id: string, command: readonly string[], seconds: number, as?: string): Promise<Ran> {
     const found = await this.#inspect(id);
     const made = await this.#call('POST', `/containers/${found.Id}/exec`, {
       AttachStdout: true, Cmd: ['timeout', '-s', 'KILL', String(seconds), ...command],
+      // Every program that Docker starts has the container's environment.
+      ...(as === undefined ? {} : { User: as, Env: ['AGENTUPLINK_BOOT='] }),
     });
     if (made.status !== 201) {
       throw this.#failure(made);

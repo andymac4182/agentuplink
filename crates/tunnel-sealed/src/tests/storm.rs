@@ -421,7 +421,10 @@ async fn a_relay_at_its_worst_changes_nothing_unseen() {
         .map(|_| {
             let key = Arc::new(AppKey::generate().unwrap());
             let secret = store.invite(HOUR).unwrap().unwrap().secret();
-            store.redeem(&secret, key.id(), "storm").unwrap().unwrap();
+            store
+                .redeem(&secret, key.id(), &key.pass_key(), "storm")
+                .unwrap()
+                .unwrap();
             key
         })
         .collect();

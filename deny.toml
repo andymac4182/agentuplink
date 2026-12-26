@@ -171,9 +171,9 @@ skip-tree = []
 
 [sources]
 # Provenance. Anything from an unknown registry or an unvetted git remote is
-# an error. The three patched crates (h3, h3-quinn, quinn-proto) are path
-# dependencies under vendor/ rather than git dependencies, so they are local
-# sources and are covered by the vendored-provenance check in
+# an error. The four patched crates (h3, h3-quinn, quinn-proto, tungstenite) are
+# path dependencies under vendor/ rather than git dependencies, so they are
+# local sources and are covered by the vendored-provenance check in
 # scripts/m6-release-checks.py instead of by this section.
 unknown-registry = "deny"
 unknown-git = "deny"

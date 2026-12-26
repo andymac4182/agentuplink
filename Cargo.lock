@@ -4318,6 +4318,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -4429,6 +4430,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -4874,6 +4876,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tunnel-identity",
+ "tunnel-masque",
  "tunnel-rush",
  "tunnel-tcp-start",
 ]

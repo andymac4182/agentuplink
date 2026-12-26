@@ -2,18 +2,21 @@
 //! owner start the *same* catalog challenge as soon as it allocates an OPEN.
 //! Nothing here is a grant. There is no reservation cache across sessions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use tunnel_protocol::{AuthorizationChallenge, Open, Opened, http_open};
+use tunnel_protocol::{AuthorizationChallenge, HttpOpenOffer, Open, Opened, http_open};
 
-use super::{DeviceSession, M2Stream, RelayActor, wire};
+use super::{DeviceSession, M2Stream, RelayActor, SessionKey};
 
-/// Only the local proxy ingress has a validated HTTP head at admission.
-/// An HTTP/3 admission arrives before its head, so it cannot make that claim.
+/// The local proxy ingress has a validated HTTP head at admission. A
+/// forwarded admission arrives before its head, so its opening is what the
+/// ingress relay said the head will be. Neither is trusted to be true: the
+/// exit checks the actual method and body against the OPEN before it runs
+/// anything.
 pub(crate) enum HttpRoute {
     Local(HttpOpening),
-    Forwarded(String),
+    Forwarded(String, HttpOpening),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +28,32 @@ pub(crate) enum HttpOpening {
 }
 
 impl HttpOpening {
+    /// What an ingress relay tells the owner about a forwarded request, or
+    /// `None` when there is nothing the owner could use.
+    pub(crate) fn peer_value(self) -> Option<String> {
+        match self {
+            Self::BodylessRead => Some("read".to_owned()),
+            Self::FixedPost(len) => Some(format!("post={len}")),
+            Self::Ordinary | Self::Proxy => None,
+        }
+    }
+
+    /// The opposite of [`Self::peer_value`]. Anything else is an ordinary
+    /// opening, which is always correct and only slower.
+    pub(crate) fn from_peer_value(value: &str) -> Self {
+        if value == "read" {
+            return Self::BodylessRead;
+        }
+        let Some(len) = value.strip_prefix("post=") else {
+            return Self::Ordinary;
+        };
+        match len.parse::<u64>() {
+            // One spelling for each length, so no sign and no leading zero.
+            Ok(parsed @ 1..) if parsed.to_string() == len => Self::FixedPost(parsed),
+            _ => Self::Ordinary,
+        }
+    }
+
     /// Only the busy profile has enough guaranteed credit to allow an
     /// entire bounded POST. Leave every other write on ordinary admission.
     fn set_hint(
@@ -66,8 +95,21 @@ impl HttpOpening {
 /// time in both queues. It can always reject an expired reservation.
 const USE_WITHIN: Duration = Duration::from_millis(500);
 
+/// The same for an offer that the exit sent on its own, one a second, when
+/// this exit's last trip was short. The trip, this wait and the catalog read
+/// together stay inside the two seconds that the exit allows.
+const USE_RENEWED_WITHIN: Duration = Duration::from_millis(1_200);
+const SHORT_TRIP: Duration = Duration::from_millis(400);
+
+/// The offers of one session, and whether its exit goes on making them.
 #[derive(Default)]
-pub(super) enum Reservations {
+pub(super) struct Reservations {
+    offers: Offers,
+    renewal: Renewal,
+}
+
+#[derive(Default)]
+enum Offers {
     #[default]
     Disabled,
     Waiting {
@@ -79,7 +121,22 @@ pub(super) enum Reservations {
         generation: u64,
         anchor: String,
         received: Instant,
+        usable: Duration,
         profile: http_open::Profile,
+    },
+}
+
+/// `http-open-renew-v1` for one session.
+#[derive(Default)]
+enum Renewal {
+    #[default]
+    Disabled,
+    Enabled {
+        last_call: Option<Instant>,
+        /// An OPEN whose answer is awaited to measure the trip.
+        probe: Option<(u64, Instant)>,
+        /// The last measured trip to the exit and back.
+        trip: Option<Duration>,
     },
 }
 
@@ -93,24 +150,43 @@ impl Reservations {
         enabled: bool,
         profile: impl Into<http_open::Profile>,
     ) -> Self {
-        if enabled {
-            Self::Waiting {
+        let offers = if enabled {
+            Offers::Waiting {
                 first: 1,
                 profile: profile.into(),
             }
         } else {
-            Self::Disabled
+            Offers::Disabled
+        };
+        Self {
+            offers,
+            renewal: Renewal::Disabled,
         }
     }
 
+    pub(super) fn with_renewal(mut self, selected: bool) -> Self {
+        if selected && self.enabled() {
+            self.renewal = Renewal::Enabled {
+                last_call: None,
+                probe: None,
+                trip: None,
+            };
+        }
+        self
+    }
+
     pub(super) const fn enabled(&self) -> bool {
-        !matches!(self, Self::Disabled)
+        !matches!(self.offers, Offers::Disabled)
+    }
+
+    pub(super) const fn renews(&self) -> bool {
+        matches!(self.renewal, Renewal::Enabled { .. })
     }
 
     const fn profile(&self) -> http_open::Profile {
-        match self {
-            Self::Disabled => http_open::Profile::Standard,
-            Self::Waiting { profile, .. } | Self::Offered { profile, .. } => *profile,
+        match &self.offers {
+            Offers::Disabled => http_open::Profile::Standard,
+            Offers::Waiting { profile, .. } | Offers::Offered { profile, .. } => *profile,
         }
     }
 
@@ -121,47 +197,156 @@ impl Reservations {
     /// This barrier also covers an aborted handover on the same generation.
     /// A late reply for a stream declared before the barrier cannot re-arm it.
     pub(super) fn retire(&mut self, first: u64) {
-        if !matches!(self, Self::Disabled) {
+        if self.enabled() {
             let profile = self.profile();
-            *self = Self::Waiting { first, profile };
+            self.offers = Offers::Waiting { first, profile };
         }
     }
 
     /// Called only for the first matching OPENED of a pending HTTP stream.
     pub(super) fn observe(&mut self, reply: &Opened, generation: u64, received: Instant) {
-        let profile = self.profile();
-        let newer = match self {
-            Self::Disabled => false,
-            Self::Waiting { first, .. } => reply.stream_id >= *first,
-            Self::Offered { stream_id, .. } => reply.stream_id > *stream_id,
+        if let Renewal::Enabled { probe, trip, .. } = &mut self.renewal
+            && let Some((_, sent)) = probe.take_if(|(stream_id, _)| *stream_id == reply.stream_id)
+        {
+            *trip = received.checked_duration_since(sent);
+        }
+        let newer = match &self.offers {
+            Offers::Disabled => false,
+            Offers::Waiting { first, .. } => reply.stream_id >= *first,
+            Offers::Offered { stream_id, .. } => reply.stream_id > *stream_id,
         };
         if newer && reply.http_open_generation == Some(generation) {
-            *self = Self::Offered {
+            self.offers = Offers::Offered {
                 stream_id: reply.stream_id,
                 generation,
                 anchor: reply.message_id.clone(),
                 received,
-                profile,
+                usable: USE_WITHIN,
+                profile: self.profile(),
             };
         }
     }
 
-    fn offer(&self, id: u64, current: u64, now: Instant) -> Option<(&str, Instant)> {
-        let Self::Offered {
+    /// An offer that the exit sent on its own. The control socket keeps their
+    /// order and carries each once, so any that passes the barrier is newer.
+    fn observe_renewed(&mut self, offer: &HttpOpenOffer, generation: u64, received: Instant) {
+        let Renewal::Enabled { trip, .. } = self.renewal else {
+            return;
+        };
+        let newer = match &self.offers {
+            Offers::Disabled => false,
+            Offers::Waiting { first, .. } => offer.stream_id >= *first,
+            Offers::Offered { stream_id, .. } => offer.stream_id >= *stream_id,
+        };
+        if newer && offer.generation == generation {
+            self.offers = Offers::Offered {
+                stream_id: offer.stream_id,
+                generation,
+                anchor: offer.message_id.clone(),
+                received,
+                usable: if trip.is_some_and(|trip| trip <= SHORT_TRIP) {
+                    USE_RENEWED_WITHIN
+                } else {
+                    USE_WITHIN
+                },
+                profile: self.profile(),
+            };
+        }
+    }
+
+    /// Note a call that can use an offer. True when the exit had another one
+    /// within the time that it would go on for: a caller who comes back. One
+    /// call to each of many exits then costs none of them a message.
+    fn called(&mut self, stream_id: u64, now: Instant) -> bool {
+        let Renewal::Enabled {
+            last_call, probe, ..
+        } = &mut self.renewal
+        else {
+            return false;
+        };
+        if probe
+            .is_none_or(|(_, sent)| now.saturating_duration_since(sent) > http_open::MAX_LIFETIME)
+        {
+            *probe = Some((stream_id, now));
+        }
+        last_call
+            .replace(now)
+            .is_some_and(|last| now.saturating_duration_since(last) < http_open::RENEW_FOR)
+    }
+
+    pub(super) fn offer(&self, id: u64, current: u64, now: Instant) -> Option<(&str, Instant)> {
+        let Offers::Offered {
             stream_id,
             generation,
             anchor,
             received,
+            usable,
             ..
-        } = self
+        } = &self.offers
         else {
             return None;
         };
         (*generation == current
             && id > *stream_id
             && id - *stream_id <= http_open::SLOTS
-            && now.checked_duration_since(*received)? < USE_WITHIN)
+            && now.checked_duration_since(*received)? < *usable)
             .then_some((anchor, *received))
+    }
+}
+
+/// Exits that this relay follows at once, so at most this many of their
+/// offers a second reach it, however many exits are connected.
+pub(super) const MAX_WARM_EXITS: usize = 1_024;
+
+/// The exits asked to go on making offers, each until a moment after its last
+/// such call. A full table asks no other exit, which is only slower for it.
+#[derive(Debug)]
+pub(super) struct WarmExits<K> {
+    until: BTreeMap<K, Instant>,
+    /// No entry ends before this, so a full table is not searched in vain.
+    first_end: Option<Instant>,
+}
+
+impl<K> Default for WarmExits<K> {
+    fn default() -> Self {
+        Self {
+            until: BTreeMap::new(),
+            first_end: None,
+        }
+    }
+}
+
+impl<K: Clone + Ord> WarmExits<K> {
+    /// Whether there is room to ask this exit, which then holds a place.
+    pub(super) fn ask(&mut self, key: &K, now: Instant) -> bool {
+        // The exit's last offer can still be on its way when it stops.
+        let end = now + http_open::RENEW_FOR + http_open::MAX_LIFETIME;
+        if let Some(until) = self.until.get_mut(key) {
+            *until = end;
+            return true;
+        }
+        if self.until.len() >= MAX_WARM_EXITS {
+            if self.first_end.is_some_and(|first| now < first) {
+                return false;
+            }
+            self.until.retain(|_, until| *until > now);
+            self.first_end = self.until.values().min().copied();
+            if self.until.len() >= MAX_WARM_EXITS {
+                return false;
+            }
+        }
+        self.first_end = Some(self.first_end.map_or(end, |first| first.min(end)));
+        self.until.insert(key.clone(), end);
+        true
+    }
+
+    /// Whether an offer from this exit was asked for.
+    pub(super) fn holds(&self, key: &K, now: Instant) -> bool {
+        self.until.get(key).is_some_and(|until| *until > now)
+    }
+
+    pub(super) fn forget(&mut self, key: &K) {
+        self.until.remove(key);
     }
 }
 
@@ -247,11 +432,12 @@ impl DeviceSession {
     /// That allocation consumes the slot. Never switch to a new stream on a
     /// delivery error, and never treat the offer as an admission acknowledgement.
     pub(super) fn reserve_http_open(
-        &self,
+        &mut self,
         open: &mut Open,
         opening: HttpOpening,
         digest: &str,
         revision: u64,
+        warm: &mut WarmExits<SessionKey>,
     ) -> Option<(AuthorizationChallenge, Instant, http_open::InitialRequest)> {
         if !self.http_openings.enabled() {
             return None;
@@ -259,12 +445,18 @@ impl DeviceSession {
         // The ordinary first OPEN also needs this hint so its OPENED can
         // offer slots. Other routes and unbounded uploads get no hint.
         let shape = opening.set_hint(open, self.http_openings.profile())?;
-        let (anchor, received) =
-            self.http_openings
-                .offer(open.stream_id, self.generation, Instant::now())?;
+        let now = Instant::now();
+        // Before the nonce below, which hashes all the metadata.
+        if self.http_openings.called(open.stream_id, now) && warm.ask(&self.key, now) {
+            open.metadata
+                .insert(http_open::RENEW_KEY.into(), http_open::RENEW.into());
+        }
+        let (anchor, received) = self
+            .http_openings
+            .offer(open.stream_id, self.generation, now)?;
         open.metadata
             .insert(http_open::RESERVATION.into(), anchor.into());
-        let nonce = http_open::nonce(open, &wire::owner_id(&self.owner), self.generation);
+        let nonce = http_open::nonce(open, self.owner_id(), self.generation);
         Some((
             AuthorizationChallenge::new(
                 anchor,
@@ -299,6 +491,32 @@ impl DeviceSession {
             self.http_openings
                 .observe(reply, self.generation, Instant::now());
         }
+    }
+}
+
+/// What an `HTTP_OPEN_OFFER` was, for the actor to act on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RenewedOffer {
+    /// Kept, or late in a way that an honest exit can be.
+    Taken,
+    Unexpected,
+}
+
+impl DeviceSession {
+    pub(super) fn take_renewed_offer(
+        &mut self,
+        offer: &HttpOpenOffer,
+        asked: bool,
+        now: Instant,
+    ) -> RenewedOffer {
+        if !self.http_openings.renews() || offer.stream_id >= self.next_stream_id {
+            return RenewedOffer::Unexpected;
+        }
+        if asked && !RelayActor::rotation_frozen(self) {
+            self.http_openings
+                .observe_renewed(offer, self.generation, now);
+        }
+        RenewedOffer::Taken
     }
 }
 
@@ -433,6 +651,108 @@ mod tests {
         ack.stream_id = 14;
         offers.observe(&ack, 1, start);
         assert!(offers.offer(15, 1, start).is_some());
+    }
+
+    fn renewed(anchor: &str, generation: u64, stream_id: u64) -> HttpOpenOffer {
+        HttpOpenOffer {
+            message_id: anchor.to_owned(),
+            session_id: "session".to_owned(),
+            epoch: 1,
+            generation,
+            stream_id,
+        }
+    }
+
+    #[test]
+    fn a_renewed_offer_is_used_only_while_the_exit_still_accepts_it() {
+        for (trip, usable) in [
+            (Duration::from_millis(80), USE_RENEWED_WITHIN),
+            (SHORT_TRIP, USE_RENEWED_WITHIN),
+            (SHORT_TRIP + Duration::from_millis(1), USE_WITHIN),
+        ] {
+            // The trip, the wait and a catalog read fit in the exit's clock.
+            assert!(trip + usable + Duration::from_millis(300) < http_open::MAX_LIFETIME);
+            let start = Instant::now();
+            let mut offers = Reservations::negotiated(true).with_renewal(true);
+            assert!(!offers.called(9, start), "nobody came back yet");
+            let mut ack = Opened::new("opened", "open", "session", 1, 9, "op", 32, 32);
+            ack.http_open_generation = Some(1);
+            offers.observe(&ack, 1, start + trip);
+            let arrived = start + trip + Duration::from_secs(1);
+            offers.observe_renewed(&renewed("renewed", 1, 9), 1, arrived);
+            let last = arrived + usable - Duration::from_millis(1);
+            assert_eq!(offers.offer(10, 1, last), Some(("renewed", arrived)));
+            assert!(offers.offer(10, 1, arrived + usable).is_none());
+            assert!(offers.offer(9, 1, last).is_none(), "a used ID stays used");
+            assert!(offers.offer(10, 2, last).is_none());
+        }
+        // With no measured trip the old limit holds.
+        let start = Instant::now();
+        let mut offers = Reservations::negotiated(true).with_renewal(true);
+        offers.observe_renewed(&renewed("renewed", 1, 9), 1, start);
+        assert!(offers.offer(10, 1, start).is_some());
+        assert!(offers.offer(10, 1, start + USE_WITHIN).is_none());
+    }
+
+    #[test]
+    fn a_renewed_offer_from_before_a_handover_or_of_an_old_generation_is_dropped() {
+        let start = Instant::now();
+        let mut offers = Reservations::negotiated(true).with_renewal(true);
+        offers.retire(14);
+        offers.observe_renewed(&renewed("late", 1, 13), 1, start);
+        assert!(offers.offer(14, 1, start).is_none());
+        offers.observe_renewed(&renewed("old", 1, 14), 2, start);
+        assert!(offers.offer(15, 1, start).is_none());
+        assert!(offers.offer(15, 2, start).is_none());
+        offers.observe_renewed(&renewed("new", 2, 14), 2, start);
+        assert!(offers.offer(15, 2, start).is_some());
+        // The switch survives the handover, with the measured trip.
+        assert!(offers.renews());
+        // Without the feature no such offer counts.
+        let mut plain = Reservations::negotiated(true);
+        plain.observe_renewed(&renewed("new", 1, 14), 1, start);
+        assert!(plain.offer(15, 1, start).is_none());
+        assert!(!Reservations::negotiated(false).with_renewal(true).renews());
+    }
+
+    #[test]
+    fn only_a_caller_who_comes_back_has_the_exit_go_on() {
+        let start = Instant::now();
+        let mut offers = Reservations::negotiated(true).with_renewal(true);
+        assert!(!offers.called(1, start));
+        let soon = start + http_open::RENEW_FOR - Duration::from_millis(1);
+        assert!(offers.called(2, soon));
+        assert!(!offers.called(3, soon + http_open::RENEW_FOR));
+        assert!(!Reservations::negotiated(true).called(1, start));
+    }
+
+    #[test]
+    fn the_relay_follows_a_bounded_number_of_exits() {
+        let start = Instant::now();
+        let mut warm = WarmExits::default();
+        let exits = 20_000_usize;
+        for exit in 0..exits {
+            assert_eq!(warm.ask(&exit, start), exit < MAX_WARM_EXITS);
+        }
+        assert_eq!(warm.until.len(), MAX_WARM_EXITS);
+        assert!(warm.holds(&0, start) && !warm.holds(&MAX_WARM_EXITS, start));
+        // One that is still in use keeps its place. The others give theirs up.
+        let later = start + http_open::RENEW_FOR;
+        assert!(warm.ask(&0, later));
+        let end = start + http_open::RENEW_FOR + http_open::MAX_LIFETIME;
+        assert!(
+            !warm.holds(&1, end),
+            "an offer after that was not asked for"
+        );
+        for exit in MAX_WARM_EXITS..exits {
+            warm.ask(&exit, end);
+        }
+        assert_eq!(warm.until.len(), MAX_WARM_EXITS);
+        assert!(warm.holds(&0, end) && warm.holds(&MAX_WARM_EXITS, end));
+        // A session that ends gives its place back at once.
+        warm.forget(&0);
+        assert!(!warm.holds(&0, end));
+        assert!(warm.ask(&(exits + 1), end));
     }
 
     #[test]

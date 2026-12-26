@@ -22,7 +22,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
-use crate::peer_runtime::PeerExchange;
+use crate::peer_runtime::{ForwardHints, PeerExchange};
 use crate::routing::{MAX_MOVE_WAIT, OwnerRoutingError, Whereabouts};
 use tunnel_catalog::OwnerToken;
 
@@ -159,6 +159,7 @@ pub(super) async fn open_exchange(
     validated: &tunnel_catalog::ValidatedAccessToken,
     bearer_token: &str,
     start: RequestStart,
+    watch: Option<&Arc<CallWatch>>,
 ) -> Result<Opened, OpenRefusal> {
     let service_id = prepared.service_id;
     let Some((peer, route @ OwnerRoute::Remote { .. })) = route else {
@@ -221,7 +222,10 @@ pub(super) async fn open_exchange(
         bearer_token,
         request_id.clone(),
         fault.diagnostic(),
-        ask_body_zstd.asks(),
+        ForwardHints {
+            body_zstd: ask_body_zstd.asks(),
+            opening,
+        },
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {
         Ok(Ok(exchange)) => exchange,
@@ -249,6 +253,7 @@ pub(super) async fn open_exchange(
     let mut admission = RemoteConsumerAdmission::new(request_id.clone(), send, recv);
     match tokio::time::timeout_at(answer_by, admission.accept_response()).await {
         Ok(Ok(response)) => {
+            hear_exit(watch, &response);
             fault.mark(PeerOpenDiagnosticStage::Body);
             tell_body_zstd(
                 &state.handle,
@@ -415,7 +420,7 @@ impl Retry {
         let Some(_place) = peer.waiting_place() else {
             return Err(refusal.into_response());
         };
-        held.slot.after_wait = None;
+        held.slot.relay.after_wait = None;
         drop(held.relay);
         let deadline = self.began + MAX_MOVE_WAIT;
         self.until = Some(deadline);
@@ -493,7 +498,7 @@ impl Retry {
             return false;
         };
         // It still counts as a call that waited.
-        selection.permit.after_wait = permit.after_wait.take();
+        selection.permit.relay.after_wait = permit.relay.after_wait.take();
         *permit = selection.permit;
         target.device_id = selection.device;
         true

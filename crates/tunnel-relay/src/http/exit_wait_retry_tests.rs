@@ -30,7 +30,7 @@ use super::{
     wire,
 };
 use crate::{
-    actor::{ControlOutbound, DataOutbound, HttpRoute, RelayHandle, SessionKey},
+    actor::{ControlOutbound, DataOutbound, HttpOpening, HttpRoute, RelayHandle, SessionKey},
     body_zstd::StreamOutcome,
     config::RelayLimits,
     runtime::RotationFreezeHoldSnapshot,
@@ -302,7 +302,7 @@ async fn a_caller_that_leaves_while_the_exit_recovers_gives_its_slot_back() {
     let scope = OwnerScope::new(stage.tenant, stage.device);
     let slot = timeout(BUDGET, async {
         loop {
-            if let Some(slot) = stage.scoped.try_acquire(scope).await {
+            if let Some(slot) = stage.scoped.try_acquire(scope, Uuid::nil()).await {
                 return slot;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -409,7 +409,11 @@ async fn a_group_call_moves_to_another_exit_when_its_exit_recovers() {
         .expect("seed the group");
     let mut other = Exit::connect(&stage, second).await;
     let scope = OwnerScope::new(stage.tenant, second);
-    let slot = stage.scoped.try_acquire(scope).await.expect("a free slot");
+    let slot = stage
+        .scoped
+        .try_acquire(scope, Uuid::nil())
+        .await
+        .expect("a free slot");
 
     let mut socket = TcpStream::connect(stage.address).await.expect("connect");
     let request = format!(
@@ -496,7 +500,7 @@ async fn fill_hold(stage: &Stage) -> Vec<JoinHandle<()>> {
             let handle = stage.handle.clone();
             let (consumer, grant) = (consumer.clone(), grant.clone());
             tokio::spawn(async move {
-                let route = HttpRoute::Forwarded(format!("held-{index}"));
+                let route = HttpRoute::Forwarded(format!("held-{index}"), HttpOpening::Ordinary);
                 let expires = Utc::now() + ChronoDuration::minutes(1);
                 let _ = handle
                     .open_http_stream(consumer, device, service, grant, expires, route, false)
@@ -557,7 +561,7 @@ async fn call_opens_after_a_freeze(before: bool, after: bool) {
         StreamOutcome::ALL.map(|outcome| u64::from(outcome == expected))
     );
     // The relay's own end of the stream agrees with the marker.
-    let exchanges = diagnostics.snapshot().exchanges;
+    let exchanges = diagnostics.snapshot(&Default::default()).exchanges;
     let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
     assert_eq!(labels, [if after { "on" } else { "off" }]);
 }

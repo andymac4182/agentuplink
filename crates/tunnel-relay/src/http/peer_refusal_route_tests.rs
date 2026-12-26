@@ -13,10 +13,11 @@
 
 use super::*;
 
-use crate::http::gated_catalog::GatedCatalog;
+use crate::http::gated_catalog::{GatedCatalog, OWNERS};
 use crate::{
     actor::SessionKey,
     http::{ECHO_STREAM_SUBPROTOCOL, consumer_router_with_peer_and_barriers},
+    http_forward_diagnostics::OwnerRecords,
 };
 use futures_util::StreamExt as _;
 use std::sync::OnceLock;
@@ -76,6 +77,8 @@ enum OwnerAnswers {
     Never(Arc<AtomicUsize>),
     /// As in production, with a catalog that cannot read a consumer.
     WithoutConsumers(Arc<OnceLock<Arc<GatedCatalog>>>),
+    /// As in production, with a catalog that a test can hold.
+    Held(Arc<OnceLock<Arc<GatedCatalog>>>),
 }
 
 struct Answering<H> {
@@ -86,7 +89,9 @@ struct Answering<H> {
 impl<H: PeerIngressHandler> PeerIngressHandler for Answering<H> {
     fn handle(&self, request: InboundPeerRequest) -> PeerIngressHandlerFuture {
         match self.answers.clone() {
-            OwnerAnswers::AtOnce | OwnerAnswers::WithoutConsumers(_) => self.inner.handle(request),
+            OwnerAnswers::AtOnce | OwnerAnswers::WithoutConsumers(_) | OwnerAnswers::Held(_) => {
+                self.inner.handle(request)
+            }
             OwnerAnswers::AfterTheRequest(first) => Box::pin(async move {
                 let (mut send, mut recv) = request.split();
                 let _ = first.send(recv.recv_message().await?);
@@ -148,6 +153,10 @@ impl TwoRelays {
                     OwnerAnswers::WithoutConsumers(slot) => {
                         let failing = Arc::new(GatedCatalog::failing_consumers(catalog));
                         slot.get_or_init(|| failing).clone()
+                    }
+                    OwnerAnswers::Held(slot) => {
+                        let held = Arc::new(GatedCatalog::new(catalog));
+                        slot.get_or_init(|| held).clone()
                     }
                     _ => catalog,
                 };
@@ -230,6 +239,7 @@ impl TwoRelays {
             "echo".to_owned(),
             // Selected only when the relay's own switch is on.
             tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned(),
+            tunnel_protocol::http_open::FEATURE.to_owned(),
         ];
         let registration = fixture
             .handle
@@ -325,7 +335,20 @@ impl TwoRelays {
     /// owner's session is first frozen with the OPEN in the roster. Returns
     /// the OPEN.
     async fn refuse_open(&mut self, refusal: OpenRefusal, freeze: bool) -> tunnel_protocol::Open {
-        let open = timeout(BUDGET, async {
+        let open = self.next_open().await;
+        if freeze {
+            self.fixture
+                .handle
+                .enter_rotation_freeze_for_test(self.key.clone())
+                .await;
+        }
+        self.refuse(&open, refusal).await;
+        open
+    }
+
+    /// The next OPEN that the owner queues for the connector.
+    async fn next_open(&mut self) -> tunnel_protocol::Open {
+        timeout(BUDGET, async {
             loop {
                 match self.control_rx.recv().await.expect("control stays live") {
                     ControlOutbound::Text(text) => {
@@ -342,13 +365,10 @@ impl TwoRelays {
             }
         })
         .await
-        .expect("the forwarded stream's OPEN is queued at the owner");
-        if freeze {
-            self.fixture
-                .handle
-                .enter_rotation_freeze_for_test(self.key.clone())
-                .await;
-        }
+        .expect("the forwarded stream's OPEN is queued at the owner")
+    }
+
+    async fn refuse(&self, open: &tunnel_protocol::Open, refusal: OpenRefusal) {
         self.fixture
             .handle
             .inbound_control(
@@ -366,7 +386,6 @@ impl TwoRelays {
             )
             .await
             .expect("the connector's REJECTED is delivered");
-        open
     }
 
     /// Open a consumer echo stream on the ingress.
@@ -782,7 +801,10 @@ impl TwoRelays {
     async fn recorded(&self) -> crate::http_forward_diagnostics::HttpExchangeRecord {
         timeout(BUDGET, async {
             loop {
-                let snapshot = self.ingress.http_forward_diagnostics().snapshot();
+                let snapshot = self
+                    .ingress
+                    .http_forward_diagnostics()
+                    .snapshot(&OwnerRecords::default());
                 if let Some(record) = snapshot.exchanges.into_iter().next() {
                     return record;
                 }
@@ -891,7 +913,10 @@ async fn mpath05_a_caller_that_leaves_before_the_answer_ends_its_call() {
         let (relays, asked) = TwoRelays::with_a_silent_owner("mpath05-leaves").await;
         let live = || {
             let diagnostics = relays.ingress.http_forward_diagnostics();
-            diagnostics.snapshot().live_peer_hops.len()
+            diagnostics
+                .snapshot(&OwnerRecords::default())
+                .live_peer_hops
+                .len()
         };
         let caller = relays.ask_a_silent_owner(&asked, size).await;
         assert_eq!(live(), 1, "{size}");
@@ -928,7 +953,11 @@ async fn mpath02_the_record_agrees_with_the_answer_when_the_owner_resets_a_reque
         // The hop leaves the live list just before its exchange is recorded.
         timeout(BUDGET, async {
             let diagnostics = relays.ingress.http_forward_diagnostics();
-            while !diagnostics.snapshot().live_peer_hops.is_empty() {
+            while !diagnostics
+                .snapshot(&OwnerRecords::default())
+                .live_peer_hops
+                .is_empty()
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -942,7 +971,7 @@ async fn mpath02_the_record_agrees_with_the_answer_when_the_owner_resets_a_reque
             let exchanges = relays
                 .ingress
                 .http_forward_diagnostics()
-                .snapshot()
+                .snapshot(&OwnerRecords::default())
                 .exchanges;
             assert!(exchanges.is_empty(), "{exchanges:?}");
         }
@@ -967,6 +996,50 @@ async fn mpath01_a_failed_consumer_read_is_not_followed_by_an_owner_read() {
     assert_eq!(body["execution"], "not_dispatched", "{head}\n{body}");
     assert_eq!(body["retryable"], true, "{head}\n{body}");
     assert_eq!(slot.get().expect("the owner's catalog").owner_reads(), 0);
+    relays.shutdown().await;
+}
+
+/// The owner's read of its own claim takes longer than that claim still lasts.
+/// It is judged when the answer is there, so this relay is no owner any more.
+#[tokio::test]
+async fn an_owner_whose_lease_ends_during_its_own_read_refuses_the_request() {
+    let slot = Arc::default();
+    let answers = OwnerAnswers::Held(Arc::clone(&slot));
+    let mut relays =
+        TwoRelays::start_answering("lease-ends", crate::RelayLimits::default(), answers).await;
+    relays
+        .lose_the_device_but_keep_an_owner_claim("lease-ends")
+        .await;
+    let catalog = &relays.fixture.catalog;
+    let owner = catalog
+        .current_owner(tenant_id(), device_id(), Utc::now())
+        .await
+        .expect("read the owner")
+        .expect("an owner");
+    let ends = Utc::now() + ChronoDuration::milliseconds(700);
+    assert!(
+        catalog
+            .renew_owner(&owner.token, ends)
+            .await
+            .expect("shorten the lease")
+    );
+    let held = slot.get().expect("the owner's catalog");
+    held.hold(OWNERS);
+    let release = async {
+        held.until_held(1).await;
+        assert!(Utc::now() < ends, "the owner read its claim while it held");
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        held.release(OWNERS);
+    };
+    let ((head, body), ()) = tokio::join!(relays.http_forward_answer(), release);
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}\n{body}");
+    assert_eq!(body["execution"], "not_dispatched", "{head}\n{body}");
+    let snapshot = relays.fixture.handle.snapshot().await.expect("snapshot");
+    assert_eq!(
+        snapshot.peer_fault_diagnostics.stage_counts.get("lease"),
+        Some(&1),
+        "refused for the lease, before the grant is read"
+    );
     relays.shutdown().await;
 }
 

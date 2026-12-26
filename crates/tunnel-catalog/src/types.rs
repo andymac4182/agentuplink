@@ -300,7 +300,9 @@ pub enum ServiceRead {
 }
 
 /// An indexed device and its grant read in the same operation as the
-/// consumer. They retain the ordinary visibility and grant semantics.
+/// consumer. They retain the ordinary visibility and grant semantics. With a
+/// live grant the device lists the requested service alone, so its
+/// `services` and `grant_revision` say nothing about its other services.
 #[derive(Debug)]
 pub struct DeviceService {
     pub device_id: DeviceId,
@@ -318,9 +320,13 @@ pub struct DeviceService {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnerRead(pub Option<crate::OwnerClaim>);
 
-/// A hint for combining a service listing with checks on a small group.
-/// The registered capabilities must match an entire entry. A different
-/// representation always leaves selection to the ordinary per-device path.
+/// How many devices one group read checks; the relay takes no larger group.
+pub const MAX_CHECKED_CANDIDATES: usize = 32;
+
+/// A hint for combining a service listing with checks on a group.
+/// Registered capabilities must match an entire entry of a list that has
+/// any. A different representation then always leaves selection to the
+/// ordinary per-device path. The caller judges every capability itself.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceOwnerQuery<'a> {
     pub service_id: ServiceId,
@@ -340,6 +346,10 @@ pub struct ServiceCandidates {
     pub visible: Vec<DeviceSummary>,
     pub authorized:
         Option<std::collections::BTreeMap<DeviceId, (GrantSnapshot, Option<OwnerClaim>)>>,
+    /// Devices in `visible` whose grant or owner could not be read. Only a
+    /// query without capabilities has any: its caller judges which devices
+    /// matter, and must fail if one of them is here.
+    pub unreadable: std::collections::BTreeSet<DeviceId>,
 }
 
 impl ServiceCandidates {
@@ -348,6 +358,7 @@ impl ServiceCandidates {
         Self {
             visible,
             authorized: None,
+            unreadable: std::collections::BTreeSet::new(),
         }
     }
 }

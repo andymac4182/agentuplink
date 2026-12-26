@@ -56,12 +56,16 @@ local fence = redis.call('GET', KEYS[3])
 if fence and fence ~= ARGV[4] then return all(FENCED) end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
+-- As in the other scripts: a stored date is whole microseconds.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
+end
 local function renew(owner, device, epoch, session, until_us)
   if redis.call('HGET', device, 'active') ~= '1' then return STALE end
   local held = redis.call('HMGET', owner, 'lease_expires_at_us', 'owner_epoch',
     'deployment_incarnation', 'node_id', 'boot_id', 'session_id')
   local lease = tonumber(until_us)
-  local current_expiry = tonumber(held[1] or '')
+  local current_expiry = date(held[1])
   if not lease or not current_expiry or lease <= now or current_expiry <= now then return STALE end
   if held[2] ~= epoch or held[3] ~= ARGV[1] or held[4] ~= ARGV[3]
      or held[5] ~= ARGV[4] or held[6] ~= session then return STALE end
