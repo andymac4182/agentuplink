@@ -300,7 +300,7 @@ $ export PATH="$PWD/bin:$PATH"
 $ tunnel-exit-node --version
 tunnel-exit-node 0.1.0
 $ tunnel-relay --help
-Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH ... | rebuild-exit-node-group-index --config PATH --writers-stopped | serve --config PATH | demo-enrollment --settings PATH]
+Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH ... | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | serve --config PATH | demo-enrollment --settings PATH]
 ```
 
 `tunnel-relay` has no `--version`; use `PROVENANCE.txt`.
@@ -906,6 +906,7 @@ their own user and device on your relay:
 | `revoke-grant --tenant T --user U --device D --service S` | Revokes one grant |
 | `revoke-device --tenant T --device D` | Revokes a device, every credential and grant it has, and its owner lease |
 | `revoke-credential --tenant T --device D --credential C` | Revokes one credential of a device, for example a lost key |
+| `recheck-devices` | Changes no record: every relay reads the record of each connected device once more (see below). Takes `--config` only |
 
 Each command also takes `--config`, the relay's own serving configuration,
 exactly as `provision-catalog` does, and `--dry-run`. A dry run applies every
@@ -1052,15 +1053,25 @@ looks up the user and authorizes the grant, in Redis. So:
   maintenance check, with close reason `AUTHORIZATION_REVOKED`. That holds
   even when a lease renewal lands on the same check: `revoke-device` deletes
   the device's owner lease, and before the M6-C31 review such a check
-  reported `OWNER_FENCED` instead. Checks run
-  every 500 ms for up to 64 sessions at a time on each relay, so the bound is
-  about 500 ms plus one Redis round trip for up to 64 connected devices, and
-  another 500 ms for each further 64 (read from the source; only one session
-  was measured). Measured for `revoke-device`: the first request after it was
+  reported `OWNER_FENCED` instead. Every 500 ms each relay asks Redis which
+  devices changed, and reads those first, so the bound is about 500 ms plus
+  two Redis round trips, however many devices are connected (M6-C900). A
+  revocation by a tool of a release before that names no device; the relay
+  then reads all its devices, a quarter every 500 ms, so within about 2 s. Measured for `revoke-device`: the first request after it was
   refused every time, and the session closed 102 to 486 ms after the command
   exited; the device then reported the refused reconnect, `connect` exiting
   `3` with a non-retryable `CREDENTIAL_ERROR`. `revoke-credential` uses the
   same maintenance check but its session close was not measured.
+
+**A record changed in Redis by hand** tells no relay about it, and a revoked
+device could stay connected for 45 to 75 seconds, until its record is read
+again in turn. Use the commands above instead. If it has happened, or if you
+restored data into a Redis that kept running, have every relay read all its
+devices now (within about 2 s):
+
+```sh shape-only
+tunnel-relay recheck-devices --config /etc/agent-tunnel/relay.toml
+```
 
 **Not supported in this alpha:** a second tenant, changing or deactivating a
 user or a membership, changing a service's type or operations, and
@@ -1854,6 +1865,13 @@ and tickets are not recoverable state. A restore, a cluster's Redis restart,
 or any doubt about which Redis is authoritative must go through recovery. Do
 not just restart the relays. A single relay's Redis that restarted in place
 has its own path, below.
+
+Relays notice an older copy by themselves when they next ask, within half a
+second: Redis is another run, or its device change number went back. They can't
+notice data from elsewhere, or edited data, that a Redis which kept running
+loaded at the same number. After any restore into a running Redis, run
+`tunnel-relay recheck-devices` at once (section 2.5). Without it, a device that
+the loaded data has as revoked can stay connected for up to 75 seconds.
 
 **Redis restarts (one relay, M6-C65).** Redis draws a new run id every time it
 starts, and the namespace is bound to the run it was activated or last

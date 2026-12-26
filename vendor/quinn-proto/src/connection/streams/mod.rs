@@ -344,8 +344,11 @@ impl<'a> SendStream<'a> {
                             }
                         };
                         self.state.reserve_wake_at = self.state.reserve_wake_at.min(needed);
+                        stream.reserve_wake_at = needed;
+                    } else {
+                        // Only consumption by this reader can raise its ceiling.
+                        stream.reserve_wake_at = u64::MAX;
                     }
-                    stream.reserve_blocked = true;
                     return Err(WriteError::Blocked);
                 }
                 limit = limit
@@ -357,10 +360,10 @@ impl<'a> SendStream<'a> {
             }
             if limit == 0 && remaining > 0 {
                 self.state.reserve_wake_at = 1;
-                stream.reserve_blocked = true;
+                stream.reserve_wake_at = 1;
                 return Err(WriteError::Blocked);
             }
-            stream.reserve_blocked = false;
+            stream.reserve_wake_at = 0;
         }
 
         let was_pending = stream.is_pending();

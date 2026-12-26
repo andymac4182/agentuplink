@@ -355,16 +355,6 @@ impl SessionError {
         matches!(self.answer(), Answer::Close(_))
     }
 
-    /// The `FsError` an `Rlerror` would carry, or `None` when the answer is a
-    /// close.
-    #[must_use]
-    pub fn as_fs_error(self) -> Option<FsError> {
-        match self.answer() {
-            Answer::Rlerror(error) => Some(error),
-            Answer::Close(_) => None,
-        }
-    }
-
     /// How far any work got.
     ///
     /// Always [`Outcome::NotStarted`]: every refusal here is taken before the

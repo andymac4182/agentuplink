@@ -93,6 +93,8 @@ use freeze_timing::{DataWay, FreezeEvent, FreezeOutcome, FreezeTiming, Step as F
 pub(crate) use warm::{DataPath, WarmCandidate, WarmLink};
 #[path = "actor_deadline_wake.rs"]
 mod deadline_wake;
+#[path = "actor_device_changes.rs"]
+mod device_changes;
 #[path = "actor_fleet_rotation.rs"]
 mod fleet_rotation;
 #[path = "actor_freeze_hold.rs"]
@@ -305,6 +307,11 @@ const CLEANUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// 1024 tokens at 20 ms each against a remote Redis fit the 5 s shutdown
 /// budget only when released concurrently (task row M6-C187).
 const OWNER_RELEASE_CONCURRENCY: usize = 8;
+/// Claims that the cleanup worker releases together.  When thousands of
+/// devices come at once, many lose their session again, and each is refused
+/// `OWNER_BUSY` until its claim is gone.  One after the other they waited for
+/// it until the lease ended (M6-C927).
+const RELEASED_TOGETHER: usize = CLEANUP_QUEUE_CAPACITY;
 const RUNNING_RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many ended sockets the actor looks at before its other work.
 const TERMINAL_CLEANUP_BATCH: usize = 64;
@@ -511,6 +518,8 @@ struct MaintenanceEpochKey {
     /// The session's last renewal has an unknown outcome: this round reads
     /// the authoritative owner instead of renewing again.
     owner_write_unknown: bool,
+    /// Its device needs no read of its own now (M6-C900).
+    settled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1548,6 +1557,21 @@ async fn try_release_cleanup_item(catalog: &SharedCatalog, item: &OwnerCleanupIt
     }
 }
 
+/// Release these at once.  Returns those that the catalog did not settle.
+async fn release_together(
+    catalog: &SharedCatalog,
+    items: Vec<OwnerCleanupItem>,
+) -> Vec<OwnerCleanupItem> {
+    futures_util::future::join_all(items.into_iter().map(|item| async move {
+        let settled = try_release_cleanup_item(catalog, &item).await;
+        (!settled).then_some(item)
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// How often the cleanup worker tries again to release what a failed
 /// catalog left behind ([`OwnerReleaseRetry`]).
 const OWNER_RELEASE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -1629,22 +1653,25 @@ impl OwnerReleaseRetry {
         true
     }
 
-    /// Release an item now, or keep it behind the ones already kept.
-    async fn release_or_keep(&mut self, catalog: &SharedCatalog, item: OwnerCleanupItem) {
+    /// Release these now, or keep them behind the ones already kept.
+    async fn release_or_keep(&mut self, catalog: &SharedCatalog, items: Vec<OwnerCleanupItem>) {
         let now = tokio::time::Instant::now();
-        // While earlier items wait on the catalog, a new one waits behind
-        // them instead of spending its own deadline on the same outage.
-        if !self.is_empty() && self.keep(item.clone(), now) {
-            return;
+        let mut left = Vec::with_capacity(items.len());
+        for item in items {
+            // While earlier items wait on the catalog, a new one waits behind
+            // them instead of spending its own deadline on the same outage.
+            if self.is_empty() || !self.keep(item.clone(), now) {
+                left.push(item);
+            }
         }
-        if !try_release_cleanup_item(catalog, &item).await
-            && !self.keep(item, tokio::time::Instant::now())
-        {
-            self.failed = true;
-            tracing::warn!(
-                kept = self.items.len(),
-                "owner cleanup retry list is full; lease expiry remains the fencing fallback"
-            );
+        for item in release_together(catalog, left).await {
+            if !self.keep(item, tokio::time::Instant::now()) {
+                self.failed = true;
+                tracing::warn!(
+                    kept = self.items.len(),
+                    "owner cleanup retry list is full; lease expiry remains the fencing fallback"
+                );
+            }
         }
     }
 
@@ -1653,18 +1680,39 @@ impl OwnerReleaseRetry {
     async fn attempt(&mut self, catalog: &SharedCatalog) {
         let mut released = 0_usize;
         let mut lapsed = 0_usize;
-        while let Some((deadline, item)) = self.items.pop_front() {
-            if tokio::time::Instant::now() >= deadline {
-                lapsed = lapsed.saturating_add(1);
-                self.failed = true;
-                continue;
+        // One to see whether the catalog answers again, then many.
+        let mut together = 1;
+        loop {
+            let now = tokio::time::Instant::now();
+            let mut deadlines = Vec::new();
+            let mut items = Vec::new();
+            while items.len() < together
+                && let Some((deadline, item)) = self.items.pop_front()
+            {
+                if now >= deadline {
+                    lapsed = lapsed.saturating_add(1);
+                    self.failed = true;
+                } else {
+                    deadlines.push(deadline);
+                    items.push(item);
+                }
             }
-            if try_release_cleanup_item(catalog, &item).await {
-                released = released.saturating_add(1);
-            } else {
-                self.items.push_front((deadline, item));
+            if items.is_empty() {
                 break;
             }
+            let sent = items.len();
+            let left = release_together(catalog, items).await;
+            released = released.saturating_add(sent - left.len());
+            if !left.is_empty() {
+                // The latest of these deadlines: never earlier than its own,
+                // and they were kept within moments of each other.
+                let deadline = deadlines.pop().expect("one for each item");
+                for item in left.into_iter().rev() {
+                    self.items.push_front((deadline, item));
+                }
+                break;
+            }
+            together = RELEASED_TOGETHER;
         }
         self.next_attempt = tokio::time::Instant::now() + OWNER_RELEASE_RETRY_INTERVAL;
         if released > 0 || lapsed > 0 {
@@ -2540,7 +2588,9 @@ impl CleanupWorker {
     #[cfg(test)]
     fn spawn(catalog: SharedCatalog) -> Self {
         let (backlog, drain) = OwnerBacklog::new(CLEANUP_QUEUE_CAPACITY);
-        let mut worker = Self::spawn_with_backlog(catalog, backlog, Arc::new(Notify::new()));
+        let runtime = tokio::runtime::Handle::current();
+        let mut worker =
+            Self::spawn_with_backlog(&runtime, catalog, backlog, Arc::new(Notify::new()));
         if let Some(dispatcher) = worker.dispatcher.as_mut() {
             dispatcher.test_backlog_drain = Some(Arc::new(drain));
         }
@@ -2551,6 +2601,7 @@ impl CleanupWorker {
     /// kept, so the actor refills the queue as soon as it has room rather
     /// than once per tick (task row M6-C186).
     fn spawn_with_backlog(
+        runtime: &tokio::runtime::Handle,
         catalog: SharedCatalog,
         backlog: OwnerBacklog,
         backlog_notify: Arc<Notify>,
@@ -2562,7 +2613,7 @@ impl CleanupWorker {
         let worker_backlog = backlog.clone();
         let worker_notify = backlog_notify.clone();
         let retry_cap = backlog.bound.cap.load(Ordering::Acquire);
-        let task = tokio::spawn(async move {
+        let task = runtime.spawn(async move {
             let mut retry = OwnerReleaseRetry::new(retry_cap);
             loop {
                 let item = if retry.is_empty() {
@@ -2582,10 +2633,20 @@ impl CleanupWorker {
                 let Some(item) = item else {
                     break;
                 };
-                retry.release_or_keep(&worker_catalog, item).await;
-                // The item has left the queue either way: a kept one is the
+                let mut items = vec![item];
+                while items.len() < RELEASED_TOGETHER
+                    && let Ok(item) = rx.try_recv()
+                {
+                    items.push(item);
+                }
+                let taken = items.len();
+                if !worker_backlog.is_empty() {
+                    worker_notify.notify_one();
+                }
+                retry.release_or_keep(&worker_catalog, items).await;
+                // They have left the queue either way: a kept one is the
                 // retry list's, and must not hold relay shutdown open.
-                worker_pending.fetch_sub(1, Ordering::AcqRel);
+                worker_pending.fetch_sub(taken, Ordering::AcqRel);
                 if !worker_backlog.is_empty() {
                     worker_notify.notify_one();
                 }
@@ -5059,6 +5120,8 @@ struct DeviceSession {
     queue_budget: QueueBudget,
     /// Ends the checks of a held idle session with the session itself.
     identity_recheck: Option<tokio_util::sync::DropGuard>,
+    /// Whether this session's device needs to be read again (M6-C900).
+    settled: device_changes::Settled,
     last_lease_renewal: Instant,
     /// Whether a maintenance round is in flight and whether the last lease
     /// renewal has an unknown outcome (see [`UnknownOwnerWrite`]).  Changed
@@ -5286,7 +5349,12 @@ enum Command {
         /// What a renewal came to, and when it was asked for: that is when
         /// the lease that it left starts.
         renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
-        identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
+        /// `None` when the device needed no read (M6-C900).
+        identity: Option<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>,
+    },
+    DeviceChanges {
+        asked: Instant,
+        answer: Box<device_changes::Answer>,
     },
     IdentityRechecked {
         key: SessionKey,
@@ -5448,6 +5516,7 @@ impl Command {
                 HttpMaintenanceScope::Session(carrier.session.scope())
             }
             Self::Snapshot { .. }
+            | Self::DeviceChanges { .. }
             | Self::MetricsSnapshot { .. }
             | Self::RecordConsumerResponseTimeout { .. }
             | Self::HttpGroupMemberAvailability { .. }
@@ -5934,15 +6003,16 @@ impl RelayHandle {
         let (owner_backlog, owner_backlog_drain) =
             OwnerBacklog::new(options.limits.max_devices.max(CLEANUP_QUEUE_CAPACITY));
         let owner_backlog_notify = Arc::new(Notify::new());
-        let cleanup = CleanupWorker::spawn_with_backlog(
-            catalog.clone(),
-            owner_backlog.clone(),
-            owner_backlog_notify.clone(),
-        );
         let runtime = options
             .session_runtime
             .clone()
             .unwrap_or_else(tokio::runtime::Handle::current);
+        let cleanup = CleanupWorker::spawn_with_backlog(
+            &runtime,
+            catalog.clone(),
+            owner_backlog.clone(),
+            owner_backlog_notify.clone(),
+        );
         let actor_cancel = options.shutdown.clone();
         let maintenance_cancel = options.shutdown.clone();
         let actor_completion = ActorCompletion::default();
@@ -6019,6 +6089,7 @@ impl RelayHandle {
             )),
             admission_turns: Arc::default(),
             maintenance_cursor: None,
+            device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
             session_terminal_events: VecDeque::new(),
@@ -7378,6 +7449,8 @@ struct RelayActor {
     /// bounded maintenance tick; the next tick resumes after it so identity
     /// re-checks rotate fairly when sessions exceed the per-tick bound.
     maintenance_cursor: Option<DeviceScope>,
+    /// Whether any known device changed (M6-C900).
+    device_watch: device_changes::DeviceWatch,
     /// Exact keys waiting for a maintenance round.  The entry set is bounded
     /// by the configured session ceiling and contains no payload or authority
     /// strings; those are cloned only at dispatch time.
@@ -7911,7 +7984,10 @@ impl RelayActor {
                 renewed,
                 identity,
             } => {
-                self.finish_maintenance(key, renewed, identity).await;
+                self.finish_maintenance_round(key, renewed, identity).await;
+            }
+            Command::DeviceChanges { asked, answer } => {
+                self.finish_device_changes(asked, *answer);
             }
             Command::IdentityRechecked {
                 key,
@@ -9096,6 +9172,7 @@ impl RelayActor {
                 queued_bytes: 0,
                 queue_budget: queue_budget.clone(),
                 identity_recheck: None,
+                settled: Default::default(),
                 last_lease_renewal: Instant::now(),
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                 closed: false,
@@ -21371,6 +21448,8 @@ impl RelayActor {
         let tick_started = Instant::now();
         self.close_sessions_when_node_fenced().await;
         let now = Instant::now();
+        let wall = Utc::now();
+        self.ask_for_device_changes();
         let mut keys = Vec::new();
         let mut maintenance_epoch = Vec::with_capacity(self.sessions.len());
         let mut oldest_confirmed_lease_age = Duration::ZERO;
@@ -21394,6 +21473,7 @@ impl RelayActor {
                         scope: session.key.scope(),
                         last_lease_renewal: session.last_lease_renewal,
                         owner_write_unknown: false,
+                        settled: self.device_watch.is_settled(&session.settled, now, wall),
                     });
                 }
             } else {
@@ -21598,6 +21678,7 @@ impl RelayActor {
                 scope: key.scope(),
                 last_lease_renewal: session.last_lease_renewal,
                 owner_write_unknown: session.lease_maintenance.is_outcome_unknown(),
+                settled: self.device_watch.is_settled(&session.settled, now, wall),
             });
         }
         for (key, close_reason) in self.start_scheduled_rotations(due_rotations, &keys) {
@@ -21626,11 +21707,14 @@ impl RelayActor {
     /// result callbacks refill the 64 authority slots without another session
     /// scan.
     fn start_maintenance_epoch(&mut self, mut epoch: Vec<MaintenanceEpochKey>) {
+        self.device_watch.taken = 0;
         if epoch.is_empty() {
             self.pump_maintenance();
             return;
         }
-        let eligible = epoch.len();
+        // Of all sessions: those with a round under way now are due as well
+        // before the fourth round.
+        let eligible = epoch.len().max(self.sessions.len());
         let owner_lease = self.options.owner_lease;
         let backlog_capacity = self.maintenance_backlog_capacity();
         let now = Instant::now();
@@ -21644,6 +21728,7 @@ impl RelayActor {
             })
             .collect();
         let mut rechecks = epoch;
+        rechecks.retain(|candidate| !candidate.settled);
         // A single epoch partitions distinct session scopes. Its own
         // renewals cannot overlap the rechecks. Only a previous backlog
         // can preempt the prefix under normal operation.
@@ -21663,8 +21748,22 @@ impl RelayActor {
             }
         }
 
+        let target = maintenance_recheck_target(eligible, rechecks.len());
+        self.start_rechecks(rechecks, target, had_backlog);
+        self.pump_maintenance();
+    }
+
+    /// Queue the next `target` of these devices for a read, in their turn.
+    fn start_rechecks(
+        &mut self,
+        mut rechecks: Vec<MaintenanceEpochKey>,
+        target: usize,
+        had_backlog: bool,
+    ) {
+        let backlog_capacity = self.maintenance_backlog_capacity();
         let available = backlog_capacity.saturating_sub(self.maintenance_backlog.len());
-        let target = maintenance_recheck_target(eligible, rechecks.len()).min(available);
+        let target = target.min(available);
+        self.device_watch.taken += target;
         if target > 0 {
             let cursor = self.maintenance_cursor.clone();
             if had_backlog {
@@ -21687,7 +21786,6 @@ impl RelayActor {
                 );
             }
         }
-        self.pump_maintenance();
     }
 
     fn retain_unqueued_maintenance_rechecks(&self, rechecks: &mut Vec<MaintenanceEpochKey>) {
@@ -21736,7 +21834,8 @@ impl RelayActor {
             let Some((key, origin)) = self.maintenance_backlog.pop_next() else {
                 break;
             };
-            let Some((owner_write_unknown, renew, spki, owner)) =
+            let (now, wall) = (Instant::now(), Utc::now());
+            let Some((owner_write_unknown, renew, read, spki, owner)) =
                 self.sessions.get(&key.scope()).and_then(|session| {
                     if session.closed
                         || session.key != key
@@ -21747,9 +21846,16 @@ impl RelayActor {
                     let owner_write_unknown = session.lease_maintenance.is_outcome_unknown();
                     let renew = owner_write_unknown
                         || session.last_lease_renewal.elapsed() >= self.options.owner_lease / 3;
+                    let read = !owner_write_unknown
+                        && !self.device_watch.is_settled(&session.settled, now, wall);
+                    if !renew && !read {
+                        // Its device was read since it was queued.
+                        return None;
+                    }
                     Some((
                         owner_write_unknown,
                         renew,
+                        read,
                         (!owner_write_unknown).then(|| session.identity.spki_fingerprint.clone()),
                         renew.then(|| session.owner.clone()),
                     ))
@@ -21769,6 +21875,7 @@ impl RelayActor {
             {
                 continue;
             }
+            self.device_watch.ask(&mut session.settled);
             self.maintenance_in_flight += 1;
             if owner_write_unknown || renew {
                 // Count the authority operation actually dispatched, rather
@@ -21851,16 +21958,21 @@ impl RelayActor {
                 };
                 let spki = spki.expect("ordinary maintenance has an SPKI fingerprint");
                 let started = Instant::now();
-                let identity = catalog
-                    .resolve_device(&spki, Utc::now())
-                    .await
-                    .map_err(|error| {
+                // A refused renewal can be the first sign of a revocation,
+                // which ends the session for another reason than a new owner.
+                let read = read || matches!(renewed, Some((_, Ok(false))));
+                let identity = if read {
+                    let identity = catalog.resolve_device(&spki, Utc::now()).await;
+                    Some(identity.map_err(|error| {
                         MaintenanceAuthorityFailure::from_catalog(
                             MaintenanceAuthorityOperation::ResolveDevice,
                             &error,
                             started.elapsed(),
                         )
-                    });
+                    }))
+                } else {
+                    None
+                };
                 send_background_command(
                     &cancel,
                     &command_tx,
@@ -22014,11 +22126,22 @@ impl RelayActor {
         }
     }
 
+    #[cfg(test)]
     async fn finish_maintenance(
         &mut self,
         key: SessionKey,
         renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
         identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
+    ) {
+        self.finish_maintenance_round(key, renewed, Some(identity))
+            .await;
+    }
+
+    async fn finish_maintenance_round(
+        &mut self,
+        key: SessionKey,
+        renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
+        identity: Option<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>,
     ) {
         self.maintenance_round_returned();
         // A renewal that timed out before it was sent changed nothing, and the
@@ -22028,7 +22151,7 @@ impl RelayActor {
             &renewed,
             Some((_, Err(error))) if error.category == MaintenanceAuthorityCategory::Timeout
         );
-        if let Err(error) = &identity
+        if let Some(Err(error)) = &identity
             && (renewal_not_sent || matches!(renewed, None | Some((_, Ok(true)))))
         {
             if let Some((asked, Ok(true))) = renewed
@@ -22054,7 +22177,12 @@ impl RelayActor {
         let mut renew_error = false;
         let mut unknown_owner_write = false;
         let node_fenced = self.node_fence.is_fenced();
-        if let Some(session) = self.session_mut(&key) {
+        let device_watch = &self.device_watch;
+        if let Some(session) = self
+            .sessions
+            .get_mut(&key.scope())
+            .filter(|session| session.key == key)
+        {
             // The round is settled here; only a renewal whose reply was lost
             // leaves the unknown-outcome state behind.
             let lost_reply = match &renewed {
@@ -22105,7 +22233,8 @@ impl RelayActor {
                         renew_error = error.operation == MaintenanceAuthorityOperation::RenewOwner
                             && error.category != MaintenanceAuthorityCategory::OutcomeUnknown;
                         // The next tick tries again while there is a lease to
-                        // renew.  The identity below was read in this round.
+                        // renew.  The identity below was read in this round,
+                        // or is as it was last read.
                         if !renewal_not_sent || session.last_lease_renewal.elapsed() >= lease {
                             authority_failure = Some(error);
                             close_reason = Some(AUTHORITY_UNAVAILABLE);
@@ -22114,15 +22243,21 @@ impl RelayActor {
                 }
             }
             match identity {
-                Ok(Some(current))
+                // Nothing changed since the last read, and the credential of
+                // that read is still valid (M6-C900).
+                None => {}
+                Some(Ok(Some(current)))
                     if current.tenant_id == key.tenant_id
                         && current.device_id == key.device_id
                         && current.device_version == session.identity.device_version
                         && current.spki_fingerprint == session.identity.spki_fingerprint
                         && current.device_active
                         && current.credential_active
-                        && current.credential_revoked_at.is_none() => {}
-                Ok(None) | Ok(Some(_)) => {
+                        && current.credential_revoked_at.is_none() =>
+                {
+                    device_watch.settle(&mut session.settled, &current);
+                }
+                Some(Ok(_)) => {
                     // A confirmed authorization denial is more specific than
                     // an independent authority error, and it also outranks a
                     // failed renewal seen in the same round: revoking a
@@ -22136,7 +22271,7 @@ impl RelayActor {
                     // with a still-authorized identity stays OWNER_FENCED.
                     close_reason = Some("AUTHORIZATION_REVOKED");
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     if error.operation == MaintenanceAuthorityOperation::ResolveDevice {
                         identity_lookup_timeout =
                             Some(error.category == MaintenanceAuthorityCategory::Timeout);
@@ -26549,6 +26684,7 @@ mod stream_identity_tests {
             queued_bytes: 0,
             queue_budget: queue_budget.clone(),
             identity_recheck: None,
+            settled: Default::default(),
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
@@ -26608,6 +26744,7 @@ mod stream_identity_tests {
             )),
             admission_turns: Arc::default(),
             maintenance_cursor: None,
+            device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
             session_terminal_events: VecDeque::new(),
@@ -28753,6 +28890,7 @@ mod stream_identity_tests {
                     queued_bytes: 0,
                     queue_budget: queue_budget.clone(),
                     identity_recheck: None,
+                    settled: Default::default(),
                     last_lease_renewal: std::time::Instant::now(),
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                     closed: false,
@@ -33111,6 +33249,7 @@ mod stream_identity_tests {
             queued_bytes: 0,
             queue_budget,
             identity_recheck: None,
+            settled: Default::default(),
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
