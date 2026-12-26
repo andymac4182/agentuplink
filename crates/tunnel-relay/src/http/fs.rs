@@ -491,7 +491,11 @@ async fn serve_descriptor(
     device: String,
     service: String,
 ) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
+    let Some(_permit) = state
+        .scoped_admission
+        .relay_place(super::call_line::Caller::Unknown)
+        .await
+    else {
         return fs_error(
             StatusCode::TOO_MANY_REQUESTS,
             "RESOURCE_EXHAUSTED",
@@ -579,7 +583,11 @@ async fn upgrade_session(
             "the agent-tunnel.9p.v1 subprotocol is required",
         );
     }
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
+    let Some(permit) = state
+        .scoped_admission
+        .relay_place(super::call_line::Caller::Unknown)
+        .await
+    else {
         return fs_error(
             StatusCode::TOO_MANY_REQUESTS,
             "RESOURCE_EXHAUSTED",

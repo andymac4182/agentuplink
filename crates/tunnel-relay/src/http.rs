@@ -546,6 +546,8 @@ use crate::{
     wire::{self, MAX_BODY_BYTES, MAX_CONTROL_BYTES},
 };
 
+/// The bounded wait for one of the relay's own places.
+pub(crate) mod call_line;
 pub(crate) mod cloudfront;
 /// Key proof in protocol on the device routes (task row E1-04).
 pub(crate) mod device_proof;
@@ -594,6 +596,8 @@ pub(crate) struct ScopedAdmission {
     relay: Arc<Semaphore>,
     /// Places for calls whose caller has left and whose exit has not answered.
     abandoned: Arc<Semaphore>,
+    /// Where calls wait when the relay itself is full.
+    line: call_line::CallLine,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
     signal: Arc<waiting::Signal>,
 }
@@ -663,6 +667,7 @@ impl ScopedAdmission {
             (limits.max_pending_operations, relay),
             limits.waiting_per_exit(),
             limits.permits_after_wait(),
+            limits.max_waiting_calls,
         )
     }
 
@@ -679,7 +684,7 @@ impl ScopedAdmission {
     fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
         // Nothing in these tests takes a relay-wide permit.
         let relay = Arc::new(Semaphore::new(global));
-        Self::build(per_owner, (global, relay), per_exit, global)
+        Self::build(per_owner, (global, relay), per_exit, global, 0)
     }
 
     fn build(
@@ -687,8 +692,10 @@ impl ScopedAdmission {
         (global, relay): (usize, Arc<Semaphore>),
         per_exit: usize,
         after_wait: usize,
+        waiting_calls: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
+            line: call_line::CallLine::new(Arc::clone(&relay), waiting_calls),
             relay,
             abandoned: Arc::new(Semaphore::new(
                 global.saturating_mul(ABANDONED_FOR_EACH_PERMIT),
@@ -699,6 +706,14 @@ impl ScopedAdmission {
             requests: OnceLock::new(),
             signal: Arc::default(),
         })
+    }
+
+    /// One of the relay's own places, after a short wait if it is full.
+    pub(crate) async fn relay_place(
+        &self,
+        caller: call_line::Caller,
+    ) -> Option<OwnedSemaphorePermit> {
+        self.line.place(caller).await
     }
 
     /// Places for calls whose caller has left.
@@ -1304,7 +1319,11 @@ fn device_routes_and_state(
 }
 
 async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
+    let Some(_permit) = state
+        .scoped_admission
+        .relay_place(call_line::Caller::Unknown)
+        .await
+    else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let principal = match authenticate(&state, &headers, None, "devices").await {
@@ -1333,7 +1352,11 @@ async fn list_services(
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
+    let Some(_permit) = state
+        .scoped_admission
+        .relay_place(call_line::Caller::Unknown)
+        .await
+    else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let principal = match authenticate(&state, &headers, None, "services").await {
@@ -1393,7 +1416,11 @@ async fn echo(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
+    let Some(_permit) = state
+        .scoped_admission
+        .relay_place(call_line::Caller::Unknown)
+        .await
+    else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
@@ -1768,7 +1795,11 @@ async fn echo_stream(
             "not_dispatched",
         );
     }
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
+    let Some(permit) = state
+        .scoped_admission
+        .relay_place(call_line::Caller::Unknown)
+        .await
+    else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {

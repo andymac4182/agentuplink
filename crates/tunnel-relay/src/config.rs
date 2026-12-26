@@ -102,6 +102,9 @@ pub struct RelayLimits {
     /// never be consumed by one tenant/device.  Deployments serving many
     /// concurrent tenants should lower it.
     pub max_pending_operations_per_owner: usize,
+    /// Calls that may wait up to 2 seconds for one of the relay's own
+    /// `max_pending_operations` places, `0..=8192`. Zero refuses at once.
+    pub max_waiting_calls: usize,
     /// Proxy calls that may wait for one full exit, `0..=4096`. A tenant gets
     /// twice this and the relay four times this. `None` follows the profile:
     /// 32, or 1,024 for `small-256`. Zero refuses at once.
@@ -152,6 +155,7 @@ impl Default for RelayLimits {
             max_streams_per_device: 64,
             max_pending_operations: 128,
             max_pending_operations_per_owner: DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER,
+            max_waiting_calls: 0,
             max_waiting_per_exit: None,
             max_exit_wait: None,
             new_call_reserve: None,
@@ -274,6 +278,11 @@ impl RelayLimits {
                     ));
                 }
             }
+        }
+        if self.max_waiting_calls > MAX_PENDING_OPERATIONS_CEILING {
+            return Err(ConfigError::Invalid(
+                "max_waiting_calls must be 0..=8192; 0 refuses at once",
+            ));
         }
         if self
             .max_waiting_per_exit
@@ -1160,6 +1169,11 @@ pub struct ServeConfig {
     /// M1/M2 configuration files stay valid.
     #[serde(default = "default_max_pending_operations_per_owner")]
     pub max_pending_operations_per_owner: usize,
+    /// Calls that may wait up to 2 seconds for one of the relay's own
+    /// `max_pending_operations` places, `0..=8192`. Zero, the default,
+    /// refuses them at once.
+    #[serde(default)]
+    pub max_waiting_calls: usize,
     /// HTTP proxy calls that may wait for one full exit, `0..=4096`. A tenant
     /// gets twice this and the relay four times this. Absent, 32, or 1,024
     /// for `small-256`. Zero turns the wait off.
@@ -1720,6 +1734,11 @@ impl ServeConfig {
             limits.max_pending_operations_per_owner,
             defaults.max_pending_operations_per_owner,
             self.max_pending_operations_per_owner,
+        );
+        limits.max_waiting_calls = bounded(
+            limits.max_waiting_calls,
+            defaults.max_waiting_calls,
+            self.max_waiting_calls,
         );
         // An embedder's own stricter value stays, as for the caps above.
         limits.max_waiting_per_exit =

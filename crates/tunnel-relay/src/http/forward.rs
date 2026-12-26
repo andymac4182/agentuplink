@@ -2807,7 +2807,7 @@ async fn resume_after_wait(
 ) -> Result<Waited, Response> {
     let permit = state
         .scoped_admission
-        .resume(&mut selection, &state.admission, wait.deadline())
+        .resume(&mut selection, wait.deadline())
         .await
         .map_err(|refusal| wait_refused(&mut wait, refusal))?;
     // The relay may have lost its cluster membership during the wait.
@@ -3057,7 +3057,11 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     }
-    let Ok(mut permit) = state.admission.clone().try_acquire_owned() else {
+    let Some(mut permit) = state
+        .scoped_admission
+        .relay_place(super::call_line::Caller::Unknown)
+        .await
+    else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
