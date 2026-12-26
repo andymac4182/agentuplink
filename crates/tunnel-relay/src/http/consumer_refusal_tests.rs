@@ -531,6 +531,7 @@ async fn every_route_gives_each_refusal_cause_one_status_and_one_truthful_messag
     }
     let _ = std::io::stderr().flush();
     a_request_without_a_valid_token_takes_no_place_on_the_relay().await;
+    new_callers_are_never_refused_for_the_number_of_checks().await;
 }
 
 /// Review of M6-C53: a verifier configuration fault is the relay's, not the
@@ -566,6 +567,7 @@ fn credential_stage_refusal_lines_are_rate_limited_per_stage() {
 async fn a_request_without_a_valid_token_takes_no_place_on_the_relay() {
     let (address, signer) = start_with(RelayLimits {
         max_pending_operations: 0,
+        max_waiting_calls: 0,
         ..RelayLimits::default()
     })
     .await;
@@ -609,7 +611,9 @@ async fn a_request_without_a_valid_token_takes_no_place_on_the_relay() {
 /// Many callers the relay has never seen come at once, with forged tokens
 /// among them. Each valid one is known at once: none is turned away for what
 /// the others cost.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+///
+/// It runs at the end of the first test too: its 300 forged tokens use up the
+/// refusal lines that the test reads.
 async fn new_callers_are_never_refused_for_the_number_of_checks() {
     let (address, signer) = start_with(RelayLimits {
         max_pending_operations: 4_096,
