@@ -50,7 +50,7 @@ use crate::{
     visit,
 };
 
-const MAX_CONNECTIONS: usize = 4096;
+const CLIENT_CONNECTIONS: usize = 2048;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests still running when the relay stops get this long.
@@ -356,7 +356,9 @@ async fn accept(
     tasks: TaskTracker,
     stop: CancellationToken,
 ) {
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let connections = Arc::new(Semaphore::new(
+        CLIENT_CONNECTIONS + front.service.shares.connector_sockets(),
+    ));
     loop {
         // Waiting for a permit first leaves excess connections in the
         // kernel's queue instead of accepting what cannot be served.
@@ -396,8 +398,10 @@ async fn accept(
         }
         let guard = Guard {
             _permit: permit,
-            _connection: held,
-            socket: Arc::default(),
+            places: Arc::new(Places {
+                connection: held.map(Arc::new),
+                socket: OnceLock::new(),
+            }),
         };
         let front = front.clone();
         let tls = tls.as_ref().map(|tls| tls.borrow().clone());
@@ -477,7 +481,7 @@ async fn connection(
         }
         // Few addresses carry everyone from here on; requests are counted
         // by the viewer's.
-        guard._connection = None;
+        guard.places = Arc::default();
     }
     // CloudFront asks for its own name, and passes no CONNECT on.
     let name = asked_name(&stream).filter(|_| front.service.config.cloudfront.is_none());
@@ -502,13 +506,13 @@ async fn http(
     guard: Guard,
     stop: CancellationToken,
 ) {
-    let socket = guard.socket.clone();
+    let places = guard.places.clone();
     let service = move |mut request: Request<Incoming>| {
-        let (front, socket) = (front.clone(), socket.clone());
+        let (front, places) = (front.clone(), places.clone());
         if let Some(name) = &name {
             request.extensions_mut().insert(name.clone());
         }
-        async move { front.serve(peer, lingering(request), &socket).await }
+        async move { front.serve(peer, lingering(request), &places).await }
     };
     serve_http(
         Guarded {
@@ -524,9 +528,16 @@ async fn http(
 /// What a connection holds for as long as it is open.
 struct Guard {
     _permit: OwnedSemaphorePermit,
-    _connection: Option<Held>,
+    places: Arc<Places>,
+}
+
+/// What a connection counts as.
+#[derive(Default)]
+struct Places {
+    /// One of its network's connections.
+    connection: Option<Arc<Held>>,
     /// A connector's place, once this is a connector's socket.
-    socket: Arc<OnceLock<Held>>,
+    socket: OnceLock<Held>,
 }
 
 /// A stream that takes its guard along.  A connection that is upgraded goes
@@ -669,19 +680,14 @@ struct Front {
 }
 
 impl Front {
-    async fn serve(
-        &self,
-        peer: SocketAddr,
-        request: Request<Body>,
-        socket: &OnceLock<Held>,
-    ) -> Response {
+    async fn serve(&self, peer: SocketAddr, request: Request<Body>, places: &Places) -> Response {
         let client = self.client_address(peer, &request);
         if self.service.config.address_header().is_none() {
-            return self.route(client, request, socket).await;
+            return self.route(client, request, places).await;
         }
         // The proxy's connections say nothing about who holds how many.
         match self.service.shares.connection(client.0) {
-            Some(held) => held.until_sent(self.route(client, request, socket).await),
+            Some(held) => held.until_sent(self.route(client, request, places).await),
             None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
@@ -690,7 +696,7 @@ impl Front {
         &self,
         client: ClientAddress,
         mut request: Request<Body>,
-        socket: &OnceLock<Held>,
+        places: &Places,
     ) -> Response {
         if request.method() == Method::CONNECT {
             // Its URI is the target's and not ours.
@@ -719,7 +725,7 @@ impl Front {
             .trim_end_matches('.')
             .to_ascii_lowercase();
         if host == self.relay_host {
-            return self.connector(client, request, socket).await;
+            return self.connector(client, request, places).await;
         }
         let Some(label) = self.service.config.label_of(&host) else {
             return StatusCode::MISDIRECTED_REQUEST.into_response();
@@ -816,8 +822,8 @@ impl Front {
     async fn connector(
         &self,
         client: ClientAddress,
-        request: Request<Body>,
-        socket: &OnceLock<Held>,
+        mut request: Request<Body>,
+        places: &Places,
     ) -> Response {
         if request.uri().path() == health::PATH {
             return health::answer(health::latest(&self.health));
@@ -825,13 +831,16 @@ impl Front {
         if !request.uri().path().starts_with(DEVICE_SOCKETS) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let Some(held) = self.service.shares.device_socket(client.0) else {
+        let shares = &self.service.shares;
+        let place = shares.device_socket(client.0, places.connection.clone());
+        let Some((held, proved)) = place else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
+        request.extensions_mut().insert(proved);
         let response = call(self.devices.clone(), request).await;
         // Anything else leaves an ordinary connection behind.
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            let _ = socket.set(held);
+            let _ = places.socket.set(held);
         }
         response
     }

@@ -57,8 +57,9 @@ pub const CONTROL_PATH: &str = "/v1/tunnel/control";
 const TOKEN_HOURS: i64 = 25;
 const TOKEN_REFRESH_MINUTES: i64 = 30;
 const CREDENTIAL_YEARS: i64 = 30;
-/// The most the relay takes.
-pub const MAX_TUNNELS_PER_USER: usize = 64;
+/// The most that a tenant's settings can give one account: as many as the
+/// relay's `max_devices` can be.
+pub const MAX_TUNNELS_PER_USER: usize = 1_000_000;
 
 /// Why no stream to a host could be opened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

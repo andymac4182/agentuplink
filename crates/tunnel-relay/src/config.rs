@@ -279,8 +279,10 @@ impl RelayLimits {
         if self.max_devices == 0 || self.max_devices > 1_000_000 {
             return Err(ConfigError::Invalid("max_devices must be 1..=1000000"));
         }
-        if self.max_devices_per_user == 0 || self.max_devices_per_user > 64 {
-            return Err(ConfigError::Invalid("max_devices_per_user must be 1..=64"));
+        if self.max_devices_per_user == 0 || self.max_devices_per_user > 1_000_000 {
+            return Err(ConfigError::Invalid(
+                "max_devices_per_user must be 1..=1000000",
+            ));
         }
         if self.max_queue_messages == 0 || self.max_queue_messages > 1_024 {
             return Err(ConfigError::Invalid("max_queue_messages must be 1..=1024"));

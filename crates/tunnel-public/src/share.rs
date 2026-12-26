@@ -11,13 +11,17 @@ use std::{
     collections::HashMap,
     fmt,
     net::{IpAddr, Ipv6Addr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use axum::{body::Body, response::Response};
 use http_body_util::BodyExt;
 use tokio::{sync::watch, time::Instant};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Streams for clients of the edge, of the 512 its routes admit.  The rest is for
@@ -100,9 +104,27 @@ struct Counts(watch::Sender<HashMap<Share, usize>>);
 pub struct Held {
     counts: Arc<Counts>,
     shares: Vec<Share>,
+    returned: AtomicBool,
 }
 
 impl Held {
+    /// Give it back before it is dropped.
+    fn give_back(&self) {
+        if self.returned.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.counts.0.send_modify(|counts| {
+            for share in &self.shares {
+                if let Some(count) = counts.get_mut(share) {
+                    *count -= 1;
+                    if *count == 0 {
+                        counts.remove(share);
+                    }
+                }
+            }
+        });
+    }
+
     /// Hold on until a response's body has ended.
     pub fn until_sent(self, response: Response) -> Response {
         response.map(|body| {
@@ -116,18 +138,14 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.counts.0.send_modify(|counts| {
-            for share in &self.shares {
-                if let Some(count) = counts.get_mut(share) {
-                    *count -= 1;
-                    if *count == 0 {
-                        counts.remove(share);
-                    }
-                }
-            }
-        });
+        self.give_back();
     }
 }
+
+/// Goes with a connector's socket to the relay, which tells it when the socket
+/// has proved its key.
+#[derive(Clone, Debug)]
+pub struct KeyProved(pub CancellationToken);
 
 pub struct Shares {
     counts: Arc<Counts>,
@@ -169,6 +187,7 @@ impl Shares {
         taken.then(|| Held {
             counts: self.counts.clone(),
             shares: wanted.into_iter().map(|(share, _)| share).collect(),
+            returned: AtomicBool::new(false),
         })
     }
 
@@ -242,8 +261,20 @@ impl Shares {
         });
     }
 
-    /// A place for a connector's socket that may start to prove its key.
-    pub fn device_socket(&self, client: IpAddr) -> Option<Held> {
+    /// How many sockets the connectors may have.
+    pub fn connector_sockets(&self) -> usize {
+        self.connectors
+    }
+
+    /// A place for a connector's socket that may start to prove its key, and
+    /// what to tell once it has.  From then on it counts as a connector's and
+    /// no longer as one of its network's connections: many machines of a cloud
+    /// can share one address.
+    pub fn device_socket(
+        &self,
+        client: IpAddr,
+        connection: Option<Arc<Held>>,
+    ) -> Option<(Held, KeyProved)> {
         let network = Network::of(client);
         let known = self.known.send_if_modified(|known| {
             known
@@ -259,11 +290,20 @@ impl Shares {
         };
         let socket = self.take(vec![(Share::Connectors, self.connectors)])?;
         let unproven = self.take(vec![share])?;
+        let proved = CancellationToken::new();
+        let told = proved.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(PROOF_TIME).await;
+            // A socket that failed keeps its place, so failing is not faster.
+            if tokio::time::timeout(PROOF_TIME, told.cancelled())
+                .await
+                .is_ok()
+                && let Some(connection) = connection
+            {
+                connection.give_back();
+            }
             drop(unproven);
         });
-        Some(socket)
+        Some((socket, KeyProved(proved)))
     }
 }
 
@@ -342,7 +382,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn strangers_cannot_take_the_sockets_of_connectors() {
         let shares = Shares::new(100);
-        let open = |client| shares.device_socket(ip(client)).is_some();
+        let open = |client| shares.device_socket(ip(client), None).is_some();
         for _ in 0..SOCKETS_OF_OTHERS {
             assert!(open("203.0.113.1"));
         }
@@ -354,16 +394,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_proved_socket_makes_room_for_the_next() {
+        let shares = Shares::new(1000);
+        let client = ip("203.0.113.3");
+        shares.enrolled(client);
+        let mut open = Vec::new();
+        for _ in 0..CONNECTIONS_PER_CLIENT * 2 {
+            let connection = Arc::new(shares.connection(client).unwrap());
+            let (held, KeyProved(proved)) = shares
+                .device_socket(client, Some(connection.clone()))
+                .unwrap();
+            open.push((connection, held));
+            proved.cancel();
+            tokio::task::yield_now().await;
+        }
+        // One that is silent keeps its place for as long as it may take.
+        let silent: Vec<_> = (0..SOCKETS_PER_KNOWN)
+            .map(|_| shares.device_socket(client, None).unwrap())
+            .collect();
+        assert!(shares.device_socket(client, None).is_none());
+        tokio::time::sleep(PROOF_TIME * 2).await;
+        assert!(shares.device_socket(client, None).is_some());
+        drop((silent, open));
+        tokio::time::sleep(PROOF_TIME * 2).await;
+        assert!(shares.counts.0.borrow().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn connectors_leave_the_relay_room_for_other_devices() {
         let shares = Shares::new(1);
         shares.enrolled(ip("203.0.113.3"));
         let mut open = Vec::new();
-        while let Some(held) = shares.device_socket(ip("203.0.113.3")) {
+        while let Some(held) = shares.device_socket(ip("203.0.113.3"), None) {
             open.push(held);
             tokio::time::sleep(PROOF_TIME * 2).await;
         }
         assert_eq!(open.len(), SOCKETS_PER_CONNECTOR + SOCKETS_TO_SPARE);
         open.pop();
-        assert!(shares.device_socket(ip("203.0.113.3")).is_some());
+        assert!(shares.device_socket(ip("203.0.113.3"), None).is_some());
     }
 }
