@@ -1,6 +1,7 @@
 //! Typed request/response heads, strict parsing, and validated encoding.
 
 use core::fmt;
+use std::borrow::Cow;
 
 use crate::error::CodecError;
 use crate::json::{self, Json};
@@ -156,52 +157,57 @@ const RESPONSE_KEYS: [&str; 3] = ["status", "headers", "body_length"];
 
 /// Split a top-level object into exactly the expected keys, in `keys` order.
 fn exact_fields<'a, const N: usize>(
-    value: &'a Json,
+    value: Json<'a>,
     keys: [&str; N],
-) -> Result<[&'a Json; N], CodecError> {
+) -> Result<[Json<'a>; N], CodecError> {
     let Json::Object(entries) = value else {
         return Err(CodecError::NotAnObject);
     };
-    let mut found: [Option<&Json>; N] = [None; N];
+    let mut found: [Option<Json<'a>>; N] = [const { None }; N];
     for (key, entry) in entries {
-        let Some(index) = keys.iter().position(|candidate| candidate == key) else {
+        let Some(index) = keys.iter().position(|candidate| *candidate == key) else {
             return Err(CodecError::UnknownKey);
         };
         // The parser has already rejected duplicate keys.
         found[index] = Some(entry);
     }
-    let mut out: [&Json; N] = [&Json::Null; N];
+    let mut out: [Json<'a>; N] = [const { Json::Null }; N];
     for (slot, entry) in out.iter_mut().zip(found) {
         *slot = entry.ok_or(CodecError::MissingKey)?;
     }
     Ok(out)
 }
 
-fn as_str(value: &Json) -> Result<&str, CodecError> {
+fn as_text(value: Json<'_>) -> Result<Cow<'_, str>, CodecError> {
     match value {
         Json::String(text) => Ok(text),
         _ => Err(CodecError::WrongType),
     }
 }
 
-fn parse_headers(value: &Json) -> Result<Vec<HeaderField>, CodecError> {
+fn parse_headers(value: Json<'_>) -> Result<Vec<HeaderField>, CodecError> {
     let Json::Array(items) = value else {
         return Err(CodecError::WrongType);
     };
     items
-        .iter()
-        .map(|item| match item {
-            Json::Array(pair) => match pair.as_slice() {
-                [Json::String(name), Json::String(value)] => Ok(HeaderField::new(name, value)),
+        .into_iter()
+        .map(|item| {
+            let Json::Array(pair) = item else {
+                return Err(CodecError::WrongType);
+            };
+            match <[Json<'_>; 2]>::try_from(pair) {
+                Ok([Json::String(name), Json::String(value)]) => Ok(HeaderField {
+                    name: name.into_owned(),
+                    value: value.into_owned(),
+                }),
                 _ => Err(CodecError::WrongType),
-            },
-            _ => Err(CodecError::WrongType),
+            }
         })
         .collect()
 }
 
 /// Parse a canonical unsigned decimal `body_length`.
-fn parse_body_length(value: &Json) -> Result<Option<u64>, CodecError> {
+fn parse_body_length(value: &Json<'_>) -> Result<Option<u64>, CodecError> {
     match value {
         Json::Null => Ok(None),
         Json::String(text) => parse_canonical_u64(text).map(Some),
@@ -237,39 +243,43 @@ pub fn parse_request_head(
 ) -> Result<RequestHead, CodecError> {
     let value = json::parse(payload)?;
     let [method, path, query, http_version, headers, body_length] =
-        exact_fields(&value, REQUEST_KEYS)?;
-    let method = Method::parse(as_str(method)?)?;
-    let path = as_str(path)?;
-    let query = as_str(query)?;
-    let http_version = match as_str(http_version)? {
+        exact_fields(value, REQUEST_KEYS)?;
+    let method = Method::parse(&as_text(method)?)?;
+    let path = as_text(path)?;
+    let query = as_text(query)?;
+    let http_version = match &*as_text(http_version)? {
         "1.1" => HttpVersion::Http11,
         "2" => HttpVersion::Http2,
         _ => return Err(CodecError::InvalidHttpVersion),
     };
     let headers = parse_headers(headers)?;
-    let body_length = parse_body_length(body_length)?;
-
-    policy
-        .validate_request_path(path)
-        .map_err(CodecError::InvalidPath)?;
-    if !policy.route_allowed(method, path) {
-        return Err(CodecError::RouteNotAllowed);
-    }
-    if !policy.version_allowed(http_version) {
-        return Err(CodecError::HttpVersionNotAllowed);
-    }
-    validate_query(query, &policy.query).map_err(CodecError::InvalidQuery)?;
-    validate_headers(&headers, &policy.headers).map_err(header_error)?;
+    let body_length = parse_body_length(&body_length)?;
     let head = RequestHead {
         method,
-        path: path.to_owned(),
-        query: query.to_owned(),
+        path: path.into_owned(),
+        query: query.into_owned(),
         http_version,
         headers,
         body_length,
     };
-    validate_websocket_request(&head, policy)?;
+    check_request_head(&head, policy)?;
     Ok(head)
+}
+
+/// Everything a request head must satisfy beyond its JSON form.
+fn check_request_head(head: &RequestHead, policy: &RequestPolicy) -> Result<(), CodecError> {
+    policy
+        .validate_request_path(&head.path)
+        .map_err(CodecError::InvalidPath)?;
+    if !policy.route_allowed(head.method, &head.path) {
+        return Err(CodecError::RouteNotAllowed);
+    }
+    if !policy.version_allowed(head.http_version) {
+        return Err(CodecError::HttpVersionNotAllowed);
+    }
+    validate_query(&head.query, &policy.query).map_err(CodecError::InvalidQuery)?;
+    validate_headers(&head.headers, &policy.headers).map_err(header_error)?;
+    validate_websocket_request(head, policy)
 }
 
 /// Parse and validate a response head payload against the response policy.
@@ -283,33 +293,53 @@ pub fn parse_response_head(
     request_method: Method,
 ) -> Result<ResponseHead, CodecError> {
     let value = json::parse(payload)?;
-    let [status, headers, body_length] = exact_fields(&value, RESPONSE_KEYS)?;
+    let [status, headers, body_length] = exact_fields(value, RESPONSE_KEYS)?;
     let status = match status {
         Json::Number(lexeme) => parse_status(lexeme)?,
         _ => return Err(CodecError::WrongType),
     };
     let headers = parse_headers(headers)?;
-    let body_length = parse_body_length(body_length)?;
-    let describes = policy.headers.passes_through() && describes_a_body(request_method, status);
+    let body_length = parse_body_length(&body_length)?;
+    let head = ResponseHead {
+        status,
+        headers,
+        body_length,
+    };
+    check_response_head(&head, policy, request_method)?;
+    Ok(head)
+}
+
+/// Everything a response head must satisfy beyond its JSON form.
+fn check_response_head(
+    head: &ResponseHead,
+    policy: &ResponsePolicy,
+    request_method: Method,
+) -> Result<(), CodecError> {
+    let ResponseHead {
+        status,
+        headers,
+        body_length,
+    } = head;
+    if !STATUSES.contains(status) {
+        return Err(CodecError::InvalidStatus);
+    }
+    let describes = policy.headers.passes_through() && describes_a_body(request_method, *status);
     if describes && let Some(at) = headers.iter().position(|field| field.name == LENGTH) {
         parse_canonical_u64(&headers[at].value)?;
         let mut others = headers.clone();
         others.remove(at);
         validate_headers(&others, &policy.headers).map_err(header_error)?;
     } else {
-        validate_headers(&headers, &policy.headers).map_err(header_error)?;
+        validate_headers(headers, &policy.headers).map_err(header_error)?;
     }
-    if requires_zero_body(request_method, status) && body_length != Some(0) {
+    if requires_zero_body(request_method, *status) && *body_length != Some(0) {
         return Err(CodecError::ZeroBodyRequired);
     }
-    let head = ResponseHead {
-        status,
-        headers,
-        body_length,
-    };
-    validate_websocket_response(&head, policy)?;
-    Ok(head)
+    validate_websocket_response(head, policy)
 }
+
+/// The statuses a response head can carry.
+const STATUSES: core::ops::RangeInclusive<u16> = 200..=599;
 
 /// Integer-only status: no sign, fraction, or exponent, 200..=599.
 fn parse_status(lexeme: &str) -> Result<u16, CodecError> {
@@ -319,7 +349,7 @@ fn parse_status(lexeme: &str) -> Result<u16, CodecError> {
     let status = lexeme
         .parse::<u16>()
         .map_err(|_| CodecError::InvalidStatus)?;
-    if (200..=599).contains(&status) {
+    if STATUSES.contains(&status) {
         Ok(status)
     } else {
         Err(CodecError::InvalidStatus)
@@ -340,6 +370,17 @@ pub const fn describes_a_body(request_method: Method, status: u16) -> bool {
 #[must_use]
 pub const fn requires_zero_body(request_method: Method, status: u16) -> bool {
     matches!(request_method, Method::Head) || matches!(status, 204 | 205 | 304)
+}
+
+/// Room for the keys, the method, the version and the length of either head.
+const JSON_FRAME_LEN: usize = 128;
+
+/// The JSON size of `headers` when no character needs an escape.
+fn headers_json_len(headers: &[HeaderField]) -> usize {
+    headers
+        .iter()
+        .map(|field| field.name.len() + field.value.len() + r#"["",""],"#.len())
+        .sum()
 }
 
 fn write_headers(headers: &[HeaderField], out: &mut String) {
@@ -371,7 +412,10 @@ fn write_body_length(body_length: Option<u64>, out: &mut String) {
 /// Serialize a request head to JSON without validation.
 #[must_use]
 pub fn request_head_json(head: &RequestHead) -> String {
-    let mut out = String::from("{\"method\":");
+    let mut out = String::with_capacity(
+        JSON_FRAME_LEN + head.path.len() + head.query.len() + headers_json_len(&head.headers),
+    );
+    out.push_str("{\"method\":");
     json::write_string(head.method.as_str(), &mut out);
     out.push_str(",\"path\":");
     json::write_string(&head.path, &mut out);
@@ -390,7 +434,10 @@ pub fn request_head_json(head: &RequestHead) -> String {
 /// Serialize a response head to JSON without validation.
 #[must_use]
 pub fn response_head_json(head: &ResponseHead) -> String {
-    let mut out = format!("{{\"status\":{},\"headers\":", head.status);
+    let mut out = String::with_capacity(JSON_FRAME_LEN + headers_json_len(&head.headers));
+    out.push_str("{\"status\":");
+    out.push_str(&head.status.to_string());
+    out.push_str(",\"headers\":");
     write_headers(&head.headers, &mut out);
     out.push_str(",\"body_length\":");
     write_body_length(head.body_length, &mut out);
@@ -398,9 +445,9 @@ pub fn response_head_json(head: &ResponseHead) -> String {
     out
 }
 
-/// Append a complete REQUEST_HEAD record.  The serialized JSON is re-parsed
-/// with the same strict validator and policy, so the encoder cannot emit a
-/// head its peer would reject.
+/// Append a complete REQUEST_HEAD record.  The head passes the same checks
+/// that its peer makes after parsing, so the encoder cannot emit a head its
+/// peer would reject.  Builds with debug assertions also parse the JSON back.
 ///
 /// # Errors
 /// Any validation error, or [`CodecError::HeadTooLarge`].
@@ -413,10 +460,12 @@ pub fn encode_request_head(
     if text.len() > MAX_HEAD_PAYLOAD_LEN {
         return Err(CodecError::HeadTooLarge);
     }
-    let reparsed = parse_request_head(text.as_bytes(), policy)?;
-    if reparsed != *head {
-        return Err(CodecError::EncoderRoundTrip);
-    }
+    let checked = check_request_head(head, policy);
+    debug_assert_eq!(
+        parse_request_head(text.as_bytes(), policy),
+        checked.map(|()| head.clone()),
+    );
+    checked?;
     encode_record(RecordKind::RequestHead, text.as_bytes(), out)
 }
 
@@ -434,9 +483,11 @@ pub fn encode_response_head(
     if text.len() > MAX_HEAD_PAYLOAD_LEN {
         return Err(CodecError::HeadTooLarge);
     }
-    let reparsed = parse_response_head(text.as_bytes(), policy, request_method)?;
-    if reparsed != *head {
-        return Err(CodecError::EncoderRoundTrip);
-    }
+    let checked = check_response_head(head, policy, request_method);
+    debug_assert_eq!(
+        parse_response_head(text.as_bytes(), policy, request_method),
+        checked.map(|()| head.clone()),
+    );
+    checked?;
     encode_record(RecordKind::ResponseHead, text.as_bytes(), out)
 }

@@ -176,11 +176,17 @@ async fn response_ack_never_clears_request_ack_debt_or_renews_its_deadline() {
         .entry(44)
         .or_default()
         .record_ack(1);
+    // The writer has no room, or the FORGET would send that ACK at once.
+    while actor.active.tx.try_send(CarrierCommand::Barrier).is_ok() {}
     let message = control(forget.clone(), ack);
     actor
         .handle_control(message.clone())
         .await
         .expect("valid receipt");
+    drain_carrier(&mut carrier);
+    actor
+        .queue_pending_forget_barriers(vec![44])
+        .expect("the writer has room again");
     assert_eq!(c2r(&actor, 44), (ack.sequence, None, ack.received_bytes));
     let deadline = actor.pending_forgets[&44]
         .proof
