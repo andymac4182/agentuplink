@@ -956,7 +956,7 @@ async fn e1_27_the_cleanup_guard_reports_a_cancelled_admission() {
         if cancelled {
             token.cancel();
         }
-        drop(dispatcher.guard_with_admission(
+        drop(dispatcher.guard(
             super::TerminalCleanup::EchoStream {
                 key: fixture.key.clone(),
                 stream_id: fixture.stream_id,
@@ -964,6 +964,7 @@ async fn e1_27_the_cleanup_guard_reports_a_cancelled_admission() {
                 cause: None,
                 peer_admission: PeerAdmissionAtClose::LiveOrLocal,
             },
+            None,
             Some(admission),
         ));
         assert_eq!(

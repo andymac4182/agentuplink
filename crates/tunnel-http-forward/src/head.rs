@@ -290,7 +290,15 @@ pub fn parse_response_head(
     };
     let headers = parse_headers(headers)?;
     let body_length = parse_body_length(body_length)?;
-    validate_headers(&headers, &policy.headers).map_err(header_error)?;
+    let describes = policy.headers.passes_through() && describes_a_body(request_method, status);
+    if describes && let Some(at) = headers.iter().position(|field| field.name == LENGTH) {
+        parse_canonical_u64(&headers[at].value)?;
+        let mut others = headers.clone();
+        others.remove(at);
+        validate_headers(&others, &policy.headers).map_err(header_error)?;
+    } else {
+        validate_headers(&headers, &policy.headers).map_err(header_error)?;
+    }
     if requires_zero_body(request_method, status) && body_length != Some(0) {
         return Err(CodecError::ZeroBodyRequired);
     }
@@ -316,6 +324,16 @@ fn parse_status(lexeme: &str) -> Result<u16, CodecError> {
     } else {
         Err(CodecError::InvalidStatus)
     }
+}
+
+const LENGTH: &str = "content-length";
+
+/// Whether a `content-length` in this response is about a body that another
+/// request would get (RFC 9110, section 8.6).  A service that passes responses
+/// through as they are has it as an ordinary field; it frames nothing.
+#[must_use]
+pub const fn describes_a_body(request_method: Method, status: u16) -> bool {
+    matches!(request_method, Method::Head) && !matches!(status, 204 | 205) || status == 304
 }
 
 /// Responses to HEAD and statuses 204, 205, and 304 carry no body.

@@ -107,6 +107,7 @@ fn attach(fixture: &mut FreezeFixture, path: DataPath, now_ms: u64) -> Option<Wa
         rx,
         warm: None,
         disconnecting: Default::default(),
+        place: None,
     };
     fixture
         .actor
@@ -216,6 +217,37 @@ async fn without_a_permit_the_candidate_quiesces_at_once() {
     assert!(attach(&mut fixture, DataPath::WebSocket, now_ms).is_none());
     assert_eq!(fixture.phase(), RotationPhase::Quiescing);
     assert_eq!(counters(&fixture).skipped_permits, 1);
+}
+
+/// A relay with more than eight rotation slots has one free as soon as the
+/// ninth session warms its candidate.  Counted against eight, the timer that
+/// starts the next one was cleared until the policy's tick.
+#[tokio::test]
+async fn warming_frees_a_slot_of_all_that_the_relay_has() {
+    let mut fixture = FreezeFixture::new("warm-slots", false);
+    fixture.actor.options.limits.max_devices = 1_025;
+    let slots = fixture.actor.rotation_slots();
+    assert_eq!(slots, 9);
+    let other = |index: u128| {
+        let mut key = fixture.key.clone();
+        key.device_id = Uuid::from_u128(90_000 + index);
+        key
+    };
+    let preparing = (0..8).map(other).chain([fixture.key.clone()]);
+    let waiting = super::super::fleet_rotation::DeferredRotation {
+        due_at: Instant::now(),
+        key: other(8),
+    };
+    let refill = &mut fixture.actor.scheduled_rotation_refill;
+    refill.begin_tick(preparing.collect::<Vec<_>>(), vec![waiting], slots);
+    assert!(refill.next_deadline().is_none(), "every slot is taken");
+
+    let now_ms = make_busy(&mut fixture, true, 10 * MIB);
+    attach(&mut fixture, DataPath::WebSocket, now_ms).expect("candidate");
+
+    let refill = &mut fixture.actor.scheduled_rotation_refill;
+    assert_eq!(refill.preparing_len(), 8);
+    assert!(refill.next_deadline().is_some(), "the next one starts soon");
 }
 
 #[tokio::test]

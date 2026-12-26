@@ -9,7 +9,11 @@ use bytes::Bytes;
 use http::Response;
 use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
-use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
+use tokio::{
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 use tunnel_identity::TlsIdentity;
 
@@ -22,7 +26,23 @@ pub type Handler = Arc<dyn Fn(Incoming) -> Pin<Box<dyn Future<Output = ()> + Sen
 /// The listener bounds connections that are still being set up.  Once the
 /// application has admitted one to its own bounded pool, [`Incoming`] gives
 /// the place back, so connected devices do not use up the listener.
-pub type Place = Box<dyn Send>;
+pub type Place = Box<dyn Send + Sync>;
+
+/// What one connection occupies now: its listener place, or after admission
+/// what the application gave to [`Incoming::hold`].  The connection owns it
+/// until it is closed, so one that lingers after its handler still counts.
+#[derive(Clone)]
+pub(crate) struct Occupied(Arc<watch::Sender<Option<Place>>>);
+
+impl Occupied {
+    pub(crate) fn new(place: Place) -> Self {
+        Self(Arc::new(watch::Sender::new(Some(place))))
+    }
+
+    fn admitted(&self, instead: Option<Place>) {
+        drop(self.0.send_replace(instead));
+    }
+}
 
 pub(crate) enum Pending {
     H3 {
@@ -44,7 +64,8 @@ pub struct Incoming {
     addr: SocketAddr,
     stream: Pending,
     large_windows: bool,
-    place: Place,
+    occupied: Occupied,
+    instead: Option<Place>,
 }
 
 impl Incoming {
@@ -55,7 +76,7 @@ impl Incoming {
         addr: SocketAddr,
         stream: Pending,
         large_windows: bool,
-        place: Place,
+        occupied: Occupied,
     ) -> Self {
         Self {
             role,
@@ -64,8 +85,17 @@ impl Incoming {
             addr,
             stream,
             large_windows,
-            place,
+            occupied,
+            instead: None,
         }
+    }
+
+    /// What the connection occupies from its acceptance until it is closed,
+    /// in place of the listener's place.  A refused one keeps that place.
+    #[must_use]
+    pub fn hold(mut self, instead: Place) -> Self {
+        self.instead = Some(instead);
+        self
     }
 
     pub fn role(&self) -> Role {
@@ -115,7 +145,8 @@ impl Incoming {
             addr,
             stream,
             large_windows,
-            place,
+            occupied,
+            instead,
             ..
         } = self;
         let large = profile.is_large() && large_windows;
@@ -146,7 +177,7 @@ impl Incoming {
                 if large {
                     socket.set_window_profile(profile);
                 }
-                drop(place);
+                occupied.admitted(instead);
                 Ok(socket)
             }
             Pending::H2 { stream, upgrade } => {
@@ -162,7 +193,7 @@ impl Incoming {
                 if large {
                     socket.set_window_profile(profile);
                 }
-                drop(place);
+                occupied.admitted(instead);
                 Ok(socket)
             }
         }
@@ -317,6 +348,7 @@ async fn connection(
     server_profile: WindowProfile,
     place: Place,
 ) -> Result<(), Error> {
+    let occupied = Occupied::new(place);
     let setup = async {
         let quic = incoming.await.map_err(|_| Error::Transport)?;
         let chain = quic
@@ -368,7 +400,7 @@ async fn connection(
                     connection: quic.clone(),
                 },
                 server_profile.is_large() && handshake::large_flow_requested(request.headers()),
-                place,
+                occupied.clone(),
             )),
             Err(error) => {
                 let status = match error {

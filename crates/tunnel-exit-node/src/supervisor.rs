@@ -23,7 +23,10 @@
 //! pinned ([`crate::credentials::PinnedCredentials::from_pem`]) -- no
 //! credential file.
 
-use std::time::SystemTime;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
+};
 
 use tokio_util::sync::CancellationToken;
 
@@ -1007,6 +1010,8 @@ enum SessionEnd {
         /// The least wait the relay asked for before a retry: a
         /// `CONNECTION_LIMIT` refusal's `retry_after_ms` (M6-C194).
         retry_after: Option<std::time::Duration>,
+        /// Whether the relay may have registered it: its HELLO went out.
+        hello_sent: bool,
     },
 }
 
@@ -1413,14 +1418,28 @@ struct ReconnectState {
     failures: u32,
     /// Sessions that became ready in this process.
     sessions: u64,
-    /// When this process last lost a ready session, or an attempt that the
-    /// relay did not refuse as busy.  The relay may hold either for a while.
+    /// When this process last lost a ready session, or an attempt that may
+    /// have registered.  The relay may hold either for a while.
     last_own_end: Option<tokio::time::Instant>,
     /// When the supervisor started; `None` only in tests that do not say.
     started: Option<tokio::time::Instant>,
 }
 
 impl ReconnectState {
+    /// An attempt sent its HELLO and then failed with `cause`, before a
+    /// session was ready.  Unless the relay refused it, it may have taken the
+    /// owner slot: a relay that a whole fleet returns to answers late.  Without
+    /// this the next refusal, a minute after the session, ended the supervisor.
+    ///
+    /// An attempt that never got as far as a HELLO must not come here.  Failed
+    /// dials would otherwise keep a second process for the same device
+    /// retrying against the first one for good.
+    fn may_have_registered(&mut self, cause: Cause, now: tokio::time::Instant) {
+        if cause.reconnect_class() == ReconnectClass::Retryable {
+            self.last_own_end = Some(now);
+        }
+    }
+
     fn decide(
         &mut self,
         policy: &ReconnectPolicy,
@@ -1437,12 +1456,6 @@ impl ReconnectState {
             }
         }
         let class = cause.reconnect_class();
-        // An attempt that ran out of time may have taken the owner slot: a
-        // relay that a whole fleet returns to answers late.  Without this the
-        // next refusal, a minute after the session, ended the supervisor.
-        if class != ReconnectClass::OwnerBusy {
-            self.last_own_end = Some(now);
-        }
         let retryable = match class {
             ReconnectClass::Retryable | ReconnectClass::RetryableAtMax => true,
             ReconnectClass::Terminal => false,
@@ -2003,11 +2016,14 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 error,
                 ready,
                 retry_after,
-            } => (
-                policy.tolerance.resilience.classify(error),
-                ready,
-                retry_after,
-            ),
+                hello_sent,
+            } => {
+                let error = policy.tolerance.resilience.classify(error);
+                if hello_sent {
+                    state.may_have_registered(error.cause, tokio::time::Instant::now());
+                }
+                (error, ready, retry_after)
+            }
         };
         let decision = state.decide(
             &policy,
@@ -2142,7 +2158,8 @@ async fn run_one_session<S: StopSource, O: Observer>(
         cancellation: cancellation.clone(),
         profile: crate::TransportProfile::M2,
     };
-    let connect = crate::connect_with_http_handlers(options, handlers);
+    let hello_sent = AtomicBool::new(false);
+    let connect = crate::connect_and_note_hello(options, handlers, &hello_sent);
     tokio::pin!(connect);
     // `biased`, connect first: when the attempt completes in the same poll
     // as a stop request, the session **is** ready (`connect_m2` published
@@ -2162,6 +2179,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
                     error: attempt_error(error, config, unix_now()),
                     ready: None,
                     retry_after,
+                    hello_sent: hello_sent.load(Ordering::Relaxed),
                 });
             }
         },
@@ -2242,6 +2260,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
                 error,
                 ready: Some((session_id.unwrap_or_default(), lasted)),
                 retry_after: None,
+                hello_sent: true,
             })
         }
     }
@@ -3982,24 +4001,48 @@ mod tests {
         let policy = policy(1_000, 60_000, 0);
         let mut state = ReconnectState::default();
         let lost = tokio::time::Instant::now();
-        let mut decide = |cause, after_s| {
+        let mut decide = |cause, hello_sent, after_s| {
             let at = lost + std::time::Duration::from_secs(after_s);
+            if hello_sent {
+                state.may_have_registered(cause, at);
+            }
             state.decide(&policy, cause, None, at, 0)
         };
-        for (cause, after_s) in [
-            (Cause::TransportError, 0),
-            (Cause::DeadlineExceeded, 70),
-            (Cause::OwnerBusy, 85),
-            (Cause::OwnerBusy, 129),
+        for (cause, hello_sent, after_s) in [
+            (Cause::TransportError, true, 0),
+            (Cause::DeadlineExceeded, true, 70),
+            (Cause::OwnerBusy, true, 85),
+            // Neither being refused nor failing to reach the relay moves the
+            // window: a second process would then retry for good.
+            (Cause::TransportError, false, 120),
+            (Cause::OwnerBusy, true, 129),
         ] {
-            let decision = decide(cause, after_s);
+            let decision = decide(cause, hello_sent, after_s);
             assert!(
                 matches!(decision, ReconnectDecision::Retry { .. }),
                 "{cause:?} after {after_s} s: {decision:?}"
             );
         }
-        // Being refused does not move the window.
-        assert_eq!(decide(Cause::OwnerBusy, 130), ReconnectDecision::Exit);
+        assert_eq!(decide(Cause::OwnerBusy, true, 130), ReconnectDecision::Exit);
+    }
+
+    /// A second process for a device that is connected already is refused as
+    /// busy, and now and then cannot dial.  With no startup grace the first
+    /// refusal ends it, whatever failed before.
+    #[test]
+    fn failed_dials_never_open_the_owner_busy_window() {
+        let policy = policy(1_000, 60_000, 0);
+        let mut state = ReconnectState::default();
+        let start = tokio::time::Instant::now();
+        for after_s in (0..300).step_by(5) {
+            let at = start + std::time::Duration::from_secs(after_s);
+            let dial = state.decide(&policy, Cause::TransportError, None, at, 0);
+            assert!(matches!(dial, ReconnectDecision::Retry { .. }), "{dial:?}");
+            assert_eq!(
+                state.decide(&policy, Cause::OwnerBusy, None, at, 0),
+                ReconnectDecision::Exit
+            );
+        }
     }
 
     /// Review round 2, item 1: a process started again right after its

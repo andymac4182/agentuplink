@@ -315,6 +315,48 @@ async fn an_accepted_association_leaves_its_place_to_the_next() {
     .expect("associations timed out");
 }
 
+/// What still has a connection counts: a refused one until it is closed, and
+/// after a session whatever the application gave for it.
+#[tokio::test]
+async fn a_connection_counts_until_it_is_closed() {
+    timeout(Duration::from_secs(20), async {
+        let admitted = Arc::new(Semaphore::new(1));
+        let sessions = admitted.clone();
+        let fixture = Fixture::start(
+            "device",
+            Arc::new(move |incoming| {
+                let sessions = sessions.clone();
+                Box::pin(async move {
+                    if incoming.ticket() == Some("refuse") {
+                        let _ = incoming.reject(429).await;
+                        return;
+                    }
+                    let permit = sessions.try_acquire_owned().expect("one session");
+                    let incoming = incoming.hold(Box::new(permit));
+                    let mut socket = incoming.accept(MAX_FRAME_LEN).await.expect("accept");
+                    let _ = socket.next().await;
+                })
+            }),
+        )
+        .await;
+        let mut socket = fixture
+            .dial(Carrier::H3, Role::Data, Some("stay"))
+            .await
+            .expect("dial");
+        assert_eq!(admitted.available_permits(), 0);
+        // The handler ends on this message, and the client stays.
+        socket.send(Message::Binary(vec![1].into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(admitted.available_permits(), 0, "the connection is open");
+        drop(socket);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(admitted.available_permits(), 1);
+        fixture.shutdown().await;
+    })
+    .await
+    .expect("counting timed out");
+}
+
 /// Send many small messages, then read as many from the peer. Neither side
 /// reads until everything has arrived.
 async fn exchange_unread_burst(socket: &mut Socket, count: u32) -> Result<u32, Error> {
