@@ -18,8 +18,9 @@ use tunnel_sealed::{
 
 use crate::{
     addresses::{self, join},
+    http_proxy::{default_file, is_proxied},
     links::{App, WEB_SCOPES, hostname, link as link_host},
-    support::{Answer, Connector, DOMAIN, Deployment, ENVIRONMENT_ID, Host},
+    support::{Answer, BYTE_STREAMS, Connector, DOMAIN, Deployment, ENVIRONMENT_ID, Host},
 };
 
 const INVITE_LASTS: Duration = Duration::from_secs(60);
@@ -313,5 +314,59 @@ async fn without_it_the_path_is_the_services_own() {
     }
     machine.running.stop().await;
     machine.host.stop();
+    deployment.stop().await;
+}
+
+/// The relay moves devices between its two ways to them.  Whatever is sealed
+/// goes on over the one it began on, and what begins later takes the new one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_sealed_connection_goes_on_while_the_path_changes() {
+    let deployment = Deployment::empty().await;
+    let file = default_file(&deployment);
+    let off = file.replace("[adapter]", &format!("{BYTE_STREAMS}\n[adapter]"));
+    deployment.add_file("home", &file).await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let (token, _) = join(&home, &host, ("app", "service", None), ("ann", "yes"))
+        .await
+        .expect("an address");
+    let running = deployment.connect_sealed(&token, "machine", Some(sealing(&host, false)));
+    running.ready().await;
+    let store = Store::in_state(&deployment.directory.join("machine"));
+    let invite = store
+        .invite(INVITE_LASTS)
+        .expect("files")
+        .expect("an invite");
+    let key = AppKey::generate().expect("key");
+    let mut apps = Vec::new();
+    let text = "what the relay cannot read, and so cannot pack. ".repeat(4000);
+    for (file, proxied) in [(&file, true), (&off, false), (&file, true)] {
+        deployment.update(file).await;
+        assert_eq!(is_proxied(&deployment).await, proxied);
+        let mut app = open(&deployment, &address(), invite.machine, &key, Some(&invite))
+            .await
+            .expect("a connection");
+        seen(&mut app, "").await.expect("an answer");
+        apps.push(app);
+        for app in &mut apps {
+            let got = seen(app, &text).await.expect("an answer");
+            assert_eq!(got["body"], *text);
+        }
+        // The first TLS bytes, beside the request, reach the machine and its
+        // word for that comes back.
+        let mut request = format!("wss://{}{PATH}", address())
+            .into_client_request()
+            .expect("request");
+        let first = "FgMBAA".parse().expect("a header");
+        request.headers_mut().insert("x-sealed-hello", first);
+        let stream = deployment.dial(&address()).await;
+        let (_socket, answer) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .expect("a WebSocket");
+        assert_eq!(answer.headers()["x-sealed-hello"], "read");
+    }
+    running.stop().await;
+    host.stop();
     deployment.stop().await;
 }
