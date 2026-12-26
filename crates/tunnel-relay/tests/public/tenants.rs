@@ -435,3 +435,32 @@ async fn new_keys_end_every_tunnel_until_its_host_is_linked_again() {
     host.stop();
     deployment.stop().await;
 }
+
+/// What an earlier key made is looked for once for each key, and not again
+/// whenever something else in the tenant's file changes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn only_a_new_key_has_every_address_read() {
+    let deployment = Deployment::start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    link(&home, &home.session("ann").await, &host).await;
+    let index = format!("{}:idx:addresses:", deployment.config.redis_namespace);
+    let mut commands = deployment.watch_redis(&index).await;
+    let mut reads = || {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|line| line.contains("\"SMEMBERS\""))
+            .count()
+    };
+    let on = deployment.settings("home", "");
+    let off = format!("http_body_zstd = false\n{on}");
+    for file in [off.as_str(), on.as_str(), off.as_str()] {
+        deployment.update(file).await;
+        assert_eq!(reads(), 0);
+    }
+    let settings = deployment.settings("home", "key_generation = 2");
+    deployment.update(&settings).await;
+    assert_eq!(reads(), 1);
+    host.stop();
+    deployment.stop().await;
+}
