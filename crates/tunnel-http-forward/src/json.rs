@@ -355,7 +355,7 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(parse(b" -0.5e+10 "), Ok(Json::Number("-0.5e+10".into())));
+        assert_eq!(parse(b" -0.5e+10 "), Ok(Json::Number("-0.5e+10")));
         assert_eq!(
             parse(format!("\"{e}d83d{e}de00{e}00e9\\/\"", e = UESC).as_bytes()),
             Ok(Json::String("\u{1F600}\u{e9}/".into()))
