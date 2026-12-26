@@ -3278,6 +3278,8 @@ impl PeerPool {
         let room = self.limits.max_streams_per_connection
             - (self.limits.max_streams_per_connection / 16).max(1);
         let same = |other: &PeerDestination| {
+            #[cfg(test)]
+            steps::count(1, 0);
             other.address == destination.address && other.server_name == destination.server_name
         };
         let links = || self.dials.keys().filter(|it| same(it));
@@ -3321,6 +3323,8 @@ impl PeerPool {
     /// between its checkout and its stream, so a link may seem full early and
     /// never late.
     fn used(&self, link: &PeerDestination) -> usize {
+        #[cfg(test)]
+        steps::count(0, 1);
         let waiting = match self.dials.get(link) {
             Some(DialSlot::Dialing { waiters, .. }) => waiters.len() + 1,
             Some(DialSlot::Idle) | None => 0,
@@ -6108,9 +6112,74 @@ fn request_outcome(cancelled: bool, result: &Result<(), PeerTransportError>) -> 
 #[path = "peer_resolver_lifecycle_tests.rs"]
 mod resolver_lifecycle_tests;
 
+/// What [`PeerPool::link_with_room`] does, counted, because a time says little
+/// on a busy machine.
+#[cfg(test)]
+mod steps {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TAKEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Destinations compared, and links looked at closely.
+    pub(super) fn count(compared: usize, looked_at: usize) {
+        let (a, b) = TAKEN.get();
+        TAKEN.set((a + compared, b + looked_at));
+    }
+
+    pub(super) fn take() -> (usize, usize) {
+        TAKEN.replace((0, 0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Task row M7-C224. The way to a link with room is looked for on every
+    /// request, so it may grow with the number of links and no faster.
+    #[test]
+    fn finding_a_link_with_room_takes_a_few_steps_for_each_link() {
+        const STREAMS: usize = 8;
+        let limits = PeerTransportLimits {
+            max_connections: 512,
+            max_destinations: 512,
+            max_streams_per_connection: STREAMS,
+            ..PeerTransportLimits::default()
+        };
+        let choices = || choice::Choices::new(&[], &limits);
+        for links in [32_usize, 128, 448] {
+            let (view, _) = watch::channel(Vec::new());
+            let stop = CancellationToken::new();
+            let mut pool = PeerPool::new(limits.clone(), stop, view, choices());
+            let to = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
+            for link in 0..links {
+                // Its dial is out, and as many wait for it as it can carry.
+                let (_, outcome) = oneshot::channel();
+                let waiters = (0..STREAMS)
+                    .map(|_| CheckoutWaiter {
+                        pins: SharedPeerPins::empty().snapshot(),
+                        local_identity: None,
+                        reply: oneshot::channel().0,
+                    })
+                    .collect();
+                let full = DialSlot::Dialing { outcome, waiters };
+                let to = PeerDestination { link, ..to.clone() };
+                pool.dials.insert(to, full);
+            }
+            steps::take();
+            let found = pool.link_with_room(&to);
+            // The last eighth is not for a further link.
+            assert_eq!(found, (links < 448).then_some(links));
+            let (compared, looked_at) = steps::take();
+            assert!(looked_at <= links, "{looked_at} looks at {links} links");
+            assert!(
+                compared <= 4 * links,
+                "{compared} comparisons for {links} links"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn dialling_with_no_published_pins_is_its_own_typed_refusal() {

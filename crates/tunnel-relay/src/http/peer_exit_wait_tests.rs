@@ -23,6 +23,9 @@ use crate::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
+#[path = "peer_exit_group_tests.rs"]
+mod group;
+
 /// Long enough to see that nothing more happens.
 const QUIET: Duration = Duration::from_millis(600);
 const PERMITS: usize = 8;
@@ -49,21 +52,29 @@ impl ProxyIngress {
     }
 
     async fn with_slots(label: &str, wait: Duration, slots: usize) -> Self {
-        Self::build(label, wait, slots, false).await
+        Self::build(label, wait, slots, crate::RelayLimits::default()).await
     }
 
     /// Both relays, the exit and the service allow BODY_ZSTD records.
     async fn with_body_zstd(label: &str, wait: Duration) -> Self {
-        Self::build(label, wait, 1, true).await
-    }
-
-    async fn build(label: &str, wait: Duration, slots: usize, http_body_zstd: bool) -> Self {
-        let owner_limits = crate::config::RelayLimits {
-            http_body_zstd,
+        let owner = crate::RelayLimits {
+            http_body_zstd: true,
             // A busy test machine must change nothing.
             http_body_zstd_max_busy_percent: 100,
-            ..crate::config::RelayLimits::default()
+            ..crate::RelayLimits::default()
         };
+        Self::build(label, wait, 1, owner).await
+    }
+
+    async fn build(
+        label: &str,
+        wait: Duration,
+        slots: usize,
+        owner_limits: crate::RelayLimits,
+    ) -> Self {
+        let http_body_zstd = owner_limits.http_body_zstd;
+        let exit_groups = owner_limits.exit_groups;
+        let operation_timeout = owner_limits.operation_timeout;
         let relays = TwoRelays::start_with(label, owner_limits).await;
         relays
             .fixture
@@ -97,6 +108,8 @@ impl ProxyIngress {
             http_body_zstd,
             // A busy test machine must change nothing.
             http_body_zstd_max_busy_percent: 100,
+            exit_groups,
+            operation_timeout,
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));

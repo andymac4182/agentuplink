@@ -210,7 +210,7 @@ pub async fn connect_h2_with_profile(
     let tls_stream = match timeout_at(deadline, connector.connect(server_name, tcp)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => return Err(tls_error(error)),
-        Err(_) => return Err(Error::Transport),
+        Err(_) => return Err(Error::BrokenOff),
     };
 
     if tls_stream.get_ref().1.alpn_protocol() != Some(H2_ALPN) {
@@ -517,7 +517,7 @@ fn tls_error(error: std::io::Error) -> Error {
         .get_ref()
         .and_then(|source| source.downcast_ref::<rustls::Error>())
         .cloned()
-        .map_or(Error::Transport, Error::Tls)
+        .map_or(Error::BrokenOff, Error::Tls)
 }
 
 struct DriverGuard {
