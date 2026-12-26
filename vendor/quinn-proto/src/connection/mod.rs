@@ -948,6 +948,12 @@ impl Connection {
 
         self.app_limited = buf.is_empty() && !congestion_blocked;
 
+        // The caller keeps this buffer, which has room for a whole batch of
+        // datagrams. Free it while the connection has nothing on its way.
+        if buf.is_empty() && self.path.in_flight.bytes == 0 {
+            *buf = Vec::new();
+        }
+
         // Send MTU probe if necessary
         if buf.is_empty() && self.state.is_established() {
             let space_id = SpaceId::Data;

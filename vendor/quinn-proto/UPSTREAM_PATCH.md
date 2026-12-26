@@ -69,3 +69,7 @@ local send limits always apply. MAX_STREAM_DATA, MAX_DATA above the
 reserve and cancellation wake blocked writers. The reserve protects
 transport progress within a connection. Application-owned buffers and
 multiple simultaneous connections need independent budgets.
+
+`poll_transmit` frees the caller's send buffer when it finds nothing to send
+and nothing is in flight. quinn keeps that buffer for the life of a connection
+at ten datagrams, 13 KB, so an idle one held it for nothing.
