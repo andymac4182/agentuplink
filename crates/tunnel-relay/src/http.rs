@@ -1304,7 +1304,7 @@ fn device_routes_and_state(
 }
 
 async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    let claims = match identify(&state, &headers, "devices").await {
+    let claims = match identify(&state, &headers, "devices") {
         Ok(claims) => claims,
         Err(response) => return response,
     };
@@ -1337,7 +1337,7 @@ async fn list_services(
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Response {
-    let claims = match identify(&state, &headers, "services").await {
+    let claims = match identify(&state, &headers, "services") {
         Ok(claims) => claims,
         Err(response) => return response,
     };
@@ -1409,7 +1409,7 @@ async fn echo(
             "not_dispatched",
         );
     };
-    let claims = match oidc.identify(bearer(&headers)).await {
+    let claims = match oidc.identify(bearer(&headers)) {
         Ok(claims) => claims,
         Err(error) => return consumer_authentication_response(&error, "echo"),
     };
@@ -1788,7 +1788,7 @@ async fn echo_stream(
             "not_dispatched",
         );
     };
-    let claims = match oidc.identify(bearer(&headers)).await {
+    let claims = match oidc.identify(bearer(&headers)) {
         Ok(claims) => claims,
         Err(error) => return consumer_authentication_response(&error, "stream"),
     };
@@ -3088,7 +3088,7 @@ async fn service_and_grant_from_read(
 }
 
 /// Who sent the request, before it takes a place on the relay.
-async fn identify(
+fn identify(
     state: &HttpState,
     headers: &HeaderMap,
     route: &'static str,
@@ -3097,7 +3097,6 @@ async fn identify(
         return Err(catalog_missing_response());
     };
     oidc.identify(bearer(headers))
-        .await
         .map_err(|error| consumer_authentication_response(&error, route))
 }
 
@@ -3209,13 +3208,6 @@ pub(crate) fn classify_consumer_refusal(error: &OidcError) -> ConsumerRefusal {
             stage: "verifier_configuration",
             challenge: None,
         },
-        // It says nothing about the token, so the consumer may come again.
-        OidcError::Busy => ConsumerRefusal {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            message: "too many new access tokens wait for their check",
-            stage: "verifier_busy",
-            challenge: None,
-        },
         OidcError::InsufficientScope => ConsumerRefusal {
             status: StatusCode::FORBIDDEN,
             message: "the consumer access token does not grant this route's scope",
@@ -3292,9 +3284,6 @@ pub(crate) fn log_consumer_grant_refusal(
 fn consumer_authentication_response(error: &OidcError, route: &'static str) -> Response {
     let refusal = classify_consumer_refusal(error);
     log_consumer_refusal(route, &refusal);
-    if refusal.status == StatusCode::TOO_MANY_REQUESTS {
-        return admission_limit_message(ADMISSION_LIMIT_RETRY_AFTER_MS, refusal.message);
-    }
     let code = match refusal.status {
         StatusCode::SERVICE_UNAVAILABLE => "AUTHORIZATION_UNAVAILABLE",
         StatusCode::FORBIDDEN => "FORBIDDEN",

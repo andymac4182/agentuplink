@@ -284,14 +284,13 @@ fn refused_credential(error: &tunnel_catalog::OidcError) -> Response {
     let code = match refusal.status {
         StatusCode::SERVICE_UNAVAILABLE => "BACKEND_UNAVAILABLE",
         StatusCode::FORBIDDEN => "ACCESS_DENIED",
-        StatusCode::TOO_MANY_REQUESTS => "RESOURCE_EXHAUSTED",
         _ => "UNAUTHENTICATED",
     };
     refusal.with_bearer_challenge(fs_error(refusal.status, code, refusal.message))
 }
 
 /// Who sent the request, before it takes a place on the relay.
-async fn identify(
+fn identify(
     state: &HttpState,
     headers: &HeaderMap,
 ) -> Result<tunnel_catalog::ValidatedClaims, Response> {
@@ -303,7 +302,6 @@ async fn identify(
         ));
     };
     oidc.identify(bearer(headers))
-        .await
         .map_err(|error| refused_credential(&error))
 }
 
@@ -505,7 +503,7 @@ async fn serve_descriptor(
     device: String,
     service: String,
 ) -> Response {
-    let claims = match identify(&state, &headers).await {
+    let claims = match identify(&state, &headers) {
         Ok(claims) => claims,
         Err(response) => return response,
     };
@@ -593,7 +591,7 @@ async fn upgrade_session(
             "the agent-tunnel.9p.v1 subprotocol is required",
         );
     }
-    let claims = match identify(&state, &headers).await {
+    let claims = match identify(&state, &headers) {
         Ok(claims) => claims,
         Err(response) => return response,
     };

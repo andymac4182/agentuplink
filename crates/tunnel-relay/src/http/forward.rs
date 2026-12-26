@@ -3097,7 +3097,7 @@ async fn http_forward_route_inner(
     };
     // The caller is known before the call takes a place here, so a request
     // without a valid token never holds one.
-    let claims = match oidc.identify(&authorization).await {
+    let claims = match oidc.identify(&authorization) {
         Ok(claims) => claims,
         Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
     };

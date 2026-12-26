@@ -606,20 +606,31 @@ async fn a_request_without_a_valid_token_takes_no_place_on_the_relay() {
     }
 }
 
-/// A full line for signature checks says "come again" and nothing about the
-/// token.
-#[tokio::test]
-async fn a_token_that_found_no_turn_for_its_check_is_not_called_invalid() {
-    use axum::http::{StatusCode, header};
-    let response =
-        super::consumer_authentication_response(&tunnel_catalog::OidcError::Busy, "unit-test");
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert!(response.headers().contains_key(header::RETRY_AFTER));
-    assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
-    let body = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .expect("body");
-    let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
-    assert_eq!(body["code"], "ADMISSION_LIMIT");
-    assert_eq!(body["execution"], "not_dispatched");
+/// Many callers the relay has never seen come at once, with forged tokens
+/// among them. Each valid one is known at once: none is turned away for what
+/// the others cost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_callers_are_never_refused_for_the_number_of_checks() {
+    let (address, signer) = start_with(RelayLimits {
+        max_pending_operations: 4_096,
+        ..RelayLimits::default()
+    })
+    .await;
+    let head = "GET /v1/devices HTTP/1.1\r\n";
+    let mut calls = tokio::task::JoinSet::new();
+    for call in 0..900 {
+        // Every token is new: they differ in their expiry.
+        let mut token = signer.token(KNOWN_SUBJECT, 300 + call, "devices:read");
+        let forged = call % 3 == 0;
+        if forged {
+            token.replace_range(token.len() - 8.., "AAAAAAAA");
+        }
+        calls.spawn(async move {
+            let (status, body, _) = send(address, head, Some(&format!("Bearer {token}"))).await;
+            assert_eq!(status, if forged { 401 } else { 200 }, "{body}");
+        });
+    }
+    while let Some(call) = calls.join_next().await {
+        call.expect("the right answer");
+    }
 }
