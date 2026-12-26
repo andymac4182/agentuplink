@@ -273,42 +273,55 @@ async fn measure(link: &PeerConnectionHandle, rtt: u64) -> TestResult {
     Ok(())
 }
 
-// A long-lived response can pause after earning credit, then consume
-// everything and remain open. Neither state should monopolize the link.
+// One paused response used to leave enough space for a sibling, but
+// two could consume every byte above the guaranteed per-stream shares.
+// Keep both open after draining them to check that FIN is not required.
 async fn paused_bulk(
     link: &PeerConnectionHandle,
     stats: &PeerServerDiagnostics,
     release: &CancellationToken,
 ) -> TestResult {
     let body = payload(4096);
-    let mut held = link.open(post("bulk")).await?;
-    held.finish().await?;
-    assert_eq!(held.recv_response().await?.status(), StatusCode::OK);
-    let mut received = 0;
-    let connection = one_connection(stats).connection_id;
-    for target in [512 * 1024, body.len()] {
-        while received < target {
-            let chunk = held.recv_chunk().await?.ok_or("short bulk response")?;
-            let end = received + chunk.len();
-            assert_eq!(chunk.as_bytes(), &body[received..end]);
-            received = end;
+    let mut held = Vec::with_capacity(2);
+    let mut connection = None;
+    for step in 0..3 {
+        if step < 2 {
+            let mut stream = link.open(post("bulk")).await?;
+            stream.finish().await?;
+            assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+            connection.get_or_insert(one_connection(stats).connection_id);
+            held.push((stream, 0));
         }
-        // Allow five injected round trips for already advertised credit
-        // to fill. The original stalled path took 10 s for the sibling.
+        let target = if step < 2 { 512 * 1024 } else { body.len() };
+        for (stream, received) in &mut held {
+            while *received < target {
+                let chunk = stream.recv_chunk().await?.ok_or("short bulk response")?;
+                let end = *received + chunk.len();
+                assert_eq!(chunk.as_bytes(), &body[*received..end]);
+                *received = end;
+            }
+        }
+        // Allow five injected round trips for advertised credit to fill.
         sleep(Duration::from_millis(400)).await;
         let start = Instant::now();
         timeout(Duration::from_secs(5), exchange(link, &body))
             .await
-            .map_err(|_| "bulk reader monopolized peer credit")??;
-        eprintln!("BULK_SIBLING read={received} elapsed={:?}", start.elapsed());
+            .map_err(|_| "bulk readers monopolized peer credit")??;
+        eprintln!(
+            "BULK_SIBLING held={} read={target} elapsed={:?}",
+            held.len(),
+            start.elapsed()
+        );
         let live = one_connection(stats);
-        assert_eq!(live.connection_id, connection);
-        assert!(live.active_streams >= 1);
+        assert_eq!(Some(live.connection_id), connection);
+        assert!(live.active_streams >= held.len() as u64);
     }
     release.cancel();
-    assert!(held.recv_chunk().await?.is_none());
+    for (mut stream, _) in held {
+        assert!(stream.recv_chunk().await?.is_none());
+    }
     exchange(link, &body[..4096]).await?;
-    assert_eq!(one_connection(stats).accepted_streams, 4);
+    assert_eq!(one_connection(stats).accepted_streams, 6);
     Ok(())
 }
 
