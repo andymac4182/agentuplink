@@ -18,6 +18,7 @@ use crate::{
         exit_wait_tests::{Reply, assert_refused, read},
         gated_catalog::GatedCatalog,
     },
+    peer_runtime::peer_readiness::{PeerListenerState, PeerReadiness, PeerRouteTarget},
     routing::Whereabouts,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,8 +71,21 @@ impl ProxyIngress {
         slots: usize,
         owner_limits: crate::RelayLimits,
     ) -> Self {
+        Self::build_watching(label, wait, slots, owner_limits, None).await
+    }
+
+    /// As [`Self::build`], with what the ingress knows of the other relay.
+    async fn build_watching(
+        label: &str,
+        wait: Duration,
+        slots: usize,
+        owner_limits: crate::RelayLimits,
+        readiness: Option<Arc<PeerReadiness>>,
+    ) -> Self {
         let http_body_zstd = owner_limits.http_body_zstd;
         let exit_groups = owner_limits.exit_groups;
+        let exit_group_list = owner_limits.exit_group_list;
+        let exit_group_move = owner_limits.exit_group_move;
         let operation_timeout = owner_limits.operation_timeout;
         let owner_limits = crate::RelayLimits {
             // A busy test machine must change nothing.
@@ -110,6 +124,8 @@ impl ProxyIngress {
             max_exit_wait: Some(wait),
             http_body_zstd,
             exit_groups,
+            exit_group_list,
+            exit_group_move,
             operation_timeout,
             // A busy test machine must change nothing.
             http_body_zstd_max_busy_percent: 100,
@@ -118,6 +134,10 @@ impl ProxyIngress {
         let admission = Arc::new(Semaphore::new(PERMITS));
         let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
         let gate = Arc::new(GatedCatalog::new(relays.fixture.catalog.clone()));
+        let mut peer = Arc::clone(&relays.fixture.runtime);
+        if let Some(readiness) = readiness {
+            peer = Arc::new(peer.watching(readiness));
+        }
         let state = HttpState {
             handle: relays.ingress.clone(),
             catalog: Some(gate.clone()),
@@ -125,7 +145,7 @@ impl ProxyIngress {
             limits,
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),
-            peer: Some(Arc::clone(&relays.fixture.runtime)),
+            peer: Some(peer),
             consumer_upgrade_barrier: None,
             peer_admission_barrier: None,
             control_attach_barrier: None,
@@ -205,6 +225,11 @@ impl ProxyIngress {
 
     /// Connect a second exit of the same group to the owner.
     async fn second_exit(&self, exit: Uuid, group: Uuid) -> Exit {
+        self.exit_at(&self.relays.fixture.handle, exit, group).await
+    }
+
+    /// As [`Self::second_exit`], at one of the two relays.
+    async fn exit_at(&self, relay: &RelayHandle, exit: Uuid, group: Uuid) -> Exit {
         self.seed(CatalogFixture {
             devices: vec![FixtureDevice {
                 tenant_id: tenant_id(),
@@ -219,8 +244,8 @@ impl ProxyIngress {
             ..CatalogFixture::default()
         })
         .await;
-        let fixture = &self.relays.fixture;
-        Exit::connect_to(&fixture.handle, &fixture.catalog, tenant_id(), exit).await
+        let catalog = &self.relays.fixture.catalog;
+        Exit::connect_to(relay, catalog, tenant_id(), exit).await
     }
 
     async fn finish(self, ended: WaitOutcome) {

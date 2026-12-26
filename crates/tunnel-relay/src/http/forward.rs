@@ -62,7 +62,7 @@ use tunnel_protocol::{ResultDetail, reset_reason};
 use tunnel_http_forward::proxy;
 
 use super::exit_load::{Behind, CallWatch};
-use super::exit_node_group::{Choice, Prefetched, Selection};
+use super::exit_node_group::{Choice, GroupRead, Named, Prefetched, Selection, identify};
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
@@ -3218,8 +3218,10 @@ async fn forward_known_call(
         }
         (None, PublicForwardTarget::HttpProxy) => None,
     };
-    let mut group_budget = None;
-    let read_start = crate::routing::AuthorityReadStart::here();
+    // The time to choose begins with the read of the caller, also when that
+    // read brings no group. An exit from a kept list is chosen before it.
+    let (mut prefetched, mut chosen) = (None, None);
+    let mut read_start = crate::routing::AuthorityReadStart::here();
     let authentication = match (&proxy, pinned_target) {
         (_, Some((device_id, service_id))) => {
             let query = tunnel_catalog::ServiceQuery::Device {
@@ -3238,20 +3240,31 @@ async fn forward_known_call(
                     service_id,
                     ..
                 },
-                _,
+                workload,
             )),
             None,
         ) => {
             let budget =
                 super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
-            group_budget = Some(budget);
-            let query = tunnel_catalog::ServiceQuery::Group(super::exit_node_group::group_query(
-                *service_id,
-                *group,
-            ));
-            let verify = oidc.resolve_for_service(&**catalog, claims, None, query);
-            match budget.run(verify).await {
-                Ok(auth) => auth,
+            let named = Named {
+                group: *group,
+                service: *service_id,
+                workload: *workload,
+            };
+            let identify = identify(&state, oidc, &**catalog, claims, named);
+            match budget.run(identify).await {
+                Ok(admitted) => admitted.map(|it| {
+                    read_start = it.since;
+                    let read = match it.read {
+                        GroupRead::Exit(selection) => {
+                            chosen = Some(selection);
+                            None
+                        }
+                        GroupRead::All(read) => read.map(|read| (read, it.since)),
+                    };
+                    prefetched = Some(Prefetched { budget, read });
+                    (it.caller, None)
+                }),
                 Err(response) => return response,
             }
         }
@@ -3264,22 +3277,13 @@ async fn forward_known_call(
         Ok(value) => value,
         Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
     };
-    let (mut pinned, group_read) = match read {
-        None => (None, None),
-        Some(tunnel_catalog::ServiceRead::Group(read)) if group_budget.is_some() => {
-            (None, Some((read, read_start)))
-        }
-        Some(tunnel_catalog::ServiceRead::Device(read)) if pinned_target.is_some() => {
-            (Some(read), None)
+    let mut pinned = match read {
+        None => None,
+        Some(tunnel_catalog::ServiceRead::Device(snapshot)) if pinned_target.is_some() => {
+            Some(snapshot)
         }
         Some(_) => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
     };
-    // The time to choose began with the read of the caller, also when that
-    // read brought no group.
-    let mut prefetched = group_budget.map(|budget| Prefetched {
-        budget,
-        read: group_read,
-    });
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = match &addressed {
         Some(addressed) => addressed.bearer.to_string(),
@@ -3306,16 +3310,21 @@ async fn forward_known_call(
             let (device_id, group) = match target.selector {
                 HttpProxySelector::ExitNode(id) => (id, None),
                 HttpProxySelector::Group(group_id) => {
-                    let choice = super::exit_node_group::select_device(
-                        &state,
-                        &validated.consumer,
-                        group_id,
-                        target.service_id,
-                        workload,
-                        None,
-                        prefetched.take(),
-                    )
-                    .await;
+                    let choice = match chosen.take() {
+                        Some(selection) => Ok(Choice::Selected(selection)),
+                        None => {
+                            super::exit_node_group::select_device(
+                                &state,
+                                &validated.consumer,
+                                group_id,
+                                target.service_id,
+                                workload,
+                                None,
+                                prefetched.take(),
+                            )
+                            .await
+                        }
+                    };
                     let mut selection = match choice {
                         Ok(Choice::Selected(selection)) => selection,
                         // The exact service and grant are read after this wait.
@@ -3533,7 +3542,7 @@ async fn forward_known_call(
             }
             Err(error) => Err(OpenRefusal::Peer(error)),
         };
-        let refusal = match opened {
+        let (refusal, unsent) = match opened {
             Ok(opened) => {
                 if let Some(wait) = &mut wait {
                     wait.end(WaitOutcome::Admitted);
@@ -3552,9 +3561,10 @@ async fn forward_known_call(
                     Err(unread) => *unread,
                 };
                 (body, permit, scope_permit) = (unread.body, unread.relay, unread.slot);
-                unread.refusal
+                (unread.refusal, false)
             }
-            Err(refusal) => refusal,
+            // The request follows only an open that succeeded.
+            Err(refusal) => (refusal, true),
         };
         let Some(spare) = spare else {
             return refusal.into_response();
@@ -3563,6 +3573,7 @@ async fn forward_known_call(
             scope,
             owner,
             refusal,
+            unsent,
         };
         let held = Held {
             relay: permit,

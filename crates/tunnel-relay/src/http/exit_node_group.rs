@@ -5,14 +5,18 @@
 //! is ever repeated against another member. A call that waited for its slot may
 //! move once, after a refusal that proves nothing was sent.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use axum::{http::StatusCode, response::Response};
 use chrono::Utc;
 use tokio::sync::oneshot;
 use tunnel_catalog::{
-    AuthenticatedConsumer, DeviceService, DeviceSummary, OwnerRead, ServiceCandidates,
-    ServiceOwnerQuery,
+    AuthenticatedConsumer, Catalog, DeviceService, DeviceSummary, OidcError, OidcVerifier,
+    OwnerRead, ServiceCandidates, ServiceOwnerQuery, ServiceQuery, ServiceRead,
+    ValidatedAccessToken, ValidatedClaims,
 };
 use uuid::Uuid;
 
@@ -22,10 +26,15 @@ use super::{
     exit_load::{self, Behind, Loads, Member},
     failure_outcome,
     forward::{forwards_workload, proxy_group_capability_matches},
-    is_no_live_owner, peer_failure_response,
+    is_no_live_owner,
+    kept_group::{Ask, GroupList, Key},
+    peer_failure_response,
 };
 use crate::actor::HttpGroupAvailability;
-use crate::{peer_runtime::peer_readiness::PeerRouteTarget, routing::AuthorityReadStart};
+use crate::{
+    peer_runtime::peer_readiness::{PeerRouteTarget, RouteRefusal},
+    routing::AuthorityReadStart,
+};
 
 /// Limit the authority work any one admitted request can cause. Never choose
 /// from a truncated group. The catalog also bounds its filtered list.
@@ -39,6 +48,21 @@ pub(super) struct Scope {
     pub(super) group: Uuid,
     pub(super) service: Uuid,
     pub(super) workload: bool,
+}
+
+impl Scope {
+    /// The group's exits among `visible`, sorted. `None` for a group with
+    /// more than the relay takes.
+    pub(super) fn members(self, visible: &[DeviceSummary]) -> Option<Vec<Uuid>> {
+        let mut members: Vec<_> = visible
+            .iter()
+            .filter(|device| is_member(device, self))
+            .map(|device| device.device_id)
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        (members.len() <= MAX_MEMBERS).then_some(members)
+    }
 }
 
 /// A selected exit always comes with the single owner permit for this call.
@@ -59,7 +83,33 @@ pub(super) struct Turn {
     places: Vec<Member>,
     /// The member that this call finds out about, if it gets that one.
     finds_out: Vec<Uuid>,
-    reply: oneshot::Sender<Option<Selection>>,
+    reply: Reply,
+}
+
+/// What the call wants to know. It gets `None` when every exit is full.
+enum Reply {
+    /// The chosen exit and a place there.
+    Place(oneshot::Sender<Option<Selection>>),
+    /// The exit alone. Its place is free again at once, so that a caller who
+    /// is still to be checked never holds one.
+    Exit(oneshot::Sender<Option<Uuid>>),
+}
+
+impl Reply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Place(reply) => reply.is_closed(),
+            Self::Exit(reply) => reply.is_closed(),
+        }
+    }
+
+    /// Whether somebody has heard it.
+    fn send(self, selection: Option<Selection>) -> bool {
+        match self {
+            Self::Place(reply) => reply.send(selection).is_ok(),
+            Self::Exit(reply) => reply.send(selection.map(|it| it.device)).is_ok(),
+        }
+    }
 }
 
 /// The outcome of one group selection.
@@ -164,11 +214,11 @@ impl Turns {
             }
         });
         let Some(selected) = selection else {
-            let _ = reply.send(None);
+            reply.send(None);
             return;
         };
         let chosen = selected.device;
-        if reply.send(Some(selected)).is_err() {
+        if !reply.send(Some(selected)) {
             // The dropped selection returns the permit.
             return;
         }
@@ -190,6 +240,20 @@ impl Turns {
 }
 
 impl ScopedAdmission {
+    async fn kept_group(&self, key: Key) -> Option<Arc<GroupList>> {
+        let (reply, answer) = oneshot::channel();
+        self.lists(Ask::Get(key, reply)).await;
+        answer.await.ok().flatten()
+    }
+
+    async fn lists(&self, ask: Ask) {
+        // It fails only while the relay stops. The group is then read whole.
+        let _ = self
+            .requests()
+            .send(ScopedAdmissionRequest::Lists(ask))
+            .await;
+    }
+
     async fn reserve_member(
         &self,
         scope: Scope,
@@ -207,7 +271,7 @@ impl ScopedAdmission {
                 tiers,
                 places,
                 finds_out: Vec::new(),
-                reply,
+                reply: Reply::Place(reply),
             }))
             .await
             .map_err(|_| unavailable())?;
@@ -265,11 +329,15 @@ fn unavailable() -> Response {
 #[derive(Clone, Copy)]
 struct Found {
     state: HttpGroupAvailability,
+    /// It is at a relay that is known not to answer, so a call to it would be
+    /// refused here.
+    relay_gone: bool,
     place: Option<(bool, u64)>,
 }
 
 const OFFLINE: Found = Found {
     state: HttpGroupAvailability::Offline,
+    relay_gone: false,
     place: None,
 };
 
@@ -296,10 +364,8 @@ async fn availability(
                 owner,
             }) => {
                 let target = PeerRouteTarget::from_verified_binding(&binding);
-                let state = if peer
-                    .peer_readiness()
-                    .is_some_and(|r| r.route_excused(&target))
-                {
+                let readiness = peer.peer_readiness();
+                let state = if readiness.as_ref().is_some_and(|r| r.route_excused(&target)) {
                     HttpGroupAvailability::Offline
                 } else {
                     // A remote lease gives no visibility into a short local
@@ -308,6 +374,8 @@ async fn availability(
                 };
                 return Ok(Found {
                     state,
+                    relay_gone: readiness
+                        .is_some_and(|r| r.route_refusal(&target) == Some(RouteRefusal::Gone)),
                     place: counts.then_some((false, owner.token.epoch)),
                 });
             }
@@ -334,12 +402,13 @@ async fn availability(
         .map_err(|_| unavailable())?;
     Ok(Found {
         state,
+        relay_gone: false,
         place: counts.then_some((true, epoch)),
     })
 }
 
 /// Grants and owners read together with the member list.
-type AuthorizedMembers = std::collections::BTreeMap<
+pub(super) type AuthorizedMembers = std::collections::BTreeMap<
     Uuid,
     (
         tunnel_catalog::GrantSnapshot,
@@ -353,6 +422,9 @@ struct Candidates {
     /// A member waiting for rotation or journal space. The flag allows
     /// the negotiated proxy to hold overflow when ready exits are full.
     deferred: Vec<(Uuid, bool)>,
+    /// Members whose relay does not answer. They get a call only when there is
+    /// no other member, so that its caller hears why it fails.
+    unreachable: Vec<Uuid>,
     /// Where those are that can take a call.
     places: Vec<Member>,
 }
@@ -406,7 +478,15 @@ impl Candidates {
         Ok(authorized)
     }
 
-    fn observe(&mut self, device: Uuid, Found { state, place }: Found) {
+    fn observe(
+        &mut self,
+        device: Uuid,
+        Found {
+            state,
+            relay_gone,
+            place,
+        }: Found,
+    ) {
         if let Some((here, epoch)) = place
             && state != HttpGroupAvailability::Offline
         {
@@ -417,6 +497,7 @@ impl Candidates {
             });
         }
         match state {
+            HttpGroupAvailability::Ready if relay_gone => self.unreachable.push(device),
             HttpGroupAvailability::Ready => self.ready.push(device),
             HttpGroupAvailability::ScheduledFreeze => self.deferred.push((device, false)),
             HttpGroupAvailability::ProxyHold => self.deferred.push((device, true)),
@@ -428,6 +509,9 @@ impl Candidates {
         // Prefer ready siblings over a freeze or a full exit journal.
         // If ready siblings run out of permits, only matched proxy profiles
         // support bounded overflow. A call waits only when both tiers are full.
+        if self.ready.is_empty() && self.deferred.is_empty() {
+            return [self.unreachable, Vec::new()];
+        }
         let no_ready = self.ready.is_empty();
         let held = self
             .deferred
@@ -465,17 +549,9 @@ async fn select(
         (listed, AuthorityReadStart::here())
     };
     let checked = candidates.authorized.as_ref();
-    let mut members: Vec<_> = candidates
-        .visible
-        .iter()
-        .filter(|device| is_member(device, scope))
-        .map(|device| device.device_id)
-        .collect();
-    members.sort_unstable();
-    members.dedup();
-    if members.len() > MAX_MEMBERS {
+    let Some(mut members) = scope.members(&candidates.visible) else {
         return Err(failure_outcome("RESOURCE_EXHAUSTED", "not_dispatched"));
-    }
+    };
     members.retain(|&device| Some(device) != without);
     // Never choose among the others: this one might have been the better, and
     // nobody would hear that it cannot be read.
@@ -517,6 +593,181 @@ async fn select(
         selection.read = take_read(&mut candidates, scope, selection.device);
     }
     Ok(choice)
+}
+
+/// The group that a call names.
+#[derive(Clone, Copy)]
+pub(super) struct Named {
+    pub(super) group: Uuid,
+    pub(super) service: Uuid,
+    pub(super) workload: bool,
+}
+
+/// What a group call's caller may use, read afresh for this call.
+pub(super) enum GroupRead {
+    /// The exit that was chosen from a kept list, with its place.
+    Exit(Selection),
+    /// The whole group. The choice comes next.
+    All(Option<ServiceCandidates>),
+}
+
+pub(super) struct Admitted {
+    pub(super) caller: ValidatedAccessToken,
+    pub(super) read: GroupRead,
+    pub(super) since: AuthorityReadStart,
+}
+
+/// Identify the caller of a group call together with what the call needs from
+/// the catalog. With a kept list that is one exit, otherwise the whole group.
+/// Either way the caller, its grant and the exit it gets are read here and
+/// now: a kept list decides which exit to ask about, and nothing else.
+pub(super) async fn identify(
+    state: &HttpState,
+    oidc: &OidcVerifier,
+    catalog: &dyn Catalog,
+    claims: ValidatedClaims,
+    named: Named,
+) -> Result<Admitted, OidcError> {
+    let Named {
+        group,
+        service,
+        workload,
+    } = named;
+    let admission = &state.scoped_admission;
+    // A kept list belongs to the caller that these claims name.
+    let key = (admission.keeps_groups
+        && oidc.holds_scopes(&claims, Some(crate::HTTP_FORWARD_OPERATION)))
+    .then(|| {
+        let who = (&*claims.issuer, &*claims.subject);
+        Key::new(who, group, service, workload)
+    });
+    if let Some(key) = key
+        && let Some(list) = admission.kept_group(key).await
+        && let Some((device_id, places)) = pick(state, &list).await
+    {
+        let since = AuthorityReadStart::here();
+        let query = ServiceQuery::Device {
+            device_id,
+            service_id: service,
+            operation: crate::HTTP_FORWARD_OPERATION,
+            owner: true,
+        };
+        let answer = oidc.resolve_for_service(catalog, claims.clone(), None, query);
+        let (caller, read) = match answer.await {
+            Ok(answer) => answer,
+            Err(error) => {
+                admission.lists(Ask::Forget(key, list)).await;
+                return Err(error);
+            }
+        };
+        let read = match read {
+            Some(ServiceRead::Device(read)) if still_holds(&list, &caller.consumer, &read) => {
+                Some(read)
+            }
+            _ => None,
+        };
+        let holds = read.is_some();
+        if let Some(read) = read
+            && let Ok(Choice::Selected(mut selection)) = admission
+                .reserve_member(list.scope, [vec![device_id], Vec::new()], places)
+                .await
+        {
+            selection.read = Some(read);
+            return Ok(Admitted {
+                caller,
+                read: GroupRead::Exit(selection),
+                since,
+            });
+        }
+        // Another call took its last place, or something has changed.
+        if !holds {
+            admission.lists(Ask::Forget(key, list)).await;
+        }
+    }
+    let (since, began) = (AuthorityReadStart::here(), tokio::time::Instant::now());
+    let query = ServiceQuery::Group(group_query(service, group));
+    let (caller, read) = oidc
+        .resolve_for_service(catalog, claims, None, query)
+        .await?;
+    let read = match read {
+        Some(ServiceRead::Group(read)) => Some(read),
+        Some(ServiceRead::Device(_)) | None => None,
+    };
+    if let (Some(key), Some(read)) = (key, &read) {
+        let scope = Scope {
+            tenant: caller.consumer.tenant_id,
+            principal: caller.consumer.principal_id,
+            group,
+            service,
+            workload,
+        };
+        if let Some(list) = GroupList::new(&caller.consumer, scope, read, since, began) {
+            admission.lists(Ask::Put(key, Arc::new(list))).await;
+        }
+    }
+    Ok(Admitted {
+        caller,
+        read: GroupRead::All(read),
+        since,
+    })
+}
+
+/// Choose from a kept list, without taking a place: until it has been read
+/// afresh, this caller may no longer be allowed any. `None` when no exit has a
+/// free place; what the call is then told comes from a fresh read. With
+/// `local-first` it also says where the exit is.
+async fn pick(state: &HttpState, list: &GroupList) -> Option<(Uuid, Vec<Member>)> {
+    let checked = Some((&list.authorized, list.since));
+    let inspect = |device| inspect_member(state, &list.consumer, list.scope, device, checked);
+    let mut found = Candidates::inspect_read(&list.members, inspect)
+        .await
+        .ok()??;
+    let mut places = std::mem::take(&mut found.places);
+    let tiers = found.tiers();
+    let (reply, answer) = oneshot::channel();
+    let turn = Turn {
+        scope: list.scope,
+        tiers,
+        places: places.clone(),
+        finds_out: Vec::new(),
+        reply: Reply::Exit(reply),
+    };
+    state
+        .scoped_admission
+        .requests()
+        .send(ScopedAdmissionRequest::Group(turn))
+        .await
+        .ok()?;
+    let device = answer.await.ok().flatten()?;
+    places.retain(|member| member.device == device);
+    Some((device, places))
+}
+
+/// Whether the fresh read of the chosen exit agrees with the list: the same
+/// caller, still allowed, an exit still in the group, on the same connection.
+fn still_holds(list: &GroupList, consumer: &AuthenticatedConsumer, read: &DeviceService) -> bool {
+    let (scope, device) = (list.scope, read.device_id);
+    let owner = |claim: &Option<tunnel_catalog::OwnerClaim>| {
+        claim.as_ref().map(|claim| claim.token.clone())
+    };
+    *consumer == list.consumer
+        && read
+            .device
+            .as_ref()
+            .is_some_and(|it| it.device_id == device && is_member(it, scope))
+        && read.grant.as_ref().is_some_and(|grant| {
+            grant.permits(
+                consumer,
+                device,
+                scope.service,
+                crate::HTTP_FORWARD_OPERATION,
+                Utc::now(),
+            )
+        })
+        && read.owner.as_ref().is_some_and(|OwnerRead(now)| {
+            let before = list.authorized.get(&device).and_then(|(_, it)| owner(it));
+            before.is_some() && before == owner(now)
+        })
 }
 
 /// What the common read holds of the chosen member, in the form of a read of
@@ -606,7 +857,7 @@ pub(super) async fn still_available(
     device: Uuid,
 ) -> Result<bool, Response> {
     let found = inspect_member(state, consumer, scope, device, None).await?;
-    Ok(found.is_some_and(|found| found.state != HttpGroupAvailability::Offline))
+    Ok(found.is_some_and(|it| it.state != HttpGroupAvailability::Offline && !it.relay_gone))
 }
 
 /// One deadline covers all group work, including a listing that Redis
@@ -792,6 +1043,28 @@ mod tests {
                 candidates.observe(key, at(state));
             }
             assert_eq!(candidates.tiers(), [expected, vec![]]);
+        }
+    }
+
+    #[test]
+    fn a_member_at_a_lost_relay_is_chosen_only_when_there_is_no_other() {
+        use HttpGroupAvailability::{Offline, ProxyHold, Ready, ScheduledFreeze as Frozen};
+        let lost = Found {
+            relay_gone: true,
+            ..at(Ready)
+        };
+        for (second, third, expected) in [
+            (at(Ready), at(Offline), [vec![id(2)], vec![]]),
+            (at(Ready), at(ProxyHold), [vec![id(2)], vec![id(3)]]),
+            (at(Offline), at(Frozen), [vec![id(3)], vec![]]),
+            (lost, at(Ready), [vec![id(3)], vec![]]),
+            (lost, at(Offline), [vec![id(1), id(2)], vec![]]),
+        ] {
+            let mut candidates = Candidates::default();
+            for (key, found) in [(1, lost), (2, second), (3, third)] {
+                candidates.observe(id(key), found);
+            }
+            assert_eq!(candidates.tiers(), expected);
         }
     }
 
@@ -987,7 +1260,7 @@ mod tests {
                 tiers: [devices(), vec![id(13)]],
                 places: Vec::new(),
                 finds_out: Vec::new(),
-                reply,
+                reply: Reply::Place(reply),
             }))
             .await
             .unwrap();
@@ -1062,5 +1335,62 @@ mod tests {
             assert_eq!(turns.choose(other, vec![id(2)]).await, Some(id(2)));
         }
         assert_eq!(turns.choose(scope(), vec![id(1), id(2)]).await, Some(id(1)));
+    }
+
+    /// Two exits of this relay are silent, and calls that hang fill the first.
+    /// The second still gets its try, and is in use again once it answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_silent_exit_does_not_keep_the_next_one_from_its_try() {
+        const PLACES: usize = 16;
+        let limits = crate::RelayLimits {
+            exit_groups: crate::config::ExitGroups::LocalFirst,
+            max_pending_operations_per_owner: PLACES,
+            ..crate::RelayLimits::default()
+        };
+        let relay = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+        let registry = ScopedAdmission::for_limits(&limits, relay);
+        let [full, silent, good] = [id(11), id(12), id(13)];
+        let choose = async |exits: &[Uuid]| {
+            let place = |&device| Member {
+                device,
+                here: true,
+                epoch: 1,
+            };
+            let places = exits.iter().map(place).collect();
+            let tiers = [exits.to_vec(), vec![]];
+            match registry.reserve_member(scope(), tiers, places).await {
+                Ok(Choice::Selected(call)) => call,
+                _ => panic!("some exit has a place"),
+            }
+        };
+        let answer = |call: &Selection| call.permit.watch.as_ref().unwrap().answered(false);
+        let mut hanging = Vec::new();
+        for _ in 0..PLACES {
+            hanging.push(choose(&[full]).await);
+        }
+        hanging.push(choose(&[silent]).await);
+        let second = std::time::Duration::from_secs(1);
+        tokio::time::advance(3 * second).await;
+
+        let all = [full, silent, good];
+        let tries = choose(&all).await;
+        assert_eq!(tries.device, silent, "the full one kept it from its try");
+        // One try at a time. The other calls go where they are answered.
+        for _ in 0..8 {
+            let call = choose(&all).await;
+            assert_eq!(call.device, good);
+            answer(&call);
+        }
+        // It works again and answers both.
+        answer(&tries);
+        answer(hanging.last().unwrap());
+        let mut used = false;
+        for _ in 0..8 {
+            let call = choose(&all).await;
+            assert_ne!(call.device, full);
+            used |= call.device == silent;
+            answer(&call);
+        }
+        assert!(used, "the exit that answers again gets calls");
     }
 }

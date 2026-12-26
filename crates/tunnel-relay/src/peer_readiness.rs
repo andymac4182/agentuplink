@@ -186,6 +186,13 @@ impl PeerRouteTarget {
         })
     }
 
+    /// The same with another relay's name, for tests with one real peer.
+    #[cfg(test)]
+    pub(crate) fn named(mut self, node_id: &str) -> Self {
+        node_id.clone_into(&mut self.node_id);
+        self
+    }
+
     /// Build a one-pin route identity from an already verified binding.  This
     /// is used to mark an established route unavailable after a failed owner
     /// open without accepting caller-provided endpoint or pin strings.
