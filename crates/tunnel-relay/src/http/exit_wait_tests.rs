@@ -207,6 +207,17 @@ impl Stage {
         started
     }
 
+    /// Until so many new calls wait for a permit of the relay.
+    async fn until_arrivals(&self, calls: usize) {
+        timeout(BUDGET, async {
+            while self.scoped.arrivals.available_permits() + calls != 8 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the calls wait");
+    }
+
     pub(super) async fn until_waiting(&self, calls: usize) {
         timeout(BUDGET, async {
             while self.scoped.waiting().await != calls {
@@ -600,4 +611,78 @@ async fn a_call_with_a_slot_but_no_relay_permit_says_that_the_relay_is_full() {
     stage
         .assert_nothing_is_held(&[(WaitOutcome::RelayFull, 1)])
         .await;
+}
+
+/// Redis pauses for a moment, the running calls keep every permit, and more
+/// calls arrive. They are served once a permit is free again.
+#[tokio::test]
+async fn a_call_waits_a_moment_when_the_whole_relay_is_full() {
+    let mut stage = Stage::start(4, Duration::from_secs(5)).await;
+    stage.held.clear();
+    let others = Arc::clone(&stage.admission)
+        .try_acquire_many_owned(8)
+        .expect("every permit");
+    // As many as the exit has slots, so that none waits for the exit after.
+    let mut calls = Vec::new();
+    for _ in 0..2 {
+        calls.push(tokio::spawn(read(stage.connect().await)));
+    }
+    stage.until_arrivals(2).await;
+    assert!(calls.iter().all(|call| !call.is_finished()));
+    drop(others);
+    for call in calls {
+        let (status, body) = call.await.expect("an answer");
+        let body = body.get("error").unwrap_or(&body);
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (503, Some("DEVICE_OFFLINE"))
+        );
+    }
+    stage.until_arrivals(0).await;
+    stage.assert_nothing_is_held(&[]).await;
+}
+
+/// The wait has a limit in time and in number, a caller that leaves gives its
+/// place back, and with the wait for exits turned off nobody waits here.
+#[tokio::test]
+async fn few_calls_wait_for_a_full_relay_and_not_for_long() {
+    let mut stage = Stage::start(4, Duration::from_secs(5)).await;
+    stage.held.clear();
+    let others = Arc::clone(&stage.admission)
+        .try_acquire_many_owned(8)
+        .expect("every permit");
+    let refused = |(status, body): &Reply| {
+        let body = body.get("error").unwrap_or(body);
+        assert_eq!(
+            (*status, body["code"].as_str()),
+            (429, Some("ADMISSION_LIMIT"))
+        );
+    };
+    let started = Instant::now();
+    refused(&read(stage.connect().await).await);
+    let waited = started.elapsed();
+    assert!(waited >= super::waiting::ARRIVAL_WAIT, "{waited:?}");
+
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        waiting.push(stage.connect().await);
+    }
+    stage.until_arrivals(8).await;
+    // No place is left, so this one is not among them.
+    refused(&read(stage.connect().await).await);
+    assert_eq!(stage.scoped.arrivals.available_permits(), 0);
+    drop(waiting);
+    stage.until_arrivals(0).await;
+    drop(others);
+    stage.assert_nothing_is_held(&[]).await;
+
+    let mut off = Stage::start(0, Duration::from_secs(5)).await;
+    off.held.clear();
+    let others = Arc::clone(&off.admission)
+        .try_acquire_many_owned(8)
+        .expect("every permit");
+    refused(&read(off.connect().await).await);
+    assert_eq!(off.scoped.arrivals.available_permits(), 0);
+    drop(others);
+    off.assert_nothing_is_held(&[]).await;
 }

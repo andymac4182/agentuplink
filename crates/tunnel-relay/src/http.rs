@@ -592,6 +592,8 @@ pub(crate) struct ScopedAdmission {
     after_wait: Arc<Semaphore>,
     /// The relay-wide permits, which one exit may not use up.
     relay: Arc<Semaphore>,
+    /// Places for new calls that wait for a relay-wide permit.
+    arrivals: Arc<Semaphore>,
     /// Places for calls whose caller has left and whose exit has not answered.
     abandoned: Arc<Semaphore>,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
@@ -704,6 +706,11 @@ impl ScopedAdmission {
             abandoned: Arc::new(Semaphore::new(
                 global.saturating_mul(ABANDONED_FOR_EACH_PERMIT),
             )),
+            arrivals: Arc::new(Semaphore::new(if per_exit == 0 {
+                0
+            } else {
+                global.min(waiting::MAX_ARRIVALS_WAITING)
+            })),
             permits: per_owner.min(global).max(1),
             waits: waiting::WaitLimits::new(per_exit),
             after_wait: Arc::new(Semaphore::new(after_wait.max(1))),

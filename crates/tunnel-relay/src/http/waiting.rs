@@ -14,6 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use tokio::{
@@ -23,7 +24,8 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    NoPlace, OwnerScope, ScopedAdmission, ScopedAdmissionPermit, ScopedAdmissionRequest,
+    ADMISSION_LIMIT_RETRY_AFTER_MS, NoPlace, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
+    ScopedAdmissionRequest,
     exit_node_group::{Scope, Selection, Turns},
 };
 
@@ -376,6 +378,41 @@ impl ScopedAdmission {
     }
 }
 
+/// How many new calls may wait for a relay-wide permit, or as many as may run
+/// if that is fewer. Each holds its request head, at most 32 KiB.
+pub(super) const MAX_ARRIVALS_WAITING: usize = 1_024;
+
+/// How long a new call waits for a relay-wide permit. That is also what a
+/// refused one is told to wait before it tries again.
+/// The tests get more time, because they start several calls meanwhile.
+pub(super) const ARRIVAL_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_millis(ADMISSION_LIMIT_RETRY_AFTER_MS)
+};
+
+impl ScopedAdmission {
+    /// A relay-wide permit for a call that has just arrived.
+    ///
+    /// Every running call reads its permissions first, so when Redis pauses for
+    /// a moment the calls pile up and take all permits, and those that came
+    /// next were refused though the permits were free again soon after. Now
+    /// they wait for a moment. Nothing of such a call has been read but its
+    /// head, so nobody knows whose it is, and the places are the same for all.
+    /// One with a bad token gives its permit back at once.
+    ///
+    /// The permits hand themselves out in the order of asking, to these calls
+    /// and to those of [`Self::resume`] together. Neither can hold the other
+    /// up for long, because both are limited in number.
+    pub(super) async fn arrive(&self, relay: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+        if let Ok(permit) = Arc::clone(relay).try_acquire_owned() {
+            return Some(permit);
+        }
+        let _place = self.arrivals.try_acquire().ok()?;
+        permit_by(relay, Instant::now() + ARRIVAL_WAIT).await.ok()
+    }
+}
+
 async fn permit_by(
     permits: &Arc<Semaphore>,
     deadline: Instant,
@@ -389,7 +426,7 @@ async fn permit_by(
 
 #[cfg(test)]
 mod tests {
-    use std::{future::Future, time::Duration};
+    use std::future::Future;
 
     use super::*;
 

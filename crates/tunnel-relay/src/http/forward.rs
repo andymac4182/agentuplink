@@ -3058,7 +3058,13 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     }
-    let Ok(mut permit) = state.admission.clone().try_acquire_owned() else {
+    // Nothing is known of the caller yet, and nothing of the body is read.
+    let permit = if proxy_only {
+        state.scoped_admission.arrive(&state.admission).await
+    } else {
+        state.admission.clone().try_acquire_owned().ok()
+    };
+    let Some(mut permit) = permit else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
