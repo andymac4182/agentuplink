@@ -211,7 +211,7 @@ deployment_incarnation = "prod-1"                # required. Same on every insta
 # Do not set boot_id: cluster mode refuses it and generates a fresh one per process.
 
 # --- Optional limits (defaults shown) -----------------------------------------
-# max_devices_per_user = 16                      # 1..=64
+# max_devices_per_user = 16                      # 1..=1000000
 # max_pending_operations_per_owner = 64          # 1..=128; in-flight consumer operations per (tenant, device)
 # max_queue_bytes = 4194304                      # 262144..=67108864
 # listener_max_connections = 64                  # 1..=4096. Embedded: the HTTP-phase bound is twice this (section 5.4).
