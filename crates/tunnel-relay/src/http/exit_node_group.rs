@@ -1279,4 +1279,61 @@ mod tests {
         }
         assert_eq!(turns.choose(scope(), vec![id(1), id(2)]).await, Some(id(1)));
     }
+
+    /// Two exits of this relay are silent, and calls that hang fill the first.
+    /// The second still gets its try, and is in use again once it answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_silent_exit_does_not_keep_the_next_one_from_its_try() {
+        const PLACES: usize = 16;
+        let limits = crate::RelayLimits {
+            exit_groups: crate::config::ExitGroups::LocalFirst,
+            max_pending_operations_per_owner: PLACES,
+            ..crate::RelayLimits::default()
+        };
+        let relay = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+        let registry = ScopedAdmission::for_limits(&limits, relay);
+        let [full, silent, good] = [id(11), id(12), id(13)];
+        let choose = async |exits: &[Uuid]| {
+            let place = |&device| Member {
+                device,
+                here: true,
+                epoch: 1,
+            };
+            let places = exits.iter().map(place).collect();
+            let tiers = [exits.to_vec(), vec![]];
+            match registry.reserve_member(scope(), tiers, places).await {
+                Ok(Choice::Selected(call)) => call,
+                _ => panic!("some exit has a place"),
+            }
+        };
+        let answer = |call: &Selection| call.permit.watch.as_ref().unwrap().answered(false);
+        let mut hanging = Vec::new();
+        for _ in 0..PLACES {
+            hanging.push(choose(&[full]).await);
+        }
+        hanging.push(choose(&[silent]).await);
+        let second = std::time::Duration::from_secs(1);
+        tokio::time::advance(3 * second).await;
+
+        let all = [full, silent, good];
+        let tries = choose(&all).await;
+        assert_eq!(tries.device, silent, "the full one kept it from its try");
+        // One try at a time. The other calls go where they are answered.
+        for _ in 0..8 {
+            let call = choose(&all).await;
+            assert_eq!(call.device, good);
+            answer(&call);
+        }
+        // It works again and answers both.
+        answer(&tries);
+        answer(hanging.last().unwrap());
+        let mut used = false;
+        for _ in 0..8 {
+            let call = choose(&all).await;
+            assert_ne!(call.device, full);
+            used |= call.device == silent;
+            answer(&call);
+        }
+        assert!(used, "the exit that answers again gets calls");
+    }
 }
