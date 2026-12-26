@@ -39,13 +39,14 @@ use crate::{
     app::App,
     apps, environment, hooks, host_requests,
     link::{self, TunnelClaim, authenticate_credential, authenticate_environment},
-    openapi,
+    machines, openapi,
     records::EnvironmentOwner,
     sealed_push::{self, SealedPush},
     tokens,
 };
 
 const DEADLINE: Duration = Duration::from_secs(9);
+const SPARE: Duration = Duration::from_secs(1);
 const MAX_BODY: usize = 256 * 1024;
 /// Anyone may send one, and it is kept for weeks.
 const MAX_HOST_REQUEST: usize = 16 * 1024;
@@ -132,14 +133,14 @@ impl FromRequestParts<Arc<App>> for User {
 }
 
 /// A client that proved it holds the key its access token is bound to.
-struct Client {
-    user_id: String,
+pub(crate) struct Client {
+    pub(crate) user_id: String,
     thumbprint: String,
     scopes: Vec<String>,
 }
 
 impl Client {
-    fn require(&self, scope: &str) -> Result<(), ApiError> {
+    pub(crate) fn require(&self, scope: &str) -> Result<(), ApiError> {
         if self.scopes.iter().any(|granted| granted == scope) {
             Ok(())
         } else {
@@ -367,6 +368,7 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .route("/v1/hooks/{*path}", any(receive_hook))
         .route("/connect", get(apps::connect_page))
         .merge(api.layer(from_fn(finish)))
+        .merge(machines::router())
         .fallback(elsewhere)
         .with_state(app)
         .layer(from_fn(trace))
@@ -391,15 +393,25 @@ async fn trace(mut request: Request<Body>, next: Next) -> Response {
     response
 }
 
-/// CORS, the deadline, and headers every answer has.
 async fn finish(request: Request<Body>, next: Next) -> Response {
+    finish_within(DEADLINE, request, next).await
+}
+
+/// As [`finish`], for requests that the machine manager answers in its time.
+pub(crate) async fn finish_machines(request: Request<Body>, next: Next) -> Response {
+    // Its own limit comes first, and says what did not answer.
+    finish_within(tunnel_public::machines::DEADLINE + SPARE, request, next).await
+}
+
+/// CORS, the deadline, and headers every answer has.
+async fn finish_within(deadline: Duration, request: Request<Body>, next: Next) -> Response {
     let preflight = request.method() == Method::OPTIONS;
     let wants_dpop = request.headers().contains_key("dpop")
         || authorization(request.headers(), "dpop").is_some();
     let mut response = if preflight {
         StatusCode::NO_CONTENT.into_response()
     } else {
-        tokio::time::timeout(DEADLINE, next.run(request))
+        tokio::time::timeout(deadline, next.run(request))
             .await
             .unwrap_or_else(|_| {
                 (
@@ -427,7 +439,7 @@ async fn finish(request: Request<Body>, next: Next) -> Response {
     if preflight {
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -856,6 +868,8 @@ async fn publish_activity(
     Payload(request): Payload<PublishRequest>,
 ) -> ApiResult<Value> {
     activity::publish(&app, &owner, &thread_id, request).await?;
+    // The host does not wait for the machine manager.
+    tokio::spawn(machines::worked(app, owner));
     Ok(Json(json!({ "ok": true, "deliveries": [] })))
 }
 

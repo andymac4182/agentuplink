@@ -1,0 +1,199 @@
+// A real T3 Code in a container that the machine manager starts.  It joins the
+// account of the person who asked for it, at a relay built from this checkout,
+// with nobody there to say yes.  Everything is asked as an app asks it: signed
+// in, at the relay.
+//
+//   node scripts/t3-connect/machine.mjs IMAGE
+//
+// IMAGE is built from packages/machine-manager/machine (docs/cloud-machines.md).
+// Also needs Docker, openssl, `npm ci` in packages/machine-manager,
+// `cargo build -p tunnel-relay`, and a Redis at TUNNEL_CATALOG_REDIS_URL.
+import assert from "node:assert/strict";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { DockerDriver, Manager, RedisStore, Vault, machinePass, serve, t3Settings, tellEnded } from "../../packages/machine-manager/src/index.ts";
+import { App } from "./app.mjs";
+import { until } from "./host.mjs";
+import { EMAIL, Stack } from "./stack.mjs";
+
+const [image] = process.argv.slice(2);
+const redis = process.env.TUNNEL_CATALOG_REDIS_URL;
+if (!image || !redis) {
+  console.error("usage: TUNNEL_CATALOG_REDIS_URL=redis://... machine.mjs IMAGE");
+  process.exit(2);
+}
+const root = path.resolve(import.meta.dirname, "../..");
+const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
+const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "t3-machine-check-"));
+const secret = crypto.randomUUID();
+let manager;
+const server = serve({
+  secret,
+  // It listens before there is a relay to know, and nobody asks it until then.
+  manager: new Proxy({}, { get: (_, name) => (...args) => manager[name](...args) }),
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const stack = new Stack({
+  ...{ directory, binaries, redis },
+  tables: `[public.machines]
+secret_file = "${directory}/machines-secret"
+manager = "127.0.0.1:${server.address().port}"
+`,
+  tenant: `[machines]\nadmins = ["${EMAIL}"]\n`,
+});
+const step = async (name, action) => {
+  const started = performance.now();
+  const detail = await action();
+  console.log(`ok   ${name} (${((performance.now() - started) / 1000).toFixed(1)} s)${detail ? `: ${detail}` : ""}`);
+};
+
+// The container has the relay's network, which is this computer's loopback.
+const driver = new DockerDriver({ network: "host" });
+const namespace = `t3-machine-check-${crypto.randomUUID()}`;
+let store;
+let failed = false;
+const left = async () => {
+  const [tenant] = (await store?.tenants()) ?? [];
+  return tenant ? (await driver.list({ owner: `${namespace}.${tenant}` })).machines : [];
+};
+try {
+  fs.writeFileSync(path.join(directory, "machines-secret"), secret);
+  await stack.start();
+  const { session, account } = await stack.signIn("t3-web", stack.authenticator);
+  const ann = await App.signIn(stack, session);
+  assert.deepEqual(t3Settings(stack.relayUrl), stack.settings);
+  const { T3CODE_RELAY_CONNECTOR_PATH: _, NODE_EXTRA_CA_CERTS: __, NODE_OPTIONS: ___, ...env } = stack.environment();
+  // The check's own certificate authority and names, which no machine would need.
+  const files = {
+    "/tmp/ca.pem": fs.readFileSync(stack.ca, "utf8"),
+    "/tmp/route.cjs": fs.readFileSync(path.join(import.meta.dirname, "route-tunnels.cjs"), "utf8"),
+  };
+  store = await RedisStore.connect(redis, namespace, () => {});
+  manager = new Manager({
+    store,
+    vault: new Vault(crypto.randomBytes(32)),
+    installation: namespace,
+    drivers: { docker: { needsKey: false, open: () => driver } },
+    boot: ({ id: machine, origin, user }) => JSON.stringify({
+      join: machinePass(secret, { origin, account: user, machine, expiresAt: Date.now() + 60_000 }),
+      env: { ...env, NODE_EXTRA_CA_CERTS: "/tmp/ca.pem", NODE_OPTIONS: "--require /tmp/route.cjs" },
+      wait: Object.keys(files),
+    }),
+    // As the manager does, but with the check's own certificate authority.
+    ended: ({ id: machine, origin, user, environmentId: environment }) => tellEnded(
+      secret,
+      { origin, account: user, machine, environment },
+      async (url, { method, headers, body }) => await stack.browser().send(url, method, headers, body),
+    ),
+    log: (event, about) => console.log("    ", event, JSON.stringify(about)),
+  });
+  assert.deepEqual(await ann.ok("GET", "/v1/machine-options"), { available: false });
+  await ann.ok("PUT", "/v1/machine-provider", { driver: "docker" });
+  await ann.ok("PUT", "/v1/machine-settings", {
+    image: { kind: "oci", ref: image },
+    sizes: { standard: { cpus: 2, memoryGb: 4, diskGb: 20 } },
+    repositories: ["github.com/example/*"],
+  });
+  const get = async (url, headers = {}) => await stack.browser().send(url, "GET", headers);
+  const listed = async () => {
+    const { status, body } = await get(`${stack.relayUrl}/v1/environments`, { authorization: `Bearer ${session}` });
+    assert.equal(status, 200, body);
+    return JSON.parse(body);
+  };
+  const act = async (id, state) => await until(`the machine is ${state}`, 60, async () => {
+    await manager.tick();
+    const { machines } = await ann.ok("GET", "/v1/machines");
+    const found = machines.find((it) => it.id === id);
+    assert.notEqual(found?.state, "failed", JSON.stringify(found));
+    return found?.state === state && found;
+  });
+  const [tenant] = await store.tenants();
+  const own = async () => (await driver.list({ owner: `${namespace}.${tenant}` })).machines[0].id;
+  const inside = async (...command) => {
+    const { exitCode, output } = await driver.run(await own(), command, 30);
+    assert.equal(exitCode, 0, output);
+    return output;
+  };
+
+  let id;
+  await step("the manager starts a machine", async () => {
+    ({ id } = await ann.ok("POST", "/v1/machines", {
+      requestId: "one", size: "standard", repository: "github.com/example/app",
+    }));
+    await act(id, "running");
+    for (const [file, content] of Object.entries(files)) {
+      await inside("sh", "-c", 'printf %s "$2" > "$1.new" && mv "$1.new" "$1"', "sh", file, content);
+    }
+  });
+
+  let endpoint;
+  const answers = async () => {
+    const { status, body } = await get(new URL("/.well-known/t3/environment", endpoint).href);
+    return status === 200 && JSON.parse(body);
+  };
+  await step("it joins by itself, the person's apps list it, and T3 Code answers through its tunnel", async () => {
+    const [environment] = await until("it is listed", 60, async () => {
+      const { environments } = await listed();
+      return environments.length > 0 && environments;
+    });
+    endpoint = environment.endpoint.httpBaseUrl;
+    const said = await until("it answers", 60, answers);
+    assert.equal(said.environmentId, environment.environmentId);
+    const { machines: [machine] } = await ann.ok("GET", "/v1/machines");
+    assert.equal(machine.environmentId, environment.environmentId, "the app knows which one to open");
+    const settings = Object.entries(t3Settings(stack.relayUrl)).map(([name, value]) => `${name}=${value}`);
+    assert.match(await inside("env", ...settings, "t3", "connect", "status"), /Publish agent activity: enabled/);
+    return JSON.stringify(said).slice(0, 300);
+  });
+
+  await step("it pauses, and says that nothing is lost", async () => {
+    await ann.ok("POST", `/v1/machines/${id}/pause`);
+    const { unsaved, work } = await act(id, "paused");
+    assert.deepEqual({ unsaved, work }, { unsaved: 0, work: [] });
+    assert.ok(!(await answers().catch(() => false)), "a paused machine answers");
+  });
+
+  await step("it resumes, and its tunnel comes back by itself", async () => {
+    await ann.ok("POST", `/v1/machines/${id}/resume`);
+    await act(id, "running");
+    const started = performance.now();
+    await until("it answers again", 90, answers);
+    return `${((performance.now() - started) / 1000).toFixed(1)} s after it ran again`;
+  });
+
+  await step("it is not deleted with work on it, and then it is", async () => {
+    await inside("sh", "-c", "cd /workspace && git init -q app && echo hello > app/notes.txt");
+    const { status, body } = await ann.ask("DELETE", `/v1/machines/${id}`);
+    assert.equal(status, 409, body);
+    const { error, unsaved, work } = JSON.parse(body);
+    assert.deepEqual([error, unsaved, work], ["unsaved_work", 1, ["app: 1 file not committed"]]);
+    await inside("rm", "-r", "/workspace/app");
+    await ann.ok("DELETE", `/v1/machines/${id}`);
+    await act(id, "deleted");
+  });
+
+  await step("it leaves the person's list in T3 Code", async () => {
+    await until("it is off the list", 30, async () => {
+      await manager.tick();
+      return (await listed()).environments.length === 0;
+    });
+  });
+} catch (error) {
+  failed = true;
+  console.error(error);
+  for (const machine of await left()) console.error("left:", machine.id.slice(0, 12), machine.state);
+} finally {
+  if (!process.env.T3_CONNECT_CHECK_KEEP) {
+    for (const { id } of await left()) await driver.delete(id);
+  }
+  server.closeAllConnections();
+  server.close();
+  await store?.close();
+  await stack.stop();
+  if (!failed) fs.rmSync(directory, { recursive: true });
+  else console.error("logs:", directory);
+}
+process.exit(failed ? 1 : 0);

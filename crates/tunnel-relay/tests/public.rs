@@ -26,8 +26,12 @@ mod http_proxy;
 mod links;
 #[path = "public/load.rs"]
 mod load;
+#[path = "public/machines.rs"]
+mod machines;
 #[path = "public/managed.rs"]
 mod managed;
+#[path = "public/many_machines.rs"]
+mod many_machines;
 #[path = "public/passkeys.rs"]
 mod passkeys;
 #[path = "public/provider.rs"]
