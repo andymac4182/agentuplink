@@ -129,6 +129,15 @@ same machine. Its first 10,000 calls, each to an exit that had had none, took
 to every one of 2,000 WebSocket exits the relay went back to 174 MiB; before it
 stayed at 372.
 
+5,000 exits of each kind, built from `4a0c50c4`, against the new relay took 320
+MiB over WebSocket, 222 over T3 Connect, 768 over HTTP/2 and 462 over HTTP/3.
+Calls that woke all of them within five seconds were all answered. When the
+relay was killed, all came back: after 6 s over WebSocket and HTTP/2, and 31 s
+over the other two, where main at `caf26bc4` took as long. Nothing here waits for
+a quiet time before it frees memory, so an exit cannot hold it with a little
+traffic; an unfinished WebSocket frame holds what has arrived of it, up to the
+same limit as before.
+
 Where the memory went, for each exit (KiB of heap):
 
 | What | WebSocket | T3 Connect | HTTP/2 | HTTP/3 | Now |
