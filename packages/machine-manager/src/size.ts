@@ -101,10 +101,12 @@ export class SizeForm {
   number(id: string, {
     label = LABELS[id] ?? id, min, max: most, step = 1, unit, usual = null, optional = false,
   }: NumberLimits & { usual?: number | null; optional?: boolean }): number | null {
+    // As people write it: 0.1 and two steps of 0.1 are 0.3, and not 0.30000000000000004.
+    const at = (steps: number): number => Number((min + steps * step).toFixed(9));
     // The last one that the steps reach.
-    const max = min + Math.max(0, Math.floor((most - min) / step + 1e-9)) * step;
+    const max = at(Math.max(0, Math.floor((most - min) / step + 1e-9)));
     const fit = (wanted: number): number => (
-      Math.min(max, Math.max(min, min + Math.round((wanted - min) / step) * step))
+      Math.min(max, Math.max(min, at(Math.round((wanted - min) / step))))
     );
     const asked = this.#ask(id);
     const isNumber = typeof asked === 'number' && Number.isFinite(asked);

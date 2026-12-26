@@ -2236,6 +2236,10 @@ export class Manager {
     if (found === undefined) {
       throw new MachinesError('invalid', 'There is no size of this name.');
     }
+    if ((found as Partial<NamedSize>).usdPerHour === undefined) {
+      // From before providers were asked, so nobody knows what it costs.
+      throw new MachinesError('not_set_up', 'An admin has to save the settings again.');
+    }
     return found;
   }
 

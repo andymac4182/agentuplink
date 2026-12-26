@@ -173,4 +173,25 @@ describe('how large a machine is', { skip: REDIS_URL === undefined && 'TEST_REDI
     w.provider.fail('sizing', 'unavailable', { times: 9 });
     assert.equal((await w.start(ann, { size: 'usual' })).state, 'creating');
   });
+
+  it('takes parts of a processor as people write them', () => {
+    for (const step of [0.1, 0.05, 0.125]) {
+      for (let at = 0; 0.1 + at * step <= 4; at += 1) {
+        const cpus = Number((0.1 + at * step).toFixed(3));
+        const form = new SizeForm({ cpus });
+        assert.equal(form.number('cpus', { min: 0.1, max: 4, step, usual: 1 }), cpus);
+        assert.deepEqual(form.done({ cpus, memoryGb: 1, diskGb: null, arch: 'x64' }, 0).changed, []);
+      }
+    }
+  });
+
+  it('is not started for a price that nobody knows, with settings from before', async (t) => {
+    const { w, ann } = await begin(t, 'Daytona');
+    const old = { cpus: 1, memoryGb: 1, diskGb: 20, arch: 'x64' };
+    await w.store.changeCustomer('acme', (found) => (
+      { ...found, settings: { ...found.settings, sizes: { standard: old } } } as unknown as typeof found
+    ));
+    await assert.rejects(w.start(ann, { size: 'standard' }), refused('not_set_up'));
+    assert.equal((await w.manager.list(ann)).machines.length, 0);
+  });
 });
