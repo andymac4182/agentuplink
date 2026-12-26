@@ -455,13 +455,16 @@ const MAX_ADMISSIONS_IN_FLIGHT: usize = 64;
 /// when it comes back.
 const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it waited");
 
-/// A device's turn to be admitted, or an error if it leaves before that.
+/// A device's turn to be admitted, or an error if it leaves or the relay stops
+/// before that. A relay that stops claims no owner for those still in line.
 async fn admission_turn<T>(
     turns: Arc<tokio::sync::Semaphore>,
     response: &mut oneshot::Sender<T>,
+    shutdown: &CancellationToken,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, RelayError> {
     tokio::select! {
         biased;
+        () = shutdown.cancelled() => Err(RelayError::Shutdown),
         () = response.closed() => Err(DEVICE_LEFT),
         turn = turns.acquire_owned() => turn.map_err(|_| RelayError::Shutdown),
     }
@@ -3343,6 +3346,12 @@ pub(crate) struct DataRegistration {
     /// Set only on a rotation candidate that is warmed.
     pub(crate) warm: Option<WarmCandidate>,
     disconnecting: Arc<AtomicBool>,
+    /// Cancelled when the session ends. What is still queued then must not
+    /// be written any more.
+    pub(crate) ended: CancellationToken,
+    /// Cancelled first when the relay stops as planned: what is queued is
+    /// still written, and nothing is read any more.
+    pub(crate) draining: CancellationToken,
     /// For the guard of this socket.
     pub(crate) place: Option<CleanupPlace>,
 }
@@ -3520,6 +3529,11 @@ struct QueueUsage {
 }
 
 impl QueueBudget {
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> usize {
+        self.usage.bytes.load(Ordering::Acquire)
+    }
+
     fn new(limit: usize) -> Self {
         Self::with_control_reserve(limit, RESERVED_CONTROL_BYTES.min(limit / 2))
     }
@@ -5043,6 +5057,38 @@ struct RecoveryRuntime {
     unclassified_frames: VecDeque<(CarrierKey, HeldFrame, usize)>,
 }
 
+/// The end of one device session, as its data sockets see it.
+///
+/// Closing a session removes it from the actor at once, but its data sockets
+/// are other tasks, each with a queue of frames that were admitted before.
+/// They check this before each write, so an exit that is revoked, or whose
+/// owner lease is lost, gets no more than the frame already being written.
+/// Dropping the session ends it too, whatever dropped it. A stop of the relay
+/// that was asked for is the one end that lets the queue out, for the time
+/// that the stop may take.
+#[derive(Debug, Default)]
+struct SessionEnd {
+    ended: CancellationToken,
+    /// The queue goes out, and nothing that the exit says counts any more.
+    draining: CancellationToken,
+}
+
+impl SessionEnd {
+    fn drain(&self) {
+        self.draining.cancel();
+    }
+
+    fn now(&self) {
+        self.ended.cancel();
+    }
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        self.now();
+    }
+}
+
 struct DeviceSession {
     identity: DeviceIdentity,
     owner: OwnerToken,
@@ -5135,6 +5181,8 @@ struct DeviceSession {
     /// only by [`LeaseMaintenance::on_event`].
     lease_maintenance: LeaseMaintenance,
     closed: bool,
+    /// Tells every data socket of this session to write nothing more.
+    end: SessionEnd,
     /// M3-16: the connector advertised `principal-sessions-end-v1` in HELLO.
     /// A connector that did not (the v0.1.0 tester release among them)
     /// refuses an unknown control kind by ending its whole session, so the
@@ -5797,6 +5845,8 @@ pub struct RelayHandle {
     http_hop_aggregates: crate::http::forward::HopAggregates,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
+    /// See [`RelayActor::fault`].
+    fault: CancellationToken,
     background_failure: Arc<AtomicBool>,
     /// Set by `close_all` when every owner release it had to run ran inside
     /// the shutdown deadline (task row E1-33).
@@ -5955,7 +6005,7 @@ impl RelayHandle {
 
     /// Queue one message for the session's data carrier, as the actor does,
     /// and wait for its place in the queue.
-    pub(crate) async fn queue_data_for_test(&self, key: SessionKey, bytes: Vec<u8>) {
+    pub(crate) async fn queue_message_for_test(&self, key: SessionKey, bytes: Vec<u8>) {
         let (writer, budget) = self
             .mutate_for_test(move |actor| {
                 let session = actor.sessions.get(&key.scope()).expect("session");
@@ -5986,6 +6036,78 @@ impl RelayHandle {
             session.active_carrier = Some(carrier.0);
         })
         .await;
+    }
+
+    /// The room that the queued messages of a session take.
+    pub(crate) async fn queue_budget_for_test(&self, key: SessionKey) -> QueueBudget {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get(&key.scope()).expect("session");
+            session.queue_budget.clone()
+        })
+        .await
+    }
+
+    /// Make the actor stop because of a fault of its own.
+    pub(crate) async fn fail_for_test(&self, panic: bool) {
+        self.mutate_for_test(move |actor| {
+            if panic {
+                actor
+                    .background_tasks
+                    .spawn(async { panic!("a background task fails, as the test asks") });
+            } else {
+                actor
+                    .terminal_cleanup_overflowed
+                    .store(true, Ordering::Release);
+                actor.terminal_cleanup_notify.notify_one();
+            }
+        })
+        .await;
+    }
+
+    /// Stop the relay as a listener that ended by itself does.
+    pub(crate) fn fail_elsewhere_for_test(&self) {
+        self.fault.cancel();
+        self.cancel.cancel();
+    }
+
+    /// Let a background task panic, but only once the actor is stopping and
+    /// has closed its sessions.
+    pub(crate) async fn fail_while_stopping_for_test(&self) {
+        self.mutate_for_test(move |actor| {
+            let shutdown = actor.options.shutdown.clone();
+            actor.background_tasks.spawn(async move {
+                shutdown.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                panic!("a background task fails, as the test asks")
+            });
+        })
+        .await;
+    }
+
+    /// Ask to be told once everything queued before is written.
+    pub(crate) async fn queue_barrier_for_test(&self, key: SessionKey) -> oneshot::Receiver<()> {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get(&key.scope()).expect("session");
+            let tx = session.data_tx().expect("an active carrier");
+            let (done, written) = oneshot::channel();
+            tx.try_send(DataOutbound::Barrier(done)).expect("room");
+            written
+        })
+        .await
+    }
+
+    /// Queue data frames for the session's exit as an admitted call would.
+    /// Returns how many of them its socket has not taken yet.
+    pub(crate) async fn queue_data_for_test(&self, key: SessionKey, frames: Vec<Vec<u8>>) -> usize {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get(&key.scope()).expect("session");
+            let tx = session.data_tx().expect("an active carrier");
+            for frame in frames {
+                queue_data(tx, &session.queue_budget, frame).expect("room in the queue");
+            }
+            data_occupancy(tx).depth
+        })
+        .await
     }
 
     async fn mutate_for_test<T: Send + 'static>(
@@ -6052,6 +6174,7 @@ impl RelayHandle {
         let actor_completion = ActorCompletion::default();
         let maintenance_completion = ActorCompletion::default();
         let background_failure = Arc::new(AtomicBool::new(false));
+        let fault = CancellationToken::new();
         let owner_release_complete = Arc::new(AtomicBool::new(false));
         let consumer_chunk_reads = Arc::new(AtomicU64::new(0));
         let claim_handoffs = ClaimHandoffs::default();
@@ -6085,6 +6208,7 @@ impl RelayHandle {
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
+            fault: fault.clone(),
             owner_release_complete: owner_release_complete.clone(),
             candidate_attach_readiness: watch::channel(None).0,
             node_fence: node_fence.clone(),
@@ -6105,6 +6229,8 @@ impl RelayHandle {
             rx,
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: terminal_cleanup.overflowed.clone(),
+            draining: Vec::new(),
+            fault: fault.clone(),
             terminal_cleanup_notify: terminal_cleanup.notify.clone(),
             sessions: HashMap::new(),
             active_sessions_by_user: HashMap::new(),
@@ -6221,6 +6347,7 @@ impl RelayHandle {
             .await
             .is_err();
             if failed && !maintenance_shared_cancel.is_cancelled() {
+                fault.cancel();
                 maintenance_shared_cancel.cancel();
             }
             completion.completion.mark_done(failed);
@@ -7456,6 +7583,13 @@ struct RelayActor {
     rx: mpsc::Receiver<Command>,
     terminal_cleanup_rx: mpsc::Receiver<TerminalCleanup>,
     terminal_cleanup_overflowed: Arc<AtomicBool>,
+    /// Sessions that a planned stop has closed and whose sockets still write
+    /// what was queued. Dropping an entry ends that.
+    draining: Vec<SessionEnd>,
+    /// A fault anywhere in this relay. Whoever stops the relay because of one
+    /// cancels this before the shared token, which looks the same for every
+    /// stop. It ends `draining` too.
+    fault: CancellationToken,
     terminal_cleanup_notify: Arc<Notify>,
     sessions: HashMap<DeviceScope, DeviceSession>,
     /// Exact active-session counts keyed by tenant and device owner user.
@@ -7752,6 +7886,23 @@ impl RelayActor {
         self.close_all().await;
     }
 
+    /// The relay is closing because it was asked to, and no fault showed up
+    /// meanwhile that its loop had not come to yet.
+    fn stops_as_planned(&self) -> bool {
+        self.lifecycle == ActorLifecycle::Closing(StopCause::Requested)
+            && !self.fault.is_cancelled()
+            && !self.terminal_cleanup_overflowed.load(Ordering::Acquire)
+            && !self.background_failure.load(Ordering::Acquire)
+    }
+
+    /// A stop that began as planned may meet a fault later. What the closed
+    /// sessions still have queued is not to be trusted then either.
+    fn end_draining_at_fault(&self) {
+        if !self.stops_as_planned() {
+            self.fault.cancel();
+        }
+    }
+
     /// The only place the actor's lifecycle changes.
     fn lifecycle_event(
         &mut self,
@@ -7811,6 +7962,7 @@ impl RelayActor {
                     );
                     if error.is_panic() {
                         self.background_failure.store(true, Ordering::Release);
+                        self.end_draining_at_fault();
                     }
                 }
                 Ok(None) => break,
@@ -7834,6 +7986,7 @@ impl RelayActor {
         }
         if !joined {
             self.background_failure.store(true, Ordering::Release);
+            self.end_draining_at_fault();
         }
         joined
     }
@@ -8421,7 +8574,7 @@ impl RelayActor {
         let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
-                let _turn = admission_turn(turns, &mut response).await?;
+                let _turn = admission_turn(turns, &mut response, &cancel).await?;
                 let at = Utc::now();
                 let device_identity = catalog
                     .resolve_device(&spki, at)
@@ -8451,6 +8604,9 @@ impl RelayActor {
                 };
                 if response.is_closed() {
                     return Err(DEVICE_LEFT.into());
+                }
+                if cancel.is_cancelled() {
+                    return Err(RelayError::Shutdown.into());
                 }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
@@ -8608,7 +8764,7 @@ impl RelayActor {
         let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
-                let _turn = admission_turn(turns, &mut response).await?;
+                let _turn = admission_turn(turns, &mut response, &cancel).await?;
                 let at = Utc::now();
                 let session_id = wire::random_token();
                 let lease_expires_at = at
@@ -8625,6 +8781,9 @@ impl RelayActor {
                 };
                 if response.is_closed() {
                     return Err(DEVICE_LEFT.into());
+                }
+                if cancel.is_cancelled() {
+                    return Err(RelayError::Shutdown.into());
                 }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
@@ -9246,6 +9405,7 @@ impl RelayActor {
                 last_lease_renewal: Instant::now(),
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                 closed: false,
+                end: Default::default(),
                 principal_sessions_end: advertises_principal_sessions_end,
                 http_windows: http_stream::HttpWindows::negotiate_configured_with_pool(
                     &queue_budget,
@@ -9706,6 +9866,7 @@ impl RelayActor {
             connection_id: ticket.connection_id.clone(),
         };
         let context = carrier.context();
+        let (ended, draining) = (session.end.ended.clone(), session.end.draining.clone());
         if let Some(purpose) = ticket.kind.candidate_purpose() {
             let Some(rotation) = session.rotation.as_mut() else {
                 return Err(RelayError::Conflict("rotation candidate is not expected"));
@@ -9804,6 +9965,8 @@ impl RelayActor {
             rx,
             warm: None,
             disconnecting,
+            ended,
+            draining,
             place: None,
         })
     }
@@ -22823,6 +22986,13 @@ impl RelayActor {
         let Some(mut session) = self.remove_session(&key.scope()) else {
             return;
         };
+        // Before anything else, the release of the owner above all: no data
+        // socket of this session writes another queued frame.
+        if self.stops_as_planned() {
+            self.draining.push(std::mem::take(&mut session.end));
+        } else {
+            session.end.now();
+        }
         self.deadline_wakes.remove(key);
         self.http_maintenance.status_wakes.remove(key);
         self.http_maintenance.writer_held.remove(key);
@@ -23086,6 +23256,13 @@ impl RelayActor {
             );
         }
         let deadline = tokio::time::Instant::now() + CLEANUP_SHUTDOWN_TIMEOUT;
+        // From here on no exit is listened to. Otherwise its last words could
+        // cost it what is still queued for it.
+        if self.stops_as_planned() {
+            for session in self.sessions.values() {
+                session.end.drain();
+            }
+        }
         let refused_count = owner_cleanup_dispatcher(&self.cleanup)
             .map(|dispatcher| dispatcher.refused_count.clone());
         // Stop every background result sender before the actor stops draining
@@ -23116,6 +23293,18 @@ impl RelayActor {
         for key in keys {
             self.close_session(&key, "SHUTDOWN").await;
         }
+        // The sockets of these sessions end by themselves behind their
+        // queues. One that is stuck by then is broken off like any other, and
+        // all of them are at the first fault that shows up until then.
+        let draining = std::mem::take(&mut self.draining);
+        if !draining.is_empty() {
+            let fault = self.fault.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout_at(deadline, fault.cancelled()).await;
+                drop(draining);
+            });
+        }
+        self.end_draining_at_fault();
         self.release_held_opens_at_shutdown();
         self.tickets.clear();
         let graceful_deadline = deadline - CLEANUP_OPERATION_TIMEOUT;
@@ -23157,6 +23346,7 @@ impl RelayActor {
         {
             self.background_failure.store(true, Ordering::Release);
         }
+        self.end_draining_at_fault();
         // Release the guards the worker's queue had no room for, directly
         // against the catalog and fenced exactly as the worker releases them,
         // within what is left of this same deadline (task row M6-C179).  One
@@ -24522,8 +24712,12 @@ fn drop_embedded_request_headers(router: Router, names: &[String]) -> Router {
 /// relay task.  A listener returning while the shared token is still live is
 /// itself a failure: keeping sibling listeners alive would leave a partially
 /// serving relay with inconsistent ownership state.
+///
+/// `fault` is marked first, so that the actor knows such a stop from one that
+/// was asked for.
 fn spawn_transport_listener<F>(
     cancel: CancellationToken,
+    fault: CancellationToken,
     serve: F,
 ) -> JoinHandle<Result<(), tunnel_transport::TransportError>>
 where
@@ -24544,6 +24738,7 @@ where
             result
         };
         if !cancel.is_cancelled() {
+            fault.cancel();
             cancel.cancel();
         }
         result
@@ -25613,6 +25808,7 @@ impl Relay {
                 let peer_planned_for_task = peer_planned_cancel.clone();
                 let peer_state = peer_runtime.clone();
                 let peer_shared_cancel = cancel.clone();
+                let peer_fault = handle.fault.clone();
                 let task = tokio::spawn(async move {
                     let serve = async {
                         // Catch a supervisor panic in this task so the
@@ -25656,6 +25852,7 @@ impl Relay {
                     };
                     peer_state.set_peer_listener_state(PeerListenerState::Draining);
                     if !peer_shared_cancel.is_cancelled() && !planned {
+                        peer_fault.cancel();
                         peer_shared_cancel.cancel();
                     }
                     result
@@ -25737,71 +25934,76 @@ impl Relay {
                         .as_ref()
                         .is_some_and(http::forward::is_http_proxy_only),
                 );
-                let consumer_task = spawn_transport_listener(cancel.clone(), async move {
-                    tunnel_transport::serve_with_http2_window(
-                        consumer_listener,
-                        consumer_router,
-                        consumer_tls,
-                        consumer_cancel,
-                        consumer_socket_options,
-                        request_window,
-                    )
-                    .await
-                });
-                let stop_masque = stop_accepting.clone();
-                let device_task = spawn_transport_listener(cancel.clone(), async move {
-                    if let Some(origin) = listener_options.cloudfront {
-                        return tunnel_transport::serve_with_pinned_origin(
-                            device_listener,
-                            http::cloudfront::with_cloudfront_viewer(device_router, origin.viewer),
-                            device_tls,
-                            device_cancel,
-                            device_socket_options,
-                            origin.pins,
+                let consumer_task =
+                    spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
+                        tunnel_transport::serve_with_http2_window(
+                            consumer_listener,
+                            consumer_router,
+                            consumer_tls,
+                            consumer_cancel,
+                            consumer_socket_options,
+                            request_window,
                         )
-                        .await;
-                    }
-                    let h2 = masque_server.as_ref().map(|_| {
-                        let handler = masque_handler.clone();
-                        let serve: tunnel_transport::AuthenticatedH2 =
-                            Arc::new(move |io, identity, place| {
-                                let handler = handler.clone();
-                                Box::pin(async move {
-                                    let _ = tunnel_masque::serve_h2(
-                                        io,
-                                        identity,
-                                        device_addr,
-                                        handler,
-                                        Box::new(place),
-                                    )
-                                    .await;
-                                })
-                            });
-                        serve
+                        .await
                     });
-                    let tcp = tunnel_transport::serve_with_authenticated_h2(
-                        device_listener,
-                        device_router,
-                        device_tls,
-                        device_cancel.clone(),
-                        device_socket_options,
-                        h2,
-                    );
-                    if let Some(server) = masque_server {
-                        let udp = async move {
-                            server
-                                .serve(masque_handler, stop_masque, device_cancel)
-                                .await
-                                .map_err(|error| {
-                                    tunnel_transport::TransportError::Http(error.to_string())
-                                })
-                        };
-                        tokio::try_join!(tcp, udp)?;
-                        Ok(())
-                    } else {
-                        tcp.await
-                    }
-                });
+                let stop_masque = stop_accepting.clone();
+                let device_task =
+                    spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
+                        if let Some(origin) = listener_options.cloudfront {
+                            return tunnel_transport::serve_with_pinned_origin(
+                                device_listener,
+                                http::cloudfront::with_cloudfront_viewer(
+                                    device_router,
+                                    origin.viewer,
+                                ),
+                                device_tls,
+                                device_cancel,
+                                device_socket_options,
+                                origin.pins,
+                            )
+                            .await;
+                        }
+                        let h2 = masque_server.as_ref().map(|_| {
+                            let handler = masque_handler.clone();
+                            let serve: tunnel_transport::AuthenticatedH2 =
+                                Arc::new(move |io, identity, place| {
+                                    let handler = handler.clone();
+                                    Box::pin(async move {
+                                        let _ = tunnel_masque::serve_h2(
+                                            io,
+                                            identity,
+                                            device_addr,
+                                            handler,
+                                            Box::new(place),
+                                        )
+                                        .await;
+                                    })
+                                });
+                            serve
+                        });
+                        let tcp = tunnel_transport::serve_with_authenticated_h2(
+                            device_listener,
+                            device_router,
+                            device_tls,
+                            device_cancel.clone(),
+                            device_socket_options,
+                            h2,
+                        );
+                        if let Some(server) = masque_server {
+                            let udp = async move {
+                                server
+                                    .serve(masque_handler, stop_masque, device_cancel)
+                                    .await
+                                    .map_err(|error| {
+                                        tunnel_transport::TransportError::Http(error.to_string())
+                                    })
+                            };
+                            tokio::try_join!(tcp, udp)?;
+                            Ok(())
+                        } else {
+                            tcp.await
+                        }
+                    });
                 (consumer_task, device_task, None)
             }
             PublicListeners::Embedded(embedded) => {
@@ -26793,6 +26995,7 @@ mod stream_identity_tests {
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
+            end: Default::default(),
             principal_sessions_end: false,
             http_windows: super::http_stream::HttpWindows::legacy(
                 crate::wire::M2_INITIAL_WINDOW_BYTES,
@@ -26831,6 +27034,8 @@ mod stream_identity_tests {
             rx: command_rx,
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: dispatcher.overflowed.clone(),
+            draining: Vec::new(),
+            fault: tokio_util::sync::CancellationToken::new(),
             terminal_cleanup_notify: dispatcher.notify.clone(),
             sessions,
             active_sessions_by_user,
@@ -28999,6 +29204,7 @@ mod stream_identity_tests {
                     last_lease_renewal: std::time::Instant::now(),
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                     closed: false,
+                    end: Default::default(),
                     principal_sessions_end: false,
                     http_windows: super::http_stream::HttpWindows::legacy(
                         crate::wire::M2_INITIAL_WINDOW_BYTES,
@@ -29051,6 +29257,8 @@ mod stream_identity_tests {
         drop(data_receiver);
         let data_registration = DataRegistration {
             disconnecting: Default::default(),
+            ended: Default::default(),
+            draining: Default::default(),
             carrier: carrier.clone(),
             rx: data_rx,
             warm: None,
@@ -33358,6 +33566,7 @@ mod stream_identity_tests {
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
+            end: Default::default(),
             principal_sessions_end: false,
             http_windows: super::http_stream::HttpWindows::legacy(
                 crate::wire::M2_INITIAL_WINDOW_BYTES,

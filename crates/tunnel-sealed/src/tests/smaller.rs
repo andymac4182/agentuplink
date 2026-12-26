@@ -46,7 +46,11 @@ async fn an_older_end_gets_what_it_knows() {
     let older = r#"{"key":"a","signature":"b"}"#;
     assert!(!serde_json::from_str::<Hello>(older).unwrap().zstd);
     let older = serde_json::from_str(r#"{"answer":"welcome"}"#).unwrap();
-    assert_eq!(Answer::Welcome { zstd: false }, older);
+    let expected = Answer::Welcome {
+        zstd: false,
+        tickets: Vec::new(),
+    };
+    assert_eq!(expected, older);
 
     let home = Home::new().await;
     let key = home.approved().await;
