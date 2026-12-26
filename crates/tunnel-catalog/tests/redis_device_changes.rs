@@ -20,6 +20,49 @@ use uuid::Uuid;
 
 const INCARNATION: &str = "device-changes";
 
+/// The operation below that runs each script which says that it left known
+/// devices alone, or names the one that it changed.
+const RUN_BY: &[(&str, &str)] = &[
+    ("SCRIPT_CLAIM_OWNER_BODY", "claim_owner"),
+    ("SCRIPT_UPSERT_GRANT_BODY", "upsert_grant"),
+    ("SCRIPT_REVOKE_GRANT_BODY", "revoke_grant"),
+    ("SCRIPT_ADD_USER_BODY", "add_user"),
+    ("SCRIPT_ADD_DEVICE_BODY", "add_device"),
+    ("SCRIPT_ADD_SERVICE_BODY", "add_service"),
+    (
+        "SCRIPT_REPLACE_SERVICE_CAPABILITIES_BODY",
+        "replace_service_capabilities",
+    ),
+    ("SCRIPT_ADD_ADDRESS_BODY", "add_public_address"),
+    ("SCRIPT_MOVE_ADDRESS_BODY", "move_public_address"),
+    ("SCRIPT_BEGIN_REBUILD", "rebuild_exit_node_group_index"),
+    ("SCRIPT_REVOKE_DEVICE_BODY", "revoke_device"),
+    ("SCRIPT_REVOKE_CREDENTIAL_BODY", "revoke_credential"),
+    ("SCRIPT_ADD_CREDENTIAL_BODY", "add_credential"),
+    ("SCRIPT_REPLACE_DEVICE_KEY_BODY", "replace_device_key"),
+];
+
+/// A script that writes fails a test of `device_changes.rs` until it is in
+/// `WRITERS` there, and one that is there as `Kept` or `Named` fails this one
+/// until it runs below, where the records themselves are compared. So nobody's
+/// word is taken for what a script changes.
+#[test]
+fn every_script_that_says_what_it_changes_is_run_against_redis() {
+    let source = include_str!("../src/redis/device_changes.rs");
+    let claims: BTreeSet<_> = source
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim().strip_prefix("(\"SCRIPT")?;
+            let (name, writes) = line.split_once("\", ")?;
+            ["Kept),", "Named),"].contains(&writes).then_some(name)
+        })
+        .map(|name| format!("SCRIPT{name}"))
+        .collect();
+    let run: BTreeSet<_> = RUN_BY.iter().map(|(name, _)| name.to_string()).collect();
+    assert!(claims.len() > 10);
+    assert_eq!(claims, run);
+}
+
 fn url() -> String {
     std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("TUNNEL_CATALOG_REDIS_URL")
 }
@@ -50,6 +93,8 @@ struct Bed {
     credentials: Vec<CredentialRecord>,
     services: Vec<ServiceSpec>,
     mark: Option<DeviceChangeMark>,
+    /// The operations that were compared.
+    compared: BTreeSet<String>,
 }
 
 type Records = BTreeMap<String, BTreeMap<String, String>>;
@@ -124,6 +169,7 @@ impl Bed {
             credentials,
             services,
             mark: None,
+            compared: BTreeSet::new(),
         };
         // The first answer of all can say nothing of what changed.
         assert_eq!(bed.ask().await.devices, None);
@@ -170,6 +216,7 @@ impl Bed {
 
     /// Compare what the operation did with what a relay hears of it.
     async fn check(&mut self, before: &Records, what: &str) -> DeviceChanges {
+        self.compared.insert(what.to_owned());
         let after = self.records().await;
         let known: BTreeSet<_> = before
             .iter()
@@ -341,6 +388,9 @@ async fn every_writer_names_the_devices_it_changed_and_no_other_moves_the_number
     let next = credential(tenant, device);
     let replaced = catalog.replace_device_key(&next);
     assert_eq!(hears!(bed, "replace_device_key", replaced), only(device));
+    for (script, operation) in RUN_BY {
+        assert!(bed.compared.contains(*operation), "{script} did not run");
+    }
     bed.end().await;
 }
 

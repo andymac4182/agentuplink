@@ -1866,6 +1866,13 @@ or any doubt about which Redis is authoritative must go through recovery. Do
 not just restart the relays. A single relay's Redis that restarted in place
 has its own path, below.
 
+Relays notice an older copy by themselves when they next ask, within half a
+second: Redis is another run, or its device change number went back. They can't
+notice data from elsewhere, or edited data, that a Redis which kept running
+loaded at the same number. After any restore into a running Redis, run
+`tunnel-relay recheck-devices` at once (section 2.5). Without it, a device that
+the loaded data has as revoked can stay connected for up to 75 seconds.
+
 **Redis restarts (one relay, M6-C65).** Redis draws a new run id every time it
 starts, and the namespace is bound to the run it was activated or last
 re-bound on (section 2.3), so after a restart the relay needs proof that Redis

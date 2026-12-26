@@ -280,8 +280,8 @@ mod tests {
 
     /// Every script of this crate that writes.  A new one has to be judged
     /// here: does it change the record or the credential of a device that a
-    /// relay may be serving?  `redis_device_changes.rs` runs the last three
-    /// kinds against Redis.
+    /// relay may be serving?  What is listed as `Kept` or `Named` has to run in
+    /// `redis_device_changes.rs` too, which compares the records themselves.
     const WRITERS: &[(&str, Writes)] = {
         use Writes::{Any, Kept, Named, Nothing};
         &[
@@ -425,7 +425,16 @@ mod tests {
                         })
                 };
                 let holds = match writes {
-                    Writes::Nothing => commits.is_empty() && !body.contains("next_generation"),
+                    // Whatever ends or replaces an identity writes one of
+                    // these fields.
+                    Writes::Nothing => {
+                        let ends = body.split("redis.call('HSET'").skip(1).any(|call| {
+                            let fields = call.split("redis.call").next().unwrap_or_default();
+                            let fields = fields.split('\n').next().unwrap_or_default();
+                            fields.contains("device_version") || fields.contains("revoked_at_us")
+                        });
+                        commits.is_empty() && !body.contains("next_generation") && !ends
+                    }
                     Writes::Kept => notes(&|last| last == "'kept')"),
                     Writes::Named => notes(&|last| last.starts_with("ARGV[")),
                     Writes::Any => commits.iter().all(|call| {
