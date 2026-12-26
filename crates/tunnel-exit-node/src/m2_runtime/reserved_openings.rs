@@ -5,7 +5,7 @@
 use super::*;
 
 // Both clocks start at issuance. The owner has a shorter selection window.
-const HTTP_OPEN_ANCHOR_LIFETIME: Duration = tunnel_protocol::http_open::MAX_LIFETIME;
+pub(super) const HTTP_OPEN_ANCHOR_LIFETIME: Duration = tunnel_protocol::http_open::MAX_LIFETIME;
 const HTTP_OPEN_MAX_ANCHORS: usize = tunnel_protocol::http_open::SLOTS as usize;
 
 impl M2Actor {
@@ -291,9 +291,18 @@ impl M2Actor {
 
     fn remove_http_open_anchor(&mut self, anchor_id: &str) -> Option<HttpOpenAnchor> {
         let anchor = self.openings.anchors.remove(anchor_id)?;
-        self.openings
+        if let Some(ids) = self
+            .openings
             .anchor_by_stream
-            .remove(&anchor.issuing_stream_id);
+            .get_mut(&anchor.issuing_stream_id)
+        {
+            ids.retain(|id| id != anchor_id);
+            if ids.is_empty() {
+                self.openings
+                    .anchor_by_stream
+                    .remove(&anchor.issuing_stream_id);
+            }
+        }
         if let Some(ids) = self
             .openings
             .anchor_expiry_mono
@@ -490,6 +499,17 @@ impl M2Actor {
         generation: u64,
         expires: DualDeadline,
     ) {
+        self.keep_http_open_anchor(message_id, issuing_stream_id, generation, expires, false);
+    }
+
+    pub(super) fn keep_http_open_anchor(
+        &mut self,
+        message_id: String,
+        issuing_stream_id: u64,
+        generation: u64,
+        expires: DualDeadline,
+        renewed: bool,
+    ) {
         if !self.http_open_enabled {
             return;
         }
@@ -497,18 +517,20 @@ impl M2Actor {
             let Some(oldest) = self
                 .openings
                 .anchor_by_stream
-                .iter()
-                .find(|(_, anchor_id)| !self.anchor_is_referenced(anchor_id))
-                .map(|(_, anchor_id)| anchor_id.clone())
+                .values()
+                .flatten()
+                .find(|anchor_id| !self.anchor_is_referenced(anchor_id))
+                .cloned()
             else {
                 break;
             };
             if self.remove_http_open_anchor(&oldest).is_none() {
                 // Keep the bounded offer index self-healing if a test hook or
                 // recovery fence left only an orphaned issuing-stream entry.
-                self.openings
-                    .anchor_by_stream
-                    .retain(|_, anchor_id| anchor_id != &oldest);
+                self.openings.anchor_by_stream.retain(|_, ids| {
+                    ids.retain(|anchor_id| anchor_id != &oldest);
+                    !ids.is_empty()
+                });
             }
             self.openings.anchor_streams.remove(&oldest);
         }
@@ -529,11 +551,14 @@ impl M2Actor {
                 generation,
                 issuing_stream_id,
                 expires,
+                renewed,
             },
         );
         self.openings
             .anchor_by_stream
-            .insert(issuing_stream_id, message_id.clone());
+            .entry(issuing_stream_id)
+            .or_default()
+            .push(message_id.clone());
         self.openings
             .anchor_expiry_mono
             .entry(expires.monotonic)
@@ -552,6 +577,7 @@ impl M2Actor {
                 .openings
                 .anchor_by_stream
                 .values()
+                .flatten()
                 .any(|anchor_id| !self.anchor_is_referenced(anchor_id))
     }
 
@@ -621,12 +647,12 @@ impl M2Actor {
         if !self.http_open_enabled || stream_id <= self.openings.last_reserved_stream {
             return None;
         }
-        let (issuing_stream_id, anchor_id) = self
+        let (issuing_stream_id, ids) = self
             .openings
             .anchor_by_stream
             .range(..stream_id)
             .next_back()?;
-        let anchor = self.openings.anchors.get(anchor_id)?;
+        let anchor = self.openings.anchors.get(ids.last()?)?;
         let now = Instant::now();
         let wall_now = SystemTime::now();
         (anchor.session_id == self.session.session_id

@@ -24,6 +24,16 @@ pub const TERMINAL_ACK_FEATURE: &str = "http-terminal-ack-v1";
 /// body streams to the service after the same confirmation and dispatch
 /// checks. This is a sub-capability of the exact small-256 profile.
 pub const UPLOAD_FEATURE: &str = "http-open-upload-v1";
+/// The exit can keep one offer fresh for a while after a call, so that the
+/// next one does not have to ask for a challenge first.
+pub const RENEW_FEATURE: &str = "http-open-renew-v1";
+/// OPEN metadata by which the owner asks for that. The owner asks only the
+/// exits that it has room to follow.
+pub const RENEW_KEY: &str = "http_open_renew";
+pub const RENEW: &str = "v1";
+/// How long after such an OPEN the exit goes on, and how often it offers.
+pub const RENEW_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+pub const RENEW_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// Maximum stream IDs carried by one post-barrier reclamation advisory.
 pub const MAX_RECLAIM_IDS: usize = 32;
 /// Maximum number of post-barrier IDs an owner may keep unconfirmed for
