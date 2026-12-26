@@ -498,7 +498,7 @@ impl Error for PeerRuntimeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Routing(error) => Some(error),
-            Self::Transport(error) => Some(error),
+            Self::Transport(error) | Self::NotReached(error) => Some(error),
             Self::Envelope(error) => Some(error),
             Self::Frame(error) => Some(error),
             _ => None,
