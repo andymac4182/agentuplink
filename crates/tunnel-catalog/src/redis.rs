@@ -28,6 +28,7 @@ use std::{
 use uuid::Uuid;
 
 mod addresses;
+mod batch;
 #[cfg(feature = "fleet-fixture")]
 mod fleet_fixture;
 mod group_rebuild;
@@ -2005,6 +2006,8 @@ impl RedisCatalog {
         version: &str,
         bytes: &[u8],
     ) -> Result<Vec<String>, CatalogError> {
+        // Not by hash, here and below: the publisher's Redis user, as the
+        // guide sets it up, may run EVAL and not EVALSHA.
         let mut command = redis::cmd("EVAL");
         command
             .arg(format!("{LUA_DECIMAL_HELPERS}{SCRIPT_PUBLISH_MEMBERSHIP}"))
