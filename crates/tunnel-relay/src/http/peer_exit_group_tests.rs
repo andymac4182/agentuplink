@@ -92,7 +92,10 @@ async fn an_owner_says_how_busy_its_exit_is_only_when_both_relays_count() {
         ingress.join(group).await;
         ingress.gate.read_groups_together();
         ingress.slots.clear();
-        let exit = OwnerScope::new(tenant_id(), device_id());
+        let exit = crate::http::exit_load::Behind {
+            exit: OwnerScope::new(tenant_id(), device_id()),
+            service: proxy_service_id(),
+        };
         let counts = ScopedAdmission::for_limits(&crate::RelayLimits {
             exit_groups: kind,
             ..crate::RelayLimits::default()

@@ -90,22 +90,29 @@ an exit always goes to that exit.
 
 With `"local-first"` each relay counts, for each exit, the calls that run and
 those that have no first byte yet. An open WebSocket or a long download has
-been answered, so it takes a place and is no sign of a queue.
+been answered, so it takes a place and is no sign of a queue. Neither is an
+echo or a filesystem session. Each service at an exit is counted by itself, so
+one that is slow or fails moves no calls to the exit's other services.
 
 1. Among the exits of this relay, the one with the fewest unanswered calls
    comes first. Equal ones take turns.
 2. A call leaves this relay when that exit has no place left. It also leaves
-   when the exit has at least three unanswered calls and more than one and a
-   half times as many as the other, plus one, and this shows: calls take half
-   as long again as its quickest ones, or longer than at the other exit, or
-   they fill half of its places. Many calls that don't wait for each other are
-   no reason to leave.
-3. The other exit is the less busy one of two picked at random, so that many
-   relays do not all send to the same quiet one.
+   when the exit has at least three unanswered calls, at least two more than
+   the other, and this call would likely wait there. The relay learns how many
+   calls fit side by side: calls that took no longer than a lone one show that
+   so many do. The next one waits, or the calls that run fill half of the
+   exit's places. Many calls that don't wait for each other are no reason to
+   leave, and neither is an exit that is slower even when nothing waits there.
+   If the other lately answers in less than half the time that this one needs
+   at its quickest, the call need not be likely to wait.
+3. The other exit is the less busy one of two picked at random from those with
+   a free place, so that many relays do not all send to the same quiet one.
 4. An exit comes last while more than half of its latest calls failed (a 5xx
    or a 429), or while it has answered nothing for a second, or for four
    times as long as it usually takes. One call at a time, about one a second,
-   finds out whether it works again.
+   finds out whether it works again. Only calls on the exit's own relay do
+   that. Another relay comes back to the exit after ten seconds without a call
+   to it, when what it knew is old.
 
 The owner of an exit says how busy it is on its answer to each call that
 another relay forwards. That header travels only between relays: the entry
@@ -183,6 +190,10 @@ two older ones, failed no call.
   inside the script, so that no field is read twice, changed nothing.
 - A list helps callers that call often. One call a second from each caller
   reads the group every time.
+- With `"local-first"`, a call whose service sends nothing for a second or
+  longer, such as a long poll or a long upload, looks like a silent exit when
+  it is the exit's only one. Other calls then go elsewhere, one a second
+  excepted, until any call is answered.
 - With `even`, two of three calls cross to another relay when the members are
   spread over three. A crossing costs one round trip
   between the relays and about 2 ms of processor time.

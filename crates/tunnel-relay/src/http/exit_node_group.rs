@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::{
     HttpState, OwnerRoute, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
     ScopedAdmissionRequest, catalog_error, error_response,
-    exit_load::{self, Loads, Member},
+    exit_load::{self, Behind, Loads, Member},
     failure_outcome,
     forward::{forwards_workload, proxy_group_capability_matches},
     is_no_live_owner,
@@ -143,7 +143,7 @@ impl Turns {
                 .filter_map(|device| places.iter().find(|it| it.device == device).copied())
                 .collect();
             tier.clear();
-            for (device, tries) in loads.order(scope.tenant, &members) {
+            for (device, tries) in loads.order(scope.tenant, scope.service, &members) {
                 tier.push(device);
                 if tries {
                     finds_out.push(device);
@@ -180,7 +180,7 @@ impl Turns {
             finds_out,
         }: Turn,
         arranged: bool,
-        mut acquire: impl FnMut(OwnerScope) -> Option<ScopedAdmissionPermit>,
+        mut acquire: impl FnMut(Behind) -> Option<ScopedAdmissionPermit>,
     ) {
         if reply.is_closed() {
             return;
@@ -189,7 +189,10 @@ impl Turns {
         // over one waiting for capacity or handover. Selection finishes before
         // any OPEN or request body, so this cannot retry a dispatched call.
         let mut take = |device| {
-            let permit = acquire(OwnerScope::new(scope.tenant, device))?;
+            let permit = acquire(Behind {
+                exit: OwnerScope::new(scope.tenant, device),
+                service: scope.service,
+            })?;
             if finds_out.contains(&device) {
                 exit_load::finds_out(permit.watch.as_ref());
             }
@@ -317,18 +320,17 @@ fn unavailable() -> Response {
     failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched")
 }
 
-/// Whether a member can take a call, and whether it is connected here.
+/// Whether a member can take a call. With `local-first`, also whether it is
+/// connected here, and its owner's epoch.
 #[derive(Clone, Copy)]
 struct Found {
     state: HttpGroupAvailability,
-    here: bool,
-    epoch: u64,
+    place: Option<(bool, u64)>,
 }
 
 const OFFLINE: Found = Found {
     state: HttpGroupAvailability::Offline,
-    here: false,
-    epoch: 0,
+    place: None,
 };
 
 async fn availability(
@@ -337,6 +339,7 @@ async fn availability(
     device: Uuid,
     read: Option<(Option<tunnel_catalog::OwnerClaim>, AuthorityReadStart)>,
 ) -> Result<Found, Response> {
+    let counts = state.scoped_admission.local_first.is_some();
     let owner = if let Some(peer) = &state.peer {
         // A cached route can survive a handover. A group request always
         // starts from a fresh owner read and the signed peer binding.
@@ -365,8 +368,7 @@ async fn availability(
                 };
                 return Ok(Found {
                     state,
-                    here: false,
-                    epoch: owner.token.epoch,
+                    place: counts.then_some((false, owner.token.epoch)),
                 });
             }
             Ok(OwnerRoute::Remote { peer: None, .. }) => return Err(unavailable()),
@@ -392,8 +394,7 @@ async fn availability(
         .map_err(|_| unavailable())?;
     Ok(Found {
         state,
-        here: true,
-        epoch,
+        place: counts.then_some((true, epoch)),
     })
 }
 
@@ -465,8 +466,10 @@ impl Candidates {
         Ok(authorized)
     }
 
-    fn observe(&mut self, device: Uuid, Found { state, here, epoch }: Found) {
-        if state != HttpGroupAvailability::Offline {
+    fn observe(&mut self, device: Uuid, Found { state, place }: Found) {
+        if let Some((here, epoch)) = place
+            && state != HttpGroupAvailability::Offline
+        {
             self.places.push(Member {
                 device,
                 here,
@@ -614,11 +617,11 @@ pub(super) async fn identify(
         .map(|who| Key::new(who, group, service, workload));
     if let Some(key) = key
         && let Some(list) = admission.kept_group(key).await
-        && let Some(member) = pick(state, &list).await
+        && let Some((device_id, places)) = pick(state, &list).await
     {
         let since = AuthorityReadStart::here();
         let query = ServiceQuery::Device {
-            device_id: member.device,
+            device_id,
             service_id: service,
             operation: crate::HTTP_FORWARD_OPERATION,
             owner: true,
@@ -640,7 +643,7 @@ pub(super) async fn identify(
         let holds = read.is_some();
         if let Some(read) = read
             && let Ok(Choice::Selected(mut selection)) = admission
-                .reserve_member(list.scope, [vec![member.device], Vec::new()], vec![member])
+                .reserve_member(list.scope, [vec![device_id], Vec::new()], places)
                 .await
         {
             selection.read = Some(read);
@@ -683,14 +686,15 @@ pub(super) async fn identify(
 
 /// Choose from a kept list, without taking a place: until it has been read
 /// afresh, this caller may no longer be allowed any. `None` when no exit has a
-/// free place; what the call is then told comes from a fresh read.
-async fn pick(state: &HttpState, list: &GroupList) -> Option<Member> {
+/// free place; what the call is then told comes from a fresh read. With
+/// `local-first` it also says where the exit is.
+async fn pick(state: &HttpState, list: &GroupList) -> Option<(Uuid, Vec<Member>)> {
     let checked = Some((&list.authorized, list.since));
     let inspect = |device| inspect_member(state, &list.consumer, list.scope, device, checked);
     let mut found = Candidates::inspect_read(&list.members, inspect)
         .await
         .ok()??;
-    let places = std::mem::take(&mut found.places);
+    let mut places = std::mem::take(&mut found.places);
     let tiers = found.tiers();
     let (reply, answer) = oneshot::channel();
     let turn = Turn {
@@ -707,7 +711,8 @@ async fn pick(state: &HttpState, list: &GroupList) -> Option<Member> {
         .await
         .ok()?;
     let device = answer.await.ok().flatten()?;
-    places.into_iter().find(|member| member.device == device)
+    places.retain(|member| member.device == device);
+    Some((device, places))
 }
 
 /// Whether the fresh read of the chosen exit agrees with the list: the same
