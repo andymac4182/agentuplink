@@ -500,12 +500,9 @@ class Person extends T3Host {
     }
     const stopped = performance.now();
     // An act that hangs instead of failing shows here.
-    await Promise.race([
-      Promise.all(busy),
-      delay(BACK * 1000, null, { ref: false }).then(() => {
-        throw new Error("an app hangs");
-      }),
-    ]);
+    let ended = false;
+    void Promise.all(busy).then(() => (ended = true));
+    await until("no app hangs", BACK, () => ended);
     await until("every app works again", BACK, async () => {
       await Promise.all([uploader, ...apps].map(async (app) => (app.child && !app.closed) || (await app.open())));
       return true;

@@ -68,8 +68,8 @@ pub struct TenantSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_proxy: Option<HttpProxySettings>,
     /// Whether the bodies of those services may be compressed between the
-    /// relay and the device.  Only if this is true, unlike for the services
-    /// that the relay's operator adds.
+    /// relay and the device.  Without it the adapter says, and a tenant
+    /// without one has them plain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_body_zstd: Option<bool>,
 }
@@ -337,7 +337,7 @@ impl TenantSettings {
             // It is the adapter's to say.
             None => self.adapter.is_some(),
         };
-        if self.http_body_zstd.is_some() && !proxied {
+        if self.http_body_zstd == Some(true) && !proxied {
             return Err("http_body_zstd does nothing without [http_proxy]: a byte stream is never compressed".into());
         }
         if let Some(HttpProxySettings::On(options)) = &self.http_proxy {
@@ -577,7 +577,11 @@ email_domains = ["@corp.example"]
                 "",
                 "[http_proxy]\nenabled = false\n[adapter]\nkind = \"any\"\n",
             ] {
-                assert!(with(streams).is_err(), "a byte stream is never compressed");
+                assert_eq!(
+                    with(streams).is_err(),
+                    on,
+                    "a byte stream is never compressed"
+                );
             }
         }
         for wrong in [

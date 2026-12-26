@@ -2475,6 +2475,8 @@ struct ForwardTarget<'a> {
     websocket: WebsocketAsk,
     /// This process named the service itself: see [`Addressed`].
     addressed: bool,
+    /// And did not allow compressed bodies.
+    plain: bool,
 }
 
 /// How a call asks for a WebSocket.
@@ -2510,6 +2512,7 @@ async fn authorize_forward(
         workload,
         websocket,
         addressed: _,
+        plain,
     } = target;
     let not_found = || {
         error_response(
@@ -2558,13 +2561,14 @@ async fn authorize_forward(
     // Gate 5: the authorized service's catalog record selects the profile.
     // A service naming no profile this relay serves is not an HTTP export
     // here; nothing is normalized, routed or opened for it.
-    let Some(export) = exports.select(&capabilities) else {
+    let Some(mut export) = exports.select(&capabilities) else {
         state
             .handle
             .http_forward_diagnostics()
             .record_ingress_rejection();
         return Err(not_found());
     };
+    export.body_zstd &= !plain;
     // Checked with the grant, so a service that stops allowing WebSockets
     // while a call waits for a full exit does not get one.
     if websocket == WebsocketAsk::Malformed
@@ -3135,6 +3139,7 @@ async fn http_forward_route_inner(
         workload,
         websocket,
         addressed: addressed.is_some(),
+        plain: addressed.as_ref().is_some_and(|it| !it.body_zstd),
     };
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,

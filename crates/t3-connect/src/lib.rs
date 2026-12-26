@@ -142,6 +142,11 @@ impl Opened for OpenT3Connect {
         })
     }
 
+    /// The owner decided on it.  What signs someone in is never compressed.
+    fn http_body_zstd(&self) -> bool {
+        true
+    }
+
     fn welcome(&self) -> String {
         "This is a T3 Connect server on Agent Uplink. Enter this page's address in a T3 Code app to use it."
             .to_owned()

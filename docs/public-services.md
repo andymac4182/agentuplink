@@ -460,11 +460,13 @@ websockets = true
 # request_body_bytes = 104857600
 ```
 
-Bodies stay plain in the tunnel, unlike those of a service that you add yourself.
-To [compress](http-proxy.md#compress-bodies-inside-the-tunnel) them, put
-`http_body_zstd = true` at the top of the tenant's file, beside `label`. Do not do
-that if the service answers with a secret beside text that an outsider can choose.
-Headers, WebSockets and bodies that have a coding already are always left alone.
+Bodies of a tenant with T3 Connect are
+[compressed](http-proxy.md#compress-bodies-inside-the-tunnel) in the tunnel, and
+those of any other tenant are not. `http_body_zstd = true` or `false` at the top of
+the tenant's file, beside `label`, changes that for the next request on. Do not turn
+it on if the service answers with a secret beside text that an outsider can choose.
+Headers, WebSockets, bodies that have a coding already, and what signs someone in
+are always left alone.
 
 A device takes the settings when it connects. One that is connected already, or
 whose program is older, goes on with byte streams, and nobody has to join again.
@@ -474,9 +476,10 @@ After a change of the settings, a device uses byte streams until it reconnects.
 if the relay that the device is connected to has said in Redis that it knows it.
 So you can update relays one by one: devices at an older one have byte streams.
 
-**Going back to an older relay.** Without the table there is nothing to undo.
-Take the table out first, with `enabled = false` too: an older relay does not
-know it and would stop serving the tenant.
+**Going back to an older relay.** Without the table and `http_body_zstd` there is
+nothing to undo. Take both out first, also `enabled = false`: an older relay does
+not know them and stops serving that tenant, with the reason in its log, until they
+are gone. The same holds in a cluster while one relay is older.
 
 `idle_timeout_seconds` and `idle_connections` are about byte streams only.
 [Why, what it costs and what comes next](t3-on-http-proxy.md).

@@ -24,6 +24,9 @@ pub struct Addressed {
     pub service_id: String,
     /// The bearer token of the consumer in whose name it is sent.
     pub bearer: Arc<str>,
+    /// Whether its bodies may be compressed in the tunnel, if the service and
+    /// every hop allow it too.
+    pub body_zstd: bool,
     /// Ends a WebSocket that this request opened.
     pub ended: CancellationToken,
     /// Dropped when such a WebSocket has ended.

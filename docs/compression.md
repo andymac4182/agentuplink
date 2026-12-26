@@ -50,7 +50,7 @@ What is left is a body that holds both a secret and an outsider's text within th
 T3 Code compresses most of its traffic itself: its WebSocket with `permessage-deflate`, which its web, desktop and iOS apps ask for, and its own HTTP replies from 512 bytes up. Two kinds are left: uploads, and the preview of a web server that runs on the machine. Development servers often send plain JavaScript.
 
 - **On byte streams**, as today, the tunnel leaves all of it alone, because the cookies and tokens are in the same stream.
-- **As a service of the HTTP proxy** ([`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy)), they stay plain too, unless the tenant's file says `http_body_zstd = true`. Uploads and previews are then compressed body by body, without the headers, and replies that already have a coding are left alone.
+- **As a service of the HTTP proxy** ([`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy)), uploads and previews are compressed body by body, without the headers, and replies that already have a coding are left alone. So is what signs someone in. `http_body_zstd = false` in the tenant's file turns it off.
 
 ## Agents and computer control
 

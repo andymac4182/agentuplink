@@ -468,10 +468,10 @@ async fn proxy_streams(deployment: &Deployment) -> (u64, u64) {
 }
 
 /// An upload and a coded answer arrive as they were sent, compressed on the
-/// way only if the tenant's file says so.  A byte stream never is.
+/// way as the tenant's file says, or else its adapter.  A byte stream never is.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn bodies_of_the_proxy_are_compressed_only_if_the_tenant_asks() {
+async fn bodies_of_the_proxy_are_compressed_if_the_tenant_or_its_adapter_says() {
     let upload = "{\"name\":\"a file\",\"lines\":[\"one\",\"two\"]}\n".repeat(4096);
     for (first_line, table, compresses) in [
         ("", HTTP_PROXY, false),
@@ -479,11 +479,11 @@ async fn bodies_of_the_proxy_are_compressed_only_if_the_tenant_asks() {
         ("http_body_zstd = true\n", HTTP_PROXY, true),
         ("", "", false),
         // T3 Connect needs no table for either.
-        ("", "[adapter]\nkind = \"t3-connect\"", false),
+        ("", "[adapter]\nkind = \"t3-connect\"", true),
         (
-            "http_body_zstd = true\n",
+            "http_body_zstd = false\n",
             "[adapter]\nkind = \"t3-connect\"",
-            true,
+            false,
         ),
     ] {
         let deployment = Deployment::empty().await;
@@ -530,4 +530,46 @@ async fn bodies_of_the_proxy_are_compressed_only_if_the_tenant_asks() {
         host.stop();
         deployment.stop().await;
     }
+}
+
+/// The switch acts on the next request of a device that stays connected, and
+/// however often it is used, the catalog holds the same two services.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn compression_goes_on_and_off_without_the_device() {
+    let deployment = Deployment::empty().await;
+    let on = default_file(&deployment);
+    let off = format!("http_body_zstd = false\n{on}");
+    deployment.add_file("home", &on).await;
+    let (host, token) = join_app(&deployment).await;
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+    let mut chat = open(&deployment).await;
+    let services = deployment.count_keys("service:*").await;
+    assert_eq!(services, 2, "the byte streams and the proxy");
+
+    let name = format!("app--home.{DOMAIN}");
+    let body = "the same line again and again\n".repeat(4096);
+    let mut before = proxy_streams(&deployment).await;
+    for compresses in [true, false, true, false, false, true] {
+        deployment.update(if compresses { &on } else { &off }).await;
+        assert!(is_proxied(&deployment).await);
+        let answer = deployment.send(&name, Request::post("/large"), &body).await;
+        assert!(answer.body == body.as_bytes(), "the body changed");
+        let now = proxy_streams(&deployment).await;
+        let (allowed, refused) = (now.0 > before.0, now.1 > before.1);
+        assert_eq!((allowed, refused), (compresses, !compresses));
+        assert!(echoes(&mut chat, "still here").await);
+        before = now;
+    }
+    // Joining again under the other setting makes nothing new either.
+    deployment.update(&off).await;
+    running.stop().await;
+    let again = deployment.connect_host(&token);
+    again.ready().await;
+    assert!(is_proxied(&deployment).await);
+    assert_eq!(deployment.count_keys("service:*").await, services);
+    again.stop().await;
+    host.stop();
+    deployment.stop().await;
 }
