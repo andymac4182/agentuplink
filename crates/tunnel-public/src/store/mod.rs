@@ -16,6 +16,7 @@
 
 mod batch;
 mod directory;
+mod door;
 mod held;
 mod limits;
 mod managed_device;

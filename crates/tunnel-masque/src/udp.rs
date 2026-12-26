@@ -73,6 +73,12 @@ pub(crate) fn server(config: quinn::ServerConfig, addr: SocketAddr) -> io::Resul
 ///
 /// The thread ends with the endpoint, which is when its last connection has
 /// drained, or with the runtime that the endpoint was made on.
+///
+/// If it ends before, nothing reads. After an error of the socket Quinn then
+/// has no more connections to accept, so the listener ends and the relay with
+/// it. A panic while it reads aborts the process: it leaves the endpoint's lock
+/// poisoned, and Quinn panics on that once more while it cleans up. Neither
+/// leaves a relay that is quiet and says it is ready.
 #[derive(Debug)]
 struct OwnThread {
     reads: AtomicBool,
@@ -231,7 +237,7 @@ impl quinn::AsyncUdpSocket for Paced {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::time::{sleep, timeout};
@@ -347,6 +353,76 @@ mod tests {
             assert!(began.elapsed() < LONG, "the thread is still there");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A socket that works until it is told how to end its reader.
+    #[derive(Debug)]
+    pub(crate) struct Breaking {
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+        how: std::sync::OnceLock<End>,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum End {
+        Error,
+        Panic,
+    }
+
+    impl Breaking {
+        pub(crate) fn end(&self, how: End) {
+            self.how.set(how).unwrap();
+            // It looks when something comes in.
+            let wake = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            wake.send_to(b"now", self.socket.local_addr().unwrap())
+                .unwrap();
+        }
+    }
+
+    impl quinn::AsyncUdpSocket for Breaking {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+            self.socket.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+            self.socket.try_send(transmit)
+        }
+
+        fn poll_recv(
+            &self,
+            context: &mut Context<'_>,
+            bufs: &mut [io::IoSliceMut<'_>],
+            meta: &mut [quinn::udp::RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            match self.how.get() {
+                Some(End::Error) => Poll::Ready(Err(io::Error::other("the socket is gone"))),
+                Some(End::Panic) => panic!("the reader dies"),
+                None => self.socket.poll_recv(context, bufs, meta),
+            }
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.socket.local_addr()
+        }
+    }
+
+    /// A listener as the relay has it, whose reader can be made to die, and a
+    /// client's configuration for it.
+    pub(crate) fn breaking() -> (quinn::Endpoint, Arc<Breaking>, quinn::ClientConfig) {
+        let (server, client) = configs();
+        let own = OwnThread::start().unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = Arc::new(Breaking {
+            socket: quinn::Runtime::wrap_udp_socket(&own, socket).unwrap(),
+            how: std::sync::OnceLock::new(),
+        });
+        let listener = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server),
+            socket.clone(),
+            Arc::new(own),
+        )
+        .unwrap();
+        (listener, socket, client)
     }
 
     /// Has 64 KiB more at every turn, as under a flood.

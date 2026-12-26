@@ -4791,6 +4791,7 @@ async fn handle_peer_device_data(
     };
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
+    let ended = registration.ended.clone();
     let result: Result<(), PeerRuntimeError> = async {
         if let Err(error) = send.respond(StatusCode::OK).await {
             handle.record_peer_transport_diagnostic(
@@ -4801,20 +4802,18 @@ async fn handle_peer_device_data(
             );
             return Err(error);
         }
-        forwarded_data::pump_owner(
-            &handle,
-            device_id,
-            &carrier,
-            &mut registration.rx,
-            &mut send,
-            &mut recv,
-        )
-        .await
+        forwarded_data::pump_owner(&handle, device_id, &mut registration, &mut send, &mut recv)
+            .await
     }
     .await;
     if let Err(error) = &result {
         // Recorded before the forwarded data carrier is disconnected.
         handle.record_peer_fault(fault, error);
+    }
+    // A reset takes back what the other relay has not read yet. Finishing the
+    // stream would have it all delivered to an exit whose session is over.
+    let reset = result.is_err() || ended.is_cancelled();
+    if reset {
         send.cancel();
         recv.cancel();
     }
@@ -4826,6 +4825,7 @@ async fn handle_peer_device_data(
         cleanup.disarm();
     }
     match result {
+        Ok(()) if reset => Ok(()),
         Ok(()) => match send.finish().await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -5558,7 +5558,7 @@ async fn finish_control_task(
 }
 
 async fn handle_data(
-    mut socket: masque::DeviceSocket,
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     handle: RelayHandle,
@@ -5567,10 +5567,18 @@ async fn handle_data(
         masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
         masque::DeviceSocket::Masque(_) => DataPath::Masque,
     };
-    let mut registration = match Box::pin(handle.attach_data(identity, ticket, path)).await {
-        Ok(value) => value,
-        Err(_) => return,
+    let Ok(registration) = Box::pin(handle.attach_data(identity, ticket, path)).await else {
+        return;
     };
+    Box::pin(serve_data(socket, registration, handle)).await;
+}
+
+/// Carry one attached data socket until either side ends it.
+async fn serve_data(
+    mut socket: masque::DeviceSocket,
+    mut registration: DataRegistration,
+    handle: RelayHandle,
+) {
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let mut warm = registration
@@ -5591,6 +5599,8 @@ async fn handle_data(
         }
     };
     let rx = &mut registration.rx;
+    let ended = &registration.ended;
+    let draining = &registration.draining;
     // EC-061: see `handle_control`.  Every break below sets this first.
     // Deliberately uninitialised: every exit from the loop below assigns a
     // cause before it breaks, and leaving this without a default makes the
@@ -5603,7 +5613,19 @@ async fn handle_data(
     let mut write_abandoned = false;
     loop {
         tokio::select! {
-            inbound = socket.next() => {
+            // The session is gone. What is still queued was admitted under
+            // an ownership or a credential that may be gone with it.
+            () = ended.cancelled() => {
+                let close = send_device_socket(&mut socket, Message::Close(None));
+                write_abandoned = !warm::within_limit(close).await;
+                closure_cause = TaskClosureCause::ServerClose;
+                break;
+            }
+            inbound = socket.next(), if !draining.is_cancelled() => {
+                // Both can be ready at once.
+                if draining.is_cancelled() {
+                    continue;
+                }
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
                         let inbound = warm
@@ -5619,7 +5641,10 @@ async fn handle_data(
                                 write_abandoned = sent.is_err();
                                 sent
                             }
-                            None => socket.send_data(pong, &carrier, &handle).await,
+                            None => {
+                                let write = socket.send_data(pong, &carrier, &handle);
+                                unless_ended(ended, &mut write_abandoned, write).await
+                            }
                         };
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5636,14 +5661,24 @@ async fn handle_data(
                 }
             }
             outbound = rx.recv() => {
+                // Both can be ready at once. Nothing that was queued counts
+                // any more, a barrier least of all: it would vouch for frames
+                // that were never written.
+                if ended.is_cancelled() {
+                    let close = send_device_socket(&mut socket, Message::Close(None));
+                    write_abandoned = !warm::within_limit(close).await;
+                    closure_cause = TaskClosureCause::ServerClose;
+                    break;
+                }
                 match outbound {
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
                         let (bytes, mut charge) = bytes.into_parts();
-                        let sent = socket.send_data(
+                        let write = socket.send_data(
                             Message::Binary(bytes.into()),
                             &carrier,
                             &handle,
-                        ).await;
+                        );
+                        let sent = unless_ended(ended, &mut write_abandoned, write).await;
                         charge.release();
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5658,7 +5693,11 @@ async fn handle_data(
                         if warm.as_ref().is_some_and(warm::WarmSocket::limits_writes) {
                             write_abandoned = !warm::within_limit(close).await;
                         } else {
-                            let _ = close.await;
+                            tokio::select! {
+                                biased;
+                                _ = close => {}
+                                () = ended.cancelled() => write_abandoned = true,
+                            }
                         }
                         closure_cause = TaskClosureCause::ServerClose;
                         break;
@@ -5673,7 +5712,10 @@ async fn handle_data(
                         write_abandoned = sent.is_err();
                         sent
                     }
-                    None => socket.send_data(ping, &carrier, &handle).await,
+                    None => {
+                        let write = socket.send_data(ping, &carrier, &handle);
+                        unless_ended(ended, &mut write_abandoned, write).await
+                    }
                 };
                 if let Err(cause) = sent {
                     closure_cause = cause;
@@ -5704,6 +5746,23 @@ async fn handle_data(
         drop(socket);
     }
     finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
+}
+
+/// Wait for a write to an exit, but no longer than its session lasts. A write
+/// given up may have stopped half way, so nothing may follow it.
+async fn unless_ended(
+    ended: &tokio_util::sync::CancellationToken,
+    write_abandoned: &mut bool,
+    write: impl Future<Output = Result<(), TaskClosureCause>>,
+) -> Result<(), TaskClosureCause> {
+    tokio::select! {
+        biased;
+        sent = write => sent,
+        () = ended.cancelled() => {
+            *write_abandoned = true;
+            Err(TaskClosureCause::ServerClose)
+        }
+    }
 }
 
 /// EC-061: the single exit of the owner-local data carrier task.
