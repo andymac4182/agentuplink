@@ -24,8 +24,8 @@ use tunnel_catalog::{
 use uuid::Uuid;
 
 use super::{
-    HttpState, OwnerScope, ScopedAdmission, ScopedAdmissionPermit, exit_wait::WaitOutcome,
-    gated_catalog::GatedCatalog,
+    HttpState, HttpStateFields, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
+    exit_wait::WaitOutcome, gated_catalog::GatedCatalog,
 };
 use crate::{
     HttpForwardServeConfig,
@@ -104,7 +104,7 @@ impl Stage {
         .exports()
         .expect("the proxy profile");
         let diagnostics = handle.http_forward_diagnostics().clone();
-        let state = HttpState {
+        let state = HttpState::from(HttpStateFields {
             handle: handle.clone(),
             catalog: Some(shared),
             oidc: Some(oidc),
@@ -115,9 +115,9 @@ impl Stage {
             consumer_upgrade_barrier: None,
             peer_admission_barrier: None,
             control_attach_barrier: None,
-            http_forward: Some(exports),
+            http_forward: Some(Arc::new(exports)),
             device_key_proof: None,
-        };
+        });
         let router = axum::Router::new()
             .fallback(super::forward::http_proxy_route)
             .with_state(state);
