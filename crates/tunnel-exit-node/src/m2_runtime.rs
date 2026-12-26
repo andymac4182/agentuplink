@@ -2610,9 +2610,13 @@ struct PendingCriticalControl {
     bytes: usize,
 }
 
-/// How many more queued messages one turn of the session's loop handles. It
-/// bounds how long control, the deadlines and a stop wait for them.
+/// How many more queued messages one turn of the session's loop handles, and
+/// for how long after its begin it starts another. Control (a revocation is
+/// one) and the deadlines wait for the message in hand, as they always did,
+/// and for no more than this time besides. A stop is looked for before each
+/// message.
 const READY_BATCH: usize = 16;
+const READY_TIME: Duration = Duration::from_micros(250);
 
 mod admission;
 mod authorization_refresh;
@@ -3014,19 +3018,21 @@ async fn run_m2_session(
                 }
             }
             Some(request) = http_requests_rx.recv() => {
+                let turn = Instant::now();
                 if let Err(error) = actor.handle_http_request(request).await {
                     break Err(error);
                 }
-                if let Err(error) = actor.drain_ready(&mut http_requests_rx, &mut events_rx).await {
+                if let Err(error) = actor.drain_ready(turn, &mut http_requests_rx, &mut events_rx).await {
                     break Err(error);
                 }
             }
             event = events_rx.recv() => {
                 let Some(event) = event else { break Err(ClientError::Transport { scope: "data actor", detail: "event channel closed".to_owned() }); };
+                let turn = Instant::now();
                 if let Err(error) = actor.handle_event(event).await {
                     break Err(error);
                 }
-                if let Err(error) = actor.drain_ready(&mut http_requests_rx, &mut events_rx).await {
+                if let Err(error) = actor.drain_ready(turn, &mut http_requests_rx, &mut events_rx).await {
                     break Err(error);
                 }
             }
@@ -5062,17 +5068,18 @@ impl M2Actor {
         Ok(())
     }
 
-    /// Handle what is queued already behind a request or an event, up to
-    /// [`READY_BATCH`] more, before the loop looks at its other sources
-    /// again. Looking costs more than most messages do. Requests go first,
-    /// as in the loop.
+    /// Handle what is queued already behind the message that began `turn`, up
+    /// to [`READY_BATCH`] more and within [`READY_TIME`], before the loop
+    /// looks at its other sources again. Looking costs more than most
+    /// messages do. Requests go first, as in the loop.
     async fn drain_ready(
         &mut self,
+        turn: Instant,
         requests: &mut mpsc::Receiver<HttpActorRequest>,
         events: &mut mpsc::Receiver<ActorEvent>,
     ) -> Result<(), ClientError> {
         for _ in 0..READY_BATCH {
-            if self.cancellation.is_cancelled() {
+            if self.cancellation.is_cancelled() || turn.elapsed() >= READY_TIME {
                 break;
             }
             let request = requests.try_recv();

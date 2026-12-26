@@ -2986,6 +2986,44 @@ mod tests {
         assert!(actor.streams[&1].output.fin());
     }
 
+    /// Queued messages follow the one in hand only until the turn's time or
+    /// count is up, or a stop: control and the deadlines wait no longer.
+    #[tokio::test]
+    async fn a_turn_ends_by_time_by_count_and_by_a_stop() {
+        let (mut actor, _key, _carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let (requests, mut queued) = mpsc::channel(64);
+        let (_events, mut events) = mpsc::channel(1);
+        for _ in 0..40 {
+            let (reply, _) = oneshot::channel();
+            requests
+                .try_send(HttpActorRequest::Finish {
+                    stream_id: 1,
+                    reply,
+                })
+                .unwrap();
+        }
+        let now = Instant::now();
+        let over = now.checked_sub(super::super::READY_TIME).unwrap();
+        actor
+            .drain_ready(over, &mut queued, &mut events)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 40, "the time is up");
+        let long = now + Duration::from_secs(60);
+        actor
+            .drain_ready(long, &mut queued, &mut events)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 40 - super::super::READY_BATCH);
+        actor.cancellation.cancel();
+        actor
+            .drain_ready(long, &mut queued, &mut events)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 40 - super::super::READY_BATCH);
+    }
+
     /// A last write that has to wait parks with its FIN behind it, and its
     /// one reply comes when both are out.
     #[tokio::test]
