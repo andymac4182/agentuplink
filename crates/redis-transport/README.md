@@ -1,17 +1,32 @@
 # redis-transport
 
-One bounded RESP2 transport for Redis and Valkey. Callers share a connection in batches. Nothing in production uses it yet.
+One bounded RESP2 transport for Redis and Valkey: connections that many callers share in batches, and connections that one caller has alone. Nothing in production uses it yet.
 
 ```rust
+let (endpoint, login) = Endpoint::from_url("rediss://user:password@host/0", Some(tls))?;
+let factory = Arc::new(Factory::new(endpoint, login, my_check, ConnectConfig::default()));
+
+// Many callers, one connection.
+let (shared, identity) = factory.connect(deadline).await?.share(SharedConfig::default());
 let reply = shared.run(Request::new("GET").arg(key), deadline).await?;
 if let Value::Bulk(bytes) = reply.value() { /* read where it lies */ }
+
+// WATCH to EXEC, blocking reads, WAIT.
+let leases = Leases::new(factory, LeaseConfig::default());
+let mut mine = leases.lease(deadline).await?;
+let request = Request::new("MULTI").and("INCR").arg(key).and("EXEC");
+let reply = mine.run(request, deadline).await?;
 ```
 
+- **Checked first.** `my_check` implements `Verify`: it asks the new connection what it is and says yes or no. Only a connection that passed gets shared or leased, and it is the same connection. The caller brings the TLS configuration with its provider. A URL with anything that is not known is refused, and no error or `Debug` shows a host, a login or an argument.
 - **Sent or not.** One task owns the socket and every deadline. An error says `Sent::No`, `Sent::Unknown` or `Sent::Answered`, decided in the step that hands the bytes over. Nothing is sent twice, except a script's source once after Redis said that it does not know its name.
-- **Bounds.** Commands and bytes that wait, the bytes, lines, depth and values of an answer, and what is kept for the next command. An answer never takes more memory than it has bytes, twice while it grows.
+- **Bounds.** Commands and bytes that wait, where a caller that leaves gives its room back at once, the bytes, lines, depth and values of an answer, and what is kept for the next command. An answer never takes more memory than it has bytes, twice while it grows.
 - **Distance.** Two batches may be on their way at once. When batches only travel, and do not wait for each other at Redis, the connection finds that out and lets more go, 32 at most.
 - **Silence.** The connection ends when Redis has owed an answer and completed none for two seconds. A slow Redis keeps it, a part of an answer does not. A connection that closes while idle is not used once more.
-- **No locks** in the crate, and none on the path of a command that finds room in the queue. A caller that has to wait in line uses tokio's semaphore, and a new connection its timer, which have one inside.
+- **Leased connections** go to the next caller only with every answer read and no transaction open. Any other one is closed and a new one takes its place. One that ended while idle is not handed out.
+- **No locks** in the crate, and none on the path of a shared command that finds room in the queue. Tokio has some inside: its timer, which each request on a leased connection sets and a shared connection sets about every two seconds, and its semaphore, for callers that find the queue full.
+
+It builds with Rust 1.95 and tokio 1.53.3. The tests against a real Redis run with `cargo test -p redis-transport -- --include-ignored`.
 
 ## Beside today's client
 
@@ -34,12 +49,14 @@ Instructions for each request without a server (`instructions.py`). Valgrind cou
 
 | Answer | Callers | This crate | Today's batches | redis-rs alone |
 |---|---:|---:|---:|---:|
-| GET 256 B | 1 | 4,730 | 22,320 | 10,020 |
-| GET 256 B | 64 | 3,067 | 8,827 | 8,179 |
-| script, 3 x 256 B | 64 | 4,602 | 17,657 | 17,109 |
-| 32 pairs of integers | 64 | 34,620 | 132,604 | 131,436 |
-| MGET 128 x 256 B | 64 | 89,099 | 301,914 | 286,850 |
-| 64 x GET 256 B in one request | 1 | 102,838 | 318,981 | 220,226 |
+| GET 256 B | 1 | 4,786 | 22,320 | 10,020 |
+| GET 256 B | 64 | 2,880 | 8,827 | 8,179 |
+| script, 3 x 256 B | 64 | 4,400 | 17,657 | 17,109 |
+| 32 pairs of integers | 64 | 34,411 | 132,604 | 131,436 |
+| MGET 128 x 256 B | 64 | 89,029 | 301,914 | 286,850 |
+| 64 x GET 256 B in one request | 1 | 74,945 | 318,981 | 220,226 |
+
+On a leased connection a GET takes 2,595 instructions and no allocation, and 9,374 and one if it is leased for that command alone. Against a real Redis a lone call took 42 us leased, 45 us leased for that call, and 43 us shared.
 
 Bytes that one connection keeps, without the buffers of TLS and of the system (`memory`):
 
@@ -67,4 +84,4 @@ The same with answers that take 2 ms longer:
 | GET 256 B, median us | 32 | 2,467 | 4,936 | 2,466 |
 | GET 256 B, commands/s | 512 | 193,979 | 115,952 | 184,032 |
 
-With 8 callers the scripts are a little slower than on the others: the cause is not known yet.
+With 8 callers the scripts are 4 to 11 % slower than with redis-rs alone. Each client makes Redis read and write as often, and Redis has its core full then, but the cause is not proven.
