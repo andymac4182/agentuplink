@@ -28,14 +28,14 @@ Allocations for each request on a warm connection, one caller (`counts`):
 | MGET 257 x 256 B | 0 | 318 | 305 |
 | 64 x GET 256 B in one request | 0 | 350 | 211 |
 
-A thread keeps 256 KiB of buffers for its next commands. Callers whose answers are larger than that together allocate one each, now and then.
+The same with 512 callers that ask at once and all wait for the slowest: 0.02 for a GET, 11 with today's batches. A thread keeps up to 1,024 callers' boxes and 1 MiB of buffers for its next commands, and gives up what it had no use for. Requests that are larger than that together need some new buffers, at most 5 each here.
 
 Instructions for each request without a server (`instructions.py`). Valgrind counts one for each byte that `rep movsb` copies, in all three:
 
 | Answer | Callers | This crate | Today's batches | redis-rs alone |
 |---|---:|---:|---:|---:|
-| GET 256 B | 1 | 4,724 | 22,320 | 10,020 |
-| GET 256 B | 64 | 3,054 | 8,827 | 8,179 |
+| GET 256 B | 1 | 4,730 | 22,320 | 10,020 |
+| GET 256 B | 64 | 3,067 | 8,827 | 8,179 |
 | script, 3 x 256 B | 64 | 4,602 | 17,657 | 17,109 |
 | 32 pairs of integers | 64 | 34,620 | 132,604 | 131,436 |
 | MGET 128 x 256 B | 64 | 89,099 | 301,914 | 286,850 |
