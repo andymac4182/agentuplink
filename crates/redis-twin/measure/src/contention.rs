@@ -67,8 +67,7 @@ async fn worker<D: Client>(driver: Rc<D>, item: Rc<Item>, phase: Rc<Barrier>) {
 async fn wave(peer: &mut DuplexStream, items: &[Rc<Item>], phase: &Barrier) {
     phase.wait().await;
     // No reply can leave before all callers have attempted submission.
-    // At 512 callers, 256 queue positions and two 64-command batches cannot
-    // possibly fit the entire wave. Later callers must wait for admission.
+    // Only the explicit admission case requires a queue smaller than the wave.
     phase.wait().await;
     let mut seen = [0u64; 8];
     for _ in items {
@@ -136,10 +135,21 @@ impl Case {
 }
 
 fn measure<D: Client + 'static>(rt: &Runtime, report: &mut Report, size: usize, case: Case) {
+    measure_with(rt, report, size, case, case.label(), D::open);
+}
+
+fn measure_with<D: Client + 'static>(
+    rt: &Runtime,
+    report: &mut Report,
+    size: usize,
+    case: Case,
+    label: &str,
+    open: impl AsyncFnOnce(DuplexStream) -> D,
+) {
     let local = LocalSet::new();
     let (phase, items, mut peer, workers) = local.block_on(rt, async {
         let (io, mut peer) = duplex(4096);
-        let driver = Rc::new(D::open(io).await);
+        let driver = Rc::new(open(io).await);
         let phase = Rc::new(Barrier::new(size + 1));
         let items: Vec<_> = (0..size).map(|id| Rc::new(fixture(id))).collect();
         let workers: Vec<_> = items
@@ -156,30 +166,22 @@ fn measure<D: Client + 'static>(rt: &Runtime, report: &mut Report, size: usize, 
         (phase, items, peer, workers)
     });
     let limit = Rule::per_batch(D::GATE.then_some(case.per_wave(size)), size);
-    report.row(
-        D::LABEL,
-        case.label(),
-        size,
-        "request",
-        SAMPLES,
-        limit,
-        || {
-            local.block_on(rt, async {
-                timeout(Duration::from_secs(30), async {
-                    let start = Start::now();
-                    for _ in 0..SAMPLES / size {
-                        wave(&mut peer, &items, &phase).await;
-                        if matches!(case, Case::Negative) {
-                            add_regression(size);
-                        }
+    report.row(D::LABEL, label, size, "request", SAMPLES, limit, || {
+        local.block_on(rt, async {
+            timeout(Duration::from_secs(30), async {
+                let start = Start::now();
+                for _ in 0..SAMPLES / size {
+                    wave(&mut peer, &items, &phase).await;
+                    if matches!(case, Case::Negative) {
+                        add_regression(size);
                     }
-                    start.finish()
-                })
-                .await
-                .expect("stalled contention measurement")
+                }
+                start.finish()
             })
-        },
-    );
+            .await
+            .expect("stalled contention measurement")
+        })
+    });
     local.block_on(rt, async {
         for worker in workers {
             worker.abort();
@@ -233,6 +235,82 @@ pub fn run(report: &mut Report) {
             #[cfg(feature = "views")]
             measure::<crate::transport::Transport<true>>(&rt, report, size, Case::Projected);
         }
+    }
+}
+
+// A separate test with the same admission bounds even when client defaults
+// change. At the second barrier no reply has been released, so at most 128
+// requests can be in flight and at most 256 more can be queued.
+#[cfg(feature = "views")]
+pub fn admission(report: &mut Report, negative: bool) {
+    use crate::duplex::Projected;
+    use redis_twin::Config;
+
+    const WIDTH: usize = 512;
+    const GET: &str = "admission_get";
+    const VIEW: &str = "admission_projected";
+    let config = Config {
+        queue: 256,
+        max_batches: 2,
+        batch_commands: 64,
+        batch_bytes: 16 * 1024,
+        ..Config::default()
+    };
+    assert!(config.queue + config.max_batches * config.batch_commands < WIDTH);
+    let open = |io: DuplexStream| {
+        Session::with_config(io, config)
+            .unwrap()
+            .into_lane()
+            .unwrap()
+    };
+    let rt = runtime();
+    if negative {
+        measure_with(
+            &rt,
+            report,
+            WIDTH,
+            Case::Negative,
+            "admission_negative",
+            async |io| open(io),
+        );
+        return;
+    }
+    measure_with(&rt, report, WIDTH, Case::Owned, GET, async |io| open(io));
+    measure_with(&rt, report, WIDTH, Case::Projected, VIEW, async |io| {
+        Projected(open(io))
+    });
+    #[cfg(feature = "uplink")]
+    {
+        // The reviewed batcher has these same fixed limits. This adapter
+        // always materializes replies, including when the caller only reads.
+        use crate::uplink::Uplink;
+        measure_with(&rt, report, WIDTH, Case::Owned, GET, Uplink::open);
+        measure_with(&rt, report, WIDTH, Case::Projected, VIEW, Uplink::open);
+    }
+    #[cfg(feature = "competitor")]
+    {
+        use crate::transport::Transport;
+        use redis_transport::{SharedConfig, share_verified};
+        let share = |io| {
+            share_verified(
+                io,
+                SharedConfig {
+                    queue_commands: config.queue,
+                    queue_bytes: config.waiting_bytes,
+                    batches: config.max_batches,
+                    far_batches: config.max_batches,
+                    batch_commands: config.batch_commands,
+                    batch_bytes: config.batch_bytes,
+                    ..SharedConfig::default()
+                },
+            )
+        };
+        measure_with(&rt, report, WIDTH, Case::Owned, GET, async |io| {
+            Transport::<false>(share(io))
+        });
+        measure_with(&rt, report, WIDTH, Case::Projected, VIEW, async |io| {
+            Transport::<true>(share(io))
+        });
     }
 }
 

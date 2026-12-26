@@ -29,7 +29,8 @@ const MAX_RESP_ITEMS: usize = 256;
 /// exceed it is closed instead.
 const MAX_ATTEMPTS: usize = 128;
 /// Connections the proxy serves at once.
-const MAX_CONNECTIONS: usize = 16;
+/// The authority's catalog twice over, for reconnects.
+const MAX_CONNECTIONS: usize = 2 * (1 + tunnel_catalog::LANE_CONNECTIONS);
 
 #[derive(Clone)]
 struct Control {
