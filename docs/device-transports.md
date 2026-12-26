@@ -136,7 +136,14 @@ two thirds lost their session before this, and none after it (one run each
 on one Linux machine, with changes that are not on main yet). The thread
 reads at most 32 MiB before the relay's other tasks have had a turn, then it
 waits, and the kernel drops what does not fit. That does not limit the queue
-of one slow connection. The [open-file warning](operator.md)
+of one slow connection.
+
+New connections start on the same thread, because QUIC signs for each under a
+lock that everything else on the socket needs. On the relay's own threads a
+crowd of new ones stopped them all for 40 s, long enough to lose the leases of
+exits that had not moved (LOSS-10).
+
+The [open-file warning](operator.md)
 includes room for upgraded WebSockets as well. With the defaults the
 warning threshold is 2,216 descriptors, or 2,217 with MASQUE enabled.
 

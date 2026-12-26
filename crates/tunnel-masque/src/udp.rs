@@ -14,7 +14,7 @@ use std::{
     task::{Context, Poll, ready},
     time::Instant,
 };
-use tokio::sync::mpsc;
+use tokio::{runtime::Handle, sync::mpsc};
 
 /// Room for about a third of a second at 100 Mbit/s. The kernel caps this at
 /// its own ceiling, `net.core.rmem_max` on Linux.
@@ -59,9 +59,14 @@ pub(crate) fn client(addr: SocketAddr) -> io::Result<quinn::Endpoint> {
     endpoint(client_socket(addr)?, None, Arc::new(quinn::TokioRuntime))
 }
 
-pub(crate) fn server(config: quinn::ServerConfig, addr: SocketAddr) -> io::Result<quinn::Endpoint> {
+/// A listener, and the runtime of its own thread.  That runtime has no timers.
+pub(crate) fn server(
+    config: quinn::ServerConfig,
+    addr: SocketAddr,
+) -> io::Result<(quinn::Endpoint, Handle)> {
     let socket = std::net::UdpSocket::bind(addr)?;
-    endpoint(socket, Some(config), Arc::new(OwnThread::start()?))
+    let (own, thread) = OwnThread::start()?;
+    Ok((endpoint(socket, Some(config), Arc::new(own))?, thread))
 }
 
 /// Reads a listener's one socket on a thread of its own.
@@ -70,11 +75,18 @@ pub(crate) fn server(config: quinn::ServerConfig, addr: SocketAddr) -> io::Resul
 /// thousands of busy connections its next turn can come after the socket's
 /// buffer is full, and then every connection of the listener loses packets.
 ///
+/// New connections start there too.  Quinn holds the lock of the endpoint while
+/// it signs for one, and every thread that wants the lock stops until then.  On
+/// the runtime of the connections a crowd of new ones stopped all its threads,
+/// and with them the renewal of every lease (LOSS-10).
+///
 /// The thread ends with the endpoint, which is when its last connection has
 /// drained, or with the runtime that the endpoint was made on.
 #[derive(Debug)]
 struct OwnThread {
     reads: AtomicBool,
+    /// Runs the connections, wherever they started.
+    connections: Handle,
     /// Room for the reader alone.
     reader: mpsc::Sender<Task>,
     /// How far the reader is ahead of the connections.
@@ -84,8 +96,9 @@ struct OwnThread {
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl OwnThread {
-    fn start() -> io::Result<Self> {
+    fn start() -> io::Result<(Self, Handle)> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let thread = runtime.handle().clone();
         let (reader, mut readers) = mpsc::channel::<Task>(1);
         // Ends with the endpoint, or at once if none comes to be.
         std::thread::Builder::new()
@@ -97,11 +110,13 @@ impl OwnThread {
                     }
                 });
             })?;
-        Ok(Self {
+        let own = Self {
             reads: AtomicBool::new(false),
+            connections: Handle::current(),
             reader,
             ahead: Arc::default(),
-        })
+        };
+        Ok((own, thread))
     }
 }
 
@@ -122,7 +137,7 @@ impl quinn::Runtime for OwnThread {
                 .map(mpsc::error::TrySendError::into_inner)
         };
         if let Some(task) = task {
-            quinn::TokioRuntime.spawn(task);
+            self.connections.spawn(task);
         }
     }
 
@@ -132,7 +147,7 @@ impl quinn::Runtime for OwnThread {
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         Ok(Arc::new(Paced {
             socket: quinn::TokioRuntime.wrap_udp_socket(socket)?,
-            connections: tokio::runtime::Handle::current(),
+            connections: self.connections.clone(),
             ahead: self.ahead.clone(),
         }))
     }
@@ -173,7 +188,7 @@ impl Drop for Turn {
 #[derive(Debug)]
 struct Paced {
     socket: Arc<dyn quinn::AsyncUdpSocket>,
-    connections: tokio::runtime::Handle,
+    connections: Handle,
     ahead: Arc<Ahead>,
 }
 
@@ -256,7 +271,7 @@ mod tests {
     fn listener() -> (quinn::Endpoint, Arc<Ahead>, quinn::Endpoint) {
         let (server, client) = configs();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let own = OwnThread::start().unwrap();
+        let (own, _) = OwnThread::start().unwrap();
         let ahead = own.ahead.clone();
         let listener = endpoint(socket, Some(server), Arc::new(own)).unwrap();
         let mut dialler = super::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -284,7 +299,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_first_task_runs_on_a_thread_of_its_own() {
-        let runtime = OwnThread::start().unwrap();
+        let (runtime, _) = OwnThread::start().unwrap();
         let (tell, mut told) = mpsc::channel(2);
         for _ in 0..2 {
             let tell = tell.clone();

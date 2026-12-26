@@ -719,3 +719,81 @@ async fn automatic_pongs_keep_the_original_ping_visible_to_silence_detection() {
     .await
     .expect("automatic pong timed out");
 }
+
+/// Takes its time to hand out the certificate, as a busy computer does to sign.
+#[derive(Debug)]
+struct Slow(Arc<dyn rustls::server::ResolvesServerCert>);
+
+impl rustls::server::ResolvesServerCert for Slow {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        std::thread::sleep(Duration::from_millis(25));
+        self.0.resolve(hello)
+    }
+}
+
+/// Quinn answers a new connection, signature and all, while it holds the lock
+/// of the endpoint. A crowd at once must not block every thread of the relay
+/// on that lock: what else the relay does, like renewing its leases, waits as
+/// long.
+#[test]
+fn a_crowd_of_new_connections_leaves_a_thread_for_everything_else() {
+    const CROWD: usize = 40;
+    let (server, client) = certificates("device");
+    let mut server = (*server).clone();
+    server.cert_resolver = Arc::new(Slow(server.cert_resolver));
+    let runtime = |threads| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (relay, clients) = (runtime(2), runtime(1));
+    let handler: Handler = Arc::new(|incoming| {
+        Box::pin(async move {
+            if let Ok(mut socket) = incoming.accept(MAX_CONTROL_MESSAGE_BYTES).await {
+                while let Some(Ok(_)) = socket.next().await {}
+            }
+        })
+    });
+    let stop = CancellationToken::new();
+    let port = {
+        let _inside = relay.enter();
+        let udp = Server::bind((Ipv4Addr::LOCALHOST, 0).into(), Arc::new(server), CROWD).unwrap();
+        let port = udp.local_addr().port();
+        relay.spawn(udp.serve(handler, CancellationToken::new(), stop.clone()));
+        port
+    };
+    // Everything else: a task that wants a thread again and again.
+    let all_in = CancellationToken::new();
+    let done = all_in.clone();
+    let other = relay.spawn(async move {
+        let mut longest = Duration::ZERO;
+        while !done.is_cancelled() {
+            let asked = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            longest = longest.max(asked.elapsed());
+        }
+        longest
+    });
+    clients.block_on(async {
+        let mut dials = JoinSet::new();
+        for _ in 0..CROWD {
+            let tls = client.clone();
+            dials.spawn(async move {
+                let limit = MAX_CONTROL_MESSAGE_BYTES;
+                connect("127.0.0.1", port, tls, Role::Control, None, limit).await
+            });
+        }
+        while let Some(result) = dials.join_next().await {
+            result.unwrap().expect("each of the crowd gets in");
+        }
+    });
+    all_in.cancel();
+    let longest = relay.block_on(other).unwrap();
+    stop.cancel();
+    assert!(longest < Duration::from_millis(400), "{longest:?}");
+}

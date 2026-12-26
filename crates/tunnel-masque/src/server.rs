@@ -10,11 +10,12 @@ use http::Response;
 use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
-    sync::{Semaphore, watch},
+    runtime::Handle,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinSet,
     time::timeout,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tunnel_identity::TlsIdentity;
 
 /// Invoked only after TLS and the fixed destination, method and profile have
@@ -220,10 +221,16 @@ async fn respond(stream: &mut ServerStream, response: Response<()>) -> Result<()
     .map_err(|_| Error::Transport)?
 }
 
+/// Connections that have started and that no task has yet.
+const STARTED: usize = 64;
+
 /// HTTP/3 device listener. Its credentials and UDP socket are completely
 /// separate from the private peer listener.
 pub struct Server {
     endpoint: Endpoint,
+    /// Whoever starts a connection or asks for the next one needs the lock of
+    /// the endpoint, so all that happens here.
+    thread: Handle,
     local: SocketAddr,
     places: Arc<Semaphore>,
     profile: WindowProfile,
@@ -266,10 +273,11 @@ impl Server {
             .transport_config(quic_config(quic))
             .max_incoming(limit)
             .migration(false);
-        let endpoint = udp::server(server, addr).map_err(|_| Error::Transport)?;
+        let (endpoint, thread) = udp::server(server, addr).map_err(|_| Error::Transport)?;
         let local = endpoint.local_addr().map_err(|_| Error::Transport)?;
         Ok(Self {
             endpoint,
+            thread,
             local,
             places: Arc::new(Semaphore::new(limit)),
             profile: quic.windows,
@@ -290,22 +298,29 @@ impl Server {
     ) -> Result<(), Error> {
         let mut tasks = JoinSet::new();
         let mut accepting = true;
+        let mut started_last = false;
         let profile = self.profile;
+        let (started, mut starting) = mpsc::channel(STARTED);
+        let starts = start_each(self.endpoint.clone(), self.places, started);
+        let starts = AbortOnDropHandle::new(self.thread.spawn(starts));
         loop {
             tokio::select! {
                 biased;
                 ()=cancel.cancelled()=>break,
                 ()=stop.cancelled(),if accepting=>{
                     self.endpoint.set_server_config(None);
+                    starts.abort();
                     accepting=false;
                 },
                 Some(result)=tasks.join_next(),if !tasks.is_empty()=>{
                     result.map_err(|_|Error::Transport)?;
                 },
-                incoming=self.endpoint.accept(),if accepting=>{
-                    let incoming=incoming.ok_or(Error::Closed)?;
-                    let Ok(place)=self.places.clone().try_acquire_owned() else {
-                        incoming.refuse();
+                one=starting.recv(),if !started_last=>{
+                    let Some((connecting,place))=one else {
+                        if accepting {
+                            return Err(Error::Closed);
+                        }
+                        started_last=true;
                         continue;
                     };
                     let handler=handler.clone();
@@ -314,7 +329,7 @@ impl Server {
                     tasks.spawn(async move {
                         tokio::select!{
                             ()=token.cancelled()=>{},
-                            _=connection(incoming,local,handler,profile,Box::new(place))=>{},
+                            _=connection(connecting,local,handler,profile,Box::new(place))=>{},
                         }
                     });
                 }
@@ -341,8 +356,29 @@ async fn next(driver: &mut Driver) -> Result<(http::Request<()>, ServerStream), 
         .map_err(|_| Error::Protocol)
 }
 
+/// Start each connection for which there is a place.
+async fn start_each(
+    endpoint: Endpoint,
+    places: Arc<Semaphore>,
+    started: mpsc::Sender<(quinn::Connecting, OwnedSemaphorePermit)>,
+) {
+    while let Some(incoming) = endpoint.accept().await {
+        let Ok(place) = places.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
+        if let Ok(connecting) = incoming.accept()
+            && started.send((connecting, place)).await.is_err()
+        {
+            return;
+        }
+        // The reader of the socket has its turn in between.
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn connection(
-    incoming: quinn::Incoming,
+    connecting: quinn::Connecting,
     local: SocketAddr,
     handler: Handler,
     server_profile: WindowProfile,
@@ -350,7 +386,7 @@ async fn connection(
 ) -> Result<(), Error> {
     let occupied = Occupied::new(place);
     let setup = async {
-        let quic = incoming.await.map_err(|_| Error::Transport)?;
+        let quic = connecting.await.map_err(|_| Error::Transport)?;
         let chain = quic
             .peer_identity()
             .ok_or(Error::Protocol)?

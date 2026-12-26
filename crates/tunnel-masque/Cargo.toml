@@ -26,6 +26,7 @@ tunnel-protocol = { path = "../tunnel-protocol" }
 
 [dev-dependencies]
 rcgen.workspace = true
+tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true
