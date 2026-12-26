@@ -498,6 +498,15 @@ enum RouteTableChange {
         target: PeerRouteTarget,
         departed_boot: Option<String>,
     },
+    /// A failed request, not a refresh pass, read the marker of
+    /// `departed_boot`.  It excuses the route under the rule of
+    /// `RecordAbsence`, and only while the route is withdrawn.  Otherwise it
+    /// changes nothing, not even the confirmations.
+    RecordDepartureOfWithdrawn {
+        revision: PeerReadinessRevision,
+        target: PeerRouteTarget,
+        departed_boot: String,
+    },
     /// The boot identifier of the beacon read while the route's probe was
     /// answered.  Fenced as a probe result is.
     RecordBeaconBoot {
@@ -725,6 +734,34 @@ impl RouteTable {
                     } else {
                         required.state = PeerProbeState::Unreachable;
                         required.last_absence = None;
+                    }
+                }
+            }
+            RouteTableChange::RecordDepartureOfWithdrawn {
+                revision,
+                target,
+                departed_boot,
+            } => {
+                published = false;
+                if revision == self.revision
+                    && seen.trust == self.folded.trust
+                    && seen.probe_resets == self.folded.probe_resets
+                {
+                    let required = self.required_route_mut(&target)?;
+                    // A pass that has reached the peer again since the marker
+                    // was read has the newer answer, and leaves the route in
+                    // another state.
+                    if required.state == PeerProbeState::Unreachable
+                        && required.beacon_boot.as_deref() == Some(departed_boot.as_str())
+                    {
+                        required.state = PeerProbeState::Absent;
+                        required.proven_spki = None;
+                        required.last_probe = None;
+                        required.available_capacity = None;
+                        required.absence_confirmations = ABSENT_PEER_CONFIRMATIONS;
+                        required.excused_by_departure = true;
+                        required.last_absence = Some(Instant::now());
+                        published = true;
                     }
                 }
             }
@@ -1395,6 +1432,29 @@ impl PeerReadiness {
         .map(|applied| applied.published)
     }
 
+    /// Record that a request which failed on the route read, without a beacon
+    /// beside it, the departure marker of `marker_boot` (task row MPATH-07).
+    /// `true` when that excused the route: it is still withdrawn, and that
+    /// boot is the one recorded by [`Self::record_beacon_boot_at`].  Nothing
+    /// changes otherwise.
+    pub async fn record_departure_of_withdrawn_at(
+        &self,
+        revision: PeerReadinessRevision,
+        target: &PeerRouteTarget,
+        marker_boot: &str,
+    ) -> Result<bool, PeerReadinessError> {
+        self.change(
+            RouteTableChange::RecordDepartureOfWithdrawn {
+                revision,
+                target: target.clone(),
+                departed_boot: marker_boot.to_owned(),
+            },
+            Some(target),
+        )
+        .await
+        .map(|applied| applied.published)
+    }
+
     /// Record the boot identifier of the beacon read while the route's
     /// probe was answered: the only boot whose departure marker can excuse
     /// the route without confirmations.
@@ -1424,20 +1484,6 @@ impl PeerReadiness {
         table.routes.get(&target.key()).is_some_and(|required| {
             required.excused(table.probe_ttl) && required.excused_by_departure
         })
-    }
-
-    /// Whether a departure marker that names `marker_boot` would excuse this
-    /// route at once: that boot's beacon is the last one read beside an
-    /// answered probe.  Any other marker only counts toward the
-    /// confirmations, which belong to refresh passes.
-    #[must_use]
-    pub fn departure_excuses(&self, target: &PeerRouteTarget, marker_boot: &str) -> bool {
-        let table = self.current_table();
-        table
-            .routes
-            .get(&target.key())
-            .filter(|required| required.target.matches_route_observation(target))
-            .is_some_and(|required| required.beacon_boot.as_deref() == Some(marker_boot))
     }
 
     /// Return the current route-set revision.
@@ -2886,6 +2932,57 @@ mod tests {
     /// A failed open toward an excused peer is what its absence predicts.  It
     /// neither ends the excuse nor gives the route any proof, in either order
     /// of issue, and the withdrawal bookkeeping stays consistent.
+    /// MPATH-07: what a failed request read about its peer is older than what
+    /// a pass has found since, as when the peer restarts meanwhile.
+    #[tokio::test]
+    async fn mpath07_a_marker_read_before_the_peer_came_back_changes_nothing() {
+        let (readiness, _alive, peer) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        let revision = readiness.current_revision();
+        let record =
+            |boot: &'static str| readiness.record_departure_of_withdrawn_at(revision, &peer, boot);
+        readiness
+            .record_beacon_boot_at(revision, &peer, "boot-1")
+            .await
+            .expect("boot");
+        // Reachable: a marker says nothing about it.
+        assert!(!record("boot-1").await.expect("reachable"));
+        assert!(readiness.is_ready());
+
+        readiness.mark_route_unreachable(&peer).await;
+        // Another boot's marker neither excuses nor counts.
+        for _ in 0..3 {
+            assert!(!record("boot-0").await.expect("another boot"));
+        }
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Unreachable);
+        assert!(!readiness.is_ready());
+
+        // The peer is back, and answered, before the read is recorded.
+        assert!(
+            readiness
+                .record_probe_proven_at(revision, &peer, "b")
+                .await
+                .expect("the peer is back")
+        );
+        assert!(!record("boot-1").await.expect("older than the answer"));
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Reachable);
+        assert!(readiness.is_ready());
+
+        // It stops again, and this time nothing contradicts the marker.
+        readiness.mark_route_unreachable(&peer).await;
+        assert!(record("boot-1").await.expect("departed"));
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Absent);
+        assert!(readiness.is_ready());
+        assert!(!route_carries_any_proof(&readiness, "peer-bb"));
+
+        // An answer ends the excuse as it does after a pass.
+        readiness
+            .record_probe_proven_at(revision, &peer, "b")
+            .await
+            .expect("answered");
+        assert_eq!(state_of(&readiness, "peer-bb"), PeerProbeState::Reachable);
+        assert!(!readiness.route_excused_by_departure(&peer));
+    }
+
     #[tokio::test]
     async fn e1_14_marks_and_absence_keep_the_withdrawal_ordering() {
         let (readiness, alive, dead) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;

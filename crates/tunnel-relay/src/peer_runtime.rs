@@ -1190,32 +1190,23 @@ async fn withdraw_failed_route(
     {
         return;
     }
-    let withdrawn = |readiness: &PeerReadiness, target: &PeerRouteTarget| {
-        readiness
-            .route_readiness(target.node_id())
-            .is_some_and(|route| route.state == PeerProbeState::Unreachable)
-    };
     // One look at a time, however many requests failed together.  It is a
     // task of its own because the request that failed may be dropped.
     let Some(look) = liveness.and_then(RelayLiveness::look_for_departure) else {
         return;
     };
-    if !withdrawn(readiness, target) {
-        return;
-    }
     let (readiness, target) = (Arc::clone(readiness), target.clone());
     tokio::spawn(async move {
         let revision = readiness.current_revision();
         let presence = look.observe(target.node_id()).await;
-        let boot = presence.departed_boot.as_deref().unwrap_or_default();
-        if presence.state != PeerBeaconObservation::Departed
-            || !withdrawn(&readiness, &target)
-            || !readiness.departure_excuses(&target, boot)
-        {
+        // Present only without a beacon beside the marker.
+        let Some(boot) = presence.departed_boot else {
             return;
-        }
-        let recorded = readiness.record_departure_at(revision, &target, boot).await;
-        if matches!(recorded, Ok(true)) && readiness.route_excused_by_departure(&target) {
+        };
+        let excused = readiness
+            .record_departure_of_withdrawn_at(revision, &target, &boot)
+            .await;
+        if matches!(excused, Ok(true)) {
             look.found();
             tracing::warn!(
                 node_id = %target.node_id(),
