@@ -73,8 +73,12 @@ use crate::routing::{OwnerRoute, OwnerScope};
 use crate::runtime::StreamTerminalCause;
 use tunnel_http_bridge::{CarrierEvent, CarrierReader as _, CarrierWriter as _};
 
+use tokio::sync::OwnedSemaphorePermit;
+use tunnel_catalog::ValidatedClaims;
+
 use super::{
-    HttpState, bearer, cluster_is_ready, parse_uuid, service_and_grant_of_type, subprotocol_offered,
+    HttpState, NotEntered, bearer, cluster_is_ready, parse_uuid, service_and_grant_of_type,
+    subprotocol_offered,
 };
 
 /// The header a Node client sends the descriptor's `grantRevision` in.
@@ -291,10 +295,10 @@ fn refused_credential(error: &tunnel_catalog::OidcError) -> Response {
 }
 
 /// Who sent the request, before it takes a place on the relay.
-async fn identify(
+async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
-) -> Result<tunnel_catalog::ValidatedClaims, Response> {
+) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
     let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
         return Err(fs_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -302,9 +306,17 @@ async fn identify(
             "catalog unavailable",
         ));
     };
-    oidc.identify(bearer(headers))
+    state
+        .enter(oidc, bearer(headers))
         .await
-        .map_err(|error| refused_credential(&error))
+        .map_err(|refused| match refused {
+            NotEntered::Refused(error) => refused_credential(&error),
+            NotEntered::Full => fs_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "RESOURCE_EXHAUSTED",
+                "admission capacity exhausted",
+            ),
+        })
 }
 
 async fn admit(
@@ -499,23 +511,31 @@ async fn availability(state: &HttpState, tenant: Uuid, device_id: Uuid) -> Avail
     }
 }
 
-async fn serve_descriptor(
+pub(super) async fn serve_descriptor(
     state: HttpState,
     headers: HeaderMap,
     device: String,
     service: String,
 ) -> Response {
-    let claims = match identify(&state, &headers).await {
-        Ok(claims) => claims,
+    let (claims, permit) = match enter(&state, &headers).await {
+        Ok(entered) => entered,
         Err(response) => return response,
     };
-    let Some(_permit) = state.relay_place(claims.caller()).await else {
-        return fs_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "RESOURCE_EXHAUSTED",
-            "admission capacity exhausted",
-        );
-    };
+    // What a running call needs is large, and a waiting one does without it.
+    let target = (device, service);
+    Box::pin(descriptor_with_place(
+        state, headers, target, claims, permit,
+    ))
+    .await
+}
+
+async fn descriptor_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    claims: ValidatedClaims,
+    _permit: OwnedSemaphorePermit,
+) -> Response {
     let admitted = match timeout(ADMISSION_TIMEOUT, admit(&state, claims, &device, &service)).await
     {
         Ok(Ok(admitted)) => admitted,
@@ -577,7 +597,7 @@ fn export_identity(admitted: &Admitted) -> Option<ExportIdentity> {
     })
 }
 
-async fn upgrade_session(
+pub(super) async fn upgrade_session(
     state: HttpState,
     headers: HeaderMap,
     device: String,
@@ -593,17 +613,25 @@ async fn upgrade_session(
             "the agent-tunnel.9p.v1 subprotocol is required",
         );
     }
-    let claims = match identify(&state, &headers).await {
-        Ok(claims) => claims,
+    let (claims, permit) = match enter(&state, &headers).await {
+        Ok(entered) => entered,
         Err(response) => return response,
     };
-    let Some(permit) = state.relay_place(claims.caller()).await else {
-        return fs_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "RESOURCE_EXHAUSTED",
-            "admission capacity exhausted",
-        );
-    };
+    let target = (device, service);
+    Box::pin(session_with_place(
+        state, headers, target, upgrade, claims, permit,
+    ))
+    .await
+}
+
+async fn session_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    upgrade: WebSocketUpgrade,
+    claims: ValidatedClaims,
+    permit: OwnedSemaphorePermit,
+) -> Response {
     let admitted = match timeout(ADMISSION_TIMEOUT, admit(&state, claims, &device, &service)).await
     {
         Ok(Ok(admitted)) => admitted,

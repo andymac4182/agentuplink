@@ -28,7 +28,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{timeout, timeout_at},
 };
-use tunnel_catalog::{CallerKey, DeviceListFilter, OidcError, OidcVerifier, SharedCatalog};
+use tunnel_catalog::{DeviceListFilter, OidcError, OidcVerifier, SharedCatalog, ValidatedClaims};
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProofRole,
 };
@@ -919,10 +919,48 @@ impl Drop for ScopedAdmissionPermit {
 }
 
 impl HttpState {
-    /// One of the relay's own places, after a short wait if it is full.
-    pub(crate) async fn relay_place(&self, caller: CallerKey) -> Option<OwnedSemaphorePermit> {
+    /// Checks a call's token and gives it one of the relay's own places, after
+    /// a short wait if the relay is full.
+    pub(crate) async fn enter(
+        &self,
+        oidc: &OidcVerifier,
+        authorization: &str,
+    ) -> Result<(ValidatedClaims, OwnedSemaphorePermit), NotEntered> {
+        let claims = oidc.identify(authorization).await?;
+        let line = &self.scoped_admission.line;
+        if let Some(place) = line.place_now() {
+            return Ok((claims, place));
+        }
+        let caller = claims.caller();
+        drop(claims);
         let counters = self.handle.http_forward_diagnostics().call_waits();
-        self.scoped_admission.line.place(caller, counters).await
+        let place = line.place_later(caller, counters).await;
+        let place = place.ok_or(NotEntered::Full)?;
+        // In the meantime the token can have expired, or its key can have been
+        // withdrawn.
+        let claims = oidc.identify(authorization).await?;
+        Ok((claims, place))
+    }
+}
+
+/// Why [`HttpState::enter`] turned a call away. Nothing reached an exit.
+pub(crate) enum NotEntered {
+    Full,
+    Refused(OidcError),
+}
+
+impl From<OidcError> for NotEntered {
+    fn from(error: OidcError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl NotEntered {
+    fn response(&self, route: &'static str) -> Response {
+        match self {
+            Self::Full => admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
+            Self::Refused(error) => consumer_authentication_response(error, route),
+        }
     }
 }
 
@@ -1319,12 +1357,9 @@ fn device_routes_and_state(
 }
 
 async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    let claims = match identify(&state, &headers, "devices").await {
-        Ok(claims) => claims,
+    let (claims, _permit) = match enter(&state, &headers, "devices").await {
+        Ok(entered) => entered,
         Err(response) => return response,
-    };
-    let Some(_permit) = state.relay_place(claims.caller()).await else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let principal = match resolve(&state, claims, "devices").await {
         Ok(principal) => principal,
@@ -1352,12 +1387,9 @@ async fn list_services(
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Response {
-    let claims = match identify(&state, &headers, "services").await {
-        Ok(claims) => claims,
+    let (claims, _permit) = match enter(&state, &headers, "services").await {
+        Ok(entered) => entered,
         Err(response) => return response,
-    };
-    let Some(_permit) = state.relay_place(claims.caller()).await else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let principal = match resolve(&state, claims, "services").await {
         Ok(principal) => principal,
@@ -1416,20 +1448,28 @@ async fn echo(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
+    let (claims, permit) = match enter(&state, &headers, "echo").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
+    };
+    // What a running call needs is large, and a waiting one does without it.
+    let target = (device, service);
+    Box::pin(echo_with_place(
+        state, headers, target, request, claims, permit,
+    ))
+    .await
+}
+
+async fn echo_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    request: Request,
+    claims: ValidatedClaims,
+    _permit: OwnedSemaphorePermit,
+) -> Response {
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AUTHORIZATION_UNAVAILABLE",
-            "catalog unavailable",
-            "not_dispatched",
-        );
-    };
-    let claims = match oidc.identify(bearer(&headers)).await {
-        Ok(claims) => claims,
-        Err(error) => return consumer_authentication_response(&error, "echo"),
-    };
-    let Some(_permit) = state.relay_place(claims.caller()).await else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+        return catalog_missing_response();
     };
     let validated = match oidc
         .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
@@ -1795,20 +1835,27 @@ async fn echo_stream(
             "not_dispatched",
         );
     }
+    let (claims, permit) = match enter(&state, &headers, "stream").await {
+        Ok(entered) => entered,
+        Err(response) => return response,
+    };
+    let target = (device, service);
+    Box::pin(echo_stream_with_place(
+        state, headers, target, upgrade, claims, permit,
+    ))
+    .await
+}
+
+async fn echo_stream_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    upgrade: WebSocketUpgrade,
+    claims: ValidatedClaims,
+    permit: OwnedSemaphorePermit,
+) -> Response {
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AUTHORIZATION_UNAVAILABLE",
-            "catalog unavailable",
-            "not_dispatched",
-        );
-    };
-    let claims = match oidc.identify(bearer(&headers)).await {
-        Ok(claims) => claims,
-        Err(error) => return consumer_authentication_response(&error, "stream"),
-    };
-    let Some(permit) = state.relay_place(claims.caller()).await else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+        return catalog_missing_response();
     };
     let validated = match oidc
         .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
@@ -3102,21 +3149,22 @@ async fn service_and_grant_from_read(
     Ok((service_id, grant, capabilities))
 }
 
-/// Who sent the request, before it takes a place on the relay.
-async fn identify(
+/// Who sent the request, and its place on the relay.
+async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
     route: &'static str,
-) -> Result<tunnel_catalog::ValidatedClaims, Response> {
+) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
     let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
         return Err(catalog_missing_response());
     };
-    oidc.identify(bearer(headers))
+    state
+        .enter(oidc, bearer(headers))
         .await
-        .map_err(|error| consumer_authentication_response(&error, route))
+        .map_err(|refused| refused.response(route))
 }
 
-/// The catalog's identity for the claims [`identify`] proved.
+/// The catalog's identity for the claims [`enter`] proved.
 async fn resolve(
     state: &HttpState,
     claims: tunnel_catalog::ValidatedClaims,

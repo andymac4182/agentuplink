@@ -3097,13 +3097,12 @@ async fn http_forward_route_inner(
     };
     // The caller is known before the call takes a place here, so a request
     // without a valid token never holds one.
-    let claims = match oidc.identify(&authorization).await {
-        Ok(claims) => claims,
-        Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
-    };
-    let caller = claims.caller();
-    let Some(permit) = state.relay_place(caller).await else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    let (claims, permit) = match state.enter(oidc, &authorization).await {
+        Ok(entered) => entered,
+        Err(NotEntered::Full) => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
+        Err(NotEntered::Refused(error)) => {
+            return refused_credential(&error, &exports, oidc, headers, request.uri());
+        }
     };
     drop(authorization);
     // What a running call needs is large, and a waiting one does without it.
@@ -3375,6 +3374,16 @@ async fn forward_with_place(state: HttpState, request: Request, known: KnownCall
             }
         }
     };
+    // The grant was read after the wait, and the token's key can have been
+    // withdrawn during it.
+    if let Some(wait) = &mut wait
+        && let Err(error) = oidc.identify(&format!("Bearer {bearer_token}")).await
+    {
+        let headers = request.headers();
+        let response = refused_credential(&error, &exports, oidc, headers, request.uri());
+        wait.refused(response.status());
+        return response;
+    }
     let (mut parts, mut body) = request.into_parts();
     let is_http_proxy = proxy_path.is_some();
     let mut retry = Retry::default();
@@ -6986,6 +6995,10 @@ mod waiting_size_tests {
         size_of::<R>()
     }
 
+    fn size5<A, B, C, D, E, R>(_: impl Fn(A, B, C, D, E) -> R) -> usize {
+        size_of::<R>()
+    }
+
     /// A handler is allocated whole when its request comes in, and a thousand
     /// may wait for a place. What only a running call needs comes later.
     #[test]
@@ -6996,6 +7009,9 @@ mod waiting_size_tests {
             ("devices", size2(super::super::list_devices)),
             ("services", size3(super::super::list_services)),
             ("echo", size4(super::super::echo)),
+            ("stream", size4(super::super::echo_stream)),
+            ("descriptor", size4(super::super::fs::serve_descriptor)),
+            ("session", size5(super::super::fs::upgrade_session)),
         ];
         println!("{sizes:?}, running {}", size3(forward_with_place));
         for (name, size) in sizes {

@@ -179,18 +179,22 @@ impl<K: Copy + Eq + Hash + Send + 'static> CallLine<K> {
         }
     }
 
-    /// One of the relay's places, now or within [`WAIT`].
-    pub(crate) async fn place(
+    /// One of the relay's places if one is free. No call goes past one that
+    /// waits.
+    pub(crate) fn place_now(&self) -> Option<OwnedSemaphorePermit> {
+        if self.counts.waiting.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        Arc::clone(&self.relay).try_acquire_owned().ok()
+    }
+
+    /// One of the relay's places within [`WAIT`], for a call that
+    /// [`CallLine::place_now`] had none for.
+    pub(crate) async fn place_later(
         &self,
         caller: K,
         counters: &LineCounters,
     ) -> Option<OwnedSemaphorePermit> {
-        // No call goes past one that waits.
-        if self.counts.waiting.load(Ordering::Acquire) == 0
-            && let Ok(place) = Arc::clone(&self.relay).try_acquire_owned()
-        {
-            return Some(place);
-        }
         let mut counted = Counted::begin(counters);
         let place = self.wait(caller).await;
         counted.outcome = match &place {
@@ -227,9 +231,7 @@ impl<K: Copy + Eq + Hash + Send + 'static> CallLine<K> {
             let place = Arc::clone(&self.relay).acquire_owned();
             return tokio::time::timeout_at(deadline, place).await.ok()?.ok();
         }
-        if self.counts.waiting.load(Ordering::Acquire) == 0
-            && let Ok(place) = Arc::clone(&self.relay).try_acquire_owned()
-        {
+        if let Some(place) = self.place_now() {
             return Some(place);
         }
         let _stay = Stay::begin(&self.counts);
@@ -253,6 +255,14 @@ impl<K: Copy + Eq + Hash + Send + 'static> CallLine<K> {
             ));
             joining
         })
+    }
+
+    #[cfg(test)]
+    async fn place(&self, caller: K, counters: &LineCounters) -> Option<OwnedSemaphorePermit> {
+        match self.place_now() {
+            Some(place) => Some(place),
+            None => self.place_later(caller, counters).await,
+        }
     }
 
     #[cfg(test)]
@@ -785,6 +795,7 @@ mod tests {
             let mut left = std::pin::pin!(line.place("ann", &counters));
             assert!(futures_util::poll!(&mut left).is_pending());
             assert_eq!(counters.totals().current, 1);
+            settle().await;
         }
         assert!(line.place("ann", &counters).await.is_none());
         let (none, _taken) = full(1, 0);
