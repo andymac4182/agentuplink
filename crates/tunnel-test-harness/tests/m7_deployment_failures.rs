@@ -1324,7 +1324,8 @@ async fn create_fixture(fault: Fault) -> Result<ProcessFixture> {
         checkpoint_endpoint: &checkpoint_endpoint,
         node_id: &node_id,
     };
-    let mut rendered = config.render();
+    // The unreachable-peer case is about the strict gate and its excuse.
+    let mut rendered = config.render_strict();
     if let Some((material, _)) = absent_peer.as_ref() {
         // Without this the absent peer's signed endpoint would fail the local
         // endpoint policy, and the case would prove membership rejection

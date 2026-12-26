@@ -53,15 +53,15 @@ use tunnel_cluster::{
 use tunnel_transport::{
     PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
     PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerSendBody,
-    PeerServerRecv, PeerServerSend, PeerServerStream, PeerSilence, PeerTransportError,
-    PeerTransportOpenStage, TlsIdentity,
+    PeerServerRecv, PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage,
+    TlsIdentity,
 };
 use uuid::Uuid;
 
 use self::peer_readiness::{
     AbsenceChange, DepartureLook, MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT,
-    PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerRouteTarget,
-    ProbeFailure, RouteRefusal,
+    PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerReadinessRevision,
+    PeerRouteTarget, ProbeFailure, RouteRefusal,
 };
 use crate::actor::HttpOpening;
 use crate::owner_task::OwnerTask;
@@ -1234,6 +1234,44 @@ fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
     )
 }
 
+/// When a lost route is probed again: first, and from the start of one probe
+/// to the next.
+const LOST_ROUTE_FIRST_RETRY: Duration = Duration::from_millis(100);
+const LOST_ROUTE_RETRY: Duration = Duration::from_secs(1);
+/// How long such a probe may take. A handshake whose first packets were lost
+/// waits longer and longer to send them again, so a new one finds out sooner
+/// that the link works. A far or busy peer needs longer than that: every
+/// fourth probe gets the whole [`PEER_PROBE_TIMEOUT`].
+const LOST_ROUTE_PATIENCE: Duration = Duration::from_millis(1500);
+const LOST_ROUTE_PATIENT_EVERY: u32 = 4;
+
+/// Say that a peer whose route was in `state` answers.
+fn log_answer_again(state: Option<PeerProbeState>, target: &PeerRouteTarget) {
+    match state {
+        Some(PeerProbeState::Absent) => tracing::info!(
+            node_id = %target.node_id(),
+            "excused peer answered its probe again; its route is proven and routable"
+        ),
+        Some(PeerProbeState::Unreachable) => tracing::info!(
+            node_id = %target.node_id(),
+            "the link to a relay peer works again"
+        ),
+        _ => {}
+    }
+}
+
+fn log_lost_route(target: &PeerRouteTarget, error: &(dyn Error + Sync)) {
+    // The outer error says only that the transport failed.
+    let error = error
+        .source()
+        .map_or_else(|| error.to_string(), ToString::to_string);
+    tracing::warn!(
+        node_id = %target.node_id(),
+        %error,
+        "the link to a relay peer does not work"
+    );
+}
+
 /// Whether a request failed for want of room on this side, `connected` or not.
 /// A relay that refuses unreachable peers their requests (M7-C225) would else
 /// refuse a busy one until the next probe.  A deadline that ends on an open
@@ -1257,7 +1295,8 @@ const DEPARTURE_LOOK_PAUSES: [Duration; 6] = [
 ];
 
 /// Withdraw a route on which a request just failed, and look at once whether
-/// its relay announced an ordered stop (task row MPATH-07).
+/// its relay announced an ordered stop (task row MPATH-07).  The log names the
+/// peer once (M7-C241).
 ///
 /// The withdrawal comes first and does not wait.  Every relay that sent a
 /// stopping one a last request lost its own readiness here, and refused all
@@ -1275,14 +1314,17 @@ async fn withdraw_failed_route(
             error,
             PeerRuntimeError::Transport(PeerTransportError::GoAway)
         );
-    let Some(liveness) = liveness.filter(|_| may_have_stopped) else {
-        readiness.mark_route_unreachable(target).await;
-        return;
+    let was_reachable = match liveness.filter(|_| may_have_stopped) {
+        Some(liveness) => {
+            let (table, liveness) = (Arc::clone(readiness), Arc::clone(liveness));
+            let look = |look| look_for_departure(table, liveness, look);
+            readiness.withdraw_and_look(target, look).await
+        }
+        None => readiness.mark_route_unreachable(target).await,
     };
-    let (table, liveness) = (Arc::clone(readiness), Arc::clone(liveness));
-    readiness
-        .withdraw_and_look(target, |look| look_for_departure(table, liveness, look))
-        .await;
+    if was_reachable {
+        log_lost_route(target, error);
+    }
 }
 
 /// Read a withdrawn peer's presence until its departure marker excuses the
@@ -1692,16 +1734,8 @@ impl PeerRuntime {
         }
     }
 
-    /// Whether the last pass left a required route without an answer, where
-    /// unreachable peers are tolerated.
-    pub(crate) fn misses_a_route(&self) -> bool {
-        self.readiness.as_ref().is_some_and(|readiness| {
-            let routes = readiness.snapshot();
-            readiness.tolerates_unreachable() && routes.reachable_routes < routes.required_routes
-        })
-    }
-
-    /// Whether the owner that `route` names is such a peer.
+    /// Whether the owner that `route` names is a peer that does not answer,
+    /// where such peers are tolerated.
     pub(crate) fn misses(&self, route: &OwnerRoute) -> bool {
         let OwnerRoute::Remote {
             peer: Some(binding),
@@ -1715,35 +1749,6 @@ impl PeerRuntime {
             readiness.tolerates_unreachable()
                 && readiness.route_refusal(&target) == Some(RouteRefusal::Gone)
         })
-    }
-
-    /// Whether one of `targets` that the last pass did not reach answers now.
-    pub(crate) async fn unreachable_route_answers(&self, targets: Vec<PeerRouteTarget>) -> bool {
-        let Some(readiness) = &self.readiness else {
-            return false;
-        };
-        let missing = targets.into_iter().filter(|target| {
-            readiness
-                .route_readiness(target.node_id())
-                .is_none_or(|route| {
-                    !matches!(
-                        route.state,
-                        PeerProbeState::Reachable | PeerProbeState::CapacityExhausted
-                    )
-                })
-        });
-        // A new link asks again after a second, so give it more than one.
-        let expires_at = TokioInstant::now() + PeerSilence::default().connect;
-        let answers = stream::iter(missing.map(|target| async move {
-            self.probe_route_until(&target, expires_at, &mut false)
-                .await
-                .is_ok()
-        }))
-        .buffer_unordered(MAX_CONCURRENT_PEER_PROBES)
-        .any(|answers| async move { answers });
-        tokio::time::timeout_at(expires_at, answers)
-            .await
-            .unwrap_or(false)
     }
 
     /// Replace the required route set from current verified membership and
@@ -1808,18 +1813,15 @@ impl PeerRuntime {
                     // Record which approved key proved the route, so a later
                     // record that only changes *other* keys of this peer
                     // keeps the proof instead of dropping readiness (M8-C30).
-                    let was_absent = readiness
+                    let state = readiness
                         .route_readiness(target.node_id())
-                        .is_some_and(|route| route.state == PeerProbeState::Absent);
+                        .map(|route| route.state);
                     let published = readiness
                         .record_probe_proven_at(revision, &target, &observed_spki)
                         .await
                         .map_err(peer_readiness_error)?;
-                    if was_absent && published {
-                        tracing::info!(
-                            node_id = %target.node_id(),
-                            "excused peer answered its probe again; its route is proven and routable"
-                        );
+                    if published {
+                        log_answer_again(state, &target);
                     }
                     if published {
                         answered.push(target);
@@ -1840,6 +1842,16 @@ impl PeerRuntime {
                     } else {
                         PeerProbeState::Unreachable
                     };
+                    let state = readiness
+                        .route_readiness(target.node_id())
+                        .map(|route| route.state);
+                    // One that announced its stop is named below.
+                    if state == Some(PeerProbeState::Reachable)
+                        && probe_state == PeerProbeState::Unreachable
+                        && beacon != Some(PeerBeaconObservation::Departed)
+                    {
+                        log_lost_route(&target, &error);
+                    }
                     // Keep the publication fence: an older refresh must not
                     // overwrite a newer route revision.  Its transport
                     // outcome still belongs to this caller, though.  Dropping
@@ -1921,6 +1933,103 @@ impl PeerRuntime {
         first_error.map_or(Ok(()), Err)
     }
 
+    /// Probe every lost route again at once and then about each second, until
+    /// `shutdown` (task row M7-C242).
+    ///
+    /// The refresh pass comes every five seconds and waits for its slowest
+    /// probe. A route that was lost for a moment would stay out of use for that
+    /// long, and a relay that tolerates no lost route would refuse everything.
+    /// Only an answer is recorded here. What a failure means, and when a peer
+    /// counts as absent, stays with the pass.
+    pub async fn retry_lost_routes(self: Arc<Self>, shutdown: CancellationToken) {
+        let Some(readiness) = self.readiness.clone() else {
+            return;
+        };
+        let mut changes = readiness.route_changes();
+        let mut retries = tokio::task::JoinSet::new();
+        // When each lost route is due; `None` while its probe is under way.
+        let mut due: HashMap<String, (Option<TokioInstant>, u32)> = HashMap::new();
+        // One that answers and is lost again is not probed more often.
+        let mut tried: HashMap<String, TokioInstant> = HashMap::new();
+        loop {
+            let (revision, lost) = readiness.lost_routes();
+            due.retain(|node, _| lost.iter().any(|target| target.node_id() == node));
+            let now = TokioInstant::now();
+            for target in lost {
+                let node = target.node_id();
+                let (at, probes) = due.entry(node.to_owned()).or_insert_with(|| {
+                    let again = tried.get(node).map(|tried| *tried + LOST_ROUTE_RETRY);
+                    let first = (now + LOST_ROUTE_FIRST_RETRY).max(again.unwrap_or(now));
+                    (Some(first), 0)
+                });
+                if at.is_some_and(|at| at <= now) {
+                    *at = None;
+                    *probes = probes.wrapping_add(1);
+                    let patience = if probes.is_multiple_of(LOST_ROUTE_PATIENT_EVERY) {
+                        PEER_PROBE_TIMEOUT
+                    } else {
+                        LOST_ROUTE_PATIENCE
+                    };
+                    tried.insert(node.to_owned(), now);
+                    let runtime = Arc::clone(&self);
+                    retries.spawn(async move {
+                        runtime
+                            .retry_lost_route(revision, &target, now + patience)
+                            .await;
+                        target.node_id().to_owned()
+                    });
+                }
+            }
+            let next = due.values().filter_map(|(at, _)| *at).min();
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                changed = changes.changed() => if changed.is_err() {
+                    return;
+                },
+                Some(probed) = retries.join_next() => {
+                    if let Ok(node) = probed
+                        && let Some((at, _)) = due.get_mut(&node)
+                    {
+                        // Not all at once after a relay restarts.
+                        let part = f64::from(Uuid::new_v4().as_bytes()[0]) / 512.0;
+                        let started = tried.get(&node).copied().unwrap_or(now);
+                        *at = Some(started + LOST_ROUTE_RETRY.mul_f64(0.75 + part));
+                    }
+                }
+                () = async {
+                    match next {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
+            }
+        }
+    }
+
+    async fn retry_lost_route(
+        &self,
+        revision: PeerReadinessRevision,
+        target: &PeerRouteTarget,
+        expires_at: TokioInstant,
+    ) {
+        let Some(readiness) = &self.readiness else {
+            return;
+        };
+        let probe = self.probe_route_until(target, expires_at, &mut false).await;
+        let Ok(observed_spki) = probe else {
+            return;
+        };
+        let state = readiness
+            .route_readiness(target.node_id())
+            .map(|route| route.state);
+        let published = readiness
+            .record_probe_proven_at(revision, target, &observed_spki)
+            .await;
+        if published == Ok(true) {
+            log_answer_again(state, target);
+        }
+    }
+
     /// Probe one route within `deadline`, returning the approved SPKI digest
     /// the peer proved.
     #[cfg(test)]
@@ -1950,7 +2059,7 @@ impl PeerRuntime {
             .parse::<SocketAddr>()
             .map_err(|error| PeerRuntimeError::InvalidEndpoint(error.to_string()))?;
         let destination = PeerDestination::new(address, target.server_name());
-        let connection = timeout_at(expires_at, self.client.connect(destination))
+        let connection = timeout_at(expires_at, self.client.connect_past_silence(destination))
             .await
             .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??;
         let identity = connection.peer_identity();
@@ -2456,10 +2565,12 @@ impl PeerRuntime {
         // endpoint and trust deadline.
         if !identity.role().is_peer() || identity.role_id() != binding.node_id() {
             let _ = connection.shutdown().await;
+            let error = PeerRuntimeError::PeerIdentityMismatch;
             if let Some(readiness) = &self.readiness {
-                readiness.mark_route_unreachable(&readiness_target).await;
+                self.withdraw_route(readiness, &readiness_target, &error)
+                    .await;
             }
-            return Err(PeerRuntimeError::PeerIdentityMismatch);
+            return Err(error);
         }
         let observed_spki = identity.spki_sha256().to_hex();
         let fresh_binding = match self
@@ -2486,10 +2597,12 @@ impl PeerRuntime {
             || fresh_binding.valid_until() <= Utc::now()
         {
             let _ = connection.shutdown().await;
+            let error = PeerRuntimeError::PeerIdentityMismatch;
             if let Some(readiness) = &self.readiness {
-                readiness.mark_route_unreachable(&readiness_target).await;
+                self.withdraw_route(readiness, &readiness_target, &error)
+                    .await;
             }
-            return Err(PeerRuntimeError::PeerIdentityMismatch);
+            return Err(error);
         }
         // Keep the process-local membership admission attached to this
         // request.  The binding check above proves the current certificate;
