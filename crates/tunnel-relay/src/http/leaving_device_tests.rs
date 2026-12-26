@@ -162,10 +162,25 @@ impl Stage {
 
 #[tokio::test]
 async fn a_device_that_leaves_while_it_waits_is_not_admitted() {
+    leaves_and_returns(0).await;
+}
+
+/// What it sent before it left does not hide that it did.
+#[tokio::test]
+async fn a_device_that_sends_early_and_leaves_is_not_admitted() {
+    leaves_and_returns(super::MOST_EARLY - 1).await;
+}
+
+async fn leaves_and_returns(early: usize) {
     let mut stage = Stage::start().await;
     stage.catalog.hold(DEVICES);
-    let socket = stage.hello("leaves").await;
+    let mut socket = stage.hello("leaves").await;
     stage.catalog.until_held(1).await;
+    for _ in 0..early {
+        let text = Message::Text("early".into());
+        socket.send(text).await.expect("early text");
+    }
+    socket.flush().await.expect("sent");
     drop(socket);
     timeout(BUDGET, stage.ended.wait_for(|ended| *ended == 1))
         .await
