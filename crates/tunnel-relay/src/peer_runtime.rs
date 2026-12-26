@@ -57,8 +57,9 @@ use tunnel_transport::{
 use uuid::Uuid;
 
 use self::peer_readiness::{
-    DepartureLook, MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT, PeerListenerState,
-    PeerProbeState, PeerReadiness, PeerReadinessError, PeerRouteTarget,
+    AbsenceChange, DepartureLook, MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT,
+    PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerRouteTarget,
+    ProbeFailure,
 };
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
@@ -1211,16 +1212,16 @@ async fn withdraw_failed_route(
 /// it writes its marker, so one read can come too early.  A look at a killed
 /// relay takes 1.55 s of pauses and six reads, each of at most
 /// `RELAY_BEACON_OPERATION_DEADLINE`.  While requests go on failing there,
-/// another begins 200 ms after it.  Each peer has one look at a time, and an
-/// answer from the peer makes room for a new one at once.
+/// another begins 200 ms after it.  Each peer has one look at a time, and news
+/// of the peer makes room for a new one at once.
 async fn look_for_departure(
     readiness: Arc<PeerReadiness>,
     liveness: Arc<RelayLiveness>,
-    look: DepartureLook,
+    mut look: DepartureLook,
 ) {
     for pause in DEPARTURE_LOOK_PAUSES {
         tokio::time::sleep(pause).await;
-        if !readiness.still_withdrawn(&look) {
+        if !readiness.renew_departure_look(&mut look) {
             break;
         }
         let presence = liveness.observe_peer_presence(look.node_id()).await;
@@ -1654,71 +1655,56 @@ impl PeerRuntime {
                     } else {
                         PeerProbeState::Unreachable
                     };
-                    let was_absent = readiness
-                        .route_readiness(target.node_id())
-                        .is_some_and(|route| route.state == PeerProbeState::Absent);
                     // Keep the publication fence: an older refresh must not
                     // overwrite a newer route revision.  Its transport
                     // outcome still belongs to this caller, though.  Dropping
                     // a stale Capacity error here turns an overlapping
                     // refresh into a false Ok(()) and hides the real probe
                     // failure from readiness reconciliation.
-                    let _published = if beacon == Some(PeerBeaconObservation::Departed) {
+                    let failure = match beacon {
                         // No answer, no beacon, and the peer's own
                         // graceful-departure marker in the same read: the
                         // route is excused on this pass (E1-33).
-                        let marker_boot = presence
-                            .as_ref()
-                            .and_then(|presence| presence.departed_boot.as_deref())
-                            .unwrap_or_default();
-                        readiness
-                            .record_departure_at(revision, &target, marker_boot)
-                            .await
-                            .map_err(peer_readiness_error)?
-                    } else if beacon == Some(PeerBeaconObservation::Absent) {
+                        Some(PeerBeaconObservation::Departed) => ProbeFailure::Departed(
+                            presence
+                                .as_ref()
+                                .and_then(|presence| presence.departed_boot.as_deref())
+                                .unwrap_or_default(),
+                        ),
                         // The probe got no answer and the authority, read
                         // successfully just now, holds no beacon for the
                         // peer.  The table counts the confirmations; the
                         // route is excused only after consecutive passes.
-                        readiness
-                            .record_absence_at(revision, &target)
-                            .await
-                            .map_err(peer_readiness_error)?
-                    } else {
+                        Some(PeerBeaconObservation::Absent) => ProbeFailure::Absent,
                         // Capacity, an answer from the peer, a live beacon
                         // (the peer is running, so the fault is here or on
                         // the path) and a failed beacon read all fail closed.
-                        readiness
-                            .record_probe_at(revision, &target, probe_state)
-                            .await
-                            .map_err(peer_readiness_error)?
+                        _ => ProbeFailure::Other(probe_state),
                     };
-                    let is_absent = readiness
-                        .route_readiness(target.node_id())
-                        .is_some_and(|route| route.state == PeerProbeState::Absent);
-                    let by_departure = readiness.route_excused_by_departure(&target);
-                    if is_absent
-                        && !was_absent
-                        && by_departure
-                        && let Some(liveness) = &self.liveness
-                    {
-                        liveness.note_peer_departure_excuse();
-                    }
-                    if is_absent && !was_absent {
-                        tracing::warn!(
-                            node_id = %target.node_id(),
-                            excused_by = if by_departure {
-                                "departure"
-                            } else {
-                                "confirmations"
-                            },
-                            "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
-                        );
-                    } else if was_absent && !is_absent {
-                        tracing::warn!(
+                    let absence = readiness
+                        .record_probe_failure(revision, &target, failure)
+                        .await
+                        .map_err(peer_readiness_error)?;
+                    match absence {
+                        Some(AbsenceChange::Began { by_departure }) => {
+                            if by_departure && let Some(liveness) = &self.liveness {
+                                liveness.note_peer_departure_excuse();
+                            }
+                            tracing::warn!(
+                                node_id = %target.node_id(),
+                                excused_by = if by_departure {
+                                    "departure"
+                                } else {
+                                    "confirmations"
+                                },
+                                "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
+                            );
+                        }
+                        Some(AbsenceChange::Ended) => tracing::warn!(
                             node_id = %target.node_id(),
                             "required peer is unreachable but no longer confirmed absent; its route is required again"
-                        );
+                        ),
+                        None => {}
                     }
                     first_error.get_or_insert(error);
                 }
