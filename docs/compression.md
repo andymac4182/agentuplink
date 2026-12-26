@@ -49,6 +49,30 @@ Padding makes it slower and does not end it. It also costs bytes on every call: 
 
 What is left is a body that holds both a secret and an outsider's text within the same 16 KiB, on a path that says nothing about it. The tunnel cannot see that. The same service has the same problem if it compresses its replies itself, as most web servers do.
 
+## Fast links and busy relays
+
+Short runs of December 26, 2026, on one machine with four cores at 2.1 GHz that held the caller, relay, exit and service. JSON shrank to 35%. The link between relay and exit was a stand-in with a set delay and speed. One to three pairs of 3 or 4 second runs for each row, so read these as directions.
+
+| JSON each way, calls open | Round trip | Link | Calls/s, on / off | Relay processor time, on / off |
+| --- | --- | --- | ---: | ---: |
+| 1 MiB, 16 | 4 ms | 100 Mbit/s | 2.8 | 0.86 |
+| 1 MiB, 16 | 4 ms | 300 Mbit/s | 2.7 | 0.80 |
+| 1 MiB, 16 | 4 ms | 1 Gbit/s | 1.6 | 0.96 |
+| 1 MiB, 16 | 4 ms | 2.3 Gbit/s | 1.5 | 0.94 |
+| 64 KiB, 32 | 4 ms | 2.3 Gbit/s | 1.2 | 0.98 |
+| 1 MiB, 16 | 2 ms | no limit | 1.2 | 1.17 |
+| 64 KiB, 32 | 2 ms | no limit | 1.0 | 1.09 |
+| 1 MiB, 16 | none, compression forced | no limit | 0.93 | 1.36 |
+| 64 KiB, 16 | none, compression forced | no limit | 0.91 | 1.17 |
+
+- **By distance:** it pays or breaks even from about 2 ms, where `http_body_zstd_min_rtt_ms` starts it. An exit about 1.6 ms away got plain bodies in every call, also with 32 calls open. At about 2.2 ms bodies were compressed.
+- **By speed:** it still paid at 2.3 Gbit/s, the fastest the stand-in reached. Nothing here shows what happens at 10 Gbit/s.
+- **By processor:** one core packs 2.6 Gbit/s of JSON in 16 KiB pieces, 1.3 Gbit/s in 1 KiB pieces, and unpacks three times as fast. Bodies that do not shrink cost at most 9% more.
+- **A relay with no processor time left loses.** Held to one core, at no distance and with compression forced, it carried 38% fewer 1 MiB calls and 18% fewer 64 KiB calls. At 4 ms it carried 27% more of the first and 8% fewer of the second. The relay does not notice this by itself. Give it more cores, or turn compression off for the busiest services.
+- **The distance is not known at once.** The first Ping goes out 10 seconds after an exit connects. Until then, and for an exit whose control socket reached another relay of the group, bodies are compressed at any distance.
+
+The stand-in sends smaller packets than a real fast network card would, so it makes plain bytes look dearer. On a real link the processor column will be less kind to compression.
+
 ## T3 Code
 
 T3 Code compresses most of its traffic itself: its WebSocket with `permessage-deflate`, which its web, desktop and iOS apps ask for, and its own HTTP replies from 512 bytes up. Two kinds are left: uploads, and the preview of a web server that runs on the machine. Development servers often send plain JavaScript.
