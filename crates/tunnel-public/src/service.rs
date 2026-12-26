@@ -349,6 +349,20 @@ pub(crate) fn bind(config: &ServiceConfig) -> Result<TcpListener, StartError> {
     bind_to(config.bind)
 }
 
+/// A start that Redis failed late has had the address, and gives it back only
+/// when its last task has ended.
+pub(crate) async fn bind_when_free(address: SocketAddr) -> Result<TcpListener, StartError> {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match bind_to(address) {
+            Err(_) if Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            bound => return bound,
+        }
+    }
+}
+
 fn bind_to(address: SocketAddr) -> Result<TcpListener, StartError> {
     let listen = || {
         let socket = match address {
@@ -961,6 +975,21 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    /// A relay whose start had failed on Redis, after it had the address, found
+    /// it taken by itself and ended.
+    #[tokio::test]
+    async fn an_address_that_is_given_back_soon_is_waited_for() {
+        let first = bind_to("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = first.local_addr().unwrap();
+        assert!(bind_to(address).is_err(), "it is taken");
+        let last_task = async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(first);
+        };
+        let (second, ()) = tokio::join!(bind_when_free(address), last_task);
+        assert_eq!(second.unwrap().local_addr().unwrap(), address);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_a_proof_gives_an_unproven_place_back_early() {

@@ -117,7 +117,7 @@ impl Waiting {
     /// Certificates or an address that cannot be used.
     pub async fn start(config: &ServiceConfig, reason: &'static str) -> Result<Self, StartError> {
         let certificates = service::certificates(config, service::Listens::ToAll)?;
-        let listener = service::bind(config)?;
+        let listener = service::bind_when_free(config.bind).await?;
         let waiting = Self {
             trouble: watch::Sender::new(Some(reason)),
             stop: CancellationToken::new(),
