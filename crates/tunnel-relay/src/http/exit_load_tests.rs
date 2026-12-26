@@ -1,0 +1,374 @@
+use super::*;
+use tokio::time::advance;
+
+const HERE: Uuid = Uuid::from_u128(1);
+const ALSO_HERE: Uuid = Uuid::from_u128(2);
+const THERE: Uuid = Uuid::from_u128(11);
+const ELSEWHERE: Uuid = Uuid::from_u128(12);
+const TENANT: Uuid = Uuid::from_u128(99);
+const MS: Duration = Duration::from_millis(1);
+
+struct Relay {
+    loads: Loads,
+    members: Vec<Member>,
+}
+
+impl Relay {
+    /// Exits below ten are connected here.
+    fn new(places: usize, exits: &[Uuid]) -> Self {
+        let member = |&device: &Uuid| Member {
+            device,
+            here: device.as_u128() < 10,
+            epoch: 1,
+        };
+        Self {
+            loads: Loads::new(places),
+            members: exits.iter().map(member).collect(),
+        }
+    }
+
+    fn order(&mut self) -> Vec<(Uuid, bool)> {
+        self.loads.order(TENANT, &self.members)
+    }
+
+    fn first(&mut self) -> Uuid {
+        self.order()[0].0
+    }
+
+    /// Choose and start a call, as the admission task does.
+    fn call(&mut self) -> (Uuid, Arc<CallWatch>) {
+        let (exit, tries) = self.order()[0];
+        let call = self.to(exit);
+        if tries {
+            finds_out(Some(&call));
+        }
+        (exit, call)
+    }
+
+    fn to(&mut self, exit: Uuid) -> Arc<CallWatch> {
+        self.loads.begin_any(OwnerScope::new(TENANT, exit))
+    }
+
+    fn many(&mut self, exit: Uuid, calls: usize) -> Vec<Arc<CallWatch>> {
+        (0..calls).map(|_| self.to(exit)).collect()
+    }
+
+    /// One call that the exit answers after this long.
+    async fn answered(&mut self, exit: Uuid, after: Duration, failed: bool) {
+        let call = self.to(exit);
+        advance(after).await;
+        call.answered(failed);
+    }
+
+    /// The owner says how busy its exit is, this call included.
+    fn told(&mut self, exit: Uuid, others: u32) {
+        let call = self.to(exit);
+        let mut told = call.tell();
+        told.unanswered += others;
+        told.open += others;
+        call.hear(told);
+        call.answered(false);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_stays_here_until_the_exit_is_deep_in_work_and_the_other_is_not() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    relay.answered(HERE, 20 * MS, false).await;
+    relay.answered(THERE, 5 * MS, false).await;
+    let mut held = Vec::new();
+    for unanswered in 0..4 {
+        relay.told(THERE, 0);
+        assert_eq!(relay.first(), HERE, "{unanswered} unanswered");
+        held.push(relay.to(HERE));
+    }
+    assert_eq!(relay.first(), THERE);
+    // Not when the other has half as much to do.
+    relay.told(THERE, 2);
+    assert_eq!(relay.first(), HERE);
+    relay.told(THERE, 0);
+    assert_eq!(relay.first(), THERE);
+    drop(held);
+    assert_eq!(relay.first(), HERE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_does_not_leave_for_an_exit_that_takes_longer_all_the_same() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    for _ in 0..20 {
+        relay.answered(THERE, 40 * MS, false).await;
+    }
+    relay.answered(HERE, 20 * MS, false).await;
+    relay.told(THERE, 0);
+    let mut held = relay.many(HERE, 8);
+    assert_eq!(relay.first(), HERE);
+    // Unless this one runs half of the calls that it may.
+    held.extend(relay.many(HERE, 24));
+    assert_eq!(relay.first(), THERE);
+}
+
+/// With few places the depth of four never comes, and long answered calls
+/// leave none unanswered.
+#[tokio::test(start_paused = true)]
+async fn a_full_exit_never_keeps_a_call_here() {
+    for places in 1..=8 {
+        let mut relay = Relay::new(places, &[HERE, THERE]);
+        let _ = relay.order();
+        let sockets = relay.many(HERE, places);
+        for socket in &sockets {
+            socket.answered(false);
+        }
+        relay.told(THERE, 0);
+        assert_eq!(relay.first(), THERE, "{places} places");
+        // Both full: here, where the call may wait without a detour.
+        relay.told(THERE, 8);
+        assert_eq!(relay.first(), HERE, "{places} places");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_least_busy_exit_of_this_relay_comes_first_whatever_its_speed() {
+    let mut relay = Relay::new(64, &[HERE, ALSO_HERE]);
+    let _ = relay.order();
+    let mut waiting = Vec::new();
+    let (mut quick, mut slow) = (0, 0);
+    // A call each millisecond. One exit answers after 2 ms, the other after 40.
+    for now in 0..2_000_u32 {
+        waiting.retain(|(until, call): &(u32, Arc<CallWatch>)| {
+            let runs = *until > now;
+            if !runs {
+                call.answered(false);
+            }
+            runs
+        });
+        let (exit, call) = relay.call();
+        let takes = if exit == HERE { 2 } else { 40 };
+        *(if exit == HERE { &mut quick } else { &mut slow }) += 1;
+        waiting.push((now + takes, call));
+        advance(MS).await;
+    }
+    assert!(quick > 10 * slow && slow > 0, "{quick} quick, {slow} slow");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exit_that_fails_quickly_does_not_look_quiet() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    relay.told(THERE, 0);
+    let (mut failed, mut good) = (0, 0);
+    for _ in 0..10_000 {
+        let (exit, call) = relay.call();
+        if exit == HERE {
+            failed += 1;
+            call.answered(true);
+        } else {
+            good += 1;
+            call.hear(call.tell());
+            advance(MS).await;
+            call.answered(false);
+        }
+        drop(call);
+        advance(MS).await;
+    }
+    // Four at first, and about one a second for twenty seconds.
+    assert!((10..40).contains(&failed), "{failed} failed, {good} good");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_exit_loses_its_place_and_gets_one_try_at_a_time_until_it_answers() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    relay.answered(HERE, 5 * MS, false).await;
+    let mut unanswered = Vec::new();
+    let mut last = 0;
+    for step in 0..500 {
+        let (exit, call) = relay.call();
+        if exit == HERE {
+            last = step;
+            unanswered.push(call);
+        } else {
+            call.hear(call.tell());
+            call.answered(false);
+        }
+        advance(10 * MS).await;
+    }
+    // Fewer than four at once are no reason to leave, so few enter the
+    // silence. After its first second one call tries, and keeps the rest out.
+    assert!(unanswered.len() <= 6, "{} calls", unanswered.len());
+    assert!(last <= 130, "the last one at step {last}");
+    // It answers again, and the calls that it never answered give up.
+    unanswered.pop().expect("the try").answered(false);
+    drop(unanswered);
+    assert_eq!(relay.first(), HERE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_service_is_not_silent() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    relay.answered(HERE, 900 * MS, false).await;
+    let _call = relay.to(HERE);
+    relay.told(THERE, 0);
+    advance(3_000 * MS).await;
+    assert_eq!(relay.first(), HERE);
+    // Four times as long as usual is. One call then finds out.
+    advance(700 * MS).await;
+    let first = relay.order()[0];
+    assert_eq!(first, (HERE, true));
+    let _try = relay.call();
+    assert_eq!(relay.first(), THERE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exit_elsewhere_that_nothing_is_known_of_gets_one_call_at_a_time() {
+    let mut relay = Relay::new(64, &[HERE, THERE, ELSEWHERE]);
+    let _ = relay.order();
+    let _held = relay.many(HERE, 20);
+    let calls: Vec<_> = (0..10).map(|_| relay.call()).collect();
+    let at = |exit| calls.iter().filter(|(it, _)| *it == exit).count();
+    assert_eq!((at(THERE), at(ELSEWHERE), at(HERE)), (1, 1, 8));
+    // An older owner answers and says nothing, so it stays at one at a time.
+    for (exit, call) in &calls {
+        if *exit != HERE {
+            call.answered(false);
+        }
+    }
+    let again: Vec<_> = (0..4).map(|_| relay.call().0).collect();
+    assert!(again.contains(&THERE) || again.contains(&ELSEWHERE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn news_counts_for_a_second_and_only_the_newest_from_the_present_owner() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    let _held = relay.many(HERE, 9);
+    let older = relay.to(THERE);
+    advance(MS).await;
+    relay.told(THERE, 0);
+    assert_eq!(relay.first(), THERE);
+    // The answer to a call that began before says that it was busy.
+    let busy = Told {
+        unanswered: 50,
+        open: 50,
+    };
+    older.hear(busy);
+    older.answered(false);
+    assert_eq!(relay.first(), THERE);
+    relay.told(THERE, 50);
+    assert_eq!(relay.first(), HERE);
+
+    // The exit connects again, and an answer of its old owner comes late.
+    let old = relay.to(THERE);
+    relay.members[1].epoch = 2;
+    assert_eq!(relay.first(), HERE, "unknown, with a call under way");
+    old.hear(busy);
+    drop(old);
+    assert_eq!(relay.first(), THERE, "unknown, so one call may find out");
+
+    relay.told(THERE, 50);
+    assert_eq!(relay.first(), HERE);
+    advance(1_001 * MS).await;
+    let there = relay.order().into_iter().find(|(exit, _)| *exit == THERE);
+    assert_eq!(there, Some((THERE, true)), "old news is none");
+}
+
+/// The busiest of three never wins, and the others share what crosses, so a
+/// quiet exit is not where every relay sends at once.
+#[tokio::test(start_paused = true)]
+async fn two_at_random_share_what_crosses() {
+    const LAST: Uuid = Uuid::from_u128(13);
+    let mut relay = Relay::new(64, &[HERE, THERE, ELSEWHERE, LAST]);
+    let _ = relay.order();
+    let _held = relay.many(HERE, 40);
+    let mut won = HashMap::new();
+    for _ in 0..3_000 {
+        for (exit, others) in [(THERE, 0), (ELSEWHERE, 1), (LAST, 9)] {
+            relay.told(exit, others);
+        }
+        *won.entry(relay.first()).or_insert(0) += 1;
+    }
+    let at = |exit| won.get(&exit).copied().unwrap_or(0);
+    assert!((1_800..2_200).contains(&at(THERE)), "{won:?}");
+    assert!((800..1_200).contains(&at(ELSEWHERE)), "{won:?}");
+    assert_eq!(at(LAST), 0);
+}
+
+/// Eight relays find their own exit busy at the same moment. What they send
+/// to the one quiet exit stays within what it can work on.
+#[tokio::test(start_paused = true)]
+async fn many_relays_do_not_all_rush_to_one_quiet_exit() {
+    let mut relays: Vec<_> = (0..8)
+        .map(|_| {
+            let mut relay = Relay::new(64, &[HERE, THERE]);
+            let _ = relay.order();
+            relay
+        })
+        .collect();
+    let mut held = Vec::new();
+    // What the owner counts, and what each relay hears of it with its calls.
+    let mut at_owner = Vec::new();
+    for round in 0..8 {
+        for relay in &mut relays {
+            let (exit, call) = relay.call();
+            if exit == THERE {
+                at_owner.push(());
+                let all = u32::try_from(at_owner.len()).unwrap();
+                call.hear(Told {
+                    unanswered: all,
+                    open: all,
+                });
+            } else if round == 0 {
+                held.extend(relay.many(HERE, 4));
+            }
+            held.push(call);
+        }
+        advance(MS).await;
+    }
+    assert!((1..=16).contains(&at_owner.len()), "{}", at_owner.len());
+}
+
+#[test]
+fn what_an_owner_says_is_two_plain_numbers() {
+    let told = Told {
+        unanswered: 3,
+        open: 17,
+    };
+    assert_eq!(told.to_string(), "3,17");
+    assert_eq!(Told::read("3,17"), Some(told));
+    for bad in [
+        "",
+        "3",
+        ",",
+        "3,",
+        ",17",
+        "3,17,1",
+        "+3,17",
+        "-3,17",
+        " 3,17",
+        "3, 17",
+        "x,17",
+        "4294967296,1",
+    ] {
+        assert_eq!(Told::read(bad), None, "{bad:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn exits_without_calls_are_forgotten() {
+    let mut relay = Relay::new(64, &[]);
+    let kept = relay.to(HERE);
+    for exit in 100..1_000 {
+        relay.to(Uuid::from_u128(exit));
+        if exit == 500 {
+            advance(FORGET + MS).await;
+        }
+    }
+    assert!(relay.loads.exits.len() < 900);
+    assert!(
+        relay
+            .loads
+            .exits
+            .contains_key(&OwnerScope::new(TENANT, HERE))
+    );
+    drop(kept);
+}

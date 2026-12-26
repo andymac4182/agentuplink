@@ -521,3 +521,7 @@ pub(super) fn finds_out(watch: Option<&Arc<CallWatch>>) {
         watch.try_again();
     }
 }
+
+#[cfg(test)]
+#[path = "exit_load_tests.rs"]
+mod tests;
