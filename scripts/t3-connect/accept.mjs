@@ -5,7 +5,8 @@
 //   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT [PART ...]
 //   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT --deployed FILE
 //     [--on-host COMMAND] [--ca FILE] [PART ...]
-//   Either with `day [--hours N]` keeps an app open for that long, 25 by itself.
+//   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT limits
+//   Either of the first two with `day [--hours N]` keeps an app open for that long, 25 by itself.
 //
 // The first starts a relay of its own, and needs what `verify.mjs --cloudfront`
 // needs, with `redis-server` in place of a Redis, because it restarts it.  The
@@ -25,6 +26,7 @@ import { parseArgs, promisify } from "node:util";
 
 import { Deployed } from "./deployed.mjs";
 import { delay, T3Host, until } from "./host.mjs";
+import { limits, shortSessions } from "./limits.mjs";
 import { OpenApp } from "./open-app.mjs";
 import { listen, Stack } from "./stack.mjs";
 
@@ -36,20 +38,22 @@ const THERE = ["cloudfront", "relay", "redis", "remove", "reboot"];
 const ITS_OWN = ["path"];
 /** By itself: it takes as long as `--hours` says, and people sign in for one. */
 const LONG = ["day"];
+/** By itself too, with programs built for it. */
+const SHORT = ["limits"];
 const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [--hours N] [PART ...]
-parts: ${[...HERE, ...ITS_OWN, ...THERE, ...LONG].join(", ")}
+parts: ${[...HERE, ...ITS_OWN, ...THERE, ...LONG, ...SHORT].join(", ")}
 With --deployed only ${HERE.join(", ")} run by themselves, ${THERE.join(", ")} need --on-host, and ${ITS_OWN} cannot run.
-"day" goes alone, for 25 hours or --hours.`;
+"day" goes alone, for 25 hours or --hours.  So does "limits", with programs built with \`short-limits\`.`;
 const string = { type: "string" };
 const options = { deployed: string, "on-host": string, ca: string, hours: { ...string, default: "25" } };
 const { values: given, positionals } = parseArgs({ options, allowPositionals: true });
 const [checkout, ...named] = positionals;
 const wrong =
   !checkout ||
-  named.some((part) => ![...HERE, ...ITS_OWN, ...THERE, ...LONG].includes(part)) ||
+  named.some((part) => ![...HERE, ...ITS_OWN, ...THERE, ...LONG, ...SHORT].includes(part)) ||
   !(Number(given.hours) > 0) ||
-  (named.includes("day") && named.length > 1) ||
-  (given.deployed && named.some((part) => ITS_OWN.includes(part))) ||
+  ([...LONG, ...SHORT].some((part) => named.includes(part)) && named.length > 1) ||
+  (given.deployed && named.some((part) => [...ITS_OWN, ...SHORT].includes(part))) ||
   (!given.deployed && (given["on-host"] || given.ca)) ||
   (given.deployed && !given["on-host"] && named.some((part) => THERE.includes(part)));
 if (wrong) {
@@ -383,7 +387,10 @@ const redis = new Redis();
 /** A relay of this check's own, and how each part breaks it. */
 class Accepted extends Stack {
   #faults = {
-    cloudfront: () => this.dropConnections(),
+    cloudfront: async () => {
+      this.dropConnections();
+      await until("the app is cut off", 10, () => one.app.closed);
+    },
     relay: async () => {
       await this.stopServer();
       await this.serve();
@@ -461,11 +468,12 @@ try {
       both.map(async (person) => {
         // At a deployed relay the second machine goes the way everybody's does.
         if (person === one || !given.deployed) await person.plugIn();
+        if (wanted("limits") && person === two) person.network = shortSessions(person.network);
         await person.link();
         await person.start();
         await person.connects();
         await person.app.open();
-        await person.count(wanted("day") ? 2 : 0.2);
+        await person.count(wanted("day") ? 2 : wanted("limits") ? 0.05 : 0.2);
         if (!given.deployed) assert.equal(await person.proxied(), stack.proxied, "it went the other way");
       }),
     );
@@ -517,6 +525,7 @@ try {
     });
   }
 
+  if (wanted("limits")) await limits({ one, two, stack, redis, step });
   if (wanted("day")) {
     await step(`an app is left open for ${given.hours} hours`, async () => {
       two.app.close();
