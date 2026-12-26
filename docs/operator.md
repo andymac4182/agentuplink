@@ -1813,6 +1813,14 @@ cover it, because it reads no credential.
    Preserve signing keys, public trust and durable version fences.
 3. Start it again with the same configuration.
 
+**Drain HTTP/3 links before switching bundles.** On a link with 127
+paused 64 KiB uploads, an older sending relay can use the last of its
+8 MiB body allowance on the next upload. A simultaneous response can then
+fail with `BodyTooLarge`. If that sender ends an incomplete frame, the
+entire connection can close and interrupt unrelated calls. A fresh
+connection can serve later calls. It cannot confirm whether an interrupted
+write took effect. Check the result at the owner before retrying a write.
+
 **What carries over:** the Redis catalog (tenants, devices, credential
 records, grants, the active incarnation), the relay's configuration and
 `state/` files (section 3.3; keep them), and the device's profile, key and
