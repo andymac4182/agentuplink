@@ -440,7 +440,7 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
                 let mut target = connection.open(request("unresolved")).await?;
                 target.finish().await?;
                 let result = timeout(BOUND, target.recv_response()).await?;
-                (matches!(&result, Err(PeerTransportError::GoAway)), result.is_ok(), false, result.err().map(|error| error.to_string()))
+                (matches!(&result, Err(PeerTransportError::Capacity)), result.is_ok(), false, result.err().map(|error| error.to_string()))
             };
         release.notify_one();
         let sibling_result = sibling_body(&mut sibling).await;
@@ -633,7 +633,7 @@ async fn capacity_resolver_case(hold_finished_permit: bool) -> TestResult<Observ
         release_sibling.notify_one();
         let sibling_result = sibling_body(&mut sibling).await;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Observation {
-            target_rejected: matches!(&target_result, Err(PeerTransportError::GoAway)),
+            target_rejected: matches!(&target_result, Err(PeerTransportError::Capacity)),
             target_responded,
             target_protocol_error: false,
             target_error: target_result.err().map(|error| error.to_string()),
