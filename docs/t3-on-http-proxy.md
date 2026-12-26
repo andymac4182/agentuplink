@@ -151,8 +151,14 @@ T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public
 `http_proxy.rs` has what is new: what a service receives and answers, devices
 that move to the proxy and back, and 24 chats beside large uploads while the
 switch goes back and forth and the relay restarts. `cluster.rs` has a cluster
-with one older relay. The same variable turns it off for the two scripts that
-run T3 Code:
+where one relay's key is removed. That shows what this version does, and not what
+an older program reads. So on 26 December 2026 a real older relay ran beside this
+one: built from `4642aa7a`, a process of its own, on one Redis, with the real
+connection between relays and the tests' own membership. Requests, uploads and
+WebSockets passed while a machine and its sessions went from each relay to the
+other, and they failed once this version did not look for the key. That test
+needs an older build of the tests, so it is not one of the repository's. The same
+variable turns the proxy off for the two scripts that run T3 Code:
 
 ```sh
 node scripts/t3-connect/verify.mjs ../t3code --cloudfront

@@ -8,6 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::{Request, StatusCode, header};
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
 use tokio_tungstenite::tungstenite::Message;
 use tunnel_cluster::membership::{
     MEMBERSHIP_SCHEMA_VERSION, MembershipCheckpoint, MembershipIssuer, MembershipPolicy,
@@ -431,6 +432,79 @@ async fn a_relay_from_before_the_proxy_gets_byte_streams() {
         running.stop().await;
     }
     silent.abort();
+    host.stop();
+    pair.stop().await;
+    deployment.stop().await;
+}
+
+/// The other relay is heard to know the proxy just after a request was told
+/// that it does not.  The request keeps to the byte stream that it was told,
+/// upgrade and all, and only the next one goes through the proxy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_request_keeps_to_the_path_that_it_was_told_first() {
+    if by_byte_streams() {
+        return;
+    }
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    deployment.add("home", "").await;
+    let pair = Pair::start(&mut deployment).await;
+    let [asked, owner] = [0, 1];
+    // Said when it started, and again only after 20 seconds.
+    let (_, store) = deployment.shared().await;
+    let said = store.key(
+        "http-proxy-relay",
+        &[&format!("{}/{}", NODES[owner], boot(NODES[owner]))],
+    );
+    let mut forget = tunnel_public::store::Batch::default();
+    forget.delete(&said);
+    store.commit(forget).await.expect("Redis");
+    deployment.proxy = start_proxy(vec![pair.addresses[owner].port()]).await;
+    deployment.until_status("home", StatusCode::OK).await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let name = hostname(&linked);
+    let running = connector(&home, &linked);
+    running.ready().await;
+
+    let mut redis = deployment.plain_redis().await;
+    let mut commands = deployment.watch_redis(&said).await;
+    let key = said.clone();
+    let answers = tokio::spawn(async move {
+        let mut reads = 0;
+        while let Some(line) = commands.recv().await {
+            if line.contains("\"GET\"") {
+                reads += 1;
+                if reads == 1 {
+                    // The answer to this one is on its way already.
+                    let say = format!("SET {key} 1 EX 60\r\n");
+                    redis.write_all(say.as_bytes()).await.expect("said");
+                }
+            } else if line.contains("\"done\"") {
+                break;
+            }
+        }
+        reads
+    });
+    let stream = deployment.dial_at(pair.addresses[asked], &name).await;
+    let (mut socket, _) = tokio_tungstenite::client_async(format!("wss://{name}/ws"), stream)
+        .await
+        .expect("WebSocket");
+    let message = Message::text("hello");
+    socket.send(message.clone()).await.expect("send");
+    let back = tokio::time::timeout(Duration::from_secs(10), socket.next()).await;
+    let back = back.expect("in time").expect("open").expect("frame");
+    assert_eq!(back, message);
+    let mut redis = deployment.plain_redis().await;
+    let done = format!("ECHO \"done\"\r\nEXISTS {said} \"done\"\r\n");
+    redis.write_all(done.as_bytes()).await.expect("done");
+    let reads = tokio::time::timeout(Duration::from_secs(5), answers).await;
+    assert_eq!(reads.expect("in time").expect("a count"), 1, "asked twice");
+    assert!(is_proxied(&deployment, pair.addresses[asked], &name).await);
+
+    running.stop().await;
     host.stop();
     pair.stop().await;
     deployment.stop().await;
