@@ -512,14 +512,14 @@ const BUSY_INPUT: usize = 32 * 1024;
 /// A batch's buffer with more room than this is not kept.
 const KEPT_OUT: usize = 32 * 1024;
 /// Most room made for the rest of a value before that has come.
-const AHEAD: usize = 64 * 1024;
+pub(crate) const AHEAD: usize = 64 * 1024;
 /// The rest of an answer that is read without a stop in between.
 const STRAIGHT: usize = 4 * 1024;
 
 /// Room for `more` bytes.  A small buffer gets just that, as what is asked
 /// for is what the answer will need, and a large one grows by its double.
 #[inline]
-fn make_room(bytes: &mut Vec<u8>, more: usize) {
+pub(crate) fn make_room(bytes: &mut Vec<u8>, more: usize) {
     if bytes.capacity() - bytes.len() < more {
         if bytes.len() + more <= 2 * AHEAD {
             bytes.reserve_exact(more);
@@ -984,7 +984,7 @@ fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -
     mailbox.poll_recv(context)
 }
 
-fn broken(error: &std::io::Error) -> Kind {
+pub(crate) fn broken(error: &std::io::Error) -> Kind {
     match error.kind() {
         std::io::ErrorKind::UnexpectedEof => Kind::Closed,
         kind => Kind::Io(kind),

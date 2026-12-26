@@ -1,17 +1,32 @@
 # redis-transport
 
-One bounded RESP2 transport for Redis and Valkey. Callers share a connection in batches. Nothing in production uses it yet.
+One bounded RESP2 transport for Redis and Valkey: connections that many callers share in batches, and connections that one caller has alone. Nothing in production uses it yet.
 
 ```rust
+let (endpoint, login) = Endpoint::from_url("rediss://user:password@host/0", Some(tls))?;
+let factory = Arc::new(Factory::new(endpoint, login, my_check, ConnectConfig::default()));
+
+// Many callers, one connection.
+let (shared, identity) = factory.connect(deadline).await?.share(SharedConfig::default());
 let reply = shared.run(Request::new("GET").arg(key), deadline).await?;
 if let Value::Bulk(bytes) = reply.value() { /* read where it lies */ }
+
+// WATCH to EXEC, blocking reads, WAIT.
+let leases = Leases::new(factory, LeaseConfig::default());
+let mut mine = leases.lease(deadline).await?;
+let request = Request::new("MULTI").and("INCR").arg(key).and("EXEC");
+let reply = mine.run(request, deadline).await?;
 ```
 
+- **Checked first.** `my_check` implements `Verify`: it asks the new connection what it is and says yes or no. Only a connection that passed gets shared or leased, and it is the same connection. The caller brings the TLS configuration with its provider. A URL with anything that is not known is refused, and no error or `Debug` shows a host, a login or an argument.
 - **Sent or not.** One task owns the socket and every deadline. An error says `Sent::No`, `Sent::Unknown` or `Sent::Answered`, decided in the step that hands the bytes over. Nothing is sent twice, except a script's source once after Redis said that it does not know its name.
 - **Bounds.** Commands and bytes that wait, the bytes, lines, depth and values of an answer, and what is kept for the next command. An answer never takes more memory than it has bytes, twice while it grows.
 - **Distance.** Two batches may be on their way at once. When batches only travel, and do not wait for each other at Redis, the connection finds that out and lets more go, 32 at most.
 - **Silence.** The connection ends when Redis has owed an answer and completed none for two seconds. A slow Redis keeps it, a part of an answer does not. A connection that closes while idle is not used once more.
-- **No locks** in the crate, and none on the path of a command that finds room in the queue. A caller that has to wait in line uses tokio's semaphore, and a new connection its timer, which have one inside.
+- **Leased connections** go to the next caller only with every answer read and no transaction open. Any other one is closed and a new one takes its place. One that ended while idle is not handed out.
+- **No locks** in the crate, and none on the path of a shared command that finds room in the queue. Tokio has some inside: its timer, which each request on a leased connection sets and a shared connection sets about every two seconds, and its semaphore, for callers that find the queue full.
+
+It builds with Rust 1.95 and tokio 1.53.3. The tests against a real Redis run with `cargo test -p redis-transport -- --include-ignored`.
 
 ## Beside today's client
 
