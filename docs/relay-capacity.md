@@ -36,7 +36,12 @@ sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
   relay. 1,000 calls a second that take a second each need 1,000. One exit
   still gets no more than `max_pending_operations_per_owner`.
 * `listener_max_connections` is for connections that are being set up. It
-  sets how many exits can come back at once after a restart.
+  sets how many exits can come back at once after a restart. With 1,024, 2,515
+  connections were refused while 11,000 HTTP/3 exits joined on four cores that
+  they shared with the relay, and none with 4,096. But with 4,096 and 600 joins a
+  second for 20,000 exits, handshakes ran out of time and only 3,900 got in, so
+  keep 1,024. Strangers can fill these places too, so never set more than the
+  relay has MiB of memory. See [strangers](#strangers-beside-real-exits).
 * `http_wide_credit_mib` bounds the memory that the relay promises to HTTP
   bodies beyond 128 KiB each way. A stream that finds it used up runs with the
   ordinary window, so nothing fails; long links get slower.
@@ -146,6 +151,57 @@ at once.
 When 1,000 or 2,000 exits of one kind dropped at the same moment, the
 others kept their sessions.
 
+### What one join costs
+
+Processor time for one exit that joins, in milliseconds, on the machine above on December 26, 2026.
+Each kind joined alone, slowly enough that no attempt was wasted.
+
+| | Relay | Redis | The exit itself |
+| --- | ---: | ---: | ---: |
+| WebSocket, HTTP/2 | 2.1 | 0.2 to 0.6 | 2.3 to 6.9 |
+| T3 Connect | 2.7 | the same | the same |
+| HTTP/3 | 3 to 3.4 | the same | the same |
+
+About 41% of the relay's part of a WebSocket join is certificates, signatures,
+key exchange and hashing, and 19% is the network in the system. Over HTTP/3
+these are 29% and 16%, and QUIC itself takes 17%. Redis calls are 2% to 3% and
+the task that owns the sessions needs 0.08 ms. So 1,000 joins a second over HTTP/3 take
+about three cores of the relay. A fleet of 20,000 in the mix above takes about
+145 s of processor time with its exits, more than 30 s on four cores that
+they share with the relay.
+
+### Strangers beside real exits
+
+Exits joined at 150 a second while 4,096 connections said hello and nothing
+more, each again after ten seconds. All places were open to them
+(`listener_max_connections = 4096`).
+
+| Strangers | Where | Memory for each (KiB) | What the exits noticed |
+| --- | --- | ---: | --- |
+| 4,096 with other people's addresses | HTTP/3, before M6-C919 | 127 | 238 failed attempts among 2,000 exits |
+| The same | HTTP/3 | They get a quarter of the places | Nothing |
+| 4,096 from 1,000 addresses | WebSocket, HTTP/2 | about 32 | 1,055 failed attempts; 1,500 exits took 34 s to join, 10 at the rate they were started |
+| 4,096 from 1,000 addresses | Public addresses | about 30 | 1,000 machines took 22 s to join, 7 at the rate they were started |
+| 1,500 from one address | Public addresses | about 30 | Nothing: they joined in 8 s |
+
+So a flood from many real addresses still slows down who joins over TCP. Exits
+that are connected do not use these places.
+
+### Why a returning exit does a whole handshake
+
+TLS session tickets would let an exit that comes back skip the certificates.
+They stay off:
+
+* They save about a fifth to a quarter of the relay's part, by estimate. The
+  key exchange stays, and so does all that is not TLS.
+* After a crash they only help if their key outlives the relay. Whoever takes
+  that key and a ticket can pose as the exit that the ticket was given to. Today nobody can
+  without the exit's own private key.
+* Every connection of an exit has to prove its key. A ticket proves that it once did.
+
+An exit has two HTTP/3 connections. Carrying both sessions in one
+would save a whole handshake for each join. It needs a new protocol feature (M6-C918).
+
 ### Memory for an exit
 
 The relay's whole memory with 1,000 idle exits of one kind, for each exit:
@@ -181,7 +237,7 @@ connection of an exit has to prove its key.
 | MASQUE associations | A place among `listener_max_connections` (4,096 at most) for life: 2,040 exits | The listener, from connections that never finish | The place goes back when the CONNECT is accepted, and the connection keeps one of `max_devices` until it is closed. |
 | T3 Connect sockets | 4,096 connections for all public addresses: 2,040 machines, fewer with visitors | The same, on the public listener | A connector's socket leaves the count once its key is proved |
 | Machines behind one address | 256 connections for one address: 128 machines | One address from taking the listener | The same: clients still get 256 |
-| Sockets that prove their key | 32 for a relay, each for up to 10 s; 16 and 8 of them by network, always for 10 s | CPU and memory, from strangers | 32, or two for each rotation slot. A share comes back as soon as the key is proved, and after 10 s otherwise. |
+| Sockets that prove their key | 32 for a relay, each for up to 10 s; 16 and 8 of them by network, always for 10 s | CPU and memory, from strangers | 32, or two for each rotation slot. T3 connectors wait for their turn: `max_devices` / 64 at once, 32 at least, half of them for one known address and a quarter for all unknown ones. A proven key makes an address known. A share comes back as soon as the key is proved, and after 10 s otherwise. |
 | Rotations that prepare at once | 8 for a relay | The sockets kept for replacements | One for each 128 of `max_devices`, 8 to 256. 20,000 exits need 67 a second. |
 | Streams of public addresses | 512, 384 of them for clients | The relay's own routes | `[public] max_streams`; one for each of `max_devices` unless set. One client still gets 96. |
 | Ended sockets waiting for the relay's actor | 64. One more made the relay end **every** session: 1,000 HTTP/2 exits that dropped at once did. | Memory | A place in the queue for each socket and stream, taken before it is admitted. `max_devices` × (2 × `max_streams_per_device` + 4) + `max_pending_operations` places; past that a new one is refused, so nothing waits elsewhere. Only an ended one takes memory, 104 bytes: 8 MB when 20,000 exits with four sockets each end together, 275 MB if they also had 128 streams each. Other work goes after 64 of them. |

@@ -11,7 +11,6 @@ use uuid::Uuid;
 
 use crate::{
     adapter::Opened,
-    config::address_label,
     digest::base64url,
     edge::Edge,
     identity::{AccessError, Identity},
@@ -110,8 +109,8 @@ impl Tenant {
     /// The host, and the port if clients need one, of an address.
     #[must_use]
     pub fn public_host(&self, name: &str) -> String {
-        let label = address_label(name, &self.settings.label);
-        let origin = self.service.config.origin(&label);
+        let config = &self.service.config;
+        let origin = config.origin(&config.address_label(name, &self.settings.label));
         origin.trim_start_matches("https://").to_owned()
     }
 
