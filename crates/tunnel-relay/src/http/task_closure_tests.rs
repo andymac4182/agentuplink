@@ -962,6 +962,53 @@ async fn a_socket_that_has_gone_quiet_still_sends_answers_and_ends() {
     let _ = handle.shutdown().await;
 }
 
+/// A quiet socket's saving is lost without a sound when its task never leaves
+/// its busy half again, and a socket with work must not go to and fro.
+#[tokio::test]
+async fn a_socket_goes_quiet_after_its_work_and_not_during_it() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let times_quiet = || super::TIMES_QUIET.with(std::cell::Cell::get);
+    let stage = Stage::start("goes-quiet").await;
+    let (handle, key) = (stage.handle.clone(), stage.key.clone());
+    let (socket, mut exit, server) = data_socket().await;
+    let served = tokio::spawn(super::serve_data(
+        socket,
+        stage.data,
+        Arc::new(handle.clone()),
+    ));
+    let quiet = super::DATA_QUIET_AFTER * 2 + Duration::from_millis(200);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(times_quiet(), 1, "a new socket starts quiet");
+    for round in 1..=2_u8 {
+        // Work for longer than it takes to go quiet.
+        for _ in 0..15 {
+            let queued = handle
+                .queue_data_for_test(key.clone(), vec![vec![round; 100]])
+                .await;
+            assert!(queued <= 1);
+            let sent = timeout(BUDGET, exit.next()).await.expect("a frame in time");
+            assert!(sent.expect("open").expect("frame").is_binary());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(times_quiet(), usize::from(round), "quiet during its work");
+        tokio::time::sleep(quiet).await;
+        assert_eq!(times_quiet(), usize::from(round) + 1, "still busy");
+    }
+    // A Ping is answered without a busy half second after it.
+    exit.send(Message::Ping(vec![7].into()))
+        .await
+        .expect("ping");
+    let answer = timeout(BUDGET, exit.next()).await.expect("a pong in time");
+    assert!(answer.expect("open").expect("pong").is_pong());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(times_quiet(), 4, "a Ping keeps the socket busy");
+    served.abort();
+    server.abort();
+    let _ = handle.shutdown().await;
+}
+
 /// 20,000 exits hold 20,000 of each. What a read or a write needs belongs in
 /// the future that is made for it.
 #[tokio::test]
