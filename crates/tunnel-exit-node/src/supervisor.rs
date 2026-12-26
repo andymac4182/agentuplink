@@ -1412,6 +1412,18 @@ enum ReconnectDecision {
 }
 
 impl ReconnectDecision {
+    /// The retry of a device that its relay let go. The relay spreads those,
+    /// and calls wait two seconds for one of them (task row M7-C268).
+    fn at_once(self, random: u64) -> Self {
+        match self {
+            Self::Exit => Self::Exit,
+            Self::Retry { attempt, .. } => Self::Retry {
+                attempt,
+                delay: std::time::Duration::from_millis(random % millis(crate::LET_GO_SPREAD)),
+            },
+        }
+    }
+
     /// Never retry sooner than the relay asked (task row M6-C194): a
     /// `CONNECTION_LIMIT` refusal's `retry_after_ms` is a floor on the
     /// backoff delay.  The hint is already capped by the library.
@@ -2054,7 +2066,8 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 (error, ready, retry_after)
             }
         };
-        if ready.is_some() && error.message.contains(crate::RELAY_STOPPING_SCOPE) {
+        let let_go = ready.is_some() && error.message.contains(crate::RELAY_LET_GO_SCOPE);
+        if let_go || (ready.is_some() && error.message.contains(crate::RELAY_STOPPING_SCOPE)) {
             state.relay_stopped();
         }
         let decision = state.decide(
@@ -2065,6 +2078,11 @@ async fn run_supervised<S: StopSource, O: Observer>(
             jitter_random(),
         );
         let decision = decision.honouring(retry_after);
+        let decision = if let_go {
+            decision.at_once(jitter_random())
+        } else {
+            decision
+        };
         let ReconnectDecision::Retry { attempt, delay } = decision else {
             if policy.enabled && policy.max_attempts != 0 && state.failures > policy.max_attempts {
                 return Err(SupervisorError {
@@ -3849,6 +3867,14 @@ mod tests {
         };
         assert_eq!([true, true, true].map(&mut attempts), [1, 1, 1]);
         assert_eq!([false, false, true].map(&mut attempts), [2, 3, 1]);
+        // One that was let go comes back at once, if it comes back at all.
+        let delay = std::time::Duration::from_secs(1);
+        let let_go = ReconnectDecision::Retry { attempt: 1, delay }.at_once(u64::MAX);
+        assert!(matches!(
+            let_go,
+            ReconnectDecision::Retry { attempt: 1, delay } if delay < crate::LET_GO_SPREAD
+        ));
+        assert_eq!(ReconnectDecision::Exit.at_once(0), ReconnectDecision::Exit);
     }
 
     #[test]

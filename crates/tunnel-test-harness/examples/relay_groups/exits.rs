@@ -563,7 +563,7 @@ impl Exit {
             }
             let options = ConnectOptions::new(config);
             let session = options.cancellation.clone();
-            let (mut wait, mut busy) = (None, false);
+            let (mut wait, mut busy, mut let_go) = (None, false, false);
             self.tries.fetch_add(1, Relaxed);
             let opened = Instant::now();
             match timeout(Duration::from_secs(30), tunnel_exit_node::connect(options)).await {
@@ -574,10 +574,12 @@ impl Exit {
                         self.came(now);
                         self.ready.store(true, Relaxed);
                         let mut readiness = handle.readiness();
-                        tokio::select! {
-                            () = stop.cancelled() => {}
-                            _ = readiness.wait_for(|state| !state.is_ready()) => {}
-                        }
+                        let end = tokio::select! {
+                            () = stop.cancelled() => String::new(),
+                            end = readiness.wait_for(|state| !state.is_ready()) => {
+                                end.map_or(String::new(), |end| format!("{:?}", *end))
+                            }
+                        };
                         self.ready.store(false, Relaxed);
                         if stop.is_cancelled() {
                             let _ = timeout(Duration::from_secs(5), handle.stop()).await;
@@ -588,7 +590,10 @@ impl Exit {
                         self.went(now);
                         self.tries.store(0, Relaxed);
                         self.refused_for.store(0, Relaxed);
-                        if opened.elapsed() > Duration::from_secs(60) {
+                        // As `tunnel-exit-node connect` does.
+                        let_go = end.contains(tunnel_exit_node::RELAY_LET_GO_SCOPE);
+                        let stopped = end.contains(tunnel_exit_node::RELAY_STOPPING_SCOPE);
+                        if let_go || stopped || opened.elapsed() > Duration::from_secs(60) {
                             failures = 0;
                         }
                     } else {
@@ -621,7 +626,11 @@ impl Exit {
                     .expect("four bytes"),
             )) / f64::from(u32::MAX);
             let delay = most.mul_f64(0.5 + part / 2.0);
-            let delay = delay.max(wait.unwrap_or_default());
+            let delay = if let_go {
+                Duration::from_millis(200).mul_f64(part)
+            } else {
+                delay.max(wait.unwrap_or_default())
+            };
             tokio::select! {
                 () = stop.cancelled() => {}
                 () = sleep(delay) => {}

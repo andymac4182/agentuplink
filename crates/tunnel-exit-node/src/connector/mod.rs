@@ -231,11 +231,16 @@ async fn serve(
                 jittered(REJECTED_DELAY)
             }
             Ended::Disconnected(code, detail, busy) => {
-                if detail.contains(crate::RELAY_STOPPING_SCOPE) {
+                let let_go = served.is_some() && detail.contains(crate::RELAY_LET_GO_SCOPE);
+                if let_go || detail.contains(crate::RELAY_STOPPING_SCOPE) {
                     waits.relay_stopped();
                 }
                 let most = wait(BACKOFF_MAX, busy, had_one.map(|it| it.elapsed()));
-                let delay = waits.pause(served, most);
+                let mut delay = waits.pause(served, most);
+                if let_go {
+                    // The relay spreads those itself (M7-C268).
+                    delay = crate::LET_GO_SPREAD.mul_f64(f64::from(random_byte()) / 255.0);
+                }
                 shared.observer.note(&detail);
                 shared.observer.event(&Event::Disconnected {
                     code,

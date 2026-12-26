@@ -20,6 +20,9 @@ const STEP: Duration = Duration::from_millis(100);
 
 /// The reason in the last message to an exit whose relay stops.
 pub(super) const RELAY_STOPS: &str = "SHUTDOWN";
+/// The same to one that is let go before that. As the relay spreads these, an
+/// exit that knows the code comes back at once (M7-C268).
+const LETS_GO: &str = "LET_GO";
 
 pub(super) struct Leaving {
     began: tokio::time::Instant,
@@ -115,7 +118,7 @@ impl RelayActor {
     /// Whether `reason` lets what is queued for the exit out before its end.
     pub(super) fn lets_the_queue_out(&self, reason: &str) -> bool {
         self.stops_as_planned()
-            || (reason == RELAY_STOPS && self.is_leaving() && !self.has_met_a_fault())
+            || (reason == LETS_GO && self.is_leaving() && !self.has_met_a_fault())
     }
 
     pub(super) async fn let_exits_go(&mut self, now: tokio::time::Instant) {
@@ -139,7 +142,7 @@ impl RelayActor {
         // An exit that went by itself counts towards those that may go.
         busy.truncate(cut.saturating_sub(going.len()));
         for key in going.iter().chain(&busy) {
-            self.close_session(key, RELAY_STOPS).await;
+            self.close_session(key, LETS_GO).await;
         }
         if let Some(leaving) = self.leaving.as_mut() {
             leaving.idle += going.len();
@@ -264,7 +267,7 @@ mod tests {
                 panic!("the exit is told");
             };
             text.release();
-            assert!(String::from_utf8_lossy(text.as_bytes()).contains(RELAY_STOPS));
+            assert!(String::from_utf8_lossy(text.as_bytes()).contains(LETS_GO));
 
             let (response, mut refused) = oneshot::channel();
             let spki = identity.spki_fingerprint.clone();

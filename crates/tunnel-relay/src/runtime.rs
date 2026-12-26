@@ -524,6 +524,7 @@ pub(crate) fn terminal_close_reason(reason: &str) -> &'static str {
         "RECOVERY_START_FAILED",
         "RECOVERY_CANDIDATE_FAILED",
         "SHUTDOWN",
+        "LET_GO",
         "UNEXPECTED_OWNER_FENCED",
         "OWNER_FENCE_CONTEXT",
         "OWNER_FENCE_DUPLICATE",

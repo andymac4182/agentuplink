@@ -2404,6 +2404,8 @@ enum ActorEvent {
 
 /// The code of a relay's REJECTED for a whole session when it stops in order.
 const RELAY_STOPPING_CODE: &str = "SHUTDOWN";
+/// The code of one that lets this device go before it stops.
+const RELAY_LET_GO_CODE: &str = "LET_GO";
 
 struct M2Actor {
     config: RuntimeConfig,
@@ -2576,8 +2578,9 @@ struct M2Actor {
     recoveries_completed: u64,
     /// Sockets this session declared dead by the receive deadline.
     socket_receive_timeouts: u64,
-    /// The relay said that it ends this session because it is stopping.
-    relay_stopping: bool,
+    /// The relay said that it ends this session because it is stopping: the
+    /// scope of the error to come.
+    relay_stopping: Option<&'static str>,
     /// Late DATA_READY messages ignored because they named the rotation
     /// candidate this attempt had already closed
     /// (`is_closed_rotation_candidate_ready`; task row E1-63, item 5).
@@ -2864,7 +2867,7 @@ async fn run_m2_session(
         rotations_completed: 0,
         recoveries_completed: 0,
         socket_receive_timeouts: 0,
-        relay_stopping: false,
+        relay_stopping: None,
         late_candidate_readiness_ignored: 0,
         unneeded_resets: 0,
         fs_counters: crate::FsCounters::default(),
@@ -5025,8 +5028,7 @@ impl M2Actor {
     }
 
     fn control_lost_error(&self, detail: String) -> ClientError {
-        if self.relay_stopping {
-            let scope = crate::RELAY_STOPPING_SCOPE;
+        if let Some(scope) = self.relay_stopping {
             return ClientError::Transport { scope, detail };
         }
         let Some(recovery) = self.recovery.as_ref() else {
@@ -5098,10 +5100,16 @@ impl M2Actor {
             // it still has queued for this device may follow on the data
             // socket, so the session goes on until then.
             ControlMessage::Rejected(rejected) => {
-                self.relay_stopping |= rejected.operation_id == "session"
-                    && rejected.code == RELAY_STOPPING_CODE
+                if rejected.operation_id == "session"
                     && rejected.session_id == self.session.session_id
-                    && rejected.epoch == self.session.epoch;
+                    && rejected.epoch == self.session.epoch
+                {
+                    self.relay_stopping = match rejected.code.as_str() {
+                        RELAY_STOPPING_CODE => Some(crate::RELAY_STOPPING_SCOPE),
+                        RELAY_LET_GO_CODE => Some(crate::RELAY_LET_GO_SCOPE),
+                        _ => self.relay_stopping,
+                    };
+                }
                 Ok(())
             }
             ControlMessage::Welcome(_)
@@ -12444,7 +12452,7 @@ mod tests {
             rotations_completed: 0,
             recoveries_completed: 0,
             socket_receive_timeouts: 0,
-            relay_stopping: false,
+            relay_stopping: None,
             late_candidate_readiness_ignored: 0,
             unneeded_resets: 0,
             fs_counters: crate::FsCounters::default(),
@@ -18650,7 +18658,9 @@ mod tests {
     async fn a_relay_that_stops_in_order_is_told_from_a_lost_one() {
         for (code, epochs_on, scope) in [
             (RELAY_STOPPING_CODE, 0, crate::RELAY_STOPPING_SCOPE),
+            (RELAY_LET_GO_CODE, 0, crate::RELAY_LET_GO_SCOPE),
             (RELAY_STOPPING_CODE, 1, "control read"),
+            (RELAY_LET_GO_CODE, 1, "control read"),
             ("AUTHORITY_UNAVAILABLE", 0, "control read"),
         ] {
             let (mut actor, _, _carrier, _control) =

@@ -2181,6 +2181,13 @@ pub const DEVICE_SOCKET_SILENT_SCOPE: &str = "device socket receive deadline";
 /// that lasted.
 pub const RELAY_STOPPING_SCOPE: &str = "the relay is stopping; control read";
 
+/// The same for a relay that lets its devices go one by one before it stops
+/// (task row M7-C268).  It spreads them itself, so each may come back at once.
+pub const RELAY_LET_GO_SCOPE: &str = "the relay let this device go; control read";
+
+/// The longest wait of a device that its relay let go, at random from nothing.
+pub(crate) const LET_GO_SPREAD: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// `Transport` scope of a `STREAM_FORGET` whose terminal proof was still
 /// waiting for the relay's final data-channel ACK when its bounded
 /// revalidation window ended (task row M6-C105). Everything but that ACK
