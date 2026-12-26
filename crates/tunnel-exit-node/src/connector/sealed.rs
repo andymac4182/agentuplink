@@ -7,22 +7,28 @@
 
 use std::{
     path::Path,
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, ready},
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
+use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Full};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{OnceCell, watch},
     task::JoinSet,
     time::timeout,
 };
 use tokio_util::task::AbortOnDropHandle;
-use tunnel_connector::{Door, LoopbackOrigin, TunnelIo, write_channel};
+use tunnel_connector::{BoxError, Door, LoopbackOrigin, TunnelIo, WriteBody, write_channel};
 use tunnel_http_bridge::ChannelBody;
 use tunnel_sealed::{Machine, PATH, Store};
 
@@ -216,11 +222,65 @@ pub(super) fn open_stream(
 ) -> Response<HttpBody> {
     let (writer, body) = write_channel();
     let io = TunnelIo::new(request.into_body(), writer);
-    tokio::spawn(async move { serve(&shared, io).await });
-    Response::new(body.boxed())
+    let broken = Arc::new(AtomicBool::new(false));
+    let answer = Answer {
+        body,
+        broken: Arc::clone(&broken),
+    };
+    tokio::spawn(async move { serve(&shared, io, &broken).await });
+    Response::new(answer.boxed())
 }
 
-async fn serve(shared: &Shared, mut io: TunnelIo) {
+/// What a stream answers.  It ends in an error when the service broke off, for
+/// the relay would else take a part of an answer for the whole.
+struct Answer {
+    body: WriteBody,
+    broken: Arc<AtomicBool>,
+}
+
+impl Body for Answer {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        match ready!(Pin::new(&mut self.body).poll_frame(cx)) {
+            None if self.broken.swap(false, Ordering::AcqRel) => {
+                Poll::Ready(Some(Err("the service broke off".into())))
+            }
+            frame => Poll::Ready(frame),
+        }
+    }
+}
+
+/// What the relay can read, to a service and back, as without sealing: each way
+/// ends alone.
+async fn carry(io: TunnelIo, service: TcpStream, broken: &AtomicBool) {
+    let (mut from_relay, mut to_relay) = tokio::io::split(io);
+    let (mut from_service, mut to_service) = service.into_split();
+    let up = async {
+        if tokio::io::copy(&mut from_relay, &mut to_service)
+            .await
+            .is_ok()
+        {
+            let _ = to_service.shutdown().await;
+        }
+    };
+    let down = async {
+        if tokio::io::copy(&mut from_service, &mut to_relay)
+            .await
+            .is_err()
+        {
+            broken.store(true, Ordering::Release);
+        }
+        let _ = to_relay.shutdown().await;
+    };
+    tokio::join!(up, down);
+}
+
+async fn serve(shared: &Shared, mut io: TunnelIo, broken: &AtomicBool) {
     let Some(sealed) = &shared.sealed else {
         return;
     };
@@ -238,7 +298,7 @@ async fn serve(shared: &Shared, mut io: TunnelIo) {
             if let Some(mut service) = dial(shared, origin).await
                 && service.write_all(&first).await.is_ok()
             {
-                let _ = tokio::io::copy_bidirectional(&mut io, &mut service).await;
+                carry(io, service, broken).await;
             }
         }
         Kind::WebSocket | Kind::Tls => {
@@ -284,6 +344,35 @@ async fn refuse(mut io: impl AsyncRead + AsyncWrite + Unpin) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_answer_that_breaks_off_does_not_look_complete() {
+        for whole in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+            let address = listener.local_addr().expect("its address");
+            let near = TcpStream::connect(address).await.expect("a connection");
+            let (mut service, _) = listener.accept().await.expect("the other end");
+            let (_request, asked) = ChannelBody::channel(1, None, None);
+            let (writer, body) = write_channel();
+            let broken = Arc::new(AtomicBool::new(false));
+            let mut answer = Answer {
+                body,
+                broken: Arc::clone(&broken),
+            };
+            let io = TunnelIo::new(asked, writer);
+            tokio::spawn(async move { carry(io, near, &broken).await });
+            service.write_all(b"half").await.expect("sent");
+            let part = answer.frame().await.expect("a part").expect("no error");
+            assert_eq!(part.into_data().expect("data"), "half");
+            if !whole {
+                service.set_zero_linger().expect("a reset");
+            }
+            drop(service);
+            let end = answer.frame().await;
+            assert_eq!(end.is_none(), whole, "{end:?}");
+            assert!(answer.frame().await.is_none());
+        }
+    }
 
     #[test]
     fn the_first_bytes_tell_what_a_stream_is() {

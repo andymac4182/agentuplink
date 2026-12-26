@@ -47,6 +47,7 @@ webpki-root-certs = "1.0.12"
 zeroize = "1.9.2"
 
 [dev-dependencies]
+h2 = "0.4.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "test-util"] }
 
 [features]
