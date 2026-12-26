@@ -1,0 +1,91 @@
+# Plan: let the relay use redis-transport
+
+Status: proposed, not built. Off by default, one kind of lane at a time.
+
+The relay talks to Redis over seven connections, called lanes: four that
+authorize, two for maintenance (renewals of owners, checks of devices) and one
+for the rest. [`redis-transport`](../crates/redis-transport/README.md) would
+carry what goes over a lane. Everything above stays: the scripts, the keys, who
+may bind to a restarted Redis, and what the relay does when an answer is lost.
+
+## What to expect
+
+**Estimates, to be replaced by the 20,000-exit test.** Per command the whole
+client process took 14 to 54 us less processor time in our own measurement of
+scripts, the more the fewer callers there are. With 20,000 exits and 870 calls
+a second the relay sent 5,500 scripts a second and used 1.5 cores, so this is
+0.1 to 0.3 cores. The change number (M6-C900) took most of the idle reads away,
+so an idle relay gains little. A lone command takes about 40 us less beside
+Redis. 2 ms away, 32 callers wait 2.5 ms instead of 4.9. Disk saves and Redis's
+own work stay the same, and those limit joins.
+
+## The one place that changes
+
+Callers of a lane hold a `BatchedConnection` (`tunnel-catalog`,
+`redis/batch.rs`). It gets a second kind inside. The lane's actor, its
+reconnects, `RunBinding`, the witness and all callers keep their code.
+
+| Today | With redis-transport |
+| --- | --- |
+| redis-rs connects, then PING and INFO | `Factory` connects with the same URL, TLS files and time limits, and its `Verify` does the same PING and INFO. The connection that passed is the one that is used |
+| The script that decides on a new Redis run goes first | The same, before any caller has the connection. `rebind` takes any connection, not only redis-rs's |
+| `has_sent()` decides "did not run" or "may have run" | `Error::sent()`: only `Sent::No` is definite. No answer at all counts as "may have run" |
+| `is_lost()` | `Shared::is_lost()`, the same rule: 2 s of silence, less 50 ms |
+| The caller's own timer ends its wait | The connection's task does, at the same deadline. The caller's timer stays 50 ms behind it, and if it fires the answer counts as "may have run" |
+| `NOSCRIPT` sends the source once | The same, in the lane as now |
+| Answers are `redis::Value` | Translated into it, so every decoder stays. Reading them where they lie comes later, for the two busiest scripts, if it shows in the numbers |
+
+Errors keep their classes: a server's error its code, a lost connection
+`BrokenPipe`, a late one `TimedOut`, an unreadable answer `Parse`. The stage
+and the DNS class that operators see at a failed start have to come out the
+same, and get a test for each.
+
+## The setting
+
+`redis_transport = "off"` in the relay's file, with `"maintenance"` and
+`"authorization"` (both kinds) after it. It is read at the start. Going back is
+the setting and a restart: Redis holds the same data either way, and relays of a
+group can differ. The lane for the rest stays on redis-rs: it has a `MULTI`,
+which a shared connection of ours refuses, and it is not busy.
+
+## Order
+
+1. **The adapter, used by nothing.** The lane's own tests run with both kinds:
+   lost answers, stalls, severed connections, `NOSCRIPT`, a slow reconnect,
+   run changes. Also `redis_authority_lost_reply`, `redis_lane_reconnect`,
+   `redis_connection_stage` and the restart tests on a real Redis.
+2. **Maintenance lanes.** First, because a lost answer to a renewal already has
+   a meaning of its own, and a fault here shows at once as ended sessions and
+   lets nobody in. The device checks share these lanes and come along.
+3. **Authorization lanes.** These decide who gets in, so they come after the
+   maintenance lanes have passed the judge, with a test that mixes thousands of
+   callers and checks that each has the answer to its own question.
+4. **On by default** is the owner's decision, with the numbers.
+
+## The judge
+
+`scripts/relay-fleet.py` on one machine and one revision, off and on in turn,
+three times each. 1,000 exits first, then 20,000: idle, joins, 1,000 calls a
+second spread and on a few exits, and
+`--faults redis-restart,redis-cut,redis-pause:2,redis-pause:4,redis-full:3`.
+
+It passes if, on against off:
+
+- no fault ends more sessions, and none of them takes longer to be back, beyond
+  what the three runs of "off" differ among themselves;
+- no more renewals end as "may have run";
+- the slowest calls and p99 are not higher;
+- the relay's processor time is lower.
+
+If only the last fails, the switch isn't worth its risk, and the crate stays for
+the programs that need it. The same adapter can carry `redis-twin`, so the two
+can be judged in the same runs.
+
+## Who does what
+
+`redis/lane.rs`, `redis/batch.rs` and the connecting part of `redis.rs` change
+here. What a session does without an answer (T3C-60, M6-C905, M6-C906) is in
+`tunnel-relay`'s actor and is not touched. Both meet in one thing: **which
+error means "no answer"**. The categories have to be the same with both kinds,
+`LOADING` included, and the table in [redis-gap.md](redis-gap.md) becomes a test
+that runs with each. The judge runs on top of that work, not beside it.
