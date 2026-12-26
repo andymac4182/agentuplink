@@ -520,7 +520,7 @@ mod tests {
             };
             let read = parse_candidates(&invalid, &principal, any, started, "test");
             match (row, col, field) {
-                (1, 2, _) => {
+                (1, 2, _) | (0, 0, 8) => {
                     let read = read.unwrap();
                     assert_eq!(read.unreadable, BTreeSet::from([id]));
                     assert!(read.authorized.unwrap().is_empty());
