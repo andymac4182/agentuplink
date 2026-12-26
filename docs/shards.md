@@ -182,6 +182,22 @@ Behind a load balancer that spreads sockets at random, machines that connect ove
 also need `peer_links = 96` under `[cluster]` ([why](cluster.md)). Machines over HTTP/3, or
 behind a balancer that keeps a machine on one relay, do not.
 
+**To update the relays one after the other**, set `leave_seconds = 20` under `[cluster]`
+before ([what it does](cluster.md)). A relay that stops then lets its machines go one by
+one, and a machine is back at another relay within a third of a second. In three such
+updates of a small shard on one computer, none of 26,203 calls failed. Without the setting
+67 of 8,426 did. Uploads that go on when the time is over are still cut, and so is every
+WebSocket. Wait until `/readyz` of the updated relay answers 200 and the balancer sends to
+it again before you stop the next one.
+
+The relay that is updated last is empty afterwards. If the balancer spreads at random, the
+one before it takes up to three quarters of all machines on the way. In a shard of 40,000
+that is 30,000, more than `max_devices` lets it hold. The machines it refuses try again,
+and find the emptier relay only by chance. In a small shard filled like that, 100 of 3,927
+calls failed in one update, and one machine was still away at its end. So update a shard of
+more than 26,000 machines behind a balancer that picks the relay with the fewest
+connections. AWS's Network Load Balancer spreads at random.
+
 **When the shard is full and a relay crashes**, the lost third comes back while the other
 relays carry their own. One surviving relay's share of that, 13,328 idle machines and
 6,672 that lost theirs, was run on one 4-core computer with everything on it, over HTTP/3:
