@@ -1185,6 +1185,26 @@ fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
     )
 }
 
+/// Take a peer's route out of use after `error`, and name the peer once.
+async fn lose_route(
+    readiness: &PeerReadiness,
+    target: &PeerRouteTarget,
+    error: &(dyn Error + Sync),
+) {
+    if readiness.mark_route_unreachable(target).await {
+        log_lost_route(target, error);
+    }
+}
+
+fn log_lost_route(target: &PeerRouteTarget, error: &(dyn Error + Sync)) {
+    tracing::warn!(
+        node_id = %target.node_id(),
+        peer_endpoint = %target.peer_endpoint(),
+        %error,
+        "the link to a relay peer does not work"
+    );
+}
+
 /// Whether a request failed for want of room on this side, `connected` or not.
 /// A relay that refuses unreachable peers their requests (M7-C225) would else
 /// refuse a busy one until the next probe.  A deadline that ends on an open
@@ -1594,9 +1614,10 @@ impl PeerRuntime {
                     // Record which approved key proved the route, so a later
                     // record that only changes *other* keys of this peer
                     // keeps the proof instead of dropping readiness (M8-C30).
-                    let was_absent = readiness
+                    let state = readiness
                         .route_readiness(target.node_id())
-                        .is_some_and(|route| route.state == PeerProbeState::Absent);
+                        .map(|route| route.state);
+                    let was_absent = state == Some(PeerProbeState::Absent);
                     let published = readiness
                         .record_probe_proven_at(revision, &target, &observed_spki)
                         .await
@@ -1605,6 +1626,12 @@ impl PeerRuntime {
                         tracing::info!(
                             node_id = %target.node_id(),
                             "excused peer answered its probe again; its route is proven and routable"
+                        );
+                    } else if state == Some(PeerProbeState::Unreachable) && published {
+                        tracing::info!(
+                            node_id = %target.node_id(),
+                            peer_endpoint = %target.peer_endpoint(),
+                            "the link to a relay peer works again"
                         );
                     }
                     if published {
@@ -1629,9 +1656,15 @@ impl PeerRuntime {
                     } else {
                         PeerProbeState::Unreachable
                     };
-                    let was_absent = readiness
+                    let state = readiness
                         .route_readiness(target.node_id())
-                        .is_some_and(|route| route.state == PeerProbeState::Absent);
+                        .map(|route| route.state);
+                    let was_absent = state == Some(PeerProbeState::Absent);
+                    if state == Some(PeerProbeState::Reachable)
+                        && probe_state == PeerProbeState::Unreachable
+                    {
+                        log_lost_route(&target, &error);
+                    }
                     // Keep the publication fence: an older refresh must not
                     // overwrite a newer route revision.  Its transport
                     // outcome still belongs to this caller, though.  Dropping
@@ -2106,7 +2139,7 @@ impl PeerRuntime {
                     && !matches!(error, PeerTransportError::PinsUnavailable)
                     && !(readiness.tolerates_unreachable() && says_nothing_of_peer(&error, false))
                 {
-                    readiness.mark_route_unreachable(&readiness_target).await;
+                    lose_route(readiness, &readiness_target, &error).await;
                 }
                 return Err(error.into());
             }
@@ -2121,10 +2154,11 @@ impl PeerRuntime {
         // endpoint and trust deadline.
         if !identity.role().is_peer() || identity.role_id() != binding.node_id() {
             let _ = connection.shutdown().await;
+            let error = PeerRuntimeError::PeerIdentityMismatch;
             if let Some(readiness) = &self.readiness {
-                readiness.mark_route_unreachable(&readiness_target).await;
+                lose_route(readiness, &readiness_target, &error).await;
             }
-            return Err(PeerRuntimeError::PeerIdentityMismatch);
+            return Err(error);
         }
         let observed_spki = identity.spki_sha256().to_hex();
         let fresh_binding = match self
@@ -2151,10 +2185,11 @@ impl PeerRuntime {
             || fresh_binding.valid_until() <= Utc::now()
         {
             let _ = connection.shutdown().await;
+            let error = PeerRuntimeError::PeerIdentityMismatch;
             if let Some(readiness) = &self.readiness {
-                readiness.mark_route_unreachable(&readiness_target).await;
+                lose_route(readiness, &readiness_target, &error).await;
             }
-            return Err(PeerRuntimeError::PeerIdentityMismatch);
+            return Err(error);
         }
         // Keep the process-local membership admission attached to this
         // request.  The binding check above proves the current certificate;
@@ -2217,7 +2252,7 @@ impl PeerRuntime {
                 if let Some(readiness) = &self.readiness
                     && !(full && readiness.tolerates_unreachable())
                 {
-                    readiness.mark_route_unreachable(&readiness_target).await;
+                    lose_route(readiness, &readiness_target, &error).await;
                 }
                 return Err(error);
             }
@@ -2463,7 +2498,7 @@ impl RouteUnreachableHook {
                 )
             )
         {
-            readiness.mark_route_unreachable(target).await;
+            lose_route(readiness, target, error).await;
         }
     }
 

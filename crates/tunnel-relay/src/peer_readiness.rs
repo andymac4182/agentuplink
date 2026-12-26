@@ -1534,19 +1534,25 @@ impl PeerReadiness {
     /// the caller's cancellation or to a full owner queue, and every reader
     /// sees the route unreachable from that step on.  What is awaited is
     /// only the owner writing it into the published table.
-    pub async fn mark_route_unreachable(&self, target: &PeerRouteTarget) {
-        let marked = self
+    ///
+    /// Answers whether the route was reachable until now, so that one caller
+    /// says so and not each request that failed.
+    pub async fn mark_route_unreachable(&self, target: &PeerRouteTarget) -> bool {
+        let was_reachable = self
             .shared
             .table
             .borrow()
             .routes
             .get(&target.key())
             .filter(|required| required.target.matches_route_observation(target))
-            .map(|required| required.marks.fetch_add(1, SeqCst))
-            .is_some();
-        if marked {
+            .map(|required| {
+                required.marks.fetch_add(1, SeqCst) == required.marks_folded
+                    && required.state == PeerProbeState::Reachable
+            });
+        if was_reachable.is_some() {
             let _ = self.fold().await;
         }
+        was_reachable.unwrap_or(false)
     }
 
     /// Whether the route this verified binding names is excused as absent
