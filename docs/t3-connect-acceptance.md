@@ -28,8 +28,8 @@ None of them is a line of this list. Nobody has signed in there yet.
 
 | | Line | What proves it | AWS | Copy | Check |
 | --- | --- | --- | --- | --- | --- |
-| 1 | An invitation adds a passkey, once | The second use of a link is refused | open | yes | yes |
-| 2 | The passkey signs a person in again | A new sign-in without an invitation | open | yes | yes |
+| 1 | An invitation adds a passkey, once | The second use of a link is refused | yes | yes | yes |
+| 2 | The passkey signs a person in again | A new sign-in without an invitation | yes | yes | yes |
 | 3 | A real passkey does both | A phone or laptop, in its browser, with its own prompt | open | — | — |
 | 4 | The desktop and phone apps sign in | Each app, built from the fork, comes back from its browser signed in | open | — | — |
 
@@ -37,9 +37,9 @@ None of them is a line of this list. Nobody has signed in there yet.
 
 | | Line | What proves it | AWS | Copy | Check |
 | --- | --- | --- | --- | --- | --- |
-| 5 | `t3 connect link` links a machine and it comes online | T3 Code lists it, and its client calls it over its WebSocket | open | yes | yes |
+| 5 | `t3 connect link` links a machine and it comes online | T3 Code lists it, and its client calls it over its WebSocket | yes | yes | yes |
 | 6 | The same on a Mac, with the released files | The connector of the release, as macOS lets it run | open | — | — |
-| 7 | A pairing code adds an app without an account, once | The second use is refused | open | yes | yes |
+| 7 | A pairing code adds an app without an account, once | The second use is refused | yes | yes | yes |
 | 8 | Web, desktop and phone open the machine and work on it | A turn with an agent, a terminal and a diff, in each | open | — | — |
 
 After a new machine's first `t3 serve`, up to 30 seconds pass before it is
@@ -50,10 +50,10 @@ once. It does not wait when it starts again on the same port.
 
 | | Line | What proves it | AWS | Copy | Check |
 | --- | --- | --- | --- | --- | --- |
-| 9 | Each sees only their own machine | Both lists | open | yes | yes |
-| 10 | Neither gets to the other's | Status, connect and unlink with the other's machine id are refused, and its address says `authenticated: false` | open | yes | yes |
-| 11 | A person who is removed loses everything at once | What they had open closes within 10 seconds. Signing in, listing and connecting are refused | open | yes | yes |
-| 12 | Nobody else loses anything by it | The other person's app works again at once | open | yes | yes |
+| 9 | Each sees only their own machine | Both lists | yes | yes | yes |
+| 10 | Neither gets to the other's | Status, connect and unlink with the other's machine id are refused, and its address says `authenticated: false` | yes | yes | yes |
+| 11 | A person who is removed loses everything at once | What they had open closes within 10 seconds. Signing in, listing and connecting are refused | yes | yes | yes |
+| 12 | Nobody else loses anything by it | The other person's app works again at once | yes | yes | yes |
 
 For line 12: the relay cannot tell whose an open connection is, so a removal ends
 every open connection of the tenant. The apps open theirs again by themselves,
@@ -63,8 +63,8 @@ which took under two seconds.
 
 | | Line | What proves it | AWS | Copy | Check |
 | --- | --- | --- | --- | --- | --- |
-| 13 | A long conversation opens and is read to its beginning | 200 messages, 12 MB: its end shows within a second, all of it within five | open | yes | yes |
-| 14 | A file of 50 MiB, the largest T3 Code takes here, is uploaded | The host takes it. One of 60 MiB is refused with a reason | open | yes | yes |
+| 13 | A long conversation opens and is read to its beginning | 200 messages, 12 MB: its end shows within a second, all of it within five | yes | yes | yes |
+| 14 | A file of 50 MiB, the largest T3 Code takes here, is uploaded | The host takes it. One of 60 MiB is refused with a reason | no | yes | yes |
 | 15 | An app stays usable when it is left open for a day | Past the hour a sign-in token lasts, and the 24 hours a stream may | open | — | — |
 
 ## When things break
@@ -75,15 +75,15 @@ long that took after the fault was over, in the check.
 
 | | Line | Took | AWS | Copy | Check |
 | --- | --- | --- | --- | --- | --- |
-| 16 | The relay restarts | 2 s | open | yes | yes |
-| 17 | CloudFront closes every connection | 2 s | open | yes | yes |
-| 18 | The exit node on a machine is killed | 2 s | open | yes | yes |
-| 19 | T3 Code's host is killed and started again; it keeps its address | — | open | yes | yes |
-| 20 | A machine has no network for 20 s, and for 100 s | 2 s | open | yes | yes |
-| 21 | A machine sleeps for 60 s | 3 s | open | open | yes |
+| 16 | The relay restarts | 2 s | yes | yes | yes |
+| 17 | CloudFront closes every connection | 2 s | yes | yes | yes |
+| 18 | The exit node on a machine is killed | 2 s | yes | yes | yes |
+| 19 | T3 Code's host is killed and started again; it keeps its address | — | yes | yes | yes |
+| 20 | A machine has no network for 20 s, and for 100 s | 2 s | yes | yes | yes |
+| 21 | A machine sleeps for 60 s | 3 s | yes | open | yes |
 | 22 | A phone changes from Wi-Fi to mobile data, and a laptop's lid is closed | — | open | — | — |
-| 23 | Redis restarts and keeps its data | 2 to 12 s | open | yes | yes |
-| 24 | The server restarts: Redis and the relay | 2 to 29 s | open | yes | yes |
+| 23 | Redis restarts and keeps its data | 2 to 12 s | yes | yes | yes |
+| 24 | The server restarts: Redis and the relay | 2 to 29 s | yes | yes | yes |
 | 25 | An unattended package upgrade on the server | — | open | — | — |
 
 - **Line 23** needs `redis_restart_continuity_seconds` in `relay.toml`. `prepare.py`
@@ -96,6 +96,47 @@ long that took after the fault was over, in the check.
   already. By hand it takes [these settings](operator.md#an-existing-server).
   Without them an operator runs
   `rebind-redis-run --redis-restarted-in-place`.
+
+## The run on AWS
+
+On 26 December 2026 the check ran against the AWS demo, on
+`v0.1.0-main.51872468459.634a94ffe06f`, in the tenant `check`, with every part.
+Both people and their machines were on one Mac in Australia, with the release's
+connector for macOS and T3 Code `459857a9`; the relay is in us-east-1. 14 of its
+15 steps passed, which are 17 of the 18 lines.
+
+- **Line 14 failed.** The upload of 50 MiB was not done within the 120 seconds
+  the check gives it. With 900 seconds, and nothing else changed, it passed: the
+  step took 167 seconds, and the larger file was refused with its reason. So it
+  is slow over that distance and not stuck. Nobody has measured where the time
+  goes.
+- **Line 13 passed, but not in the time the line names.** The end of the
+  conversation showed after 4 and 7 seconds, all of it after 30 and 34.
+- **How long each took to work again**, after the fault was over, and counted
+  from when the app was cut off:
+
+  | Line | | After the fault | After the cut |
+  | --- | --- | --- | --- |
+  | 16 | The relay restarts | 10 s | 17 s |
+  | 17 | CloudFront closes every connection | 11 s | 17 s |
+  | 18 | The exit node is killed | 11 s | 11 s |
+  | 20 | No network for 20 s | 11 s | 11 s |
+  | 20 | No network for 100 s | 14 s | 84 s |
+  | 21 | Asleep for 60 s | 15 s | 45 s |
+  | 23 | Redis restarts | 9 s | 14 s |
+  | 24 | Redis and the relay restart | 10 s | 19 s |
+
+  The terminal went on in each. These are five times the check's own on one
+  machine; most of it is the app noticing and connecting again from far away.
+- **What others saw.** A probe asked the demo's relay and another tenant every
+  two seconds through the 14 minutes. Each missed answers once, for at most 9
+  seconds, at line 24. The three shorter breaks fell between two questions.
+  Afterwards the other tenant answered its
+  [six questions](../deploy/aws/t3-connect-check.sh) and the demo its own check.
+- **The tenant is gone.** `end` deleted it both times; `list` shows the other
+  tenant alone, with its file and the relay's keys unchanged.
+
+Lines 3, 4, 6, 8, 15, 22 and 25 are open there, as is line 14.
 
 ## Only the deployed relay or a real device can show
 
@@ -213,4 +254,4 @@ tenants that are left.
 This was tried on the copy, beside another tenant with a person and a linked
 machine. Every part passed, with the published files of
 `v0.1.0-main.51872468459.634a94ffe06f`, and the other tenant was afterwards as it
-had been. It has not run on AWS.
+had been.
