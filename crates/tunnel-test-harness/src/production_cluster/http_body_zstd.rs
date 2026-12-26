@@ -75,8 +75,10 @@ const UPLOAD: usize = 200_000;
 /// Fits the opening flight of a reserved POST.
 const FIXED_POST: usize = 60_000;
 const REPLY: usize = 300_000;
-/// Compresses to more than every buffer between the exit and the consumer.
-const LONG_REPLY: usize = 6 * 1024 * 1024;
+/// More than every buffer up to a consumer that does not read. The last ones
+/// hold original bytes: on Linux, two sockets that may grow to 4 and 6 MiB.
+/// The proxy takes no larger reply by default.
+const LONG_REPLY: usize = 16 * 1024 * 1024;
 
 fn failed(what: impl Into<String>) -> HarnessError {
     HarnessError::Process(format!("http body compression: {}", what.into()))
