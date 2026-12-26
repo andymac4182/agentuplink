@@ -499,6 +499,19 @@ allowed_ports = [{ports}]
         ]
     }
 
+    /// CPU seconds so far of each relay.
+    pub fn relays_cpu(&self) -> Vec<f64> {
+        self.relays
+            .iter()
+            .map(|relay| {
+                relay
+                    .process
+                    .as_ref()
+                    .map_or(0.0, |process| cpu_seconds(process.id()))
+            })
+            .collect()
+    }
+
     pub fn stop(&mut self) {
         for index in 0..self.relays.len() {
             let _ = self.signal_relay(index, "KILL");

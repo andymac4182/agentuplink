@@ -531,6 +531,7 @@ pub async fn run() -> Outcome {
     sleep(Duration::from_secs(3)).await;
     let steady = now();
     let before: Vec<_> = groups.iter().map(Group::cpu).collect();
+    let relays_before = groups[0].relays_cpu();
     let carried_before = carried();
     let half = Duration::from_secs(options.seconds / 2);
     sleep(half).await;
@@ -545,6 +546,12 @@ pub async fn run() -> Outcome {
         })
         .collect();
     let stopped = now();
+    let relays_used: Vec<f64> = groups[0]
+        .relays_cpu()
+        .iter()
+        .zip(relays_before)
+        .map(|(now, then)| ((now - then) * 100.0).round() / 100.0)
+        .collect();
     let cores: Vec<Vec<f64>> = groups
         .iter()
         .zip(before)
@@ -661,7 +668,16 @@ pub async fn run() -> Outcome {
     while let Ok(sample) = receiver.try_recv() {
         samples.push(sample);
     }
+    // Whom the callers of the first group asked meanwhile. With all exits on
+    // one relay (`--shares 1,0`), what the others were asked was forwarded.
+    let mut asked = vec![0_u64; options.relays];
+    for sample in &samples {
+        if sample.group == 0 && (steady..stopped).contains(&sample.offered_at) {
+            asked[sample.relay] += 1;
+        }
+    }
     let result = json!({
+        "before_by_relay": {"asked": asked, "cpu_seconds": relays_used},
         "before": summary(&samples, steady, stopped, None),
         "after": summary(&samples, stopped, ended, None),
         "after_in_the_first_group": summary(&samples, stopped, ended, Some(0)),
