@@ -14,6 +14,7 @@ use std::{
     error::Error,
     ffi::{OsStr, OsString},
     fs,
+    io::Write as _,
     path::Path,
     sync::Arc,
 };
@@ -252,7 +253,7 @@ pub async fn start_with_store(
 }
 
 /// What `tunnel-relay public` does.
-pub const USAGE: &str = "public init|list --config PATH | public check|add|update --config PATH --tenant PATH | public suspend|resume|remove|addresses|people --config PATH --label NAME | public remove-address --config PATH --label NAME --name ADDRESS | public invite --config PATH --label NAME --person NAME [--email ADDRESS] | public remove-person --config PATH --label NAME --person NAME | public remove-passkey --config PATH --label NAME --person NAME --passkey ID | public device-tokens --config PATH --label NAME (--device NAME | --devices PATH) | public devices --config PATH --label NAME | public remove-device --config PATH --label NAME --device NAME";
+pub const USAGE: &str = "public init|list --config PATH | public check|add|update --config PATH --tenant PATH | public suspend|resume|take-back|remove|addresses|people --config PATH --label NAME | public export --config PATH --label NAME --out PATH | public import --config PATH --in PATH | public remove-address --config PATH --label NAME --name ADDRESS | public invite --config PATH --label NAME --person NAME [--email ADDRESS] | public remove-person --config PATH --label NAME --person NAME | public remove-passkey --config PATH --label NAME --person NAME --passkey ID | public device-tokens --config PATH --label NAME (--device NAME | --devices PATH) | public devices --config PATH --label NAME | public remove-device --config PATH --label NAME --device NAME";
 
 /// What follows a command, each flag at most once.
 #[derive(Default)]
@@ -300,9 +301,11 @@ pub async fn command(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     let (needs, may): (&[&str], &[&str]) = match command {
         "init" | "list" => (&["--config"], &[]),
         "check" | "add" | "update" => (&["--config", "--tenant"], &[]),
-        "suspend" | "resume" | "remove" | "addresses" | "people" | "devices" => {
+        "suspend" | "resume" | "take-back" | "remove" | "addresses" | "people" | "devices" => {
             (&["--config", "--label"], &[])
         }
+        "export" => (&["--config", "--label", "--out"], &[]),
+        "import" => (&["--config", "--in"], &[]),
         "remove-address" => (&["--config", "--label", "--name"], &[]),
         "invite" => (&["--config", "--label", "--person"], &["--email"]),
         "remove-person" => (&["--config", "--label", "--person"], &[]),
@@ -329,22 +332,48 @@ pub async fn command(args: &[OsString]) -> Result<String, Box<dyn Error>> {
         tenant = fs::read_to_string(path)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
         let settings = Operator::check(public, &adapters(), &tenant)?;
-        let most = config.max_devices_per_user;
-        if config.has_own_listeners()
-            && usize::try_from(settings.max_tunnels_per_user).is_ok_and(|wanted| wanted > most)
-        {
-            return Err(format!(
-                "max_tunnels_per_user is over max_devices_per_user = {most} in the relay's configuration"
-            )
-            .into());
-        }
+        has_room(&config, settings.max_tunnels_per_user.into())?;
         if command == "check" {
             return Ok(format!("The settings of {} are valid.", settings.label));
         }
     }
+    if command == "import" {
+        let path = arguments.path("--in");
+        tenant = fs::read_to_string(path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let file: serde_json::Value = serde_json::from_str(&tenant).unwrap_or_default();
+        let wanted = file["settings"]["max_tunnels_per_user"].as_u64();
+        has_room(&config, wanted.unwrap_or(0))?;
+    }
     change(public, &config, command, &tenant, &devices, &arguments)
         .await
         .map_err(plain)
+}
+
+/// Whether a relay with devices of its own lets an account have so many.
+fn has_room(config: &ServeConfig, wanted: u64) -> Result<(), String> {
+    let most = config.max_devices_per_user;
+    if config.has_own_listeners() && usize::try_from(wanted).map_or(true, |wanted| wanted > most) {
+        return Err(format!(
+            "max_tunnels_per_user is over max_devices_per_user = {most} in the relay's configuration"
+        ));
+    }
+    Ok(())
+}
+
+/// Write a file that only its owner can read, in place of none.
+fn write_secret(path: &Path, text: &str) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
 }
 
 fn plain(error: StartupError) -> Box<dyn Error> {
@@ -393,6 +422,22 @@ async fn change(
         "update" => operator.update(tenant).await,
         "suspend" => operator.suspend(&label).await,
         "resume" => operator.resume(&label).await,
+        "take-back" => operator.take_back(&label).await,
+        "export" => {
+            let path = arguments.path("--out");
+            if path.exists() {
+                return Err(format!("{} exists already", path.display()).into());
+            }
+            let file = operator.export(&label).await?;
+            write_secret(path, &file)?;
+            Ok(format!(
+                "{label} is in {}. Whoever has this file can sign in as its people: move it over a safe way and delete it afterwards.\n\
+                 Import it at every relay of the other server, send its names there, resume it there, and then remove it here. \
+                 If the import fails for good, take-back serves it here again.",
+                path.display()
+            ))
+        }
+        "import" => operator.import(tenant).await,
         "remove" => operator.remove(&label).await,
         "addresses" => operator.addresses(&label).await,
         "remove-address" => {

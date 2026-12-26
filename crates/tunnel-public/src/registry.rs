@@ -229,7 +229,7 @@ impl Registry {
         } = Parts::read(settings, &self.adapters, &service.config.secrets_dir())?;
         let keys = service
             .state
-            .tenant(entry.id, settings.key_generation)
+            .tenant(entry.id, settings.key_generation, entry.moved_key)
             .map_err(|error| error.to_string())?;
         let keys = Arc::new(keys);
         let store = self.root.of_tenant(entry.id);

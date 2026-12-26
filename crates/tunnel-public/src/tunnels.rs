@@ -240,6 +240,106 @@ pub async fn add_tenant(
         .await
 }
 
+/// The catalog's user for an account, added when it is new.  The catalog
+/// never learns the account's own id.
+async fn owner(
+    catalog: &RedisCatalog,
+    tenant: Uuid,
+    keys: &Keys,
+    account: &str,
+) -> Result<Uuid, CatalogError> {
+    let digest = keys.derive("catalog-user", account);
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    let user_id = uuid::Builder::from_custom_bytes(id).into_uuid();
+    let added = catalog
+        .add_user(
+            &UserRecord {
+                user_id,
+                display_name: "Public account".to_owned(),
+            },
+            &PrincipalIdentity {
+                issuer: ACCOUNT_ISSUER.to_owned(),
+                subject: user_id.to_string(),
+                user_id,
+            },
+            &MembershipRecord {
+                tenant_id: tenant,
+                user_id,
+                role: MembershipRole::Member,
+                active: true,
+            },
+        )
+        .await;
+    match added {
+        // Known already.  Were it anything else, adding the device for
+        // this user is what fails.
+        Ok(()) | Err(CatalogError::Conflict(_)) => Ok(user_id),
+        Err(error) => Err(error),
+    }
+}
+
+/// The record of a key that a device has.
+fn credential(tenant: Uuid, device: Uuid, fingerprint: &str) -> CredentialRecord {
+    let now = Utc::now();
+    CredentialRecord {
+        tenant_id: tenant,
+        device_id: device,
+        credential_id: Uuid::new_v4(),
+        spki_fingerprint: fingerprint.to_owned(),
+        serial: None,
+        not_before: now - ChronoDuration::minutes(5),
+        expires_at: now + ChronoDuration::days(CREDENTIAL_YEARS * 365),
+        revoked_at: None,
+        active: true,
+    }
+}
+
+async fn add_device(
+    catalog: &RedisCatalog,
+    keys: &Keys,
+    address: &PublicAddress,
+    credential: &CredentialRecord,
+) -> Result<(), CatalogError> {
+    let owner = owner(catalog, address.tenant_id, keys, &address.account).await?;
+    catalog
+        .add_device(
+            &FixtureDevice {
+                tenant_id: address.tenant_id,
+                device_id: address.device_id,
+                owner_user_id: owner,
+                display_name: "Public device".to_owned(),
+                active: true,
+                last_seen_at: None,
+            },
+            credential,
+        )
+        .await
+}
+
+/// Know a device that joined elsewhere by the keys it had there, in the order
+/// it had them.  An earlier one is refused here as it was there.
+pub async fn receive(
+    catalog: &RedisCatalog,
+    keys: &Keys,
+    address: &PublicAddress,
+    fingerprints: &[String],
+) -> Result<(), CatalogError> {
+    let (tenant, device) = (address.tenant_id, address.device_id);
+    if catalog.public_address(tenant, device).await?.is_none() {
+        catalog.add_public_address(address, u32::MAX).await?;
+    }
+    for fingerprint in fingerprints {
+        let credential = credential(tenant, device, fingerprint);
+        if catalog.device_active(tenant, device).await?.is_none() {
+            add_device(catalog, keys, address, &credential).await?;
+        } else {
+            catalog.replace_device_key(&credential).await?;
+        }
+    }
+    Ok(())
+}
+
 /// End a tunnel for good.  Its sessions and streams end with it.
 pub async fn revoke(
     catalog: &RedisCatalog,
@@ -341,17 +441,7 @@ impl Tunnels {
     ) -> Result<ConnectorConfiguration, EnrollError> {
         let now = Utc::now();
         let certificate = state.device_certificate(request, address.device_id, now)?;
-        let credential = CredentialRecord {
-            tenant_id: self.tenant,
-            device_id: address.device_id,
-            credential_id: Uuid::new_v4(),
-            spki_fingerprint: request.fingerprint.clone(),
-            serial: None,
-            not_before: now - ChronoDuration::minutes(5),
-            expires_at: now + ChronoDuration::days(CREDENTIAL_YEARS * 365),
-            revoked_at: None,
-            active: true,
-        };
+        let credential = credential(self.tenant, address.device_id, &request.fingerprint);
         match self
             .relay
             .catalog
@@ -366,21 +456,7 @@ impl Tunnels {
             }
             Some(false) => return Err(EnrollError::Failed("the tunnel was revoked".into())),
             None => {
-                let owner = self.owner(keys, &address.account).await?;
-                self.relay
-                    .catalog
-                    .add_device(
-                        &FixtureDevice {
-                            tenant_id: self.tenant,
-                            device_id: address.device_id,
-                            owner_user_id: owner,
-                            display_name: "Public device".to_owned(),
-                            active: true,
-                            last_seen_at: None,
-                        },
-                        &credential,
-                    )
-                    .await?;
+                add_device(&self.relay.catalog, keys, address, &credential).await?;
             }
         }
         let http_proxy = self
@@ -459,42 +535,6 @@ impl Tunnels {
             })
             .await?;
         Ok(())
-    }
-
-    /// The catalog's user for an account, added when it is new.  The catalog
-    /// never learns the account's own id.
-    async fn owner(&self, keys: &Keys, account: &str) -> Result<Uuid, CatalogError> {
-        let digest = keys.derive("catalog-user", account);
-        let mut id = [0; 16];
-        id.copy_from_slice(&digest[..16]);
-        let user_id = uuid::Builder::from_custom_bytes(id).into_uuid();
-        let added = self
-            .relay
-            .catalog
-            .add_user(
-                &UserRecord {
-                    user_id,
-                    display_name: "Public account".to_owned(),
-                },
-                &PrincipalIdentity {
-                    issuer: ACCOUNT_ISSUER.to_owned(),
-                    subject: user_id.to_string(),
-                    user_id,
-                },
-                &MembershipRecord {
-                    tenant_id: self.tenant,
-                    user_id,
-                    role: MembershipRole::Member,
-                    active: true,
-                },
-            )
-            .await;
-        match added {
-            // Known already.  Were it anything else, adding the device for
-            // this user is what fails.
-            Ok(()) | Err(CatalogError::Conflict(_)) => Ok(user_id),
-            Err(error) => Err(error),
-        }
     }
 
     /// End a tunnel for good.

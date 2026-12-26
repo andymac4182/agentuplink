@@ -39,6 +39,8 @@ mod races;
 mod restart;
 #[path = "public/sealed_push.rs"]
 mod sealed_push;
+#[path = "public/shards.rs"]
+mod shards;
 #[path = "public/sign_in.rs"]
 mod sign_in;
 #[path = "public/slow_link.rs"]
