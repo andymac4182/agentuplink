@@ -488,3 +488,76 @@ async fn a_script_is_known_after_the_first_time_and_its_errors_are_redis_s() {
     shared.run(set, soon()).await.unwrap();
     assert!(run(&hash).await.unwrap_err().server().is_some());
 }
+
+/// Callers that leave, callers whose time is up and scripts that hold Redis
+/// up, all on one connection: whoever hears an answer hears its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires redis-server"]
+async fn callers_that_leave_or_are_late_mix_no_answers_up() {
+    const KEYS: u64 = 500;
+    const SLOW: &str = "local n = 0 for i = 1, 100000 do n = n + i end \
+                        return redis.call('GET', KEYS[1])";
+    let server = Server::start(&Authority::new(), &[]).await;
+    let factory = server.factory(Login::default());
+    let (shared, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+    let mut set = Request::new("PING");
+    for key in 0..KEYS {
+        set = set.and("SET").arg(key.to_string()).arg(key.to_string());
+    }
+    shared.run(set, soon()).await.unwrap();
+    let end = Instant::now() + 3 * SECOND;
+    let mut callers = tokio::task::JoinSet::new();
+    for caller in 0..64_u64 {
+        let shared = shared.clone();
+        callers.spawn(async move {
+            let mut dice = caller * 7919 + 1;
+            let (mut own, mut late, mut left) = (0_u64, 0_u64, 0_u64);
+            while Instant::now() < end {
+                dice = dice
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let key = ((dice >> 33) % KEYS).to_string();
+                let moment = Duration::from_micros((dice >> 40) % 1500);
+                let get = || Request::new("GET").arg(&key);
+                let answer = match (dice >> 20) % 200 {
+                    0 => {
+                        let slow = Request::new("EVAL").arg(SLOW).arg("1").arg(&key);
+                        shared.run(slow, soon()).await
+                    }
+                    1..=30 => shared.run(get(), Instant::now() + moment).await,
+                    31..=60 => {
+                        let asked = tokio::time::timeout(moment, shared.run(get(), soon()));
+                        let Ok(answer) = asked.await else {
+                            left += 1;
+                            continue;
+                        };
+                        answer
+                    }
+                    _ => shared.run(get(), soon()).await,
+                };
+                match answer {
+                    Ok(reply) => {
+                        assert!(matches!(reply.value(), Value::Bulk(got) if got == key.as_bytes()));
+                        own += 1;
+                    }
+                    Err(error) => {
+                        assert_eq!(error.kind(), &Kind::TimedOut);
+                        late += 1;
+                    }
+                }
+            }
+            (own, late, left)
+        });
+    }
+    let (mut own, mut late, mut left) = (0, 0, 0);
+    for (one, two, three) in callers.join_all().await {
+        (own, late, left) = (own + one, late + two, left + three);
+    }
+    eprintln!("{own} heard their own answer, {late} were late, {left} left");
+    assert!(own > 1000 && late > 100 && left > 100);
+    assert!(!shared.is_lost());
+}
