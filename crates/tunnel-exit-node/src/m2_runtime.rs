@@ -9,8 +9,8 @@
 use super::{
     AuthContext, AuthEvent, BufferedInput, ClientError, ClientSink, ClientStream, ClientWebSocket,
     ConnectionHandle, ConnectionLifecycle, ConnectionStatus, DualDeadline, OutboundQueue,
-    QueueBudget, Readiness, RuntimeConfig, SessionInfo, WriterKind, data_url_for, encode_control,
-    message_id, open_socket, sanitize_error, send_control_direct,
+    QueueBudget, Readiness, RuntimeConfig, SessionInfo, data_url_for, encode_control, message_id,
+    open_socket, sanitize_error, send_control_direct,
 };
 use crate::device_liveness::{Received, Watched};
 use futures_util::{SinkExt, StreamExt};
@@ -2701,8 +2701,7 @@ async fn run_m2_session(
     let (writer_failure_tx, mut writer_failure_rx) = mpsc::channel(2);
     let (control_frames, control_bytes) =
         control_queue_bounds(&config.limits, http_open_256_enabled);
-    let (control_queue, control_receiver) =
-        OutboundQueue::new(control_frames, control_bytes, cancellation.clone());
+    let (control_queue, control_receiver) = OutboundQueue::new(control_frames, control_bytes);
     #[cfg(test)]
     let read_gate_probe = test_writer_gate.clone();
     #[cfg(test)]
@@ -2710,7 +2709,6 @@ async fn run_m2_session(
         .clone()
         .filter(|gate| gate.forget_tick.get().is_some());
     let control_writer = tokio::spawn(super::writer_loop(
-        WriterKind::Control,
         control_sink,
         control_receiver,
         writer_failure_tx.clone(),
@@ -2921,11 +2919,8 @@ async fn run_m2_session(
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => break Ok(()),
-            Some(failure) = writer_failure_rx.recv() => break Err(ClientError::Transport {
-                scope: match failure.0 {
-                    WriterKind::Control => "control writer",
-                    WriterKind::Data => "data writer",
-                },
+            Some(super::WriterFailure) = writer_failure_rx.recv() => break Err(ClientError::Transport {
+                scope: "control writer",
                 detail: "writer stopped".to_owned(),
             }),
             _ = deadline_timer.tick(), if poll_deadlines => {
@@ -3107,9 +3102,8 @@ async fn run_m2_session(
 /// writer that has already gone, so the body fails with, for example,
 /// `stream forget barrier: data writer stopped before barrier completion`.
 /// That error is the stop's own teardown, not a session fault, so once the
-/// token was cancelled before the loop ended the session reports a stop, as
-/// the M1 supervisor already does through `session_failure_result`.  Without
-/// a stop every error still fails the session.
+/// token was cancelled before the loop ended the session reports a stop.
+/// Without a stop every error still fails the session.
 fn m2_session_result(
     cancellation_requested: bool,
     result: Result<(), ClientError>,
@@ -12398,8 +12392,7 @@ mod tests {
             RotationConfig::default(),
         )
         .expect("test rotation state");
-        let (control_queue, control_receiver) =
-            OutboundQueue::new(control_capacity, control_bytes, cancellation.clone());
+        let (control_queue, control_receiver) = OutboundQueue::new(control_capacity, control_bytes);
         let data_budget = Arc::new(QueueBudget::new(config.limits.max_queue_bytes));
         let (status, _status_receiver) = watch::channel(ConnectionStatus::default());
         let (events, _event_receiver) = mpsc::channel(M2_EVENT_CAPACITY);

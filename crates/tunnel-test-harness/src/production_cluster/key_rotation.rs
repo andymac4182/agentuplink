@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::OwnerClaim;
-use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle, ConnectionStatus};
 use tunnel_transport::SpkiSha256;
 use uuid::Uuid;
 
@@ -541,7 +541,6 @@ async fn connect_client(config: tunnel_exit_node::ConnectConfig) -> Result<Conne
         tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await
