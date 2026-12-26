@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 mod addresses;
 mod batch;
+mod challenges;
 mod device_changes;
 #[cfg(feature = "fleet-fixture")]
 mod fleet_fixture;
@@ -340,6 +341,8 @@ pub struct RedisCatalog {
     /// One for each part of the devices.
     owner_connections: Arc<Vec<AuthorityLane>>,
     renewals: renewals::Renewals,
+    /// Started with the first call that is renewed.
+    challenges: Arc<OnceLock<challenges::Challenges>>,
     namespace: String,
     prefix: String,
     /// The loss generation and Redis run binding every lane shares.
@@ -680,6 +683,7 @@ impl RedisCatalog {
             maintenance_next,
             owner_connections: Arc::new(owner_connections),
             renewals,
+            challenges: Arc::default(),
             namespace: namespace.to_owned(),
             prefix: format!("tunnel-catalog:{namespace}:"),
             lane_group: connection_group,
@@ -2603,6 +2607,24 @@ impl RedisCatalog {
         &self.authorization_connections[lane]
     }
 
+    /// Permissions of open calls are read together from now on.
+    fn start_challenges(&self, incarnation: &str) -> challenges::Challenges {
+        challenges::Challenges::start(
+            challenges::Authority {
+                keys: [self.active_incarnation_key(), self.redis_run_id_key()],
+                args: [
+                    MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
+                    MAX_AUTHORITY_CALLER_LAG_US.to_string(),
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    self.prefix.clone(),
+                ],
+            },
+            Arc::clone(&self.authorization_connections),
+            Arc::clone(&self.authorization_next),
+        )
+    }
+
     fn grant_query(
         &self,
         principal: &AuthenticatedConsumer,
@@ -2638,6 +2660,56 @@ fn grant_args(
         MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
         MAX_AUTHORITY_CALLER_LAG_US.to_string(),
     ])
+}
+
+/// An unusable one finds no credential, and never becomes part of a key.
+fn usable_fingerprint(spki_fingerprint: &str) -> &str {
+    if valid_fingerprint(spki_fingerprint) {
+        spki_fingerprint
+    } else {
+        ""
+    }
+}
+
+fn parse_challenge(
+    reply: &[Vec<String>],
+    principal: &AuthenticatedConsumer,
+    device_id: Uuid,
+    service_id: Uuid,
+    spki_fingerprint: &str,
+    read_started_at: DateTime<Utc>,
+    incarnation: &str,
+) -> Result<Option<DeviceChallengeSnapshot>, CatalogError> {
+    let tenant_id = principal.tenant_id;
+    let invalid = || CatalogError::Serialization("invalid Redis challenge reply".into());
+    let Some(grant) = parse_grant_reply(
+        reply.first().ok_or_else(invalid)?,
+        principal,
+        device_id,
+        service_id,
+        read_started_at,
+    )?
+    else {
+        return if reply.len() == 1 {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    };
+    let [_, owner, identity] = reply else {
+        return Err(invalid());
+    };
+    let owner = parse_owner_reply(owner, incarnation, tenant_id, device_id)?;
+    let identity = parse_identity_reply(identity)?.filter(|identity| {
+        identity.tenant_id == tenant_id
+            && identity.device_id == device_id
+            && identity.spki_fingerprint == spki_fingerprint
+    });
+    Ok(Some(DeviceChallengeSnapshot {
+        grant,
+        owner,
+        identity,
+    }))
 }
 
 fn parse_visible_grant(
@@ -2983,11 +3055,7 @@ impl Catalog for RedisCatalog {
     ) -> Result<Option<DeviceChallengeSnapshot>, CatalogError> {
         // Match resolve_device for an unusable fingerprint. Never build a
         // catalog key from malformed input, even on this refusal path.
-        let spki_fingerprint = if valid_fingerprint(spki_fingerprint) {
-            spki_fingerprint
-        } else {
-            ""
-        };
+        let spki_fingerprint = usable_fingerprint(spki_fingerprint);
         let query = self.grant_query(principal, device_id, service_id, read_started_at, at)?;
         let incarnation = self.configured_incarnation()?;
         let tenant_id = principal.tenant_id;
@@ -2995,7 +3063,7 @@ impl Catalog for RedisCatalog {
         // KEYS[4] is the same tenant/device record for the owner fence.
         let [grant, member, tenant, device, service] = query.keys;
         let [checked, started, skew, lag] = query.args;
-        let reply: Vec<Vec<String>> = self
+        let reply: challenges::Reply = self
             .authorization_lane()
             .query_evalsha(
                 &DEVICE_CHALLENGE_SCRIPT,
@@ -3024,35 +3092,61 @@ impl Catalog for RedisCatalog {
                 ],
             )
             .await?;
-        let invalid = || CatalogError::Serialization("invalid Redis challenge reply".into());
-        let Some(grant) = parse_grant_reply(
-            reply.first().ok_or_else(invalid)?,
+        parse_challenge(
+            &reply,
             principal,
             device_id,
             service_id,
+            spki_fingerprint,
             read_started_at,
-        )?
-        else {
-            return if reply.len() == 1 {
-                Ok(None)
-            } else {
-                Err(invalid())
-            };
-        };
-        let [_, owner, identity] = reply.as_slice() else {
-            return Err(invalid());
-        };
-        let owner = parse_owner_reply(owner, incarnation, tenant_id, device_id)?;
-        let identity = parse_identity_reply(identity)?.filter(|identity| {
-            identity.tenant_id == tenant_id
-                && identity.device_id == device_id
-                && identity.spki_fingerprint == spki_fingerprint
-        });
-        Ok(Some(DeviceChallengeSnapshot {
-            grant,
-            owner,
-            identity,
-        }))
+            incarnation,
+        )
+    }
+
+    async fn renew_device_challenge(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        spki_fingerprint: &str,
+        read_started_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DeviceChallengeSnapshot>, CatalogError> {
+        let spki_fingerprint = usable_fingerprint(spki_fingerprint);
+        let query = self.grant_query(principal, device_id, service_id, read_started_at, at)?;
+        let incarnation = self.configured_incarnation()?;
+        let tenant_id = principal.tenant_id;
+        let args = [
+            spki_fingerprint.to_owned(),
+            tenant_id.to_string(),
+            device_id.to_string(),
+        ];
+        // Checked for each call by itself, so that one cannot fail the others.
+        lane::reject_reserved_script_args(&args, bound_run_id())?;
+        let [grant, member, tenant, device, service] = query.keys;
+        let owner = self.owner_key(incarnation, tenant_id, device_id);
+        let credential = self.fingerprint_index(spki_fingerprint);
+        let reply = self
+            .challenges
+            .get_or_init(|| self.start_challenges(incarnation))
+            .read(
+                [grant, member, tenant, device, service, owner, credential],
+                args,
+                challenges::Asked {
+                    at: datetime_micros(at)?,
+                    started: datetime_micros(read_started_at)?,
+                },
+            )
+            .await?;
+        parse_challenge(
+            &reply,
+            principal,
+            device_id,
+            service_id,
+            spki_fingerprint,
+            read_started_at,
+            incarnation,
+        )
     }
 
     async fn list_devices_filtered(

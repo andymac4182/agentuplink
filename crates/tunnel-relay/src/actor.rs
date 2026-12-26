@@ -3975,6 +3975,8 @@ struct DeviceChallenge {
     grant_revision: u64,
     received_at: Instant,
     lifetime: Duration,
+    /// The call is open already, so its permission can be read with others.
+    renewal: bool,
 }
 
 /// The relay starts its admission timer after verification. The exit
@@ -19234,7 +19236,7 @@ impl RelayActor {
             return;
         }
         let service_id = message.service_id.clone();
-        let challenge = DeviceChallenge {
+        let mut challenge = DeviceChallenge {
             message_id: message.message_id,
             stream_id: message.stream_id,
             service_id,
@@ -19244,6 +19246,7 @@ impl RelayActor {
             grant_revision: message.grant_revision,
             received_at: offered_at.unwrap_or_else(Instant::now),
             lifetime: self.options.challenge_interval.min(AUTHORIZATION_LIFETIME),
+            renewal: false,
         };
         let authorization_started_at_ms = runtime::monotonic_millis_at(challenge.received_at);
         let authorization_deadline_ms = authorization_started_at_ms
@@ -19354,6 +19357,8 @@ impl RelayActor {
                 if !cleanly_closed && offered_at.is_none() {
                     stream.admission.apply(AdmissionEvent::Admitted);
                 }
+                // The first one of a call holds the call up. Later ones have time.
+                challenge.renewal = stream.authorized_until.is_some();
                 stream.authorization_in_flight = true;
                 stream.authorization_started_at_ms = Some(authorization_started_at_ms);
                 stream.authorization_deadline_ms = Some(authorization_deadline_ms);
@@ -19430,17 +19435,27 @@ impl RelayActor {
             let result = async {
                 let started = Instant::now();
                 let at = tunnel_catalog::wall_clock_since(read_started_at);
-                let snapshot = catalog
-                    .authorize_device_challenge(
+                let device = key.device_id;
+                let read = if challenge.renewal {
+                    catalog.renew_device_challenge(
                         &consumer,
-                        key.device_id,
+                        device,
                         service_id,
                         &spki,
                         read_started_at,
                         at,
                     )
-                    .await
-                    .map_err(|error| error.to_string())?;
+                } else {
+                    catalog.authorize_device_challenge(
+                        &consumer,
+                        device,
+                        service_id,
+                        &spki,
+                        read_started_at,
+                        at,
+                    )
+                };
+                let snapshot = read.await.map_err(|error| error.to_string())?;
                 let Some(snapshot) = snapshot else {
                     return Ok((None, None, None, None));
                 };
@@ -28565,6 +28580,7 @@ mod stream_identity_tests {
             grant_revision: grant.revision,
             received_at: std::time::Instant::now(),
             lifetime: std::time::Duration::from_secs(5),
+            renewal: false,
         };
         let owner_token = actor
             .sessions
@@ -29864,6 +29880,7 @@ mod stream_identity_tests {
                 grant_revision: grant.revision,
                 received_at: std::time::Instant::now(),
                 lifetime: std::time::Duration::from_secs(2),
+                renewal: false,
             },
             Ok((
                 Some(grant.clone()),
@@ -30031,6 +30048,7 @@ mod stream_identity_tests {
                 grant_revision: grant.revision,
                 received_at: std::time::Instant::now(),
                 lifetime: std::time::Duration::from_secs(2),
+                renewal: false,
             },
             Ok((
                 Some(grant.clone()),
@@ -30205,6 +30223,7 @@ mod stream_identity_tests {
                 grant_revision: grant.revision,
                 received_at: std::time::Instant::now(),
                 lifetime: std::time::Duration::from_secs(2),
+                renewal: false,
             },
             "authorization expired",
         );
@@ -30368,6 +30387,7 @@ mod stream_identity_tests {
                     grant_revision: grant.revision,
                     received_at: std::time::Instant::now(),
                     lifetime: std::time::Duration::from_secs(2),
+                    renewal: false,
                 },
                 reason,
             );
@@ -30524,6 +30544,7 @@ mod stream_identity_tests {
                 grant_revision: grant.revision,
                 received_at: std::time::Instant::now(),
                 lifetime: std::time::Duration::from_secs(2),
+                renewal: false,
             },
             "authorization expired",
         );

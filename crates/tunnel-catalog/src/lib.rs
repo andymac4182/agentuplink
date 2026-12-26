@@ -199,6 +199,29 @@ pub trait Catalog: Send + Sync {
         }))
     }
 
+    /// As [`Self::authorize_device_challenge`], for a call that is already
+    /// open and has time to spare. A catalog may read many of these together.
+    /// It may not answer one with anything read before that one was asked.
+    async fn renew_device_challenge(
+        &self,
+        principal: &AuthenticatedConsumer,
+        device_id: Uuid,
+        service_id: Uuid,
+        spki_fingerprint: &str,
+        read_started_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<DeviceChallengeSnapshot>, CatalogError> {
+        self.authorize_device_challenge(
+            principal,
+            device_id,
+            service_id,
+            spki_fingerprint,
+            read_started_at,
+            at,
+        )
+        .await
+    }
+
     /// List only devices visible to the authenticated principal.  The
     /// implementation must not use a caller-supplied tenant field; tenant is
     /// derived from `principal` and repeated in every join predicate.

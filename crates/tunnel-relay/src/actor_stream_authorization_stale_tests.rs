@@ -182,6 +182,7 @@ async fn check(case: Case, expected_reason: Option<u16>, expected_close: Option<
                 _ => mono,
             },
             lifetime: std::time::Duration::from_secs(2),
+            renewal: false,
         },
         result,
     );

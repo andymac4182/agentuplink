@@ -357,6 +357,7 @@ impl Fixture {
                 mono
             },
             lifetime: StdDuration::from_secs(2),
+            renewal: false,
         };
         self.actor
             .finish_stream_challenge(self.key.clone(), challenge, result);

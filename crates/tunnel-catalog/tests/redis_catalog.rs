@@ -2366,3 +2366,127 @@ async fn redis_pinned_service_observes_current_memberships_and_device_revocation
     assert!(revoked.device.is_none() && revoked.grant.is_none());
     catalog.cleanup_fixture_namespace().await.unwrap();
 }
+
+/// Renewals of open calls share scripts (M6-C937): each caller gets the answer
+/// for its own permission, a record that cannot be read fails only the calls
+/// that need it, and what is taken away is gone at the next renewal.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn redis_renewals_read_together_answer_each_call_for_itself() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
+        .expect("M6-C937 requires TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-shared-renewals-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "fixture-incarnation")
+        .await
+        .expect("connect Redis catalog");
+    catalog
+        .activate_deployment_incarnation()
+        .await
+        .expect("activate explicit fixture incarnation");
+    let mut records = fixture();
+    let caller_a = AuthenticatedConsumer {
+        tenant_id: records.tenants[0].tenant_id,
+        principal_id: records.users[0].user_id,
+    };
+    let (device_a, service_a) = (records.devices[0].device_id, records.services[0].service_id);
+    let spki_a = records.credentials[0].spki_fingerprint.clone();
+    let (caller_b, device_b) = add_second_tenant(&mut records);
+    let service_b = records.services[1].service_id;
+    let spki_b = records.credentials[1].spki_fingerprint.clone();
+    catalog.seed_fixture(&records).await.expect("seed fixture");
+
+    // 200 calls at once: of both callers, of a caller at a device that is not
+    // its own, and at 50 devices that nobody knows, so there is more than one
+    // script.
+    let unknown: Vec<Uuid> = (0..50).map(|_| Uuid::new_v4()).collect();
+    let renew = |caller: AuthenticatedConsumer, device: Uuid, service: Uuid, spki: String| {
+        let catalog = catalog.clone();
+        async move {
+            let now = Utc::now();
+            catalog
+                .renew_device_challenge(&caller, device, service, &spki, now, now)
+                .await
+        }
+    };
+    let all = async || {
+        let calls = unknown.iter().flat_map(|&unknown| {
+            [
+                renew(caller_a.clone(), device_a, service_a, spki_a.clone()),
+                renew(caller_b.clone(), device_b, service_b, spki_b.clone()),
+                renew(caller_b.clone(), device_a, service_a, spki_a.clone()),
+                renew(caller_a.clone(), unknown, service_a, spki_a.clone()),
+            ]
+        });
+        let calls: Vec<_> = calls.map(tokio::spawn).collect();
+        let mut answers = Vec::new();
+        for call in calls {
+            answers.push(call.await.expect("a renewal"));
+        }
+        answers
+    };
+    for (index, answer) in all().await.into_iter().enumerate() {
+        let answer = answer.expect("an answer");
+        let (caller, device, spki) = match index % 4 {
+            0 => (&caller_a, device_a, &spki_a),
+            1 => (&caller_b, device_b, &spki_b),
+            _ => {
+                assert!(answer.is_none(), "{index}: not permitted");
+                continue;
+            }
+        };
+        let answer = answer.expect("permitted");
+        assert_eq!(answer.grant.tenant_id, caller.tenant_id);
+        assert_eq!(answer.grant.principal_id, caller.principal_id);
+        assert_eq!(answer.grant.device_id, device);
+        assert!(answer.grant.valid_until <= answer.grant.read_started_at + Duration::seconds(5));
+        let identity = answer.identity.expect("credential");
+        assert_eq!(&identity.spki_fingerprint, spki);
+    }
+
+    // A record of another type makes Redis fail the script that reads it.
+    let client = redis::Client::open(url.as_str()).expect("Redis client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Redis connection");
+    let broken = format!(
+        "tunnel-catalog:{namespace}:service:{}:{device_b}:{service_b}",
+        caller_b.tenant_id
+    );
+    let existed: i64 = redis::cmd("DEL")
+        .arg(&broken)
+        .query_async(&mut raw)
+        .await
+        .expect("remove the record");
+    assert_eq!(existed, 1, "the key of a service record");
+    let _: () = redis::cmd("SET")
+        .arg(&broken)
+        .arg("x")
+        .query_async(&mut raw)
+        .await
+        .expect("replace the record");
+    for (index, answer) in all().await.into_iter().enumerate() {
+        match index % 4 {
+            0 => assert!(answer.expect("an answer").is_some(), "{index}"),
+            1 => assert!(answer.is_err(), "{index}: its record cannot be read"),
+            _ => assert!(answer.expect("an answer").is_none(), "{index}"),
+        }
+    }
+
+    catalog
+        .revoke_grant(
+            caller_a.tenant_id,
+            caller_a.principal_id,
+            device_a,
+            service_a,
+            Utc::now(),
+        )
+        .await
+        .expect("revoke");
+    let after = renew(caller_a.clone(), device_a, service_a, spki_a.clone()).await;
+    assert!(after.expect("an answer").is_none());
+    catalog
+        .cleanup_fixture_namespace()
+        .await
+        .expect("cleanup fixture namespace");
+}

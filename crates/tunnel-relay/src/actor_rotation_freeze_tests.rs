@@ -776,6 +776,7 @@ impl FreezeFixture {
             grant_revision: self.grant.revision,
             received_at: Instant::now(),
             lifetime: StdDuration::from_secs(30),
+            renewal: false,
         };
         self.actor.finish_device_challenge(
             self.key.clone(),
@@ -5448,6 +5449,7 @@ async fn a_unary_echo_invalidated_before_dispatch_is_reset_and_forgotten() {
         grant_revision: fixture.grant.revision,
         received_at: Instant::now(),
         lifetime: StdDuration::from_secs(30),
+        renewal: false,
     };
     if let Some(pending) = fixture
         .actor
@@ -5899,6 +5901,7 @@ async fn e1_27_a_deferred_fin_keeps_the_offer_only_if_it_is_published() {
                     grant_revision: fixture.grant.revision,
                     received_at: Instant::now(),
                     lifetime: StdDuration::from_secs(2),
+                    renewal: false,
                 },
                 result,
             );
@@ -6347,6 +6350,7 @@ impl FreezeFixture {
                 .checked_sub(age)
                 .expect("the host clock has run longer than the simulated freeze"),
             lifetime,
+            renewal: false,
         }
     }
 
