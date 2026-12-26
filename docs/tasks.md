@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T07:25:05+10:00
+Last updated: 2026-12-27T07:33:02+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5525,3 +5525,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T07:19:58+10:00 | M6-04 | defect fixed | The history scan had grown to 9.5 GB, 7.7 GB of it old versions of this file, and the job ran out of its 20 minutes. It now runs in one process for each processor, and skips a pattern where a text that each of its matches contains is absent. The old and the new `scan_bytes` agreed on all 18,288 blobs and 99 raw matches. The scan took 63 seconds on a busy Mac. Two new self-tests each failed when the shortcut they guard was broken. |
 | 2026-12-27T07:19:58+10:00 | E2EE-02 | test fixed | `no_app_is_approved_without_a_word` let its crowd in at most 1.2 ms after the request, but an approval waits for the disk and took about 30 ms on a Mac, so no app was ever approved there and the test failed. It now times one approval first. With the announcement moved back to the connection, it failed 3 times out of 3. |
 | 2026-12-27T01:29:44+10:00 | M6-C867 | progress note (row stays open) | A relay whose worker threads are at least 85% busy opens calls without compression, until they are below 45% (`http_body_zstd_max_busy_percent`, 100 turns it off). [compression.md](compression.md) has the measurements and what a server throttled from outside shows. |
+| 2026-12-27T07:33:02+10:00 | M6-C846 | test fixed | Three Linux tests failed on a host whose default controller is `bbr`: two of `linux_tests.rs` and the one of `no_descriptors.rs`. The setting rightly leaves such a socket alone. Their sockets now ask for `cubic` first. In a network of its own with `bbr` as the default, only those three of the crate's 42 failed before. All pass now, as they do with `cubic`. Tests only. |
