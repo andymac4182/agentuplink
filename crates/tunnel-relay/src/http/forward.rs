@@ -82,7 +82,7 @@ mod websocket;
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
 pub use hold::{HttpRelayHoldPoint, HttpRelayInterposer};
-use open_retry::{Opened, Retry, open_exchange};
+use open_retry::{Held, OpenRefusal, Opened, Refused, Retry, open_exchange};
 use owner_relay::{OwnerRequestWriter, OwnerResponseWriter, OwnerVerdict};
 
 /// The peer hop's per-direction window, in encoded record bytes: three
@@ -2584,6 +2584,45 @@ async fn authorize_forward(
     })
 }
 
+/// How one call ended, and the place that it still holds.
+struct Ended<P> {
+    report: ExchangeReport,
+    outbound: Option<OutboundEnd>,
+    inbound: Option<InboundEnd>,
+    /// Held until the caller of [`until_over`] is done with the call.
+    _place: Result<OwnedSemaphorePermit, P>,
+}
+
+/// Wait until a call is over at the exit too, and give its relay-wide permits
+/// back as soon as nobody waits for it any more.
+///
+/// A call to an exit that has gone silent stays open until its deadline after
+/// its caller has left. Two such exits used to hold every permit of a relay
+/// with the default limits, and calls to all others were refused (LOSS-08).
+///
+/// What the call still holds then counts against `abandoned`. With no place
+/// left there, the call keeps the permits that it has.
+async fn until_over<P>(
+    exchange: tunnel_http_bridge::ExchangeHandle,
+    (outbound, inbound): (JoinHandle<OutboundEnd>, JoinHandle<InboundEnd>),
+    abandoned: Arc<Semaphore>,
+    permits: P,
+) -> Ended<P> {
+    let settled = exchange.settled();
+    let release = async move {
+        settled.await;
+        abandoned.try_acquire_owned().map_err(|_| permits)
+    };
+    let (report, outbound, inbound, _place) =
+        tokio::join!(exchange.report(), outbound, inbound, release);
+    Ended {
+        report,
+        outbound: outbound.ok(),
+        inbound: inbound.ok(),
+        _place,
+    }
+}
+
 /// A call that has its slot and its relay-wide permit back.
 struct Waited {
     permit: OwnedSemaphorePermit,
@@ -2909,14 +2948,15 @@ fn prepare_forward(
 /// Which relay owns the exit. `None` on a relay without peers.
 type ForwardRoute = Option<(Arc<PeerRuntime>, OwnerRoute)>;
 
-async fn owner_route(state: &HttpState, scope: OwnerScope) -> Result<ForwardRoute, Response> {
+async fn owner_route(
+    state: &HttpState,
+    scope: OwnerScope,
+) -> Result<ForwardRoute, PeerRuntimeError> {
     let Some(peer) = state.peer.clone() else {
         return Ok(None);
     };
-    match peer.resolve(scope, Utc::now()).await {
-        Ok(route) => Ok(Some((peer, route))),
-        Err(error) => Err(peer_failure_response(error)),
-    }
+    let route = super::consumer_route(state, &peer, scope).await?;
+    Ok(Some((peer, route)))
 }
 
 async fn http_forward_route_inner(
@@ -3195,9 +3235,10 @@ async fn http_forward_route_inner(
     let mut known_route = None;
     let mut admission_us = 0;
     // Nothing has left the caller's body until this loop ends. Only a call
-    // that waited for its slot runs it more than once.
+    // that waited for its slot, or whose exit is on its way to another relay,
+    // runs it more than once.
     let (prepared, opened) = loop {
-        let spare = wait.is_some().then(|| parts.clone());
+        let spare = (wait.is_some() || state.peer.is_some()).then(|| parts.clone());
         let (prepared, grant) =
             match prepare_forward(&state, &target, proxy_path.as_deref(), parts, authorized) {
                 Ok(prepared) => prepared,
@@ -3208,31 +3249,24 @@ async fn http_forward_route_inner(
                     return response;
                 }
             };
-        let tried = known_route.is_some();
         let route = match known_route.take() {
             Some(route) => route,
-            None => match owner_route(&state, prepared.scope).await {
-                Ok(route) => route,
-                Err(response) => {
-                    if let Some(wait) = &mut wait {
-                        wait.refused(response.status());
-                    }
-                    return response;
-                }
-            },
+            None => owner_route(&state, prepared.scope).await,
         };
         // The owner can have changed since the sender chose this way for it.
-        if let Some((_, route @ OwnerRoute::Remote { .. })) = &route
+        if let Ok(Some((_, route @ OwnerRoute::Remote { .. }))) = &route
             && let Some(relays) = addressed.as_ref().and_then(|it| it.relays.as_ref())
         {
             let takes = relays.take_it(route.node_id(), route.boot_id());
             // The answer can take longer than a call that waits has left, and
             // no further try begins after that.
-            let takes = match wait.as_ref().map(ExitWait::deadline) {
+            let tried = retry.until();
+            let until = tried.or_else(|| wait.as_ref().map(ExitWait::deadline));
+            let takes = match until {
                 Some(deadline) => tokio::time::timeout_at(deadline, takes)
                     .await
                     .ok()
-                    .filter(|_| !tried || tokio::time::Instant::now() < deadline),
+                    .filter(|_| tried.is_none() || tokio::time::Instant::now() < deadline),
                 None => Some(takes.await),
             };
             if takes != Some(true) {
@@ -3250,17 +3284,26 @@ async fn http_forward_route_inner(
             }
         }
         admission_us += proxy_stage_us(&mut stage_start);
-        let refusal = match open_exchange(
-            &state,
-            route,
-            &prepared,
-            grant,
-            prepared.opening(is_http_proxy, &body),
-            &validated,
-            &bearer_token,
-        )
-        .await
-        {
+        let owner = match &route {
+            Ok(Some((_, route))) => Some(route.owner_token().clone()),
+            _ => None,
+        };
+        let opened = match route {
+            Ok(route) => {
+                open_exchange(
+                    &state,
+                    route,
+                    &prepared,
+                    grant,
+                    prepared.opening(is_http_proxy, &body),
+                    &validated,
+                    &bearer_token,
+                )
+                .await
+            }
+            Err(error) => Err(OpenRefusal::Peer(error)),
+        };
+        let refusal = match opened {
             Ok(opened) => {
                 if let Some(wait) = &mut wait {
                     wait.end(WaitOutcome::Admitted);
@@ -3269,14 +3312,26 @@ async fn http_forward_route_inner(
             }
             Err(refusal) => refusal,
         };
-        let (Some(wait), Some(spare)) = (&mut wait, spare) else {
+        let Some(spare) = spare else {
             return refusal.into_response();
         };
+        let refused = Refused {
+            scope: prepared.scope,
+            owner,
+            refusal,
+        };
+        let held = Held {
+            relay: permit,
+            slot: &mut scope_permit,
+        };
         match retry
-            .again(&state, &mut target, &mut scope_permit, wait, refusal)
+            .again(&state, &mut target, held, &mut wait, refused)
             .await
         {
-            Ok(next) => (authorized, known_route) = (next.authorized, Some(next.route)),
+            Ok(next) => {
+                permit = next.permit;
+                (authorized, known_route) = (next.authorized, Some(next.route));
+            }
             Err(response) => return response,
         }
         parts = spare;
@@ -3339,9 +3394,13 @@ async fn http_forward_route_inner(
             // dispatched and unanswered is still recorded (M3-14): dropping
             // this handler drops only `head`, which cancels the exchange.
             let (body_stats_tx, body_stats_rx) = tokio::sync::oneshot::channel();
+            let abandoned = state.scoped_admission.abandoned();
             tokio::spawn(async move {
-                let _permits = (permit, scope_permit);
-                let (report, _, _) = tokio::join!(exchange.report(), outbound, inbound);
+                // The exit's slot stays taken until the exchange is over there.
+                let relay_wide = (permit, scope_permit.take_share());
+                let _slot = scope_permit;
+                let Ended { report, _place, .. } =
+                    until_over(exchange, (outbound, inbound), abandoned, relay_wide).await;
                 // Absent when no head reached the consumer.
                 let body_stats: std::sync::Arc<QueueStats> =
                     body_stats_rx.await.unwrap_or_default();
@@ -3432,10 +3491,17 @@ async fn http_forward_route_inner(
             // before any response head (M3-14).
             let (body_stats_tx, body_stats_rx) = tokio::sync::oneshot::channel();
             let handle = state.handle.clone();
+            let abandoned = state.scoped_admission.abandoned();
             tokio::spawn(async move {
-                let _permits = (permit, scope_permit);
-                let (report, outbound_end, inbound_end) =
-                    tokio::join!(exchange.report(), outbound, inbound);
+                // The exit's slot stays taken until the exchange is over there.
+                let relay_wide = (permit, scope_permit.take_share());
+                let _slot = scope_permit;
+                let Ended {
+                    report,
+                    outbound: outbound_end,
+                    inbound: inbound_end,
+                    _place,
+                } = until_over(exchange, (outbound, inbound), abandoned, relay_wide).await;
                 if report.error.is_some() && crate::http_forward_diagnostics::exchange_log_enabled()
                 {
                     // M6-C190: how each carrier pump ended, beside the
@@ -3444,8 +3510,8 @@ async fn http_forward_route_inner(
                         target: "tunnel_relay::http_forward_exchange",
                         phase = "http_forward_exchange_pumps",
                         stream_id,
-                        outbound = ?outbound_end.ok(),
-                        inbound = ?inbound_end.ok(),
+                        outbound = ?outbound_end,
+                        inbound = ?inbound_end,
                     );
                 }
                 let body_stats: std::sync::Arc<QueueStats> =
@@ -4096,6 +4162,203 @@ pub(crate) async fn handle_peer_http_stream(
 mod tests {
     use super::*;
     use tunnel_cluster::peer_frame::StreamBudget;
+
+    /// What the caller of a call to a silent exit leaves behind.
+    #[derive(Clone, Copy, Debug)]
+    enum Left {
+        BeforeAnyAnswer,
+        DuringItsUpload,
+        DuringTheAnswer,
+    }
+
+    /// A call that has begun, with what its silent exit holds of it.
+    type Silent = (tunnel_http_bridge::FrameReceiver, FrameSender);
+
+    async fn call_and_leave(left: Left) -> (tunnel_http_bridge::ExchangeHandle, Silent) {
+        use futures_util::StreamExt as _;
+        let (to_device, unread, _) = channel(HANDOFF_CAPACITY);
+        let (answer, from_device, _) = channel(HANDOFF_CAPACITY);
+        let limit = 8 * 1024 * 1024;
+        let profile = Arc::new(proxy::policies(limit, limit).expect("the proxy profile"));
+        let request = match left {
+            Left::DuringItsUpload => {
+                let some = Ok::<_, std::convert::Infallible>(Bytes::from(vec![1; 256 * 1024]));
+                let body =
+                    futures_util::stream::iter([some]).chain(futures_util::stream::pending());
+                http::Request::post("/call").body(axum::body::Body::from_stream(body))
+            }
+            _ => http::Request::get("/call").body(axum::body::Body::empty()),
+        };
+        let (exchange, head) = begin_paused(
+            request.expect("request"),
+            Arc::clone(&profile),
+            BridgeConfig::default(),
+            to_device,
+            from_device,
+            PauseSignal::never(),
+        );
+        if let Left::DuringTheAnswer = left {
+            let head_of_answer = tunnel_http_forward::ResponseHead {
+                status: 200,
+                headers: Vec::new(),
+                body_length: None,
+            };
+            let mut bytes = Vec::new();
+            tunnel_http_forward::encode_response_head(
+                &head_of_answer,
+                &profile.response,
+                tunnel_http_forward::Method::Get,
+                &mut bytes,
+            )
+            .expect("a head");
+            tunnel_http_forward::encode_body(&[1; 1000], &mut bytes);
+            answer.send_data(bytes.into()).await.expect("room");
+            let response = head.await;
+            assert_eq!(response.status(), StatusCode::OK);
+            drop(response);
+        } else {
+            tokio::task::yield_now().await;
+            drop(head);
+        }
+        (exchange, (unread, answer))
+    }
+
+    /// LOSS-08: callers of twelve silent exits leave. Their calls free the
+    /// relay-wide permits, and their share if they had waited, at once. What
+    /// they still hold is counted to the end, and not one is left over.
+    #[tokio::test(start_paused = true)]
+    async fn calls_to_silent_exits_keep_only_places_of_their_own() {
+        const CALLS: usize = 12 * 64;
+        const PLACES: usize = 512;
+        let relay = Arc::new(Semaphore::new(CALLS));
+        let shares = Arc::new(Semaphore::new(CALLS));
+        let abandoned = Arc::new(Semaphore::new(PLACES));
+        let kept = |pool: &Arc<Semaphore>| CALLS - pool.available_permits();
+        for left in [
+            Left::BeforeAnyAnswer,
+            Left::DuringItsUpload,
+            Left::DuringTheAnswer,
+        ] {
+            let began = tokio::time::Instant::now();
+            let mut calls = tokio::task::JoinSet::new();
+            let mut silent = Vec::new();
+            for call in 1..=CALLS {
+                let permits = (
+                    Arc::clone(&relay).try_acquire_owned().expect("a permit"),
+                    Arc::clone(&shares).try_acquire_owned().expect("a share"),
+                );
+                let (exchange, exit) = call_and_leave(left).await;
+                silent.push(exit);
+                let pumps = (
+                    tokio::spawn(async { OutboundEnd::Finished }),
+                    tokio::spawn(async { InboundEnd::Finished }),
+                );
+                calls.spawn(until_over(exchange, pumps, Arc::clone(&abandoned), permits));
+                if call == PLACES {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    assert_eq!((kept(&relay), kept(&shares)), (0, 0), "{left:?}");
+                    assert_eq!(abandoned.available_permits(), 0, "{left:?}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let rest = CALLS - PLACES;
+            assert_eq!((kept(&relay), kept(&shares)), (rest, rest), "{left:?}");
+            let bound = BridgeConfig::default().discard_bound();
+            tokio::time::sleep_until(began + bound - Duration::from_millis(1)).await;
+            assert_eq!(kept(&relay), rest, "{left:?}: not before the deadline");
+            let all = tokio::time::timeout(Duration::from_secs(1), calls.join_all());
+            assert_eq!(all.await.expect("by the deadline").len(), CALLS, "{left:?}");
+            assert_eq!((kept(&relay), kept(&shares)), (0, 0), "{left:?}");
+            assert_eq!(abandoned.available_permits(), PLACES, "{left:?}");
+        }
+    }
+
+    /// The exit is behind another relay, which takes nothing more either.
+    struct Stalled;
+
+    #[allow(clippy::manual_async_fn)]
+    impl PeerSendHalf for Stalled {
+        fn send_record<'a>(
+            &'a mut self,
+            _: &'a [u8],
+        ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
+            async {
+                tokio::time::sleep(tunnel_cluster::peer_frame::RECORD_SEND_BUDGET).await;
+                Err(PeerRuntimeError::Closed)
+            }
+        }
+
+        fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_ {
+            std::future::pending()
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    impl PeerRecvHalf for Stalled {
+        fn recv_record(
+            &mut self,
+            deadline: tokio::time::Instant,
+        ) -> impl Future<Output = Result<Option<PeerRecord>, PeerRuntimeError>> + Send + '_
+        {
+            async move {
+                tokio::time::sleep_until(deadline).await;
+                Ok(None)
+            }
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    /// LOSS-08: a call through a relay that has stopped reading ends too.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_through_a_stalled_relay_gives_its_place_back() {
+        let abandoned = Arc::new(Semaphore::new(1));
+        for post in [false, true] {
+            let began = tokio::time::Instant::now();
+            let config = BridgeConfig::default();
+            let (to_device, to_hop, _) = channel(HANDOFF_CAPACITY);
+            let (from_hop, from_device, _) = channel(HANDOFF_CAPACITY);
+            let (writer, reader, hop) = spawn_peer_hop(
+                Stalled,
+                Stalled,
+                began + config.discard_bound(),
+                HopAggregate::new(HOP_AGGREGATE_BYTES),
+            );
+            let pumps = (
+                tokio::spawn(pump_outbound(to_hop, writer)),
+                tokio::spawn(pump_inbound(reader, from_hop)),
+            );
+            let limit = 8 * 1024 * 1024;
+            let request = if post {
+                http::Request::post("/call").body(axum::body::Body::from(vec![1; 1024 * 1024]))
+            } else {
+                http::Request::get("/call").body(axum::body::Body::empty())
+            };
+            let (exchange, head) = begin_paused(
+                request.expect("request"),
+                Arc::new(proxy::policies(limit, limit).expect("the proxy profile")),
+                config,
+                to_device,
+                from_device,
+                PauseSignal::never(),
+            );
+            let call = tokio::spawn(until_over(exchange, pumps, Arc::clone(&abandoned), ()));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(head);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(abandoned.available_permits(), 0);
+            let most = config.discard_bound() + tunnel_cluster::peer_frame::RECORD_SEND_BUDGET;
+            let ended = tokio::time::timeout_at(began + most + Duration::from_secs(1), call)
+                .await
+                .expect("bounded")
+                .expect("the call");
+            hop.finish(Duration::from_secs(1)).await;
+            drop(ended);
+            assert_eq!(abandoned.available_permits(), 1);
+        }
+    }
 
     /// A 4006 alone cannot tell us if an earlier grant let the handler
     /// run. Only the exit's correlated status can supply that evidence.
