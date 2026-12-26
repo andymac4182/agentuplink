@@ -984,11 +984,17 @@ impl StreamsState {
         let mut queued = false;
         for dir in Dir::iter() {
             let diff = self.max_remote[dir as usize] - self.sent_max_remote[dir as usize];
+            let limit = self.max_concurrent_remote_count[dir as usize];
+            let left =
+                self.sent_max_remote[dir as usize].saturating_sub(self.next_remote[dir as usize]);
             // A fixed application stream cap can have fewer than one-eighth of its
             // window free while all previously announced stream IDs are consumed.
-            // Announce every newly available slot so a single completed stream can
-            // be reused without requiring a transient cap increase.
-            if diff > 0 {
+            // Announce every newly available slot once the peer has used half of
+            // them, so a single completed stream can be reused without requiring a
+            // transient cap increase. Before that, a packet for each completed
+            // stream would tell the peer nothing it needs. This runs for every
+            // packet that opens a stream as well, so the peer is told in time.
+            if diff > 0 && (left <= limit / 2 || diff > limit / 8) {
                 pending.max_stream_id[dir as usize] = true;
                 queued = true;
             }
@@ -2986,6 +2992,54 @@ mod tests {
         // Assert that only `smaller_send_window` bytes are accepted
         assert_eq!(stream.write(&data), Ok(smaller_send_window as usize));
         assert_eq!(stream.write(&data), Err(WriteError::Blocked));
+    }
+
+    /// A peer with plenty of stream IDs left isn't told of each one that comes
+    /// free, and one that has used half of them is.
+    #[test]
+    fn stream_ids_are_announced_when_the_peer_needs_them() {
+        let mut server = make(Side::Server);
+        let limit = server.max_concurrent_remote_count[Dir::Uni as usize];
+        assert_eq!(limit, 128);
+        let mut pending = Retransmits::default();
+        let mut index = 0;
+        let mut finish_one = |server: &mut StreamsState, pending: &mut Retransmits| {
+            let id = StreamId::new(Side::Client, Dir::Uni, index);
+            index += 1;
+            let stream = frame::Stream {
+                id,
+                offset: 0,
+                fin: true,
+                data: Bytes::from_static(b"x"),
+            };
+            let _ = server.received(stream, 1).unwrap();
+            let mut recv = RecvStream {
+                id,
+                state: server,
+                pending,
+            };
+            let mut chunks = recv.read(true).unwrap();
+            assert!(chunks.next(1).unwrap().is_some());
+            assert!(chunks.next(1).unwrap().is_none());
+            let _ = chunks.finalize();
+        };
+        // An eighth of them, and one more.
+        for _ in 0..limit / 8 {
+            finish_one(&mut server, &mut pending);
+            assert!(!pending.max_stream_id[Dir::Uni as usize]);
+        }
+        finish_one(&mut server, &mut pending);
+        assert!(pending.max_stream_id[Dir::Uni as usize]);
+
+        // One comes free, and then the peer opens many: it hears of the one.
+        let mut server = make(Side::Server);
+        let mut pending = Retransmits::default();
+        server.max_remote[Dir::Uni as usize] += 1;
+        server.next_remote[Dir::Uni as usize] = limit / 2 - 1;
+        assert!(!server.queue_max_stream_id(&mut pending));
+        server.next_remote[Dir::Uni as usize] = limit / 2;
+        assert!(server.queue_max_stream_id(&mut pending));
+        assert!(pending.max_stream_id[Dir::Uni as usize]);
     }
 
     #[test]
