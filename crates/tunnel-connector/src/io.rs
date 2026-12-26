@@ -435,6 +435,67 @@ mod tests {
         }
     }
 
+    /// With its queue full the writer waits too, and both halves are asleep
+    /// when the answer comes.
+    #[tokio::test]
+    async fn both_halves_wake_when_the_queue_is_full() {
+        for opens in [true, false] {
+            let (sender, body) = write_channel();
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            let opening = async move {
+                answered
+                    .await
+                    .map_err(BoxError::from)
+                    .and_then(|answer| answer)
+            };
+            let stream = TunnelIo::opening(opening, sender);
+            let (mut read, mut write) = tokio::io::split(stream);
+            let reader = tokio::spawn(async move {
+                let mut got = String::new();
+                read.read_to_string(&mut got).await.map(|_| got)
+            });
+            tokio::task::yield_now().await;
+            let writer = tokio::spawn(async move {
+                for _ in 0..=WRITE_QUEUE {
+                    write.write_all(b"ahead").await?;
+                }
+                Ok::<_, io::Error>(())
+            });
+            while body.0.len() < WRITE_QUEUE {
+                tokio::task::yield_now().await;
+            }
+            tokio::task::yield_now().await;
+            assert!(!reader.is_finished() && !writer.is_finished());
+
+            let (reply, reply_body) = write_channel();
+            let refusal: BoxError = "the reason".into();
+            let ends = if opens { Ok(reply_body) } else { Err(refusal) };
+            assert!(answer.send(ends).is_ok(), "waiting");
+            let _ = reply.send(Bytes::from_static(b"answer")).await;
+            drop(reply);
+            let within = Duration::from_secs(5);
+            let got = tokio::time::timeout(within, reader).await;
+            let got = got.expect("the reader wakes").expect("join");
+            if opens {
+                assert_eq!(got.expect("the answer"), "answer");
+                // The answer makes no room.  Only taking what was written does.
+                assert!(!writer.is_finished());
+                let taken = body.collect().await.expect("body").to_bytes();
+                assert_eq!(taken.len(), (WRITE_QUEUE + 1) * b"ahead".len());
+                writer.await.expect("join").expect("written");
+            } else {
+                let wrote = tokio::time::timeout(within, writer).await;
+                let wrote = wrote.expect("the writer wakes").expect("join");
+                // One is told why, and the other that the stream is gone.
+                let mut told = [got.expect_err("refused"), wrote.expect_err("refused")]
+                    .map(|error| error.to_string());
+                told.sort();
+                assert_eq!(told, ["the reason", "the tunnel stream is closed"]);
+                drop(body);
+            }
+        }
+    }
+
     /// The body of a refused stream may still be held, with room in it.
     #[tokio::test]
     async fn a_write_after_a_refusal_fails_at_once() {
