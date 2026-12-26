@@ -1030,7 +1030,9 @@ async fn a_bad_compressed_response_never_ends_cleanly_and_is_traced() {
             };
             let recorded = timeout(BUDGET, async {
                 loop {
-                    let snapshot = finder.http_forward_diagnostics().snapshot();
+                    let snapshot = finder
+                        .http_forward_diagnostics()
+                        .snapshot(&Default::default());
                     if let Some(record) = snapshot.exchanges.into_iter().find(|r| r.role == role) {
                         break record;
                     }

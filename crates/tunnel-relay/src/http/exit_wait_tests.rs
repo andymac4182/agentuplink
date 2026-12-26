@@ -131,7 +131,12 @@ impl Stage {
         let scope = OwnerScope::new(tenant, device);
         let mut held = Vec::new();
         for _ in 0..limits.max_pending_operations_per_owner {
-            held.push(scoped.try_acquire(scope).await.expect("a free slot"));
+            held.push(
+                scoped
+                    .try_acquire(scope, Uuid::nil())
+                    .await
+                    .expect("a free slot"),
+            );
         }
         Self {
             handle,
@@ -537,7 +542,7 @@ async fn a_backlog_of_one_tenant_leaves_room_for_another_tenants_idle_exit() {
         .await;
         let scope = OwnerScope::new(stage.tenant, second);
         for _ in 0..2 {
-            let slot = stage.scoped.try_acquire(scope).await;
+            let slot = stage.scoped.try_acquire(scope, Uuid::nil()).await;
             stage.held.push(slot.expect("a free slot"));
         }
         // Three calls wait for each exit.

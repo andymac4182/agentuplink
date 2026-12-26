@@ -7,6 +7,7 @@
 //! Records contain identifiers, byte counts and closed-vocabulary labels
 //! only; never header values, paths, bodies or credentials.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -649,13 +650,6 @@ fn decode_u32(record: &mut WordReader) -> Option<u32> {
     u32::try_from(record.u64()?).ok()
 }
 
-fn decode_opt_u16(record: &mut WordReader) -> Option<Option<u16>> {
-    match record.opt_u64()? {
-        Some(value) => Some(Some(u16::try_from(value).ok()?)),
-        None => Some(None),
-    }
-}
-
 fn decode_position(record: &mut WordReader) -> Option<HttpRecordPosition> {
     Some(HttpRecordPosition {
         heads: decode_u32(record)?,
@@ -667,51 +661,6 @@ fn decode_position(record: &mut WordReader) -> Option<HttpRecordPosition> {
         partial_received: decode_u32(record)?,
         partial_total: decode_u32(record)?,
         invalid: record.flag()?,
-    })
-}
-
-fn encode_owner_stream(value: &HttpOwnerStreamRecord) -> WordWriter {
-    let mut record = WordWriter::new();
-    record.u64(value.stream_id);
-    record.text(&value.operation_id);
-    record.opt_text(value.request_id.as_deref());
-    record.size(value.receive_buffer_high_water);
-    record.size(value.receive_window);
-    record.size(value.parked_bytes_high_water);
-    record.size(value.replay_bytes_high_water);
-    record.u64(value.sent_bytes);
-    record.u64(value.delivered_bytes);
-    record.label(&LABELS, value.release);
-    record.opt_u64(value.reset_reason.map(u64::from));
-    encode_position(&mut record, &value.request);
-    encode_position(&mut record, &value.response);
-    record.opt_u64(value.reset_sequence);
-    record.opt_u64(value.reset_generation);
-    record.flag(value.reset_deferred_by_freeze);
-    record.flag(value.cancel_sent);
-    record
-}
-
-fn decode_owner_stream(mut record: WordReader) -> Option<HttpOwnerStreamRecord> {
-    let record = &mut record;
-    Some(HttpOwnerStreamRecord {
-        stream_id: record.u64()?,
-        operation_id: record.text()?,
-        request_id: record.opt_text()?,
-        receive_buffer_high_water: record.size()?,
-        receive_window: record.size()?,
-        parked_bytes_high_water: record.size()?,
-        replay_bytes_high_water: record.size()?,
-        sent_bytes: record.u64()?,
-        delivered_bytes: record.u64()?,
-        release: record.label(&LABELS)?,
-        reset_reason: decode_opt_u16(record)?,
-        request: decode_position(record)?,
-        response: decode_position(record)?,
-        reset_sequence: record.opt_u64()?,
-        reset_generation: record.opt_u64()?,
-        reset_deferred_by_freeze: record.flag()?,
-        cancel_sent: record.flag()?,
     })
 }
 
@@ -810,32 +759,63 @@ fn decode_rotation(mut record: WordReader) -> Option<HttpRotationObservation> {
     })
 }
 
-fn encode_forget(value: &HttpForgetRecord) -> WordWriter {
-    let mut record = WordWriter::new();
-    record.u64(value.stream_id);
-    record.text(&value.operation_id);
-    record.opt_text(value.request_id.as_deref());
-    record
+/// What the owner of a device records about its HTTP streams: one record
+/// when a stream is released and one when its `STREAM_FORGET` is queued.
+///
+/// Only the relay's actor writes these and only its snapshot reads them, so
+/// they are plain values of the actor.  The other kinds have recorders and
+/// readers on other tasks and are ledgers in [`Shared`].
+#[derive(Debug, Default)]
+pub(crate) struct OwnerRecords {
+    streams: Latest<HttpOwnerStreamRecord>,
+    forgotten: Latest<HttpForgetRecord>,
 }
 
-fn decode_forget(mut record: WordReader) -> Option<HttpForgetRecord> {
-    Some(HttpForgetRecord {
-        stream_id: record.u64()?,
-        operation_id: record.text()?,
-        request_id: record.opt_text()?,
-    })
+impl OwnerRecords {
+    pub(crate) fn stream(&mut self, record: HttpOwnerStreamRecord) {
+        self.streams.push(record);
+    }
+
+    pub(crate) fn forget(&mut self, record: HttpForgetRecord) {
+        self.forgotten.push(record);
+    }
 }
 
-/// The recorder's cells.  Each record kind is one ledger holding that
+/// The last [`MAX_HTTP_FORWARD_RECORDS`] records of a kind, oldest first,
+/// and how many there have been.
+#[derive(Debug)]
+struct Latest<T> {
+    recorded: u64,
+    kept: VecDeque<T>,
+}
+
+impl<T> Default for Latest<T> {
+    fn default() -> Self {
+        Self {
+            recorded: 0,
+            kept: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> Latest<T> {
+    fn push(&mut self, record: T) {
+        self.recorded = self.recorded.saturating_add(1);
+        if self.kept.len() >= MAX_HTTP_FORWARD_RECORDS {
+            self.kept.pop_front();
+        }
+        self.kept.push_back(record);
+    }
+}
+
+/// The recorder's cells.  Each shared record kind is one ledger holding that
 /// kind's recorded count and its retained records, changed together; the
 /// remaining counters and high-water marks are each reported alone and are
 /// independent of one another and of the ledgers.
 struct Shared {
     arena: Arena,
-    owner_streams: Ledger,
     exchanges: Ledger,
     rotations: Ledger,
-    forgotten: Ledger,
     ingress_rejected_before_admission: AtomicU64,
     principal_sessions_end_sent: AtomicU64,
     principal_sessions_end_failed: AtomicU64,
@@ -856,10 +836,8 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             arena: Arena::new(BLOCKS),
-            owner_streams: Ledger::new(1, &[MAX_HTTP_FORWARD_RECORDS]),
             exchanges: Ledger::new(1, &[MAX_HTTP_FORWARD_RECORDS]),
             rotations: Ledger::new(1, &[MAX_HTTP_FORWARD_RECORDS]),
-            forgotten: Ledger::new(1, &[MAX_HTTP_FORWARD_RECORDS]),
             ingress_rejected_before_admission: AtomicU64::new(0),
             principal_sessions_end_sent: AtomicU64::new(0),
             principal_sessions_end_failed: AtomicU64::new(0),
@@ -1001,11 +979,6 @@ pub(crate) struct LocalProxyTotals {
 }
 
 impl HttpForwardDiagnostics {
-    pub fn record_owner_stream(&self, record: HttpOwnerStreamRecord) {
-        self.inner
-            .push(&self.inner.owner_streams, encode_owner_stream(&record));
-    }
-
     pub fn record_exchange(&self, record: HttpExchangeRecord) {
         self.inner
             .push(&self.inner.exchanges, encode_exchange(&record));
@@ -1014,11 +987,6 @@ impl HttpForwardDiagnostics {
     pub fn record_rotation(&self, record: HttpRotationObservation) {
         self.inner
             .push(&self.inner.rotations, encode_rotation(&record));
-    }
-
-    pub fn record_forget(&self, record: HttpForgetRecord) {
-        self.inner
-            .push(&self.inner.forgotten, encode_forget(&record));
     }
 
     pub fn record_principal_sessions_end(&self, sent: bool) {
@@ -1148,27 +1116,19 @@ impl HttpForwardDiagnostics {
         self.inner.exchanges.park_commits(hook);
     }
 
-    /// The four record kinds are four states read one after another, and
+    /// The two shared record kinds are two states read one after another, and
     /// the lone counters are read alone: nothing a snapshot reports relates
     /// one of them to another.  Within a kind the count and the records are
-    /// one state.
+    /// one state.  `owner` holds the calling actor's own two kinds.
     #[must_use]
-    pub fn snapshot(&self) -> HttpForwardDiagnosticSnapshot {
+    pub(crate) fn snapshot(&self, owner: &OwnerRecords) -> HttpForwardDiagnosticSnapshot {
         let shared = &*self.inner;
         let high_water =
             |mark: &AtomicU64| usize::try_from(mark.load(Ordering::SeqCst)).unwrap_or(usize::MAX);
-        let (
-            Some((owner_streams_recorded, owner_streams)),
-            Some((exchanges_recorded, exchanges)),
-            Some((rotations_recorded, rotations)),
-            Some((forgotten_recorded, forgotten)),
-        ) = (
-            shared.kind(&shared.owner_streams, decode_owner_stream),
+        let (Some((exchanges_recorded, exchanges)), Some((rotations_recorded, rotations))) = (
             shared.kind(&shared.exchanges, decode_exchange),
             shared.kind(&shared.rotations, decode_rotation),
-            shared.kind(&shared.forgotten, decode_forget),
-        )
-        else {
+        ) else {
             return HttpForwardDiagnosticSnapshot {
                 diagnostic_records_dropped: records_dropped(),
                 diagnostic_reads_refused: reads_refused(),
@@ -1178,14 +1138,14 @@ impl HttpForwardDiagnostics {
         };
         HttpForwardDiagnosticSnapshot {
             live_peer_hops: shared.live_hops(),
-            owner_streams,
+            owner_streams: owner.streams.kept.iter().cloned().collect(),
             exchanges,
             rotations,
-            forgotten,
-            owner_streams_recorded,
+            forgotten: owner.forgotten.kept.iter().cloned().collect(),
+            owner_streams_recorded: owner.streams.recorded,
             exchanges_recorded,
             rotations_recorded,
-            forgotten_recorded,
+            forgotten_recorded: owner.forgotten.recorded,
             ingress_rejected_before_admission: read(&shared.ingress_rejected_before_admission),
             principal_sessions_end_sent: read(&shared.principal_sessions_end_sent),
             principal_sessions_end_failed: read(&shared.principal_sessions_end_failed),
@@ -1231,18 +1191,19 @@ mod tests {
     #[test]
     fn records_are_bounded_and_counted() {
         let diagnostics = HttpForwardDiagnostics::default();
+        let mut owner_records = OwnerRecords::default();
         for index in 0..(MAX_HTTP_FORWARD_RECORDS + 3) {
             diagnostics.record_exchange(HttpExchangeRecord {
                 role: "ingress_local",
                 stream_id: Some(index as u64),
                 ..HttpExchangeRecord::default()
             });
-            diagnostics.record_owner_stream(HttpOwnerStreamRecord {
+            owner_records.stream(HttpOwnerStreamRecord {
                 stream_id: index as u64,
                 ..HttpOwnerStreamRecord::default()
             });
         }
-        let snapshot = diagnostics.snapshot();
+        let snapshot = diagnostics.snapshot(&owner_records);
         assert_eq!(snapshot.exchanges.len(), MAX_HTTP_FORWARD_RECORDS);
         assert_eq!(snapshot.owner_streams.len(), MAX_HTTP_FORWARD_RECORDS);
         assert_eq!(
@@ -1327,7 +1288,7 @@ mod tests {
             196_608,
             &pair,
         );
-        let snapshot = diagnostics.snapshot();
+        let snapshot = diagnostics.snapshot(&OwnerRecords::default());
         assert_eq!(snapshot.live_peer_hops.len(), 1);
         let hop = &snapshot.live_peer_hops[0];
         assert_eq!(hop.role, "owner_peer");
@@ -1337,7 +1298,12 @@ mod tests {
         assert_eq!(hop.live.receive_bytes, 340);
         assert_eq!(hop.coincident.smaller(), 120);
         drop(pair);
-        assert!(diagnostics.snapshot().live_peer_hops.is_empty());
+        assert!(
+            diagnostics
+                .snapshot(&OwnerRecords::default())
+                .live_peer_hops
+                .is_empty()
+        );
     }
 
     fn position(seed: u32) -> HttpRecordPosition {
@@ -1358,6 +1324,7 @@ mod tests {
     #[test]
     fn every_record_field_is_retained_exactly() {
         let diagnostics = HttpForwardDiagnostics::default();
+        let mut owner_records = OwnerRecords::default();
         let owner = HttpOwnerStreamRecord {
             stream_id: 7,
             operation_id: "operation-with-a-long-identifier-0123456789".to_owned(),
@@ -1424,11 +1391,11 @@ mod tests {
             operation_id: "op".to_owned(),
             request_id: None,
         };
-        diagnostics.record_owner_stream(owner.clone());
+        owner_records.stream(owner.clone());
         diagnostics.record_exchange(exchange.clone());
         diagnostics.record_exchange(HttpExchangeRecord::default());
         diagnostics.record_rotation(rotation.clone());
-        diagnostics.record_forget(forget.clone());
+        owner_records.forget(forget.clone());
         diagnostics.record_principal_sessions_end(true);
         diagnostics.record_principal_sessions_end(false);
         diagnostics.record_principal_sessions_end(false);
@@ -1436,7 +1403,7 @@ mod tests {
         diagnostics.record_ingress_rejection();
         diagnostics.note_hop_aggregate(9, 2);
         diagnostics.note_hop_aggregate(3, 8);
-        let snapshot = diagnostics.snapshot();
+        let snapshot = diagnostics.snapshot(&owner_records);
         assert_eq!(snapshot.owner_streams, vec![owner]);
         assert_eq!(
             snapshot.exchanges,
@@ -1470,7 +1437,7 @@ mod tests {
         set_send(&first, 500);
         set_receive(&first, 70);
         set_receive(&second, 9);
-        let snapshot = diagnostics.snapshot();
+        let snapshot = diagnostics.snapshot(&OwnerRecords::default());
         assert_eq!(snapshot.live_peer_hops.len(), 2);
         let hop = &snapshot.live_peer_hops[0];
         assert_eq!(
@@ -1489,7 +1456,7 @@ mod tests {
         drop(first);
         let third = Arc::new(HopLivePair::default());
         diagnostics.register_live_hop("owner_peer", None, Some(3), 30, &third);
-        let snapshot = diagnostics.snapshot();
+        let snapshot = diagnostics.snapshot(&OwnerRecords::default());
         let streams: Vec<Option<u64>> = snapshot
             .live_peer_hops
             .iter()
@@ -1503,7 +1470,12 @@ mod tests {
             HopBytePair::default()
         );
         drop((second, third));
-        assert!(diagnostics.snapshot().live_peer_hops.is_empty());
+        assert!(
+            diagnostics
+                .snapshot(&OwnerRecords::default())
+                .live_peer_hops
+                .is_empty()
+        );
     }
 
     /// Both directions noted from two threads: the coincident pair is always
@@ -1538,7 +1510,7 @@ mod tests {
         }
         sender.join().expect("sender finishes");
         receiver.join().expect("receiver finishes");
-        let snapshot = diagnostics.snapshot();
+        let snapshot = diagnostics.snapshot(&OwnerRecords::default());
         assert_eq!(snapshot.live_peer_hops.len(), 1);
         assert_eq!(snapshot.live_peer_hops[0].live, pair.live());
         assert_eq!(snapshot.live_peer_hops[0].coincident, pair.coincident());
@@ -1604,15 +1576,23 @@ mod tests {
         };
         let mut last = 0;
         while writers.iter().any(|writer| !writer.is_finished()) {
-            let recorded = verify(&diagnostics.snapshot());
+            let recorded = verify(&diagnostics.snapshot(&OwnerRecords::default()));
             assert!(recorded >= last);
             last = recorded;
         }
         for writer in writers {
             writer.join().expect("recorder finishes");
         }
-        assert_eq!(verify(&diagnostics.snapshot()), WRITERS * PER_WRITER);
-        assert_eq!(diagnostics.snapshot().label_overflow, 0);
+        assert_eq!(
+            verify(&diagnostics.snapshot(&OwnerRecords::default())),
+            WRITERS * PER_WRITER
+        );
+        assert_eq!(
+            diagnostics
+                .snapshot(&OwnerRecords::default())
+                .label_overflow,
+            0
+        );
     }
 
     /// Two latches offered the same equally good pairs in opposite orders
@@ -1748,7 +1728,7 @@ mod tests {
         assert!(held.smaller() > 0, "both levels were loaded together");
         assert!(held.send_bytes <= send_bound, "{held:?}");
         assert!(held.receive_bytes <= receive_bound, "{held:?}");
-        let snapshot = diagnostics.snapshot();
+        let snapshot = diagnostics.snapshot(&OwnerRecords::default());
         assert_eq!(snapshot.live_peer_hops.len(), 1);
         assert_eq!(snapshot.live_peer_hops[0].live, pair.live());
         assert_eq!(snapshot.live_peer_hops[0].coincident, held);
