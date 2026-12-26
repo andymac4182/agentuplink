@@ -2073,6 +2073,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-redis"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "mesh-test-support"
 version = "0.1.0"
 dependencies = [
@@ -2832,6 +2839,7 @@ dependencies = [
  "atomic-waker",
  "bytes",
  "crossbeam-queue",
+ "mesh-redis",
  "tokio",
 ]
 
@@ -4425,6 +4433,7 @@ dependencies = [
  "tunnel-mcp-export",
  "tunnel-protocol",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4496,7 +4505,6 @@ dependencies = [
  "rustls-webpki",
  "sha2",
  "thiserror 2.0.21",
- "tokio",
  "x509-parser",
 ]
 
@@ -4522,6 +4530,8 @@ dependencies = [
  "tokio-util",
  "tunnel-identity",
  "tunnel-protocol",
+ "tunnel-rush",
+ "tunnel-tcp-start",
 ]
 
 [[package]]
@@ -4629,6 +4639,7 @@ dependencies = [
  "tunnel-http-bridge",
  "tunnel-http-forward",
  "tunnel-identity",
+ "tunnel-rush",
  "url",
  "uuid",
  "webauthn-rs",
@@ -4694,6 +4705,7 @@ dependencies = [
  "tunnel-protocol",
  "tunnel-public",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4701,6 +4713,13 @@ dependencies = [
  "winapi-util",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "tunnel-rush"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -4728,6 +4747,17 @@ dependencies = [
  "uuid",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "tunnel-tcp-start"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -4820,6 +4850,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tunnel-identity",
+ "tunnel-rush",
+ "tunnel-tcp-start",
 ]
 
 [[package]]

@@ -24,11 +24,14 @@ IMAGE = "agentuplink-packets:local"
 MAX_LINE = 2 * 1024 * 1024
 
 DEFAULT_MTU = 65536
-# Only this fixed shell fragment has NET_ADMIN. It runs inside a new Docker
+# Only this fixed shell fragment has NET_ADMIN, with the one helper it starts
+# to vary the delay of the `jitter` link. It runs inside a new Docker
 # network namespace with only lo up. The test inputs arrive
 # over stdin after dropping privileges. No host volume or published port.
 SETUP = r"""
 set -eu
+place=root
+limit=16384
 if [ "$(ip -o link show up | wc -l)" -ne 1 ] || [ -z "$(ip -o link show up dev lo)" ]; then
     echo 'Expected isolated loopback networking' >&2
     exit 2
@@ -42,7 +45,8 @@ pair() {
     ip link add "$send" type veth peer name "$receive"
     ip link set "$send" mtu 65535 up
     ip link set "$receive" mtu 65535 up
-    tc qdisc add dev "$send" root handle 10: netem limit 16384 delay "$delay" "$@"
+    [ "$place" = root ] || tc qdisc add dev "$send" root $split
+    tc qdisc add dev "$send" $place handle 10: netem limit "$limit" delay "$delay" "$@"
     tc qdisc add dev "$receive" clsact
     for proto in 6 17; do
         for side in $selectors; do
@@ -74,6 +78,41 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
         raise SystemExit("Could not keep test packets in order")
 ORDERED
 }
+# A link for the slow-start trials, one pair for each direction. The arguments
+# are the delay in microseconds, Mbit/s, queue bytes, burst bytes, percent of
+# random loss and a seed for jitter. 0 turns a part off.
+shape() {
+    limit=100000
+    delay=$1us
+    # TCP hands whole bursts to the device. The outer tbf is far too fast to
+    # matter, but its small burst splits them, so that every loss and every
+    # place in the queue is one real packet.
+    place="parent 5:1"
+    split="handle 5: tbf rate 20gbit burst 2000 limit 1000000000"
+    extra=
+    [ "$5" = 0 ] || extra="loss random $5%"
+    # With a rate, netem never lets a packet overtake the one before it.
+    [ "$6" = 0 ] || extra="rate 10gbit"
+    pair aubuf auin dport $extra
+    pair auback aubackin sport $extra
+    for device in aubuf auback; do
+        [ "$2" = 0 ] || tc qdisc add dev "$device" parent 10:1 handle 20: tbf \
+            rate "$2mbit" burst "$4" limit "$3"
+    done
+    if [ "$6" != 0 ]; then
+        python3 -I - "$1" "$6" <<'JITTER' | tc -batch - >/dev/null &
+import random, sys, time
+base, seed = map(int, sys.argv[1:])
+draw = random.Random(seed)
+while True:
+    for device in "aubuf", "auback":
+        delay = base + draw.randint(5000, 30000)
+        print(f"qdisc change dev {device} parent 5:1 handle 10: netem limit 100000 delay {delay}us rate 10gbit", flush=True)
+    time.sleep(.05)
+JITTER
+        sleep .3
+    fi
+}
 ports=$1
 delay=100ms
 # Loopback sets the TCP segment size. Its default packs many segments into
@@ -86,6 +125,7 @@ case "$2" in
     direct) ;;
     access) pair aubuf auin dport rate 20mbit
             pair auback aubackin sport rate 100mbit ;;
+    link) shape "$6" "$7" "$8" "$9" "${10}" "${11}" ;;
     *) exit 2 ;;
 esac
 exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs sh -ec '
@@ -110,6 +150,12 @@ def image_id(name):
 
 def command(image, suite, batch, mtu=DEFAULT_MTU):
     mode, _ = plan(suite)[batch]
+    return container(image, mode, f"{PORT} {CALLER_PORT}" if mode in CALLER_MODES else str(PORT), suite, str(batch), str(mtu))
+
+
+def container(image, mode, ports, *args, limits=None, options=()):
+    """One offline container with the fixed setup. `limits` names other TCP ceilings than the mode's own."""
+    limits = limits or mode
     settings = {
         # Keep loopback IPv6. The IPv4-only veth pair must stay unnumbered
         # so IPv6 address discovery does not contaminate rate calibration.
@@ -117,24 +163,23 @@ def command(image, suite, batch, mtu=DEFAULT_MTU):
         **{f"net.ipv4.conf.{scope}.{key}": value for scope in ("all", "default")
            for key, value in (("route_localnet", "1"), ("accept_local", "1"), ("rp_filter", "0"))},
     }
-    if mode in TCP_LIMITS:
+    if limits in TCP_LIMITS:
         settings.update({f"net.ipv4.{name}": " ".join(map(str, values))
-                         for name, values in TCP_LIMITS[mode].items()})
+                         for name, values in TCP_LIMITS[limits].items()})
     return [
         "docker", "run", "--pull=never", "--rm", "--init", "--network", "none",
         "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "SETUID", "--cap-add", "SETGID",
         "--cap-add", "NET_ADMIN", "--security-opt", "no-new-privileges", "--read-only",
         "--tmpfs", "/tmp:rw,exec,nosuid,nodev,mode=1777,size=768m", "--pids-limit", "1024",
         *(arg for k, v in settings.items() for arg in ("--sysctl", f"{k}={v}")),
-        "-i", "--entrypoint", "/bin/sh", image, "-ec", SETUP, "packet-test",
-        f"{PORT} {CALLER_PORT}" if mode in CALLER_MODES else str(PORT), mode, suite, str(batch), str(mtu),
+        *options, "-i", "--entrypoint", "/bin/sh", image, "-ec", SETUP, "packet-test", ports, mode, *args,
     ]
 
 
-def inputs(output, root=HERE.parent):
+def inputs(output, root=HERE.parent, sources=SOURCES):
     digests = {}
     with tarfile.open(fileobj=output, mode="w") as archive:
-        for name in SOURCES:
+        for name in sources:
             path = root / name
             require(path.resolve() == path and path.is_file() and path.stat().st_size <= MAX_LINE,
                     "Expected regular files in the test checkout")
@@ -447,7 +492,12 @@ def run(options):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "slow-start":
+        import http_load_slow_start
+        return http_load_slow_start.main(argv[1:], image_id, container, inputs)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     epilog="Use slow-start --help to compare the opt-in TCP slow start with the default.")
     parser.add_argument("suite", choices=SUITES)
     parser.add_argument("--image", default=IMAGE, help="trusted local packet-test image")
     parser.add_argument("--mtu", type=int, choices=(1500, DEFAULT_MTU), default=DEFAULT_MTU,

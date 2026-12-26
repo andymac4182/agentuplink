@@ -1,10 +1,12 @@
 # HTTP versions on links that lose packets
 
-**Between relays, HTTP/3 is the right default on every link that loses
-packets.** Beside four downloads, small calls took 6 to 65 times as long over
+**Between relays, HTTP/3 is the right default for small calls on every link that
+loses packets.** Beside four downloads, they took 6 to 65 times as long over
 HTTP/2 and HTTP/1.1. Only on a clean link that is full do those two answer
-sooner. **For an exit the HTTP version changes little**, because all its calls
-share one ordered stream.
+sooner. **Large transfers on a long link that loses 1% or more are the
+exception:** at 80 ms, four downloads together got half the speed over HTTP/3.
+**For an exit the HTTP version changes little**, because all its calls share one
+ordered stream.
 
 **The congestion control matters more than the version.** With 1% loss at 20
 ms, BBR made four downloads together 42 to 59 times as fast between relays and 8
@@ -22,10 +24,12 @@ How to turn it on:
 | Up to 20 ms, no loss | All fine. `http2` halves the wait of small calls at 20 ms while downloads fill the link. HTTP/3 is 2.7 times as fast for one download there | WebSocket |
 | 80 ms, no loss | **HTTP/3**: 2 to 3 times the download speed | WebSocket: about twice the speed for four downloads |
 | 1 ms, 1% loss or more | **HTTP/3** | **HTTP/3**: up to twice the speed, and the slowest 1% wait half as long or less |
-| Any other link with loss | **HTTP/3** | About equal, and slow on all three. HTTP/3 refused the fewest calls |
+| 20 ms with loss | **HTTP/3** | About equal, and slow on all three. At 3% HTTP/3 refused no call, and the others did |
+| 80 ms, 0.1% loss | **HTTP/3** | WebSocket or HTTP/2. HTTP/3 was the slowest: small calls took 11 to 22% longer, and one download got 70 to 75% of their speed |
+| 80 ms, 1% loss or more | **HTTP/3** for small calls. HTTP/2 and HTTP/1.1 carry several downloads twice as fast, 0.1 to 0.2 MB/s in place of 0.05 to 0.09 | About equal, and very slow on all three. HTTP/3 refused the fewest calls |
 | With loss, and the link is yours alone | **HTTP/3 with BBR** | WebSocket with BBR for speed, HTTP/3 with BBR for the slowest calls at 20 ms |
 
-So the default between relays can stay. An exit's default is `websocket`, and
+So the default between relays can stay, because calls are what people wait for. An exit's default is `websocket`, and
 that fits clean links. Only exits on near links that lose packets, such as weak
 Wi-Fi to a relay close by, gain from `masque` alone.
 
@@ -91,6 +95,9 @@ One download alone, MB/s:
   four windows of 384 KiB, which leaves the queue partly empty.
 - **HTTP/2 and HTTP/1.1 are alike,** since `http1` carries HTTP/2 inside one
   WebSocket.
+- **At 80 ms with 1% loss or more, four downloads over HTTP/3 got half as much:**
+  0.09 against 0.18 MB/s, and 0.05 against 0.11 or 0.12 at 3%. One download
+  alone was no slower. Why is not known yet.
 - **From 80 ms a window limits TCP:** 384 KiB for each stream, 4.7 MB/s.
 
 No call failed.
@@ -157,9 +164,15 @@ One download alone, MB/s:
   downloads.
 - **WebSocket has no window of its own.** The other two have one of 256 KiB for
   everything an exit sends, which holds back several downloads from 20 ms up.
-- **At 80 ms with 1% loss, 58 to 110 of 375 small calls were refused** on CUBIC
-  (`503`, some `429`), because the calls before them had not ended. At 3% it was
-  157 to 213. HTTP/3 had the fewest. With BBR none was.
+- **On long links with loss, some of the 375 small calls were refused** (`503`,
+  some `429`), because the calls before them had not ended. HTTP/3 had the
+  fewest. With BBR none was. In each of three rounds:
+
+  | Round trip, loss | HTTP/3 | HTTP/2 | HTTP/1.1 |
+  | --- | ---: | ---: | ---: |
+  | 20 ms, 3% | 0, 0, 0 | 0, 0, 10 | 30, 68, 59 |
+  | 80 ms, 1% | 64, 51, 59 | 83, 71, 72 | 79, 106, 145 |
+  | 80 ms, 3% | 161, 170, 140 | 198, 167, 181 | 236, 205, 197 |
 
 ## BBR beside other traffic
 

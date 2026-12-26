@@ -1224,8 +1224,12 @@ async fn a_link_that_was_cut_off_for_less_than_four_seconds_is_kept() -> TestRes
                 sleep(Duration::from_millis(50)).await;
             };
             let silent_for = mended.elapsed();
-            let kept =
-                answered && open.finish().await.is_ok() && open.recv_response().await.is_ok();
+            let finished = open.finish().await;
+            let answer = open.recv_response().await.map(|_| ());
+            let kept = answered && finished.is_ok() && answer.is_ok();
+            if answered && !kept {
+                eprintln!("the open request: {finished:?}, then {answer:?}");
+            }
             eprintln!("cut for {cut:?} at {phase:?}: kept {kept}, silent {silent_for:?} more");
             let expected = cut < Duration::from_secs(4);
             if kept != expected {

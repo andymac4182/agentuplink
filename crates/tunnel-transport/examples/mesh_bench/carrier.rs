@@ -60,10 +60,17 @@ pub struct Tuning {
 }
 
 impl Tuning {
-    pub fn new(options: &Options) -> Self {
+    pub fn new(options: &Options) -> Result<Self, Error> {
         let mode = options.text("mode", "h3");
         let connections = if mode.starts_with("h1") { 128 } else { 1 };
-        Self {
+        let mtu = options.number("mtu", 1452);
+        let initial_mtu = options.number("initial-mtu", 1200);
+        // Reject impossible controls instead of measuring a wrapped value
+        // or letting Quinn clamp the requested ceiling to a higher start.
+        if !(1200..=65_527).contains(&mtu) || !(1200..=mtu).contains(&initial_mtu) {
+            return Err("expected 1200 <= --initial-mtu <= --mtu <= 65527".into());
+        }
+        Ok(Self {
             connections: options.number("conns", connections) as usize,
             streams: options.number("streams", 128) as usize,
             stream_window: options.number("stream-window", 0),
@@ -71,14 +78,14 @@ impl Tuning {
             bbr: options.text("cc", "cubic") == "bbr",
             udp_buffer: options.number("udp-buffer", 0) as usize,
             gso: options.number("gso", 1) == 1,
-            mtu: options.number("mtu", 1452) as u16,
-            initial_mtu: options.number("initial-mtu", 1200) as u16,
+            mtu: mtu as u16,
+            initial_mtu: initial_mtu as u16,
             ack_every: options.number("ack-every", 0),
             h2_frame: options.number("h2-frame", 0) as u32,
             io_thread: options.number("io-thread", 0) == 1,
             nodelay: options.number("nodelay", 1) == 1,
             mode,
-        }
+        })
     }
 
     fn limits(&self) -> PeerTransportLimits {
@@ -89,55 +96,79 @@ impl Tuning {
         if self.connection_window > 0 {
             limits.max_connection_body_bytes = self.connection_window as usize;
         }
-        if self.carrier().is_some() {
-            if self.stream_window > 0 {
-                limits.stream_window_bytes = self.stream_window as usize;
-            }
-            if self.bbr {
-                limits.congestion = PeerCongestion::Bbr;
-            }
+        if self.carrier().is_some() && self.stream_window > 0 {
+            limits.stream_window_bytes = self.stream_window as usize;
+        }
+        // Both HTTP/3 names use the relay's actual congestion policy. A BBR
+        // experiment must not also switch to Quinn's default flow control.
+        if self.bbr {
+            limits.congestion = PeerCongestion::Bbr;
         }
         limits
     }
 
-    /// The peer transport's own QUIC settings, or the same with the changes
-    /// asked for.
-    fn quic(&self, limits: &PeerTransportLimits) -> Option<Arc<quinn::TransportConfig>> {
-        // The relays' own transport takes BBR from its limits. Its other
-        // settings stay, credit that streams share among them.
-        let changed = self.stream_window > 0
-            || (self.bbr && self.carrier().is_none())
-            || !self.gso
-            || self.mtu != 1452
-            || self.initial_mtu != 1200
-            || self.ack_every > 0;
-        if !changed {
-            return None;
+    fn quic_overrides(&self) -> bool {
+        matches!(self.mode.as_str(), "h3" | "http3")
+            && (self.stream_window > 0
+                || !self.gso
+                || self.mtu != 1452
+                || self.initial_mtu != 1200
+                || self.ack_every > 0)
+    }
+
+    fn tune_quic(&self, quic: &mut quinn::TransportConfig) -> Result<(), Error> {
+        if !self.gso {
+            quic.enable_segmentation_offload(false);
         }
-        let mut quic = quinn::TransportConfig::default();
-        quic.max_idle_timeout(Some(
-            quinn::IdleTimeout::try_from(limits.effective_liveness_timeout()).expect("idle"),
-        ))
-        .keep_alive_interval(Some(limits.effective_keep_alive_interval()))
-        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(self.streams as u32))
-        .max_concurrent_uni_streams(quinn::VarInt::from_u32(16))
-        .enable_segmentation_offload(self.gso)
-        .initial_mtu(self.initial_mtu);
-        let mut discovery = quinn::MtuDiscoveryConfig::default();
-        discovery.upper_bound(self.mtu);
-        quic.mtu_discovery_config(Some(discovery));
+        if self.initial_mtu != 1200 {
+            quic.initial_mtu(self.initial_mtu);
+        }
+        if self.mtu != 1452 {
+            let mut discovery = quinn::MtuDiscoveryConfig::default();
+            discovery.upper_bound(self.mtu);
+            quic.mtu_discovery_config(Some(discovery));
+        }
         if self.stream_window > 0 {
-            quic.stream_receive_window(quinn::VarInt::from_u64(self.stream_window).expect("var"));
-        }
-        if self.bbr {
-            quic.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+            // Only an explicit stream-window experiment opts out of shared
+            // stream credit. Keep the connection's send and receive limits.
+            quic.stream_receive_window(quinn::VarInt::from_u64(self.stream_window)?);
         }
         if self.ack_every > 0 {
             let mut acks = quinn::AckFrequencyConfig::default();
-            acks.ack_eliciting_threshold(quinn::VarInt::from_u64(self.ack_every).expect("var"));
+            acks.ack_eliciting_threshold(quinn::VarInt::from_u64(self.ack_every)?);
             quic.ack_frequency_config(Some(acks));
         }
-        Some(Arc::new(quic))
+        Ok(())
+    }
+
+    fn server_config(
+        &self,
+        pem: &Pem,
+        limits: &PeerTransportLimits,
+    ) -> Result<quinn::ServerConfig, Error> {
+        let mut config = load_peer_server_config_from_pem(&pem.chain, &pem.key, &pem.ca)?;
+        limits.apply_to_server_config(&mut config)?;
+        if self.quic_overrides() {
+            self.tune_quic(Arc::get_mut(&mut config.transport).ok_or("shared benchmark config")?)?;
+        }
+        Ok(config)
+    }
+
+    fn client_config(
+        &self,
+        pem: &Pem,
+        limits: &PeerTransportLimits,
+    ) -> Result<quinn::ClientConfig, Error> {
+        let mut config = load_peer_client_config_from_pem(&pem.chain, &pem.key, &pem.ca)?;
+        if self.quic_overrides() {
+            // Quinn exposes only the server's transport field. The fixtures
+            // are dual-use. Build the identical transport during setup and
+            // carry over just that field, leaving the client TLS untouched.
+            config.transport_config(self.server_config(pem, limits)?.transport);
+        } else {
+            limits.apply_to_client_config(&mut config)?;
+        }
+        Ok(config)
     }
 
     /// The relays' own transport this mode names, for the modes that measure
@@ -522,7 +553,7 @@ pub struct Exchange {
 
 impl Client {
     pub fn new(options: &Options, peer: SocketAddr) -> Result<Self, Error> {
-        let tuning = Tuning::new(options);
+        let tuning = Tuning::new(options)?;
         let pem = Pem::read(options)?;
         let alpn: &[u8] = if tuning.h2() { b"h2" } else { b"http/1.1" };
         let tls = (tuning.mode != "h3" && tuning.secure())
@@ -532,11 +563,7 @@ impl Client {
         let pool = match tuning.mode.as_str() {
             "h3" => {
                 let limits = tuning.limits();
-                let mut config = load_peer_client_config_from_pem(&pem.chain, &pem.key, &pem.ca)?;
-                limits.apply_to_client_config(&mut config)?;
-                if let Some(quic) = tuning.quic(&limits) {
-                    config.transport_config(quic);
-                }
+                let config = tuning.client_config(&pem, &limits)?;
                 let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
                 endpoint.set_default_client_config(config);
                 Pool::H3(
@@ -585,8 +612,7 @@ impl Client {
             mode => {
                 let carrier: PeerCarrier = mode.parse()?;
                 let limits = tuning.limits();
-                let mut config = load_peer_client_config_from_pem(&pem.chain, &pem.key, &pem.ca)?;
-                limits.apply_to_client_config(&mut config)?;
+                let config = tuning.client_config(&pem, &limits)?;
                 let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
                 endpoint.set_default_client_config(config);
                 Pool::H3(
@@ -797,27 +823,50 @@ impl Client {
 
 /// Serve this mode until the process ends.
 pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
-    let tuning = Tuning::new(options);
+    let tuning = Tuning::new(options)?;
     let pem = Pem::read(options)?;
     let carrier = tuning.carrier();
     if tuning.mode == "h3" || carrier.is_some() {
         let limits = tuning.limits();
-        let mut config = load_peer_server_config_from_pem(&pem.chain, &pem.key, &pem.ca)?;
-        limits.apply_to_server_config(&mut config)?;
-        if let Some(quic) = tuning.quic(&limits) {
-            config.transport_config(quic);
-        }
+        let config = tuning.server_config(&pem, &limits)?;
         let server = PeerServer::new_with_pin_provider(
             endpoint(Some(config), listen, &tuning)?,
             pem.pins()?,
             limits,
             |_: &TlsIdentity, _: &Request<()>| true,
             |_: TlsIdentity, request: Request<()>, mut stream: PeerServerStream| async move {
-                let path = request.uri().to_string();
+                let uri = request.into_parts().0.uri;
+                let mut received = 0;
+                // Three head barriers with identical URI lengths. /call keeps the
+                // original immediate response. /seen waits for a whole envelope
+                // (a read can include coalesced body bytes). /done waits for FIN.
+                match uri.path() {
+                    "/seen" => {
+                        while received < load::ENVELOPE as u64 {
+                            let Some(chunk) = stream.recv_chunk().await? else {
+                                stream.cancel();
+                                return Ok(());
+                            };
+                            received += chunk.len() as u64;
+                        }
+                    }
+                    "/done" => {
+                        while let Some(part) = stream.recv_chunk().await? {
+                            received += part.len() as u64;
+                        }
+                    }
+                    _ => {}
+                }
                 let head = Response::new(());
                 stream.send_response(head).await?;
                 let (send, receive) = stream.split();
-                let _ = load::answer(&path, Send::H3Server(send), Receive::H3Server(receive)).await;
+                let _ = load::answer(
+                    uri,
+                    received,
+                    Send::H3Server(send),
+                    Receive::H3Server(receive),
+                )
+                .await;
                 Ok(())
             },
         )?;
@@ -884,9 +933,9 @@ async fn serve_h2(stream: Box<dyn Io>, tuning: &Tuning) -> Result<(), Error> {
     while let Some(request) = connection.accept().await {
         let (request, mut respond) = request?;
         tokio::spawn(async move {
-            let path = request.uri().to_string();
+            let (head, body) = request.into_parts();
             let send = respond.send_response(Response::new(()), false)?;
-            load::answer(&path, Send::H2(send), Receive::H2(request.into_body())).await
+            load::answer(head.uri, 0, Send::H2(send), Receive::H2(body)).await
         });
     }
     Ok(())
@@ -894,15 +943,10 @@ async fn serve_h2(stream: Box<dyn Io>, tuning: &Tuning) -> Result<(), Error> {
 
 async fn serve_h1(stream: Box<dyn Io>) -> Result<(), Error> {
     let service = hyper::service::service_fn(|request: Request<Incoming>| async move {
-        let path = request.uri().to_string();
+        let (head, incoming) = request.into_parts();
         let (chunks, body) = channel_body();
         tokio::spawn(async move {
-            load::answer(
-                &path,
-                Send::H1(Some(chunks)),
-                Receive::H1(request.into_body()),
-            )
-            .await
+            load::answer(head.uri, 0, Send::H1(Some(chunks)), Receive::H1(incoming)).await
         });
         Ok::<_, Infallible>(Response::new(body))
     });
@@ -914,4 +958,103 @@ async fn serve_h1(stream: Box<dyn Io>) -> Result<(), Error> {
 
 pub const fn record_bytes() -> usize {
     RECORD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tuning(mode: &str) -> Tuning {
+        let mut options = Options::default();
+        options.0.insert("mode".to_owned(), mode.to_owned());
+        options.0.insert("cc".to_owned(), "bbr".to_owned());
+        Tuning::new(&options).unwrap()
+    }
+
+    #[test]
+    fn mtu_controls_do_not_wrap_or_silently_raise_the_ceiling() {
+        let setup = |initial: u64, ceiling: u64| {
+            let mut options = Options::default();
+            options.0.insert("initial-mtu".into(), initial.to_string());
+            options.0.insert("mtu".into(), ceiling.to_string());
+            Tuning::new(&options)
+        };
+        assert!(setup(1199, 1452).is_err());
+        assert!(setup(1453, 1452).is_err());
+        assert!(setup(1200, 65_528).is_err());
+        assert!(setup(1200, 65_536 + 1452).is_err());
+        assert!(setup(65_536 + 1200, 1452).is_err());
+        assert_eq!(setup(1200, 1200).unwrap().mtu, 1200);
+        assert_eq!(setup(1200, 4096).unwrap().mtu, 4096);
+    }
+
+    #[test]
+    fn quic_bbr_alone_uses_the_unmodified_peer_profile_on_both_paths() {
+        for mode in ["http3", "h3"] {
+            let t = tuning(mode);
+            assert_eq!(t.limits().congestion, PeerCongestion::Bbr);
+            assert!(!t.quic_overrides());
+        }
+    }
+
+    fn profile() -> quinn::TransportConfig {
+        let mut config = quinn::TransportConfig::default();
+        let limits = PeerTransportLimits::default();
+        let windows = mesh_transport::flow::PeerWindows {
+            stream_bytes: limits.max_stream_body_bytes,
+            connection_bytes: limits.max_connection_body_bytes,
+            streams: limits.max_streams_per_connection,
+        };
+        assert!(windows.apply_initial(&mut config).unwrap());
+        config
+            .share_stream_receive_window()
+            .keep_alive_interval(Some(Duration::from_secs(7)));
+        config
+    }
+
+    #[test]
+    fn quic_ack_and_packet_tuning_preserve_negotiated_credit() {
+        for mode in ["http3", "h3"] {
+            let mut t = tuning(mode);
+            t.ack_every = 6;
+            t.gso = false;
+            t.initial_mtu = 1280;
+            t.mtu = 1400;
+            assert!(t.quic_overrides());
+            let mut actual = profile();
+            t.tune_quic(&mut actual).unwrap();
+            let mut expected = profile();
+            let mut acks = quinn::AckFrequencyConfig::default();
+            acks.ack_eliciting_threshold(quinn::VarInt::from_u32(6));
+            let mut mtu = quinn::MtuDiscoveryConfig::default();
+            mtu.upper_bound(1400);
+            expected
+                .ack_frequency_config(Some(acks))
+                .enable_segmentation_offload(false)
+                .initial_mtu(1280)
+                .mtu_discovery_config(Some(mtu));
+            // These fields have no public getters. Compare all visible
+            // settings, including the negotiated windows and sharing flag.
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
+    }
+
+    #[test]
+    fn quic_stream_override_is_explicit_and_separate_from_tcp() {
+        for mode in ["http1", "http2", "http3", "h3"] {
+            let mut t = tuning(mode);
+            t.stream_window = 65536;
+            if matches!(mode, "http1" | "http2") {
+                assert_eq!(t.limits().stream_window_bytes, 65536);
+                assert!(!t.quic_overrides());
+            } else {
+                assert!(t.quic_overrides());
+                let mut actual = profile();
+                t.tune_quic(&mut actual).unwrap();
+                let mut expected = profile();
+                expected.stream_receive_window(quinn::VarInt::from_u32(65536));
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            }
+        }
+    }
 }
