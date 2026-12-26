@@ -13,6 +13,7 @@ mod forward;
 mod handler;
 mod join;
 mod key;
+mod sealed;
 
 use std::{
     path::{Path, PathBuf},
@@ -30,6 +31,7 @@ pub use allow::{Rule, Rules};
 pub use approval::{Asked, Request, ask, leave};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
 pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder, SignIn};
+pub use sealed::Sealing;
 
 use crate::{
     ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LocalExport,
@@ -63,6 +65,9 @@ pub struct ConnectorOptions {
     /// What may be opened through this device ([`Rules`]).  It is read again
     /// while the connector runs, and may come to be later.
     pub allow_file: Option<PathBuf>,
+    /// Take connections that the relay cannot read.  `None` leaves all as it
+    /// is without them.
+    pub sealing: Option<Sealing>,
 }
 
 /// What the session, the heartbeat and the streams see of each other.
@@ -73,6 +78,7 @@ struct Shared {
     rules: watch::Sender<Rules>,
     /// For connections that people open through this device.
     places: Arc<Semaphore>,
+    sealed: Option<sealed::Sealed>,
 }
 
 /// The public CAs as one PEM bundle.
@@ -129,7 +135,14 @@ pub async fn run(
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION"),
     });
+    let sealed = match options.sealing {
+        Some(sealing) => {
+            Some(sealed::Sealed::open(sealing, &options.state_dir, observer.clone()).await?)
+        }
+        None => None,
+    };
     let shared = Arc::new(Shared {
+        sealed,
         observer,
         connected: watch::Sender::new(false),
         origin: watch::Sender::new(None),
@@ -269,6 +282,9 @@ impl Connector {
             }
         })?;
         shared.origin.send_replace(Some(configuration.origin));
+        if let Some(sealed) = &shared.sealed {
+            sealed.at(&configuration.hostname).await.map_err(failed)?;
+        }
         let mut options = ConnectOptions::new(self.config(&configuration, connection)?);
         options.cancellation = stop.child_token();
         let export = HttpExport {
