@@ -211,9 +211,13 @@ pub(super) async fn pump_owner(
             last_peer_inbound = Instant::now();
             match record.kind() {
                 // Refused only by a relay that is stopping. The end of the
-                // queue or of the session ends the pump, not a late ACK.
+                // queue or of the session ends the pump, not a late ACK, and
+                // nothing more is read.
                 PeerRecordKind::CompleteDeviceData => {
-                    let _ = handle.inbound_data(carrier.clone(), record.body()).await;
+                    let taken = handle.inbound_data(carrier.clone(), record.body());
+                    if taken.await.is_err() {
+                        return std::future::pending().await;
+                    }
                 }
                 // The ingress's proof of life while its device is idle.  It is
                 // not device data: it never reaches the actor.  Answer one for
