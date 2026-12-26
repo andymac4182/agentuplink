@@ -26,6 +26,8 @@ use zeroize::Zeroizing;
 const DEVICE_CA_KEY: &str = "device-ca-key.pem";
 const DEVICE_CA: &str = "device-ca.pem";
 const ROOT_SECRET: &str = "root-secret";
+/// The directory with the keys of tenants that came from another server.
+const MOVED_KEYS: &str = "moved-keys";
 
 const CA_YEARS: i32 = 30;
 /// A connector enrolls before every session, so a certificate only has to
@@ -58,6 +60,7 @@ impl std::error::Error for KeysError {}
 
 /// The files of `public.state_dir`.
 pub struct State {
+    directory: PathBuf,
     root: hmac::Key,
     device_ca_pem: String,
     device_ca_key: KeyPair,
@@ -117,15 +120,10 @@ impl State {
                 .map(Zeroizing::new)
                 .map_err(|error| KeysError::Io(path, error))
         };
-        let secret = Zeroizing::new(
-            URL_SAFE_NO_PAD
-                .decode(read(ROOT_SECRET)?.trim())
-                .ok()
-                .filter(|secret| secret.len() == SECRET_LEN)
-                .ok_or(KeysError::Invalid("root secret"))?,
-        );
+        let secret = read_secret(&read(ROOT_SECRET)?)?;
         Ok(Self {
-            root: hmac::Key::new(hmac::HMAC_SHA256, &secret),
+            directory: directory.to_owned(),
+            root: hmac::Key::new(hmac::HMAC_SHA256, &*secret),
             device_ca_key: KeyPair::from_pem(&read(DEVICE_CA_KEY)?)
                 .map_err(|_| KeysError::Invalid("device authority key"))?,
             device_ca_pem: read(DEVICE_CA)?.to_string(),
@@ -143,13 +141,76 @@ impl State {
         signing_key(&derive(&self.root, "edge", ""))
     }
 
-    pub fn tenant(&self, tenant: Uuid, generation: u32) -> Result<Keys, KeysError> {
-        let secret = derive(&self.root, "tenant", &format!("{tenant}:{generation}"));
+    /// The keys of a tenant.  `moved` is the generation of those it came with
+    /// from another server.
+    ///
+    /// # Errors
+    /// The file of a key that came along, when it is missing or damaged.
+    pub fn tenant(
+        &self,
+        tenant: Uuid,
+        generation: u32,
+        moved: Option<u32>,
+    ) -> Result<Keys, KeysError> {
+        let secret = self.tenant_secret(tenant, generation, moved)?;
         let secret = hmac::Key::new(hmac::HMAC_SHA256, &*secret);
         Ok(Keys {
             sign_in: signing_key(&derive(&secret, "sign-in", ""))?,
             secret,
         })
+    }
+
+    /// What all keys of a tenant come from.
+    pub(crate) fn tenant_secret(
+        &self,
+        tenant: Uuid,
+        generation: u32,
+        moved: Option<u32>,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, KeysError> {
+        if moved != Some(generation) {
+            return Ok(derive(
+                &self.root,
+                "tenant",
+                &format!("{tenant}:{generation}"),
+            ));
+        }
+        let path = self.moved_key(tenant, generation);
+        let text = std::fs::read_to_string(&path)
+            .map(Zeroizing::new)
+            .map_err(|error| KeysError::Io(path, error))?;
+        read_secret(&text)
+    }
+
+    fn moved_key(&self, tenant: Uuid, generation: u32) -> PathBuf {
+        let name = format!("{}-{generation}", tenant.simple());
+        self.directory.join(MOVED_KEYS).join(name)
+    }
+
+    /// Keep the key that a tenant came with from another server.  Every relay
+    /// needs the file.
+    ///
+    /// # Errors
+    /// A file that cannot be written, or that holds another key.
+    pub(crate) fn keep_key(
+        &self,
+        tenant: Uuid,
+        generation: u32,
+        secret: &[u8; SECRET_LEN],
+    ) -> Result<(), KeysError> {
+        let directory = self.directory.join(MOVED_KEYS);
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| KeysError::Io(directory.clone(), error))?;
+        let path = self.moved_key(tenant, generation);
+        if path.exists() {
+            let kept = self.tenant_secret(tenant, generation, Some(generation))?;
+            return if *kept == *secret {
+                Ok(())
+            } else {
+                Err(KeysError::Exists(path))
+            };
+        }
+        let name = format!("{}-{generation}", tenant.simple());
+        write_new(&directory, &name, &URL_SAFE_NO_PAD.encode(secret))
     }
 
     /// A certificate for the key a device showed.
@@ -224,6 +285,18 @@ impl Keys {
     }
 }
 
+/// A secret as [`write_new`] was given it.
+pub(crate) fn read_secret(text: &str) -> Result<Zeroizing<[u8; SECRET_LEN]>, KeysError> {
+    let bytes = URL_SAFE_NO_PAD.decode(text.trim()).map(Zeroizing::new);
+    let bytes = bytes.map_err(|_| KeysError::Invalid("secret"))?;
+    let mut secret = Zeroizing::new([0; SECRET_LEN]);
+    if bytes.len() != SECRET_LEN {
+        return Err(KeysError::Invalid("secret"));
+    }
+    secret.copy_from_slice(&bytes);
+    Ok(secret)
+}
+
 fn derive(key: &hmac::Key, purpose: &str, value: &str) -> Zeroizing<[u8; SECRET_LEN]> {
     let mut context = hmac::Context::with_key(key);
     context.update(&(purpose.len() as u64).to_be_bytes());
@@ -287,9 +360,12 @@ mod tests {
         ));
         let state = State::load(&directory).unwrap();
         let (ann, bob, id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let keys = |tenant, generation| state.tenant(tenant, generation).unwrap();
+        let keys = |tenant, generation| state.tenant(tenant, generation, None).unwrap();
         let first = keys(ann, 1);
-        let again = State::load(&directory).unwrap().tenant(ann, 1).unwrap();
+        let again = State::load(&directory)
+            .unwrap()
+            .tenant(ann, 1, None)
+            .unwrap();
         assert_eq!(first.sign_in.public(), again.sign_in.public());
         assert_eq!(first.connector_secret(id), again.connector_secret(id));
         let mint = first.signing_key("mint").unwrap();
@@ -299,6 +375,31 @@ mod tests {
             assert_ne!(first.sign_in.public(), other.sign_in.public());
             assert_ne!(first.connector_secret(id), other.connector_secret(id));
         }
+
+        // Bob moves here with his own.
+        let other = std::env::temp_dir().join(format!("public-keys-{}", Uuid::new_v4()));
+        State::create(&other).unwrap();
+        let there = State::load(&other).unwrap();
+        assert!(there.tenant(bob, 1, Some(1)).is_err());
+        there
+            .keep_key(bob, 1, &state.tenant_secret(bob, 1, None).unwrap())
+            .unwrap();
+        there
+            .keep_key(bob, 1, &state.tenant_secret(bob, 1, None).unwrap())
+            .unwrap();
+        assert!(matches!(
+            there.keep_key(bob, 1, &[7; SECRET_LEN]),
+            Err(KeysError::Exists(_))
+        ));
+        let moved = there.tenant(bob, 1, Some(1)).unwrap();
+        assert_eq!(moved.sign_in.public(), keys(bob, 1).sign_in.public());
+        assert_eq!(
+            moved.connector_secret(id),
+            keys(bob, 1).connector_secret(id)
+        );
+        let next = there.tenant(bob, 2, Some(1)).unwrap();
+        assert_ne!(next.sign_in.public(), keys(bob, 2).sign_in.public());
+        std::fs::remove_dir_all(&other).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -532,9 +532,9 @@ use crate::{
         TaskClosureScope, TaskClosureStage,
     },
     peer_runtime::{
-        InboundPeerRequest, OWNER_NOT_READY_RETRY_AFTER_MS, PeerExchangeRecv, PeerExchangeSend,
-        PeerIngressHandler, PeerOpenDiagnostic, PeerOpenDiagnosticStage, PeerRuntime,
-        PeerRuntimeError, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
+        InboundPeerRequest, OWNER_NOT_READY_RETRY_AFTER_MS, OwnerReadAt, PeerExchangeRecv,
+        PeerExchangeSend, PeerIngressHandler, PeerOpenDiagnostic, PeerOpenDiagnosticStage,
+        PeerRuntime, PeerRuntimeError, STREAM_LIMIT_RETRY_AFTER_MS, device_authentication_context,
         forwarded_consumer_bearer,
     },
     peer_transport_diagnostics::{PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole},
@@ -1493,7 +1493,7 @@ async fn echo(
             PeerFaultRole::Ingress,
             PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
         );
-        match consumer_route(&state, &peer, scope).await {
+        match consumer_route(&state, &peer, scope, None).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -1843,7 +1843,7 @@ async fn echo_stream(
     );
     if let Some(peer) = state.peer.clone() {
         let scope = OwnerScope::new(grant.tenant_id, device_id);
-        match consumer_route(&state, &peer, scope).await {
+        match consumer_route(&state, &peer, scope, None).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -3683,6 +3683,39 @@ async fn remote_device_route(
     }
 }
 
+/// How long a device's data socket is held for an owner that does not answer.
+/// Shorter than the ten seconds after which owner and device give this socket
+/// up and start another.
+const DATA_ROUTE_WAIT: Duration = Duration::from_secs(8);
+
+/// [`remote_device_route`] for a data socket.  Where unreachable peers are
+/// tolerated, a relay stays ready while it cannot reach the owner of some
+/// devices.  A device that replaces a data socket it lost to the same cut may
+/// come here.  Closing its socket would cost it one of its three attempts, and
+/// the next one starts only ten seconds later, so the socket waits a while for
+/// the owner to answer (task row M7-C244).
+async fn reachable_data_route(
+    state: &HttpState,
+    identity: &TlsIdentity,
+) -> Result<Option<(Arc<PeerRuntime>, OwnerRoute)>, DeviceRouteError> {
+    let deadline = tokio::time::Instant::now() + DATA_ROUTE_WAIT;
+    loop {
+        let found = remote_device_route(state, identity, false).await?;
+        let Some((peer, route)) = &found else {
+            return Ok(found);
+        };
+        if !peer.misses(route) {
+            return Ok(found);
+        }
+        while peer.misses(route) {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(found);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
 fn cluster_unready_response(state: &HttpState) -> Option<Response> {
     (!cluster_is_ready(state)).then(|| {
         // E1-34: which prerequisite was missing when public work was refused.
@@ -3765,17 +3798,27 @@ async fn handle_control_ingress(
             // transport failure while a local one reported the exact terminal
             // diagnostic, for the same condition.
             let device = identity.role_id().to_owned();
+            let tolerant = peer.tolerates_unreachable();
+            let mut answered = false;
             let forwarded = Box::pin(handle_remote_device_control(
                 &mut socket,
                 identity,
                 peer,
                 route,
+                &mut answered,
             ))
             .await;
             if let Err(error) = forwarded {
                 // M6-C38/M6-C43: every owner refusal no retry can fix reaches
                 // the device typed, exactly as the owner-local path closes it.
-                if let Some((close, refusal)) = remote_control_refusal_close(&error) {
+                // M7-C237: so does the claim of a relay that is gone.  It holds
+                // for up to 30 s, and a device that is told so asks again
+                // within five; an untyped close it takes for an outage, and
+                // waits up to a minute.
+                let lost_owner = tolerant && !answered && is_unreachable_owner(&error);
+                if let Some((close, refusal)) = remote_control_refusal_close(&error)
+                    .or_else(|| lost_owner.then(|| (owner_busy_close(), "owner_unreachable")))
+                {
                     log_device_refusal("control_forwarded", refusal, &device);
                     let _ = send_device_socket(&mut socket, close).await;
                 }
@@ -3818,7 +3861,7 @@ async fn handle_data_ingress(
     ticket: String,
     state: HttpState,
 ) {
-    match Box::pin(remote_device_route(&state, &identity, false)).await {
+    match Box::pin(reachable_data_route(&state, &identity)).await {
         Ok(Some((peer, route))) => {
             let forwarded = Box::pin(handle_remote_device_data(
                 socket, identity, ticket, peer, route,
@@ -3847,8 +3890,9 @@ async fn consumer_route(
     state: &HttpState,
     peer: &PeerRuntime,
     scope: OwnerScope,
+    known: Option<OwnerReadAt>,
 ) -> Result<OwnerRoute, PeerRuntimeError> {
-    peer.locate(scope, |owner| state.handle.holds_session(owner))
+    peer.locate(scope, known, |owner| state.handle.holds_session(owner))
         .await
 }
 
@@ -3859,11 +3903,22 @@ fn is_no_live_owner(error: &PeerRuntimeError) -> bool {
     )
 }
 
+/// Whether the relay that holds a device's claim did not answer at all.
+fn is_unreachable_owner(error: &PeerRuntimeError) -> bool {
+    match error {
+        PeerRuntimeError::PeerAbsent { .. } => true,
+        PeerRuntimeError::Transport(error) => !matches!(error, PeerTransportError::Capacity),
+        _ => false,
+    }
+}
+
+/// `answered` is set when the owner has sent anything.
 async fn handle_remote_device_control(
     socket: &mut masque::DeviceSocket,
     identity: TlsIdentity,
     peer: Arc<PeerRuntime>,
     route: OwnerRoute,
+    answered: &mut bool,
 ) -> Result<(), PeerRuntimeError> {
     let request_id = Uuid::new_v4().to_string();
     let destination = Destination::new(route.owner_token().clone(), Uuid::nil());
@@ -3913,6 +3968,7 @@ async fn handle_remote_device_control(
                 }
                 ForwardedControlEvent::Peer(remote) => {
                     let Some(record) = remote? else { break; };
+                    *answered = true;
                     match record.kind() {
                         PeerRecordKind::CompleteControlText => {
                             let text = record.as_text().map_err(PeerRuntimeError::Frame)?;
@@ -4190,10 +4246,34 @@ async fn handle_peer_ingress_inner(
     let now = Utc::now();
     // Every refusal before the stream is split is answered on this request's
     // own stream (task row M7-C110); see `reject_owner_changed`.
-    let owner = match catalog
-        .current_owner(destination.tenant_id, destination.device_id, now)
-        .await
-    {
+    // A permitted consumer's read brings the ownership with it.  Any other
+    // request reads ownership by itself.  The answers are judged in the order
+    // below either way: a request for another owner is refused as that
+    // whatever its credential is.
+    let owner_access = authenticate_forwarded_consumer(&oidc, &catalog, &envelope).await;
+    // A catalog that failed that read is not read again for the owner: the
+    // two waits would add up, and the ingress would give up on this refusal.
+    // It never evaluated the credential: retryable, as for the public
+    // boundary (2aefebca).  Only a rejected credential is a 401.
+    if let Some(Err(tunnel_catalog::OidcError::Catalog(_))) = &owner_access {
+        let _ = request.reject_owner_not_ready().await;
+        return Err(PeerRuntimeError::Membership(
+            OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
+        ));
+    }
+    let owner = match &owner_access {
+        Some(Ok((_, Some(tunnel_catalog::ServiceRead::Device(read))))) => read.owner.clone(),
+        _ => None,
+    };
+    let owner = match owner {
+        Some(read) => Ok(read.0),
+        None => {
+            catalog
+                .current_owner(destination.tenant_id, destination.device_id, now)
+                .await
+        }
+    };
+    let owner = match owner {
         Ok(Some(owner)) => owner,
         Ok(None) => {
             // The owner the request named no longer holds the device.  The
@@ -4241,37 +4321,15 @@ async fn handle_peer_ingress_inner(
             "peer envelope rejected".to_owned(),
         ));
     };
-    let owner_access = match &envelope.request {
-        InternalRequest::ConsumerStreams(stream) => {
-            let authorization = format!("Bearer {}", stream.bearer.token());
-            match oidc
-                .authenticate_for_scope(
-                    &*catalog,
-                    &authorization,
-                    Some(destination.tenant_id),
-                    &stream.required_scope,
-                )
-                .await
-            {
-                Ok(access) => Some(access),
-                Err(error) => {
-                    // A catalog the owner could not read never evaluated the
-                    // credential: retryable, as for the public boundary
-                    // (2aefebca).  Only a rejected credential is a 401.
-                    if matches!(error, tunnel_catalog::OidcError::Catalog(_)) {
-                        let _ = request.reject_owner_not_ready().await;
-                        return Err(PeerRuntimeError::Membership(
-                            OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
-                        ));
-                    }
-                    let _ = request.reject_refused(StatusCode::UNAUTHORIZED).await;
-                    return Err(PeerRuntimeError::Membership(
-                        "consumer authentication failed".to_owned(),
-                    ));
-                }
-            }
+    let (owner_access, service_read) = match owner_access {
+        None => (None, None),
+        Some(Ok((access, read))) => (Some(access), read),
+        Some(Err(_)) => {
+            let _ = request.reject_refused(StatusCode::UNAUTHORIZED).await;
+            return Err(PeerRuntimeError::Membership(
+                "consumer authentication failed".to_owned(),
+            ));
         }
-        _ => None,
     };
     if envelope
         .validate(now, &verified_peer, &destination, owner_access.as_ref())
@@ -4330,6 +4388,7 @@ async fn handle_peer_ingress_inner(
                 access.expires_at,
                 crate::HTTP_FORWARD_SERVICE_TYPE,
                 crate::HTTP_FORWARD_OPERATION,
+                service_read,
             )
             .await
             {
@@ -4378,6 +4437,7 @@ async fn handle_peer_ingress_inner(
                 destination.device_id,
                 destination.service_id,
                 access.expires_at,
+                service_read,
             )
             .await
             {
@@ -4463,12 +4523,61 @@ async fn resolve_peer_device(
     Ok(device)
 }
 
+/// Authenticate the consumer a forwarded request names, reading the device,
+/// service and grant it addresses in the same authority operation where the
+/// catalog can.  `None` for a request that carries no consumer.
+///
+/// The read is this owner's own and is made for this request; nothing the
+/// forwarding relay read is used.
+async fn authenticate_forwarded_consumer(
+    oidc: &OidcVerifier,
+    catalog: &SharedCatalog,
+    envelope: &RequestEnvelope,
+) -> Option<
+    Result<
+        (
+            tunnel_catalog::ValidatedAccessToken,
+            Option<tunnel_catalog::ServiceRead>,
+        ),
+        tunnel_catalog::OidcError,
+    >,
+> {
+    let InternalRequest::ConsumerStreams(stream) = &envelope.request else {
+        return None;
+    };
+    let destination = &envelope.destination;
+    let authorization = format!("Bearer {}", stream.bearer.token());
+    let tenant = Some(destination.tenant_id);
+    // A filesystem session reads its own service and grant revision.
+    let reads_service = stream.required_scope == crate::HTTP_FORWARD_OPERATION
+        || stream.required_scope == crate::ECHO_OPERATION;
+    Some(if reads_service {
+        oidc.authenticate_for_service(
+            &**catalog,
+            &authorization,
+            tenant,
+            tunnel_catalog::ServiceQuery::Device {
+                device_id: destination.device_id,
+                service_id: destination.service_id,
+                operation: &stream.required_scope,
+                owner: true,
+            },
+        )
+        .await
+    } else {
+        oidc.authenticate_for_scope(&**catalog, &authorization, tenant, &stream.required_scope)
+            .await
+            .map(|access| (access, None))
+    })
+}
+
 async fn owner_stream_grant(
     catalog: &SharedCatalog,
     consumer: &tunnel_catalog::AuthenticatedConsumer,
     device_id: Uuid,
     service_id: Uuid,
     expires_at: chrono::DateTime<Utc>,
+    read: Option<tunnel_catalog::ServiceRead>,
 ) -> Result<tunnel_catalog::GrantSnapshot, PeerRuntimeError> {
     owner_stream_grant_of_type(
         catalog,
@@ -4478,11 +4587,13 @@ async fn owner_stream_grant(
         expires_at,
         crate::ECHO_SERVICE_TYPE,
         crate::ECHO_OPERATION,
+        read,
     )
     .await
     .map(|(grant, _)| grant)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn owner_stream_grant_of_type(
     catalog: &SharedCatalog,
     consumer: &tunnel_catalog::AuthenticatedConsumer,
@@ -4491,11 +4602,29 @@ async fn owner_stream_grant_of_type(
     expires_at: chrono::DateTime<Utc>,
     service_type: &str,
     operation: &str,
+    read: Option<tunnel_catalog::ServiceRead>,
 ) -> Result<(tunnel_catalog::GrantSnapshot, serde_json::Value), PeerRuntimeError> {
-    let Some(device) = catalog
-        .visible_device(consumer, device_id, Utc::now())
-        .await
-        .map_err(|_| PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned()))?
+    // The device and the grant are one consistent authority read: the one
+    // made with the consumer's identity, or one of its own.
+    let (device, grant) = match read {
+        Some(tunnel_catalog::ServiceRead::Device(read))
+            if read.device_id == device_id && read.service_id == service_id =>
+        {
+            (read.device, read.grant)
+        }
+        Some(_) => {
+            return Err(PeerRuntimeError::Membership(
+                OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
+            ));
+        }
+        None => catalog
+            .visible_device_and_grant(consumer, device_id, service_id, Utc::now())
+            .await
+            .map_err(|_| {
+                PeerRuntimeError::Membership(OWNER_DEVICE_CATALOG_UNAVAILABLE.to_owned())
+            })?,
+    };
+    let Some(device) = device
         .filter(|device| device.tenant_id == consumer.tenant_id && device.device_id == device_id)
     else {
         return Err(PeerRuntimeError::Membership(
@@ -4519,12 +4648,11 @@ async fn owner_stream_grant_of_type(
         .map_or(serde_json::Value::Null, |candidate| {
             candidate.capabilities.clone()
         });
-    let grant = catalog
-        .authorize(consumer, device_id, service_id, Utc::now(), Utc::now())
-        .await
-        .map_err(|_| PeerRuntimeError::Membership(OWNER_AUTHORIZATION_UNAVAILABLE.to_owned()))?
+    // The read above can be a round trip older than this check, so the
+    // deadline is judged again here with the scope and the operation.
+    let grant = grant
         .ok_or_else(|| PeerRuntimeError::Membership("service is not authorized".to_owned()))?;
-    if !grant.permissions.allows(operation) {
+    if !grant.permits(consumer, device_id, service_id, operation, Utc::now()) {
         return Err(PeerRuntimeError::Membership(
             "service is not authorized".to_owned(),
         ));
@@ -4791,6 +4919,7 @@ async fn handle_peer_device_data(
     };
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
+    let ended = registration.ended.clone();
     let result: Result<(), PeerRuntimeError> = async {
         if let Err(error) = send.respond(StatusCode::OK).await {
             handle.record_peer_transport_diagnostic(
@@ -4801,20 +4930,18 @@ async fn handle_peer_device_data(
             );
             return Err(error);
         }
-        forwarded_data::pump_owner(
-            &handle,
-            device_id,
-            &carrier,
-            &mut registration.rx,
-            &mut send,
-            &mut recv,
-        )
-        .await
+        forwarded_data::pump_owner(&handle, device_id, &mut registration, &mut send, &mut recv)
+            .await
     }
     .await;
     if let Err(error) = &result {
         // Recorded before the forwarded data carrier is disconnected.
         handle.record_peer_fault(fault, error);
+    }
+    // A reset takes back what the other relay has not read yet. Finishing the
+    // stream would have it all delivered to an exit whose session is over.
+    let reset = result.is_err() || ended.is_cancelled();
+    if reset {
         send.cancel();
         recv.cancel();
     }
@@ -4826,6 +4953,7 @@ async fn handle_peer_device_data(
         cleanup.disarm();
     }
     match result {
+        Ok(()) if reset => Ok(()),
         Ok(()) => match send.finish().await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -5558,7 +5686,7 @@ async fn finish_control_task(
 }
 
 async fn handle_data(
-    mut socket: masque::DeviceSocket,
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     handle: RelayHandle,
@@ -5567,10 +5695,18 @@ async fn handle_data(
         masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
         masque::DeviceSocket::Masque(_) => DataPath::Masque,
     };
-    let mut registration = match Box::pin(handle.attach_data(identity, ticket, path)).await {
-        Ok(value) => value,
-        Err(_) => return,
+    let Ok(registration) = Box::pin(handle.attach_data(identity, ticket, path)).await else {
+        return;
     };
+    Box::pin(serve_data(socket, registration, handle)).await;
+}
+
+/// Carry one attached data socket until either side ends it.
+async fn serve_data(
+    mut socket: masque::DeviceSocket,
+    mut registration: DataRegistration,
+    handle: RelayHandle,
+) {
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let mut warm = registration
@@ -5591,6 +5727,8 @@ async fn handle_data(
         }
     };
     let rx = &mut registration.rx;
+    let ended = &registration.ended;
+    let draining = &registration.draining;
     // EC-061: see `handle_control`.  Every break below sets this first.
     // Deliberately uninitialised: every exit from the loop below assigns a
     // cause before it breaks, and leaving this without a default makes the
@@ -5603,7 +5741,19 @@ async fn handle_data(
     let mut write_abandoned = false;
     loop {
         tokio::select! {
-            inbound = socket.next() => {
+            // The session is gone. What is still queued was admitted under
+            // an ownership or a credential that may be gone with it.
+            () = ended.cancelled() => {
+                let close = send_device_socket(&mut socket, Message::Close(None));
+                write_abandoned = !warm::within_limit(close).await;
+                closure_cause = TaskClosureCause::ServerClose;
+                break;
+            }
+            inbound = socket.next(), if !draining.is_cancelled() => {
+                // Both can be ready at once.
+                if draining.is_cancelled() {
+                    continue;
+                }
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
                         let inbound = warm
@@ -5619,7 +5769,10 @@ async fn handle_data(
                                 write_abandoned = sent.is_err();
                                 sent
                             }
-                            None => socket.send_data(pong, &carrier, &handle).await,
+                            None => {
+                                let write = socket.send_data(pong, &carrier, &handle);
+                                unless_ended(ended, &mut write_abandoned, write).await
+                            }
                         };
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5636,14 +5789,24 @@ async fn handle_data(
                 }
             }
             outbound = rx.recv() => {
+                // Both can be ready at once. Nothing that was queued counts
+                // any more, a barrier least of all: it would vouch for frames
+                // that were never written.
+                if ended.is_cancelled() {
+                    let close = send_device_socket(&mut socket, Message::Close(None));
+                    write_abandoned = !warm::within_limit(close).await;
+                    closure_cause = TaskClosureCause::ServerClose;
+                    break;
+                }
                 match outbound {
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
                         let (bytes, mut charge) = bytes.into_parts();
-                        let sent = socket.send_data(
+                        let write = socket.send_data(
                             Message::Binary(bytes.into()),
                             &carrier,
                             &handle,
-                        ).await;
+                        );
+                        let sent = unless_ended(ended, &mut write_abandoned, write).await;
                         charge.release();
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5658,7 +5821,11 @@ async fn handle_data(
                         if warm.as_ref().is_some_and(warm::WarmSocket::limits_writes) {
                             write_abandoned = !warm::within_limit(close).await;
                         } else {
-                            let _ = close.await;
+                            tokio::select! {
+                                biased;
+                                _ = close => {}
+                                () = ended.cancelled() => write_abandoned = true,
+                            }
                         }
                         closure_cause = TaskClosureCause::ServerClose;
                         break;
@@ -5673,7 +5840,10 @@ async fn handle_data(
                         write_abandoned = sent.is_err();
                         sent
                     }
-                    None => socket.send_data(ping, &carrier, &handle).await,
+                    None => {
+                        let write = socket.send_data(ping, &carrier, &handle);
+                        unless_ended(ended, &mut write_abandoned, write).await
+                    }
                 };
                 if let Err(cause) = sent {
                     closure_cause = cause;
@@ -5704,6 +5874,23 @@ async fn handle_data(
         drop(socket);
     }
     finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
+}
+
+/// Wait for a write to an exit, but no longer than its session lasts. A write
+/// given up may have stopped half way, so nothing may follow it.
+async fn unless_ended(
+    ended: &tokio_util::sync::CancellationToken,
+    write_abandoned: &mut bool,
+    write: impl Future<Output = Result<(), TaskClosureCause>>,
+) -> Result<(), TaskClosureCause> {
+    tokio::select! {
+        biased;
+        sent = write => sent,
+        () = ended.cancelled() => {
+            *write_abandoned = true;
+            Err(TaskClosureCause::ServerClose)
+        }
+    }
 }
 
 /// EC-061: the single exit of the owner-local data carrier task.
@@ -5953,7 +6140,9 @@ where
 fn peer_transport_diagnostic_outcome(error: &PeerRuntimeError) -> PeerTransportDiagnosticOutcome {
     match error {
         PeerRuntimeError::Transport(error) => match error {
-            PeerTransportError::Timeout => PeerTransportDiagnosticOutcome::TimedOut,
+            PeerTransportError::Timeout | PeerTransportError::Silent => {
+                PeerTransportDiagnosticOutcome::TimedOut
+            }
             PeerTransportError::GoAway => PeerTransportDiagnosticOutcome::GoAway,
             PeerTransportError::Cancelled => PeerTransportDiagnosticOutcome::Cancelled,
             PeerTransportError::H3(_) => PeerTransportDiagnosticOutcome::H3Error,
@@ -7600,6 +7789,29 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "{error}: a new owner never sends the old catch-all"
             );
+        }
+    }
+
+    /// M7-C237: only an owner that did not answer is told to the device as a
+    /// claim that will end, and never one that refused or a relay that is full.
+    #[test]
+    fn only_a_relay_that_did_not_answer_leaves_a_claim_to_wait_out() {
+        for lost in [
+            PeerRuntimeError::PeerAbsent { retry_after_ms: 1 },
+            PeerRuntimeError::Transport(super::PeerTransportError::Silent),
+            PeerRuntimeError::Transport(super::PeerTransportError::Timeout),
+        ] {
+            assert!(super::is_unreachable_owner(&lost), "{lost}");
+        }
+        for other in [
+            PeerRuntimeError::Transport(super::PeerTransportError::Capacity),
+            PeerRuntimeError::Membership("not ready".to_owned()),
+            PeerRuntimeError::PeerIdentityMismatch,
+            PeerRuntimeError::Capacity { retry_after_ms: 1 },
+            PeerRuntimeError::RemoteStatus(StatusCode::SERVICE_UNAVAILABLE),
+            PeerRuntimeError::RemoteStatus(StatusCode::UNAUTHORIZED),
+        ] {
+            assert!(!super::is_unreachable_owner(&other), "{other}");
         }
     }
 

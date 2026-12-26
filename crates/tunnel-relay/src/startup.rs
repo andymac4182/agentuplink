@@ -17,7 +17,7 @@ use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_cluster::membership::TrustedPublisherKey;
 use tunnel_protocol::congestion::MasqueCongestion;
 use tunnel_transport::{
-    PeerCarrier, PeerClient, PeerCongestion, PeerTcpListener, PeerTransportLimits,
+    PeerCarrier, PeerClient, PeerCongestion, PeerSilence, PeerTcpListener, PeerTransportLimits,
     RotatingPeerIdentity, SharedPeerPins, SpkiSha256, spki_sha256_from_der,
 };
 
@@ -533,6 +533,14 @@ pub async fn start_cluster(
         Duration::from_secs(cluster.peer_idle_timeout_seconds),
         Duration::from_secs(cluster.peer_drain_timeout_seconds),
     )?;
+    if let Some(links) = cluster.peer_links {
+        peer_limits = peer_limits.spreading_over(links);
+    }
+    if cluster.tolerated_unreachable_peers > 0 {
+        // One lost relay costs its own devices alone, so it may be given up
+        // before the liveness timeout.
+        peer_limits = peer_limits.noticing_silence(PeerSilence::default());
+    }
     peer_limits.congestion = match cluster.peer_congestion {
         MasqueCongestion::Cubic => PeerCongestion::Cubic,
         MasqueCongestion::Bbr => PeerCongestion::Bbr,
@@ -603,7 +611,8 @@ pub async fn start_cluster(
     let peer_capacity = peer_limits
         .max_connections
         .min(peer_limits.max_streams_per_connection);
-    let peer_readiness = Arc::new(PeerReadiness::new(1)?);
+    let peer_readiness =
+        Arc::new(PeerReadiness::new(1)?.tolerating(cluster.tolerated_unreachable_peers));
     // Relay liveness (E1-14): this process's own beacon, and the bounded
     // reads of its peers' beacons that let the route refresh excuse a peer
     // shared evidence says is gone.  Availability only: it is never an input
@@ -924,6 +933,10 @@ fn required_peer_routes(
         .collect()
 }
 
+/// How often relays that do not answer are asked again between two passes,
+/// where the cluster goes on without them.
+const PEER_ANSWERS_AGAIN: Duration = Duration::from_secs(1);
+
 async fn peer_refresh_loop(
     membership: Arc<MembershipRuntime>,
     pins: SharedPeerPins,
@@ -935,6 +948,8 @@ async fn peer_refresh_loop(
 ) {
     let mut ticker = tokio::time::interval(interval.min(Duration::from_secs(5)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut again = tokio::time::interval(PEER_ANSWERS_AGAIN);
+    again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // E1-43: readiness is held false from the moment signed membership stops
     // matching the installed route evidence, so the pass that installs and
     // probes the new set runs on that publication and not up to a tick later.
@@ -956,6 +971,20 @@ async fn peer_refresh_loop(
                 }
             }
             _ = ticker.tick() => {}
+            // A relay that was cut off for a moment is not kept out until the
+            // next pass.  This records nothing: only a pass does, so a lost
+            // relay is found to be gone as slowly as before.
+            _ = again.tick(), if peer.misses_a_route() => {
+                let targets = required_peer_routes(&membership, &local_node_id);
+                let answers = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    answers = peer.unreachable_route_answers(targets) => answers,
+                };
+                if !answers {
+                    continue;
+                }
+                ticker.reset();
+            }
         }
         // One refresh pass.
         {

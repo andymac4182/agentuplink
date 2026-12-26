@@ -406,7 +406,9 @@ async fn machines(
     let origin_port = arguments.fleet()?.origin_port;
     let directory = store.directory().await.map_err(|error| error.to_string())?;
     let tenant = directory.tenants.get(TENANT).ok_or("no tenant")?.id;
-    let keys = state.tenant(tenant, 1).map_err(|error| error.to_string())?;
+    let keys = state
+        .tenant(tenant, 1, None)
+        .map_err(|error| error.to_string())?;
     let mut exits = Vec::with_capacity(count);
     let people = store.of_tenant(tenant);
     for index in 0..count {

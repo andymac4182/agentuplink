@@ -160,6 +160,8 @@ pub enum ResourceLimit {
     StreamBytes,
     /// Per-connection encoded bytes.
     ConnectionBytes,
+    /// Encoded bytes of all connections with one [`TotalBytes`].
+    TotalBytes,
     /// Per-stream record metadata entries.
     StreamRecords,
     /// Per-connection record metadata entries.
@@ -181,6 +183,7 @@ impl fmt::Display for ResourceLimit {
         let name = match self {
             Self::StreamBytes => "stream bytes",
             Self::ConnectionBytes => "connection bytes",
+            Self::TotalBytes => "bytes of all connections",
             Self::StreamRecords => "stream records",
             Self::ConnectionRecords => "connection records",
             Self::StreamDataRecords => "stream data records",
@@ -261,8 +264,34 @@ pub struct ResourceUsage {
     pub active_streams: usize,
 }
 
+/// What all the budgets made with [`ConnectionBudget::within`] may hold
+/// together, so that many connections have one bound.
+#[derive(Clone, Debug)]
+pub struct TotalBytes {
+    held: Arc<AtomicUsize>,
+    maximum: usize,
+}
+
+impl TotalBytes {
+    /// A total with nothing charged to it.
+    #[must_use]
+    pub fn new(maximum: usize) -> Self {
+        Self {
+            held: Arc::default(),
+            maximum,
+        }
+    }
+
+    /// Bytes charged now.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Debug)]
 struct ConnectionState {
+    total: Option<TotalBytes>,
     bytes: AtomicUsize,
     records: AtomicUsize,
     data_records: AtomicUsize,
@@ -272,14 +301,39 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
-    fn new() -> Self {
+    fn new(total: Option<TotalBytes>) -> Self {
         Self {
+            total,
             bytes: AtomicUsize::new(0),
             records: AtomicUsize::new(0),
             data_records: AtomicUsize::new(0),
             control_records: AtomicUsize::new(0),
             control_bytes: AtomicUsize::new(0),
             active_streams: AtomicUsize::new(0),
+        }
+    }
+
+    fn take_bytes(&self, charged: usize) -> Result<(), ResourceError> {
+        let limit = ResourceLimit::ConnectionBytes;
+        acquire(&self.bytes, CONNECTION_BYTE_BUDGET, charged, limit)?;
+        if let Some(total) = &self.total
+            && let Err(error) = acquire(
+                &total.held,
+                total.maximum,
+                charged,
+                ResourceLimit::TotalBytes,
+            )
+        {
+            self.bytes.fetch_sub(charged, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn give_bytes(&self, charged: usize) {
+        self.bytes.fetch_sub(charged, Ordering::AcqRel);
+        if let Some(total) = &self.total {
+            total.held.fetch_sub(charged, Ordering::AcqRel);
         }
     }
 
@@ -339,7 +393,15 @@ impl ConnectionBudget {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(ConnectionState::new()),
+            inner: Arc::new(ConnectionState::new(None)),
+        }
+    }
+
+    /// An empty budget whose bytes also count for `total`.
+    #[must_use]
+    pub fn within(total: &TotalBytes) -> Self {
+        Self {
+            inner: Arc::new(ConnectionState::new(Some(total.clone()))),
         }
     }
 
@@ -359,6 +421,13 @@ impl ConnectionBudget {
                 data_records: AtomicUsize::new(0),
             }),
         })
+    }
+
+    /// Whether anything else holds this budget: a stream, a record that was
+    /// kept, or whoever is about to open one.
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
     }
 
     /// Return the current connection-wide usage.
@@ -494,12 +563,7 @@ impl StreamBudget {
             held.control_bytes = true;
         }
 
-        if let Err(error) = acquire(
-            &held.connection.bytes,
-            CONNECTION_BYTE_BUDGET,
-            charged,
-            ResourceLimit::ConnectionBytes,
-        ) {
+        if let Err(error) = held.connection.take_bytes(charged) {
             held.release();
             return Err(error);
         }
@@ -549,12 +613,7 @@ impl StreamBudget {
             });
         }
         let connection = Arc::clone(&self.inner.connection);
-        acquire(
-            &connection.bytes,
-            CONNECTION_BYTE_BUDGET,
-            bytes,
-            ResourceLimit::ConnectionBytes,
-        )?;
+        connection.take_bytes(bytes)?;
         let control_bytes = if kind.is_some_and(PeerRecordKind::is_control) {
             if let Err(error) = acquire(
                 &connection.control_bytes,
@@ -562,7 +621,7 @@ impl StreamBudget {
                 bytes,
                 ResourceLimit::ControlBytes,
             ) {
-                connection.bytes.fetch_sub(bytes, Ordering::AcqRel);
+                connection.give_bytes(bytes);
                 return Err(error);
             }
             bytes
@@ -575,7 +634,7 @@ impl StreamBudget {
             bytes,
             ResourceLimit::StreamBytes,
         ) {
-            connection.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            connection.give_bytes(bytes);
             if control_bytes != 0 {
                 connection
                     .control_bytes
@@ -609,6 +668,42 @@ impl StreamBudget {
         let reservation = self.reserve(kind, body.len())?;
         let owned = Bytes::copy_from_slice(body);
         PeerRecord::from_reserved(kind, owned, reservation)
+    }
+
+    /// Encode one record whose body is `parts` in order, straight into the
+    /// buffer a transport sends.
+    ///
+    /// The body is copied once and charged once, as the encoded record, until
+    /// the record and every handle to its bytes are gone.  [`Self::record_from_slice`] and
+    /// [`PeerRecord::encode_charged`] make and charge two copies of it.
+    pub fn encode_parts(
+        &self,
+        kind: PeerRecordKind,
+        parts: &[&[u8]],
+    ) -> Result<EncodedRecord, PeerFrameError> {
+        let body_len = parts
+            .iter()
+            .fold(0_usize, |len, part| len.saturating_add(part.len()));
+        if body_len > kind.max_body() {
+            return Err(PeerFrameError::BodyTooLarge {
+                kind,
+                length: body_len,
+                maximum: kind.max_body(),
+            });
+        }
+        let reservation = self.reserve(kind, body_len)?;
+        let mut encoded = BytesMut::with_capacity(PREFIX_LEN + body_len);
+        put_prefix(&mut encoded, kind, body_len);
+        for part in parts {
+            encoded.extend_from_slice(part);
+        }
+        validate_body(kind, &encoded[PREFIX_LEN..])?;
+        Ok(EncodedRecord {
+            wire: Bytes::from_owner(ChargedWire {
+                bytes: encoded,
+                _reservation: reservation,
+            }),
+        })
     }
 
     /// Return the current stream-local usage.
@@ -676,9 +771,7 @@ impl HeldReservation {
             self.stream.bytes.fetch_sub(self.charged, Ordering::AcqRel);
         }
         if self.connection_bytes {
-            self.connection
-                .bytes
-                .fetch_sub(self.charged, Ordering::AcqRel);
+            self.connection.give_bytes(self.charged);
         }
         if self.stream_records {
             self.stream.records.fetch_sub(1, Ordering::AcqRel);
@@ -774,9 +867,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.stream.bytes.fetch_sub(self.charged, Ordering::AcqRel);
-        self.connection
-            .bytes
-            .fetch_sub(self.charged, Ordering::AcqRel);
+        self.connection.give_bytes(self.charged);
         self.stream.records.fetch_sub(1, Ordering::AcqRel);
         self.connection.records.fetch_sub(1, Ordering::AcqRel);
         if self.kind == PeerRecordKind::CompleteDeviceData {
@@ -825,8 +916,7 @@ impl Drop for CopyReservation {
         self.connection
             .as_ref()
             .expect("nonzero copy has connection")
-            .bytes
-            .fetch_sub(self.bytes, Ordering::AcqRel);
+            .give_bytes(self.bytes);
         if self.control_bytes != 0 {
             self.connection
                 .as_ref()
@@ -890,6 +980,41 @@ impl Deref for ChargedBytes {
 
     fn deref(&self) -> &Self::Target {
         &self.bytes
+    }
+}
+
+/// One encoded record.  Its charge belongs to the buffer, so it ends when the
+/// last handle does: a transport that keeps a cancelled send's bytes keeps
+/// them charged.
+pub struct EncodedRecord {
+    wire: Bytes,
+}
+
+struct ChargedWire {
+    bytes: BytesMut,
+    _reservation: Reservation,
+}
+
+impl AsRef<[u8]> for ChargedWire {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for EncodedRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EncodedRecord")
+            .field("len", &self.wire.len())
+            .finish()
+    }
+}
+
+impl EncodedRecord {
+    /// A handle to the encoded bytes, which carries their charge.
+    #[must_use]
+    pub fn wire(&self) -> Bytes {
+        self.wire.clone()
     }
 }
 
@@ -1111,6 +1236,14 @@ impl PeerRecord {
         S: Into<StreamBudget>,
     {
         decode(encoded, budget)
+    }
+
+    /// Take the body and release the record's reservation.
+    ///
+    /// For a receiver that charges the bytes to its own bound from here on.
+    #[must_use]
+    pub fn into_released_body(self) -> Bytes {
+        self.body
     }
 
     /// Move the body and its reservation together.
@@ -1896,6 +2029,51 @@ mod tests {
     }
 
     #[test]
+    fn encoding_parts_makes_the_same_record_with_one_charge() {
+        let stream = ConnectionBudget::new().open_stream().unwrap();
+        let encoded = stream
+            .encode_parts(PeerRecordKind::ConsumerChunk, &[b"a", b"", b"bcd"])
+            .unwrap();
+        assert_eq!(
+            encoded.wire(),
+            encoded_vec_bytes(PeerRecordKind::ConsumerChunk, b"abcd")
+        );
+        assert_eq!(stream.reserved_bytes(), PREFIX_LEN + 4);
+        // A transport can keep a part of a cancelled send past its record.
+        let kept = encoded.wire().slice(..1);
+        drop(encoded);
+        assert_eq!(stream.reserved_bytes(), PREFIX_LEN + 4);
+        drop(kept);
+        assert_eq!(stream.reserved_bytes(), 0);
+
+        let maximum = PeerRecordKind::ConsumerChunk.max_body();
+        let body = vec![7_u8; maximum];
+        assert!(matches!(
+            stream.encode_parts(PeerRecordKind::ConsumerChunk, &[b"x", &body]),
+            Err(PeerFrameError::BodyTooLarge { length, .. }) if length == maximum + 1
+        ));
+        // The parts of a text record are judged as the one text they make.
+        let text = "é".as_bytes();
+        assert!(
+            stream
+                .encode_parts(
+                    PeerRecordKind::CompleteControlText,
+                    &[&text[..1], &text[1..]]
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            stream.encode_parts(PeerRecordKind::CompleteControlText, &[&text[..1]]),
+            Err(PeerFrameError::InvalidUtf8)
+        ));
+        assert_eq!(stream.reserved_bytes(), 0);
+    }
+
+    fn encoded_vec_bytes(kind: PeerRecordKind, body: &[u8]) -> Bytes {
+        Bytes::from(encoded(kind, body))
+    }
+
+    #[test]
     fn keepalive_is_the_bare_prefix_and_round_trips() {
         assert_eq!(PeerRecordKind::Keepalive.code(), 5);
         assert_eq!(
@@ -2187,6 +2365,102 @@ mod tests {
         drop(close_records);
         assert_eq!(budget.usage().control_bytes, 0);
         assert_eq!(budget.usage().control_records, 0);
+    }
+
+    #[test]
+    fn many_connections_hold_no_more_than_their_total() {
+        let total = TotalBytes::new(3 * (PREFIX_LEN + MAX_DEVICE_DATA_BODY));
+        let kind = PeerRecordKind::CompleteDeviceData;
+        let budgets: Vec<_> = (0..4).map(|_| ConnectionBudget::within(&total)).collect();
+        let streams: Vec<_> = budgets.iter().map(|it| it.open_stream().unwrap()).collect();
+        let mut held: Vec<_> = streams[..3]
+            .iter()
+            .map(|it| it.reserve(kind, MAX_DEVICE_DATA_BODY).unwrap())
+            .collect();
+        assert_eq!(total.held(), 3 * (PREFIX_LEN + MAX_DEVICE_DATA_BODY));
+        assert!(matches!(
+            streams[3].reserve(kind, 1),
+            Err(ResourceError::Exhausted {
+                limit: ResourceLimit::TotalBytes,
+                ..
+            })
+        ));
+        // What was refused is charged nowhere, and what ends is given back.
+        assert_eq!(
+            budgets[3].usage(),
+            ResourceUsage {
+                active_streams: 1,
+                ..Default::default()
+            }
+        );
+        held.pop();
+        let last = streams[3].reserve(kind, MAX_DEVICE_DATA_BODY).unwrap();
+        drop((held, last));
+        assert_eq!(total.held(), 0);
+    }
+
+    /// A copy counts for the total as long as it is kept, also after the
+    /// record it was made of is gone, and one that is refused leaves nothing.
+    #[test]
+    fn a_copy_counts_for_the_total_of_all_connections() {
+        for (kind, body) in [
+            (PeerRecordKind::ConsumerChunk, vec![7; 1_000]),
+            (PeerRecordKind::CompleteControlText, vec![b'a'; 1_000]),
+        ] {
+            let size = PREFIX_LEN + body.len();
+            let total = TotalBytes::new(3 * size);
+            let budgets = [&total, &total].map(ConnectionBudget::within);
+            let streams = budgets.each_ref().map(|it| it.open_stream().unwrap());
+            let record = streams[0].record_from_slice(kind, &body).unwrap();
+            let copy = record.encode_charged(&streams[0]).unwrap();
+            assert_eq!(total.held(), 2 * size);
+            drop(record);
+            assert_eq!(total.held(), size);
+
+            // Another connection's record and copy fill it.
+            let other = streams[1].record_from_slice(kind, &body).unwrap();
+            let _other_copy = other.encode_charged(&streams[1]).unwrap();
+            let before = [budgets[0].usage(), budgets[1].usage()];
+            for stream in &streams {
+                assert!(matches!(
+                    other.encode_charged(stream),
+                    Err(ResourceError::Exhausted {
+                        limit: ResourceLimit::TotalBytes,
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(before, [budgets[0].usage(), budgets[1].usage()]);
+            assert_eq!(total.held(), 3 * size);
+            drop(copy);
+            other.encode_charged(&streams[1]).unwrap();
+            assert_eq!(total.held(), 2 * size);
+        }
+    }
+
+    /// A copy that its stream has no room for is given back to the connection
+    /// and to the total.
+    #[test]
+    fn a_copy_refused_by_its_stream_is_charged_nowhere() {
+        let total = TotalBytes::new(CONNECTION_BYTE_BUDGET);
+        let budget = ConnectionBudget::within(&total);
+        let stream = budget.open_stream().unwrap();
+        let kind = PeerRecordKind::ConsumerChunk;
+        let held: Vec<_> = (0..3)
+            .map(|_| stream.reserve(kind, MAX_CONSUMER_CHUNK_BODY).unwrap())
+            .collect();
+        let before = budget.usage();
+        assert!(matches!(
+            stream.charge_copy(STREAM_BYTE_BUDGET / 2),
+            Err(ResourceError::Exhausted {
+                limit: ResourceLimit::StreamBytes,
+                ..
+            })
+        ));
+        assert_eq!(budget.usage(), before);
+        assert_eq!(total.held(), before.bytes);
+        drop(held);
+        assert_eq!(total.held(), 0);
     }
 
     #[test]
