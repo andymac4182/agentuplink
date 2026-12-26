@@ -10,6 +10,7 @@ use axum::body::Body;
 use http::{HeaderMap, Method, StatusCode, Version, header};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
+use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{Addressed, ChannelBody, DEFAULT_BODY_QUEUE, websocket};
 
 use super::{HttpState, PublicForwardTarget, Request, Response, http_forward_route_inner};
@@ -57,20 +58,13 @@ pub(super) async fn open(state: HttpState, mut request: Request) -> Response {
     }
     let from_device = std::mem::replace(response.body_mut(), Body::empty());
     tokio::spawn(async move {
+        let ended = addressed.map_or_else(CancellationToken::new, |it| it.ended);
         // Without the connection both bodies are dropped, which ends the
         // exchange and with it the origin's connection.
-        let spliced = async {
-            if let Ok(connection) = connection.await {
-                let connection = TokioIo::new(connection);
-                let _ = websocket::splice_consumer(connection, to_device, from_device, held).await;
-            }
-        };
-        match &addressed {
-            Some(addressed) => tokio::select! {
-                () = spliced => {}
-                () = addressed.ended.cancelled() => {}
-            },
-            None => spliced.await,
+        if let Some(Ok(connection)) = ended.run_until_cancelled(connection).await {
+            let connection = TokioIo::new(connection);
+            let _ =
+                websocket::splice_consumer(connection, to_device, from_device, held, ended).await;
         }
     });
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;

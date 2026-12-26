@@ -151,7 +151,8 @@ where
     I: AsyncRead + AsyncWrite,
     B: Body<Data = Bytes>,
 {
-    carry(connection, to_tunnel, from_tunnel, None::<()>).await
+    let never = CancellationToken::new();
+    carry(connection, to_tunnel, from_tunnel, None::<()>, never).await
 }
 
 /// [`splice`] for the consumer's end.  Once the service has ended the
@@ -159,6 +160,7 @@ where
 /// is dropped: a consumer that ignores the end keeps nobody else out.  When
 /// the exchange fails between two frames, the consumer gets a close with code
 /// 1012 before its connection ends.  In the middle of a frame it is dropped.
+/// Whoever cancels `ended` makes the exchange fail.
 ///
 /// # Errors
 /// As [`splice`].
@@ -167,12 +169,13 @@ pub async fn splice_consumer<I, B, P>(
     to_tunnel: BodySender,
     from_tunnel: B,
     place: P,
+    ended: CancellationToken,
 ) -> io::Result<()>
 where
     I: AsyncRead + AsyncWrite,
     B: Body<Data = Bytes>,
 {
-    carry(connection, to_tunnel, from_tunnel, Some(place)).await
+    carry(connection, to_tunnel, from_tunnel, Some(place), ended).await
 }
 
 async fn carry<I, B, P>(
@@ -180,6 +183,7 @@ async fn carry<I, B, P>(
     to_tunnel: BodySender,
     from_tunnel: B,
     place: Option<P>,
+    ended: CancellationToken,
 ) -> io::Result<()>
 where
     I: AsyncRead + AsyncWrite,
@@ -218,54 +222,71 @@ where
             }
         }
     };
+    let mut frames = Frames::default();
+    // Whether the exchange broke, with nothing of the service's half written.
+    let mut cut = false;
     let inbound = async {
-        let mut frames = place.is_some().then(Frames::default);
         let mut body = std::pin::pin!(from_tunnel);
         loop {
-            match std::future::poll_fn(|context| body.as_mut().poll_frame(context)).await {
-                None => {
+            let next = std::future::poll_fn(|context| body.as_mut().poll_frame(context));
+            match ended.run_until_cancelled(next).await {
+                Some(None) => {
                     answered.store(true, Ordering::Relaxed);
                     return writer.shutdown().await;
                 }
-                Some(Err(_)) => {
-                    if frames.as_ref().is_some_and(Frames::may_close) {
-                        let close = async {
-                            writer.write_all(&CUT).await?;
-                            writer.shutdown().await
-                        };
-                        let _ = tokio::time::timeout(LAST_WORD, close).await;
-                    }
+                None | Some(Some(Err(_))) => {
+                    cut = true;
                     return Err(io::ErrorKind::ConnectionReset.into());
                 }
-                Some(Ok(frame)) => {
+                Some(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
-                        if let Some(frames) = &mut frames {
-                            frames.pass(&data);
+                        frames.pass(&data);
+                        let write = async {
+                            writer.write_all(&data).await?;
+                            writer.flush().await
+                        };
+                        match ended.run_until_cancelled(write).await {
+                            Some(written) => written?,
+                            None => return Err(io::ErrorKind::ConnectionReset.into()),
                         }
-                        writer.write_all(&data).await?;
-                        writer.flush().await?;
                     }
                 }
             }
         }
     };
     let late = |_| io::Error::from(io::ErrorKind::TimedOut);
-    {
+    let over = {
         let (mut outbound, mut inbound) = (std::pin::pin!(outbound), std::pin::pin!(inbound));
         tokio::select! {
-            first = &mut outbound => {
-                first?;
-                return tokio::time::timeout(LINGER, inbound).await.map_err(late)?;
-            }
-            first = &mut inbound => {
-                first?;
-                if place.is_none() {
+            first = &mut outbound => match first {
+                Ok(()) => return tokio::time::timeout(LINGER, inbound).await.map_err(late)?,
+                broken => broken,
+            },
+            first = &mut inbound => match first {
+                Ok(()) if place.is_none() => {
                     return tokio::time::timeout(LINGER, outbound).await.map_err(late)?;
                 }
-                over.cancel();
-                outbound.await?;
+                Ok(()) => {
+                    over.cancel();
+                    outbound.await
+                }
+                broken => broken,
             }
         }
+    };
+    if let Err(error) = over {
+        // The service has been let go with `outbound`. Whoever waits for the
+        // place does not wait for the consumer's last word either.
+        let is_consumer = place.is_some();
+        drop(place);
+        if cut && is_consumer && frames.may_close() {
+            let close = async {
+                writer.write_all(&CUT).await?;
+                writer.shutdown().await
+            };
+            let _ = tokio::time::timeout(LAST_WORD, close).await;
+        }
+        return Err(error);
     }
     drop(place);
     // Unread bytes would reset the connection, and the end of what the
@@ -353,7 +374,8 @@ mod tests {
         let (to_tunnel, mut sent) = ChannelBody::channel(4, None, None);
         let (arrives, from_tunnel) = ChannelBody::channel(4, None, None);
         let (place, free) = tokio::sync::oneshot::channel::<()>();
-        let spliced = tokio::spawn(splice_consumer(near, to_tunnel, from_tunnel, place));
+        let never = CancellationToken::new();
+        let spliced = tokio::spawn(splice_consumer(near, to_tunnel, from_tunnel, place, never));
         arrives.send(Bytes::from_static(b"last")).await.unwrap();
         arrives.finish();
         let began = tokio::time::Instant::now();
@@ -390,7 +412,7 @@ mod tests {
     async fn a_consumer_is_told_that_its_connection_was_cut() {
         let long = [&[0x82, 126, 0x01, 0x00][..], &[7; 256]].concat();
         let longest = [&[0x82, 127, 0, 0, 0, 0, 0, 0, 0, 3][..], b"abc"].concat();
-        for (sent, told) in [
+        for (sent, told, by_the_relay) in [
             (vec![], true),
             (vec![0x81, 2, b'h', b'i'], true),
             (long.clone(), true),
@@ -400,7 +422,10 @@ mod tests {
             (long[..3].to_vec(), false),
             (vec![0x81], false),
             (vec![0x88, 2, 0x03, 0xe8], false),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|(sent, told)| [(sent.clone(), told, false), (sent, told, true)])
+        {
             let (near, mut far) = tokio::io::duplex(1024);
             let (to_tunnel, _sent) = ChannelBody::channel(4, None, None);
             let (arrives, from_tunnel) = ChannelBody::channel(400, None, None);
@@ -409,10 +434,24 @@ mod tests {
                 let byte = Bytes::copy_from_slice(&[*byte]);
                 arrives.send(byte).await.expect("send");
             }
-            arrives.fail(crate::HttpErrorCode::StreamInterrupted);
-            let ended = splice_consumer(near, to_tunnel, from_tunnel, ()).await;
-            assert!(ended.is_err());
+            let over = CancellationToken::new();
             let mut got = Vec::new();
+            if by_the_relay {
+                let ended = over.clone();
+                let spliced = splice_consumer(near, to_tunnel, from_tunnel, (), ended);
+                let read = async {
+                    let mut first = vec![0; sent.len()];
+                    far.read_exact(&mut first).await.expect("read");
+                    over.cancel();
+                    got = first;
+                };
+                assert!(tokio::join!(spliced, read).0.is_err());
+                drop(arrives);
+            } else {
+                arrives.fail(crate::HttpErrorCode::StreamInterrupted);
+                let spliced = splice_consumer(near, to_tunnel, from_tunnel, (), over);
+                assert!(spliced.await.is_err());
+            }
             far.read_to_end(&mut got).await.expect("read");
             let expected = [&sent[..], if told { &CUT } else { &[] }].concat();
             assert_eq!(got, expected);
