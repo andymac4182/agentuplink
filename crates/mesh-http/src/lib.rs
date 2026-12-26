@@ -81,6 +81,21 @@ impl BodyBudget {
         self.max_chunk
     }
 
+    /// Leave space for an incoming frame when a full-duplex transfer is
+    /// sharing the last chunk of connection credit. This is only a sizing
+    /// hint. Each direction still reserves every byte atomically.
+    pub fn outbound_chunk_bytes(&self) -> usize {
+        let remaining = self.max_connection.saturating_sub(self.connection_bytes());
+        if self.max_chunk > 1
+            && self.max_connection / 2 >= self.max_chunk
+            && remaining < self.max_chunk.saturating_mul(2)
+        {
+            self.max_chunk / 2
+        } else {
+            self.max_chunk
+        }
+    }
+
     pub fn stream_bytes(&self) -> usize {
         self.stream.load(Ordering::Acquire)
     }
@@ -93,10 +108,19 @@ impl BodyBudget {
     /// share one reservation. Empty frames need no accounting metadata.
     pub fn receive(self: &Arc<Self>, mut input: impl Buf) -> Result<Chunk, LimitExceeded> {
         let length = input.remaining();
+        if length == 0 {
+            return Ok(Chunk {
+                bytes: Bytes::new(),
+                _charge: None,
+            });
+        }
         let charge = self.reserve(length)?;
+        // A short QUIC view can own an entire packet slab. Keep only the
+        // bytes charged here, reusing an exact, uniquely owned allocation.
+        let bytes = collector::detach(input.copy_to_bytes(length));
         Ok(Chunk {
-            bytes: input.copy_to_bytes(length),
-            _charge: (length != 0).then(|| Arc::new(charge)),
+            bytes: Bytes::from(bytes),
+            _charge: Some(Arc::new(charge)),
         })
     }
 
@@ -212,6 +236,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn received_slices_do_not_retain_unbudgeted_parents() {
+        let budget = BodyBudget::new(Arc::default(), 64, 64, 64);
+        let mut held = Vec::new();
+        let mut parents = Vec::new();
+        for value in 0..64 {
+            let parent = Bytes::from(vec![value; 65536]);
+            held.push(budget.receive(parent.slice(100..101)).unwrap());
+            parents.push(parent);
+        }
+        assert_eq!(budget.connection_bytes(), 64);
+        assert!(parents.iter().all(Bytes::is_unique));
+        for (i, chunk) in held.iter().enumerate() {
+            assert_eq!(chunk.as_ref(), &[i as u8]);
+        }
+        drop(held);
+        assert_eq!(budget.connection_bytes(), 0);
+    }
+
+    #[test]
+    fn exactly_sized_owned_frames_keep_their_storage() {
+        let budget = BodyBudget::new(Arc::default(), 8192, 8192, 8192);
+        let data = Bytes::from(vec![2; 8192]);
+        let start = data.as_ptr();
+        let frame = budget.receive(data).unwrap();
+        assert_eq!(frame.as_ref().as_ptr(), start);
+    }
+
+    #[test]
     fn zero_length_receive_chunks_do_not_retain_budget_metadata() {
         let budget = BodyBudget::new(Arc::default(), 4, 4, 4);
         let zero = budget.receive(Bytes::new()).unwrap();
@@ -277,6 +329,22 @@ mod tests {
         drop(first);
         assert_eq!(budget.stream_bytes(), 0);
         assert_eq!(budget.connection_bytes(), 0);
+    }
+
+    #[test]
+    fn duplex_sizing_preserves_the_last_reply_and_exact_quota() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let a = BodyBudget::new(counter.clone(), 8, 16, 8);
+        let b = BodyBudget::new(counter, 8, 16, 8);
+        assert_eq!(b.outbound_chunk_bytes(), 8);
+        let held = a.reserve(8).unwrap();
+        let sending = b.reserve(b.outbound_chunk_bytes()).unwrap();
+        let reply = b.receive(Bytes::from_static(b"echo")).unwrap();
+        assert_eq!(b.connection_bytes(), 16);
+        assert!(b.reserve(1).is_err());
+        drop((reply, sending, held));
+        assert_eq!(b.connection_bytes(), 0);
+        assert_eq!(b.outbound_chunk_bytes(), 8);
     }
 
     #[test]

@@ -115,10 +115,15 @@ impl<P: Ord + Clone> PinUpdates<P> {
 
     /// Enforce the input limit before sorting, even for repeated keys.
     pub fn replace(&self, pins: impl IntoIterator<Item = P>) -> Result<(), TooManyPins> {
-        let mut keys = Vec::with_capacity(8);
-        for pin in pins {
-            check_count(keys.len() + 1)?;
-            keys.push(pin);
+        // Exact-size refreshes can allocate once. Keep both the hint and
+        // consumption bounded for unknown, sparse or infinite iterators.
+        let mut pins = pins.into_iter();
+        let mut keys = Vec::with_capacity(pins.size_hint().0.min(MAX_DYNAMIC_PEER_PINS));
+        keys.extend(pins.by_ref().take(MAX_DYNAMIC_PEER_PINS));
+        if keys.len() == MAX_DYNAMIC_PEER_PINS && pins.next().is_some() {
+            return Err(TooManyPins {
+                observed: MAX_DYNAMIC_PEER_PINS + 1,
+            });
         }
         self.publish(PinSet::nonempty(keys));
         Ok(())
@@ -186,6 +191,24 @@ mod tests {
         watch.replace([]).unwrap();
         assert!(watch.snapshot().is_empty());
         assert!(current.contains(0));
+    }
+
+    #[test]
+    fn refresh_consumes_at_most_one_extra_pin_even_without_a_size_hint() {
+        let updates = PinUpdates::new(None).unwrap();
+        let mut observed = 0;
+        let input = std::iter::from_fn(|| {
+            observed += 1;
+            Some(7u32)
+        });
+        assert!(updates.replace(input).is_err());
+        assert_eq!(observed, MAX_DYNAMIC_PEER_PINS + 1);
+        assert_eq!(updates.snapshot().revision(), 0);
+        updates
+            .replace((0..MAX_DYNAMIC_PEER_PINS as u32).rev())
+            .unwrap();
+        assert_eq!(updates.snapshot().len(), MAX_DYNAMIC_PEER_PINS);
+        assert!(updates.snapshot().contains(0));
     }
 
     #[test]

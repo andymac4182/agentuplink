@@ -493,6 +493,17 @@ where
     }
 }
 
+impl<B: Buf> Drop for SendStream<B> {
+    fn drop(&mut self) {
+        // Dropping Quinn's send half normally finishes it. FIN in the middle
+        // of a frame makes the receiver close the entire H3 connection. Only
+        // reset an unfinished request or response, never a control stream.
+        if self.writing.is_some() && self.stream.id().dir() == quinn::Dir::Bi {
+            quic::SendStream::reset(self, Code::H3_REQUEST_CANCELLED.value());
+        }
+    }
+}
+
 impl<B> quic::SendStream<B> for SendStream<B>
 where
     B: Buf,
@@ -526,6 +537,7 @@ where
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn reset(&mut self, reset_code: u64) {
+        self.writing = None;
         let _ = self
             .stream
             .reset(VarInt::from_u64(reset_code).unwrap_or(VarInt::MAX));

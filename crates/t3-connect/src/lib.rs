@@ -34,7 +34,7 @@ use serde_json::{Map, Value, json};
 use tunnel_catalog::PublicAddress;
 use tunnel_public::{
     Adapter, Opened, Tenant, TenantSettings,
-    adapter::BoxFuture,
+    adapter::{BoxFuture, HttpProxyOptions},
     identity::AccessError,
     signin::Client,
     store::{HeldRequest, Store, StoreError},
@@ -134,6 +134,16 @@ impl Opened for OpenT3Connect {
             about["sealed_push_gateway"] = gateway.origin().into();
         }
         Map::from_iter([("t3_connect".to_owned(), about)])
+    }
+
+    /// T3 Code signs its clients in itself, reads their headers and speaks
+    /// over WebSockets.
+    fn http_proxy(&self) -> Option<HttpProxyOptions> {
+        Some(HttpProxyOptions {
+            pass_through: true,
+            websockets: true,
+            ..HttpProxyOptions::default()
+        })
     }
 
     fn welcome(&self) -> String {

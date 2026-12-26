@@ -177,13 +177,16 @@ export class Stack extends Server {
   #servers = [];
   #secret = crypto.randomUUID();
   #issuer;
-  proxied = Boolean(process.env.T3_CONNECT_TEST_HTTP_PROXY);
+  /** As T3 Connect's machines are unless a tenant's file says no. */
+  proxied = !process.env.T3_CONNECT_TEST_BYTE_STREAMS;
+  /** The file says that bodies stay as they are in the tunnel. */
+  plain = Boolean(process.env.T3_CONNECT_TEST_PLAIN_BODIES);
 
   /**
    * `relay` is more of the relay's configuration, above its tables, `tables` more tables, and
    * `tenant` more tables of the tenant.
    */
-  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "", tables = "", tenant = "" }) {
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = process.env.T3_CONNECT_TEST_RELAY_SETTINGS ?? "", tables = "", tenant = "" }) {
     super();
     Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay, tables, tenant });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
@@ -193,6 +196,7 @@ export class Stack extends Server {
     certificates(this.directory);
     this.bind = await freePort();
     this.port = this.cloudfront ? await httpsPort() : this.bind;
+    this.metricsPort = await freePort();
     this.relayUrl = new URL(`https://${TENANT}.${DOMAIN}:${this.port}`).origin;
     if (this.cloudfront) await this.#distribute();
     this.config = this.#write("relay.toml", await this.#relay());
@@ -274,6 +278,7 @@ origin_client_spki_sha256 = ["${crypto.createHash("sha256").update(key).digest("
 redis_tls_root_ca_path = "${this.ca}"
 redis_namespace = "${this.namespace}"
 deployment_incarnation = "check-1"
+metrics_bind = "127.0.0.1:${this.metricsPort}"
 ${this.relay}
 [public]
 domain = "${DOMAIN}"
@@ -285,19 +290,37 @@ state_dir = "${this.directory}/state"
 ${this.#cloudfrontTable()}${this.tables}`;
   }
 
+  /** Give the relay other settings above its tables, and start it again. */
+  async restartWith(relay) {
+    this.relay = relay;
+    await this.stopServer();
+    this.#write("relay.toml", await this.#relay());
+    await this.serve();
+  }
+
+  /** What the relay has counted since it started, by the names of its series. */
+  async metrics() {
+    const answer = await fetch(`http://127.0.0.1:${this.metricsPort}/metrics`);
+    const lines = (await answer.text()).split("\n").filter((line) => line && !line.startsWith("#"));
+    return Object.fromEntries(lines.map((line) => [line.slice(0, line.lastIndexOf(" ")), Number(line.slice(line.lastIndexOf(" ")))]));
+  }
+
   /** Send this tenant's machines through the HTTP proxy, or as byte streams, from now on. */
   async throughProxy(on) {
     this.proxied = on;
+    await this.update();
+  }
+
+  /** Give the relay the tenant's file as it is now. */
+  async update() {
     await this.operate("update", "--tenant", this.#write("home.toml", this.#tenant()));
   }
 
   #tenant() {
     const issuer = this.#issuer;
-    const tenant = `label = "${TENANT}"\nname = "The check's server"\n`;
-    // Devices as services of the HTTP proxy, and not as byte streams.
-    const proxy = this.proxied
-      ? "[http_proxy]\npass_through = true\nwebsockets = true\n"
-      : "";
+    const plain = this.plain ? "http_body_zstd = false\n" : "";
+    const tenant = `label = "${TENANT}"\nname = "The check's server"\n${plain}`;
+    const proxy = this.proxied ? "" : "[http_proxy]\nenabled = false\n";
     const adapter = `${proxy}[adapter]\nkind = "t3-connect"\n`;
     if (!issuer) return `${tenant}[passkeys]\n${adapter}${this.tenant}`;
     return `${tenant}${adapter}[provider]
@@ -341,8 +364,11 @@ ${this.tenant}
     return tunnelsTo(() => this.address);
   }
 
+  /** The directory of the relay that serves, if not that of the other programs. */
+  program;
+
   get #program() {
-    return path.join(this.binaries, "tunnel-relay");
+    return path.join(this.program ?? this.binaries, "tunnel-relay");
   }
 
   /** `tunnel-relay public …` */
@@ -394,10 +420,10 @@ ${this.tenant}
     for (const server of this.#servers) server.closeAllConnections?.();
   }
 
-  async stopServer() {
+  async stopServer(signal = "SIGTERM") {
     if (this.child?.exitCode !== null || this.child.signalCode !== null) return;
     const exited = new Promise((resolve) => this.child.once("exit", resolve));
-    this.child.kill("SIGTERM");
+    this.child.kill(signal);
     await exited;
   }
 

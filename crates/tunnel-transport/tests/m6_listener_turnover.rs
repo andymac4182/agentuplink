@@ -28,6 +28,7 @@ use axum::{
     response::Response,
     routing::{any, get},
 };
+use mesh_test_support::http1::{closed_within, get_http1, read_http1};
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -193,118 +194,6 @@ async fn connect(
     TlsConnector::from(config)
         .connect(SERVER_NAME.try_into().expect("fixture server name"), tcp)
         .await
-}
-
-/// One HTTP/1.1 response: status, lower-cased head, and a body read by
-/// `content-length`, by chunked framing, or to end of stream.
-struct Http1Response {
-    status: u16,
-    head: String,
-    body: Vec<u8>,
-}
-
-impl Http1Response {
-    fn closes(&self) -> bool {
-        self.head.contains("\r\nconnection: close\r\n")
-    }
-}
-
-async fn read_http1(stream: &mut TlsStream<TcpStream>) -> std::io::Result<Http1Response> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    let head_end = loop {
-        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            break end + 4;
-        }
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-    };
-    let head = String::from_utf8_lossy(&buffer[..head_end]).to_ascii_lowercase();
-    let status = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    let mut rest = buffer[head_end..].to_vec();
-    let length = head
-        .split("\r\n")
-        .find_map(|line| line.strip_prefix("content-length: "))
-        .and_then(|value| value.trim().parse::<usize>().ok());
-    let body = if status == 101 {
-        rest
-    } else if let Some(length) = length {
-        while rest.len() < length {
-            let read = stream.read(&mut chunk).await?;
-            if read == 0 {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
-            rest.extend_from_slice(&chunk[..read]);
-        }
-        rest
-    } else if head.contains("\r\ntransfer-encoding: chunked\r\n") {
-        let mut body = Vec::new();
-        loop {
-            let line_end = loop {
-                if let Some(end) = rest.windows(2).position(|w| w == b"\r\n") {
-                    break end;
-                }
-                let read = stream.read(&mut chunk).await?;
-                if read == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
-                rest.extend_from_slice(&chunk[..read]);
-            };
-            let size = usize::from_str_radix(
-                String::from_utf8_lossy(&rest[..line_end])
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim(),
-                16,
-            )
-            .map_err(|_| std::io::Error::other("bad chunk size"))?;
-            while rest.len() < line_end + 2 + size + 2 {
-                let read = stream.read(&mut chunk).await?;
-                if read == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
-                rest.extend_from_slice(&chunk[..read]);
-            }
-            body.extend_from_slice(&rest[line_end + 2..line_end + 2 + size]);
-            rest.drain(..line_end + 2 + size + 2);
-            if size == 0 {
-                break;
-            }
-        }
-        body
-    } else {
-        stream.read_to_end(&mut rest).await?;
-        rest
-    };
-    Ok(Http1Response { status, head, body })
-}
-
-async fn get_http1(
-    stream: &mut TlsStream<TcpStream>,
-    path: &str,
-) -> std::io::Result<Http1Response> {
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: {SERVER_NAME}\r\nConnection: keep-alive\r\n\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await?;
-    read_http1(stream).await
-}
-
-/// Whether the peer closed the stream: a read returns end of stream or an
-/// error within `wait`.
-async fn closed_within(stream: &mut TlsStream<TcpStream>, wait: Duration) -> bool {
-    matches!(
-        timeout(wait, stream.read(&mut [0_u8; 1])).await,
-        Ok(Ok(0) | Err(_))
-    )
 }
 
 /// Keep the listener under pressure: a connection over the limit every

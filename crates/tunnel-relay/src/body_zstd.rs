@@ -79,18 +79,26 @@ pub(crate) enum StreamOutcome {
     Selected,
     /// The service did not opt in, or the forwarding relay did not ask.
     NotAllowed,
-    /// The service opted in, but this device session did not select it.
+    /// The service allows it, but this device session did not select it.
     SessionOff,
+    /// The exit is closer than `http_body_zstd_min_rtt_ms`.
+    NearExit,
 }
 
 impl StreamOutcome {
-    pub(crate) const ALL: [Self; 3] = [Self::Selected, Self::NotAllowed, Self::SessionOff];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Selected,
+        Self::NotAllowed,
+        Self::SessionOff,
+        Self::NearExit,
+    ];
 
-    pub(crate) const fn decide(allowed: bool, session: bool) -> Self {
-        match (allowed, session) {
-            (true, true) => Self::Selected,
-            (false, _) => Self::NotAllowed,
-            (true, false) => Self::SessionOff,
+    pub(crate) const fn decide(allowed: bool, session: bool, near: bool) -> Self {
+        match (allowed, session, near) {
+            (false, _, _) => Self::NotAllowed,
+            (true, false, _) => Self::SessionOff,
+            (true, true, true) => Self::NearExit,
+            (true, true, false) => Self::Selected,
         }
     }
 
@@ -103,6 +111,7 @@ impl StreamOutcome {
             Self::Selected => "selected",
             Self::NotAllowed => "not_allowed",
             Self::SessionOff => "session_off",
+            Self::NearExit => "near_exit",
         }
     }
 }
@@ -121,7 +130,7 @@ pub(crate) enum HopOutcome {
     OwnerNotAsked,
     /// The owner's own catalog read has no opt-in for this service.
     OwnerServiceOff,
-    /// The exit's session did not select it.
+    /// The exit's session did not select it, or the exit is near.
     OwnerSessionOff,
     OwnerBadHeader,
 }
@@ -267,7 +276,7 @@ impl Outcomes {
                 epoch = key.epoch,
                 outcome = outcome.label(),
                 phase = "http_body_zstd_session",
-                "the exit named http-body-zstd-v1 more than once in HELLO, so its HTTP bodies stay uncompressed; update the exit",
+                "the exit named http-body-zstd-v2 more than once in HELLO, so its HTTP bodies stay uncompressed; update the exit",
             );
             return;
         }
@@ -341,7 +350,8 @@ mod tests {
     fn a_session_needs_the_relay_switch_ordered_streams_and_one_offer() {
         let one = vec![HTTP_BODY_ZSTD_FEATURE.to_owned()];
         let two = [one.clone(), one.clone()].concat();
-        let other = vec!["http-body-zstd-v2".to_owned()];
+        // An exit from before it knew which bodies must stay plain.
+        let other = vec!["http-body-zstd-v1".to_owned()];
         for (rotation, enabled, features, expected) in [
             (true, true, &one, SessionOutcome::Selected),
             (true, false, &one, SessionOutcome::RelayOff),
@@ -358,14 +368,18 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_needs_its_service_and_its_session() {
-        for (allowed, session, expected) in [
-            (true, true, StreamOutcome::Selected),
-            (true, false, StreamOutcome::SessionOff),
-            (false, true, StreamOutcome::NotAllowed),
-            (false, false, StreamOutcome::NotAllowed),
+    fn a_stream_needs_its_service_its_session_and_a_distant_exit() {
+        for (allowed, session, near, expected) in [
+            (true, true, false, StreamOutcome::Selected),
+            (true, true, true, StreamOutcome::NearExit),
+            (true, false, false, StreamOutcome::SessionOff),
+            (true, false, true, StreamOutcome::SessionOff),
+            (false, true, false, StreamOutcome::NotAllowed),
+            (false, true, true, StreamOutcome::NotAllowed),
+            (false, false, false, StreamOutcome::NotAllowed),
+            (false, false, true, StreamOutcome::NotAllowed),
         ] {
-            assert_eq!(StreamOutcome::decide(allowed, session), expected);
+            assert_eq!(StreamOutcome::decide(allowed, session, near), expected);
         }
     }
 
@@ -467,7 +481,7 @@ mod tests {
             outcomes.totals(),
             OutcomeTotals {
                 sessions: [1, 2, 3, 4, 5],
-                streams: [1, 2, 3],
+                streams: [1, 2, 3, 4],
                 hops: [1, 2, 3, 4, 5, 6, 7, 8, 9],
             }
         );
