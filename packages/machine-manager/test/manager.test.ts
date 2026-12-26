@@ -18,6 +18,12 @@ const refused = (code: MachinesErrorCode, details: object = {}) => (error: unkno
 };
 
 /** What a look for unsaved work answers, by the machine's own ID. */
+/** Resolves when the other half of it is called. */
+function gate(): [Promise<void>, () => void] {
+  let open = (): void => {};
+  return [new Promise<void>((resolve) => { open = resolve; }), () => open()];
+}
+
 function finds(w: World, unsaved: (id: string) => number | null, ...work: string[]): void {
   w.provider.answer = (_, id) => {
     const operationId = w.provider.held.get(id)?.machine.operationId ?? '';
@@ -460,7 +466,7 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     w.provider.answers = async () => {
       looks += 1;
       if (looks === 1) {
-        await w.manager.extend(ann, id).catch(() => w.manager.report('acme', id, { busy: true }));
+        assert.equal((await w.manager.extend(ann, id)).state, 'running');
       }
       return { exitCode: 0, output: '{"unsaved":0}' };
     };
@@ -475,6 +481,142 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     await w.pass(MINUTE, 1000);
     const paused = await w.one(ann, id);
     assert.deepEqual([looks, paused.state, paused.unsaved], [1, 'paused', null]);
+  });
+
+  it('keeps a machine that an agent began on after its owner said it may go', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    finds(w, () => 0);
+    await w.manager.remove(ann, id);
+    await w.manager.report('acme', id, { busy: true });
+    await w.pass(MINUTE, 1000);
+    const { state, reason, unsaved } = await w.one(ann, id);
+    assert.deepEqual([w.provider.held.size, state, reason, unsaved], [1, 'paused', 'unsaved_work', null]);
+  });
+
+  it('calls off a pause that waits when someone comes back, and resumes after one that has begun', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    finds(w, () => 0);
+    const untilPausing = async (): Promise<void> => {
+      while ((await w.one(ann, id)).state === 'running') {
+        await w.after(MINUTE);
+      }
+    };
+    for (const back of [() => w.manager.extend(ann, id), () => w.manager.report('acme', id, { busy: true })]) {
+      await untilPausing();
+      await back();
+      assert.equal((await w.one(ann, id)).state, 'running');
+      await w.pass(MINUTE, 1000);
+      assert.deepEqual([(await w.one(ann, id)).state, w.provider.calls.includes('pause')], ['running', false]);
+      await w.manager.report('acme', id, { busy: false });
+    }
+
+    // The provider has been asked, and says nothing yet.
+    await untilPausing();
+    w.provider.fail('pause', 'uncertain', { isDone: true });
+    await w.after(1000);
+    assert.equal((await w.manager.extend(ann, id)).state, 'pausing');
+    await w.pass(MINUTE, 1000);
+    const { state, reason } = await w.one(ann, id);
+    assert.deepEqual([state, reason, w.provider.countRunning()], ['running', undefined, 1]);
+
+    // Nobody but a person calls off what a person asked for, and with `resume`.
+    await w.manager.pause(ann, id);
+    await assert.rejects(w.manager.extend(ann, id), { code: 'changed' });
+    await w.manager.report('acme', id, { busy: true });
+    await w.pass(MINUTE, 1000);
+    assert.equal((await w.one(ann, id)).state, 'paused');
+  });
+
+  it('does not let a worker delete a machine that its successor kept', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    finds(w, () => 0);
+    await w.manager.remove(ann, id);
+    const [began, begins] = gate();
+    const [wentOn, goesOn] = gate();
+    let looks = 0;
+    w.provider.answers = async () => {
+      looks += 1;
+      if (looks > 1) {
+        return { exitCode: 0, output: '{"unsaved":1,"work":["one file"]}' };
+      }
+      begins();
+      await wentOn;
+      return { exitCode: 0, output: '{"unsaved":0}' };
+    };
+    const slow = w.manager.tick();
+    await began;
+    // Someone writes a file, and another process takes over.
+    w.now += MINUTE;
+    w.open();
+    await w.manager.tick();
+    assert.equal((await w.one(ann, id)).state, 'paused');
+    goesOn();
+    await slow;
+    const { state, work } = await w.one(ann, id);
+    assert.deepEqual([looks, state, work, w.provider.held.size], [2, 'paused', ['one file'], 1]);
+  });
+
+  it('leaves a machine alone while another worker asks the provider to delete it', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    finds(w, () => 0);
+    await w.manager.remove(ann, id);
+    const second = w.manager;
+    const [asked, asks] = gate();
+    const [wentOn, goesOn] = gate();
+    const first = w.open(w.store, (driver) => new Proxy(driver, {
+      get: (_, name) => (name !== 'delete' ? (Reflect.get(driver, name, driver) as (...given: unknown[]) => unknown).bind(driver)
+        : async (its: string) => {
+          asks();
+          await wentOn;
+          return driver.delete(its);
+        }),
+    }));
+    // Both look at the same time, and the second one's answer comes once the first one has asked.
+    const [bothLook, look] = gate();
+    let looks = 0;
+    w.provider.answers = async () => {
+      looks += 1;
+      if (looks === 2) {
+        look();
+        await asked;
+        return { exitCode: 0, output: '{"unsaved":1}' };
+      }
+      await bothLook;
+      return { exitCode: 0, output: '{"unsaved":0}' };
+    };
+    const slow = first.tick();
+    while (looks === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    await second.tick();
+    // It is not told that it is kept, though that worker would keep it.
+    assert.deepEqual([(await w.one(ann, id)).state, w.provider.calls.includes('pause')], ['deleting', false]);
+    goesOn();
+    await slow;
+    assert.deepEqual([(await w.one(ann, id)).state, w.provider.held.size], ['deleted', 0]);
+  });
+
+  it('believes no look that is too old by the time it is used', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    finds(w, () => 0);
+    await w.manager.remove(ann, id);
+    w.provider.answers = async () => {
+      w.now += 5 * MINUTE;
+      return { exitCode: 0, output: '{"unsaved":0}' };
+    };
+    await w.after(1000);
+    const { state, unsaved } = await w.one(ann, id);
+    assert.deepEqual([state, unsaved, w.provider.held.size], ['paused', null, 1]);
   });
 
   it('renews in time however often someone uses a machine', async (t) => {

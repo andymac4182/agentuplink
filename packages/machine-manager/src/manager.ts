@@ -44,6 +44,10 @@ const RECORD_KEPT = DAY;
 /** For the look for unsaved work: before a pause, and while a person waits. */
 const LOOK_SECONDS = 60;
 const LOOK_SECONDS_ASKED = 20;
+/** What a look found is good for this long from when it began.  An older one is no reason to delete. */
+const LOOK_GOOD_FOR = (LOOK_SECONDS + 40) * SECOND;
+/** Longer than a provider takes to pause or delete a machine, or to say that it did not. */
+const CLAIM_FOR = 2 * MINUTE;
 const LONGEST_RETRY = 5 * MINUTE;
 const ATTEMPTS = 8;
 const DUE_AT_ONCE = 200;
@@ -290,35 +294,70 @@ export class Manager {
     const account = await this.#account(caller.tenant);
     return this.#ask(caller, id, asked, ({ record }, now) => {
       if (record.state === 'paused' || record.state === 'pausing') {
-        return null;
+        // Their word is the last one: nothing calls it off or resumes it any more.
+        const isSettled = record.thenResume !== true
+          && (record.state === 'paused' || record.cause === 'asked' || record.cause === 'person_left');
+        return isSettled ? null : { record: {
+          ...without(record, 'thenResume') as MachineRecord, reason: 'asked',
+          ...(record.state === 'paused' ? {} : { cause: 'asked' }),
+        } };
       }
       if (account?.can.pause == null) {
         throw new MachinesError('unsupported', 'This provider cannot pause a machine.');
       }
       this.#checkBusy(record, now, asked);
-      return { record: this.#to(record, 'pause', { reason: 'asked', dueAt: now }) };
+      return { record: this.#pausing(record, 'asked', now) };
     });
   }
 
   async resume(caller: Caller, id: string, asked: Asked = {}): Promise<MachineView> {
     const { settings } = await this.#store.customer(caller.tenant);
     return this.#ask(caller, id, asked, ({ record }, now) => {
-      if (record.state === 'running' || record.state === 'resuming') {
+      if (record.state === 'running' || record.state === 'resuming' || record.state === 'creating') {
         return null;
+      }
+      if (record.state === 'pausing') {
+        return { record: this.#calledOff(record, now, settings) };
       }
       return this.#resuming(record, now, settings?.limits);
     });
   }
 
-  /** Someone uses the machine, so it is not idle. */
+  /**
+   * Someone uses the machine, so it is not idle.  A pause for that reason is
+   * called off, or the machine resumes right after it.
+   */
   async extend(caller: Caller, id: string, asked: Asked = {}): Promise<MachineView> {
     const { settings } = await this.#store.customer(caller.tenant);
-    return this.#ask(caller, id, asked, ({ record }, now) => {
-      if (record.state !== 'running') {
-        throw new MachinesError('changed', 'Only a running machine can be kept running.');
+    let isTooLate = false;
+    const answer = await this.#ask(caller, id, asked, ({ record }, now) => {
+      isTooLate = false;
+      if (record.state === 'running') {
+        return { record: this.#scheduled({ ...record, activeAt: now }, settings) };
       }
-      return { record: this.#scheduled({ ...record, activeAt: now }, settings) };
+      if (record.state === 'creating' || record.state === 'resuming') {
+        // It counts as used from when it runs.
+        return null;
+      }
+      if (record.thenResume === true) {
+        return record.state === 'pausing' ? { isNews: false, record: this.#used(record, now) } : null;
+      }
+      if (record.state === 'pausing' && record.cause === 'idle') {
+        return { record: this.#calledOff(record, now, settings) };
+      }
+      if (record.state === 'deleting' && record.said?.wasTold === false) {
+        // It goes only if nobody uses it, so it is kept, unless the provider was asked already.
+        isTooLate = record.claimedUntil !== undefined;
+        return { isNews: false, record: this.#used(record, now) };
+      }
+      throw new MachinesError('changed', record.state === 'pausing'
+        ? 'This machine is being paused. Resume it to go on.'
+        : 'Only a running machine can be kept running.');
     });
+    if (isTooLate) {
+      throw new MachinesError('changed', 'This machine is being deleted.');
+    }
+    return answer;
   }
 
   async remove(caller: Caller, id: string, asked: Asked = {}): Promise<MachineView> {
@@ -346,7 +385,8 @@ export class Manager {
         });
       }
       const said: Say = { by: caller.user, at: now, wasTold: isTold };
-      return { record: this.#to(record, 'delete', { said, reason: 'asked', dueAt: now }) };
+      // The provider may have made it after all.
+      return { record: this.#to(without(record, 'cleaned') as MachineRecord, 'delete', { said, reason: 'asked', dueAt: now }) };
     });
   }
 
@@ -394,15 +434,33 @@ export class Manager {
       if (!isNews && isKnown) {
         return null;
       }
-      return {
-        record: this.#scheduled({
-          ...record,
-          ...joined,
-          ...(busy === undefined ? {} : { busy }),
+      const known = { ...record, ...joined };
+      if (busy === undefined || isKnown) {
+        return { record: known };
+      }
+      switch (record.state) {
+        case 'paused':
+          // Sent before the pause or after it, it is about work that the pause did not see.
+          return !busy || (!isNews && record.unsaved === undefined) ? (isNews ? { record: known } : null)
+            : { record: without(known, 'unsaved', 'work') as MachineRecord };
+        case 'deleted':
+          // It is there all the same, and has work that nobody was told of.
+          return record.said?.wasTold === false && record.uses === undefined
+            ? { record: { ...known, uses: 1 } } : isNews ? { record: known } : null;
+        case 'failed':
+          return isNews ? { record: known } : null;
+        case 'pausing': {
           // An agent that just stopped was at work until now.
-          ...(busy === undefined ? {} : { activeAt: now }),
-        }, settings),
-      };
+          const isBack = record.cause === 'idle' || (busy && (record.cause === 'budget_reached' || record.cause === 'longest_run'));
+          return isBack && (busy || record.claimedUntil === undefined)
+            ? { record: this.#calledOff({ ...known, busy }, now, settings) }
+            : { record: { ...this.#used(known, now), busy } };
+        }
+        case 'deleting':
+          return { record: { ...this.#used(known, now), busy } };
+        default:
+          return { record: this.#scheduled({ ...known, busy, activeAt: now }, settings) };
+      }
     });
   }
 
@@ -413,13 +471,20 @@ export class Manager {
     for (const { record } of machines) {
       await this.#change(tenant, record.id, ({ record: found }, now) => {
         const isOnItsWay = found.state === 'resuming' || found.state === 'creating';
+        if (found.state === 'pausing' || (found.state === 'paused' && found.thenResume === true)) {
+          // Nobody is there to come back to it.
+          return { record: {
+            ...without(found, 'thenResume') as MachineRecord, reason: 'person_left',
+            ...(found.state === 'paused' ? {} : { cause: 'person_left' }),
+          } };
+        }
         if (account?.can.pause == null || (found.state !== 'running' && !isOnItsWay)) {
           return null;
         }
         // One that is on its way is paused once it runs.
         return isOnItsWay
           ? { record: { ...found, reason: 'person_left' } }
-          : { record: this.#to(found, 'pause', { reason: 'person_left', dueAt: now }) };
+          : { record: this.#pausing(found, 'person_left', now) };
       });
     }
   }
@@ -656,6 +721,10 @@ export class Manager {
       await this.#later(record, new DriverError('unauthorized', 'there is no provider account'));
       return;
     }
+    if (record.claimedUntil !== undefined && now < record.claimedUntil) {
+      // Another worker is asking the provider, or died while it did.
+      return;
+    }
     const { settings } = await this.#store.customer(tenant);
     try {
       switch (record.state) {
@@ -791,7 +860,7 @@ export class Manager {
     await this.#save(
       record,
       leaves
-        ? this.#to(started, 'pause', { reason: 'person_left', dueAt: now })
+        ? this.#pausing(started, 'person_left', now)
         : this.#scheduled(without(started, 'reason') as MachineRecord, settings),
       { month: booking.month, micros: micros - booking.micros },
     );
@@ -802,7 +871,7 @@ export class Manager {
     const now = this.#now();
     const busy = this.#isBusy(record, now);
     const pause = (reason: Reason, thenResume = false): Promise<void> => this.#save(
-      record, this.#to(record, 'pause', { reason, dueAt: now, ...(thenResume ? { thenResume } : {}) }),
+      record, { ...this.#pausing(record, reason, now), ...(thenResume ? { thenResume } : {}) },
     );
     const canPause = can.pause !== null && driver.pause !== undefined;
     if (canPause && !busy && now >= record.activeAt + this.#idle(settings)) {
@@ -833,7 +902,7 @@ export class Manager {
     const most = this.#limits(settings?.limits).monthlyMicros;
     if (canPause && !busy && most !== null && more > 0
       && await this.#store.bookedMicros(record.tenant, month) + more > most) {
-      await this.#save(current, this.#to(current, 'pause', { reason: 'budget_reached', dueAt: now }));
+      await this.#save(current, this.#pausing(current, 'budget_reached', now));
       return;
     }
     if (driver.renew !== undefined) {
@@ -845,40 +914,80 @@ export class Manager {
   }
 
   async #doPause(record: MachineRecord, { driver }: Account, settings?: CustomerSettings): Promise<void> {
+    const { uses } = record;
     // An agent that still works would change the answer.
-    let found = this.#isBusy(record, this.#now()) ? {} : await this.#look(record, driver, LOOK_SECONDS);
-    if (await this.#wasUsed(record)) {
-      if (record.reason === 'idle') {
-        await this.#change(record.tenant, record.id, ({ record: used }) => (used.state === 'pausing'
-          ? { record: this.#scheduled(this.#to(without(used, 'reason') as MachineRecord, 'stay', {}), settings) }
-          : null));
-        return;
-      }
-      found = {};
+    const found = this.#isBusy(record, this.#now()) ? {} : await this.#look(record, driver, LOOK_SECONDS);
+    if (!(await this.#claim(record))) {
+      return;
     }
     const paused = await driver.pause?.(record.providerId ?? '');
     if (paused?.state !== 'paused') {
       throw new DriverError('unavailable', 'the machine has not paused yet');
     }
-    const now = this.#now();
-    const { record: closed, booked } = this.#closed(record, now);
-    const done = this.#to(without(closed, 'detail', 'thenResume') as MachineRecord, 'paused', {
-      ...found, pausedAt: now, busy: false, tries: 0, dueAt: now + this.#keepFor(settings),
-      ...(paused.generation === undefined ? {} : { generation: paused.generation }),
+    await this.#change(record.tenant, record.id, ({ record: now }, at) => {
+      if (!this.#isSameJob(now, record)) {
+        return null;
+      }
+      const { record: closed, booked } = this.#closed(now, at);
+      const { cause, thenResume } = now;
+      return {
+        record: this.#to(without(closed, 'detail', 'unsaved', 'work', 'generation') as MachineRecord, 'paused', {
+          // Whoever used it since may have left something on it.
+          ...(now.uses === uses ? found : {}),
+          ...(cause === undefined ? {} : { reason: cause }),
+          pausedAt: at, busy: false, tries: 0, dueAt: thenResume === true ? at : at + this.#keepFor(settings),
+          ...(paused.generation === undefined ? {} : { generation: paused.generation }),
+        }),
+        ...(booked === undefined ? {} : { booked }),
+      };
     });
-    const saved = await this.#saveAt(record, done, booked);
-    if (record.thenResume === true && saved !== null) {
-      await this.#change(record.tenant, record.id, ({ record: found }, at) => {
-        const change = this.#resuming(found, at);
-        return found.state === 'paused' ? change : null;
-      });
+    await this.#resumeAgain(record, settings);
+  }
+
+  /** Someone came back while it paused, or it only paused because it may not run for longer. */
+  async #resumeAgain({ tenant, id }: MachineRecord, settings?: CustomerSettings): Promise<void> {
+    try {
+      await this.#change(tenant, id, ({ record }, now) => (record.state === 'paused' && record.thenResume === true
+        ? this.#resuming(record, now, record.reason === 'longest_run' ? undefined : settings?.limits)
+        : null), settings?.limits);
+    } catch (error) {
+      if (!(error instanceof MachinesError) || (error.code !== 'limit_reached' && error.code !== 'budget_reached')) {
+        throw error;
+      }
+      const isBudget = error.code === 'budget_reached';
+      await this.#change(tenant, id, ({ record }) => (record.state === 'paused' && record.thenResume === true
+        ? { record: { ...without(record, 'thenResume') as MachineRecord, ...(isBudget ? { reason: 'budget_reached' } : {}) } }
+        : null));
     }
   }
 
-  /** Whether anyone or an agent came to it since the record was read. */
-  async #wasUsed(record: MachineRecord): Promise<boolean> {
-    const now = (await this.#store.machine(record.tenant, record.id))?.record;
-    return now === undefined || now.activeAt > record.activeAt || (now.busy && !record.busy);
+  #isSameJob(a: MachineRecord, b: MachineRecord): boolean {
+    return a.state === b.state && a.job === b.job;
+  }
+
+  /**
+   * The last thing before the provider is asked to pause or delete a machine.
+   * `false` when that is no longer wanted, or another worker is at it.
+   * `record` is then what the list has now, so the caller sees what it missed.
+   */
+  async #claim(record: MachineRecord): Promise<boolean> {
+    let isMine = false;
+    let until = 0;
+    const { record: found } = await this.#change(record.tenant, record.id, ({ record: it }, now) => {
+      isMine = this.#isSameJob(it, record) && !(it.claimedUntil !== undefined && now < it.claimedUntil);
+      until = now + CLAIM_FOR;
+      return isMine ? { isNews: false, record: {
+        ...it, claimedUntil: until,
+        // When it is over, someone has to see what came of it.
+        ...(it.cleaned === true ? {} : { dueAt: until }),
+      } } : null;
+    });
+    for (const name of Object.keys(record)) {
+      delete record[name as keyof MachineRecord];
+    }
+    Object.assign(record, found);
+    // A process that slept meanwhile no longer knows what others did.
+    return isMine && this.#now() < until - CLAIM_FOR / 2;
   }
 
   /** What would be lost with the machine.  Empty when nobody can tell, and it is then kept. */
@@ -906,6 +1015,10 @@ export class Manager {
 
   /** A machine paused for long stays, and its person is asked about it. */
   async #remind(record: MachineRecord, settings?: CustomerSettings): Promise<void> {
+    if (record.thenResume === true) {
+      await this.#resumeAgain(record, settings);
+      return;
+    }
     const asksAt = (record.pausedAt ?? this.#now()) + this.#keepFor(settings);
     await this.#save(record, this.#now() < asksAt
       ? { ...record, dueAt: asksAt }
@@ -954,28 +1067,48 @@ export class Manager {
   async #destroy(
     record: MachineRecord, driver: MachineDriver, there: Machine, settings?: CustomerSettings,
   ): Promise<boolean> {
-    const { verdict, found } = await this.#judge(record, driver, there);
+    const judged = await this.#judge(record, driver, there);
+    if (judged === null) {
+      return false;
+    }
+    const { verdict, found } = judged;
     if (verdict === 'delete') {
       await this.#erase(driver, there.id);
       return true;
     }
-    if (verdict === 'wait') {
+    if (verdict !== 'keep') {
       throw new DriverError('unavailable', `the machine is ${there.state}`);
     }
     await this.#keepStopped(record, await this.#halted(driver, there), settings, found);
     return false;
   }
 
+  /**
+   * What is to be done with it.  To `delete` or `keep` it is then this
+   * worker's to do.  `null` when it is no longer anyone's, or another's.
+   */
   async #judge(
     record: MachineRecord, driver: MachineDriver, there: Machine,
-  ): Promise<{ verdict: Verdict; found: Findings }> {
-    const verdict = mayGo(record.said, there);
-    if (verdict !== 'look') {
+  ): Promise<{ verdict: Verdict; found: Findings } | null> {
+    let verdict = mayGo(record.said, there, undefined, record.uses);
+    if (verdict === 'wait' || record.said === undefined) {
       return { verdict, found: {} };
     }
-    const seen = await this.#look({ ...record, providerId: there.id }, driver, LOOK_SECONDS);
-    const found = await this.#wasUsed(record) ? {} : seen;
-    return { verdict: mayGo(record.said, there, found.unsaved ?? null), found };
+    let found: Findings = {};
+    const lookedAt = this.#now();
+    const { uses } = record;
+    if (verdict === 'look') {
+      found = await this.#look({ ...record, providerId: there.id }, driver, LOOK_SECONDS);
+    }
+    if (!(await this.#claim(record))) {
+      return null;
+    }
+    if (verdict === 'look') {
+      const isFresh = this.#now() - lookedAt < LOOK_GOOD_FOR && record.uses === uses;
+      found = isFresh ? found : {};
+      verdict = mayGo(record.said, there, found.unsaved ?? null, record.uses);
+    }
+    return { verdict, found };
   }
 
   async #halted(driver: MachineDriver, there: Machine): Promise<Machine> {
@@ -1064,9 +1197,12 @@ export class Manager {
     const wait = error.retryAfterSeconds === undefined
       ? Math.min(LONGEST_RETRY, SECOND * 2 ** Math.min(record.tries, 10))
       : error.retryAfterSeconds * SECOND;
+    // It may still delete it, so nobody decides anew before that is over.  A pause can be asked for again.
+    const until = record.state === 'deleting' && record.said?.wasTold === false ? record.claimedUntil ?? now : now;
     // Waiting is not a change that apps have to hear of each time.
     await this.#save(record, {
-      ...record, reason, detail, tries: record.tries + 1, dueAt: now + wait,
+      ...record, reason, detail, tries: record.tries + 1, dueAt: Math.max(until, now + wait),
+      ...(record.claimedUntil === undefined ? {} : { claimedUntil: until }),
     }, undefined, !isSame);
   }
 
@@ -1089,26 +1225,35 @@ export class Manager {
     const startedAt = this.#now();
     const there = await listAll(driver, this.#owner(tenant));
     const { machines } = await this.#store.machines(tenant, null);
-    const known = new Map(machines.map(({ record }) => [record.operationId, record]));
+    const known = new Map(machines.map((it) => [it.record.operationId, it]));
     const strangers = new Set<string>();
     const seen = new Set((await this.#store.unknown(tenant)).map(({ id }) => id));
     for (const machine of there) {
-      const record = known.get(machine.operationId)
+      const stored = known.get(machine.operationId)
         // It may have been asked for since the list was read.
-        ?? (await this.#store.machine(tenant, idOf(machine.operationId)))?.record;
-      if (record === undefined) {
+        ?? await this.#store.machine(tenant, idOf(machine.operationId));
+      if (stored === null) {
         strangers.add(machine.id);
         await this.#stranger(tenant, driver, machine, seen.has(machine.id));
-      } else if (record.cleaned === true && record.state === 'failed') {
+        continue;
+      }
+      const { record, version } = stored;
+      if (record.cleaned === true && record.state === 'failed') {
         // The provider made it after all.
         await this.#save(record, { ...without(record, 'cleaned') as MachineRecord, providerId: machine.id, dueAt: startedAt });
       } else if (record.cleaned === true) {
-        const { verdict } = await this.#judge(record, driver, machine);
-        if (verdict === 'delete') {
+        const judged = await this.#judge(record, driver, machine);
+        if (judged?.verdict === 'delete') {
           await this.#erase(driver, machine.id);
-        } else {
+        } else if (judged !== null) {
+          if (judged.verdict === 'keep' && record.said !== undefined) {
+            // From now on nobody's word counts for it but an admin's.
+            await this.#save(record, without(record, 'said') as MachineRecord, undefined, false);
+          }
           strangers.add(machine.id);
           await this.#stranger(tenant, driver, machine, seen.has(machine.id));
+        } else if (seen.has(machine.id)) {
+          strangers.add(machine.id);
         }
       } else if (record.state === 'running' && machine.state === 'paused' && record.updatedAt < startedAt) {
         await this.#stoppedByItself(record);
@@ -1118,7 +1263,10 @@ export class Manager {
         // Whatever it did since, its pause did not see.
         const unknown = without(record, 'unsaved', 'work', 'generation') as MachineRecord;
         const isKnown = record.unsaved === undefined && record.generation === undefined;
-        if ((isKnown || await this.#saveAt(record, unknown) !== null) && machine.state === 'running') {
+        const isStill = isKnown
+          ? (await this.#store.machine(tenant, record.id))?.version === version
+          : await this.#saveAt(record, unknown) !== null;
+        if (isStill && machine.state === 'running') {
           await driver.pause?.(machine.id);
         }
       }
@@ -1232,7 +1380,30 @@ export class Manager {
     if (state === null) {
       throw new MachinesError('changed', `A machine that is ${record.state} cannot do this.`);
     }
-    return { ...record, ...more, state };
+    const isJob = event === 'pause' || event === 'delete';
+    return {
+      ...without(record, 'job', 'cause', 'uses', 'claimedUntil', ...(isJob ? ['thenResume' as const] : [])) as MachineRecord,
+      ...(isJob ? { job: randomBytes(6).toString('hex') } : {}),
+      ...more,
+      state,
+    };
+  }
+
+  #pausing(record: MachineRecord, cause: Reason, now: number): MachineRecord {
+    return this.#to(record, 'pause', { reason: cause, cause, dueAt: now });
+  }
+
+  /** A pause that nobody wants any more.  If the provider was asked already, the machine resumes after it. */
+  #calledOff(record: MachineRecord, now: number, settings?: CustomerSettings): MachineRecord {
+    return record.claimedUntil !== undefined
+      ? { ...this.#used(record, now), thenResume: true }
+      : this.#scheduled(this.#to(
+        without(record, 'reason', 'detail', 'thenResume') as MachineRecord, 'stay', { activeAt: now, tries: 0 },
+      ), settings);
+  }
+
+  #used(record: MachineRecord, now: number): MachineRecord {
+    return { ...record, activeAt: now, uses: (record.uses ?? 0) + 1 };
   }
 
   #resuming(record: MachineRecord, now: number, limits?: Limits): Omit<Save, 'expected'> {
@@ -1240,7 +1411,7 @@ export class Manager {
     const micros = microsFor(record, this.#window);
     return {
       // It may run even if the provider says no, so what its pause found no longer counts.
-      record: this.#to(without(record, 'reason', 'detail', 'unsaved', 'work', 'generation') as MachineRecord, 'resume', {
+      record: this.#to(without(record, 'reason', 'detail', 'unsaved', 'work', 'generation', 'thenResume') as MachineRecord, 'resume', {
         activeAt: now, tries: 0, dueAt: now, booking: { month, micros },
       }),
       limits: this.#limits(limits),
@@ -1408,7 +1579,7 @@ export class Manager {
       record: {
         ...record,
         ...(record.providerId === undefined && providerId !== undefined ? { providerId } : {}),
-        dueAt: Math.min(record.dueAt ?? now, now),
+        dueAt: Math.max(record.claimedUntil ?? now, Math.min(record.dueAt ?? now, now)),
       },
     }));
   }

@@ -84,7 +84,10 @@ export interface MachineDriver {
   get(id: string): Promise<Machine>;
   /** Fails when the provider does.  An empty answer means there are none. */
   list(query: { owner: string; cursor?: string }): Promise<MachinePage>;
-  /** One that is gone already counts as done. */
+  /**
+   * One that is gone already counts as done.  It answers or gives up within a
+   * minute, like `pause`: after two, another worker takes over.
+   */
   delete(id: string): Promise<void>;
 
   pause?(id: string): Promise<Machine>;

@@ -7,7 +7,7 @@
  * 2. Either they were told what goes with it, or that nobody can tell.  Then
  *    it goes, whatever it does by now.
  * 3. Or it ran, and they were told that nothing would be lost.  Then it is
- *    looked at once more, and goes only if that is still so.
+ *    looked at once more, and goes only if that is still so and nobody used it.
  *
  * What a pause found is no such look: a branch that had the work then may be
  * gone from its remote since, and the machine has the only copy.  So nobody
@@ -20,9 +20,12 @@ import type { Say } from './machine.ts';
 /** `look` and ask again with what it found, `wait` until it is known what it is, or `keep` it. */
 export type Verdict = 'delete' | 'look' | 'wait' | 'keep';
 
-/** `unsaved`: what a look at it just now found, or `null` when nobody could tell. */
+/**
+ * `unsaved`: what a look at it just now found, or `null` when nobody could
+ * tell.  `uses`: how often it was used since they said so.
+ */
 export function mayGo(
-  say: Say | undefined, { state }: Pick<Machine, 'state'>, unsaved?: number | null,
+  say: Say | undefined, { state }: Pick<Machine, 'state'>, unsaved?: number | null, uses = 0,
 ): Verdict {
   if (say === undefined) {
     return 'keep';
@@ -32,7 +35,7 @@ export function mayGo(
   }
   switch (state) {
     case 'running':
-      return unsaved === undefined ? 'look' : unsaved === 0 ? 'delete' : 'keep';
+      return uses > 0 ? 'keep' : unsaved === undefined ? 'look' : unsaved === 0 ? 'delete' : 'keep';
     case 'deleting':
     case 'deleted':
       return 'delete';
