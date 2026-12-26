@@ -11,6 +11,7 @@
 //! unclear or fails, the socket stays on or returns to CUBIC.
 
 mod control;
+mod path;
 mod shared;
 mod state;
 mod stream;
@@ -25,6 +26,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
+pub use path::{PathCounts, PathReader};
 pub use shared::Snapshot;
 pub use stream::StartStream;
 

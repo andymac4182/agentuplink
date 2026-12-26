@@ -35,6 +35,7 @@ impl Fake {
                 cwnd: 10,
                 ssthresh: None,
                 open: true,
+                packets: Default::default(),
             })),
             sets_work: Cell::new(true),
             lookups: Cell::new(0),

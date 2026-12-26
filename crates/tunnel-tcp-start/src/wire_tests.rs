@@ -9,7 +9,16 @@ fn request(local: &str, peer: &str) -> Request {
 fn info(ca_state: u8, rtt: u32, ssthresh: u32, cwnd: u32, min_rtt: u32) -> Vec<u8> {
     let mut info = vec![0; 240];
     info[1] = ca_state;
-    for (at, value) in [(68, rtt), (76, ssthresh), (80, cwnd), (148, min_rtt)] {
+    let fields = [
+        (68, rtt),
+        (76, ssthresh),
+        (80, cwnd),
+        (100, 3),
+        (136, 6_000),
+        (148, min_rtt),
+        (156, 5_000),
+    ];
+    for (at, value) in fields {
         info[at..at + 4].copy_from_slice(&value.to_ne_bytes());
     }
     info
@@ -105,6 +114,10 @@ fn ipv4_ipv6_and_mapped_replies_are_read() {
         cwnd: 10,
         ssthresh: None,
         open: true,
+        packets: Raw {
+            sent: 5_000,
+            sent_again: 3,
+        },
     };
     assert_eq!(v4.parse(&healthy(&v4)), Ok(expected));
     assert_eq!(v6.parse(&healthy(&v6)), Ok(expected));
@@ -163,7 +176,8 @@ fn an_older_kernel_without_the_minimum_round_trip_is_refused() {
     let info = info(0, 1, INFINITE_SSTHRESH, 10, 200_000);
     let with = |length: usize| reply(&request, &[attribute(INET_DIAG_INFO, &info[..length])]);
     assert_eq!(request.parse(&with(148)), Err(ReplyError::Short));
-    assert!(request.parse(&with(152)).is_ok());
+    // The next kernels have no count of the packets with data alone.
+    assert_eq!(request.parse(&with(152)).unwrap().packets.sent, 6_000);
     assert_eq!(request.parse(&reply(&request, &[])), Err(ReplyError::Short));
 }
 

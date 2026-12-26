@@ -9,6 +9,7 @@ fn sample(ssthresh: Option<u32>, open: bool) -> Sample {
         cwnd: 100,
         ssthresh,
         open,
+        packets: Default::default(),
     }
 }
 
