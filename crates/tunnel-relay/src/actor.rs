@@ -4573,6 +4573,16 @@ struct M2Stream {
     open_refusal: StreamOpenRefusal,
 }
 
+impl M2Stream {
+    /// End the stream, and list it in its session's `ended`. Both change
+    /// together here and nowhere else: a stream that is ended but not listed
+    /// would keep its place on the exit for as long as the session lasts.
+    fn end(&mut self, ended: &mut BTreeSet<u64>) {
+        self.terminal = true;
+        ended.insert(self.sequence.stream_id());
+    }
+}
+
 /// The two bounded, immutable results an adapter may need after its stream's
 /// cancellation token fires.  They are kept together so every existing owner
 /// and peer registration carries the terminal-cause latch without adding a
@@ -13076,8 +13086,7 @@ impl RelayActor {
                         OwnerUnregisterKind::ConsumerStream,
                     ));
                 }
-                stream.terminal = true;
-                session.ended.insert(stream_id);
+                stream.end(&mut session.ended);
                 credit_held = stream.credit_held && !stream.pending_records.is_empty();
                 // E1-27: only a record stream ended by the relay's own FIN --
                 // on the wire, or held behind a rotation freeze -- whose
@@ -20356,8 +20365,7 @@ impl RelayActor {
             stream.authorization_admission_deadline_ms = None;
             stream.authorized_until = None;
             transitioned = !stream.terminal;
-            stream.terminal = true;
-            session.ended.insert(challenge.stream_id);
+            stream.end(&mut session.ended);
             stream.clean_close.apply(CleanCloseEvent::EndedOtherwise);
             let pending_bytes = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;
@@ -21218,8 +21226,7 @@ impl RelayActor {
                                 release_m2_bytes(&queue_budget, stream, discarded);
                                 if !stream.terminal {
                                     stream_terminal_transitioned = true;
-                                    stream.terminal = true;
-                                    session.ended.insert(stream.sequence.stream_id());
+                                    stream.end(&mut session.ended);
                                 }
                             }
                             FrameKind::Ack | FrameKind::WindowUpdate => {}
@@ -21254,8 +21261,7 @@ impl RelayActor {
                         stream.clean_close.apply(CleanCloseEvent::ConnectorTerminal);
                         if !stream.terminal {
                             stream_terminal_transitioned = true;
-                            stream.terminal = true;
-                            session.ended.insert(stream.sequence.stream_id());
+                            stream.end(&mut session.ended);
                         }
                     }
                 }

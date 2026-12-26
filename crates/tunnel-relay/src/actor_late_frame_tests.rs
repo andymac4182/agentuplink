@@ -693,8 +693,9 @@ async fn cancelled_after_the_fin(fixture: &mut LateFixture) -> Frame {
     fixture
         .inbound(Frame::fin(EPOCH, GENERATION, STREAM_A, 1, 0))
         .await;
-    fixture.stream_mut(STREAM_A).terminal = true;
-    fixture.session_mut().ended.insert(STREAM_A);
+    let session = fixture.session_mut();
+    let stream = session.streams.get_mut(&STREAM_A).expect("the stream");
+    stream.end(&mut session.ended);
     assert!(RelayActor::queue_stream_terminal_frame_mode(
         fixture.session_mut(),
         STREAM_A,
