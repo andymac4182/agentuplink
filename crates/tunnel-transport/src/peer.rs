@@ -3185,6 +3185,11 @@ impl PeerPool {
     /// flight, queue it behind the turn that is, or refuse a destination
     /// beyond the pool bound.
     fn checkout(&mut self, destination: PeerDestination, spread: bool, waiter: CheckoutWaiter) {
+        if self.limits.spread
+            && let Some(identity) = &waiter.local_identity
+        {
+            self.drain_superseded_links(identity.generation());
+        }
         let destination = if spread {
             self.forget_ended_links();
             match self.link_with_room(&destination) {
@@ -3216,6 +3221,33 @@ impl PeerPool {
         let mut queue = std::collections::VecDeque::new();
         queue.push_back(waiter);
         self.settle(destination, queue, false);
+    }
+
+    /// Begin to drain links that present a superseded local identity, as many
+    /// as may drain at once.  A full link is not asked for any more, so with
+    /// several links to a peer the checkout that would drain it never comes.
+    /// It would keep the predecessor until that is retired, and then all of
+    /// them would close together.  The readiness probe checks out every few
+    /// seconds, so this goes on without other requests.
+    fn drain_superseded_links(&mut self, generation: u64) {
+        let mut superseded: Vec<_> = self
+            .connections
+            .iter()
+            .filter(|(_, connection)| connection.local_generation < generation)
+            .map(|(link, connection)| (link.clone(), connection.clone()))
+            .collect();
+        // Those with room first, because new requests would go to them.
+        superseded.sort_by_key(|(link, _)| self.used(link));
+        for (link, connection) in superseded {
+            if matches!(self.dials.get(&link), Some(DialSlot::Dialing { .. })) {
+                continue;
+            }
+            if !self.begin_rotation_drain(&connection) {
+                return;
+            }
+            self.connections.remove(&link);
+            self.dials.remove(&link);
+        }
     }
 
     /// Forget the further links that have ended, unless one is being dialed.
@@ -3411,7 +3443,13 @@ impl PeerPool {
             self.publish_draining();
             return true;
         }
-        if self.draining.len() >= MAX_ROTATION_DRAINING_CONNECTIONS {
+        // With several links, the eighth that is kept for replacements.
+        let most = if self.limits.spread {
+            MAX_ROTATION_DRAINING_CONNECTIONS.max(self.limits.max_connections / 8)
+        } else {
+            MAX_ROTATION_DRAINING_CONNECTIONS
+        };
+        if self.draining.len() >= most {
             self.publish_draining();
             return false;
         }

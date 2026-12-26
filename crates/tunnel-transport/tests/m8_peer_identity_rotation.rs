@@ -130,10 +130,20 @@ impl Server {
         client_pins: &[SpkiSha256],
         release: watch::Receiver<bool>,
     ) -> Self {
+        Self::start_with(pki, identity, client_pins, release, limits())
+    }
+
+    fn start_with(
+        pki: &Pki,
+        identity: &Arc<RotatingPeerIdentity>,
+        client_pins: &[SpkiSha256],
+        release: watch::Receiver<bool>,
+        limits: PeerTransportLimits,
+    ) -> Self {
         let mut config = identity
             .quinn_server_config(pki.ca_pem.as_bytes())
             .expect("rotating server config");
-        limits()
+        limits
             .apply_to_server_config(&mut config)
             .expect("server limits");
         let endpoint = quinn::Endpoint::server(config, SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -170,7 +180,7 @@ impl Server {
         let server = PeerServer::new_with_pin_provider(
             endpoint,
             pins,
-            limits(),
+            limits,
             |_identity: &TlsIdentity, _request: &Request<()>| true,
             handler,
         )
@@ -197,10 +207,20 @@ fn client(
     server_pins: &[SpkiSha256],
     track: bool,
 ) -> PeerClient {
+    client_with(pki, identity, server_pins, track, limits())
+}
+
+fn client_with(
+    pki: &Pki,
+    identity: &Arc<RotatingPeerIdentity>,
+    server_pins: &[SpkiSha256],
+    track: bool,
+    limits: PeerTransportLimits,
+) -> PeerClient {
     let mut config = identity
         .quinn_client_config(pki.ca_pem.as_bytes())
         .expect("rotating client config");
-    limits()
+    limits
         .apply_to_client_config(&mut config)
         .expect("client limits");
     let mut endpoint =
@@ -209,7 +229,7 @@ fn client(
     let client = PeerClient::new(
         endpoint,
         ApprovedPeerPins::new(server_pins.iter().copied()).expect("server pins"),
-        limits(),
+        limits,
     )
     .expect("peer client");
     if track {
@@ -529,4 +549,87 @@ fn a_startup_certificate_without_a_role_still_serves_but_cannot_be_rotated() {
         PeerIdentityError::CurrentIdentityUnverifiable
     );
     assert_eq!(slot.generation(), 1);
+}
+
+/// M7-C223: with several links to a peer, all of them move to the successor
+/// a few at a time and long before the predecessor is retired, also those
+/// that are full and so are not asked for any more.  Requests go on.
+async fn many_links_move_to_the_successor(links: usize) -> TestResult {
+    const ROOM: usize = 120;
+    const DRAIN: Duration = Duration::from_secs(1);
+    let pki = Pki::new("many links rotation CA");
+    let leaf = pki.peer("relay-owner");
+    let (first, second) = (pki.peer("relay-ingress"), pki.peer("relay-ingress"));
+    let limits = PeerTransportLimits {
+        drain_timeout: DRAIN,
+        // Nothing here ends by itself.
+        idle_timeout: Duration::from_secs(60),
+        ..limits()
+    }
+    .spreading_over(links);
+    let (_release, release) = watch::channel(false);
+    let server = Server::start_with(
+        &pki,
+        &RotatingPeerIdentity::new(pki.staged(&leaf)),
+        &[first.spki, second.spki],
+        release,
+        limits.clone(),
+    );
+    let local = RotatingPeerIdentity::new(pki.staged(&first));
+    let pool = client_with(&pki, &local, &[leaf.spki], true, limits);
+    let to = &server.destination;
+
+    // All but one link full of what stays open, as device sockets do.
+    let usable = links - links / 8;
+    let mut held = tokio::task::JoinSet::new();
+    while held.len() < (usable - 1) * ROOM {
+        let connection = pool.connect_for_request(to.clone()).await?;
+        let mut stream = connection.open(get("/hold")).await?;
+        stream.finish().await?;
+        held.spawn(async move { stream.recv_response().await.map(|_| ()) });
+    }
+    let who = || async {
+        let connection = pool.connect_for_request(to.clone()).await?;
+        body_of(connection.open(get("/who")).await?).await
+    };
+    assert_eq!(who().await?, first.spki.to_hex());
+
+    local.install(pki.staged(&second))?;
+    let began = std::time::Instant::now();
+    let (mut asked, mut most_draining, mut ended) = (0, 0, 0);
+    while !held.is_empty() {
+        assert!(began.elapsed() < DRAIN * 20, "{} still open", held.len());
+        assert_eq!(who().await?, second.spki.to_hex());
+        // The readiness probe goes on too.
+        assert_eq!(
+            body_of(pool.open(to.clone(), get("/who")).await?).await?,
+            second.spki.to_hex()
+        );
+        asked += 2;
+        most_draining = most_draining.max(pool.draining_connection_count());
+        while let Some(one) = held.try_join_next() {
+            assert!(one?.is_err(), "nobody released it");
+            ended += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let took = began.elapsed();
+    eprintln!(
+        "{links} links, {ended} streams: moved in {took:?}, {most_draining} at a time, \
+         {asked} requests answered"
+    );
+    assert!(most_draining <= links / 8, "{most_draining}");
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_links_move_to_the_successor_a_few_at_a_time() -> TestResult {
+    many_links_move_to_the_successor(32).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "10,000 streams, for a machine that has nothing else to do"]
+async fn ninety_six_full_links_move_to_the_successor() -> TestResult {
+    many_links_move_to_the_successor(96).await
 }

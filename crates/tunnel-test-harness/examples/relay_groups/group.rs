@@ -438,11 +438,11 @@ allowed_ports = [{ports}]
     }
 
     /// `SIGTERM`, or `SIGKILL` when `hard`.  Does not wait.
-    pub fn signal_relay(&mut self, index: usize, hard: bool) -> Outcome {
+    /// `signal` is a name as `kill` takes it.
+    pub fn signal_relay(&mut self, index: usize, signal: &str) -> Outcome {
         let process = self.relays[index].process.as_ref().ok_or("not running")?;
-        let signal = if hard { "-KILL" } else { "-TERM" };
         let id = process.id().to_string();
-        command(Path::new("/bin/kill"), &[signal, &id])
+        command(Path::new("/bin/kill"), &["-s", signal, &id])
     }
 
     pub fn wait_relay(&mut self, index: usize) {

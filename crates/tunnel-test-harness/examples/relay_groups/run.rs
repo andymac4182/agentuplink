@@ -21,7 +21,7 @@ pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
 [--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
-[--placement any|same|direct (with processes)] [--stop none|term|kill|redis] [--connect-rate 100] \
+[--placement any|same|direct (with processes)] [--stop none|term|kill|redis|pause:MILLISECONDS] [--connect-rate 100] \
 [--processes 0 (that hold the exits; 0 is this one)] [--shares 1,1,1 (of the exits, for each relay)] \
 [--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
 [--binaries target/release] [--directory NEW_DIRECTORY]";
@@ -533,9 +533,19 @@ pub async fn run() -> Outcome {
     let mut least = up(&all_exits);
     let mut unready_ms = 0;
     let mut stop_ms = None;
+    let paused = match options.stop.strip_prefix("pause:") {
+        Some(ms) => Some(ms.parse::<u64>().map_err(|error| error.to_string())?),
+        None => None,
+    };
     if options.stop != "none" {
         match options.stop.as_str() {
             "redis" => groups[0].kill_redis(),
+            // Held up, as by a full machine or a snapshot, and then goes on.
+            _ if paused.is_some() => {
+                groups[0].signal_relay(0, "STOP")?;
+                sleep(Duration::from_millis(paused.unwrap_or(0))).await;
+                groups[0].signal_relay(0, "CONT")?;
+            }
             how => {
                 if how == "term" {
                     // As a deploy does: out of the load balancer first.
@@ -545,7 +555,7 @@ pub async fn run() -> Outcome {
                     }
                     sleep(Duration::from_secs(1)).await;
                 }
-                groups[0].signal_relay(0, how == "kill")?;
+                groups[0].signal_relay(0, if how == "kill" { "KILL" } else { "TERM" })?;
                 if how == "kill" {
                     // What a health check needs to notice.
                     let targets = all_targets[0].clone();
@@ -560,7 +570,7 @@ pub async fn run() -> Outcome {
             }
         }
         let end = now() + 1_000 * options.seconds;
-        let expected = options.relays - usize::from(options.stop != "redis");
+        let expected = options.relays - usize::from(options.stop != "redis" && paused.is_none());
         let mut last = now();
         while now() < end {
             if unnoticed.as_mut().is_some_and(|it| it.try_recv().is_ok()) {
