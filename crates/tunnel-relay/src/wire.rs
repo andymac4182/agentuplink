@@ -71,6 +71,21 @@ pub fn random_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// A fresh name for an operation or a request: a version-4 UUID like
+/// `Uuid::new_v4`, from the generator of [`random_token`]. That one runs in
+/// this process, so a name costs no trip into the kernel (M6-C956).
+///
+/// # Panics
+/// When there are no random bytes to be had, as `Uuid::new_v4` does.
+#[must_use]
+pub fn random_uuid() -> uuid::Uuid {
+    let mut bytes = [0_u8; 16];
+    SYSTEM_RANDOM
+        .fill(&mut bytes)
+        .expect("the system's random generator failed");
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
 pub fn parse_control(bytes: &[u8]) -> Result<ControlMessage, ControlError> {
     decode_control(bytes)
 }
@@ -416,6 +431,17 @@ mod tests {
         sequence::{Direction, StreamState},
     };
     use uuid::Uuid;
+
+    #[test]
+    fn a_random_uuid_is_a_version_4_one_and_never_the_same() {
+        let names: std::collections::HashSet<_> =
+            (0..1_000).map(|_| super::random_uuid()).collect();
+        assert_eq!(names.len(), 1_000);
+        for name in names {
+            assert_eq!(name.get_version(), Some(uuid::Version::Random));
+            assert_eq!(name.get_variant(), uuid::Variant::RFC4122);
+        }
+    }
 
     /// Task row E1-24.  The token keeps its wire form -- 43 characters of
     /// unpadded URL-safe base64 -- and is filled from the system generator.

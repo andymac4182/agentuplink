@@ -10591,7 +10591,7 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Conflict("stream ID space exhausted")));
             return freeze_hold::Admission::Refused;
         };
-        let operation_id = Uuid::new_v4().to_string();
+        let operation_id = wire::random_uuid().to_string();
         let service_name = service_id.to_string();
         let digest = wire::permission_digest(&grant, &service_name);
         let operation = if fs {

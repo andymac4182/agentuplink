@@ -77,7 +77,6 @@ use tunnel_protocol::{
 };
 use tunnel_tcp_start::StartStream;
 use url::Url;
-use uuid::Uuid;
 
 pub use config::{
     CUA_OPT_IN_ENV, CUA_PROFILE_ID, ConnectionConfig, ConnectionTransport, CredentialConfig,
@@ -2265,8 +2264,20 @@ fn message_size(message: &Message) -> usize {
     }
 }
 
+/// The random source of TLS on this exit. It runs in this process, so a name
+/// costs no trip into the kernel; `Uuid::new_v4` made one for each of the four
+/// of a call (M6-C956).
+static RANDOM: std::sync::LazyLock<&'static dyn rustls::crypto::SecureRandom> =
+    std::sync::LazyLock::new(|| rustls::crypto::aws_lc_rs::default_provider().secure_random);
+
 fn message_id() -> String {
-    Uuid::new_v4().to_string()
+    let mut bytes = [0_u8; 16];
+    RANDOM
+        .fill(&mut bytes)
+        .expect("the system's random generator failed");
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
 }
 
 /// `Transport` scope of a handshake the relay refused with a
