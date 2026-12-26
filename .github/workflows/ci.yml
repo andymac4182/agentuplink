@@ -209,6 +209,11 @@ jobs:
         run: python3 scripts/test_guard_anchors.py
       - name: Check formatting
         run: cargo +1.100.1 fmt --all -- --check
+      - name: Check vendored Quinn flow control
+        if: runner.os == 'Linux'
+        run: >-
+          cargo +1.100.1 test --locked --manifest-path vendor/quinn-proto/Cargo.toml
+          --target-dir target --lib -- connection:: transport_parameters::
       - name: Check lints
         run: cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
       - name: Populate the cargo registry cache for every target

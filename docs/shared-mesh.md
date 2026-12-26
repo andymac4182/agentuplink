@@ -52,33 +52,39 @@ half on cancellation. Returning application credit does not prove delivery.
 
 ## HTTP/3 under pressure
 
-Apply both windows before the handshake. QUIC cannot retract credit.
-The connection still advertises the configured body budget plus 3 KiB for
-control and QPACK traffic. The default 256 KiB stream starts with 2 KiB
-of additional framing space. Larger headers can still cost another round
-trip. Explicit small windows keep their original limits.
+Apply both windows before the handshake. The default connection keeps
+8 MiB plus 3 KiB for control traffic. At 128 bidirectional and 16
+unidirectional slots the initial wire window is 50,639 bytes. This leaves
+room for a connection credit update even with an older sender. With the
+[local Quinn patch](../vendor/quinn-proto/UPSTREAM_PATCH.md) on both
+ends, the first request also grants room for the response. The default
+sender burst is 256 KiB plus 2 KiB for framing. When the link is crowded,
+writers must first show two credit updates' worth of consumption.
 
-The local [Quinn patch](../vendor/quinn-proto/UPSTREAM_PATCH.md) protects
-a share for each stream while allowing the sender to use surplus credit on
-the first flight. Readers that consume more can borrow unused credit.
-The minimum measured RTT limits new grants. At the default budget a
-3 ms connection keeps its initial stream window and an 80 ms connection
-can use the full spare pool. The limit measures propagation delay only.
-It does not infer bandwidth or promise a throughput target.
-Only a final receive retirement returns the grant.
+The sender uses consumption reported by the reader to bound outstanding
+bytes. A paused reader keeps a bounded share. An open stream that has
+drained its bytes leaves capacity for new work. The minimum measured RTT
+limits read-ahead beyond the configured burst. At 80 ms the target is
+half the link budget, subject to the negotiated cap. No new timer or
+payload queue is involved. Small calls and bulk throughput can trade off.
+Check both against the actual carrier and link load.
 
-With a maximum-sized pending write on every other slot, the last
-chunked send halves its frame size to leave room for a concurrent reply. All reservations remain mandatory.
-A caller retaining chunks can still run out of application budget.
+Near the last 64 KiB of body allowance a default chunked send halves its
+frame size to leave room for a concurrent reply. Every reservation is
+still mandatory. A caller retaining chunks can exhaust application space.
+An older client with 127 paused uploads can fill all 8 MiB by sending a
+64 KiB frame as the reply arrives. Keep one more slot free or limit
+pending writes to 32 KiB on those clients until both ends upgrade.
 
-Deploy both peers before relying on the last slot. A legacy sender can
-consume all connection credit. A new sender can protect a fixed-window
-Quinn reader when stream counts and aggregate windows match and fit the
-reservation. Keep windows and slot counts stable for the connection lifetime.
-Profiles above 128 streams use ordinary QUIC credit. A link with a growing
-offer needs a separate budget even if its first offer is only 128. Reserve
-any larger per-link window at admission and hold it through drain.
-Recheck old senders, custom windows and the actual carrier before rollout.
+Keep windows and slot counts stable for the connection lifetime. Profiles
+above 128 streams use ordinary QUIC credit. A link with a growing offer
+requires separate budgeting even if it first advertises only 128.
+Reserve aggregate capacity before adding connections and account for
+draining links. Test the vendored library separately from the workspace.
+
+```sh
+cargo test --locked --manifest-path vendor/quinn-proto/Cargo.toml --target-dir target --lib -- connection:: transport_parameters::
+```
 
 The probe uses one deadline for setup and the request and response. Its
 silent-response test requires actual admission and checks cleanup on both

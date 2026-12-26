@@ -33,6 +33,7 @@ enum Case {
     Requests(bool),
     Responses(bool),
     Timing(u64),
+    PausedBulk,
 }
 
 fn endpoints(
@@ -135,7 +136,7 @@ impl Pair {
         match case {
             Case::Requests(_) => self.client.send_chunk(data).await,
             Case::Responses(_) => self.server.send_chunk(data).await,
-            Case::Timing(_) => unreachable!(),
+            Case::Timing(_) | Case::PausedBulk => unreachable!(),
         }
     }
 }
@@ -176,8 +177,8 @@ async fn stalled(
     }
 
     // Every writer makes progress before any writer can consume a second
-    // chunk. In the second pair of cases consume the first write to exercise
-    // streams which obtained extra credit and subsequently stopped reading.
+    // chunk. In the second pair of cases consume the small prefix and
+    // then stop reading. The large-prefix case is tested separately.
     for pair in &mut pairs {
         pair.write(case, WRITE).await?;
     }
@@ -188,7 +189,7 @@ async fn stalled(
                 let chunk = match case {
                     Case::Requests(_) => pair.server.recv_chunk().await?,
                     Case::Responses(_) => pair.client.recv_chunk().await?,
-                    Case::Timing(_) => unreachable!(),
+                    Case::Timing(_) | Case::PausedBulk => unreachable!(),
                 }
                 .ok_or("early end of held stream")?;
                 assert_eq!(chunk.as_bytes(), &WRITE[received..received + chunk.len()]);
@@ -272,6 +273,45 @@ async fn measure(link: &PeerConnectionHandle, rtt: u64) -> TestResult {
     Ok(())
 }
 
+// A long-lived response can pause after earning credit, then consume
+// everything and remain open. Neither state should monopolize the link.
+async fn paused_bulk(
+    link: &PeerConnectionHandle,
+    stats: &PeerServerDiagnostics,
+    release: &CancellationToken,
+) -> TestResult {
+    let body = payload(4096);
+    let mut held = link.open(post("bulk")).await?;
+    held.finish().await?;
+    assert_eq!(held.recv_response().await?.status(), StatusCode::OK);
+    let mut received = 0;
+    let connection = one_connection(stats).connection_id;
+    for target in [512 * 1024, body.len()] {
+        while received < target {
+            let chunk = held.recv_chunk().await?.ok_or("short bulk response")?;
+            let end = received + chunk.len();
+            assert_eq!(chunk.as_bytes(), &body[received..end]);
+            received = end;
+        }
+        // Allow five injected round trips for already advertised credit
+        // to fill. The original stalled path took 10 s for the sibling.
+        sleep(Duration::from_millis(400)).await;
+        let start = Instant::now();
+        timeout(Duration::from_secs(5), exchange(link, &body))
+            .await
+            .map_err(|_| "bulk reader monopolized peer credit")??;
+        eprintln!("BULK_SIBLING read={received} elapsed={:?}", start.elapsed());
+        let live = one_connection(stats);
+        assert_eq!(live.connection_id, connection);
+        assert!(live.active_streams >= 1);
+    }
+    release.cancel();
+    assert!(held.recv_chunk().await?.is_none());
+    exchange(link, &body[..4096]).await?;
+    assert_eq!(one_connection(stats).accepted_streams, 4);
+    Ok(())
+}
+
 async fn run(case: Case) -> TestResult {
     let limits = PeerTransportLimits::default();
     assert_eq!(limits.max_streams_per_connection, UNREAD + 1);
@@ -281,6 +321,7 @@ async fn run(case: Case) -> TestResult {
     let (client, ingress, endpoint, pins) = endpoints(&limits)?;
     let address = endpoint.local_addr()?;
     let delay = match case {
+        Case::PausedBulk => Some(peer_delay::start(ingress, address, 80)),
         Case::Timing(rtt) if rtt > 0 => Some(peer_delay::start(ingress, address, rtt)),
         _ => None,
     };
@@ -302,6 +343,13 @@ async fn run(case: Case) -> TestResult {
                 release.cancelled().await;
                 return Ok(());
             }
+            if req.uri().path() == "/bulk" {
+                assert!(stream.recv_chunk().await?.is_none());
+                stream.send_response(Response::new(())).await?;
+                stream.send_chunked(&payload(4096)).await?;
+                release.cancelled().await;
+                return stream.finish().await;
+            }
             stream.send_response(Response::new(())).await?;
             while let Some(chunk) = stream.recv_chunk().await? {
                 stream.send_chunk(chunk.into_bytes()).await?;
@@ -322,6 +370,7 @@ async fn run(case: Case) -> TestResult {
         let link = client.connect(destination).await?;
         match case {
             Case::Timing(rtt) => measure(&link, rtt).await,
+            Case::PausedBulk => paused_bulk(&link, &stats, &finished).await,
             _ => stalled(case, &link, &stats, &mut accepted, &finished).await,
         }
     };
@@ -346,6 +395,11 @@ async fn run(case: Case) -> TestResult {
         delay.stop();
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_paused_then_quiet_response_leaves_room_for_a_sibling() -> TestResult {
+    run(Case::PausedBulk).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

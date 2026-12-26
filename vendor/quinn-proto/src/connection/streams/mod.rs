@@ -24,6 +24,12 @@ use send::{BytesSource, Send, SendState};
 pub use send::{FinishError, WriteError, Written};
 
 mod state;
+
+// Keep a 16 KiB write and a small header together when the window
+// permits. The reader and writer must use the same update threshold.
+fn credit_quantum(initial: u64) -> u64 {
+    (initial / 3).min(16 * 1024 + 128)
+}
 #[allow(unreachable_pub)] // fuzzing only
 pub use state::StreamsState;
 
@@ -277,12 +283,40 @@ impl<'a> SendStream<'a> {
         let mut limit = limit;
         if self.state.send_reserve != 0 && stream.is_writable() && stream.stop_reason.is_none() {
             let initial = max_send_data.into_inner();
-            let share = initial / 8;
             let surplus = (self.state.max_data - self.state.data_sent)
                 .saturating_sub(self.state.send_reserve);
             let remaining = stream.max_data - stream.offset();
-            let protected = remaining.saturating_sub(initial - share);
-            limit = limit.min(surplus.max(protected));
+            let extension = self.state.shared_extension;
+            if extension != 0 && self.id.dir() == Dir::Bi {
+                // The first credit update includes the fixed extension.
+                // Every other byte of advance is reported consumption.
+                let consumed = stream.max_data.saturating_sub(initial + extension);
+                let outstanding = stream.offset().saturating_sub(consumed);
+                let quantum = credit_quantum(initial);
+                let share = quantum.saturating_sub(outstanding);
+                let burst = self.state.first_burst;
+                // With more live writers than full first flights fit,
+                // require two credit quanta of actual progress before
+                // offering a full burst. An idle prefix earns no growth.
+                let crowded =
+                    (self.state.send_streams as u64).saturating_mul(burst) > self.state.send_window;
+                let cap = if crowded && consumed < 2 * quantum {
+                    2 * quantum
+                } else {
+                    (burst + self.state.stream_growth_limit).min(initial + extension)
+                };
+                if outstanding >= cap && remaining > 0 {
+                    // Only a stream update or cancellation is needed.
+                    stream.reserve_blocked = true;
+                    return Err(WriteError::Blocked);
+                }
+                limit = limit
+                    .min(cap.saturating_sub(outstanding))
+                    .min(surplus.max(share));
+            } else {
+                let protected = remaining.saturating_sub(initial - initial / 8);
+                limit = limit.min(surplus.max(protected));
+            }
             if limit == 0 && remaining > 0 {
                 self.state.has_reserve_waiters = true;
                 stream.reserve_blocked = true;
@@ -303,6 +337,27 @@ impl<'a> SendStream<'a> {
             }
             Err(e) => return Err(e),
         };
+        // Piggyback response credit on the first request flight. The
+        // receiver's offset includes the same negotiated extension as
+        // every later update. No extra packet or pre-opened stream.
+        if self.state.shared_extension != 0
+            && self.id.dir() == Dir::Bi
+            && self.id.initiator() == self.state.side
+            && written.bytes != 0
+            && stream.offset() == written.bytes as u64
+        {
+            if let Some(recv) = self
+                .state
+                .recv
+                .get_mut(&self.id)
+                .map(get_or_insert_recv(self.state.stream_receive_window))
+            {
+                if recv.can_send_flow_control() {
+                    recv.extra_credit = self.state.shared_extension;
+                    self.pending.max_stream_data.insert(self.id);
+                }
+            }
+        }
         self.state.data_sent += written.bytes as u64;
         self.state.buffered_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);

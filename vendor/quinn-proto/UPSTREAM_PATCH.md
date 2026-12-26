@@ -19,37 +19,49 @@ with only clients initiating bidirectional streams. Set byte windows and
 stream counts before connecting. Root Cargo patches must select this
 copy of Quinn for both ends to gain the progress guarantee.
 
-Let W be the advertised connection window, S the initial stream window,
-N the number of usable request and unidirectional slots, B = floor(S/8)
-and U = floor(S/2). On matching peers each stream can advance by B,
-which is sufficient to elicit the next MAX_STREAM_DATA. Reserve N times
-B, a MAX_DATA increment U, and the outstanding extra stream credit.
-Leave S + U outside this reserve for a fresh burst after a prior transfer.
-Lend at most 32 MiB in total and always stay within W. An idle connection
-allocates no payload buffers for that allowance.
+Let W be the connection window, N the total number of stream slots and
+D the configured stream burst. A sender may predate this patch. Initially
+advertise S = min(D, max(1024, floor((W - floor(W/8)) / (N + 1)))) on
+all streams. Use the same S in the local receive state. For the default
+128 bidirectional and 16 unidirectional streams, W is 8 MiB plus 3 KiB,
+D is 258 KiB and S is 50,639 bytes. The first flight accommodates one
+ordinary MAX_DATA interval even when other streams stop reading. Tiny
+windows can be too small for the floor. Ordinary connections retain their
+configured stream limits.
 
-The sender can spend surplus normally. Under pressure the send limit is
-the larger of the surplus and this stream's remaining share plus explicit
-reader grants, still bounded by real QUIC and local send limits. A locally
-paused writer wakes on a sufficient MAX_DATA increase, on new stream
-credit, or on cancellation. The receiver grants up to one additional
-window after S/32 bytes have been consumed and makes the rest available
-after S/2. A borrower that stops reading retains its grant until its
-receive half retires. Stopping a read before FIN or reset does not return
-the grant early. There is no tenant identity at this layer.
+The experimental QUIC transport parameter `0x2a4d455348464c31` carries
+version 1 on opted-in links. This is a local convention without an IANA
+assignment. Both directions must agree on S, W, version and slot counts.
+With compatible fixed-window peers only a conservative sender reserve
+is possible. Unknown versions receive no extension. A mismatch in W or
+slot counts disables the reserve. Never raise the slot count after setup.
 
-A previous fixed-window Quinn reader can use the sender reserve if its
-limits fit, allowing for its larger W/8 credit update. Different aggregate
-windows or slot counts retain ordinary QUIC behavior. An old sender can
-still stall its traffic direction. Upgrade both endpoints before relying
-on progress under full load. Limits on application-owned data are separate.
+For compatible version 1 peers, reserve B = min(floor(S/3), 16,512)
+per bidirectional slot, floor(S/8) per unidirectional slot and floor(S/2)
+for MAX_DATA. Let U be W minus this reserve. The fixed additional stream
+credit E is U - floor(U/3) - S, capped at 32 MiB. If there is insufficient
+space, skip the extension. No new payload queue or timer is needed.
 
-The first RTT sample enables lending. The target per-stream window is
-the connection budget times the minimum observed RTT divided by 160 ms,
-clamped between S and W. At the 8 MiB default this keeps the first 258 KiB
-on short paths, permits about 512 KiB at 10 ms and makes the full spare
-pool available at 80 ms. The 160 ms scale is a policy choice from a
-loopback bulk-plus-echo comparison. It is not a rate measurement. A
-larger explicit connection budget scales the target. A lower minimum
-limits future grants only. Retest concurrent small-request latency and
-bulk throughput on the actual inter-host paths before changing it.
+The initiating endpoint sends the response credit with its first write.
+For an upload, reading B bytes triggers an extended MAX_STREAM_DATA.
+Every extended limit is S + E plus bytes consumed, so an update lost or
+coalesced on the wire cannot grant the same bytes twice. The sender
+subtracts S + E from that limit, saturating at zero, to estimate bytes
+consumed. Only the remaining outstanding bytes count against its local
+read-ahead cap. A fully consumed open stream no longer ties up a loan.
+
+On a crowded link where all active first bursts would exceed the send
+window, a new writer is limited to 2B until the reader consumes 2B.
+Otherwise the cap starts at D and grows up to S + E. The delay target is
+W times the minimum measured RTT above 3 ms, divided by 154 ms and
+clamped to [0, W]. Use the larger of D and this target. A shorter sample
+can pause future writes without retracting advertised wire credit.
+The delay scale is an empirical tuning choice. Recheck it on the actual
+inter-host path with concurrent small requests and bulk traffic.
+
+A write may spend the larger of the remaining connection surplus and
+the unused part of this stream's protected share. Ordinary QUIC and
+local send limits always apply. MAX_STREAM_DATA, MAX_DATA above the
+reserve and cancellation wake blocked writers. The reserve protects
+transport progress within a connection. Application-owned buffers and
+multiple simultaneous connections need independent budgets.

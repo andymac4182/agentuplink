@@ -130,6 +130,20 @@ impl TransportConfig {
         self
     }
 
+    /// Size a legacy sender's first flight before learning its policy.
+    /// Even if every stream goes quiet, allow for a MAX_DATA interval.
+    pub(crate) fn stream_offer(&self) -> VarInt {
+        if !self.shared_stream_credit {
+            return self.stream_receive_window;
+        }
+        let slots = self.max_concurrent_bidi_streams.into_inner()
+            + self.max_concurrent_uni_streams.into_inner();
+        let window = self.receive_window.into_inner();
+        let safe = ((window - window / 8) / (slots + 1)).max(1024);
+        self.stream_receive_window
+            .min(VarInt::from_u64(safe).unwrap())
+    }
+
     /// Enable H3 credit sharing between peers with matching connection and
     /// stream windows and stream counts. Configure the windows first. Only one
     /// side may initiate bidirectional streams.

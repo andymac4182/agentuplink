@@ -113,6 +113,11 @@ impl Recv {
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
     pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
+        let update = if self.extra_credit != 0 {
+            super::credit_quantum(stream_receive_window)
+        } else {
+            stream_receive_window / 8
+        };
         let stream_receive_window = stream_receive_window + self.extra_credit;
         let max_stream_data =
             (self.assembler.bytes_read() + stream_receive_window).min(VarInt::MAX.into_inner());
@@ -125,7 +130,7 @@ impl Recv {
         // smaller than `stream_receive_window` in order to make sure the stream
         // does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / 8);
+        let transmit = self.can_send_flow_control() && diff >= update;
         (max_stream_data, ShouldTransmit(transmit))
     }
 
@@ -368,25 +373,13 @@ impl<'a> Chunks<'a> {
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
             let initial = self.streams.stream_receive_window;
+            // A constant extension makes later MAX_STREAM_DATA offsets
+            // unambiguous, even if an update is lost or coalesced.
             if self.read != 0
-                && self.streams.stream_loan_limit != 0
-                && self.streams.spare_stream_credit != 0
                 && self.id.dir() == crate::Dir::Bi
-                && rs.assembler.bytes_read() >= initial / 32
-                && rs.can_send_flow_control()
+                && rs.assembler.bytes_read() >= super::credit_quantum(initial)
             {
-                // A short prefix must not monopolize the pool. Keep the rest
-                // available until the application has read half a window.
-                let limit = self.streams.stream_loan_limit;
-                let target = if rs.assembler.bytes_read() < initial / 2 {
-                    initial.min(limit)
-                } else {
-                    limit
-                };
-                let room = target.saturating_sub(rs.extra_credit);
-                let grant = self.streams.spare_stream_credit.min(room);
-                self.streams.spare_stream_credit -= grant;
-                rs.extra_credit += grant;
+                rs.extra_credit = self.streams.shared_extension;
             }
             let (_, max_stream_data) = rs.max_stream_data(initial);
             should_transmit |= max_stream_data.0;
