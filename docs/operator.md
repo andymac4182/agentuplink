@@ -2078,14 +2078,55 @@ Redis command, with no restart (measured by the gate after a runtime
 downgrade and a crash). Run ids are Redis's own random server
 identifiers, not secrets. It refuses a namespace with no incarnation or run
 binding (`class=unbound`: Redis came back empty; nothing is written), a
-namespace whose incarnation is not the configured one, a `[cluster]`
-configuration (a cluster recovers Redis with the commands below), and any run
-without `--redis-restarted-in-place`. **What it cannot check:** Redis restored
+namespace whose incarnation is not the configured one, and any run
+without `--redis-restarted-in-place`. A `[cluster]` configuration needs a second
+flag, [below](#a-group-after-a-redis-restart). **What it cannot check:** Redis restored
 from an older consistent backup, or a promoted replica, looks exactly like
 Redis restarted in place, so the flag is your declaration, as `recover`'s
 fencing flags are. After a restore, re-binding would bring back whatever the
 backup had, such as a revoked credential or grant; use recovery or a new
 namespace instead.
+
+<a id="a-group-after-a-redis-restart"></a>
+**A group after a Redis restart (M6-C950).** A group of relays never accepts a
+restarted Redis by itself, and neither does its membership authority. After any
+restart, an update included, every relay of the group answers 503 and the
+authority ends, until you give two commands. Plan Redis updates for that.
+
+First make sure of two things. Nothing can check them for you:
+
+1. **Redis came back in place**: the same data directory, not a restore, a copy,
+   a new volume or a promoted replica, and durable as in the table above.
+2. **Nothing can still reach the old Redis**: its process has ended, and no
+   second one runs from a copy of its files at an address that a relay or the
+   authority may use.
+
+```sh shape-only
+tunnel-relay rebind-redis-run --config /etc/agent-tunnel/relay.toml \
+  --redis-restarted-in-place --old-redis-unreachable
+```
+
+Run it once, on any relay's machine. It prints both run ids and the second
+command, for the authority, which must be stopped:
+
+```sh shape-only
+tunnel-authority approve-redis-restart --config /var/lib/agentuplink-authority/secrets/authority.toml \
+  --previous-redis-run-id OLD --expected-redis-run-id NEW \
+  --redis-restarted-in-place --old-redis-unreachable
+```
+
+Start the authority again. The relays follow without a restart and devices join
+again by themselves. A relay of a version from before these commands stays out
+until you restart it.
+
+**If the second statement is wrong**, some relays work with one Redis and some
+with the other. Two relays can then own the same device, and a device or a
+person you revoke in one is still let in through the other. **If the first is
+wrong**, whatever the old copy held is valid again, such as a revoked
+credential. A relay that kept running refuses a Redis that holds less than it
+has read (`class=continuity`), and never goes back to one it has left; one that
+you start afterwards can't tell. In either case stop the relays and use the
+recovery below.
 
 For a large tenant, size [sessions and descriptors](exit-fleets.md#plan-the-relay-budget)
 and see the [group index upgrade](exit-fleets.md#upgrade-an-existing-namespace)

@@ -390,6 +390,35 @@ fn historical_node_slots_survive_replacements_and_incarnation_changes() {
 }
 
 #[test]
+fn a_redis_that_restarted_in_place_is_approved_by_naming_both_runs() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let round = engine.reserve_round().unwrap();
+    engine.confirm(round).unwrap();
+    let version = engine.state.membership_high_water;
+    drop(engine);
+    let before = fs::read(&fixture.config.state_path).unwrap();
+    for (previous, next) in [
+        (RUN_B, RUN_A),
+        (RUN_A, RUN_A),
+        (RUN_A, "short"),
+        ("short", RUN_B),
+    ] {
+        assert!(approve_restart(&fixture.config, previous, next).is_err());
+        assert_eq!(fs::read(&fixture.config.state_path).unwrap(), before);
+    }
+    approve_restart(&fixture.config, RUN_A, RUN_B).unwrap();
+    let engine = fixture.engine();
+    assert_eq!(engine.expected_run(), RUN_B);
+    assert_eq!(engine.state.membership_high_water, version);
+    assert_eq!(engine.inventory().revision, 1);
+    assert!(matches!(engine.publication, Publication::Unpublished));
+    drop(engine);
+    // The same command again finds another run approved and changes nothing.
+    assert!(approve_restart(&fixture.config, RUN_A, RUN_B).is_err());
+}
+
+#[test]
 fn same_inventory_abandoned_refresh_cannot_extend_confirmed_authorization() {
     let fixture = Fixture::new();
     let mut engine = fixture.engine();

@@ -281,6 +281,30 @@ pub fn approve(
     store.replace(&state.bytes()?)
 }
 
+/// Redis restarted in place, with everything it had confirmed: approve its new
+/// run for the same incarnation and inventory (M6-C950).
+///
+/// The operator declares both that and that nothing reaches the old run any
+/// more; neither can be checked here. The run approved before must be named, so
+/// that a stale command changes nothing. What was confirmed on the old run is
+/// dropped, as by [`approve`]: no checkpoint is signed before the records of the
+/// new run have been published. Both high-water counters survive.
+pub fn approve_restart(config: &Config, previous_run: &str, expected_run: &str) -> Result<()> {
+    run_id(previous_run)?;
+    run_id(expected_run)?;
+    if previous_run == expected_run {
+        return Err("Redis keeps its run id only while it runs; nothing to approve");
+    }
+    let mut store = StateStore::open(&config.state_path)?;
+    let mut state = State::decode(&store.load()?)?;
+    if state.expected_redis_run_id != previous_run {
+        return Err("the approved Redis run is not the previous one named; nothing changed");
+    }
+    state.expected_redis_run_id = expected_run.into();
+    state.confirmed = None;
+    store.replace(&state.bytes()?)
+}
+
 pub struct Round {
     pub records: Vec<(String, SignedMembershipRecord)>,
     version: u64,

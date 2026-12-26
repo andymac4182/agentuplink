@@ -159,7 +159,9 @@ impl RedisCatalog {
             .await?;
         match reply.as_slice() {
             [status, run, generation, kept, entries @ ..] if status == "ok" => {
-                let number = parse_u64_decimal(generation)?
+                let generation = parse_u64_decimal(generation)?;
+                self.lane_group.binding().saw_generation(generation);
+                let number = generation
                     .checked_sub(parse_u64_decimal(kept)?)
                     .ok_or_else(invalid)?;
                 let entries = entries

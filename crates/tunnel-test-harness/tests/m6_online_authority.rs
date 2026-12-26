@@ -54,6 +54,8 @@ mod common;
 mod publication_observer;
 #[path = "m6_online_authority/recovery.rs"]
 mod recovery;
+#[path = "m6_online_authority/restart.rs"]
+mod restart;
 use authority_fault_proxy::FaultProxy;
 use common::{
     FixtureFiles, ProcessConfigFixture, RedisTlsProxy, built_binary_path, free_tcp_addr, jwks_json,
