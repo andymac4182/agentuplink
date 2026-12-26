@@ -3,7 +3,9 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     // Optional companion manifest, generated only when a local comparison
     // crate is available. The default manifest is entirely independent.
-    println!("cargo:rustc-check-cfg=cfg(feature, values(\"competitor\", \"views\"))");
+    println!(
+        "cargo:rustc-check-cfg=cfg(feature, values(\"competitor\", \"views\", \"transport-leases\"))"
+    );
     let here = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let shim = if here.join("counts.c").is_file() {
         here.join("counts.c")

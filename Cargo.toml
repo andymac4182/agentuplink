@@ -3,6 +3,7 @@
 exclude = ["vendor/quinn-proto"]
 members = [
     "crates/mesh-http",
+    "crates/mesh-redis",
     "crates/mesh-transport",
     "crates/mesh-test-support",
     "crates/ninep-wire",
