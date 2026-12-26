@@ -103,6 +103,8 @@ mod freeze_hold;
 mod idle_identity;
 #[path = "actor_late_resets.rs"]
 mod late_resets;
+#[path = "actor_pause.rs"]
+mod pause;
 #[path = "actor_renewal_repeat.rs"]
 mod renewal_repeat;
 use freeze_hold::sleep_until_hold_deadline;
@@ -5775,6 +5777,8 @@ pub(crate) struct ActorLoad {
     maintenance_oldest_confirmed_lease_age_millis: AtomicU64,
     maintenance_queued: AtomicU64,
     maintenance_in_flight: AtomicU64,
+    pauses: AtomicU64,
+    longest_pause_millis: AtomicU64,
     /// Renewals of a stream's permission whose first read got no answer, and
     /// those of them that a later read answered (T3C-67).
     renewals_unanswered: AtomicU64,
@@ -5844,6 +5848,14 @@ impl ActorLoad {
         );
     }
 
+    fn record_pause(&self, pause: Duration) {
+        self.pauses.fetch_add(1, Ordering::Relaxed);
+        self.longest_pause_millis.fetch_max(
+            u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
     fn record_maintenance_state(&self, queued: usize, in_flight: usize) {
         self.maintenance_queued
             .store(u64::try_from(queued).unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -5886,6 +5898,9 @@ pub(crate) struct ActorLoadSnapshot {
     /// Current actor-owned maintenance backlog and authority in-flight count.
     pub(crate) maintenance_queued: u64,
     pub(crate) maintenance_in_flight: u64,
+    /// Times the relay stood still, and the longest of them.
+    pub(crate) pauses: u64,
+    pub(crate) longest_pause_millis: u64,
     /// Renewals of a stream's permission whose first read got no answer, and
     /// those of them that a later read answered.
     pub(crate) renewals_unanswered: u64,
@@ -6334,6 +6349,7 @@ impl RelayHandle {
             )),
             admission_turns: Arc::default(),
             maintenance_cursor: None,
+            pause_watch: Default::default(),
             device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
@@ -7349,6 +7365,8 @@ impl RelayHandle {
                 .actor_load
                 .maintenance_in_flight
                 .load(Ordering::Relaxed),
+            pauses: self.actor_load.pauses.load(Ordering::Relaxed),
+            longest_pause_millis: self.actor_load.longest_pause_millis.load(Ordering::Relaxed),
             renewals_unanswered: self.actor_load.renewals_unanswered.load(Ordering::Relaxed),
             renewals_answered_late: self
                 .actor_load
@@ -7729,6 +7747,8 @@ struct RelayActor {
     /// bounded maintenance tick; the next tick resumes after it so identity
     /// re-checks rotate fairly when sessions exceed the per-tick bound.
     maintenance_cursor: Option<DeviceScope>,
+    /// Whether the relay stood still between two ticks.
+    pause_watch: pause::PauseWatch,
     /// Whether any known device changed (M6-C900).
     device_watch: device_changes::DeviceWatch,
     /// Exact keys waiting for a maintenance round.  The entry set is bounded
@@ -21823,6 +21843,9 @@ impl RelayActor {
         let mut keys = Vec::new();
         let mut maintenance_epoch = Vec::with_capacity(self.sessions.len());
         let mut oldest_confirmed_lease_age = Duration::ZERO;
+        if let Some(pause) = self.pause_watch.tick(now, wall) {
+            self.stood_still(pause, now);
+        }
         let mut lease_ended = Vec::new();
         for session in self.sessions.values() {
             let age = now.saturating_duration_since(session.last_lease_renewal);
@@ -22102,6 +22125,31 @@ impl RelayActor {
         self.actor_load
             .record_oldest_confirmed_lease_age(oldest_confirmed_lease_age);
         self.actor_load.record_policy_tick(tick_started.elapsed());
+    }
+
+    /// Say that the relay stood still, and what that did to its leases.
+    fn stood_still(&self, pause: pause::Pause, now: Instant) {
+        let owner_lease = self.options.owner_lease;
+        // What the steady clock slept through, Redis did not.
+        let unseen = pause.wall.saturating_sub(pause.steady);
+        let (mut ended, mut due) = (0_usize, 0_usize);
+        for session in self.sessions.values() {
+            let age = now.saturating_duration_since(session.last_lease_renewal) + unseen;
+            if age >= owner_lease {
+                ended += 1;
+            } else if age >= owner_lease / 3 {
+                due += 1;
+            }
+        }
+        self.actor_load.record_pause(pause.longest());
+        tracing::warn!(
+            phase = "relay_stood_still",
+            steady_ms = u64::try_from(pause.steady.as_millis()).unwrap_or(u64::MAX),
+            wall_ms = u64::try_from(pause.wall.as_millis()).unwrap_or(u64::MAX),
+            sessions = self.sessions.len(),
+            leases_ended = ended,
+            leases_due = due,
+        );
     }
 
     /// One maintenance epoch contributes due work and at least a quarter of
@@ -27289,6 +27337,7 @@ mod stream_identity_tests {
             )),
             admission_turns: Arc::default(),
             maintenance_cursor: None,
+            pause_watch: Default::default(),
             device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
