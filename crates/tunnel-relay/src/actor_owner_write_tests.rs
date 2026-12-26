@@ -1098,7 +1098,7 @@ async fn an_idle_session_without_an_answer_ends_before_its_lease() {
 
 /// What Redis may say of a renewal and of the device after it, in a session
 /// without a stream: silence holds the session, and anything else that is not
-/// a yes ends it (T3C-60).
+/// a yes ends it (T3C-64).
 #[tokio::test]
 async fn silence_holds_an_idle_session_and_every_other_failure_ends_it() {
     use MaintenanceAuthorityCategory as Category;

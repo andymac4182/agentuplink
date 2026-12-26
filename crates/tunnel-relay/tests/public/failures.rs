@@ -288,3 +288,143 @@ async fn a_person_signs_in_although_redis_goes_away() {
 async fn a_person_signs_in_although_redis_falls_silent() {
     a_person_signs_in(Redis::Silent).await;
 }
+
+/// How many streams are open, and how often Redis goes.
+const STREAMS: usize = 24;
+const GAPS: usize = 8;
+
+/// Answers with a stream that has a byte every 50 ms and no end.
+async fn ticking(listener: TcpListener) {
+    while let Ok((mut socket, _)) = listener.accept().await {
+        tokio::spawn(async move {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                match socket.read(&mut chunk).await {
+                    Ok(read @ 1..) => head.extend_from_slice(&chunk[..read]),
+                    _ => return,
+                }
+            }
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+            let mut sent = socket.write_all(head.as_bytes()).await;
+            while sent.is_ok() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                sent = socket.write_all(b".").await;
+            }
+        });
+    }
+}
+
+/// These counters of the relay.
+async fn counters<const N: usize>(deployment: &Deployment, names: [&str; N]) -> [u64; N] {
+    let request = Request::get("/metrics")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let answer = tower::ServiceExt::oneshot(deployment.relay().metrics_router(), request)
+        .await
+        .expect("metrics");
+    let text = axum::body::to_bytes(answer.into_body(), 1 << 20)
+        .await
+        .expect("a body");
+    let text = String::from_utf8(text.to_vec()).expect("text");
+    names.map(|name| {
+        let name = format!("tunnel_relay_actor_{name}_total ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&name))
+            .and_then(|count| count.parse().ok())
+            .unwrap_or_else(|| panic!("no {name}"))
+    })
+}
+
+/// T3C-64: a gap that is shorter than their permission ends no stream, and not
+/// the session with all of them either.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn open_streams_outlast_a_short_gap() {
+    let (deployment, gate) = start().await;
+    let home = deployment.tenant("home");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let mut host = Host::start(&home.relay_url).await;
+    host.port = listener.local_addr().expect("address").port();
+    let serving = tokio::spawn(ticking(listener));
+    let asked = ("ticks", "service", None);
+    let (token, _) = addresses::join(&home, &host, asked, ("ann", "yes"))
+        .await
+        .expect("an address");
+    let running = deployment.connect_host(&token);
+    running.ready().await;
+    let name = addresses::host_of("ticks");
+
+    let watched = [
+        "stream_renewals_unanswered",
+        "stream_renewals_answered_late",
+        "maintenance_authority_session_closures",
+    ];
+    let mut repeated = 0;
+    for gap in 0..GAPS {
+        until_redis_answers(&home).await;
+        running.ready().await;
+        once_it_can(async || {
+            // The address is served again.
+            let mut stream = deployment.dial(&name).await;
+            open(&mut stream, &name).await
+        })
+        .await;
+        let mut streams = Vec::new();
+        for _ in 0..STREAMS {
+            let mut stream = deployment.dial(&name).await;
+            assert_eq!(open(&mut stream, &name).await.status, StatusCode::OK);
+            streams.push(stream);
+        }
+        // Every stream renewed at least once, and not all at one time.
+        tokio::time::sleep(Duration::from_millis(1_000 + 70 * gap as u64)).await;
+        let before = counters(&deployment, watched).await;
+        gate.set(Redis::Gone);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        gate.set(Redis::Answers);
+        let ticks = streams.iter_mut().map(|stream| async {
+            let until = tokio::time::Instant::now() + Duration::from_millis(2_500);
+            let mut chunk = [0; 1024];
+            loop {
+                match tokio::time::timeout_at(until, stream.read(&mut chunk)).await {
+                    Ok(Ok(1..)) => {}
+                    Ok(_) => return false,
+                    Err(_) => return true,
+                }
+            }
+        });
+        let open = futures_util::future::join_all(ticks).await;
+        let open = open.into_iter().filter(|open| *open).count();
+        let after = counters(&deployment, watched).await;
+        let [unanswered, late, ended] = std::array::from_fn(|at| after[at] - before[at]);
+        println!(
+            "gap {gap}: {open} of {STREAMS} streams open, {unanswered} renewals unanswered, \
+             {late} answered late, {ended} sessions ended"
+        );
+        repeated += late;
+        assert_eq!(ended, 0, "the session ended");
+        assert_eq!(open, STREAMS, "a stream ended by itself");
+        assert_eq!(unanswered, late);
+    }
+    assert!(repeated > 0, "no renewal fell into a gap");
+    running.stop().await;
+    serving.abort();
+    host.stop();
+    deployment.stop().await;
+}
+
+/// Ask for the stream, and read the head of the answer.
+async fn open(stream: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin), name: &str) -> Answer {
+    let request = format!("GET / HTTP/1.1\r\nhost: {name}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.expect("a head"));
+    }
+    let status = std::str::from_utf8(&head[9..12]).expect("a status");
+    Answer {
+        status: status.parse().expect("a status"),
+        headers: http::HeaderMap::new(),
+        body: Default::default(),
+    }
+}

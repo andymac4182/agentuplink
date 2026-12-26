@@ -1225,6 +1225,18 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         "Authority maintenance rounds currently in flight.",
         load.maintenance_in_flight,
     );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_stream_renewals_unanswered_total",
+        "Renewals of an open stream's permission whose first read got no answer from the authority.",
+        load.renewals_unanswered,
+    );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_stream_renewals_answered_late_total",
+        "Unanswered renewals for which a repeated read got the grant or a refusal in time; the others ended their stream for want of an answer.",
+        load.renewals_answered_late,
+    );
 
     render_listener_fairness(&mut out, &input.listeners);
 

@@ -39,14 +39,14 @@ use super::{
 const EPOCH: u64 = 1;
 const GENERATION: u64 = 1;
 
-struct Fixture {
-    actor: RelayActor,
-    key: SessionKey,
+pub(super) struct Fixture {
+    pub(super) actor: RelayActor,
+    pub(super) key: SessionKey,
     carrier: CarrierKey,
     control_rx: mpsc::Receiver<ControlOutbound>,
     data_rx: mpsc::Receiver<DataOutbound>,
-    identity: DeviceIdentity,
-    grant: GrantSnapshot,
+    pub(super) identity: DeviceIdentity,
+    pub(super) grant: GrantSnapshot,
     service_id: Uuid,
     stream_id: u64,
     operation_id: String,
@@ -125,7 +125,7 @@ impl Read {
 impl Fixture {
     /// One M2 session with one admitted echo stream whose authorization was
     /// confirmed once, so the relay dispatches records on it.
-    async fn new(label: &str) -> Self {
+    pub(super) async fn new(label: &str) -> Self {
         let now = Utc::now();
         let tenant_id = Uuid::from_u128(0xE127_0001);
         let device_id = Uuid::from_u128(0xE127_0002);
@@ -223,11 +223,11 @@ impl Fixture {
         fixture
     }
 
-    fn stream(&self) -> &super::M2Stream {
+    pub(super) fn stream(&self) -> &super::M2Stream {
         &self.actor.sessions[&self.key.scope()].streams[&self.stream_id]
     }
 
-    fn stream_mut(&mut self) -> &mut super::M2Stream {
+    pub(super) fn stream_mut(&mut self) -> &mut super::M2Stream {
         self.actor
             .sessions
             .get_mut(&self.key.scope())
@@ -250,7 +250,7 @@ impl Fixture {
 
     /// The challenge ids confirmed since the last drain; panics on anything
     /// else on the control socket.
-    fn confirmed(&mut self) -> Vec<String> {
+    pub(super) fn confirmed(&mut self) -> Vec<String> {
         self.control()
             .into_iter()
             .map(|message| match message {
@@ -267,7 +267,7 @@ impl Fixture {
     /// The `(challenge id, reason)` of every refusal since the last drain;
     /// panics on anything else on the control socket, a confirmation above
     /// all.
-    fn refused(&mut self) -> Vec<(String, String)> {
+    pub(super) fn refused(&mut self) -> Vec<(String, String)> {
         self.control()
             .into_iter()
             .map(|message| match message {
@@ -294,7 +294,7 @@ impl Fixture {
     }
 
     /// The device's challenge reaches the relay.
-    fn challenge(&mut self, challenge_id: &str) {
+    pub(super) fn challenge(&mut self, challenge_id: &str) {
         let challenge = AuthorizationChallenge::new(
             format!("message-{challenge_id}"),
             self.key.session_id.clone(),
@@ -364,7 +364,7 @@ impl Fixture {
 
     /// The consumer writes one record, which the relay dispatches under its
     /// confirmed authorization.
-    fn write(&mut self, body: &[u8]) {
+    pub(super) fn write(&mut self, body: &[u8]) {
         let (tx, rx) = oneshot::channel();
         self.actor.write_echo_stream(
             self.key.clone(),
@@ -382,7 +382,7 @@ impl Fixture {
     }
 
     /// The consumer closes: the relay ends the stream with its own FIN.
-    fn close_cleanly(&mut self) {
+    pub(super) fn close_cleanly(&mut self) {
         let operation_id = self.operation_id.clone();
         self.actor
             .close_echo_stream(&self.key.clone(), self.stream_id, &operation_id);

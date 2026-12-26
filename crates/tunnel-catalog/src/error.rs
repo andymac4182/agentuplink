@@ -390,6 +390,31 @@ impl CatalogError {
     pub fn is_node_fenced(&self) -> bool {
         matches!(self, Self::Conflict(label) if *label == crate::NODE_FENCED)
     }
+
+    /// Whether the authority gave no answer, so that a read may be repeated
+    /// (T3C-64): no connection, a lost one, a reply that broke off (`Parse`, for
+    /// which a lane gives its connection up too), no reply in time, or a Redis
+    /// that is still loading its data.  A lane whose new Redis run is not proven
+    /// yet lets its callers wait, and they time out.  Everything else is an
+    /// answer or not understood, and a write whose reply was lost is neither:
+    /// it may have been done.
+    #[must_use]
+    pub fn is_no_answer(&self) -> bool {
+        use redis::{ErrorKind, ServerErrorKind};
+        let Self::Database(error) = self else {
+            return false;
+        };
+        matches!(
+            error.kind(),
+            ErrorKind::Parse | ErrorKind::Server(ServerErrorKind::BusyLoading)
+        ) || matches!(
+            classify_redis_error(error),
+            CatalogConnectionFailure::Timeout
+                | CatalogConnectionFailure::Refused
+                | CatalogConnectionFailure::Dns
+                | CatalogConnectionFailure::Io
+        )
+    }
 }
 
 impl fmt::Display for CatalogError {
@@ -542,6 +567,51 @@ mod tests {
             Failure::classify(&CatalogError::Conflict("active deployment incarnation")),
             Failure::Catalog
         );
+    }
+
+    /// T3C-64: what may be repeated, and what is an answer or not understood.
+    #[test]
+    fn only_silence_is_no_answer() {
+        let dns: RedisError = io::Error::other(super::DnsLookupFailed).into();
+        for error in [
+            io_error(io::ErrorKind::TimedOut),
+            io_error(io::ErrorKind::ConnectionRefused),
+            io_error(io::ErrorKind::ConnectionReset),
+            io_error(io::ErrorKind::UnexpectedEof),
+            io_error(io::ErrorKind::BrokenPipe),
+            server_reply("LOADING Redis is loading the dataset in memory"),
+            dns,
+            // A connection that ends within a reply.
+            RedisError::from((ErrorKind::Parse, "broken off")),
+        ] {
+            let shown = error.to_string();
+            assert!(CatalogError::Database(error).is_no_answer(), "{shown}");
+        }
+        for error in [
+            tls_error(rustls::Error::General("peer text".into())),
+            server_reply("NOAUTH Authentication required."),
+            server_reply("NOPERM no permissions"),
+            server_reply("READONLY You can't write against a read only replica."),
+            server_reply("ERR unknown command"),
+            RedisError::from((ErrorKind::UnexpectedReturnType, "another reply")),
+            RedisError::from((ErrorKind::InvalidClientConfig, "bad URL")),
+        ] {
+            let shown = error.to_string();
+            assert!(!CatalogError::Database(error).is_no_answer(), "{shown}");
+        }
+        for error in [
+            CatalogError::Conflict(crate::redis::RUN_BINDING_CHANGED),
+            CatalogError::Conflict(crate::redis::CONTINUITY_MISMATCH),
+            CatalogError::Conflict(crate::redis::PERSISTENCE_UNSOUND),
+            CatalogError::Conflict(crate::redis::NAMESPACE_UNBOUND),
+            CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ReplyTimeout),
+            CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ConnectionLost),
+            CatalogError::StaleOwner,
+            CatalogError::Unauthorized,
+            CatalogError::Serialization("reply".into()),
+        ] {
+            assert!(!error.is_no_answer(), "{error}");
+        }
     }
 
     /// `Debug`, `Display` and the error chain of a connection error print
