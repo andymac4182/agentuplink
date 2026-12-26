@@ -134,6 +134,11 @@ With `cluster.tolerated_unreachable_peers` above 0, both ways pass over an exit
 whose relay is [known to be gone](exit-groups-lost-relay.md), until that relay
 answers again.
 
+Known limit of both ways: the choice doesn't know how many
+[connections](connect.md) a caller already holds, so a CONNECT whose caller has
+as many as it may at the chosen exit is refused, even while another exit of the
+group has room.
+
 The counts decide only the order. Grants, owners and limits are checked as
 with `"even"`. A call is sent once, and an open response never moves.
 
