@@ -80,7 +80,33 @@ pub(super) struct Turn {
     places: Vec<Member>,
     /// The member that this call finds out about, if it gets that one.
     finds_out: Vec<Uuid>,
-    reply: oneshot::Sender<Option<Selection>>,
+    reply: Reply,
+}
+
+/// What the call wants to know. It gets `None` when every exit is full.
+enum Reply {
+    /// The chosen exit and a place there.
+    Place(oneshot::Sender<Option<Selection>>),
+    /// The exit alone. Its place is free again at once, so that a caller who
+    /// is still to be checked never holds one.
+    Exit(oneshot::Sender<Option<Uuid>>),
+}
+
+impl Reply {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Place(reply) => reply.is_closed(),
+            Self::Exit(reply) => reply.is_closed(),
+        }
+    }
+
+    /// Whether somebody has heard it.
+    fn send(self, selection: Option<Selection>) -> bool {
+        match self {
+            Self::Place(reply) => reply.send(selection).is_ok(),
+            Self::Exit(reply) => reply.send(selection.map(|it| it.device)).is_ok(),
+        }
+    }
 }
 
 /// The outcome of one group selection.
@@ -181,11 +207,11 @@ impl Turns {
             }
         });
         let Some(selected) = selection else {
-            let _ = reply.send(None);
+            reply.send(None);
             return;
         };
         let chosen = selected.device;
-        if reply.send(Some(selected)).is_err() {
+        if !reply.send(Some(selected)) {
             // The dropped selection returns the permit.
             return;
         }
@@ -238,7 +264,7 @@ impl ScopedAdmission {
                 tiers,
                 places,
                 finds_out: Vec::new(),
-                reply,
+                reply: Reply::Place(reply),
             }))
             .await
             .map_err(|_| unavailable())?;
@@ -588,19 +614,34 @@ pub(super) async fn identify(
         .map(|who| Key::new(who, group, service, workload));
     if let Some(key) = key
         && let Some(list) = admission.kept_group(key).await
-        && let Some(mut selection) = from_list(state, &list).await
+        && let Some(member) = pick(state, &list).await
     {
         let since = AuthorityReadStart::here();
         let query = ServiceQuery::Device {
-            device_id: selection.device,
+            device_id: member.device,
             service_id: service,
             operation: crate::HTTP_FORWARD_OPERATION,
             owner: true,
         };
         let answer = OidcVerifier::resolve_for_service(catalog, token.clone(), None, query);
-        let (caller, read) = answer.await?;
-        if let Some(ServiceRead::Device(read)) = read
-            && still_holds(&list, &caller.consumer, &read)
+        let (caller, read) = match answer.await {
+            Ok(answer) => answer,
+            Err(error) => {
+                admission.lists(Ask::Forget(key, list)).await;
+                return Err(error);
+            }
+        };
+        let read = match read {
+            Some(ServiceRead::Device(read)) if still_holds(&list, &caller.consumer, &read) => {
+                Some(read)
+            }
+            _ => None,
+        };
+        let holds = read.is_some();
+        if let Some(read) = read
+            && let Ok(Choice::Selected(mut selection)) = admission
+                .reserve_member(list.scope, [vec![member.device], Vec::new()], vec![member])
+                .await
         {
             selection.read = Some(read);
             return Ok(Admitted {
@@ -609,9 +650,10 @@ pub(super) async fn identify(
                 since,
             });
         }
-        // Its place goes back before the group is read.
-        drop(selection);
-        admission.lists(Ask::Forget(key, list)).await;
+        // Another call took its last place, or something has changed.
+        if !holds {
+            admission.lists(Ask::Forget(key, list)).await;
+        }
     }
     let (since, began) = (AuthorityReadStart::here(), tokio::time::Instant::now());
     let query = ServiceQuery::Group(group_query(service, group));
@@ -639,23 +681,33 @@ pub(super) async fn identify(
     })
 }
 
-/// Choose from a kept list. `None` when it offers no exit with a free place;
-/// what the call is then told comes from a fresh read.
-async fn from_list(state: &HttpState, list: &GroupList) -> Option<Selection> {
+/// Choose from a kept list, without taking a place: until it has been read
+/// afresh, this caller may no longer be allowed any. `None` when no exit has a
+/// free place; what the call is then told comes from a fresh read.
+async fn pick(state: &HttpState, list: &GroupList) -> Option<Member> {
     let checked = Some((&list.authorized, list.since));
     let inspect = |device| inspect_member(state, &list.consumer, list.scope, device, checked);
     let mut found = Candidates::inspect_read(&list.members, inspect)
         .await
         .ok()??;
     let places = std::mem::take(&mut found.places);
-    match state
+    let tiers = found.tiers();
+    let (reply, answer) = oneshot::channel();
+    let turn = Turn {
+        scope: list.scope,
+        tiers,
+        places: places.clone(),
+        finds_out: Vec::new(),
+        reply: Reply::Exit(reply),
+    };
+    state
         .scoped_admission
-        .reserve_member(list.scope, found.tiers(), places)
+        .requests()
+        .send(ScopedAdmissionRequest::Group(turn))
         .await
-    {
-        Ok(Choice::Selected(selection)) => Some(selection),
-        Ok(Choice::Full { .. }) | Err(_) => None,
-    }
+        .ok()?;
+    let device = answer.await.ok().flatten()?;
+    places.into_iter().find(|member| member.device == device)
 }
 
 /// Whether the fresh read of the chosen exit agrees with the list: the same
@@ -1101,7 +1153,7 @@ mod tests {
                 tiers: [devices(), vec![id(13)]],
                 places: Vec::new(),
                 finds_out: Vec::new(),
-                reply,
+                reply: Reply::Place(reply),
             }))
             .await
             .unwrap();

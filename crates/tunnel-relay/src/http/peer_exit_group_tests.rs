@@ -298,3 +298,47 @@ async fn identifying_the_caller_and_choosing_an_exit_share_one_deadline() {
     assert!(ingress.refusals().await.is_empty(), "nothing was sent");
     ingress.relays.shutdown().await;
 }
+
+/// The caller is withdrawn, and its token is still signed and in time. Many of
+/// its calls at once pick an exit from the kept list and are then refused. None
+/// of them holds a place meanwhile, not even the only one of each exit.
+#[tokio::test]
+async fn a_withdrawn_caller_holds_no_place_while_its_calls_are_refused() {
+    let (ingress, _, mut other, selector) = listed("peer-group-list-caller").await;
+    assert_eq!(to_the_second(&ingress, &selector, &mut other).await, (1, 0));
+    ingress
+        .seed(CatalogFixture {
+            memberships: vec![tunnel_catalog::MembershipRecord {
+                tenant_id: tenant_id(),
+                user_id: user_id(),
+                role: tunnel_catalog::MembershipRole::Member,
+                active: false,
+            }],
+            ..CatalogFixture::default()
+        })
+        .await;
+    ingress.gate.delay(Duration::from_millis(300));
+    let mut calls = Vec::new();
+    // Below the permits of the whole relay, which any call may take.
+    for _ in 0..PERMITS - 1 {
+        calls.push(answer(ingress.send(&selector, 0).await));
+    }
+    let mut looks = 0;
+    while !calls.iter().any(JoinHandle::is_finished) {
+        let place = hold_slots(&ingress.scoped, other.key.device_id, 1).await;
+        looks += 1;
+        drop(place);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(
+        looks > 10,
+        "{looks} looks while the calls were being refused"
+    );
+    for call in calls {
+        let (status, body) = call.await.expect("an answer");
+        assert!(matches!(status, 401 | 403 | 404), "{status} {body}");
+    }
+    assert!(other.open_within(QUIET).await.is_none(), "nothing was sent");
+    assert_eq!(ingress.scoped.tracked_scopes().await, 0);
+    ingress.relays.shutdown().await;
+}
