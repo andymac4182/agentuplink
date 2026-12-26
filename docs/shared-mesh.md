@@ -5,11 +5,20 @@ with Cargo Git dependencies pinned to an immutable revision. Keep their
 manifests independent of workspace inheritance and check the Rust 1.95
 consumer before advancing the pin. These packages are unpublished.
 
+The first three crates landed in `768a63f7`. At Agent Uplink `2a3905c7`
+only mount-rs consumed those three, starting at `af25669f`. The Agent
+Uplink integration connects the transport, HTTP adapters, public edge and
+test fixtures. Relay ownership and Redis queries remain separate. The
+owned send API lets a caller supply a bounded buffer. The relay still
+uses borrowed sends until its record storage carries a reservation through
+the last pending write. The two 9P adapters use `ninep-wire` from
+`5ed7cb5c` (mount-rs `f7214173`).
+
 | Crate | Responsibility |
 | --- | --- |
 | `mesh-http` | Remove connection-specific headers, collect a bounded body, slice large owned records and reserve stream and connection bytes together. |
 | `mesh-transport` | Listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots and QUIC connection credit. |
-| `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. The optional `quic` feature checks initial receive credit. |
+| `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
 | `ninep-wire` | Borrowed reads, little-endian fields, qid and counted string encoding. Each product keeps its own error, name and session policy. |
 
 ## Ownership and trust
@@ -45,7 +54,13 @@ Run the shared tests from this checkout.
 ```sh
 cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-features
 cargo test --locked -p ninep-wire -p tunnel-fs-ninep
+cargo test --locked -p tunnel-transport --test m6_listener_capacity --test m6_listener_turnover --test m7_listener_permits
+cargo test --locked -p tunnel-transport --test e1_peer_liveness mesh_bursts -- --ignored --test-threads=1
 ```
+
+Each impairment profile runs four waves of eight streams. Check the
+connection identifier and cumulative accepted streams after each wave.
+Counting one visible connection cannot distinguish reuse from a redial.
 
 When updating the pin, run the transport suites in both consumers, their
 delayed and impaired loopback cases and the mount-rs standalone lock checks.

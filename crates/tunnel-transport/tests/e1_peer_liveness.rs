@@ -413,6 +413,7 @@ async fn delayed_bursts(profile: peer_delay::Profile) -> TestResult {
     let (client, ingress) = client_with_address(&pki, &client_leaf, &server_leaf, &limits);
     let proxy = peer_delay::start_profile(ingress, server.address, profile);
     let address = proxy.address;
+    let mut connection_id = None;
     for wave in 0..4 {
         let bodies = (0..8)
             .map(|id| {
@@ -449,12 +450,18 @@ async fn delayed_bursts(profile: peer_delay::Profile) -> TestResult {
             assert_eq!(echoed.as_slice(), body.as_ref());
         });
         futures_util::future::join_all(requests).await;
+        let snapshot = server.diagnostics.snapshot();
+        let [connection] = snapshot.connections.as_slice() else {
+            panic!("expected one peer connection after wave {wave}");
+        };
+        let original = connection_id.get_or_insert(connection.connection_id);
+        assert_eq!(connection.connection_id, *original, "redial in wave {wave}");
+        assert_eq!(connection.accepted_streams, ((wave + 1) * 8) as u64);
         println!(
             "UPLINK_BURST target_rtt_ms={rtt_ms} wave={wave} streams=8 bytes_each_way={PAYLOAD} elapsed_ms={:.2} connections={} profile={profile:?}",
             start.elapsed().as_secs_f64() * 1e3,
-            server.connections()
+            snapshot.connections.len()
         );
-        assert_eq!(server.connections(), 1);
     }
     client.shutdown().await?;
     proxy.stop();

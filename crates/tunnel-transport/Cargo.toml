@@ -32,7 +32,7 @@ tracing = "0.1.45"
 rustix = { version = "1.1.6", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-mesh-test-support = { path = "../mesh-test-support", features = ["quic"] }
+mesh-test-support = { path = "../mesh-test-support", features = ["quic", "listener"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 # HTTP/2 client, streamed bodies and body collection for the M6-C193
 # turnover tests; all already in Cargo.lock.
