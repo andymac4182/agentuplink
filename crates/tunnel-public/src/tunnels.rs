@@ -42,6 +42,7 @@ use tunnel_connector::{
 };
 use tunnel_http_bridge::{
     Addressed, BridgeConfig, Execution, FromDevice, GatewayError, HttpErrorCode, PlainBodies,
+    Relays,
 };
 use tunnel_http_forward::{Profile, proxy};
 use uuid::Uuid;
@@ -614,6 +615,7 @@ impl Tunnels {
             bearer: self.token().ok_or(unanswered(TunnelError::Down))?,
             ended: ended.clone(),
             held,
+            relays: self.relay.cluster.clone().map(|it| it as Arc<dyn Relays>),
         });
         if !self.body_zstd {
             request.extensions_mut().insert(PlainBodies);

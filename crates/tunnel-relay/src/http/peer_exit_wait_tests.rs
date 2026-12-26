@@ -19,6 +19,7 @@ use crate::{
         gated_catalog::GatedCatalog,
     },
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
 /// Long enough to see that nothing more happens.
@@ -32,6 +33,7 @@ fn proxy_service_id() -> Uuid {
 struct ProxyIngress {
     relays: TwoRelays,
     address: SocketAddr,
+    router: axum::Router,
     admission: Arc<Semaphore>,
     scoped: Arc<ScopedAdmission>,
     /// Holds the grant reads of the ingress when a test asks for it.
@@ -114,8 +116,9 @@ impl ProxyIngress {
             .with_state(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
+        let served = router.clone();
         tokio::spawn(async move {
-            axum::serve(listener, router.into_make_service())
+            axum::serve(listener, served.into_make_service())
                 .await
                 .expect("ingress proxy route");
         });
@@ -123,6 +126,7 @@ impl ProxyIngress {
         Self {
             relays,
             address,
+            router,
             admission,
             scoped,
             gate,
@@ -694,4 +698,114 @@ async fn calls_that_waited_for_a_slot_follow_an_exit_that_moves() {
     ingress
         .finish_all(WaitOutcome::Admitted, CALLS as u64)
         .await;
+}
+
+/// Says so many times that a relay takes requests of this process, and then
+/// `last`, after a while.
+struct Told {
+    takes: AtomicUsize,
+    last: (Duration, bool),
+    asked: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl tunnel_http_bridge::Relays for Told {
+    fn take_it(
+        &self,
+        node_id: &str,
+        boot_id: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let _ = self.asked.send(format!("{node_id}/{boot_id}"));
+        let takes = self
+            .takes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        Box::pin(async move {
+            if takes {
+                return true;
+            }
+            tokio::time::sleep(self.last.0).await;
+            self.last.1
+        })
+    }
+}
+
+/// Send a call of this process whose owner refuses every OPEN for now, which
+/// allows another try, and which relays take it as `Told` says.  It is opened
+/// `opened` times, and nobody reads its body.
+async fn refused_after(label: &str, wait: Duration, opened: usize, last: (Duration, bool)) {
+    let mut ingress = ProxyIngress::start(label, wait).await;
+    let (asked, mut names) = tokio::sync::mpsc::unbounded_channel();
+    let told = Arc::new(Told {
+        takes: opened.into(),
+        last,
+        asked,
+    });
+    let (read, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let body = futures_util::stream::poll_fn(move |_| {
+        let _ = read.send(());
+        std::task::Poll::Ready(None::<Result<bytes::Bytes, std::io::Error>>)
+    });
+    let mut request = axum::http::Request::post("/peer-exit-wait")
+        .body(axum::body::Body::from_stream(body))
+        .expect("a request");
+    request
+        .extensions_mut()
+        .insert(tunnel_http_bridge::Addressed {
+            device_id: device_id().to_string(),
+            service_id: proxy_service_id().to_string(),
+            bearer: ingress.relays.token.as_str().into(),
+            ended: tokio_util::sync::CancellationToken::new(),
+            held: None,
+            relays: Some(told),
+        });
+    let started = Instant::now();
+    let call = tokio::spawn(tower::ServiceExt::oneshot(ingress.router.clone(), request));
+    until(|| async { ingress.scoped.waiting().await == 1 }).await;
+    let owner = ingress.relays.fixture.handle.clone();
+    let key = ingress.relays.key.clone();
+    let _carrier = owner.take_carrier_for_test(key).await;
+    ingress.slots.clear();
+    let response = call.await.expect("a call").expect("an answer");
+    assert!(started.elapsed() < wait * 2, "it stops at its deadline");
+    assert_eq!(response.status(), 503);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await;
+    let body: serde_json::Value = serde_json::from_slice(&body.expect("a body")).expect("JSON");
+    assert_eq!(body["code"], "PEER_UNAVAILABLE", "{body}");
+    // Long enough for an answer that came too late to have done something.
+    tokio::time::sleep(last.0).await;
+    assert_eq!(ingress.refusals().await.len(), opened);
+    assert!(reads.try_recv().is_err(), "the body was read");
+    let asked: Vec<_> = std::iter::from_fn(|| names.try_recv().ok()).collect();
+    let owner = format!("{DESTINATION_NODE}/{DESTINATION_BOOT}");
+    assert_eq!(asked, vec![owner; opened + 1]);
+    ingress
+        .finish(if last.1 {
+            WaitOutcome::ExitNotReady
+        } else {
+            WaitOutcome::Unavailable
+        })
+        .await;
+}
+
+/// A public address chose the proxy, and the relay that has the exit when the
+/// call is opened is asked about by name, for each try.  One that does not
+/// take it is sent nothing.
+#[tokio::test]
+async fn a_call_of_this_process_is_opened_only_at_a_relay_that_takes_it() {
+    let no = (Duration::ZERO, false);
+    let wait = Duration::from_secs(5);
+    refused_after("peer-exit-wait-takes-0", wait, 0, no).await;
+    refused_after("peer-exit-wait-takes-1", wait, 1, no).await;
+}
+
+/// Asking about the relay can take longer than the call may wait.  It ends at
+/// its deadline with both permits back, and an answer after that opens nothing.
+#[tokio::test]
+async fn a_relay_that_is_asked_about_for_too_long_is_sent_nothing() {
+    let wait = Duration::from_millis(600);
+    let late = (wait * 2, true);
+    refused_after("peer-exit-wait-late-0", wait, 0, late).await;
+    refused_after("peer-exit-wait-late-1", wait, 1, late).await;
 }
