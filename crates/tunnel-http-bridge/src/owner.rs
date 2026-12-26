@@ -507,7 +507,7 @@ where
     let response = response_pump(
         &owner,
         from_device,
-        ResponseReader::new(profile.response.clone(), method).with_body_zstd(config.body_zstd()),
+        ResponseReader::shared(Arc::clone(&profile), method).with_body_zstd(config.body_zstd()),
         // The first response bytes come after the answer to this.
         answer.filter(|_| config.body_zstd()),
         method,

@@ -176,7 +176,7 @@ where
     let request = request_pump(
         &exchange,
         from_owner,
-        RequestReader::new(profile.request.clone()).with_body_zstd(config.body_zstd()),
+        RequestReader::shared(Arc::clone(&profile)).with_body_zstd(config.body_zstd()),
         dispatch_tx,
         config.body_queue(),
         &cancel,
