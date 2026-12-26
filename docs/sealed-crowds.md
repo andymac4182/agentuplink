@@ -27,8 +27,7 @@ stranger's exchange ends for it.
    `HMAC-SHA256(door key, "agentuplink-sealed-ticket-0\0" || day || random)`.
 3. An app gets eight new ones inside each sealed connection, with `welcome`. They are good for 30 days.
 4. The first 16 of a link's 32 secret bytes are a ticket too, so that a new device can come in during an attack. Links
-   look as before. The relay may see that half. The other half is never the relay's to know, and at 128 bits nobody
-   guesses it.
+   look as before. The relay may see that half, and [the other half is enough alone](#what-is-left-of-a-links-secret).
 5. An app asks without a ticket first. Only when the relay answers `busy` does it ask again, with a ticket in
    `X-Sealed-Ticket`, and never with the same one twice. The one of a link can be shown again for as long as the link
    lasts.
@@ -46,6 +45,23 @@ The same goes for the other limits that a crowd can fill. Of the account's 128, 
 goes. Of what is kept for each tenant, at most 32, a quarter is lent in the same way to that tenant. Nobody loses a place
 to an app of another tenant.
 
+## What is left of a link's secret
+
+**128 bits that the relay can't know.** A link's secret is 256 bits, and all of them have to be right.
+
+| Bits | What | Who can know them |
+| --- | --- | --- |
+| 1 to 128 | The ticket | The relay. It has the door key, so count all of them as known, also when the link was never used |
+| 129 to 256 | From the system's random numbers | The machine, and whoever has the link |
+
+- **The ticket doesn't help to guess the rest.** The two halves are drawn apart: the machine fills the second from the
+  random generator and calculates nothing from it. The ticket's MAC covers only its own day and random bytes. So with the
+  ticket known, each of the 2^128 second halves is as likely as before.
+- **Guesses can't be tried in quiet.** The machine keeps the SHA-256 of a link's secret and sends it to nobody. Each guess
+  is a sealed connection to the machine, for a link that works once and for ten minutes. At a million a second for all ten
+  minutes, the chance is about 1 in 5 x 10^29.
+- **It stays so.** The machine doesn't compile if the ticket ever leaves fewer than 128 bits.
+
 ## What it does and doesn't change
 
 - **What the relay learns:** that a request comes from an app or a link that the machine knows, and only while the machine
@@ -53,8 +69,36 @@ to an app of another tenant.
 - **What a ticket opens:** nothing. The machine never looks at it, and an app still has to prove its key.
 - **Who can misuse one:** the relay and what stands before it, which can refuse service anyway. And an approved app, which
   can take all 16. Its owner can remove it.
-- **Not covered:** apps that connect without sealing. And a flood that fills the relay's network.
+- **Not covered:** apps that connect without sealing ([a design for those signed in](#an-app-that-is-signed-in-but-not-sealed)).
+  And a flood that fills the relay's network.
 - **Compatible both ways:** a relay, a machine or an app that knows no tickets ignores them. Nothing released changes.
+
+## An app that is signed in but not sealed
+
+**A design; nothing of it is built.** It needs no change in T3 Code. When an app signed in through T3 Connect can't get back
+to its machine with what it has, it asks the server for new access (`/v1/environments/{id}/connect`). It signs that request
+with its own key (DPoP, RFC 9449), and the server checks the signature and that the machine is that user's. That request
+goes to the server and not to the machine, and the server's own call to the machine doesn't count among the 48. So it works
+while the machine is full, and it is the ticket.
+
+1. When `/connect` succeeds, the server notes the network address it came from (IPv4, or the /64 of IPv6) for that machine,
+   for a day. At most eight for a user and machine, the newest stay. Unlinking the machine removes them.
+2. Only when the machine is full, the relay looks up the address of a new request. If it is noted, the request gets a lent
+   place, as with a ticket. The 16 stay 16 for both kinds together, and at most eight of them go to addresses, so that
+   tickets always find some.
+
+**Why the address and not the signature on each request.** The app's later requests carry one too, so the relay could check
+those. But not all do: a browser first asks whether it may send such headers (`OPTIONS`), and the app reads the machine's
+description, both unsigned, and it waits for both. The signature alone would let in half of what it needs.
+
+- **What it costs:** whoever shares the app's address comes in as well, such as an office or a phone network. An attacker
+  there can take those eight.
+- **What it doesn't help:** visitors who aren't signed in, apps paired with a code or a link alone, a web page loaded from
+  the machine itself before any sign-in, and an app that reaches the server and the machine from two different addresses.
+- **What the server keeps that it didn't:** which address used which machine, for a day. It should be kept only as a keyed
+  hash.
+- **To try before building:** the real app's way back with 48 places taken, once with a kept sign-in and once without; and
+  how often a computer with IPv4 and IPv6 uses one for the server and the other for the machine.
 
 ## Measured
 

@@ -11,6 +11,8 @@ use crate::Fingerprint;
 
 const SCHEME: &str = "agentuplink-sealed-0://";
 const SECRET_LEN: usize = 32;
+/// The relay may see the ticket, so what is left has to be enough alone.
+const _: () = assert!(SECRET_LEN - TICKET_LEN >= 16);
 
 /// A machine's address, the key it must prove, and a secret that lets one app
 /// in once.  As text it is a link or a QR code.
