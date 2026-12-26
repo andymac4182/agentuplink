@@ -605,6 +605,7 @@ async fn list_environments(State(app): AppState, User(user_id): User) -> ApiResu
             label: environment.label,
             endpoint: environment.endpoint,
             linked_at: iso(environment.linked_at),
+            cloud_machine_id: environment.machine,
         })
         .collect();
     Ok(Json(json!({ "environments": environments })))

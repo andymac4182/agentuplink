@@ -196,6 +196,7 @@ pub(crate) async fn link(
             capabilities: wanted,
             endpoint: &endpoint,
             endpoint_key: address.as_ref().map(|address| address.name.as_str()),
+            machine: machines::runs_on(app, identity).await,
             credential: stored,
             now,
         })

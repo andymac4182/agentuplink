@@ -293,6 +293,11 @@ async fn the_manager_hears_of_a_machine_and_ends_its_link() {
     manager.hears_nothing().await;
 
     let linked = finish(&home, &host, &asked).await;
+    let listed = home
+        .api("GET", "/v1/environments", &session, json!({}))
+        .await
+        .ok();
+    assert_eq!(listed["environments"][0]["cloudMachineId"], MACHINE);
     let credential = linked["environmentCredential"].as_str().expect("token");
     let publish = async |thread: &str, phase: &str| {
         let state = json!({

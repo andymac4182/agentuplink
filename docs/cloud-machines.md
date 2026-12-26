@@ -12,8 +12,9 @@ none.
 
 **These are the first steps of several.** It works with containers of the Docker on
 one computer. T3 Code runs in them and joins its person's account by itself, and an app
-that is signed in can list, start, pause and delete them through the relay. No app shows
-them yet. See [what is missing](#what-is-missing).
+that is signed in can list, start, pause and delete them through the relay. The web, desktop
+and phone apps that show them are on a branch of a T3 Code fork. See
+[what is missing](#what-is-missing).
 
 ## Try it
 
@@ -140,6 +141,10 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 | `GET`, `PUT /v1/machine-settings` | Admins: sizes, image, repositories, limits, idle time |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
 
+`GET /v1/environments` has a `cloudMachineId` for each environment that runs on a cloud
+machine. T3 Code's apps connect to every environment of an account by themselves, so an app
+has to leave these out until someone opens one, and call `extend` while someone uses it.
+
 Two more are the relay's own, and it passes no app's request on to them:
 
 | Call | What it does |
@@ -256,8 +261,9 @@ with three. So an app has to read the list and connect only to what someone open
 ## What is missing
 
 - A published machine image. Its parts are here, and T3 Code's Linux build is private
-- The list and its buttons in the apps, connecting only to opened machines. An app has to
-  call `extend` while someone uses a machine and no agent works
+- A screen for admins, who set the provider and the limits by a call until then
+- The phone app's screen on a real phone. It does not call `extend`, so a machine pauses
+  while someone only reads on it
 - Git and AI access for a new machine, its repository, and its first thread
 - Moving a tenant's machines to another cluster
 - Saving unpushed work before a pause

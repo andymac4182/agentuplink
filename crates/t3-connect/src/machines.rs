@@ -219,7 +219,7 @@ pub(crate) async fn join(
 }
 
 /// The machine that an environment runs on, if it is one of the manager's.
-async fn runs_on(app: &App, identity: EnvironmentIdentity<'_>) -> Option<String> {
+pub(crate) async fn runs_on(app: &App, identity: EnvironmentIdentity<'_>) -> Option<String> {
     manager(app)?;
     let found = app.store.read::<RunsOn>(&identity.digest()).await;
     found

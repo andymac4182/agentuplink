@@ -55,6 +55,7 @@ async fn link(store: &Records, user: &str, host: &Host) -> LinkOutcome {
             },
             endpoint: &endpoint,
             endpoint_key: Some(host.endpoint_key),
+            machine: None,
             credential: Credential(format!("credential of {user}")),
             now: now(),
         })
