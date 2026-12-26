@@ -28,7 +28,7 @@ pub use recovery::{
     RecoveryPolicy, SignedRecoveryApproval, TrustedRecoveryKey, VerifiedRecoveryApproval,
 };
 pub use redis::{
-    AddressAccess, AddressAddition, DurableCatalogObservation, MAX_ADDRESS_NAME,
+    AddressAccess, AddressAddition, DurableCatalogObservation, LANE_CONNECTIONS, MAX_ADDRESS_NAME,
     MAX_REDIS_NAMESPACE_BYTES, PublicAddress, REDIS_OPERATION_TIMEOUT, RedisCatalog,
     RedisMembershipPublisher, RedisRunRebind, RedisTlsOptions, RestartWitness,
     validate_device_addition, validate_redis_namespace, validate_service_addition,

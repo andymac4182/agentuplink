@@ -248,8 +248,10 @@ const MAINTENANCE_CONNECTIONS: usize = 2;
 /// its release before its next claim.  A renewal names the exact token, so one
 /// that arrives after the release renews nothing.
 const OWNER_CONNECTIONS: usize = 4;
-/// Every lane opened after the primary connection, for diagnostics.
-const LANE_CONNECTIONS: usize =
+/// Every lane opened after the primary connection, for diagnostics and for
+/// tests that stand in for Redis.
+#[doc(hidden)]
+pub const LANE_CONNECTIONS: usize =
     AUTHORIZATION_CONNECTIONS + MAINTENANCE_CONNECTIONS + OWNER_CONNECTIONS;
 /// How far a caller's clock may run *ahead* of the authority before a
 /// timestamped read is refused. This is the genuine clock-skew direction: the

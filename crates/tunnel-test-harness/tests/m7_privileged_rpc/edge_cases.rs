@@ -624,6 +624,8 @@ struct ScopedManager {
     registry: WorkerRegistry,
     scoped_operations: ScopedOperations,
     privileged_release: CancellationToken,
+    /// The customer has read its accepted record ([`PartialWorkerManager`]).
+    accepted_read: CancellationToken,
     seen_customer: Arc<AtomicUsize>,
     seen_privileged: Arc<AtomicUsize>,
     cross_namespace_rejections: Arc<AtomicUsize>,
@@ -656,6 +658,7 @@ impl ScopedManager {
             registry: WorkerRegistry::new(),
             scoped_operations: ScopedOperations::spawn(),
             privileged_release: CancellationToken::new(),
+            accepted_read: CancellationToken::new(),
             seen_customer: Arc::new(AtomicUsize::new(0)),
             seen_privileged: Arc::new(AtomicUsize::new(0)),
             cross_namespace_rejections: Arc::new(AtomicUsize::new(0)),
@@ -842,6 +845,8 @@ impl ScopedManager {
             // operation uses the same pooled connection.  Cancellation is
             // classified separately from privileged completion.
             let _ = ticket;
+            let read = self.accepted_read.cancelled();
+            let _ = timeout(super::RESPONSE_TIMEOUT, read).await;
             return Ok(());
         }
 
@@ -1038,6 +1043,9 @@ struct PartialWorkerManager {
     archive_markers: Arc<AtomicUsize>,
     transport_finishes: Arc<AtomicUsize>,
     events: Arc<Notify>,
+    /// The caller has read the accepted record.  A stream that is dropped
+    /// unfinished is reset, and a reset takes what is not read yet with it.
+    accepted_read: CancellationToken,
 }
 
 impl PartialWorkerManager {
@@ -1054,6 +1062,7 @@ impl PartialWorkerManager {
             archive_markers: Arc::new(AtomicUsize::new(0)),
             transport_finishes: Arc::new(AtomicUsize::new(0)),
             events: Arc::new(Notify::new()),
+            accepted_read: CancellationToken::new(),
         }
     }
 
@@ -1122,6 +1131,8 @@ impl PartialWorkerManager {
             .store(ApplicationOutcome::Unknown as u8, Ordering::Release);
         self.events.notify_one();
         let _ = ticket;
+        let read = self.accepted_read.cancelled();
+        let _ = timeout(super::RESPONSE_TIMEOUT, read).await;
         Ok(())
     }
 
@@ -1425,6 +1436,7 @@ mod tests {
             .expect("customer response")
             .expect("customer accepted record");
         assert_eq!(customer_ack.body(), CUSTOMER_ACCEPTED_BODY);
+        manager.accepted_read.cancel();
         manager.registry.wait_for_effect(1).await;
         assert_eq!(manager.seen_customer.load(Ordering::Acquire), 1);
         assert_eq!(manager.registry.active(), 1);
@@ -1674,6 +1686,7 @@ mod tests {
             .expect("customer response")
             .expect("customer accepted record");
         assert_eq!(customer_ack.body(), CUSTOMER_ACCEPTED_BODY);
+        manager.accepted_read.cancel();
 
         let mut privileged = super::super::sent_exchange(
             &fixture.runtime,
@@ -1768,6 +1781,7 @@ mod tests {
             .expect("partial response")
             .expect("partial accepted record");
         assert_eq!(accepted.body(), PRIVILEGED_ACCEPTED_BODY);
+        manager.accepted_read.cancel();
         let terminal = response.recv_message().await;
         assert!(
             matches!(terminal, Err(_) | Ok(None)),
@@ -1820,6 +1834,7 @@ mod tests {
             .expect("active partial response")
             .expect("active partial accepted record");
         assert_eq!(accepted.body(), PRIVILEGED_ACCEPTED_BODY);
+        manager.accepted_read.cancel();
         manager.registry.wait_for_effect(1).await;
         assert_eq!(manager.registry.active(), 1);
         assert_eq!(manager.registry.deadline_cancels.load(Ordering::Acquire), 0);
@@ -1881,6 +1896,7 @@ mod tests {
             .expect("pre-shutdown response")
             .expect("pre-shutdown accepted record");
         assert_eq!(accepted.body(), PRIVILEGED_ACCEPTED_BODY);
+        manager.accepted_read.cancel();
         manager.registry.wait_for_effect(1).await;
         assert_eq!(manager.registry.active(), 1);
 
