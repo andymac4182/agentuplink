@@ -74,7 +74,7 @@ async fn open(
 ) -> std::io::Result<Connection> {
     let stream = deployment.dial(name).await;
     let invite = invite.map(|invite| (invite, "Test"));
-    app::connect_websocket(stream, name, machine, key, invite).await
+    app::connect_websocket(stream, name, machine, key, invite, None).await
 }
 
 /// What the service got.
