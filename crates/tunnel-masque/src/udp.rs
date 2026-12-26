@@ -1,4 +1,5 @@
-//! The HTTP/3 socket. One UDP socket carries every association on it, and
+//! The HTTP/3 socket. One UDP socket carries every association on it (or, for
+//! the relay peer transport, every other relay's traffic), and
 //! the kernel drops what does not fit while its reader is busy.
 
 use futures_util::task::AtomicWaker;
@@ -23,7 +24,7 @@ const BUFFER: usize = 4 * 1024 * 1024;
 /// Ask for a larger buffer in each direction. A smaller one still works, so a
 /// refusal is not an error. macOS refuses a request above its ceiling and
 /// Linux reduces it, so step down until one is accepted.
-fn grow(socket: &std::net::UdpSocket) {
+pub fn grow_udp_buffers(socket: &std::net::UdpSocket) {
     let socket = SockRef::from(socket);
     let sizes = || std::iter::successors(Some(BUFFER), |n| (*n > 512 * 1024).then_some(n / 2));
     if socket.recv_buffer_size().is_ok_and(|now| now < BUFFER) {
@@ -39,7 +40,7 @@ fn endpoint(
     server: Option<quinn::ServerConfig>,
     runtime: Arc<dyn quinn::Runtime>,
 ) -> io::Result<quinn::Endpoint> {
-    grow(&socket);
+    grow_udp_buffers(&socket);
     quinn::Endpoint::new(quinn::EndpointConfig::default(), server, socket, runtime)
 }
 
@@ -51,7 +52,7 @@ pub(crate) fn client_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket>
     }
     socket.bind(&addr.into())?;
     let socket = socket.into();
-    grow(&socket);
+    grow_udp_buffers(&socket);
     Ok(socket)
 }
 
@@ -429,7 +430,7 @@ mod tests {
             )
         };
         let before = sizes();
-        grow(&socket);
+        grow_udp_buffers(&socket);
         let after = sizes();
         assert!(after.0 >= before.0 && after.1 >= before.1);
         assert!(after.0 >= 256 * 1024, "{after:?}");

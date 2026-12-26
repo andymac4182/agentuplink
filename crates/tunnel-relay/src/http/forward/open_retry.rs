@@ -10,17 +10,31 @@
 //! It tries again only after the two typed refusals that prove nothing was
 //! sent, and only until the deadline of its wait. Nothing has read its body.
 //! Before each try the relay reads the grant and the owner again.
+//!
+//! Any call is tried again while its exit moves from one relay to another
+//! (task row M7-C238), after the refusals that prove the same. It has one
+//! deadline for all of this, two seconds after its first try. It gives its
+//! relay-wide permit back before it waits for anything, so a device on its way
+//! takes no place from another. The calls for one device share one look for it.
 
 use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
+use crate::routing::{MAX_MOVE_WAIT, OwnerRoutingError, Whereabouts};
+use tunnel_catalog::OwnerToken;
 
 /// The delays between two tries at another relay's exit. An ingress gets no
 /// signal when the owner is ready again. The delay doubles up to the owner's
 /// own retry hint.
 const FIRST_DELAY: Duration = Duration::from_millis(50);
 const LONGEST_DELAY: Duration = Duration::from_millis(OWNER_NOT_READY_RETRY_AFTER_MS);
+
+/// How long a call goes on while its exit is not ready and has not been seen
+/// to move. A relay lets an exit go within a tenth of a second.
+const LONGEST_LETTING_GO: Duration = Duration::from_millis(500);
+/// How often a call that waited looks for a free relay-wide permit.
+const PERMIT_DELAY: Duration = Duration::from_millis(20);
 
 /// A call that its owner took.
 pub(super) enum Opened {
@@ -66,6 +80,29 @@ impl OpenRefusal {
             | Self::Peer(PeerRuntimeError::OwnerNotReady { .. }) => Some(NotReady::Recovery),
             Self::Local(_) | Self::LocalTimeout | Self::Peer(_) => None,
         }
+    }
+
+    /// Whether an exit on its way to another relay gives this answer. Nothing
+    /// was sent to it.
+    fn while_moving(&self) -> bool {
+        matches!(
+            self,
+            Self::Local(RelayError::OwnerNotReady | RelayError::DeviceOffline)
+                | Self::Peer(
+                    PeerRuntimeError::OwnerNotReady { .. }
+                        | PeerRuntimeError::OwnerChanged { .. }
+                        | PeerRuntimeError::Routing(OwnerRoutingError::NoLiveOwner(_))
+                )
+        )
+    }
+
+    /// Whether the owner that was asked said that it has the exit no more.
+    fn ends_owner(&self) -> bool {
+        matches!(
+            self,
+            Self::Local(RelayError::DeviceOffline)
+                | Self::Peer(PeerRuntimeError::OwnerChanged { .. })
+        )
     }
 
     pub(super) fn into_response(self) -> Response {
@@ -176,14 +213,32 @@ pub(super) async fn open_exchange(
 /// The call as it was checked again for its next try.
 pub(super) struct NextTry {
     pub(super) authorized: AuthorizedForward,
-    pub(super) route: ForwardRoute,
+    pub(super) route: Result<ForwardRoute, PeerRuntimeError>,
+    pub(super) permit: OwnedSemaphorePermit,
 }
 
-/// The further tries of one call that waited for its slot.
+/// What a call holds of this relay between two tries.
+pub(super) struct Held<'a> {
+    pub(super) relay: OwnedSemaphorePermit,
+    pub(super) slot: &'a mut ScopedAdmissionPermit,
+}
+
+/// An OPEN that was refused.
+pub(super) struct Refused {
+    pub(super) scope: OwnerScope,
+    /// Who had the exit, as far as this relay knew.
+    pub(super) owner: Option<OwnerToken>,
+    pub(super) refusal: OpenRefusal,
+}
+
+/// The further tries of one call.
 pub(super) struct Retry {
     /// A group call has looked for another exit once.
     moved: bool,
     delay: Duration,
+    began: Instant,
+    /// When a further try has to be over, once there is one.
+    until: Option<Instant>,
 }
 
 impl Default for Retry {
@@ -191,38 +246,69 @@ impl Default for Retry {
         Self {
             moved: false,
             delay: FIRST_DELAY,
+            began: Instant::now(),
+            until: None,
         }
     }
 }
 
 impl Retry {
-    /// Wait until the call may try again, or answer it. `permit` stays held,
-    /// so its slot does not go to a call that would be refused as well.
-    /// Dropping this future, because the caller left, ends everything.
+    /// No further try is opened after this.
+    pub(super) fn until(&self) -> Option<Instant> {
+        self.until
+    }
+
+    /// Wait until the call may try again, or answer it. Dropping this future,
+    /// because the caller left, ends everything.
     pub(super) async fn again(
         &mut self,
         state: &HttpState,
         target: &mut ForwardTarget<'_>,
-        permit: &mut ScopedAdmissionPermit,
+        held: Held<'_>,
+        wait: &mut Option<ExitWait>,
+        refused: Refused,
+    ) -> Result<NextTry, Response> {
+        if let (Some(wait), Some(reason)) = (&mut *wait, refused.refusal.not_ready()) {
+            return self
+                .when_ready(state, target, held, wait, reason, refused.refusal)
+                .await;
+        }
+        let next = self.after_move(state, target, held, refused).await;
+        if let (Some(wait), Err(response)) = (wait, &next) {
+            wait.refused(response.status());
+        }
+        next
+    }
+
+    /// The next try of a call that waited for its slot. The slot stays held,
+    /// so it does not go to a call that would be refused as well.
+    async fn when_ready(
+        &mut self,
+        state: &HttpState,
+        target: &mut ForwardTarget<'_>,
+        held: Held<'_>,
         wait: &mut ExitWait,
+        reason: NotReady,
         refusal: OpenRefusal,
     ) -> Result<NextTry, Response> {
-        let Some(reason) = refusal.not_ready() else {
-            let response = refusal.into_response();
-            wait.refused(response.status());
-            return Err(response);
-        };
         let deadline = wait.deadline();
+        self.until = Some(deadline);
         wait.pause();
         let ready = (reason == NotReady::Recovery
             && self
-                .move_to_another_exit(state, target, permit, deadline)
+                .move_to_another_exit(state, target, held.slot, deadline)
                 .await)
             || self.until_ready(state, target, &refusal, deadline).await;
         if ready {
             wait.resume();
             match timeout_at(deadline, check_again(state, target)).await {
-                Ok(Ok(next)) => return Ok(next),
+                Ok(Ok((authorized, route))) => {
+                    return Ok(NextTry {
+                        authorized,
+                        route,
+                        permit: held.relay,
+                    });
+                }
                 Ok(Err(response)) => {
                     wait.refused(response.status());
                     return Err(response);
@@ -232,6 +318,76 @@ impl Retry {
         }
         wait.end(WaitOutcome::ExitNotReady);
         Err(refusal.into_response())
+    }
+
+    /// The next try of a call whose exit is on its way to another relay.
+    async fn after_move(
+        &mut self,
+        state: &HttpState,
+        target: &ForwardTarget<'_>,
+        held: Held<'_>,
+        refused: Refused,
+    ) -> Result<NextTry, Response> {
+        let Refused {
+            scope,
+            owner,
+            refusal,
+        } = refused;
+        let peer = state.peer.as_ref().filter(|_| refusal.while_moving());
+        let Some(peer) = peer else {
+            return Err(refusal.into_response());
+        };
+        let Some(_place) = peer.waiting_place() else {
+            return Err(refusal.into_response());
+        };
+        held.slot.after_wait = None;
+        drop(held.relay);
+        let deadline = self.began + MAX_MOVE_WAIT;
+        self.until = Some(deadline);
+        let whereabouts = async {
+            if let (true, Some(owner)) = (refusal.ends_owner(), &owner) {
+                peer.left(owner).await;
+            }
+            peer.whereabouts(scope).await
+        };
+        let ready = match timeout_at(deadline, whereabouts).await {
+            Err(_) | Ok(Whereabouts::Unknown) => false,
+            Ok(Whereabouts::Away { until, mut arrival }) => {
+                let until = deadline.min(until.into());
+                let came = timeout_at(until, arrival.wait_for(|came| *came)).await;
+                matches!(came, Ok(Ok(_)))
+            }
+            Ok(Whereabouts::Here { new }) => {
+                let delay = self.delay;
+                self.delay = (delay * 2).min(LONGEST_DELAY);
+                let until = if new {
+                    deadline
+                } else {
+                    self.began + LONGEST_LETTING_GO
+                };
+                let ready = Instant::now() + delay < until;
+                if ready {
+                    sleep(delay).await;
+                }
+                ready
+            }
+        };
+        if !ready {
+            return Err(refusal.into_response());
+        }
+        let next = async {
+            let permit = relay_permit(state).await;
+            let (authorized, route) = check_again(state, target).await?;
+            Ok(NextTry {
+                authorized,
+                route,
+                permit,
+            })
+        };
+        match timeout_at(deadline, next).await {
+            Ok(next) => next,
+            Err(_) => Err(refusal.into_response()),
+        }
     }
 
     /// A recovering exit may take long. Let a group call use another exit
@@ -293,23 +449,33 @@ impl Retry {
     }
 }
 
+/// A relay-wide permit for a call that waited without one. Many may come at
+/// once, so they do not queue ahead of new calls, and leave the last quarter
+/// of the permits to those.
+async fn relay_permit(state: &HttpState) -> OwnedSemaphorePermit {
+    loop {
+        if state.admission.available_permits() > state.limits.max_pending_operations / 4
+            && let Ok(permit) = Arc::clone(&state.admission).try_acquire_owned()
+        {
+            return permit;
+        }
+        sleep(PERMIT_DELAY).await;
+    }
+}
+
 /// Everything that can have changed during the delay: this relay's place in
 /// the cluster, the grant, the service, the token and the exit's owner.
-async fn check_again(state: &HttpState, target: &ForwardTarget<'_>) -> Result<NextTry, Response> {
+async fn check_again(
+    state: &HttpState,
+    target: &ForwardTarget<'_>,
+) -> Result<(AuthorizedForward, Result<ForwardRoute, PeerRuntimeError>), Response> {
     if let Some(response) = cluster_unready_response(state) {
         return Err(response);
     }
     let authorized = authorize_forward(state, target, None).await?;
-    let route = match state.peer.clone() {
-        None => None,
-        Some(peer) => {
-            let scope = OwnerScope::new(authorized.grant.tenant_id, target.device_id);
-            // The remembered route may name an owner that has gone.
-            let route = peer.resolve_fresh(scope, Utc::now()).await;
-            Some((peer, route.map_err(peer_failure_response)?))
-        }
-    };
-    Ok(NextTry { authorized, route })
+    let scope = OwnerScope::new(authorized.grant.tenant_id, target.device_id);
+    let route = owner_route(state, scope).await;
+    Ok((authorized, route))
 }
 
 #[cfg(test)]

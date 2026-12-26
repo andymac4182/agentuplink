@@ -17,10 +17,10 @@ use tunnel_protocol::{ControlMessage, Hello};
 use uuid::Uuid;
 
 use super::{
-    gated_catalog::{DEVICES, GatedCatalog},
+    gated_catalog::{CLAIMS, DEVICES, GatedCatalog},
     handle_control, masque, wire,
 };
-use crate::{RelayHandle, config::RelayOptions};
+use crate::{RelayHandle, actor::Custody, config::RelayOptions};
 
 const BUDGET: Duration = Duration::from_secs(20);
 const TENANT: Uuid = Uuid::from_u128(0x8930_0000_0000_0000_0000_0000_0000_0001);
@@ -227,5 +227,37 @@ async fn what_a_device_sends_before_it_is_admitted_is_kept() {
         .await
         .expect("the early message is read after the WELCOME")
         .expect("stage");
+    let _ = stage.handle.shutdown().await;
+}
+
+/// M7-C238: other relays can read a claim before this one has the session.
+/// The device is not gone then, and nobody may wait for a later claim.
+#[tokio::test]
+async fn a_device_whose_claim_is_seen_first_is_on_its_way() {
+    let stage = Stage::start().await;
+    stage.catalog.hold(CLAIMS);
+    let mut socket = stage.hello("claimed").await;
+    stage.catalog.until_held(1).await;
+    let claim = stage.catalog.current_owner(TENANT, DEVICE, Utc::now());
+    let claim = claim.await.expect("read").expect("a claim").token;
+    let custody = stage.handle.holds_session(claim.clone()).await;
+    assert_eq!(custody, Custody::Coming);
+    let mut other = claim.clone();
+    other.device_id = USER;
+    assert_eq!(stage.handle.holds_session(other).await, Custody::Gone);
+
+    stage.catalog.release(CLAIMS);
+    let first = timeout(BUDGET, socket.next()).await.expect("an answer");
+    assert!(matches!(first, Some(Ok(Message::Text(_)))), "{first:?}");
+    let custody = stage.handle.holds_session(claim.clone()).await;
+    assert_eq!(custody, Custody::Held);
+    drop(socket);
+    timeout(BUDGET, async {
+        while stage.handle.holds_session(claim.clone()).await != Custody::Gone {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the session ends with its socket");
     let _ = stage.handle.shutdown().await;
 }

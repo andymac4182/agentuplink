@@ -415,6 +415,52 @@ async fn a_full_queue_waits_in_line_and_is_bounded_in_bytes_too() {
     }
 }
 
+/// Callers that leave while Redis is stuck make room for others at once.
+#[tokio::test(start_paused = true)]
+async fn who_leaves_the_queue_takes_no_room_there() {
+    let (shared, mut redis) = connect_with(SharedConfig {
+        batches: 1,
+        far_batches: 1,
+        queue_commands: 40,
+        queue_bytes: 100_000,
+        ..SharedConfig::default()
+    });
+    let stuck = ask(&shared, "GET 0");
+    redis.expect(&["GET 0"]).await;
+    let large = "x".repeat(4_000);
+    let mut waits = Vec::new();
+    for round in 0..50 {
+        // Twenty of these fill the queue, so all but the first round needs
+        // what the last one had.
+        let some: Vec<_> = (0..20)
+            .map(|_| ask(&shared, &format!("GET {large}")))
+            .collect();
+        settle().await;
+        let first = ask_for(&shared, &format!("GET {round}"), SECOND);
+        settle().await;
+        waits.push(first);
+        for one in some {
+            one.abort();
+        }
+        settle().await;
+    }
+    // The fifty that stayed are more than the queue takes, and none of those
+    // that left is sent.
+    redis.say(":0\r\n").await;
+    assert_eq!(number_of(stuck).await, 0);
+    for n in 0..40 {
+        redis.expect(&[&format!("GET {n}")]).await;
+    }
+    redis.say(&":7\r\n".repeat(40)).await;
+    for n in 40..50 {
+        redis.expect(&[&format!("GET {n}")]).await;
+    }
+    redis.say(&":7\r\n".repeat(10)).await;
+    for wait in waits {
+        assert_eq!(number_of(wait).await, 7);
+    }
+}
+
 /// A peer that reads the next command only when it could write the answer to
 /// the last one.
 #[tokio::test(start_paused = true)]
@@ -744,5 +790,72 @@ async fn a_distant_redis_gets_more_batches_and_a_busy_one_does_not() {
     for (travel, turn) in [(0, 4), (1, 4)] {
         let busy = compare(travel, turn).await;
         assert!((0.9..1.05).contains(&busy), "{travel} {turn}: {busy}");
+    }
+}
+
+/// The runtime with the connection's task stops while callers of another one
+/// are sending.  Each of them hears of it, and none waits for an answer that
+/// nobody can give.  In a longer run without the wait in `inbox.rs`, one did after
+/// some hundred to some thousand rounds.
+#[test]
+fn a_runtime_that_stops_leaves_nobody_waiting() {
+    let callers = runtime(3);
+    for round in 0..60 {
+        let own = runtime(1);
+        let (ours, theirs) = duplex(1 << 16);
+        let shared = {
+            let _inside = own.enter();
+            share_verified(ours, SharedConfig::default())
+        };
+        own.spawn(answer_all(theirs));
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let shared = shared.clone();
+                callers.spawn(async move {
+                    let mut answered = 0;
+                    loop {
+                        let far = Instant::now() + Duration::from_secs(3600);
+                        match shared.run(Request::new("PING"), far).await {
+                            Ok(_) => answered += 1,
+                            Err(error) => {
+                                assert_eq!(error.kind(), &Kind::Closed);
+                                return answered;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_micros(500 + round * 40));
+        own.shutdown_background();
+        callers.block_on(async {
+            for task in tasks {
+                let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+                ended.expect("a caller still waits").unwrap();
+            }
+        });
+    }
+}
+
+fn runtime(threads: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+async fn answer_all(mut stream: DuplexStream) {
+    let mut input = [0; 4096];
+    while let Ok(count @ 1..) = stream.read(&mut input).await {
+        // One star for each command.
+        let commands = input[..count].iter().filter(|byte| **byte == b'*').count();
+        if stream
+            .write_all(&b"+PONG\r\n".repeat(commands))
+            .await
+            .is_err()
+        {
+            return;
+        }
     }
 }

@@ -6,8 +6,9 @@
 
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
+use redis_transport::{Dial, Error};
 use redis_transport_measure::{
-    Case, Client, Ours, Plain, Today,
+    Alone, Case, Client, Ours, Plain, Today, Twin,
     canned::Canned,
     live::{BYTES, CALLS, Counting},
     multiplexed,
@@ -69,6 +70,7 @@ async fn run(
     let stream = Canned::new(case.command().len(), case.wire.as_slice());
     match client {
         "ours" => count(Ours::new(stream), case, callers, rounds, burst).await,
+        "twin" => count(Twin::new(stream), case, callers, rounds, burst).await,
         "today" => {
             count(
                 Today::over(multiplexed(stream).await),
@@ -78,6 +80,21 @@ async fn run(
                 burst,
             )
             .await
+        }
+        "kept" | "leased" => {
+            struct Door(Case);
+            impl Dial for Door {
+                type Stream = Canned;
+                async fn dial(&self, _: tokio::time::Instant) -> Result<Canned, Error> {
+                    Ok(Canned::new(self.0.command().len(), self.0.wire.as_slice()))
+                }
+            }
+            let door = Door(Case::clone(case));
+            if client == "kept" {
+                count(Alone::<_, true>::new(door), case, callers, rounds, burst).await
+            } else {
+                count(Alone::<_, false>::new(door), case, callers, rounds, burst).await
+            }
         }
         "plain" => {
             count(
@@ -89,7 +106,7 @@ async fn run(
             )
             .await
         }
-        other => panic!("{other}: ours, today or plain"),
+        other => panic!("{other}: ours, twin, today, plain, kept or leased"),
     }
 }
 
@@ -110,13 +127,13 @@ async fn main() {
         return;
     }
     println!("Allocations (bytes) for each command, warm, by callers that ask at once\n");
-    println!("| Case | Callers | This crate | Today's batches | redis-rs alone |");
-    println!("|---|---:|---:|---:|---:|");
+    println!("| Case | Callers | This crate | redis-twin | Today's batches | redis-rs alone |");
+    println!("|---|---:|---:|---:|---:|---:|");
     let mut over = Vec::new();
     for case in &cases {
         for callers in [1, 8, 64, 256, 512] {
             let mut row = format!("| {} | {callers} |", case.name);
-            for client in ["ours", "today", "plain"] {
+            for client in ["ours", "twin", "today", "plain"] {
                 let [calls, bytes] =
                     run(client, case, callers, (640 / callers).max(20), callers > 1).await;
                 row += &format!(" {calls:.2} ({bytes:.0}) |");
@@ -134,6 +151,18 @@ async fn main() {
             }
             println!("{row}");
         }
+    }
+    println!("\n| Case | Leased once | Leased for each |\n|---|---:|---:|");
+    for case in &cases {
+        let mut row = format!("| {} |", case.name);
+        for client in ["kept", "leased"] {
+            let [calls, bytes] = run(client, case, 1, 640, false).await;
+            row += &format!(" {calls:.2} ({bytes:.0}) |");
+            if calls > if client == "kept" { 0.05 } else { 6.0 } {
+                over.push(format!("{} {client}: {calls:.2}", case.name));
+            }
+        }
+        println!("{row}");
     }
     assert!(over.is_empty(), "over budget: {over:?}");
 }

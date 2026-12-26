@@ -15,13 +15,13 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 use tunnel_connector::{Capsules, Piece, Target, datagram};
-use tunnel_exit_node::connector::{self, ForwardError, ForwardOptions, Forwarder, SignIn};
+use tunnel_exit_node::connector::{self, ForwardError, ForwardOptions, Forwarder, Sealing, SignIn};
 
 use crate::{
     addresses::{add_home, join},
     beside::OWN_LISTENERS,
     cloudfront,
-    cluster::Pair,
+    cluster::Relays,
     sign_in,
     support::{Connector, DOMAIN, Deployment, Host, Tenant, free_port},
 };
@@ -40,6 +40,7 @@ impl connector::Observer for Silent {
 struct Laptop {
     deployment: Deployment,
     host: Host,
+    token: String,
     running: Connector,
     connect_port: u16,
 }
@@ -132,6 +133,7 @@ impl Laptop {
         Self {
             deployment,
             host,
+            token,
             running,
             connect_port,
         }
@@ -204,6 +206,31 @@ impl Laptop {
         let answer = String::from_utf8(answer).expect("text");
         (stream, answer.to_ascii_lowercase())
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_device_that_takes_only_what_the_relay_cannot_read_opens_nothing() {
+    let port = greeter().await;
+    let mut laptop = Laptop::start(&[format!("tcp:{port}")]).await;
+    let computer = laptop.signed_in("ann", false).await;
+    greeted(&mut computer.open(&tcp(port)).await.expect("a connection")).await;
+
+    laptop.running.stop().await;
+    let sealing = Sealing {
+        origin: tunnel_connector::LoopbackOrigin::new("127.0.0.1", 9).expect("an origin"),
+        only: true,
+    };
+    let running = laptop
+        .deployment
+        .connect_sealed(&laptop.token, "machine", Some(sealing));
+    running.ready().await;
+    laptop.running = running;
+    match computer.open(&tcp(port)).await {
+        Err(ForwardError::Failed(why)) => assert!(why.contains("does not open this"), "{why}"),
+        other => panic!("{:?}", other.err()),
+    }
+    laptop.stop().await;
 }
 
 fn rules(deployment: &Deployment, allow: &[String]) {
@@ -339,6 +366,7 @@ async fn connections_end_when_access_does() {
     let Laptop {
         mut deployment,
         host,
+        token,
         running,
         connect_port,
     } = laptop;
@@ -348,6 +376,7 @@ async fn connections_end_when_access_does() {
     let laptop = Laptop {
         deployment,
         host,
+        token,
         running,
         connect_port,
     };
@@ -621,7 +650,7 @@ async fn a_device_on_one_relay_is_connected_to_through_another() {
     let port = greeter().await;
     let mut deployment = Deployment::connecting_directly(OWN_LISTENERS).await;
     add_home(&deployment).await;
-    let pair = Pair::start(&mut deployment).await;
+    let pair = Relays::start(&mut deployment, 2).await;
     deployment.until_status("home", StatusCode::OK).await;
     let laptop = Laptop::of(deployment, 0, "owner", &[format!("tcp:{port}")]).await;
     let mut open = Vec::new();

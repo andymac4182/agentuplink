@@ -18,7 +18,10 @@ use std::{
 };
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::{sleep_until, timeout_at},
+};
 use tunnel_catalog::{Catalog, CatalogError, OwnerClaim, OwnerToken, ServiceRecord, SharedCatalog};
 use tunnel_cluster::{envelope::REQUIRED_HOP_BUDGET, membership::VerifiedPeerBinding};
 use uuid::Uuid;
@@ -28,10 +31,21 @@ use crate::owner_task::OwnerTask;
 /// The maximum time a route observation may be reused.
 pub const MAX_OWNER_ROUTE_CACHE: Duration = Duration::from_secs(5);
 
+/// How long after a device left its relay a request waits for it to come to
+/// another.  A device that moves needs about a third of a second.
+pub(crate) const MAX_MOVE_WAIT: Duration = Duration::from_secs(2);
+
+/// The delays between two looks for a device that is on its way, one look at
+/// a time for each device.
+const FIRST_LOOK_DELAY: Duration = Duration::from_millis(50);
+const LONGEST_LOOK_DELAY: Duration = Duration::from_millis(200);
+
 /// A deliberately finite cache bound.  The owner route cache is an admission
 /// optimisation, not durable state; an entry that is evicted is reread from
-/// the authoritative catalog.
-pub const MAX_OWNER_ROUTE_CACHE_ENTRIES: usize = 1_024;
+/// the authoritative catalog.  It is also what a request goes by to wait for
+/// a device on its way to another relay, so it holds most devices of a full
+/// relay, in about 12 MiB.
+pub const MAX_OWNER_ROUTE_CACHE_ENTRIES: usize = 16_384;
 
 const MAX_ROUTING_IDENTIFIER_BYTES: usize = 256;
 
@@ -370,6 +384,27 @@ struct CachedOwner {
     /// `None` is used for a local route.  Remote cache entries always carry
     /// the expiry of the verified membership/key evidence used to admit them.
     trust_expires_at: Option<DateTime<Utc>>,
+    stored: Instant,
+    /// When a request first found that this owner no longer has the device.
+    left: Option<Instant>,
+    /// When this owner was seen to have taken the device over from another.
+    came: Option<Instant>,
+    /// Says when a device that left has come to another relay.
+    arrival: Option<watch::Receiver<bool>>,
+}
+
+/// What this router knows of a device that a request could not reach.
+pub(crate) enum Whereabouts {
+    /// It did not know the device a moment ago, or the device has been away
+    /// for longer than [`MAX_MOVE_WAIT`].
+    Unknown,
+    /// The device has a relay.  `new` when it came there only a moment ago.
+    Here { new: bool },
+    /// The device left its relay and may come to another until then.
+    Away {
+        until: Instant,
+        arrival: watch::Receiver<bool>,
+    },
 }
 
 /// Direct owner resolver with a bounded, non-authoritative route cache.
@@ -402,17 +437,58 @@ enum RouteCacheCommand {
     /// replaces, is dropped, or evicts the entry.
     Store {
         scope: OwnerScope,
-        entry: CachedOwner,
+        entry: Box<CachedOwner>,
         now: DateTime<Utc>,
+    },
+    /// This owner no longer has the device, as it said itself.
+    Leave(Box<OwnerToken>),
+    /// The device registers here.  Answers whether this owner is known to be
+    /// the one it registers as: `read` just now, or a moment ago.
+    Come {
+        owner: Box<OwnerToken>,
+        read: bool,
+        reply: oneshot::Sender<bool>,
+    },
+    /// A read that began at `asked` found the device at no relay.
+    Unowned {
+        scope: OwnerScope,
+        asked: Instant,
+    },
+    /// The first request for a device that left gets the look for it too.
+    Whereabouts {
+        scope: OwnerScope,
+        now: DateTime<Utc>,
+        reply: oneshot::Sender<(Whereabouts, Option<Look>)>,
     },
     Invalidate(OwnerScope),
     Clear,
+    /// Answer nothing from the next [`Self::Leave`] or [`Self::Unowned`] on.
+    #[cfg(test)]
+    Stall(Stall),
     /// The stored entry, untouched.
     #[cfg(test)]
     Peek {
         scope: OwnerScope,
         reply: oneshot::Sender<Option<CachedOwner>>,
     },
+}
+
+/// A test's hold on the route-cache task.
+#[cfg(test)]
+struct Stall {
+    /// Fill the queue as well.
+    queue: Option<mpsc::Sender<RouteCacheCommand>>,
+    until: oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl Stall {
+    async fn over(self, scope: OwnerScope) {
+        if let Some(queue) = self.queue {
+            while queue.try_send(RouteCacheCommand::Invalidate(scope)).is_ok() {}
+        }
+        let _ = self.until.await;
+    }
 }
 
 /// The bounded route cache.  One task owns the map, so every lookup and
@@ -431,7 +507,15 @@ impl RouteCache {
 
     async fn run(mut commands: mpsc::Receiver<RouteCacheCommand>) {
         let mut cache: HashMap<OwnerScope, CachedOwner> = HashMap::new();
+        #[cfg(test)]
+        let mut stall: Option<Stall> = None;
         while let Some(command) = commands.recv().await {
+            #[cfg(test)]
+            if let RouteCacheCommand::Leave(_) | RouteCacheCommand::Unowned { .. } = command
+                && let Some(stall) = stall.take()
+            {
+                stall.over(OwnerScope::new(Uuid::nil(), Uuid::nil())).await;
+            }
             match command {
                 RouteCacheCommand::Lookup { scope, now, reply } => {
                     let entry = cache.get(&scope).cloned();
@@ -445,12 +529,47 @@ impl RouteCache {
                     let _ = reply.send(entry);
                 }
                 RouteCacheCommand::Store { scope, entry, now } => {
-                    store_route(&mut cache, scope, entry, now);
+                    store_route(&mut cache, scope, *entry, now);
+                }
+                RouteCacheCommand::Leave(owner) => {
+                    let scope = OwnerScope::new(owner.tenant_id, owner.device_id);
+                    let entry = cache.get_mut(&scope);
+                    if let Some(entry) = entry.filter(|it| it.owner.token == *owner) {
+                        entry.leave();
+                    }
+                }
+                RouteCacheCommand::Come { owner, read, reply } => {
+                    let scope = OwnerScope::new(owner.tenant_id, owner.device_id);
+                    let entry = cache.get_mut(&scope);
+                    let entry = entry.filter(|it| it.owner.token == *owner);
+                    let known = entry.is_some_and(|entry| {
+                        let known = entry.came.is_some_and(moments_ago);
+                        if read && !known {
+                            entry.came = Some(Instant::now());
+                        }
+                        known
+                    });
+                    let _ = reply.send(read || known);
+                }
+                RouteCacheCommand::Unowned { scope, asked } => {
+                    let entry = cache.get_mut(&scope);
+                    if let Some(entry) = entry.filter(|it| it.stored <= asked) {
+                        entry.leave();
+                    }
+                }
+                RouteCacheCommand::Whereabouts { scope, now, reply } => {
+                    let known = cache
+                        .get_mut(&scope)
+                        .filter(|entry| entry.owner.lease_expires_at > now);
+                    let found = known.map(CachedOwner::whereabouts);
+                    let _ = reply.send(found.unwrap_or((Whereabouts::Unknown, None)));
                 }
                 RouteCacheCommand::Invalidate(scope) => {
                     cache.remove(&scope);
                 }
                 RouteCacheCommand::Clear => cache.clear(),
+                #[cfg(test)]
+                RouteCacheCommand::Stall(next) => stall = Some(next),
                 #[cfg(test)]
                 RouteCacheCommand::Peek { scope, reply } => {
                     let _ = reply.send(cache.get(&scope).cloned());
@@ -470,6 +589,7 @@ impl RouteCache {
     }
 
     async fn store(&self, scope: OwnerScope, entry: CachedOwner, now: DateTime<Utc>) {
+        let entry = Box::new(entry);
         self.send(RouteCacheCommand::Store { scope, entry, now })
             .await;
     }
@@ -494,10 +614,84 @@ impl RouteCache {
     }
 }
 
+/// What the look for a device that left needs: whom to tell, and the epoch
+/// that the device had.
+type Look = (watch::Sender<bool>, u64);
+
+/// Whether a device that left or came then may still be on its way.
+fn moments_ago(then: Instant) -> bool {
+    then.elapsed() < MAX_MOVE_WAIT
+}
+
+impl CachedOwner {
+    /// Go by this route no more, and remember since when.
+    fn leave(&mut self) {
+        let now = Instant::now();
+        self.expires_at = self.expires_at.min(now);
+        self.left.get_or_insert(now);
+    }
+
+    fn whereabouts(&mut self) -> (Whereabouts, Option<Look>) {
+        let Some(left) = self.left else {
+            let new = self.came.is_some_and(moments_ago);
+            return (Whereabouts::Here { new }, None);
+        };
+        if !moments_ago(left) {
+            return (Whereabouts::Unknown, None);
+        }
+        let until = left + MAX_MOVE_WAIT;
+        if let Some(arrival) = &self.arrival {
+            if *arrival.borrow() {
+                return (Whereabouts::Here { new: true }, None);
+            }
+            if arrival.has_changed().is_ok() {
+                let arrival = arrival.clone();
+                return (Whereabouts::Away { until, arrival }, None);
+            }
+        }
+        let (came, arrival) = watch::channel(false);
+        self.arrival = Some(arrival.clone());
+        (
+            Whereabouts::Away { until, arrival },
+            Some((came, self.owner.token.epoch)),
+        )
+    }
+}
+
+/// Look for the relay that a device came to, for every request that waits for
+/// it, until one is found, none waits any more or the time is up.
+async fn look_for_arrival<D: OwnerDirectory + ?Sized>(
+    directory: Arc<D>,
+    scope: OwnerScope,
+    left_epoch: u64,
+    until: Instant,
+    came: watch::Sender<bool>,
+) {
+    let mut delay = FIRST_LOOK_DELAY;
+    while Instant::now() < until {
+        let look = directory.current_owner(scope.tenant_id, scope.device_id, Utc::now());
+        let found = tokio::select! {
+            () = came.closed() => return,
+            found = timeout_at(until.into(), look) => found,
+        };
+        if let Ok(Ok(Some(owner))) = found
+            && owner.token.epoch > left_epoch
+        {
+            came.send_replace(true);
+            return;
+        }
+        tokio::select! {
+            () = came.closed() => return,
+            () = sleep_until((Instant::now() + delay).min(until).into()) => {}
+        }
+        delay = (delay * 2).min(LONGEST_LOOK_DELAY);
+    }
+}
+
 fn store_route(
     cache: &mut HashMap<OwnerScope, CachedOwner>,
     scope: OwnerScope,
-    entry: CachedOwner,
+    mut entry: CachedOwner,
     now: DateTime<Utc>,
 ) {
     // Catalog reads can complete out of order during a handover.  Never
@@ -515,6 +709,13 @@ fn store_route(
         {
             cache.remove(&scope);
             return;
+        } else if existing.owner.token == entry.owner.token {
+            // Its claim can outlast its session for a moment.
+            entry.left = existing.left;
+            entry.came = existing.came;
+            entry.arrival = existing.arrival.clone();
+        } else {
+            entry.came = Some(Instant::now());
         }
     }
     if !cache.contains_key(&scope)
@@ -683,19 +884,89 @@ where
             .unwrap_or(route))
     }
 
-    /// Drop one cached route.  This is used after a peer returns an
-    /// authenticated `OWNER_CHANGED`/`NOT_DISPATCHED` admission result.
+    /// Drop one cached route.
     pub async fn invalidate(&self, scope: OwnerScope) {
         self.cache.send(RouteCacheCommand::Invalidate(scope)).await;
     }
 
-    /// The owner epoch this router currently caches for `scope`, if any.
+    /// This owner no longer has the device.  This is used after a peer returns
+    /// an authenticated `OWNER_CHANGED`/`NOT_DISPATCHED` admission result, and
+    /// when this relay finds that a session of its own has ended.  A route to a
+    /// newer owner stays.
+    pub(crate) async fn leave(&self, owner: &OwnerToken) {
+        let owner = Box::new(owner.clone());
+        self.cache.send(RouteCacheCommand::Leave(owner)).await;
+    }
+
+    /// [`Self::leave`] for a caller that must not wait.  The router may not
+    /// learn it then, and the next refusal says it again.
+    pub(crate) fn offer_leave(&self, owner: &OwnerToken) {
+        let command = RouteCacheCommand::Leave(Box::new(owner.clone()));
+        self.cache
+            .owner
+            .offer(ROUTE_CACHE_COMMANDS, RouteCache::run, command);
+    }
+
+    /// The device registers here, and this owner has no session.  False if
+    /// that owner may be an earlier one, so its claim must be read again.
+    pub(crate) async fn comes_as(&self, owner: &OwnerToken, read: bool) -> bool {
+        let owner = Box::new(owner.clone());
+        self.cache
+            .owner
+            .request(ROUTE_CACHE_COMMANDS, RouteCache::run, |reply| {
+                RouteCacheCommand::Come { owner, read, reply }
+            })
+            .await
+            .unwrap_or(read)
+    }
+
+    /// A read that began at `asked` found the device at no relay.
+    pub(crate) async fn unowned(&self, scope: OwnerScope, asked: Instant) {
+        self.cache
+            .send(RouteCacheCommand::Unowned { scope, asked })
+            .await;
+    }
+
+    /// What is known of a device that a request could not reach.  All requests
+    /// that wait for a device share one task that looks for it.
+    pub(crate) async fn whereabouts(&self, scope: OwnerScope) -> Whereabouts
+    where
+        D: 'static,
+    {
+        let now = Utc::now();
+        let found = self
+            .cache
+            .owner
+            .request(ROUTE_CACHE_COMMANDS, RouteCache::run, |reply| {
+                RouteCacheCommand::Whereabouts { scope, now, reply }
+            })
+            .await;
+        let (whereabouts, look) = found.unwrap_or((Whereabouts::Unknown, None));
+        if let (Whereabouts::Away { until, .. }, Some((came, epoch))) = (&whereabouts, look) {
+            let directory = Arc::clone(&self.directory);
+            tokio::spawn(look_for_arrival(directory, scope, epoch, *until, came));
+        }
+        whereabouts
+    }
+
+    /// Once a device is seen to have left, answer nothing until the sender
+    /// is dropped, and take no more commands either if `full`.
+    #[cfg(test)]
+    pub(crate) async fn stall(&self, full: bool) -> oneshot::Sender<()> {
+        self.invalidate(OwnerScope::new(Uuid::nil(), Uuid::nil()))
+            .await;
+        let (release, until) = oneshot::channel();
+        let queue = full.then(|| self.cache.owner.queue());
+        let stall = Stall { queue, until };
+        self.cache.send(RouteCacheCommand::Stall(stall)).await;
+        release
+    }
+
+    /// The owner epoch this router currently goes by for `scope`, if any.
     #[cfg(test)]
     pub(crate) async fn cached_owner_epoch(&self, scope: OwnerScope) -> Option<u64> {
-        self.cache
-            .peek(scope)
-            .await
-            .map(|entry| entry.owner.token.epoch)
+        let entry = self.cache.peek(scope).await?;
+        (entry.expires_at > Instant::now()).then_some(entry.owner.token.epoch)
     }
 
     /// Drop all cached routes.  This is a local optimisation reset used when
@@ -796,6 +1067,10 @@ where
                     owner,
                     expires_at,
                     trust_expires_at,
+                    stored: Instant::now(),
+                    left: None,
+                    came: None,
+                    arrival: None,
                 },
                 now,
             )
@@ -1328,6 +1603,10 @@ pub(crate) mod tests {
                     ),
                     expires_at: Instant::now() - Duration::from_secs(1),
                     trust_expires_at: None,
+                    stored: Instant::now(),
+                    left: None,
+                    came: None,
+                    arrival: None,
                 },
                 now,
             )
@@ -1523,5 +1802,139 @@ pub(crate) mod tests {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { Ok(self.owner.borrow().clone()) })
         }
+    }
+
+    fn cached(node: &str, epoch: u64) -> CachedOwner {
+        let later = Utc::now() + ChronoDuration::seconds(30);
+        CachedOwner {
+            owner: owner_with_epoch(node, "boot-a", epoch, later),
+            expires_at: Instant::now() + MAX_OWNER_ROUTE_CACHE,
+            trust_expires_at: None,
+            stored: Instant::now(),
+            left: None,
+            came: None,
+            arrival: None,
+        }
+    }
+
+    fn moving_scope() -> OwnerScope {
+        let owner = cached("node-a", 1).owner.token;
+        OwnerScope::new(owner.tenant_id, owner.device_id)
+    }
+
+    /// A device that left is waited for once: from when that was first seen,
+    /// also while its old claim can still be read.
+    #[tokio::test]
+    async fn a_device_that_left_is_waited_for_only_so_long() {
+        let (now, scope) = (Utc::now(), moving_scope());
+        let mut cache = HashMap::new();
+        store_route(&mut cache, scope, cached("node-a", 1), now);
+        cache.get_mut(&scope).expect("an entry").leave();
+        let left = cache[&scope].left.expect("left");
+        assert!(cache[&scope].expires_at <= Instant::now());
+        store_route(&mut cache, scope, cached("node-a", 1), now);
+        assert_eq!(cache[&scope].left, Some(left));
+        assert_eq!(cache[&scope].came, None);
+        store_route(&mut cache, scope, cached("node-b", 2), now);
+        assert_eq!(cache[&scope].left, None);
+        assert!(cache[&scope].came.is_some_and(|came| came >= left));
+
+        let entry = cache.get_mut(&scope).expect("an entry");
+        entry.left = Some(left - MAX_MOVE_WAIT);
+        assert!(matches!(entry.whereabouts(), (Whereabouts::Unknown, None)));
+    }
+
+    /// The first request that the old owner refuses leaves the others what
+    /// they need to wait, and a late refusal says nothing about a newer owner.
+    #[tokio::test]
+    async fn a_refusal_ends_the_use_of_exactly_that_owner() {
+        let scope = moving_scope();
+        let router = router_over(&Arc::new(nowhere()));
+        let asked = Instant::now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let old = cached("node-a", 1);
+        router.leave(&old.owner.token).await;
+        assert!(matches!(
+            router.whereabouts(scope).await,
+            Whereabouts::Unknown
+        ));
+        router.cache.store(scope, old.clone(), Utc::now()).await;
+        router.unowned(scope, asked).await;
+        let here = router.whereabouts(scope).await;
+        assert!(matches!(here, Whereabouts::Here { new: false }));
+        for _ in 0..3 {
+            router.leave(&old.owner.token).await;
+            let away = router.whereabouts(scope).await;
+            assert!(matches!(away, Whereabouts::Away { .. }));
+        }
+        let new = cached("node-b", 2);
+        router.cache.store(scope, new.clone(), Utc::now()).await;
+        router.leave(&old.owner.token).await;
+        let here = router.whereabouts(scope).await;
+        assert!(matches!(here, Whereabouts::Here { new: true }));
+        let kept = router.cache.peek(scope).await.expect("kept");
+        assert_eq!(kept.owner.token, new.owner.token);
+        assert!(kept.expires_at > Instant::now());
+    }
+
+    /// 64 requests that wait for one device read its owner no more often than
+    /// one, and all go on when it comes, also late.
+    #[tokio::test]
+    async fn requests_for_a_device_share_the_look_for_it() {
+        let wait = async |comes_after: u64| {
+            let scope = moving_scope();
+            let directory = Arc::new(nowhere());
+            let router = router_over(&directory);
+            let old = cached("node-a", 1);
+            router.cache.store(scope, old.clone(), Utc::now()).await;
+            router.leave(&old.owner.token).await;
+            let mut waiting = Vec::new();
+            for _ in 0..64 {
+                let Whereabouts::Away { arrival, .. } = router.whereabouts(scope).await else {
+                    panic!("it is away");
+                };
+                waiting.push(arrival);
+            }
+            tokio::time::sleep(Duration::from_millis(comes_after)).await;
+            directory.set_owner(Some(cached("node-b", 2).owner));
+            for mut arrival in waiting {
+                let came = arrival.wait_for(|came| *came).await;
+                assert!(came.is_ok(), "after {comes_after} ms");
+            }
+            assert!(directory.lookups() <= 14, "{}", directory.lookups());
+        };
+        tokio::join!(wait(300), wait(1_550), wait(1_700));
+    }
+
+    /// Nobody waits any more, so nobody looks any more.
+    #[tokio::test]
+    async fn the_look_for_a_device_ends_with_the_last_request() {
+        let scope = moving_scope();
+        let directory = Arc::new(nowhere());
+        let router = router_over(&directory);
+        let old = cached("node-a", 1);
+        router.cache.store(scope, old.clone(), Utc::now()).await;
+        router.leave(&old.owner.token).await;
+        drop(router.whereabouts(scope).await);
+        router.invalidate(scope).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let looks = directory.lookups();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(directory.lookups(), looks);
+    }
+
+    fn router_over(directory: &Arc<TestDirectory>) -> OwnerRouter<TestDirectory> {
+        OwnerRouter {
+            directory: Arc::clone(directory),
+            local: identity(),
+            cache: Arc::new(RouteCache::new()),
+            cache_ttl: MAX_OWNER_ROUTE_CACHE,
+        }
+    }
+
+    fn nowhere() -> TestDirectory {
+        let directory = TestDirectory::new(cached("node-a", 1).owner);
+        directory.set_owner(None);
+        directory
     }
 }
