@@ -242,13 +242,11 @@ fn peer_endpoint(
 ) -> Result<quinn::Endpoint, StartupError> {
     let socket = bind_peer_socket(address)?;
     tunnel_masque::grow_udp_buffers(&socket);
-    let runtime = quinn::default_runtime()
-        .ok_or("no async runtime is available for the cluster peer listener")?;
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         config,
         socket,
-        runtime,
+        tunnel_masque::quic_runtime(),
     )?)
 }
 
