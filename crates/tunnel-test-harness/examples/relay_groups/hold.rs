@@ -22,6 +22,7 @@ use uuid::Uuid;
 use super::{
     exits::{self, Exit, Placement, Targets},
     run::Outcome,
+    script::Witness,
 };
 
 /// The argument that makes this program hold exits for another one.
@@ -44,7 +45,7 @@ pub struct Plan {
 
 pub struct Holder {
     commands: ChildStdin,
-    _process: Child,
+    process: Child,
 }
 
 impl Holder {
@@ -87,13 +88,14 @@ impl Holder {
                 exit.ready.store(false, Relaxed);
             }
         });
-        let mut holder = Self {
-            commands,
-            _process: process,
-        };
+        let mut holder = Self { commands, process };
         let plan = serde_json::to_string(plan).map_err(|error| error.to_string())?;
         holder.say(&plan).await?;
         Ok(holder)
+    }
+
+    pub fn id(&self) -> Option<u32> {
+        self.process.id()
     }
 
     async fn say(&mut self, line: &str) -> Outcome {
@@ -116,7 +118,7 @@ pub async fn hold() -> Outcome {
     let line = input.next_line().await.map_err(|error| error.to_string())?;
     let plan: Plan =
         serde_json::from_str(&line.ok_or("no plan")?).map_err(|error| error.to_string())?;
-    let targets = Targets::new(plan.relays, plan.shares);
+    let targets = Targets::new(plan.relays, plan.shares, Witness::default());
     let ports = exits::balancers(&targets, &plan.transport, plan.placement, plan.slots).await?;
     let held = plan.devices.iter().enumerate().map(|(n, device)| {
         let port = ports[n % ports.len()];

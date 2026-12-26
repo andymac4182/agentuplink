@@ -27,6 +27,20 @@ data while the congestion window was full, and a closed connection reads no
 acknowledgement that would free it. So the peer was never told and waited for
 its own timeout. Drop this with the first release that has it.
 
+## Taking back a slowdown that was a false alarm
+
+When every packet that was deemed lost arrives after all, CUBIC goes back to
+the window it had before, as RFC 9438 section 4.9 describes and TCP on Linux
+does. The idea and most of the code are upstream's (`531ca90e`, in no release
+yet). Ours differs where a real loss could have been taken back:
+
+- A packet that hasn't arrived within two probe timeouts confirms the
+  slowdown for good. Upstream forgets such a packet, so that a late one after
+  it can still take the slowdown back.
+- A mark from the network (ECN) and a loss in the handshake confirm it too.
+- Several mistaken slowdowns in a row are taken back together. Upstream goes
+  back to before the last one only.
+
 ## Shared H3 flow control
 
 The opt-in `share_stream_receive_window` extension is local to this

@@ -359,6 +359,14 @@ pub(crate) struct ProcessConfigFixture<'a> {
 pub(crate) const MEMBERSHIP_RECONCILE_SECONDS: u64 = 2;
 
 impl ProcessConfigFixture<'_> {
+    /// [`Self::render`], for a relay that refuses all public work while one
+    /// running peer does not answer (M7-C225).
+    #[allow(dead_code, reason = "not every gate that shares this module uses it")]
+    pub(crate) fn render_strict(&self) -> String {
+        let strict = "[cluster]\ntolerated_unreachable_peers = 0\n";
+        self.render().replacen("[cluster]\n", strict, 1)
+    }
+
     pub(crate) fn render(&self) -> String {
         let reconcile = MEMBERSHIP_RECONCILE_SECONDS;
         format!(

@@ -99,14 +99,15 @@ impl StreamTotals {
 /// here, so none can change without being loose.
 #[derive(Default)]
 pub(super) struct LiveStreams {
-    streams: BTreeMap<u64, M2Stream>,
+    /// Boxed: a stream is kilobytes, and the map moves its entries about.
+    streams: BTreeMap<u64, Box<M2Stream>>,
     /// The totals of every stream that is not in `loose`.
     settled: StreamTotals,
     loose: Vec<u64>,
 }
 
 impl Deref for LiveStreams {
-    type Target = BTreeMap<u64, M2Stream>;
+    type Target = BTreeMap<u64, Box<M2Stream>>;
 
     fn deref(&self) -> &Self::Target {
         &self.streams
@@ -141,17 +142,17 @@ impl LiveStreams {
             self.settled = self.settled.minus(counted);
             self.loosen(*id);
         }
-        self.streams.get_mut(id)
+        self.streams.get_mut(id).map(Box::as_mut)
     }
 
-    pub(super) fn insert(&mut self, id: u64, stream: M2Stream) -> Option<M2Stream> {
+    pub(super) fn insert(&mut self, id: u64, stream: M2Stream) -> Option<Box<M2Stream>> {
         let replaced = self.remove(&id);
-        self.streams.insert(id, stream);
+        self.streams.insert(id, Box::new(stream));
         self.loosen(id);
         replaced
     }
 
-    pub(super) fn remove(&mut self, id: &u64) -> Option<M2Stream> {
+    pub(super) fn remove(&mut self, id: &u64) -> Option<Box<M2Stream>> {
         let removed = self.streams.remove(id)?;
         if let Some(at) = self.loose.iter().position(|loose| loose == id) {
             self.loose.remove(at);
@@ -165,7 +166,7 @@ impl LiveStreams {
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut M2Stream> {
         self.settled = StreamTotals::default();
         self.loose = self.streams.keys().copied().collect();
-        self.streams.values_mut()
+        self.streams.values_mut().map(Box::as_mut)
     }
 
     #[cfg(test)]

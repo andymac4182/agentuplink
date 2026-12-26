@@ -49,7 +49,8 @@ use crate::{
     },
 };
 
-fn nodes(count: u8) -> Vec<String> {
+/// The names of a cluster's relays.
+pub fn nodes(count: u8) -> Vec<String> {
     let name = |n| format!("relay-{}", char::from(b'a' + n));
     (0..count).map(name).collect()
 }
@@ -61,7 +62,7 @@ struct Peer {
     endpoint: quinn::Endpoint,
 }
 
-fn boot(node: &str) -> String {
+pub fn boot(node: &str) -> String {
     format!("{node}-boot")
 }
 
@@ -1000,11 +1001,12 @@ async fn an_upload_is_never_repeated_or_cut_short_by_a_move() {
             waited += usize::from(while_away);
         } else {
             broken += 1;
-            // On a busy machine a host may take longer to come back than the
-            // 2 s that a relay waits, or leave again before all have reached it.
+            // A relay waits until 2 s after the host left, however late it is
+            // asked.  On a busy machine a host may take longer to come back, or
+            // leave again before all have reached it.
             let next = away.iter().position(|it| *asked < it.1);
             let in_time = next.is_some_and(|it| {
-                away[it].1 < *asked + Duration::from_millis(1500)
+                away[it].1 < away[it].0 + Duration::from_millis(1500)
                     && away.get(it + 1).is_none_or(|it| *ended < it.0)
             });
             if while_away && in_time && began == 0 {

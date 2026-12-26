@@ -8,7 +8,7 @@ use tunnel_http_forward::{
     ResponsePolicy,
 };
 
-use crate::connect::{CONNECT_PATH, TARGET_HEADER};
+use crate::{CONNECT_PATH, TARGET_HEADER};
 
 /// The value of a service's `http_forward_profile` capability.
 pub const PROFILE_ID: &str = "byte-stream-v1";

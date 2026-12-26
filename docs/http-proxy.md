@@ -85,7 +85,7 @@ The relay bearer and workload credential have deliberately different paths:
 | `X-Exit-Node-ID` or `X-Exit-Node-Group-ID` | relay | consumed by relay |
 | `X-Service-ID` | relay | consumed by relay |
 
-The exact request allowlist is `accept`, `content-type`, `accept-language`, `if-modified-since`, `if-none-match`, and `range`. The exact response allowlist is `content-type`, `content-language`, `etag`, `last-modified`, `accept-ranges`, `content-range`, `cache-control`, and `retry-after`. Each is singleton. `Host` comes from the fixed origin. Cookies, WebSockets and further headers need the [settings below](#settings-of-a-service). The relay authorization, proxy credentials, other upgrades, redirects, and forwarding headers are unavailable; origin `Authorization` exists only through the explicit workload mapping described above.
+The exact request allowlist is `accept`, `content-type`, `accept-language`, `if-modified-since`, `if-none-match`, and `range`. The exact response allowlist is `content-type`, `content-language`, `etag`, `last-modified`, `accept-ranges`, `content-range`, `cache-control`, and `retry-after`. Each is singleton. `Host` comes from the fixed origin. Cookies, WebSockets and further headers need the [settings below](#settings-of-a-service). The relay authorization, proxy credentials, `CONNECT` and other upgrades without a setting for them, redirects, and forwarding headers are unavailable; origin `Authorization` exists only through the explicit workload mapping described above.
 
 Use GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS. The target is a path beginning with `/`. Root, trailing slashes, nested paths, safe percent-encoded data and ordinary non-credential query keys retain their original bytes. Absolute URLs, authority-form targets, `*`, backslashes, controls, encoded traversal or delimiters, ambiguous paths, and credential query names fail closed. Avoid form-style `+` and `;` in queries.
 
@@ -126,6 +126,7 @@ timeout_seconds = 900
 | --- | --- | --- |
 | `pass_through` | passes requests and answers [as they are](#passing-requests-as-they-are); needs an `https` or loopback origin | the rules above |
 | `websockets` | carries WebSockets of HTTP/1.1 callers, and the `Origin` header | refused |
+| `connect` | [opens TCP and UDP connections](connect.md#through-the-http-proxy) through the exit, as far as its `connect_allow` says, for callers with a grant for `http:connect` | refused |
 | `cookies` | passes `Cookie` to the origin and `Set-Cookie` back; needs an `https` or loopback origin | dropped |
 | `request_headers`, `response_headers` | passes these headers too, at most 24 each | the lists above |
 | `request_body_bytes`, `response_body_bytes` | the largest body, up to 1 GiB | 1 MiB and 16 MiB, or the relay's own limits |
@@ -607,9 +608,28 @@ The exit consumes this value internally. It never sends it as an HTTP
 header. Each request still goes through normal authentication, grants,
 ownership and stream admission.
 
-Each export holds at most 64 idle sockets, including pending returns.
-An idle socket expires after two seconds. Its reuse lifetime ends at
-60 seconds or 8,192 completed requests. An in-flight request keeps its
+Each export holds at most 64 idle sockets. When it has 64, the one that
+waited longest makes room for the next.
+A socket stays idle for two seconds, or as long as the service says in
+`Keep-Alive: timeout=`, less one second. The time runs from the service's last
+byte, not from when a slow caller has read it. The second is there because a request that meets the
+service's own close is lost. A header that is doubled or isn't a whole number
+of seconds from 1 to a day counts as none. The owner can set the time for a
+service, from 0, which keeps none, to 60:
+
+```toml
+[exports."88888888-8888-4888-8888-888888888888".proxy]
+upstream = "https://orders.example.com"
+keep_idle_seconds = 30
+```
+
+A shorter time from the service still holds. Set it for a service that is far
+from the exit or uses HTTPS, and only below the service's own limit where the
+service doesn't say it. nginx keeps 75 seconds and says nothing by default.
+An older exit refuses to start with this setting.
+
+The reuse lifetime of a socket ends at 60 seconds or 8,192 completed
+requests. An in-flight request keeps its
 socket until the exchange ends. Missing or malformed scope, workload
 authorization translation, a close response, cancellation, early
 response during upload or an incomplete response prevent reuse.

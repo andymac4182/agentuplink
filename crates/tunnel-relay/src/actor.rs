@@ -48,6 +48,7 @@ use tunnel_transport::{
 };
 use uuid::Uuid;
 
+use crate::silence::SilenceCheck;
 use crate::{
     config::{RelayLimits, RelayOptions},
     consumer_write_diagnostics::{ConsumerWriteDiagnostics, ConsumerWriteScope},
@@ -455,7 +456,15 @@ const CONNECTION_HISTORY_EXHAUSTED: &str = "CONNECTION_HISTORY_EXHAUSTED";
 /// callbacks refill this cap immediately without rescanning the session map.
 /// Renewals that are due are dispatched before identity re-checks, oldest
 /// lease first, while the cursor advances only when a recheck is dispatched.
-const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 64;
+///
+/// After a gap in Redis every lease that fell due is in line, and how soon the
+/// last is renewed says how soon a second gap may come. Renewals go 32 in a
+/// script, so these are eight scripts at once.
+const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 256;
+
+/// Once no renewal is in line, identity re-checks use this much of the window.
+/// They are reads that can wait, and must not crowd out joins and calls.
+const MAX_RECHECKS_IN_FLIGHT: usize = 64;
 
 /// Nothing has been claimed for such a device, so it finds no owner in its way
 /// when it comes back.
@@ -652,6 +661,15 @@ impl MaintenanceBacklog {
         None
     }
 
+    /// How much may be in flight for the next entry to go.
+    fn window(&self) -> usize {
+        if self.due.is_empty() {
+            MAX_RECHECKS_IN_FLIGHT
+        } else {
+            MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT
+        }
+    }
+
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -666,7 +684,7 @@ impl MaintenanceBacklog {
 }
 
 fn maintenance_recheck_target(eligible: usize, rechecks: usize) -> usize {
-    rechecks.min(MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT.max(eligible.div_ceil(4)))
+    rechecks.min(MAX_RECHECKS_IN_FLIGHT.max(eligible.div_ceil(4)))
 }
 
 /// Iterate sorted identity candidates after the last *dispatched* scope and
@@ -3289,39 +3307,46 @@ impl Drop for QueueCharge {
     }
 }
 
+/// A queued message is one pointer. tokio's queue keeps 32 places from the
+/// start, and an exit has two queues that are empty nearly all the time.
 #[derive(Debug)]
-pub(crate) struct QueuedText {
-    text: String,
+struct Charged<T> {
+    content: T,
     charge: QueueCharge,
 }
+
+#[derive(Debug)]
+pub(crate) struct QueuedText(Box<Charged<String>>);
 
 impl QueuedText {
     fn new(text: String, budget: QueueBudget) -> Self {
         let bytes = text.len();
-        Self {
-            text,
+        Self(Box::new(Charged {
+            content: text,
             charge: QueueCharge::new(budget, bytes),
-        }
+        }))
+    }
+
+    fn text(&self) -> &str {
+        &self.0.content
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        self.text.as_bytes()
+        self.0.content.as_bytes()
     }
 
     pub(crate) fn release(&mut self) {
-        self.charge.release();
+        self.0.charge.release();
     }
 
     pub(crate) fn into_parts(self) -> (String, QueueCharge) {
-        (self.text, self.charge)
+        let Charged { content, charge } = *self.0;
+        (content, charge)
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct QueuedBytes {
-    bytes: Vec<u8>,
-    charge: QueueCharge,
-}
+pub(crate) struct QueuedBytes(Box<Charged<Vec<u8>>>);
 
 impl QueuedBytes {
     /// A queued frame that is charged to `budget`, as `queue_data` does it.
@@ -3333,26 +3358,28 @@ impl QueuedBytes {
 
     fn new(bytes: Vec<u8>, budget: QueueBudget) -> Self {
         let length = bytes.len();
-        Self {
-            bytes,
+        Self(Box::new(Charged {
+            content: bytes,
             charge: QueueCharge::for_writer(budget, length),
-        }
+        }))
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.bytes
+        &self.0.content
     }
 
     pub(crate) fn release(&mut self) {
-        self.charge.release();
+        self.0.charge.release();
     }
 
     pub(crate) fn into_parts(self) -> (Vec<u8>, QueueCharge) {
-        (self.bytes, self.charge)
+        let Charged { content, charge } = *self.0;
+        (content, charge)
     }
 }
 
 pub(crate) struct ControlRegistration {
+    pub(crate) silence_check: SilenceCheck,
     pub(crate) key: SessionKey,
     pub(crate) welcome: String,
     pub(crate) rx: mpsc::Receiver<ControlOutbound>,
@@ -4077,7 +4104,8 @@ type RegisterResolvedResult = Result<
 >;
 
 enum RegisterControlFailure {
-    OwnerBusy,
+    /// The device's tenant, to find the session that stands.
+    OwnerBusy(Uuid),
     Relay(RelayError),
     RelayAfterOwnerClaim(RelayError),
 }
@@ -4639,6 +4667,7 @@ struct M2Stream {
     late_response_records: u64,
     send_bytes: usize,
     receive_bytes: usize,
+    opened_at: Instant,
     authorized_until: Option<Instant>,
     consumer_expires_at: chrono::DateTime<Utc>,
     challenge_id: Option<String>,
@@ -4978,10 +5007,26 @@ impl StreamAdmissionReply {
         matches!(
             self,
             Self::Http {
-                opening: HttpOpening::Proxy | HttpOpening::BodylessRead | HttpOpening::FixedPost(_),
+                opening: HttpOpening::Proxy
+                    | HttpOpening::BodylessRead
+                    | HttpOpening::FixedPost(_)
+                    | HttpOpening::Connect,
                 ..
             }
         )
+    }
+
+    /// The operation that the grant has to name.
+    const fn operation(&self) -> &'static str {
+        match self {
+            Self::Fs { .. } => crate::FS_SESSION_OPERATION,
+            Self::Http {
+                opening: HttpOpening::Connect,
+                ..
+            } => crate::HTTP_CONNECT_OPERATION,
+            Self::Http { .. } => crate::HTTP_FORWARD_OPERATION,
+            Self::Echo(_) => crate::ECHO_OPERATION,
+        }
     }
 
     fn fs_capabilities(&self) -> Option<&str> {
@@ -5320,6 +5365,7 @@ impl Drop for SessionEnd {
 }
 
 struct DeviceSession {
+    silence_check: SilenceCheck,
     identity: DeviceIdentity,
     owner: OwnerToken,
     /// [`runtime::owner_id`] of `owner`, which never changes, from the first
@@ -8949,7 +8995,7 @@ impl RelayActor {
                     }
                     Err(CatalogError::OwnerBusy) => {
                         owner_cleanup.disarm();
-                        return Err(RegisterControlFailure::OwnerBusy);
+                        return Err(RegisterControlFailure::OwnerBusy(device_identity.tenant_id));
                     }
                     // M6-C40: a definite refusal, so nothing was claimed and
                     // there is nothing to release.
@@ -9059,7 +9105,7 @@ impl RelayActor {
         }
         let scope = DeviceScope::new(device.tenant_id, device.device_id);
         if self.sessions.contains_key(&scope) || !self.registering.insert(scope.clone()) {
-            self.record_control_registration_conflict();
+            self.refuse_live_device(&scope, &spki);
             let _ = response.send(Err(RelayError::OwnerBusy));
             return;
         }
@@ -9126,7 +9172,7 @@ impl RelayActor {
                     }
                     Err(CatalogError::OwnerBusy) => {
                         owner_cleanup.disarm();
-                        return Err(RegisterControlFailure::OwnerBusy);
+                        return Err(RegisterControlFailure::OwnerBusy(device.tenant_id));
                     }
                     // M6-C40: a definite refusal, so nothing was claimed and
                     // there is nothing to release.
@@ -9260,11 +9306,11 @@ impl RelayActor {
         }
         let (device_identity, claim, catalog_ticket) = match result {
             Ok(value) => value,
-            Err(RegisterControlFailure::OwnerBusy) => {
+            Err(RegisterControlFailure::OwnerBusy(tenant_id)) => {
                 if let Some(cleanup) = owner_cleanup.as_mut() {
                     cleanup.disarm();
                 }
-                self.record_control_registration_conflict();
+                self.refuse_live_device(&DeviceScope::new(tenant_id, device_id), &spki);
                 let _ = response.send(Err(RelayError::OwnerBusy));
                 return;
             }
@@ -9286,7 +9332,7 @@ impl RelayActor {
         let scope = DeviceScope::new(device_identity.tenant_id, device_id);
         self.registering.remove(&scope);
         if self.sessions.contains_key(&scope) {
-            self.record_control_registration_conflict();
+            self.refuse_live_device(&scope, &spki);
             let token = claim.token;
             if let Some(cleanup) = owner_cleanup.as_mut() {
                 cleanup.disarm();
@@ -9518,6 +9564,7 @@ impl RelayActor {
             self.options.limits.max_queue_bytes
         };
         let (control_tx, rx) = mpsc::channel(session_queue_messages);
+        let silence_check = SilenceCheck::default();
         let queue_budget = QueueBudget::new(session_queue_bytes);
         let welcome = match profile {
             RuntimeProfile::M1 => wire::welcome(
@@ -9712,6 +9759,7 @@ impl RelayActor {
                 owner: claim.token,
                 key: key.clone(),
                 control_tx,
+                silence_check: silence_check.clone(),
                 active_carrier: None,
                 generation: 1,
                 connection_id: data_connection_id.clone(),
@@ -9796,6 +9844,7 @@ impl RelayActor {
             .body_zstd()
             .session(http_body_zstd, &key);
         let registration = ControlRegistration {
+            silence_check,
             key,
             welcome,
             rx,
@@ -10665,13 +10714,7 @@ impl RelayActor {
         let http = response.is_http();
         let fs = response.is_fs();
         let fs_capabilities = response.fs_capabilities().map(str::to_owned);
-        let required_operation = if fs {
-            crate::FS_SESSION_OPERATION
-        } else if http {
-            crate::HTTP_FORWARD_OPERATION
-        } else {
-            crate::ECHO_OPERATION
-        };
+        let required_operation = response.operation();
         if grant.valid_until <= Utc::now()
             || consumer_expires_at <= Utc::now()
             || grant.tenant_id != consumer.tenant_id
@@ -11058,6 +11101,7 @@ impl RelayActor {
                 late_response_records: 0,
                 send_bytes: 0,
                 receive_bytes: 0,
+                opened_at: Instant::now(),
                 authorized_until: None,
                 consumer_expires_at,
                 challenge_id: None,
@@ -21504,7 +21548,13 @@ impl RelayActor {
                     .discarding_data();
             let charged_input = !held.data_omitted()
                 && !dropping_data
-                && reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes);
+                && (reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes)
+                    // The ACK that an answer carries can free the room that
+                    // the answer needs.
+                    || (frame.kind == FrameKind::Data
+                        && stream.http.is_some()
+                        && release_acknowledged(&queue_budget, stream, frame.ack)
+                        && reserve_m2_bytes(&queue_budget, stream, input_bytes)));
             if !charged_input && (frame.kind != FrameKind::Data || held.omit_data().is_err()) {
                 invalid = true;
                 break 'data;
@@ -22584,7 +22634,7 @@ impl RelayActor {
     /// dispatching a command; a replacement session with the same device is
     /// protected by the complete SessionKey equality check.
     fn pump_maintenance(&mut self) {
-        while self.maintenance_in_flight < MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT {
+        while self.maintenance_in_flight < self.maintenance_backlog.window() {
             let Some((key, origin)) = self.maintenance_backlog.pop_next() else {
                 break;
             };
@@ -22885,7 +22935,8 @@ impl RelayActor {
         }
     }
 
-    /// While Redis is silent, end what goes on without its word (M6-C906).
+    /// While Redis is silent, or gives this session's check no answer, end
+    /// what goes on without its word (M6-C906).
     ///
     /// The exit asks for a new permission long before the last one ends, and
     /// the relay refuses it when Redis does not answer. That leaves a device
@@ -22893,7 +22944,9 @@ impl RelayActor {
     /// answers, since the session's own check or the change number then ends
     /// a revoked device; without an answer, nothing else would.
     fn end_streams_without_permission(&mut self, key: &SessionKey, now: Instant, held: bool) {
-        if !self.device_watch.is_silent(now) {
+        // A session can be held while the change number still answers, if only
+        // the connection of its check hangs.
+        if !held && !self.device_watch.is_silent(now) {
             return;
         }
         let Some(session) = self.session_for(key) else {
@@ -22906,7 +22959,12 @@ impl RelayActor {
                 !stream.terminal
                     && stream
                         .authorized_until
-                        .map_or(held, |end| now >= end + PERMISSION_GRACE)
+                        // One that never had any, in a session that a rotation
+                        // keeps from being held, gets as long as one lasts.
+                        .map_or(
+                            held || now >= stream.opened_at + AUTHORIZATION_LIFETIME,
+                            |end| now >= end + PERMISSION_GRACE,
+                        )
             })
             .map(|(stream_id, stream)| (*stream_id, stream.operation_id.clone()))
             .collect();
@@ -24419,6 +24477,22 @@ impl RelayActor {
         }
     }
 
+    /// Another connection for a device whose session still stands. Ask that
+    /// session whether anyone is still there.
+    fn refuse_live_device(&mut self, scope: &DeviceScope, spki: &str) {
+        self.record_control_registration_conflict();
+        if !self.options.device_follow_network {
+            return;
+        }
+        // One lookup, because a whole fleet can come back at once. Match the
+        // key too: the refused connection proved this one.
+        if let Some(session) = self.sessions.get(scope)
+            && session.identity.spki_fingerprint == spki
+        {
+            session.silence_check.ask();
+        }
+    }
+
     fn record_control_registration_conflict(&mut self) {
         self.control_registration_conflicts = self.control_registration_conflicts.saturating_add(1);
     }
@@ -24946,6 +25020,29 @@ fn release_m2_bytes(budget: &QueueBudget, stream: &mut M2Stream, bytes: usize) {
     budget.release(released);
 }
 
+/// Let go of the retained request bytes that `ack` covers, as an ACK frame of
+/// its own before this frame would have. Says whether that freed any. An ACK
+/// beyond what was sent changes nothing here; the frame it came in is refused.
+fn release_acknowledged(budget: &QueueBudget, stream: &mut M2Stream, ack: u64) -> bool {
+    let retained = |stream: &M2Stream| {
+        stream
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .replay_bytes()
+    };
+    let before = retained(stream);
+    if stream
+        .sequence
+        .apply_ack(Direction::RelayToConnector, ack)
+        .is_err()
+    {
+        return false;
+    }
+    let freed = before.saturating_sub(retained(stream));
+    release_m2_bytes(budget, stream, freed);
+    freed > 0
+}
+
 /// Send a registration result and return the admitted value when its caller
 /// disappeared between actor admission and the oneshot send.  Keeping this
 /// boundary explicit makes every registration path reclaimable without
@@ -24980,7 +25077,7 @@ struct ControlSlot<'a> {
 
 impl ControlSlot<'_> {
     fn text(&self) -> &str {
-        &self.queued.text
+        self.queued.text()
     }
 
     fn send(self) {
@@ -26007,6 +26104,8 @@ pub struct ListenerSocketOptions {
     pub device_masque: bool,
     /// The relay's HTTP/3 MASQUE sender. The exit chooses its own.
     pub device_masque_congestion: tunnel_protocol::congestion::MasqueCongestion,
+    /// Let an HTTP/3 device connection move to another address.
+    pub device_follow_network: bool,
     /// Lets devices over HTTP/3 hear at once that this relay has restarted.
     pub device_masque_restart: Option<tunnel_masque::RestartSecret>,
     /// Require a pinned CloudFront TLS peer and authenticate the viewer
@@ -26348,6 +26447,7 @@ impl Relay {
                             tunnel_masque::WindowProfile::Standard
                         },
                         congestion: listener_options.device_masque_congestion,
+                        follow_network: listener_options.device_follow_network,
                     },
                     listener_options.device_masque_restart.as_ref(),
                 )
@@ -26685,7 +26785,7 @@ mod stream_identity_tests {
         AUTHORITY_UNAVAILABLE, CarrierKey, ChallengeAuthorizationResult, ControlOutbound,
         ControlRegistration, DataCarrier, DataOutbound, DataRegistration, DeviceChallenge,
         DeviceScope, DeviceSession, DispatchRequest, IssuedMap, M2Stream,
-        MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT, MAX_OWNER_UNREGISTER_EVENTS, MAX_ROTATION_TOMBSTONES,
+        MAX_OWNER_UNREGISTER_EVENTS, MAX_RECHECKS_IN_FLIGHT, MAX_ROTATION_TOMBSTONES,
         MaintenanceAuthorityCategory, MaintenanceAuthorityFailure, MaintenanceAuthorityOperation,
         MaintenanceBacklog, OwnerUnregisterKind, PeerFaultCause, QueueBudget, RecoveryRuntime,
         RelayActor, RelayError, RelayHandle, RotationJournalDecision, RotationRuntime, SessionKey,
@@ -26807,6 +26907,7 @@ mod stream_identity_tests {
                     late_response_records: 0,
                     send_bytes: 0,
                     receive_bytes: 0,
+                    opened_at: std::time::Instant::now(),
                     authorized_until: None,
                     consumer_expires_at: now + Duration::minutes(1),
                     challenge_id: None,
@@ -26965,6 +27066,7 @@ mod stream_identity_tests {
                     late_response_records: 0,
                     send_bytes: 0,
                     receive_bytes: 0,
+                    opened_at: std::time::Instant::now(),
                     authorized_until: Some(
                         std::time::Instant::now() + std::time::Duration::from_secs(60),
                     ),
@@ -27558,6 +27660,7 @@ mod stream_identity_tests {
             owner,
             key: key.clone(),
             control_tx,
+            silence_check: Default::default(),
             active_carrier: None,
             generation: 1,
             connection_id: "test-data".to_owned(),
@@ -27698,6 +27801,7 @@ mod stream_identity_tests {
         (
             actor,
             ControlRegistration {
+                silence_check: Default::default(),
                 key,
                 welcome: String::new(),
                 rx: control_rx,
@@ -29479,7 +29583,9 @@ mod stream_identity_tests {
         )
         .expect("test OIDC config");
         let oidc = Arc::new(OidcVerifier::new(oidc_config).expect("test OIDC verifier"));
-        let handle = RelayHandle::spawn(super::RelayOptions::new(oidc), Arc::new(catalog.clone()));
+        let mut options = super::RelayOptions::new(oidc);
+        options.device_follow_network = true;
+        let handle = RelayHandle::spawn(options, Arc::new(catalog.clone()));
 
         let registration_a = handle
             .register_forwarded_control(identity_a, spki_a.clone(), hello(device_id, "hello-a"))
@@ -29502,6 +29608,13 @@ mod stream_identity_tests {
             )
             .await;
         assert!(matches!(duplicate_a, Err(RelayError::OwnerBusy)));
+        // The refusal asks the same device's session to answer, and never
+        // another tenant's with the same device ID.
+        let soon = std::time::Duration::from_millis(100);
+        let asked_a = tokio::time::timeout(soon, registration_a.silence_check.asked());
+        assert!(asked_a.await.is_ok());
+        let asked_b = tokio::time::timeout(soon, registration_b.silence_check.asked());
+        assert!(asked_b.await.is_err());
 
         handle.disconnect_control(registration_a.key).await;
         let snapshot = handle
@@ -29772,6 +29885,7 @@ mod stream_identity_tests {
                     },
                     key: successor_key.clone(),
                     control_tx,
+                    silence_check: Default::default(),
                     active_carrier: None,
                     generation: 1,
                     connection_id: "successor-data".to_owned(),
@@ -34140,6 +34254,7 @@ mod stream_identity_tests {
             },
             key,
             control_tx,
+            silence_check: Default::default(),
             active_carrier: None,
             generation: 1,
             connection_id: "test-data".to_owned(),
@@ -34193,14 +34308,14 @@ mod stream_identity_tests {
     }
 
     /// M7-C32: one tick starts maintenance authority work for at most
-    /// `MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT` sessions, starts overdue
+    /// `MAX_RECHECKS_IN_FLIGHT` sessions, starts overdue
     /// renewals before identity re-checks regardless of where they sort,
     /// starts nothing more while that work is outstanding, and rotates the
     /// identity re-checks so every session is visited within
     /// `ceil(sessions / bound)` ticks.
     #[tokio::test]
     async fn tick_bounds_maintenance_fan_out_and_rotates_identity_rechecks() {
-        const SESSIONS: usize = 2 * MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT + 5;
+        const SESSIONS: usize = 2 * MAX_RECHECKS_IN_FLIGHT + 5;
         const OVERDUE_RENEWALS: usize = 3;
         let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
         let catalog = MemoryCatalog::new();
@@ -34281,7 +34396,7 @@ mod stream_identity_tests {
         let first = in_flight(&actor);
         assert_eq!(
             first.len(),
-            MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT,
+            MAX_RECHECKS_IN_FLIGHT,
             "one tick starts exactly the bounded number of sessions"
         );
         assert!(
@@ -34299,7 +34414,7 @@ mod stream_identity_tests {
         complete(&mut actor);
         actor.tick().await;
         let second = in_flight(&actor);
-        assert_eq!(second.len(), MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT);
+        assert_eq!(second.len(), MAX_RECHECKS_IN_FLIGHT);
         assert!(
             overdue.is_subset(&second),
             "renewals stay ahead of re-checks"

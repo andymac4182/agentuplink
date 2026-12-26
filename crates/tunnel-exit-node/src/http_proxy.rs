@@ -28,6 +28,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +42,7 @@ use tunnel_http_forward::proxy::{
 };
 use tunnel_http_forward::{HeaderPolicy, Profile};
 
+use crate::connect::{self, Opener, Places, Rules};
 use crate::http_forward::{HttpBody, HttpExport, HttpHandler, HttpHandlerError, HttpHandlerFuture};
 use crate::m2_runtime::HttpPoolScope;
 
@@ -74,11 +76,21 @@ pub struct HttpProxyConfig {
     /// upstream `Authorization` field.
     #[serde(default, skip_serializing_if = "is_false")]
     pub forward_authorization: bool,
+    /// How many seconds an unused connection to the service is kept for the
+    /// same caller, at most 60; 0 keeps none.  Without it the exit follows
+    /// what the service says in `Keep-Alive`, or keeps it for two seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_idle_seconds: Option<u8>,
     /// What this service lets through beyond the defaults: WebSockets,
     /// cookies, more headers, larger bodies, longer exchanges.  The service's
     /// catalog record at the relay has to allow the same.
     #[serde(default, skip_serializing_if = "Options::is_default")]
     pub options: Options,
+    /// With `options.connect`, what may be opened through this service, such
+    /// as `tcp:5900` for this device (docs/connect.md).  Nothing by default.
+    /// Such a service needs no `upstream`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_allow: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -86,6 +98,28 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl HttpProxyConfig {
+    /// Whether the service has nobody to send HTTP requests to.
+    fn only_connects(&self) -> bool {
+        self.options.connect && self.upstream.is_empty() && self.upstreams.is_empty()
+    }
+
+    /// What it opens, if it does.
+    fn opener(&self, places: Places) -> Result<Option<Arc<Opener>>, &'static str> {
+        let rules = self.connect_allow.iter().map(|rule| rule.parse());
+        let rules: Rules = rules
+            .collect::<Result<_, _>>()
+            .map_err(|_| "connect_allow has a rule that is not like tcp:5900 or tcp:HOST:22")?;
+        if !self.options.connect {
+            return match self.connect_allow.is_empty() {
+                true => Ok(None),
+                false => Err("connect_allow needs options.connect = true"),
+            };
+        }
+        let (_, rules) = watch::channel(rules);
+        // This library writes nothing; the relay logs every connection.
+        Ok(Some(Arc::new(Opener::new(rules, places, |_| {}))))
+    }
+
     fn carries_credentials(&self) -> bool {
         self.forward_authorization || self.options.carries_cookies()
     }
@@ -96,7 +130,21 @@ impl HttpProxyConfig {
     /// Returns a stable, payload-free configuration error.
     pub fn validate(&self) -> Result<(), &'static str> {
         self.options.validate()?;
+        self.validate_keep()?;
+        self.opener(Places::default())?;
+        if self.only_connects() {
+            return Ok(());
+        }
         destination::validate(self)
+    }
+
+    fn validate_keep(&self) -> Result<(), &'static str> {
+        match self.keep_idle_seconds {
+            Some(seconds) if seconds > idle::MAX_KEEP_SECONDS => {
+                Err("http proxy keep_idle_seconds is above 60")
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Build the authenticated `http-forward/1` export.
@@ -106,17 +154,34 @@ impl HttpProxyConfig {
     /// HTTP/1 connections may be reused after complete responses within a
     /// single authenticated grant and session. Exports translating workload
     /// credentials always dial a new connection.
+    ///
+    /// An export made here counts its own open connections. Those that
+    /// [`HttpHandlers::with_proxy_exports`](crate::HttpHandlers::with_proxy_exports)
+    /// makes share one limit, as the services of a device should.
     pub fn export(&self) -> Result<HttpExport, &'static str> {
+        self.export_among(Places::default())
+    }
+
+    /// The same, with its connections counted among those of `places`.
+    pub(crate) fn export_among(&self, places: Places) -> Result<HttpExport, &'static str> {
+        let opener = self.opener(places)?;
+        if self.only_connects()
+            && let Some(opener) = opener
+        {
+            return opener.export();
+        }
         let origins = destination::pool(self)?;
         let mut profile = policies(DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES)?;
         self.options.validate()?;
+        self.validate_keep()?;
         self.options.widen(&mut profile)?;
         let copied = profile.clone();
         if self.forward_authorization {
             allow_workload_authorization(&mut profile.request)?;
         }
         let invalid = |_| "http proxy limits are invalid";
-        let mut bridge = BridgeConfig::default();
+        // The handler below only passes bytes on.
+        let mut bridge = BridgeConfig::default().with_handler_in_place(true);
         let mut answer_within = RESPONSE_HEAD_TIMEOUT;
         if self.options.pass_through {
             // How long an answer may take is the origin's to say.
@@ -126,7 +191,7 @@ impl HttpProxyConfig {
             answer_within = Duration::from_secs(seconds.into());
             bridge = bridge.with_deadline(answer_within).map_err(invalid)?;
         }
-        if self.options.websockets || self.options.pass_through {
+        if self.options.websockets || self.options.pass_through || self.options.connect {
             // One set of limits serves every request of an export.  The relay
             // still ends an ordinary one at its own deadline.
             bridge = websocket::bridge_config(bridge).map_err(invalid)?;
@@ -147,6 +212,12 @@ impl HttpProxyConfig {
         });
         let handler: Arc<dyn HttpHandler> =
             Arc::new(move |request: Request<ChannelBody>| -> HttpHandlerFuture {
+                if request.method() == http::Method::CONNECT {
+                    let opener = opener.clone();
+                    return Box::pin(async move {
+                        connect::open(&opener.ok_or(HttpHandlerError)?, request).await
+                    });
+                }
                 let state = Arc::clone(&state);
                 Box::pin(async move { serve_request(&state, request).await })
             });
@@ -317,6 +388,7 @@ async fn serve_request(
                     response,
                     connection,
                     destination,
+                    config.keep_idle_seconds,
                     cancellation,
                     policy,
                     head,
@@ -391,7 +463,7 @@ async fn connect(
 ) -> Result<idle::Connection, HttpHandlerError> {
     let approved = destination::approve(&proxy.config, candidate, deadline).await?;
     if let Some(key) = key
-        && let Some(connection) = proxy.idle.take(key, &approved).await
+        && let Some(connection) = proxy.idle.take(key, &approved)
     {
         return Ok(connection);
     }
@@ -603,6 +675,7 @@ fn response_to_handler(
     response: Response<Incoming>,
     connection: idle::Connection,
     destination: Option<(Arc<idle::Pool>, idle::Key)>,
+    keep_idle_seconds: Option<u8>,
     cancellation: CancellationToken,
     policy: &HeaderPolicy,
     head: bool,
@@ -645,6 +718,7 @@ fn response_to_handler(
         body,
         connection,
         destination.filter(|_| persistent),
+        idle::keep_for(keep_idle_seconds, &parts.headers),
         cancellation,
     )
     .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
