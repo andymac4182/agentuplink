@@ -559,16 +559,6 @@ pub async fn start_cluster(
     peer_limits.apply_to_server_config(&mut peer_server_config)?;
     let mut peer_client_config = peer_identity.quinn_client_config(&peer_ca)?;
     peer_limits.apply_to_client_config(&mut peer_client_config)?;
-    // E1-33: a departure marker this node's previous boot left is deleted
-    // before the private peer endpoint is bound and before anything is
-    // served, so no peer can read it beside this process.  Bounded; a relay
-    // that cannot delete it does not start.
-    crate::relay_beacon::clear_departure_marker_before_start(
-        &catalog,
-        &options.deployment_incarnation,
-        &options.node_id,
-    )
-    .await?;
     let accepted = cluster.accepted_peer_transports();
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
     let peer_server_endpoint = if accepted.contains(&PeerCarrier::Http3) {
@@ -678,6 +668,28 @@ pub async fn start_cluster(
     membership
         .set_invalidation_callback(Some(membership_pin_callback(&membership, pins.clone())))
         .await;
+    // E1-33: a departure marker this node's previous boot left is deleted
+    // before anything here is served or answered, so no peer can read it
+    // beside a process that serves.  Bounded; a relay that cannot delete it
+    // does not start.  Not before the bootstrap above, which may refuse this
+    // start: the node is then still as gone as its last process said, and
+    // without the marker every peer would wait for confirmations and be
+    // unready until it has them (task row M7-C262).
+    match crate::relay_beacon::clear_departure_marker_before_start(
+        &catalog,
+        &options.deployment_incarnation,
+        &options.node_id,
+    )
+    .await
+    {
+        Ok(true) => tracing::info!("the departure of this node's last process is withdrawn"),
+        Ok(false) => {}
+        Err(error) => {
+            membership_handle.cancel();
+            let _ = membership_handle.shutdown().await;
+            return Err(error.into());
+        }
+    }
     let peer_listener = PeerListenerConfig {
         endpoint: peer_server_endpoint,
         tcp: peer_tcp_listener,

@@ -6403,7 +6403,7 @@ async fn start_relay(
         RelayBeaconTiming::default(),
     )
     .map_err(|error| HarnessError::InvalidInput(format!("relay liveness: {error}")))?;
-    // As `startup.rs` does before it binds: a marker this node's previous
+    // As `startup.rs` does before it serves: a marker this node's previous
     // boot left is deleted first.
     tunnel_relay::relay_beacon::clear_departure_marker_before_start(
         &catalog,
