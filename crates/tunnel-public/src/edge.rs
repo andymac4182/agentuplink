@@ -27,6 +27,7 @@ use hyper_util::{
     },
     rt::{TokioExecutor, TokioIo},
 };
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tunnel_connector::TunnelIo;
 use tunnel_http_bridge::PASSED_ERROR;
@@ -37,6 +38,9 @@ use crate::{
     share::Held,
     tunnels::{HttpProxyTarget, TunnelError, Tunnels},
 };
+
+/// For a client to see that its service has ended an upgraded connection.
+const LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// On every request that came through a public address, so that a service
 /// never takes one for a local request.  The second name is T3 Code's own for
@@ -74,19 +78,33 @@ fn unmark_error(headers: &mut HeaderMap) {
 }
 
 /// What the edge did other than pass on the service's answer, by fixed names.
-/// The first four are also what [`mark_error`] says.
-const OUTCOMES: [&str; 5] = [
+/// All but the last two are also what [`mark_error`] says.
+const OUTCOMES: [&str; 7] = [
     "device_offline",
     "service_unreachable",
     "device_timeout",
     "busy",
+    STALLED,
     "sent_again",
+    "place_taken_back",
 ];
-const SENT_AGAIN: usize = 4;
+/// A client that kept the service waiting lost its place to somebody else.
+pub const STALLED: &str = "client_stalled";
+const SENT_AGAIN: usize = 5;
+const TAKEN_BACK: usize = 6;
 static COUNTS: [AtomicU64; OUTCOMES.len()] = [const { AtomicU64::new(0) }; OUTCOMES.len()];
 
 fn count(outcome: usize) {
     COUNTS[outcome].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn count_stalled() {
+    count(4);
+}
+
+/// An app that a machine knows came when there was no place left.
+pub fn count_taken_back() {
+    count(TAKEN_BACK);
 }
 
 /// How often each came about in this process, by a fixed label.
@@ -132,7 +150,10 @@ impl Edge {
         request: Request<Body>,
     ) -> Result<Response, TunnelError> {
         match self.tunnels.http_proxy(tunnel_id).await {
-            Some(target) => self.send_to_proxy(target, request, None).await,
+            Some(target) => {
+                let ended = self.streams.clone();
+                self.send_to_proxy(target, request, (ended, None)).await
+            }
             None => self.send_on_stream(tunnel_id, request).await,
         }
     }
@@ -142,7 +163,7 @@ impl Edge {
         &self,
         target: HttpProxyTarget,
         mut request: Request<Body>,
-        held: Option<Arc<dyn Any + Send + Sync>>,
+        (ended, held): (CancellationToken, Option<Arc<dyn Any + Send + Sync>>),
     ) -> Result<Response, TunnelError> {
         // Any scheme and authority of the client's are not the service's.
         let path = request.uri().path_and_query().cloned();
@@ -155,7 +176,6 @@ impl Edge {
         if let Some(length) = length {
             headers.insert(header::CONTENT_LENGTH, length.into());
         }
-        let ended = self.streams.clone();
         let answer = self.tunnels.proxy(target, request, ended, held).await?;
         if answer.headers().contains_key(PASSED_ERROR) {
             return Err(TunnelError::OriginUnreachable);
@@ -229,6 +249,35 @@ impl Edge {
         mut request: Request<Body>,
         client: IpAddr,
         trace_id: &str,
+        mut held: Held,
+    ) -> Response {
+        let exchange = held.exchange(&mut request);
+        let answer = tokio::select! {
+            biased;
+            () = exchange.has_to_leave() => None,
+            answer = self
+                .forward_held(tunnel_id, public_host, request, client, trace_id, held) =>
+            {
+                Some(answer)
+            }
+        };
+        match answer {
+            Some(answer) if !answer.headers().contains_key(ERROR[0]) => answer,
+            // One that had to leave did not get to the service whole.
+            answer => exchange
+                .told()
+                .or(answer)
+                .unwrap_or_else(|| unavailable(TunnelError::Busy)),
+        }
+    }
+
+    async fn forward_held(
+        &self,
+        tunnel_id: Uuid,
+        public_host: &str,
+        mut request: Request<Body>,
+        client: IpAddr,
+        trace_id: &str,
         held: Held,
     ) -> Response {
         let upgrade = upgrade_protocol(request.headers());
@@ -268,13 +317,9 @@ impl Edge {
             };
             let upstream = hyper::upgrade::on(&mut response);
             tokio::spawn(async move {
-                let _held = held;
                 if let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) {
-                    let _ = tokio::io::copy_bidirectional(
-                        &mut TokioIo::new(downstream),
-                        &mut TokioIo::new(upstream),
-                    )
-                    .await;
+                    let (client, service) = (TokioIo::new(downstream), TokioIo::new(upstream));
+                    carry(client, service, held).await;
                 }
             });
             return response;
@@ -300,7 +345,8 @@ impl Edge {
                 target.websockets && request.headers().contains_key(header::SEC_WEBSOCKET_KEY)
             });
         let Some(protocol) = websocket else {
-            return match self.send_to_proxy(target, request, None).await {
+            let ended = self.streams.clone();
+            return match self.send_to_proxy(target, request, (ended, None)).await {
                 Ok(mut response) => {
                     unmark_error(response.headers_mut());
                     held.until_sent(response)
@@ -311,8 +357,10 @@ impl Edge {
         let headers = request.headers_mut();
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(header::UPGRADE, protocol);
+        let ended = self.streams.child_token();
+        held.ends(ended.clone());
         match self
-            .send_to_proxy(target, request, Some(Arc::new(held)))
+            .send_to_proxy(target, request, (ended, Some(Arc::new(held))))
             .await
         {
             Ok(mut response) => {
@@ -322,6 +370,46 @@ impl Edge {
             Err(error) => unavailable(error),
         }
     }
+}
+
+/// The bytes of an upgraded connection, both ways.  Once the service has ended
+/// it, nothing of the client's can reach it, and the place is given back: a
+/// client that ignores the end keeps nobody else out.
+async fn carry(
+    client: impl AsyncRead + AsyncWrite,
+    service: impl AsyncRead + AsyncWrite,
+    held: Held,
+) {
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    {
+        let (mut from_service, mut to_service) = tokio::io::split(service);
+        let up = async {
+            tokio::io::copy(&mut from_client, &mut to_service).await?;
+            to_service.shutdown().await
+        };
+        let down = async {
+            tokio::io::copy(&mut from_service, &mut to_client).await?;
+            to_client.shutdown().await
+        };
+        let (mut up, mut down) = (std::pin::pin!(up), std::pin::pin!(down));
+        let ended = tokio::select! {
+            () = held.has_to_leave() => return,
+            ended = &mut down => ended,
+            ended = &mut up => match ended {
+                Ok(()) => down.await,
+                broken => broken,
+            },
+        };
+        if ended.is_err() {
+            return;
+        }
+    }
+    drop(held);
+    // Unread bytes would reset the connection, and the end of what the client
+    // was sent could be lost on its way.
+    let mut unread = vec![0; 16 * 1024];
+    let rest = async { while matches!(from_client.read(&mut unread).await, Ok(1..)) {} };
+    let _ = tokio::time::timeout(LINGER, rest).await;
 }
 
 /// A body that is cut off when the tenant's streams end.

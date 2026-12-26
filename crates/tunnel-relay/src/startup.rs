@@ -148,8 +148,14 @@ impl ClusterRelay {
         // of the explicit shutdown request.  `RunningRelay::shutdown`
         // requests the actor's shutdown and then cancels the same token on
         // every path; the cancel below only covers the tasks that share it.
-        membership_handle.cancel();
         let running_result = running.shutdown().await;
+        // The membership runtime ends after the relay, not before it
+        // (MPATH-07).  Its end withdraws every peer pin, which closes the
+        // peer connections: a request forwarded here while the owners were
+        // being released then found a closed connection and no departure
+        // marker, and made the relay that sent it refuse all its callers.
+        // Until here a revoked peer is cut off as at any other time.
+        membership_handle.cancel();
         shutdown.cancel();
         let peer_result = peer_task
             .await
@@ -527,10 +533,6 @@ pub async fn start_cluster(
         Duration::from_secs(cluster.peer_idle_timeout_seconds),
         Duration::from_secs(cluster.peer_drain_timeout_seconds),
     )?;
-    peer_limits.congestion = match cluster.peer_congestion {
-        MasqueCongestion::Cubic => PeerCongestion::Cubic,
-        MasqueCongestion::Bbr => PeerCongestion::Bbr,
-    };
     if let Some(links) = cluster.peer_links {
         peer_limits = peer_limits.spreading_over(links);
     }
@@ -539,6 +541,10 @@ pub async fn start_cluster(
         // before the liveness timeout.
         peer_limits = peer_limits.noticing_silence(PeerSilence::default());
     }
+    peer_limits.congestion = match cluster.peer_congestion {
+        MasqueCongestion::Cubic => PeerCongestion::Cubic,
+        MasqueCongestion::Bbr => PeerCongestion::Bbr,
+    };
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.

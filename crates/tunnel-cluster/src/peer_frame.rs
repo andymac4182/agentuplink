@@ -16,8 +16,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The size of the fixed peer-record prefix.
 pub const PREFIX_LEN: usize = 8;
-/// Alias for [`PREFIX_LEN`] used by transport code.
-pub const PEER_RECORD_PREFIX_LEN: usize = PREFIX_LEN;
 
 /// Maximum body size for a complete device-data WebSocket message.
 pub const MAX_DEVICE_DATA_BODY: usize = 65_600;
@@ -73,14 +71,6 @@ pub const MAX_CONTROL_BYTES: usize = 64 * 1024;
 /// decoder never allocates an output vector with an input-derived capacity.
 pub const MAX_RECORDS_PER_PUSH: usize = MAX_RECORDS_PER_STREAM;
 
-/// The largest encoded peer record for each record class.
-pub const MAX_DEVICE_DATA_RECORD: usize = PREFIX_LEN + MAX_DEVICE_DATA_BODY;
-/// The largest encoded control text record.
-pub const MAX_CONTROL_TEXT_RECORD: usize = PREFIX_LEN + MAX_CONTROL_TEXT_BODY;
-/// The largest encoded consumer chunk record.
-pub const MAX_CONSUMER_CHUNK_RECORD: usize = PREFIX_LEN + MAX_CONSUMER_CHUNK_BODY;
-/// The largest encoded close record.
-pub const MAX_CLOSE_RECORD: usize = PREFIX_LEN + MAX_CLOSE_BODY;
 /// The largest (and only) encoded keepalive record: the bare prefix.
 pub const MAX_KEEPALIVE_RECORD: usize = PREFIX_LEN + MAX_KEEPALIVE_BODY;
 
@@ -392,9 +382,6 @@ pub struct ConnectionBudget {
     inner: Arc<ConnectionState>,
 }
 
-/// The shared resource budget for one peer connection.
-pub type ResourceBudget = ConnectionBudget;
-
 impl Default for ConnectionBudget {
     fn default() -> Self {
         Self::new()
@@ -436,11 +423,6 @@ impl ConnectionBudget {
         })
     }
 
-    /// Alias for [`Self::open_stream`].
-    pub fn try_open_stream(&self) -> Result<StreamBudget, ResourceError> {
-        self.open_stream()
-    }
-
     /// Whether anything else holds this budget: a stream, a record that was
     /// kept, or whoever is about to open one.
     #[must_use]
@@ -465,12 +447,6 @@ impl ConnectionBudget {
     pub fn active_streams(&self) -> usize {
         self.inner.active_streams.load(Ordering::Acquire)
     }
-
-    /// Return the remaining connection byte capacity.
-    #[must_use]
-    pub fn remaining_bytes(&self) -> usize {
-        CONNECTION_BYTE_BUDGET.saturating_sub(self.reserved_bytes())
-    }
 }
 
 /// The shared resource budget for one peer request stream.
@@ -478,9 +454,6 @@ impl ConnectionBudget {
 pub struct StreamBudget {
     inner: Arc<StreamState>,
 }
-
-/// Alias used by transport code that names the peer explicitly.
-pub type PeerStreamBudget = StreamBudget;
 
 impl From<&StreamBudget> for StreamBudget {
     fn from(value: &StreamBudget) -> Self {
@@ -697,6 +670,42 @@ impl StreamBudget {
         PeerRecord::from_reserved(kind, owned, reservation)
     }
 
+    /// Encode one record whose body is `parts` in order, straight into the
+    /// buffer a transport sends.
+    ///
+    /// The body is copied once and charged once, as the encoded record, until
+    /// the record and every handle to its bytes are gone.  [`Self::record_from_slice`] and
+    /// [`PeerRecord::encode_charged`] make and charge two copies of it.
+    pub fn encode_parts(
+        &self,
+        kind: PeerRecordKind,
+        parts: &[&[u8]],
+    ) -> Result<EncodedRecord, PeerFrameError> {
+        let body_len = parts
+            .iter()
+            .fold(0_usize, |len, part| len.saturating_add(part.len()));
+        if body_len > kind.max_body() {
+            return Err(PeerFrameError::BodyTooLarge {
+                kind,
+                length: body_len,
+                maximum: kind.max_body(),
+            });
+        }
+        let reservation = self.reserve(kind, body_len)?;
+        let mut encoded = BytesMut::with_capacity(PREFIX_LEN + body_len);
+        put_prefix(&mut encoded, kind, body_len);
+        for part in parts {
+            encoded.extend_from_slice(part);
+        }
+        validate_body(kind, &encoded[PREFIX_LEN..])?;
+        Ok(EncodedRecord {
+            wire: Bytes::from_owner(ChargedWire {
+                bytes: encoded,
+                _reservation: reservation,
+            }),
+        })
+    }
+
     /// Return the current stream-local usage.
     #[must_use]
     pub fn usage(&self) -> ResourceUsage {
@@ -707,12 +716,6 @@ impl StreamBudget {
     #[must_use]
     pub fn reserved_bytes(&self) -> usize {
         self.inner.bytes.load(Ordering::Acquire)
-    }
-
-    /// Return the remaining stream byte capacity.
-    #[must_use]
-    pub fn remaining_bytes(&self) -> usize {
-        STREAM_BYTE_BUDGET.saturating_sub(self.reserved_bytes())
     }
 }
 
@@ -980,6 +983,41 @@ impl Deref for ChargedBytes {
     }
 }
 
+/// One encoded record.  Its charge belongs to the buffer, so it ends when the
+/// last handle does: a transport that keeps a cancelled send's bytes keeps
+/// them charged.
+pub struct EncodedRecord {
+    wire: Bytes,
+}
+
+struct ChargedWire {
+    bytes: BytesMut,
+    _reservation: Reservation,
+}
+
+impl AsRef<[u8]> for ChargedWire {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for EncodedRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EncodedRecord")
+            .field("len", &self.wire.len())
+            .finish()
+    }
+}
+
+impl EncodedRecord {
+    /// A handle to the encoded bytes, which carries their charge.
+    #[must_use]
+    pub fn wire(&self) -> Bytes {
+        self.wire.clone()
+    }
+}
+
 /// An owned record body carrying its complete-record reservation.
 ///
 /// The body and reservation intentionally remain one value.  A transport can
@@ -1153,12 +1191,6 @@ impl PeerRecord {
         PREFIX_LEN + self.body.len()
     }
 
-    /// Whether this record carries a live resource reservation.
-    #[must_use]
-    pub fn is_charged(&self) -> bool {
-        self.reservation.is_some()
-    }
-
     /// Return the live reservation, if any.
     #[must_use]
     pub fn reservation(&self) -> Option<&Reservation> {
@@ -1204,6 +1236,14 @@ impl PeerRecord {
         S: Into<StreamBudget>,
     {
         decode(encoded, budget)
+    }
+
+    /// Take the body and release the record's reservation.
+    ///
+    /// For a receiver that charges the bytes to its own bound from here on.
+    #[must_use]
+    pub fn into_released_body(self) -> Bytes {
+        self.body
     }
 
     /// Move the body and its reservation together.
@@ -1989,6 +2029,51 @@ mod tests {
     }
 
     #[test]
+    fn encoding_parts_makes_the_same_record_with_one_charge() {
+        let stream = ConnectionBudget::new().open_stream().unwrap();
+        let encoded = stream
+            .encode_parts(PeerRecordKind::ConsumerChunk, &[b"a", b"", b"bcd"])
+            .unwrap();
+        assert_eq!(
+            encoded.wire(),
+            encoded_vec_bytes(PeerRecordKind::ConsumerChunk, b"abcd")
+        );
+        assert_eq!(stream.reserved_bytes(), PREFIX_LEN + 4);
+        // A transport can keep a part of a cancelled send past its record.
+        let kept = encoded.wire().slice(..1);
+        drop(encoded);
+        assert_eq!(stream.reserved_bytes(), PREFIX_LEN + 4);
+        drop(kept);
+        assert_eq!(stream.reserved_bytes(), 0);
+
+        let maximum = PeerRecordKind::ConsumerChunk.max_body();
+        let body = vec![7_u8; maximum];
+        assert!(matches!(
+            stream.encode_parts(PeerRecordKind::ConsumerChunk, &[b"x", &body]),
+            Err(PeerFrameError::BodyTooLarge { length, .. }) if length == maximum + 1
+        ));
+        // The parts of a text record are judged as the one text they make.
+        let text = "é".as_bytes();
+        assert!(
+            stream
+                .encode_parts(
+                    PeerRecordKind::CompleteControlText,
+                    &[&text[..1], &text[1..]]
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            stream.encode_parts(PeerRecordKind::CompleteControlText, &[&text[..1]]),
+            Err(PeerFrameError::InvalidUtf8)
+        ));
+        assert_eq!(stream.reserved_bytes(), 0);
+    }
+
+    fn encoded_vec_bytes(kind: PeerRecordKind, body: &[u8]) -> Bytes {
+        Bytes::from(encoded(kind, body))
+    }
+
+    #[test]
     fn keepalive_is_the_bare_prefix_and_round_trips() {
         assert_eq!(PeerRecordKind::Keepalive.code(), 5);
         assert_eq!(
@@ -2284,7 +2369,7 @@ mod tests {
 
     #[test]
     fn many_connections_hold_no_more_than_their_total() {
-        let total = TotalBytes::new(3 * MAX_DEVICE_DATA_RECORD);
+        let total = TotalBytes::new(3 * (PREFIX_LEN + MAX_DEVICE_DATA_BODY));
         let kind = PeerRecordKind::CompleteDeviceData;
         let budgets: Vec<_> = (0..4).map(|_| ConnectionBudget::within(&total)).collect();
         let streams: Vec<_> = budgets.iter().map(|it| it.open_stream().unwrap()).collect();
@@ -2292,7 +2377,7 @@ mod tests {
             .iter()
             .map(|it| it.reserve(kind, MAX_DEVICE_DATA_BODY).unwrap())
             .collect();
-        assert_eq!(total.held(), 3 * MAX_DEVICE_DATA_RECORD);
+        assert_eq!(total.held(), 3 * (PREFIX_LEN + MAX_DEVICE_DATA_BODY));
         assert!(matches!(
             streams[3].reserve(kind, 1),
             Err(ResourceError::Exhausted {

@@ -30,6 +30,7 @@ pub mod peer_readiness;
 pub(crate) mod peer_runtime_probe_tests;
 
 use axum::http::{Request, Response, StatusCode};
+use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::stream::{self, StreamExt};
 use tokio::{
@@ -45,20 +46,22 @@ use tunnel_cluster::{
     },
     membership::VerifiedPeerBinding,
     peer_frame::{
-        ConnectionBudget, PeerFrameError, PeerRecord, PeerRecordDecoder, PeerRecordKind,
-        StreamBudget, TotalBytes,
+        ConnectionBudget, EncodedRecord, PeerFrameError, PeerRecord, PeerRecordDecoder,
+        PeerRecordKind, StreamBudget, TotalBytes,
     },
 };
 use tunnel_transport::{
     PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
-    PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerServerRecv,
-    PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage, TlsIdentity,
+    PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerSendBody,
+    PeerServerRecv, PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage,
+    TlsIdentity,
 };
 use uuid::Uuid;
 
 use self::peer_readiness::{
-    MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT, PeerListenerState, PeerProbeState,
-    PeerReadiness, PeerReadinessError, PeerReadinessRevision, PeerRouteTarget, RouteRefusal,
+    AbsenceChange, DepartureLook, MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT,
+    PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerReadinessRevision,
+    PeerRouteTarget, ProbeFailure, RouteRefusal,
 };
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
@@ -78,10 +81,7 @@ impl PeerBindingProvider for crate::MembershipRuntime {
     ) -> PeerBindingFuture<'a> {
         Box::pin(async move {
             let membership = self
-                .snapshot()
-                .memberships
-                .into_iter()
-                .find(|membership| membership.node_id == node_id)
+                .membership_snapshot_of(node_id)
                 .ok_or_else(|| PeerRuntimeError::Membership("peer is not trusted".to_owned()))?;
             for spki in membership.spki_sha256 {
                 let identity = crate::membership_runtime::PeerIdentity::new(node_id, boot_id, spki);
@@ -1233,17 +1233,6 @@ const LOST_ROUTE_RETRY: Duration = Duration::from_secs(1);
 const LOST_ROUTE_PATIENCE: Duration = Duration::from_millis(1500);
 const LOST_ROUTE_PATIENT_EVERY: u32 = 4;
 
-/// Take a peer's route out of use after `error`, and name the peer once.
-async fn lose_route(
-    readiness: &PeerReadiness,
-    target: &PeerRouteTarget,
-    error: &(dyn Error + Sync),
-) {
-    if readiness.mark_route_unreachable(target).await {
-        log_lost_route(target, error);
-    }
-}
-
 /// Say that a peer whose route was in `state` answers.
 fn log_answer_again(state: Option<PeerProbeState>, target: &PeerRouteTarget) {
     match state {
@@ -1283,7 +1272,108 @@ fn says_nothing_of_peer(error: &PeerTransportError, connected: bool) -> bool {
     }
 }
 
+/// The pauses before each read of a [`look_for_departure`].
+const DEPARTURE_LOOK_PAUSES: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
+
+/// Withdraw a route on which a request just failed, and look at once whether
+/// its relay announced an ordered stop (task row MPATH-07).  The log names the
+/// peer once (M7-C241).
+///
+/// The withdrawal comes first and does not wait.  Every relay that sent a
+/// stopping one a last request lost its own readiness here, and refused all
+/// its callers until its next refresh pass, up to five seconds later plus
+/// that pass's probe.
+async fn withdraw_failed_route(
+    readiness: &Arc<PeerReadiness>,
+    liveness: Option<&Arc<RelayLiveness>>,
+    target: &PeerRouteTarget,
+    error: &PeerRuntimeError,
+) {
+    // A peer that says goodbye and has announced its stop is gone as well.
+    let may_have_stopped = probe_failure_may_be_absence(error)
+        || matches!(
+            error,
+            PeerRuntimeError::Transport(PeerTransportError::GoAway)
+        );
+    let was_reachable = match liveness.filter(|_| may_have_stopped) {
+        Some(liveness) => {
+            let (table, liveness) = (Arc::clone(readiness), Arc::clone(liveness));
+            let look = |look| look_for_departure(table, liveness, look);
+            readiness.withdraw_and_look(target, look).await
+        }
+        None => readiness.mark_route_unreachable(target).await,
+    };
+    if was_reachable {
+        log_lost_route(target, error);
+    }
+}
+
+/// Read a withdrawn peer's presence until its departure marker excuses the
+/// route, under the rules of a pass: no beacon, and a marker that names the
+/// boot whose beacon was last read beside an answered probe.  Anything else
+/// leaves the route as withdrawn as it is.
+///
+/// A relay of a release before MPATH-07 closes its connections shortly before
+/// it writes its marker, so one read can come too early.  A look at a killed
+/// relay takes 1.55 s of pauses and six reads, each of at most
+/// `RELAY_BEACON_OPERATION_DEADLINE`.  While requests go on failing there,
+/// another begins 200 ms after it.  Each peer has one look at a time, and news
+/// of the peer makes room for a new one at once.
+async fn look_for_departure(
+    readiness: Arc<PeerReadiness>,
+    liveness: Arc<RelayLiveness>,
+    mut look: DepartureLook,
+) {
+    for pause in DEPARTURE_LOOK_PAUSES {
+        tokio::time::sleep(pause).await;
+        if !readiness.renew_departure_look(&mut look) {
+            break;
+        }
+        let presence = liveness.observe_peer_presence(look.node_id()).await;
+        // Present only without a beacon beside the marker.
+        let Some(boot) = presence.departed_boot else {
+            continue;
+        };
+        if matches!(
+            readiness.record_departure_of_withdrawn(&look, &boot).await,
+            Ok(true)
+        ) {
+            liveness.note_peer_departure_excuse();
+            tracing::warn!(
+                node_id = %look.node_id(),
+                excused_by = "departure",
+                "a request found a peer that announced its stop; its route is excused from readiness and is not routable"
+            );
+            return;
+        }
+    }
+    // Requests that fail right after this one do not each start another.
+    tokio::time::sleep(DEPARTURE_LOOK_PAUSES[3]).await;
+}
+
+/// An owner read by the caller, and when that read was started.
+pub(crate) type OwnerReadAt = (
+    tunnel_catalog::OwnerRead,
+    crate::routing::AuthorityReadStart,
+);
+
 impl PeerRuntime {
+    async fn withdraw_route(
+        &self,
+        readiness: &Arc<PeerReadiness>,
+        target: &PeerRouteTarget,
+        error: &PeerRuntimeError,
+    ) {
+        withdraw_failed_route(readiness, self.liveness.as_ref(), target, error).await;
+    }
+
     /// Construct a peer runtime around an already configured HTTP/3 client.
     ///
     /// The client must use the relay peer mTLS configuration.  Membership is
@@ -1743,9 +1833,10 @@ impl PeerRuntime {
                     let state = readiness
                         .route_readiness(target.node_id())
                         .map(|route| route.state);
-                    let was_absent = state == Some(PeerProbeState::Absent);
+                    // One that announced its stop is named below.
                     if state == Some(PeerProbeState::Reachable)
                         && probe_state == PeerProbeState::Unreachable
+                        && beacon != Some(PeerBeaconObservation::Departed)
                     {
                         log_lost_route(&target, &error);
                     }
@@ -1755,62 +1846,50 @@ impl PeerRuntime {
                     // a stale Capacity error here turns an overlapping
                     // refresh into a false Ok(()) and hides the real probe
                     // failure from readiness reconciliation.
-                    let _published = if beacon == Some(PeerBeaconObservation::Departed) {
+                    let failure = match beacon {
                         // No answer, no beacon, and the peer's own
                         // graceful-departure marker in the same read: the
                         // route is excused on this pass (E1-33).
-                        let marker_boot = presence
-                            .as_ref()
-                            .and_then(|presence| presence.departed_boot.as_deref())
-                            .unwrap_or_default();
-                        readiness
-                            .record_departure_at(revision, &target, marker_boot)
-                            .await
-                            .map_err(peer_readiness_error)?
-                    } else if beacon == Some(PeerBeaconObservation::Absent) {
+                        Some(PeerBeaconObservation::Departed) => ProbeFailure::Departed(
+                            presence
+                                .as_ref()
+                                .and_then(|presence| presence.departed_boot.as_deref())
+                                .unwrap_or_default(),
+                        ),
                         // The probe got no answer and the authority, read
                         // successfully just now, holds no beacon for the
                         // peer.  The table counts the confirmations; the
                         // route is excused only after consecutive passes.
-                        readiness
-                            .record_absence_at(revision, &target)
-                            .await
-                            .map_err(peer_readiness_error)?
-                    } else {
+                        Some(PeerBeaconObservation::Absent) => ProbeFailure::Absent,
                         // Capacity, an answer from the peer, a live beacon
                         // (the peer is running, so the fault is here or on
                         // the path) and a failed beacon read all fail closed.
-                        readiness
-                            .record_probe_at(revision, &target, probe_state)
-                            .await
-                            .map_err(peer_readiness_error)?
+                        _ => ProbeFailure::Other(probe_state),
                     };
-                    let is_absent = readiness
-                        .route_readiness(target.node_id())
-                        .is_some_and(|route| route.state == PeerProbeState::Absent);
-                    let by_departure = readiness.route_excused_by_departure(&target);
-                    if is_absent
-                        && !was_absent
-                        && by_departure
-                        && let Some(liveness) = &self.liveness
-                    {
-                        liveness.note_peer_departure_excuse();
-                    }
-                    if is_absent && !was_absent {
-                        tracing::warn!(
-                            node_id = %target.node_id(),
-                            excused_by = if by_departure {
-                                "departure"
-                            } else {
-                                "confirmations"
-                            },
-                            "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
-                        );
-                    } else if was_absent && !is_absent {
-                        tracing::warn!(
+                    let absence = readiness
+                        .record_probe_failure(revision, &target, failure)
+                        .await
+                        .map_err(peer_readiness_error)?;
+                    match absence {
+                        Some(AbsenceChange::Began { by_departure }) => {
+                            if by_departure && let Some(liveness) = &self.liveness {
+                                liveness.note_peer_departure_excuse();
+                            }
+                            tracing::warn!(
+                                node_id = %target.node_id(),
+                                excused_by = if by_departure {
+                                    "departure"
+                                } else {
+                                    "confirmations"
+                                },
+                                "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
+                            );
+                        }
+                        Some(AbsenceChange::Ended) => tracing::warn!(
                             node_id = %target.node_id(),
                             "required peer is unreachable but no longer confirmed absent; its route is required again"
-                        );
+                        ),
+                        None => {}
                     }
                     first_error.get_or_insert(error);
                 }
@@ -2139,34 +2218,49 @@ impl PeerRuntime {
     /// that the device is here for seconds after it went to another relay, so
     /// `held` is asked first.  What it finds out is remembered for the
     /// requests that wait for the device ([`Self::whereabouts`]).
+    ///
+    /// `known` is an owner that the caller has just read together with its
+    /// grant.  It takes the place of the first resolution and counts as what
+    /// it is, a read.
     pub(crate) async fn locate<F>(
         &self,
         scope: OwnerScope,
+        known: Option<OwnerReadAt>,
         held: impl Fn(tunnel_catalog::OwnerToken) -> F,
     ) -> Result<OwnerRoute, PeerRuntimeError>
     where
         F: Future<Output = Custody>,
     {
-        let mut asked = std::time::Instant::now();
-        let mut route = self.resolve(scope, Utc::now()).await;
-        for read in [false, true] {
+        let first_is_read = known.is_some();
+        let (mut asked, mut route) = match known {
+            Some((owner, since)) => (since.asked(), self.resolve_read(scope, owner, since).await),
+            None => (
+                std::time::Instant::now(),
+                self.resolve(scope, Utc::now()).await,
+            ),
+        };
+        for read in [first_is_read, true] {
             match &route {
-                Ok(OwnerRoute::Local { owner }) => match held(owner.token.clone()).await {
-                    Custody::Held => {}
-                    Custody::Coming => {
-                        let retry_after_ms = OWNER_NOT_READY_RETRY_AFTER_MS;
-                        return Err(PeerRuntimeError::OwnerNotReady { retry_after_ms });
-                    }
-                    Custody::Gone => {
-                        self.router.leave(&owner.token).await;
-                        if read {
-                            return Err(OwnerRoutingError::NoLiveOwner(scope).into());
+                Ok(OwnerRoute::Local { owner }) => {
+                    match held(owner.token.clone()).await {
+                        Custody::Held => break,
+                        Custody::Coming => {
+                            if self.router.comes_as(&owner.token, read).await {
+                                let retry_after_ms = OWNER_NOT_READY_RETRY_AFTER_MS;
+                                return Err(PeerRuntimeError::OwnerNotReady { retry_after_ms });
+                            }
                         }
-                        asked = std::time::Instant::now();
-                        route = self.resolve_fresh(scope, Utc::now()).await;
-                        continue;
+                        Custody::Gone => {
+                            self.router.leave(&owner.token).await;
+                            if read {
+                                return Err(OwnerRoutingError::NoLiveOwner(scope).into());
+                            }
+                        }
                     }
-                },
+                    asked = std::time::Instant::now();
+                    route = self.resolve_fresh(scope, Utc::now()).await;
+                    continue;
+                }
                 Err(PeerRuntimeError::Routing(OwnerRoutingError::NoLiveOwner(_))) => {
                     self.router.unowned(scope, asked).await;
                 }
@@ -2182,6 +2276,17 @@ impl PeerRuntime {
         self.router.leave(owner).await;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn invalidate_routes_for_test(&self, scope: OwnerScope) {
+        self.router.invalidate(scope).await;
+    }
+
+    /// See [`OwnerRouter::stall`].
+    #[cfg(test)]
+    pub(crate) async fn stall_routes(&self, full: bool) -> oneshot::Sender<()> {
+        self.router.stall(full).await
+    }
+
     /// See [`OwnerRouter::whereabouts`].
     pub(crate) async fn whereabouts(&self, scope: OwnerScope) -> crate::routing::Whereabouts {
         self.router.whereabouts(scope).await
@@ -2191,6 +2296,23 @@ impl PeerRuntime {
     /// relay to another.  They hold no relay-wide permit meanwhile.
     pub(crate) fn waiting_place(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.waiting_places).try_acquire_owned().ok()
+    }
+
+    /// Route to the owner that the caller's own authority read returned,
+    /// `since` the wall time it was started at.  The same checks and epoch
+    /// fence apply as to a read made here.
+    async fn resolve_read(
+        &self,
+        scope: OwnerScope,
+        owner: tunnel_catalog::OwnerRead,
+        since: crate::routing::AuthorityReadStart,
+    ) -> Result<OwnerRoute, PeerRuntimeError> {
+        let observed_at = since.now();
+        let route = self
+            .router
+            .route_read(scope, owner.0, observed_at, None)
+            .await?;
+        self.bind_observed_route(scope, route, observed_at).await
     }
 
     /// Recheck the directory before a device attachment or a new filesystem
@@ -2390,7 +2512,10 @@ impl PeerRuntime {
                     && !(self.tells_full(readiness) && says_nothing_of_peer(&error, false))
                     && !self.client.first_link_answers(&link).await
                 {
-                    lose_route(readiness, &readiness_target, &error).await;
+                    let error = error.into();
+                    self.withdraw_route(readiness, &readiness_target, &error)
+                        .await;
+                    return Err(error);
                 }
                 return Err(error.into());
             }
@@ -2407,7 +2532,8 @@ impl PeerRuntime {
             let _ = connection.shutdown().await;
             let error = PeerRuntimeError::PeerIdentityMismatch;
             if let Some(readiness) = &self.readiness {
-                lose_route(readiness, &readiness_target, &error).await;
+                self.withdraw_route(readiness, &readiness_target, &error)
+                    .await;
             }
             return Err(error);
         }
@@ -2438,7 +2564,8 @@ impl PeerRuntime {
             let _ = connection.shutdown().await;
             let error = PeerRuntimeError::PeerIdentityMismatch;
             if let Some(readiness) = &self.readiness {
-                lose_route(readiness, &readiness_target, &error).await;
+                self.withdraw_route(readiness, &readiness_target, &error)
+                    .await;
             }
             return Err(error);
         }
@@ -2504,7 +2631,8 @@ impl PeerRuntime {
                     && !(full && self.tells_full(readiness))
                     && !self.client.first_link_answers(&link).await
                 {
-                    lose_route(readiness, &readiness_target, &error).await;
+                    self.withdraw_route(readiness, &readiness_target, &error)
+                        .await;
                 }
                 return Err(error);
             }
@@ -2529,6 +2657,7 @@ impl PeerRuntime {
                 .as_ref()
                 .map(|readiness| (Arc::clone(readiness), readiness_target.clone())),
             link: (self.client.clone(), link),
+            liveness: self.liveness.clone(),
             owner_route: (Arc::clone(&self.router), owner.token.clone()),
         }));
         let exchange =
@@ -2550,21 +2679,6 @@ impl PeerRuntime {
     #[cfg(test)]
     pub(crate) fn owner_router(&self) -> &Arc<OwnerRouter<dyn Catalog>> {
         &self.router
-    }
-
-    /// Forward one bounded consumer request and collect its bounded response.
-    ///
-    /// The owner independently validates the bearer in the envelope before
-    /// dispatch.  This helper is intentionally limited to one request body;
-    /// long-lived consumer WebSockets use [`PeerExchange`] directly so both
-    /// directions remain concurrent.
-    pub async fn forward_unary(
-        &self,
-        route: &OwnerRoute,
-        envelope: RequestEnvelope,
-        body: &[u8],
-    ) -> Result<Vec<u8>, PeerRuntimeError> {
-        self.forward_unary_inner(route, envelope, body, None).await
     }
 
     /// Forward one bounded consumer request while recording the head and
@@ -2595,19 +2709,25 @@ impl PeerRuntime {
         if let Some(diagnostic) = diagnostic {
             diagnostic.mark(PeerOpenDiagnosticStage::Head);
         }
-        // The owner sends response headers before it consumes the request
-        // body.  Accept them first so a committed-but-not-ready owner can
-        // return its bounded retry classification without receiving any
-        // application bytes.
+        // The body follows the envelope at once instead of waiting a round
+        // trip for the owner's head.  An owner decides admission from the
+        // envelope alone and reads no body before it has admitted the
+        // request, so a refusal is still the typed, not-dispatched answer it
+        // was.  It also ends the body's stream, so the head is read whatever
+        // became of the body, and says more than that failure does.
+        let sent = async {
+            for chunk in framed_body.chunks(tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY) {
+                send.send_message(PeerRecordKind::ConsumerChunk, chunk)
+                    .await?;
+            }
+            send.finish().await
+        }
+        .await;
         recv.accept_response().await?;
         if let Some(diagnostic) = diagnostic {
             diagnostic.mark(PeerOpenDiagnosticStage::Body);
         }
-        for chunk in framed_body.chunks(tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY) {
-            send.send_message(PeerRecordKind::ConsumerChunk, chunk)
-                .await?;
-        }
-        send.finish().await?;
+        sent?;
         let mut response = ConsumerUnaryResponse::default();
         while let Some(record) = recv.recv_message().await? {
             if record.kind() != PeerRecordKind::ConsumerChunk {
@@ -2743,6 +2863,7 @@ struct RouteUnreachableHook {
     readiness: Option<(Arc<PeerReadiness>, PeerRouteTarget)>,
     /// The peer, and who knows whether its first link answers.
     link: (PeerClient, PeerDestination),
+    liveness: Option<Arc<RelayLiveness>>,
     /// The owner route cache this exchange was resolved through and the
     /// owner it named (task row M7-C110).
     owner_route: (Arc<OwnerRouter<dyn Catalog>>, tunnel_catalog::OwnerToken),
@@ -2759,13 +2880,13 @@ impl RouteUnreachableHook {
             )
             && !self.link.0.first_link_answers(&self.link.1).await
         {
-            lose_route(readiness, target, error).await;
+            withdraw_failed_route(readiness, self.liveness.as_ref(), target, error).await;
         }
     }
 
-    async fn invalidate_owner_route(&self) {
+    fn invalidate_owner_route(&self) {
         let (router, owner) = &self.owner_route;
-        router.leave(owner).await;
+        router.offer_leave(owner);
     }
 }
 
@@ -2809,9 +2930,9 @@ impl PeerExchange {
                 },
             ));
         }
-        let record = budget.record_from_slice(PeerRecordKind::CompleteControlText, &bytes)?;
+        let record = budget.encode_parts(PeerRecordKind::CompleteControlText, &[&bytes])?;
         if let Err(error) =
-            send_record(&mut send, &budget, record, admission_context.as_ref()).await
+            send_record(&mut send, &budget, &record, admission_context.as_ref()).await
         {
             observe_route_error(route_hook.as_ref(), &error).await;
             return Err(error);
@@ -2881,11 +3002,20 @@ impl PeerExchangeSend {
         kind: PeerRecordKind,
         body: &[u8],
     ) -> Result<(), PeerRuntimeError> {
-        let record = self.budget.record_from_slice(kind, body)?;
+        self.send_parts(kind, &[body]).await
+    }
+
+    /// [`Self::send_message`] for a body the caller holds in pieces.
+    pub(crate) async fn send_parts(
+        &mut self,
+        kind: PeerRecordKind,
+        parts: &[&[u8]],
+    ) -> Result<(), PeerRuntimeError> {
+        let record = self.budget.encode_parts(kind, parts)?;
         let result = send_record(
             &mut self.send,
             &self.budget,
-            record,
+            &record,
             self.admission_context.as_ref(),
         )
         .await;
@@ -2987,7 +3117,7 @@ impl PeerExchangeRecv {
                 // The route this ingress cached named an owner the peer no
                 // longer is; drop it so the consumer's retry reads afresh.
                 if let Some(hook) = self.route_hook.as_ref() {
-                    hook.invalidate_owner_route().await;
+                    hook.invalidate_owner_route();
                 }
                 return Err(PeerRuntimeError::OwnerChanged { retry_after_ms });
             }
@@ -3340,11 +3470,20 @@ impl InboundPeerSend {
         kind: PeerRecordKind,
         body: &[u8],
     ) -> Result<(), PeerRuntimeError> {
-        let record = self.budget.record_from_slice(kind, body)?;
+        self.send_parts(kind, &[body]).await
+    }
+
+    /// [`Self::send_message`] for a body the caller holds in pieces.
+    pub(crate) async fn send_parts(
+        &mut self,
+        kind: PeerRecordKind,
+        parts: &[&[u8]],
+    ) -> Result<(), PeerRuntimeError> {
+        let record = self.budget.encode_parts(kind, parts)?;
         send_server_record(
             &mut self.send,
             &self.budget,
-            record,
+            &record,
             self.admission_context.as_ref(),
         )
         .await
@@ -3508,32 +3647,26 @@ fn send_failure_cancels_stream(result: &Result<(), PeerRuntimeError>) -> bool {
 async fn send_record(
     send: &mut PeerClientSend,
     budget: &StreamBudget,
-    record: PeerRecord,
+    record: &EncodedRecord,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
     let deadline = record_send_deadline(budget, admission_cancellation);
-    let encoded = record
-        .encode_charged(budget)
-        .map_err(|error| PeerRuntimeError::Frame(PeerFrameError::from(error)))?;
-    send_client_chunks(send, encoded.as_ref(), deadline, admission_cancellation).await
+    send_client_chunks(send, record.wire(), deadline, admission_cancellation).await
 }
 
 async fn send_server_record(
     send: &mut PeerServerSend,
     budget: &StreamBudget,
-    record: PeerRecord,
+    record: &EncodedRecord,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
     let deadline = record_send_deadline(budget, admission_cancellation);
-    let encoded = record
-        .encode_charged(budget)
-        .map_err(|error| PeerRuntimeError::Frame(PeerFrameError::from(error)))?;
-    send_server_chunks(send, encoded.as_ref(), deadline, admission_cancellation).await
+    send_server_chunks(send, record.wire(), deadline, admission_cancellation).await
 }
 
 async fn send_client_chunks(
     send: &mut PeerClientSend,
-    bytes: &[u8],
+    bytes: Bytes,
     deadline: TokioInstant,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
@@ -3547,14 +3680,14 @@ async fn send_client_chunks(
             _ = admission_cancellation.cancelled() => {
                 Err(admission_cancellation_error(Some(admission_cancellation)))
             },
-            result = send.send_chunked_until(bytes, deadline) => {
+            result = send.send_body_until(PeerSendBody::Owned(bytes), deadline) => {
                 attribute_admission_failure(result.map_err(Into::into), admission_cancellation)
             }
         }
     } else {
         // The absolute deadline is the only bound on this branch, so it must
         // not be omitted: there is no admission token to cancel the write.
-        send.send_chunked_until(bytes, deadline)
+        send.send_body_until(PeerSendBody::Owned(bytes), deadline)
             .await
             .map_err(Into::into)
     };
@@ -3566,7 +3699,7 @@ async fn send_client_chunks(
 
 async fn send_server_chunks(
     send: &mut PeerServerSend,
-    bytes: &[u8],
+    bytes: Bytes,
     deadline: TokioInstant,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
@@ -3580,14 +3713,14 @@ async fn send_server_chunks(
             _ = admission_cancellation.cancelled() => {
                 Err(admission_cancellation_error(Some(admission_cancellation)))
             },
-            result = send.send_chunked_until(bytes, deadline) => {
+            result = send.send_body_until(PeerSendBody::Owned(bytes), deadline) => {
                 attribute_admission_failure(result.map_err(Into::into), admission_cancellation)
             }
         }
     } else {
         // See `send_client_chunks`: the absolute deadline is the only bound
         // when no admission context exists for this stream.
-        send.send_chunked_until(bytes, deadline)
+        send.send_body_until(PeerSendBody::Owned(bytes), deadline)
             .await
             .map_err(Into::into)
     };

@@ -59,8 +59,8 @@ pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
 /// profile remains capped at 64 even when a relay process is configured to
 /// serve this profile.
 pub const HTTP_OPEN_SMALL_256_STREAMS: usize = 256;
-/// The fewest relay-wide permits for this profile. Two busy exits may each
-/// consume the full owner-local profile at once.
+/// The fewest relay-wide permits for this profile. One busy exit may consume the
+/// full owner-local profile, and two at once about 15/16 of it each.
 pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// One owner may consume one exit's full stream allowance; the process bound
 /// above still leaves the other busy exit room.
@@ -76,19 +76,6 @@ pub enum HttpOpenProfile {
     Standard,
     #[serde(rename = "small-256")]
     Small256,
-}
-
-/// How a relay learns that a connected device was revoked, between the lease
-/// renewals that check each device every ten seconds either way.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum IdentityChecks {
-    /// Ask about a quarter of the connected devices every half second.
-    #[default]
-    Sweep,
-    /// Read the log of revoked devices every half second, and ask about those.
-    /// For many devices on one Redis.
-    OnChange,
 }
 
 /// Runtime limits enforced before a request or WebSocket message allocates
@@ -129,7 +116,6 @@ pub struct RelayLimits {
     pub new_call_reserve: Option<usize>,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
-    pub identity_checks: IdentityChecks,
     pub max_queue_messages: usize,
     pub max_queue_bytes: usize,
     /// Per-stream ceiling, negotiated independently with each exit.
@@ -171,7 +157,6 @@ impl Default for RelayLimits {
             new_call_reserve: None,
             max_devices: 1_024,
             max_devices_per_user: 16,
-            identity_checks: IdentityChecks::default(),
             max_queue_messages: 128,
             max_queue_bytes: 4 * 1024 * 1024,
             http_window_kib: HttpWindow::default(),
@@ -314,8 +299,10 @@ impl RelayLimits {
         if self.max_devices == 0 || self.max_devices > 1_000_000 {
             return Err(ConfigError::Invalid("max_devices must be 1..=1000000"));
         }
-        if self.max_devices_per_user == 0 || self.max_devices_per_user > 64 {
-            return Err(ConfigError::Invalid("max_devices_per_user must be 1..=64"));
+        if self.max_devices_per_user == 0 || self.max_devices_per_user > 1_000_000 {
+            return Err(ConfigError::Invalid(
+                "max_devices_per_user must be 1..=1000000",
+            ));
         }
         if self.max_queue_messages == 0 || self.max_queue_messages > 1_024 {
             return Err(ConfigError::Invalid("max_queue_messages must be 1..=1024"));
@@ -1154,10 +1141,6 @@ pub struct ServeConfig {
     pub max_devices: usize,
     #[serde(default = "default_max_devices_per_user")]
     pub max_devices_per_user: usize,
-    /// How a relay learns, between two lease renewals, that a connected
-    /// device was revoked.
-    #[serde(default)]
-    pub identity_checks: IdentityChecks,
     /// Maximum live streams for the ordinary profile, or exactly 256 for the
     /// explicit `small-256` owner-local HTTP profile.
     #[serde(default = "default_max_streams_per_device")]
@@ -1706,7 +1689,6 @@ impl ServeConfig {
     pub(crate) fn apply_limits(&self, limits: &mut RelayLimits) {
         limits.max_devices = self.max_devices;
         limits.max_devices_per_user = self.max_devices_per_user;
-        limits.identity_checks = self.identity_checks;
         // Older embedders set these caps directly in RelayOptions. A
         // defaulted TOML field must not silently raise a tighter process
         // limit. Only an unmodified option takes the full configured cap.

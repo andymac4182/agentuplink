@@ -32,6 +32,7 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
+use tunnel_connector::{TICKET_HEADER, Ticket};
 use tunnel_identity::OnKeyProven;
 use zeroize::Zeroizing;
 
@@ -43,6 +44,7 @@ use crate::{
     edge::unavailable,
     health, held,
     keys::State,
+    machines::Machines,
     registry::{Found, Registry},
     share::{DeviceSocket, Held, PROOF_TIME, Shares},
     store::{Store, StoreError},
@@ -114,6 +116,8 @@ pub struct Shared {
     pub state: State,
     pub shares: Shares,
     pub relay: Arc<Relay>,
+    /// The machine manager, if there is one.
+    pub machines: Option<Machines>,
 }
 
 /// The public listener while it runs.
@@ -155,6 +159,12 @@ impl Service {
             None => None,
         };
         let edge_key = state.edge_key().map_err(|error| failed("keys", error))?;
+        let machines = config
+            .machines
+            .as_ref()
+            .map(Machines::load)
+            .transpose()
+            .map_err(|error| failed("public.machines.secret_file", error))?;
         let RelayAccess {
             catalog,
             consumer,
@@ -180,6 +190,7 @@ impl Service {
                 cluster: cluster.clone(),
             }),
             shares: Shares::new(max_devices, max_streams),
+            machines,
             config,
             state,
         });
@@ -937,10 +948,16 @@ impl Front {
             request = Request::from_parts(parts, body);
         }
         let device = address.device_id;
+        // Between the app and this relay, and nobody else's to see.
+        let ticket = request.headers_mut().remove(TICKET_HEADER);
+        let known = match ticket.and_then(|ticket| Ticket::read(ticket.as_bytes())) {
+            Some(ticket) if tenant.store.made_by(device, &ticket).await => Some(ticket),
+            _ => None,
+        };
         let held = self
             .service
             .shares
-            .stream_soon(client.0, tenant.id, &address.account, device)
+            .stream_soon(client.0, tenant.id, &address.account, device, known)
             .await;
         let Some(held) = held else {
             return unavailable(TunnelError::Busy);

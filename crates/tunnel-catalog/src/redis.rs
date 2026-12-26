@@ -8,7 +8,7 @@ use crate::{
     AttachmentTicket, AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest,
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, ConsumedAttachmentTicket,
     CredentialRecord, DeviceChallengeSnapshot, DeviceIdentity, DeviceKeyReplacement,
-    DeviceListFilter, DeviceSummary, FixtureDevice, GrantSnapshot, GrantSpec, IdentityChanges,
+    DeviceListFilter, DeviceSummary, FixtureDevice, GrantSnapshot, GrantSpec,
     MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord, OwnerClaim, OwnerClaimRequest, OwnerToken,
     PrincipalIdentity, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantRecord,
     UserRecord,
@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 mod addresses;
 mod batch;
+mod device_changes;
 #[cfg(feature = "fleet-fixture")]
 mod fleet_fixture;
 mod group_rebuild;
@@ -98,13 +99,6 @@ fn bound_run_id() -> &'static str {
 /// The first character of [`bound_run_id`].
 const BOUND_RUN_MARKER: char = '\u{1}';
 
-/// How long the log of changed identities keeps an entry, and how long a
-/// relay may go without reading it before it has to check every device.
-const IDENTITY_CHANGES_KEPT: Duration = Duration::from_secs(60);
-/// More changes than this are answered with "any device".  The log itself
-/// keeps four times as many, for relays that read at different times.
-const MAX_IDENTITY_CHANGES: usize = 256;
-
 /// The Redis script identifier and its only valid fallback source. Neither
 /// caches a query result. The redis-rs invocation helper would need SCRIPT
 /// LOAD permission on a cache miss, so the lane issues the commands itself.
@@ -124,8 +118,6 @@ impl CachedReadOnlyScript {
 
 static RESOLVE_DEVICE_SCRIPT: LazyLock<CachedReadOnlyScript> =
     LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_RESOLVE_DEVICE));
-static IDENTITY_CHANGES_SCRIPT: LazyLock<CachedReadOnlyScript> =
-    LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_IDENTITY_CHANGES));
 static RESOLVE_CONSUMER_SCRIPT: LazyLock<CachedReadOnlyScript> =
     LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_RESOLVE_CONSUMER));
 static AUTHORIZE_SCRIPT: LazyLock<CachedReadOnlyScript> =
@@ -495,39 +487,6 @@ impl RedisMembershipPublisher {
         Ok(Self {
             catalog: RedisCatalog::connect_with_tls(redis_url, namespace, tls).await?,
         })
-    }
-
-    pub async fn publish_signed_membership(
-        &self,
-        record: &SignedMembershipRecord,
-    ) -> Result<(), CatalogError> {
-        cluster::validate_membership_bytes(&record.bytes)?;
-        if record.version == 0 {
-            return Err(CatalogError::InvalidInput("signed membership version"));
-        }
-        // SignedMembershipRecord is intentionally opaque at the catalog
-        // boundary.  We inspect only the bounded node_id field to select a
-        // directory slot; the cluster verifier still authenticates every
-        // signed field before admission.  Keep the legacy path for old
-        // publisher fixtures that contain arbitrary opaque bytes.
-        if let Ok(node_id) = membership_node_id(&record.bytes) {
-            return self
-                .publish_signed_membership_for_node(&node_id, record)
-                .await;
-        }
-        let version = record.version.to_string();
-        let reply: Vec<String> = self
-            .catalog
-            .eval_membership_publish(&version, &record.bytes)
-            .await?;
-        match reply.first().map(String::as_str) {
-            Some("ok") => Ok(()),
-            Some("stale") => Err(CatalogError::Conflict("signed membership version")),
-            Some("conflict") => Err(CatalogError::Conflict("signed membership contents")),
-            _ => Err(CatalogError::Serialization(
-                "invalid Redis membership publish reply".into(),
-            )),
-        }
     }
 
     /// Publish one independently signed relay record into the bounded
@@ -1576,7 +1535,7 @@ impl RedisCatalog {
         let reply: Vec<String> = self
             .eval_durable_write(
                 &format!(
-                    "{LUA_DECIMAL_HELPERS}{LUA_IDENTITY_CHANGED}{LUA_DAY2_PRECONDITIONS}{SCRIPT_REPLACE_DEVICE_KEY_BODY}"
+                    "{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_REPLACE_DEVICE_KEY_BODY}"
                 ),
                 &[
                     self.fixture_seed_guard_key(),
@@ -1588,7 +1547,6 @@ impl RedisCatalog {
                     self.credential_key(tenant, device, credential.credential_id),
                     self.fingerprint_index(&credential.spki_fingerprint),
                     self.credentials_index(tenant, device),
-                    self.identity_changes_key(incarnation),
                 ],
                 &[
                     incarnation.to_owned(),
@@ -2011,30 +1969,14 @@ impl RedisCatalog {
         self.connection.query_eval(script, keys, args, true).await
     }
 
-    async fn eval_membership_publish(
-        &self,
-        version: &str,
-        bytes: &[u8],
-    ) -> Result<Vec<String>, CatalogError> {
-        // Not by hash, here and below: the publisher's Redis user, as the
-        // guide sets it up, may run EVAL and not EVALSHA.
-        let mut command = redis::cmd("EVAL");
-        command
-            .arg(format!("{LUA_DECIMAL_HELPERS}{SCRIPT_PUBLISH_MEMBERSHIP}"))
-            .arg(1_i64)
-            .arg(self.signed_membership_key())
-            .arg(version)
-            .arg(bytes)
-            .arg(cluster::MEMBERSHIP_TTL_SECONDS.to_string());
-        self.connection.query_write(&command).await
-    }
-
     async fn eval_membership_publish_directory(
         &self,
         node_id: &str,
         version: &str,
         envelope: &[u8],
     ) -> Result<Vec<String>, CatalogError> {
+        // Not by hash: the publisher's Redis user, as the guide sets it up, may
+        // run EVAL and not EVALSHA.
         let mut command = redis::cmd("EVAL");
         command
             .arg(format!(
@@ -2103,34 +2045,6 @@ impl RedisCatalog {
             });
         }
         Ok(records)
-    }
-
-    async fn read_legacy_signed_membership(
-        &self,
-    ) -> Result<Option<SignedMembershipRecord>, CatalogError> {
-        let key = self.signed_membership_key();
-        let mut pipeline = redis::pipe();
-        pipeline.atomic();
-        pipeline.cmd("HGET").arg(&key).arg("version");
-        pipeline.cmd("HGET").arg(&key).arg("bytes");
-        let reply: (Option<String>, Option<Vec<u8>>) =
-            self.connection.query_pipeline(&pipeline).await?;
-        match reply {
-            (None, None) => Ok(None),
-            (Some(version), Some(bytes)) => {
-                cluster::validate_membership_bytes(&bytes)?;
-                let version = parse_u64_decimal(&version)?;
-                if version == 0 {
-                    return Err(CatalogError::Serialization(
-                        "invalid Redis membership version".into(),
-                    ));
-                }
-                Ok(Some(SignedMembershipRecord { version, bytes }))
-            }
-            _ => Err(CatalogError::Serialization(
-                "partial Redis membership record".into(),
-            )),
-        }
     }
 
     /// Every write of an already-validated seed, encoded for
@@ -2313,13 +2227,11 @@ impl RedisCatalog {
     /// Ephemeral owner leases are incarnation-scoped and carry a Redis TTL.
     /// The key is deliberately separate from the durable device hash.
     fn owner_key(&self, incarnation: &str, tenant: Uuid, device: Uuid) -> String {
-        format!(
-            "{}coord:owner:{}:{}:{}",
-            self.prefix,
-            key_component(incarnation),
-            tenant,
-            device
-        )
+        format!("{}{tenant}:{device}", self.owner_key_prefix(incarnation))
+    }
+
+    fn owner_key_prefix(&self, incarnation: &str) -> String {
+        format!("{}coord:owner:{}:", self.prefix, key_component(incarnation))
     }
 
     /// A relay process's liveness beacon (task row E1-14): ephemeral,
@@ -2471,17 +2383,8 @@ impl RedisCatalog {
         format!("{}meta:fixture_seeded", self.prefix)
     }
 
-    fn signed_membership_key(&self) -> String {
-        format!("{}membership:operator:current", self.prefix)
-    }
-
     fn signed_membership_directory_key(&self) -> String {
         format!("{}membership:operator:directory", self.prefix)
-    }
-
-    /// The log of devices whose identity stopped counting in the last minute.
-    fn identity_changes_key(&self, incarnation: &str) -> String {
-        format!("{}coord:changes:{incarnation}", self.prefix)
     }
 
     fn fingerprint_index(&self, fingerprint: &str) -> String {
@@ -2880,26 +2783,6 @@ fn parse_consumer_reply(reply: &[String]) -> Result<Option<AuthenticatedConsumer
     }
 }
 
-fn parse_identity_changes(reply: &[String]) -> Result<IdentityChanges, CatalogError> {
-    let invalid = || CatalogError::Serialization("invalid Redis identity changes reply".into());
-    let [code, read_at, changed @ ..] = reply else {
-        return Err(invalid());
-    };
-    let read_at = parse_u64_decimal(read_at)?;
-    let devices = match code.as_str() {
-        "any" if changed.is_empty() => None,
-        "ok" => {
-            let devices = changed.iter().map(|member| {
-                let (tenant, device) = member.split_once(':')?;
-                Some((tenant.parse().ok()?, device.parse().ok()?))
-            });
-            Some(devices.collect::<Option<Vec<_>>>().ok_or_else(invalid)?)
-        }
-        _ => return Err(invalid()),
-    };
-    Ok(IdentityChanges { read_at, devices })
-}
-
 fn parse_identity_reply(reply: &[String]) -> Result<Option<DeviceIdentity>, CatalogError> {
     match reply.first().map(String::as_str) {
         Some("none") => Ok(None),
@@ -2938,22 +2821,6 @@ impl Catalog for RedisCatalog {
             )
             .await?;
         parse_identity_reply(&reply)
-    }
-
-    async fn identity_changes(&self, after: Option<u64>) -> Result<IdentityChanges, CatalogError> {
-        let reply: Vec<String> = self
-            .maintenance_lane()
-            .query_evalsha(
-                &IDENTITY_CHANGES_SCRIPT,
-                &[self.identity_changes_key(self.configured_incarnation()?)],
-                &[
-                    after.map_or_else(String::new, |after| after.to_string()),
-                    IDENTITY_CHANGES_KEPT.as_micros().to_string(),
-                    MAX_IDENTITY_CHANGES.to_string(),
-                ],
-            )
-            .await?;
-        parse_identity_changes(&reply)
     }
 
     async fn resolve_consumer(
@@ -3010,7 +2877,8 @@ impl Catalog for RedisCatalog {
             crate::ServiceQuery::Device {
                 device_id,
                 service_id,
-                ..
+                operation,
+                owner,
             } => {
                 self.read_consumer_device(
                     issuer,
@@ -3018,6 +2886,7 @@ impl Catalog for RedisCatalog {
                     tenant_id,
                     device_id,
                     service_id,
+                    owner.then_some(operation),
                     read_started_at,
                 )
                 .await
@@ -3320,7 +3189,7 @@ impl Catalog for RedisCatalog {
         let at_us = datetime_micros(at)?;
         let reply: Vec<String> = self
             .eval(
-                &format!("{LUA_DECIMAL_HELPERS}{LUA_IDENTITY_CHANGED}{SCRIPT_REVOKE_DEVICE_BODY}"),
+                &format!("{LUA_DECIMAL_HELPERS}{SCRIPT_REVOKE_DEVICE_BODY}"),
                 &[
                     self.device_key(tenant_id, device_id),
                     self.credentials_index(tenant_id, device_id),
@@ -3330,7 +3199,6 @@ impl Catalog for RedisCatalog {
                     self.catalog_generation_key(),
                     self.address_key(tenant_id, device_id),
                     self.addresses_index(tenant_id),
-                    self.identity_changes_key(self.configured_incarnation()?),
                 ],
                 &[
                     self.prefix.clone(),
@@ -3361,20 +3229,13 @@ impl Catalog for RedisCatalog {
         let at_us = datetime_micros(at)?;
         let reply: Vec<String> = self
             .eval(
-                &format!(
-                    "{LUA_DECIMAL_HELPERS}{LUA_IDENTITY_CHANGED}{SCRIPT_REVOKE_CREDENTIAL_BODY}"
-                ),
+                &format!("{LUA_DECIMAL_HELPERS}{SCRIPT_REVOKE_CREDENTIAL_BODY}"),
                 &[
                     self.device_key(tenant_id, device_id),
                     self.credential_key(tenant_id, device_id, credential_id),
                     self.catalog_generation_key(),
-                    self.identity_changes_key(self.configured_incarnation()?),
                 ],
-                &[
-                    at_us.to_string(),
-                    tenant_id.to_string(),
-                    device_id.to_string(),
-                ],
+                &[at_us.to_string(), format!("{tenant_id}:{device_id}")],
             )
             .await?;
         match reply.first().map(String::as_str) {
@@ -3488,19 +3349,25 @@ impl Catalog for RedisCatalog {
         }
         self.renewals
             .renew(
+                renewals::Holder {
+                    keys: [
+                        self.active_incarnation_key(),
+                        self.redis_run_id_key(),
+                        self.node_fence_key(incarnation, &token.node_id),
+                    ],
+                    args: [
+                        incarnation.to_owned(),
+                        bound_run_id().to_owned(),
+                        token.node_id.clone(),
+                        token.boot_id.clone(),
+                    ],
+                },
                 [
                     self.owner_key(incarnation, token.tenant_id, token.device_id),
                     self.device_key(token.tenant_id, token.device_id),
-                    self.active_incarnation_key(),
-                    self.redis_run_id_key(),
-                    self.node_fence_key(incarnation, &token.node_id),
                 ],
                 [
-                    incarnation.to_owned(),
-                    bound_run_id().to_owned(),
                     token.epoch.to_string(),
-                    token.node_id.clone(),
-                    token.boot_id.clone(),
                     token.session_id.clone(),
                     datetime_micros(lease_expires_at)?.to_string(),
                 ],
@@ -3729,27 +3596,15 @@ impl Catalog for RedisCatalog {
     }
 
     async fn read_signed_membership(&self) -> Result<Option<SignedMembershipRecord>, CatalogError> {
-        if let Some(record) = self
+        Ok(self
             .read_signed_membership_directory()
             .await?
             .into_iter()
-            .next()
-        {
-            return Ok(Some(record));
-        }
-        self.read_legacy_signed_membership().await
+            .next())
     }
 
     async fn read_signed_memberships(&self) -> Result<Vec<SignedMembershipRecord>, CatalogError> {
-        let records = self.read_signed_membership_directory().await?;
-        if !records.is_empty() {
-            return Ok(records);
-        }
-        Ok(self
-            .read_legacy_signed_membership()
-            .await?
-            .into_iter()
-            .collect())
+        self.read_signed_membership_directory().await
     }
 
     /// The startup active-incarnation and Redis-run check (read-only), on the
@@ -4161,6 +4016,13 @@ impl Catalog for RedisCatalog {
 
     /// Redis `TIME` on the catalog lane (M7-C175): the server clock every
     /// authority script compares a caller's timestamp with.
+    async fn device_changes(
+        &self,
+        after: Option<&crate::DeviceChangeMark>,
+    ) -> Result<Option<crate::DeviceChanges>, CatalogError> {
+        self.read_device_changes(after).await
+    }
+
     async fn authority_time(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
         let reply: Vec<String> = self.connection.query(&redis::cmd("TIME")).await?;
         let invalid = || CatalogError::Serialization("invalid Redis TIME reply".into());
@@ -4944,21 +4806,6 @@ return {
 }
 "#;
 
-/// KEYS[1] the log. ARGV[1] the clock at the last read or empty, [2] how long
-/// entries stay, [3] how many fit an answer.  The clock is read before the
-/// log, so whatever is written later has a score that is not lower.
-const SCRIPT_IDENTITY_CHANGES: &str = r#"
-local clock = redis.call('TIME')
-local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
-local after = tonumber(ARGV[1])
-local read_at = string.format('%.0f', now)
-if not after or after > now or after < now - tonumber(ARGV[2]) then return {'any', read_at} end
-local limit = tonumber(ARGV[3])
-local changed = redis.call('ZRANGEBYSCORE', KEYS[1], ARGV[1], '+inf', 'LIMIT', 0, limit + 1)
-if #changed > limit or changed[1] == 'dropped' then return {'any', read_at} end
-return {'ok', read_at, unpack(changed)}
-"#;
-
 const SCRIPT_RESOLVE_CONSUMER: &str = r#"
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
@@ -4986,12 +4833,12 @@ return {'ok', matches[1], user}
 "#;
 
 const SCRIPT_AUTHORIZE: &str = r#"
-local function h(key, field)
-  return redis.call('HGET', key, field) or ''
+for i = 2, 5 do
+  if redis.call('HGET', KEYS[i], 'active') ~= '1' then return {'none'} end
 end
-if h(KEYS[2], 'active') ~= '1' or h(KEYS[3], 'active') ~= '1'
-   or h(KEYS[4], 'active') ~= '1' or h(KEYS[5], 'active') ~= '1'
-   or h(KEYS[1], 'active') ~= '1' then return {'none'} end
+local grant = redis.call('HMGET', KEYS[1],
+  'active', 'expires_at_us', 'revision', 'permissions', 'constraints')
+if grant[1] ~= '1' then return {'none'} end
 local at = tonumber(ARGV[1])
 local start = tonumber(ARGV[2])
 local clock = redis.call('TIME')
@@ -4999,7 +4846,7 @@ local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
 if not at or at - now > tonumber(ARGV[3])
    or now - at > tonumber(ARGV[4]) then return {'clock_skew'} end
 local effective_at = math.max(at, now)
-local expiry_string = h(KEYS[1], 'expires_at_us')
+local expiry_string = grant[2] or ''
 local expiry
 if expiry_string ~= '' then
   expiry = tonumber(expiry_string)
@@ -5013,7 +4860,7 @@ if expiry then
   valid = math.min(valid, expiry - translation)
 end
 if valid <= at then return {'none'} end
-return {'ok', h(KEYS[1], 'revision'), h(KEYS[1], 'permissions'), h(KEYS[1], 'constraints'), string.format('%.0f', valid)}
+return {'ok', grant[3] or '', grant[4] or '', grant[5] or '', string.format('%.0f', valid)}
 "#;
 
 const SCRIPT_LIST_DEVICES: &str = r#"
@@ -5157,9 +5004,31 @@ local function advance_generation(key, current)
   if redis.call('GET', index) ~= current then return next_generation, nil end
   return next_generation, index
 end
-local function commit_generation(key, generation, index)
+-- What the advance to `generation` did to the devices that were known before
+-- it (device_changes.rs): 'kept' leaves all as they were, and '<tenant>:<id>'
+-- is the one it changed.  An advance that is not noted counts as a change of
+-- any of them, which is also what is left when noting it fails.
+local function note_devices(key, generation, devices)
+  local at = string.sub(key, 1, -1 - #'meta:catalog_generation') .. 'coord:device_changes'
+  local ttl = 600000
+  pcall(function()
+    if devices == 'kept' then
+      redis.call('INCR', at .. ':kept')
+    elseif #generation <= 15 then
+      local number = string.format('%.0f',
+        tonumber(generation) - tonumber(redis.call('GET', at .. ':kept') or '0'))
+      redis.call('ZADD', at, number, number .. ':' .. devices)
+      redis.call('ZREMRANGEBYRANK', at, 0, -4097)
+      redis.call('PEXPIRE', at, ttl)
+    end
+    redis.call('PEXPIRE', at .. ':kept', ttl)
+  end)
+end
+-- `devices`: see note_devices.  Nothing is noted for a caller that omits it.
+local function commit_generation(key, generation, index, devices)
   redis.call('SET', key, generation)
   if index then redis.call('SET', index, generation) end
+  if devices then note_devices(key, generation, devices) end
 end
 "#;
 
@@ -5181,7 +5050,7 @@ local next_generation, group_index = advance_generation(KEYS[7])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[1], 'tenant_id', h(KEYS[3], 'tenant_id'), 'principal_id', h(KEYS[2], 'user_id'), 'device_id', h(KEYS[4], 'device_id'), 'service_id', h(KEYS[5], 'service_id'), 'revision', revision, 'permissions', ARGV[2], 'constraints', ARGV[3], 'expires_at_us', ARGV[4], 'active', ARGV[5], 'revoked_at_us', '')
 redis.call('SADD', KEYS[6], KEYS[1])
-commit_generation(KEYS[7], next_generation, group_index)
+commit_generation(KEYS[7], next_generation, group_index, 'kept')
 return {'ok', revision}
 "#;
 
@@ -5193,7 +5062,7 @@ if not next_revision then return {'overflow'} end
 local next_generation, group_index = advance_generation(KEYS[2])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[1], 'revision', next_revision, 'active', '0', 'revoked_at_us', ARGV[1])
-commit_generation(KEYS[2], next_generation, group_index)
+commit_generation(KEYS[2], next_generation, group_index, 'kept')
 return {'ok', next_revision}
 "#;
 
@@ -5202,30 +5071,6 @@ return {'ok', next_revision}
 /// ARGV[1] namespace prefix, [2] tenant, [3] device, [4] now, [5] what the
 /// keys of the tenant's address names start with.  A device that never joined
 /// has version 0.
-/// Log a device whose identity stops counting, in the script that ends it.  The
-/// log expires with its last entry, and scores never go back, also when the
-/// clock does.  It keeps the newest entries only.  In place of what it dropped
-/// stands `dropped`, scored like the last of them, so a reader that starts
-/// there or before knows that it can't have seen everything.
-const LUA_IDENTITY_CHANGED: &str = r#"
-local MOST_CHANGES = 1024
-local function identity_changed(key, tenant_id, device_id)
-  local clock = redis.call('TIME')
-  local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
-  local newest = redis.call('ZREVRANGE', key, 0, 0, 'WITHSCORES')
-  local score = math.max(now, tonumber(newest[2] or '0') + 1)
-  redis.call('ZADD', key, string.format('%.0f', score), tenant_id .. ':' .. device_id)
-  redis.call('ZREMRANGEBYSCORE', key, '-inf', string.format('(%.0f', now - 60000000))
-  local over = redis.call('ZCARD', key) - MOST_CHANGES
-  if over > 0 then
-    local last = redis.call('ZRANGE', key, over - 1, over - 1, 'WITHSCORES')
-    redis.call('ZREMRANGEBYRANK', key, 0, over - 1)
-    redis.call('ZADD', key, last[2], 'dropped')
-  end
-  redis.call('PEXPIRE', key, 60000)
-end
-"#;
-
 const SCRIPT_REVOKE_DEVICE_BODY: &str = r#"
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
@@ -5241,7 +5086,7 @@ if h(KEYS[1], 'device_id') == '' then
   local next_generation, group_index = advance_generation(KEYS[6])
   if not next_generation then return {'overflow'} end
   end_address()
-  commit_generation(KEYS[6], next_generation, group_index)
+  commit_generation(KEYS[6], next_generation, group_index, ARGV[2] .. ':' .. ARGV[3])
   return {'ok', '0'}
 end
 local device_version = decimal_increment(h(KEYS[1], 'device_version'))
@@ -5257,7 +5102,7 @@ for _, grant_key in ipairs(grants) do
 end
 redis.call('HSET', KEYS[1], 'active', '0', 'device_version', device_version)
 redis.call('SET', KEYS[5], owner_epoch)
-commit_generation(KEYS[6], next_generation, group_index)
+commit_generation(KEYS[6], next_generation, group_index, ARGV[2] .. ':' .. ARGV[3])
 redis.call('DEL', KEYS[4])
 for _, credential_id in ipairs(redis.call('SMEMBERS', KEYS[2])) do
   local credential_key = ARGV[1] .. 'credential:' .. ARGV[2] .. ':' .. ARGV[3] .. ':' .. credential_id
@@ -5267,7 +5112,6 @@ for _, grant_key in ipairs(grants) do
   redis.call('HSET', grant_key, 'revision', next_revisions[grant_key], 'active', '0', 'revoked_at_us', ARGV[4])
 end
 end_address()
-identity_changed(KEYS[9], ARGV[2], ARGV[3])
 return {'ok', device_version}
 "#;
 
@@ -5281,8 +5125,7 @@ local next_generation, group_index = advance_generation(KEYS[3])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[2], 'active', '0', 'revoked_at_us', ARGV[1])
 redis.call('HSET', KEYS[1], 'device_version', next_revision)
-commit_generation(KEYS[3], next_generation, group_index)
-identity_changed(KEYS[4], ARGV[2], ARGV[3])
+commit_generation(KEYS[3], next_generation, group_index, ARGV[2])
 return {'ok', next_revision}
 "#;
 
@@ -5339,40 +5182,11 @@ redis.call('HSET', KEYS[1],
   'deployment_incarnation', ARGV[1], 'node_id', ARGV[3], 'boot_id', ARGV[4],
   'session_id', ARGV[5], 'owner_epoch', epoch, 'lease_expires_at_us', ARGV[6])
 redis.call('PEXPIREAT', KEYS[1], math.floor(lease / 1000))
-commit_generation(KEYS[6], next_generation, group_index)
+commit_generation(KEYS[6], next_generation, group_index, 'kept')
 -- Task row M6-C63: an admitted owner is a device seen now.  Written in the
 -- same script as the claim, on the Redis clock, and only on success.
 redis.call('HSET', KEYS[3], 'last_seen_at_us', string.format('%.0f', now))
 return {'ok', epoch, ARGV[6]}
-"#;
-
-const SCRIPT_RENEW_OWNER: &str = r#"
-local function h(key, field)
-  return redis.call('HGET', key, field) or ''
-end
-if redis.call('GET', KEYS[3]) ~= ARGV[1] then return {'incarnation'} end
-if redis.call('GET', KEYS[4]) ~= ARGV[2] then return {'authority'} end
--- Task row M6-C40: a fenced boot cannot extend a lease.
-local fence = redis.call('GET', KEYS[5])
-if fence and fence ~= ARGV[5] then return {'fenced'} end
-if h(KEYS[2], 'active') ~= '1' then return {'stale'} end
-local clock = redis.call('TIME')
-local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
-local lease = tonumber(ARGV[7])
-local current_expiry = tonumber(h(KEYS[1], 'lease_expires_at_us'))
-if not lease or not current_expiry or lease <= now or current_expiry <= now then return {'stale'} end
-if h(KEYS[1], 'owner_epoch') ~= ARGV[3]
-   or h(KEYS[1], 'deployment_incarnation') ~= ARGV[1]
-   or h(KEYS[1], 'node_id') ~= ARGV[4]
-   or h(KEYS[1], 'boot_id') ~= ARGV[5]
-   or h(KEYS[1], 'session_id') ~= ARGV[6] then return {'stale'} end
-redis.call('HSET', KEYS[1], 'lease_expires_at_us', ARGV[7])
-redis.call('PEXPIREAT', KEYS[1], math.floor(tonumber(ARGV[7]) / 1000))
--- Task row M6-C63: every successful renewal of a live owner advances the
--- device's last-seen time, so it is refreshed at the renewal rate while the
--- device is connected and never by a stale or fenced owner.
-redis.call('HSET', KEYS[2], 'last_seen_at_us', string.format('%.0f', now))
-return {'ok'}
 "#;
 
 const SCRIPT_RELEASE_OWNER: &str = r#"
@@ -5504,17 +5318,16 @@ return {'ok'}
 "#;
 
 const SCRIPT_CURRENT_OWNER: &str = r#"
-local function h(key, field)
-  return redis.call('HGET', key, field) or ''
-end
 if redis.call('GET', KEYS[3]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[4]) ~= ARGV[2] then return {'authority'} end
-if h(KEYS[2], 'active') ~= '1' then return {'none'} end
+if redis.call('HGET', KEYS[2], 'active') ~= '1' then return {'none'} end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
-local expiry = tonumber(h(KEYS[1], 'lease_expires_at_us'))
+local owner = redis.call('HMGET', KEYS[1],
+  'node_id', 'boot_id', 'session_id', 'owner_epoch', 'lease_expires_at_us')
+local expiry = tonumber(owner[5] or '')
 if not expiry or expiry <= now then return {'none'} end
-return {'ok', h(KEYS[1], 'node_id'), h(KEYS[1], 'boot_id'), h(KEYS[1], 'session_id'), h(KEYS[1], 'owner_epoch'), h(KEYS[1], 'lease_expires_at_us')}
+return {'ok', owner[1] or '', owner[2] or '', owner[3] or '', owner[4] or '', owner[5]}
 "#;
 
 const SCRIPT_ISSUE_ATTACHMENT_TICKET: &str = r#"
@@ -5610,26 +5423,6 @@ return {
 }
 "#;
 
-const SCRIPT_PUBLISH_MEMBERSHIP: &str = r#"
-local current = redis.call('HGET', KEYS[1], 'version')
-if current then
-  local ordering = decimal_compare(current, ARGV[1])
-  if not ordering then return {'invalid'} end
-  if ordering > 0 then return {'stale'} end
-  if ordering == 0 then
-    local existing = redis.call('HGET', KEYS[1], 'bytes')
-    if existing == ARGV[2] then
-      redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
-      return {'ok'}
-    end
-    return {'conflict'}
-  end
-end
-redis.call('HSET', KEYS[1], 'version', ARGV[1], 'bytes', ARGV[2])
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
-return {'ok'}
-"#;
-
 const SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY: &str = r#"
 local current = redis.call('HGET', KEYS[1], ARGV[1])
 if current then
@@ -5709,7 +5502,7 @@ redis.call('SADD', KEYS[10], ARGV[9])
 redis.call('HSET', KEYS[8], 'tenant_id', ARGV[3], 'user_id', ARGV[4], 'role', ARGV[8], 'active', '1')
 redis.call('SADD', KEYS[11], ARGV[4])
 redis.call('SADD', KEYS[12], ARGV[3])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 
@@ -5730,7 +5523,7 @@ redis.call('SADD', KEYS[8], ARGV[4])
 redis.call('HSET', KEYS[10], 'tenant_id', ARGV[3], 'device_id', ARGV[4], 'credential_id', ARGV[7], 'spki_fingerprint', ARGV[8], 'serial', ARGV[9], 'not_before_us', ARGV[10], 'expires_at_us', ARGV[11], 'revoked_at_us', '', 'active', '1')
 redis.call('SET', KEYS[11], ARGV[12])
 redis.call('SADD', KEYS[12], ARGV[7])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 
@@ -5889,7 +5682,7 @@ redis.call('HSET', KEYS[9],
 redis.call('SET', KEYS[10], KEYS[9])
 redis.call('SADD', KEYS[11], ARGV[7])
 redis.call('HSET', KEYS[8], 'expires_at_us', ARGV[12])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, ARGV[4] .. ':' .. ARGV[5])
 return {'ok'}
 "#;
 
@@ -5931,8 +5724,7 @@ redis.call('HSET', KEYS[7],
 redis.call('SET', KEYS[8], KEYS[7])
 redis.call('SADD', KEYS[9], ARGV[5])
 redis.call('HSET', KEYS[6], 'device_version', device_version)
-commit_generation(KEYS[4], next_generation, group_index)
-identity_changed(KEYS[10], ARGV[3], ARGV[4])
+commit_generation(KEYS[4], next_generation, group_index, ARGV[3] .. ':' .. ARGV[4])
 return {'ok'}
 "#;
 
@@ -5949,7 +5741,7 @@ if redis.call('EXISTS', KEYS[7]) == 1 then return {'service_exists'} end
 if group_index and KEYS[9] then redis.call('SADD', KEYS[9], ARGV[4]) end
 redis.call('HSET', KEYS[7], 'tenant_id', ARGV[3], 'device_id', ARGV[4], 'service_id', ARGV[5], 'service_type', ARGV[6], 'display_name', ARGV[7], 'capabilities', ARGV[8], 'version', '1', 'active', '1')
 redis.call('SADD', KEYS[8], ARGV[5])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 
@@ -5963,7 +5755,7 @@ if decimal_compare(h(KEYS[7], 'version'), ARGV[3]) ~= 0 then return {'changed'} 
 local version = decimal_increment(ARGV[3])
 if not version then return {'overflow'} end
 redis.call('HSET', KEYS[7], 'capabilities', ARGV[4], 'version', version)
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok', version}
 "#;
 

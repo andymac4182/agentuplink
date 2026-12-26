@@ -16,7 +16,7 @@ upgrading or removing this patch.
 `max_probe_wait` caps the wait between two probes of a peer that
 acknowledges nothing. RFC 9002 doubles it each time, so a link that was cut
 for 3 s stays silent for 6.6 s. It is unset by default. The peer adapter sets
-it to one second only where it notices silent peers (task row M7-C239). When
+it to one second only where it notices silent peers (task row M7-C244). When
 upgrading, re-run `a_link_that_was_cut_off_for_less_than_four_seconds_is_kept`.
 
 ## Shared H3 flow control
@@ -100,6 +100,12 @@ range set. A drained stream can reuse four empty segment descriptors
 without retaining any payload. A larger deque shrinks at most once
 per ACK. Reset and discard still release the queue.
 
+## Empty writes
+
+Writing nothing only tells whether a stream was stopped or closed. Upstream
+puts the stream on the blocked or the pending list even then. The relays ask
+this way whether the caller of a waiting request has given up its answer.
+
 Re-run `connection::send_buffer::tests` and the peer stall and loss
 tests when updating either vendored copy.
 
@@ -109,3 +115,18 @@ and a change in the writer count. A credit-only packet can remember one
 MAX_STREAM_DATA and MAX_DATA inline. Additional control frames promote
 that record to the full retransmission set. Test mixed packets, loss and
 stream completion when updating these changes.
+
+## Switching receive modes
+
+In `src/connection/assembler.rs`, ordered compaction starts at the number of
+bytes already delivered. Overlapping retransmissions can otherwise bring a
+consumed prefix back when an ordered header read is followed by an unordered
+body read. Once unordered, the byte count can include data past a gap, so
+compaction still starts at zero. See also the
+[upstream ordering fix](https://github.com/quinn-rs/quinn/commit/38b9f52fd7b545cc2d3fa81bc2fbaed072fae0f4).
+
+In `src/connection/streams/recv.rs`, validate the requested mode before
+removing the receive stream from the map. A rejected attempt to switch back
+to ordered reads must leave the stream, its unread bytes and flow credit
+available to a subsequent unordered read. The three regression tests cover
+overlap, a gap below the count, and retry after an invalid switch.

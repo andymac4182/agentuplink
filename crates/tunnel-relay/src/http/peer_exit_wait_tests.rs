@@ -8,7 +8,7 @@
 use super::*;
 
 use crate::{
-    actor::HttpRoute,
+    actor::{Custody, HttpRoute},
     body_zstd::HopOutcome,
     http::{
         HttpState, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
@@ -18,7 +18,9 @@ use crate::{
         exit_wait_tests::{Reply, assert_refused, read},
         gated_catalog::GatedCatalog,
     },
+    routing::Whereabouts,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
 /// Long enough to see that nothing more happens.
@@ -32,6 +34,7 @@ fn proxy_service_id() -> Uuid {
 struct ProxyIngress {
     relays: TwoRelays,
     address: SocketAddr,
+    router: axum::Router,
     admission: Arc<Semaphore>,
     scoped: Arc<ScopedAdmission>,
     /// Holds the grant reads of the ingress when a test asks for it.
@@ -93,7 +96,7 @@ impl ProxyIngress {
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));
-        let scoped = ScopedAdmission::for_limits(&limits);
+        let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
         let gate = Arc::new(GatedCatalog::new(relays.fixture.catalog.clone()));
         let state = HttpState {
             handle: relays.ingress.clone(),
@@ -114,8 +117,9 @@ impl ProxyIngress {
             .with_state(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
+        let served = router.clone();
         tokio::spawn(async move {
-            axum::serve(listener, router.into_make_service())
+            axum::serve(listener, served.into_make_service())
                 .await
                 .expect("ingress proxy route");
         });
@@ -123,6 +127,7 @@ impl ProxyIngress {
         Self {
             relays,
             address,
+            router,
             admission,
             scoped,
             gate,
@@ -574,6 +579,116 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     assert_eq!(labels, ["on"]);
 }
 
+/// Says so many times that a relay takes requests of this process, and then
+/// `last`, after a while.
+struct Told {
+    takes: AtomicUsize,
+    last: (Duration, bool),
+    asked: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl tunnel_http_bridge::Relays for Told {
+    fn take_it(
+        &self,
+        node_id: &str,
+        boot_id: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let _ = self.asked.send(format!("{node_id}/{boot_id}"));
+        let takes = self
+            .takes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        Box::pin(async move {
+            if takes {
+                return true;
+            }
+            tokio::time::sleep(self.last.0).await;
+            self.last.1
+        })
+    }
+}
+
+/// Send a call of this process whose owner refuses every OPEN for now, which
+/// allows another try, and which relays take it as `Told` says.  It is opened
+/// `opened` times, and nobody reads its body.
+async fn refused_after(label: &str, wait: Duration, opened: usize, last: (Duration, bool)) {
+    let mut ingress = ProxyIngress::start(label, wait).await;
+    let (asked, mut names) = tokio::sync::mpsc::unbounded_channel();
+    let told = Arc::new(Told {
+        takes: opened.into(),
+        last,
+        asked,
+    });
+    let (read, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let body = futures_util::stream::poll_fn(move |_| {
+        let _ = read.send(());
+        std::task::Poll::Ready(None::<Result<bytes::Bytes, std::io::Error>>)
+    });
+    let mut request = axum::http::Request::post("/peer-exit-wait")
+        .body(axum::body::Body::from_stream(body))
+        .expect("a request");
+    request
+        .extensions_mut()
+        .insert(tunnel_http_bridge::Addressed {
+            device_id: device_id().to_string(),
+            service_id: proxy_service_id().to_string(),
+            bearer: ingress.relays.token.as_str().into(),
+            ended: tokio_util::sync::CancellationToken::new(),
+            held: None,
+            relays: Some(told),
+        });
+    let started = Instant::now();
+    let call = tokio::spawn(tower::ServiceExt::oneshot(ingress.router.clone(), request));
+    until(|| async { ingress.scoped.waiting().await == 1 }).await;
+    let owner = ingress.relays.fixture.handle.clone();
+    let key = ingress.relays.key.clone();
+    let _carrier = owner.take_carrier_for_test(key).await;
+    ingress.slots.clear();
+    let response = call.await.expect("a call").expect("an answer");
+    assert!(started.elapsed() < wait * 2, "it stops at its deadline");
+    assert_eq!(response.status(), 503);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await;
+    let body: serde_json::Value = serde_json::from_slice(&body.expect("a body")).expect("JSON");
+    assert_eq!(body["code"], "PEER_UNAVAILABLE", "{body}");
+    // Long enough for an answer that came too late to have done something.
+    tokio::time::sleep(last.0).await;
+    assert_eq!(ingress.refusals().await.len(), opened);
+    assert!(reads.try_recv().is_err(), "the body was read");
+    let asked: Vec<_> = std::iter::from_fn(|| names.try_recv().ok()).collect();
+    let owner = format!("{DESTINATION_NODE}/{DESTINATION_BOOT}");
+    assert_eq!(asked, vec![owner; opened + 1]);
+    ingress
+        .finish(if last.1 {
+            WaitOutcome::ExitNotReady
+        } else {
+            WaitOutcome::Unavailable
+        })
+        .await;
+}
+
+/// A public address chose the proxy, and the relay that has the exit when the
+/// call is opened is asked about by name, for each try.  One that does not
+/// take it is sent nothing.
+#[tokio::test]
+async fn a_call_of_this_process_is_opened_only_at_a_relay_that_takes_it() {
+    let no = (Duration::ZERO, false);
+    let wait = Duration::from_secs(5);
+    refused_after("peer-exit-wait-takes-0", wait, 0, no).await;
+    refused_after("peer-exit-wait-takes-1", wait, 1, no).await;
+}
+
+/// Asking about the relay can take longer than the call may wait.  It ends at
+/// its deadline with both permits back, and an answer after that opens nothing.
+#[tokio::test]
+async fn a_relay_that_is_asked_about_for_too_long_is_sent_nothing() {
+    let wait = Duration::from_millis(600);
+    let late = (wait * 2, true);
+    refused_after("peer-exit-wait-late-0", wait, 0, late).await;
+    refused_after("peer-exit-wait-late-1", wait, 1, late).await;
+}
+
 impl ProxyIngress {
     /// Send one call for this exit.  No slot is needed for it.
     async fn call(&self, exit: Uuid) -> JoinHandle<Reply> {
@@ -694,4 +809,133 @@ async fn calls_that_waited_for_a_slot_follow_an_exit_that_moves() {
     ingress
         .finish_all(WaitOutcome::Admitted, CALLS as u64)
         .await;
+}
+
+/// The claim of an exit that registers here can be read before its session is
+/// there. A call waits its whole time for that one, not for a later claim, and
+/// uses it once it is there.
+#[tokio::test]
+async fn an_exit_that_registers_here_is_waited_for() {
+    let ingress = ProxyIngress::start("peer-move-registers", Duration::from_secs(5)).await;
+    let runtime = &ingress.relays.fixture.runtime;
+    let catalog = &ingress.relays.fixture.catalog;
+    let exit = Uuid::new_v4();
+    let connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+    ingress.disconnect(connected, exit).await;
+    let claim = async |node: &str, boot: &str| {
+        let request = OwnerClaimRequest {
+            deployment_incarnation: DEPLOYMENT_INCARNATION.to_owned(),
+            tenant_id: tenant_id(),
+            device_id: exit,
+            node_id: node.to_owned(),
+            boot_id: boot.to_owned(),
+            session_id: format!("peer-move-registers-{}", Uuid::new_v4()),
+            lease_expires_at: Utc::now() + ChronoDuration::minutes(5),
+        };
+        let claim = catalog.claim_owner(&request).await;
+        claim.expect("claim").token
+    };
+    let release = async |token| {
+        let released = catalog.release_owner(&token).await;
+        assert!(released.expect("release"));
+    };
+    let scope = OwnerScope::new(tenant_id(), exit);
+    let here = claim(SOURCE_NODE, SOURCE_BOOT).await;
+    let coming = runtime.locate(scope, None, async |_| Custody::Coming).await;
+    assert!(matches!(
+        coming,
+        Err(PeerRuntimeError::OwnerNotReady { .. })
+    ));
+    let found = runtime.whereabouts(scope).await;
+    assert!(matches!(found, Whereabouts::Here { new: true }));
+    let route = runtime.locate(scope, None, async |_| Custody::Held).await;
+    let route = route.expect("a route");
+    assert!(route.is_local());
+    assert_eq!(route.owner_token(), &here);
+
+    // Someone registers here under its id, but it is at the other relay now.
+    release(here).await;
+    let here = claim(SOURCE_NODE, SOURCE_BOOT).await;
+    runtime.invalidate_routes_for_test(scope).await;
+    let held = runtime.locate(scope, None, async |_| Custody::Held).await;
+    assert_eq!(held.expect("a route").owner_token(), &here);
+    release(here).await;
+    let there = claim(DESTINATION_NODE, DESTINATION_BOOT).await;
+    let route = runtime.locate(scope, None, async |_| Custody::Coming).await;
+    assert_eq!(route.expect("a route").owner_token(), &there);
+    release(there).await;
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// The task that remembers routes answers nothing, or takes nothing either.
+/// A call for an exit that left gives its relay-wide permit back at once, and
+/// ends in time.
+#[tokio::test]
+async fn a_call_for_an_exit_on_its_way_waits_for_routes_only_so_long() {
+    for full in [false, true] {
+        let mut ingress =
+            ProxyIngress::with_slots("peer-move-stall", Duration::from_secs(5), 1).await;
+        ingress.slots.clear();
+        let [exit, group] = [Uuid::new_v4(), Uuid::new_v4()];
+        let mut connected = ingress.second_exit(exit, group).await;
+        let known = ingress.call(exit).await;
+        arrive_once(&mut connected, vec![known]).await;
+        ingress.disconnect(connected, exit).await;
+
+        let stalled = ingress.relays.fixture.runtime.stall_routes(full).await;
+        let started = Instant::now();
+        let call = ingress.call(exit).await;
+        ingress.until_moving(exit, 1).await;
+        assert!(started.elapsed() < Duration::from_secs(1), "full: {full}");
+        let reply = call.await.expect("an answer");
+        assert_refused(&reply, 503, "DEVICE_OFFLINE", "");
+        let took = started.elapsed();
+        let budget = Duration::from_millis(1_900)..Duration::from_millis(2_800);
+        assert!(budget.contains(&took), "full: {full}, {took:?}");
+        drop(stalled);
+        ingress.finish_all(WaitOutcome::Admitted, 0).await;
+    }
+}
+
+/// A call follows an exit to its next relay, and asking whether that relay
+/// takes it is part of the call's two seconds.
+#[tokio::test]
+async fn a_relay_that_an_exit_moved_to_is_asked_about_only_so_long() {
+    let mut ingress = ProxyIngress::start("peer-move-late", Duration::from_secs(5)).await;
+    ingress.slots.clear();
+    let exit = Uuid::new_v4();
+    let mut connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+    let known = ingress.call(exit).await;
+    arrive_once(&mut connected, vec![known]).await;
+    ingress.disconnect(connected, exit).await;
+    let (asked, mut names) = tokio::sync::mpsc::unbounded_channel();
+    let mut request = axum::http::Request::get("/peer-exit-wait")
+        .body(axum::body::Body::empty())
+        .expect("a request");
+    request
+        .extensions_mut()
+        .insert(tunnel_http_bridge::Addressed {
+            device_id: exit.to_string(),
+            service_id: proxy_service_id().to_string(),
+            bearer: ingress.relays.token.as_str().into(),
+            ended: tokio_util::sync::CancellationToken::new(),
+            held: None,
+            relays: Some(Arc::new(Told {
+                takes: 0.into(),
+                last: (Duration::from_secs(4), true),
+                asked,
+            })),
+        });
+    let started = Instant::now();
+    let call = tokio::spawn(tower::ServiceExt::oneshot(ingress.router.clone(), request));
+    ingress.until_moving(exit, 1).await;
+    let mut connected = ingress.reconnect(exit).await;
+    let response = call.await.expect("a call").expect("an answer");
+    assert_eq!(response.status(), 503);
+    let took = started.elapsed();
+    let budget = Duration::from_millis(1_900)..Duration::from_millis(2_800);
+    assert!(budget.contains(&took), "{took:?}");
+    assert!(names.try_recv().is_ok() && names.try_recv().is_err());
+    assert!(connected.open_within(QUIET).await.is_none(), "not sent");
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }

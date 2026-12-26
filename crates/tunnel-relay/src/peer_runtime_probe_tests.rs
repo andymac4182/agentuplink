@@ -954,7 +954,7 @@ async fn the_log_names_the_peer_whose_link_stopped_and_came_back() {
     refresh().await.expect("the route works");
     let error = PeerRuntimeError::Transport(PeerTransportError::Silent);
     for _ in 0..3 {
-        lose_route(&fixture.client_readiness, &fixture.target, &error).await;
+        withdraw_failed_route(&fixture.client_readiness, None, &fixture.target, &error).await;
     }
     refresh().await.expect("the route works again");
 

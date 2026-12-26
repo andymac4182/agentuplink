@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -90,12 +90,12 @@ use freeze_timing::{DataWay, FreezeEvent, FreezeOutcome, FreezeTiming, Step as F
 pub(crate) use warm::{DataPath, WarmCandidate, WarmLink};
 #[path = "actor_deadline_wake.rs"]
 mod deadline_wake;
+#[path = "actor_device_changes.rs"]
+mod device_changes;
 #[path = "actor_fleet_rotation.rs"]
 mod fleet_rotation;
 #[path = "actor_freeze_hold.rs"]
 mod freeze_hold;
-#[path = "actor_identity_changes.rs"]
-mod identity_changes;
 #[path = "actor_idle_identity.rs"]
 mod idle_identity;
 #[path = "actor_late_resets.rs"]
@@ -304,6 +304,11 @@ const CLEANUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// 1024 tokens at 20 ms each against a remote Redis fit the 5 s shutdown
 /// budget only when released concurrently (task row M6-C187).
 const OWNER_RELEASE_CONCURRENCY: usize = 8;
+/// Claims that the cleanup worker releases together.  When thousands of
+/// devices come at once, many lose their session again, and each is refused
+/// `OWNER_BUSY` until its claim is gone.  One after the other they waited for
+/// it until the lease ended (M6-C927).
+const RELEASED_TOGETHER: usize = CLEANUP_QUEUE_CAPACITY;
 const RUNNING_RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many ended sockets the actor looks at before its other work.
 const TERMINAL_CLEANUP_BATCH: usize = 64;
@@ -407,6 +412,13 @@ const CONTROL_CLOSED_REASON: &str = "CONTROL_CLOSED";
 /// separates them by asking the sender directly rather than by reading this
 /// string. See M4-35.
 const REVERSE_CHANNEL_UNAVAILABLE_REASON: &str = "REVERSE_CHANNEL_UNAVAILABLE";
+
+/// Whether an echo record has to wait for slots in a live data writer.  One
+/// that is closed, or could never hold the record, refuses it as before.
+fn echo_waits_for_writer(writer: &mpsc::Sender<DataOutbound>, record_len: usize) -> bool {
+    let slots = record_len.div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN);
+    !writer.is_closed() && writer.capacity() < slots && slots <= writer.max_capacity()
+}
 /// Typed session close reason when a relay flow-control frame (`ACK`,
 /// `WINDOW_UPDATE`, or the `RESET` answering a connector `RESET`) cannot enter
 /// a **live** data carrier's queue even from the reserved capacity: the relay's
@@ -443,13 +455,16 @@ const MAX_ADMISSIONS_IN_FLIGHT: usize = 64;
 /// when it comes back.
 const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it waited");
 
-/// A device's turn to be admitted, or an error if it leaves before that.
+/// A device's turn to be admitted, or an error if it leaves or the relay stops
+/// before that. A relay that stops claims no owner for those still in line.
 async fn admission_turn<T>(
     turns: Arc<tokio::sync::Semaphore>,
     response: &mut oneshot::Sender<T>,
+    shutdown: &CancellationToken,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, RelayError> {
     tokio::select! {
         biased;
+        () = shutdown.cancelled() => Err(RelayError::Shutdown),
         () = response.closed() => Err(DEVICE_LEFT),
         turn = turns.acquire_owned() => turn.map_err(|_| RelayError::Shutdown),
     }
@@ -518,6 +533,8 @@ struct MaintenanceEpochKey {
     /// The session's last renewal has an unknown outcome: this round reads
     /// the authoritative owner instead of renewing again.
     owner_write_unknown: bool,
+    /// Its device needs no read of its own now (M6-C900).
+    settled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1552,6 +1569,21 @@ async fn try_release_cleanup_item(catalog: &SharedCatalog, item: &OwnerCleanupIt
     }
 }
 
+/// Release these at once.  Returns those that the catalog did not settle.
+async fn release_together(
+    catalog: &SharedCatalog,
+    items: Vec<OwnerCleanupItem>,
+) -> Vec<OwnerCleanupItem> {
+    futures_util::future::join_all(items.into_iter().map(|item| async move {
+        let settled = try_release_cleanup_item(catalog, &item).await;
+        (!settled).then_some(item)
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// How often the cleanup worker tries again to release what a failed
 /// catalog left behind ([`OwnerReleaseRetry`]).
 const OWNER_RELEASE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -1633,22 +1665,25 @@ impl OwnerReleaseRetry {
         true
     }
 
-    /// Release an item now, or keep it behind the ones already kept.
-    async fn release_or_keep(&mut self, catalog: &SharedCatalog, item: OwnerCleanupItem) {
+    /// Release these now, or keep them behind the ones already kept.
+    async fn release_or_keep(&mut self, catalog: &SharedCatalog, items: Vec<OwnerCleanupItem>) {
         let now = tokio::time::Instant::now();
-        // While earlier items wait on the catalog, a new one waits behind
-        // them instead of spending its own deadline on the same outage.
-        if !self.is_empty() && self.keep(item.clone(), now) {
-            return;
+        let mut left = Vec::with_capacity(items.len());
+        for item in items {
+            // While earlier items wait on the catalog, a new one waits behind
+            // them instead of spending its own deadline on the same outage.
+            if self.is_empty() || !self.keep(item.clone(), now) {
+                left.push(item);
+            }
         }
-        if !try_release_cleanup_item(catalog, &item).await
-            && !self.keep(item, tokio::time::Instant::now())
-        {
-            self.failed = true;
-            tracing::warn!(
-                kept = self.items.len(),
-                "owner cleanup retry list is full; lease expiry remains the fencing fallback"
-            );
+        for item in release_together(catalog, left).await {
+            if !self.keep(item, tokio::time::Instant::now()) {
+                self.failed = true;
+                tracing::warn!(
+                    kept = self.items.len(),
+                    "owner cleanup retry list is full; lease expiry remains the fencing fallback"
+                );
+            }
         }
     }
 
@@ -1657,18 +1692,39 @@ impl OwnerReleaseRetry {
     async fn attempt(&mut self, catalog: &SharedCatalog) {
         let mut released = 0_usize;
         let mut lapsed = 0_usize;
-        while let Some((deadline, item)) = self.items.pop_front() {
-            if tokio::time::Instant::now() >= deadline {
-                lapsed = lapsed.saturating_add(1);
-                self.failed = true;
-                continue;
+        // One to see whether the catalog answers again, then many.
+        let mut together = 1;
+        loop {
+            let now = tokio::time::Instant::now();
+            let mut deadlines = Vec::new();
+            let mut items = Vec::new();
+            while items.len() < together
+                && let Some((deadline, item)) = self.items.pop_front()
+            {
+                if now >= deadline {
+                    lapsed = lapsed.saturating_add(1);
+                    self.failed = true;
+                } else {
+                    deadlines.push(deadline);
+                    items.push(item);
+                }
             }
-            if try_release_cleanup_item(catalog, &item).await {
-                released = released.saturating_add(1);
-            } else {
-                self.items.push_front((deadline, item));
+            if items.is_empty() {
                 break;
             }
+            let sent = items.len();
+            let left = release_together(catalog, items).await;
+            released = released.saturating_add(sent - left.len());
+            if !left.is_empty() {
+                // The latest of these deadlines: never earlier than its own,
+                // and they were kept within moments of each other.
+                let deadline = deadlines.pop().expect("one for each item");
+                for item in left.into_iter().rev() {
+                    self.items.push_front((deadline, item));
+                }
+                break;
+            }
+            together = RELEASED_TOGETHER;
         }
         self.next_attempt = tokio::time::Instant::now() + OWNER_RELEASE_RETRY_INTERVAL;
         if released > 0 || lapsed > 0 {
@@ -2586,10 +2642,20 @@ impl CleanupWorker {
                 let Some(item) = item else {
                     break;
                 };
-                retry.release_or_keep(&worker_catalog, item).await;
-                // The item has left the queue either way: a kept one is the
+                let mut items = vec![item];
+                while items.len() < RELEASED_TOGETHER
+                    && let Ok(item) = rx.try_recv()
+                {
+                    items.push(item);
+                }
+                let taken = items.len();
+                if !worker_backlog.is_empty() {
+                    worker_notify.notify_one();
+                }
+                retry.release_or_keep(&worker_catalog, items).await;
+                // They have left the queue either way: a kept one is the
                 // retry list's, and must not hold relay shutdown open.
-                worker_pending.fetch_sub(1, Ordering::AcqRel);
+                worker_pending.fetch_sub(taken, Ordering::AcqRel);
                 if !worker_backlog.is_empty() {
                     worker_notify.notify_one();
                 }
@@ -3047,7 +3113,8 @@ impl UserSessionScope {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// In this order, so that a device is found without its key.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct PendingRegistrationKey {
     device_id: Uuid,
     spki: String,
@@ -3279,6 +3346,12 @@ pub(crate) struct DataRegistration {
     /// Set only on a rotation candidate that is warmed.
     pub(crate) warm: Option<WarmCandidate>,
     disconnecting: Arc<AtomicBool>,
+    /// Cancelled when the session ends. What is still queued then must not
+    /// be written any more.
+    pub(crate) ended: CancellationToken,
+    /// Cancelled first when the relay stops as planned: what is queued is
+    /// still written, and nothing is read any more.
+    pub(crate) draining: CancellationToken,
     /// For the guard of this socket.
     pub(crate) place: Option<CleanupPlace>,
 }
@@ -3456,6 +3529,11 @@ struct QueueUsage {
 }
 
 impl QueueBudget {
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> usize {
+        self.usage.bytes.load(Ordering::Acquire)
+    }
+
     fn new(limit: usize) -> Self {
         Self::with_control_reserve(limit, RESERVED_CONTROL_BYTES.min(limit / 2))
     }
@@ -4979,6 +5057,38 @@ struct RecoveryRuntime {
     unclassified_frames: VecDeque<(CarrierKey, HeldFrame, usize)>,
 }
 
+/// The end of one device session, as its data sockets see it.
+///
+/// Closing a session removes it from the actor at once, but its data sockets
+/// are other tasks, each with a queue of frames that were admitted before.
+/// They check this before each write, so an exit that is revoked, or whose
+/// owner lease is lost, gets no more than the frame already being written.
+/// Dropping the session ends it too, whatever dropped it. A stop of the relay
+/// that was asked for is the one end that lets the queue out, for the time
+/// that the stop may take.
+#[derive(Debug, Default)]
+struct SessionEnd {
+    ended: CancellationToken,
+    /// The queue goes out, and nothing that the exit says counts any more.
+    draining: CancellationToken,
+}
+
+impl SessionEnd {
+    fn drain(&self) {
+        self.draining.cancel();
+    }
+
+    fn now(&self) {
+        self.ended.cancel();
+    }
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        self.now();
+    }
+}
+
 struct DeviceSession {
     identity: DeviceIdentity,
     owner: OwnerToken,
@@ -5063,14 +5173,16 @@ struct DeviceSession {
     queue_budget: QueueBudget,
     /// Ends the checks of a held idle session with the session itself.
     identity_recheck: Option<tokio_util::sync::DropGuard>,
+    /// Whether this session's device needs to be read again (M6-C900).
+    settled: device_changes::Settled,
     last_lease_renewal: Instant,
     /// Whether a maintenance round is in flight and whether the last lease
     /// renewal has an unknown outcome (see [`UnknownOwnerWrite`]).  Changed
     /// only by [`LeaseMaintenance::on_event`].
     lease_maintenance: LeaseMaintenance,
-    /// The next round can't wait until the lease is due.
-    check_identity_now: bool,
     closed: bool,
+    /// Tells every data socket of this session to write nothing more.
+    end: SessionEnd,
     /// M3-16: the connector advertised `principal-sessions-end-v1` in HELLO.
     /// A connector that did not (the v0.1.0 tester release among them)
     /// refuses an unknown control kind by ending its whole session, so the
@@ -5301,17 +5413,17 @@ enum Command {
         /// What a renewal came to, and when it was asked for: that is when
         /// the lease that it left starts.
         renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
-        identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
+        /// `None` when the device needed no read (M6-C900).
+        identity: Option<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>,
+    },
+    DeviceChanges {
+        asked: Instant,
+        answer: Box<device_changes::Answer>,
     },
     IdentityRechecked {
         key: SessionKey,
         deadline: Instant,
         read: Box<idle_identity::ReadResult>,
-    },
-    /// One read of the catalog's log of revoked devices.
-    IdentityLogRead {
-        started: Instant,
-        changes: Result<tunnel_catalog::IdentityChanges, CatalogError>,
     },
     /// The authoritative owner read issued for a session whose renewal has
     /// an unknown outcome.
@@ -5463,9 +5575,9 @@ impl Command {
             | Self::FinishHttpStream { key, .. }
             | Self::GrowHttpResponse { key, .. }
             | Self::ResetHttpStream { key, .. } => HttpMaintenanceScope::Session(key.scope()),
-            Self::WatchPrincipalSessions { .. }
-            | Self::PrincipalWatchChecked { .. }
-            | Self::IdentityLogRead { .. } => HttpMaintenanceScope::None,
+            Self::WatchPrincipalSessions { .. } | Self::PrincipalWatchChecked { .. } => {
+                HttpMaintenanceScope::None
+            }
             Self::InboundData { carrier, .. }
             | Self::PollWriterBarrier(carrier)
             | Self::WarmReady(carrier)
@@ -5473,6 +5585,7 @@ impl Command {
                 HttpMaintenanceScope::Session(carrier.session.scope())
             }
             Self::Snapshot { .. }
+            | Self::DeviceChanges { .. }
             | Self::MetricsSnapshot { .. }
             | Self::RecordConsumerResponseTimeout { .. }
             | Self::HttpGroupMemberAvailability { .. }
@@ -5732,6 +5845,8 @@ pub struct RelayHandle {
     http_hop_aggregates: crate::http::forward::HopAggregates,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
+    /// See [`RelayActor::fault`].
+    fault: CancellationToken,
     background_failure: Arc<AtomicBool>,
     /// Set by `close_all` when every owner release it had to run ran inside
     /// the shutdown deadline (task row E1-33).
@@ -5888,6 +6003,23 @@ impl RelayHandle {
         .await;
     }
 
+    /// Queue one message for the session's data carrier, as the actor does,
+    /// and wait for its place in the queue.
+    pub(crate) async fn queue_message_for_test(&self, key: SessionKey, bytes: Vec<u8>) {
+        let (writer, budget) = self
+            .mutate_for_test(move |actor| {
+                let session = actor.sessions.get(&key.scope()).expect("session");
+                let carrier = session.active_carrier.as_ref().expect("an active carrier");
+                (carrier.tx.clone(), session.queue_budget.clone())
+            })
+            .await;
+        let place = writer.reserve().await.expect("the carrier's writer");
+        while !budget.reserve_data(bytes.len()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        place.send(DataOutbound::Binary(QueuedBytes::new(bytes, budget)));
+    }
+
     /// Take the session's data carrier away. Until it is back, each OPEN is
     /// refused `OwnerNotReady`, as in a data recovery.
     pub(crate) async fn take_carrier_for_test(&self, key: SessionKey) -> CarrierForTest {
@@ -5904,6 +6036,78 @@ impl RelayHandle {
             session.active_carrier = Some(carrier.0);
         })
         .await;
+    }
+
+    /// The room that the queued messages of a session take.
+    pub(crate) async fn queue_budget_for_test(&self, key: SessionKey) -> QueueBudget {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get(&key.scope()).expect("session");
+            session.queue_budget.clone()
+        })
+        .await
+    }
+
+    /// Make the actor stop because of a fault of its own.
+    pub(crate) async fn fail_for_test(&self, panic: bool) {
+        self.mutate_for_test(move |actor| {
+            if panic {
+                actor
+                    .background_tasks
+                    .spawn(async { panic!("a background task fails, as the test asks") });
+            } else {
+                actor
+                    .terminal_cleanup_overflowed
+                    .store(true, Ordering::Release);
+                actor.terminal_cleanup_notify.notify_one();
+            }
+        })
+        .await;
+    }
+
+    /// Stop the relay as a listener that ended by itself does.
+    pub(crate) fn fail_elsewhere_for_test(&self) {
+        self.fault.cancel();
+        self.cancel.cancel();
+    }
+
+    /// Let a background task panic, but only once the actor is stopping and
+    /// has closed its sessions.
+    pub(crate) async fn fail_while_stopping_for_test(&self) {
+        self.mutate_for_test(move |actor| {
+            let shutdown = actor.options.shutdown.clone();
+            actor.background_tasks.spawn(async move {
+                shutdown.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                panic!("a background task fails, as the test asks")
+            });
+        })
+        .await;
+    }
+
+    /// Ask to be told once everything queued before is written.
+    pub(crate) async fn queue_barrier_for_test(&self, key: SessionKey) -> oneshot::Receiver<()> {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get(&key.scope()).expect("session");
+            let tx = session.data_tx().expect("an active carrier");
+            let (done, written) = oneshot::channel();
+            tx.try_send(DataOutbound::Barrier(done)).expect("room");
+            written
+        })
+        .await
+    }
+
+    /// Queue data frames for the session's exit as an admitted call would.
+    /// Returns how many of them its socket has not taken yet.
+    pub(crate) async fn queue_data_for_test(&self, key: SessionKey, frames: Vec<Vec<u8>>) -> usize {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get(&key.scope()).expect("session");
+            let tx = session.data_tx().expect("an active carrier");
+            for frame in frames {
+                queue_data(tx, &session.queue_budget, frame).expect("room in the queue");
+            }
+            data_occupancy(tx).depth
+        })
+        .await
     }
 
     async fn mutate_for_test<T: Send + 'static>(
@@ -5970,6 +6174,7 @@ impl RelayHandle {
         let actor_completion = ActorCompletion::default();
         let maintenance_completion = ActorCompletion::default();
         let background_failure = Arc::new(AtomicBool::new(false));
+        let fault = CancellationToken::new();
         let owner_release_complete = Arc::new(AtomicBool::new(false));
         let consumer_chunk_reads = Arc::new(AtomicU64::new(0));
         let claim_handoffs = ClaimHandoffs::default();
@@ -6003,6 +6208,7 @@ impl RelayHandle {
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
+            fault: fault.clone(),
             owner_release_complete: owner_release_complete.clone(),
             candidate_attach_readiness: watch::channel(None).0,
             node_fence: node_fence.clone(),
@@ -6023,12 +6229,14 @@ impl RelayHandle {
             rx,
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: terminal_cleanup.overflowed.clone(),
+            draining: Vec::new(),
+            fault: fault.clone(),
             terminal_cleanup_notify: terminal_cleanup.notify.clone(),
             sessions: HashMap::new(),
             active_sessions_by_user: HashMap::new(),
             connector_rejected_tenants: Default::default(),
             registering: HashSet::new(),
-            pending_registering: HashSet::new(),
+            pending_registering: BTreeSet::new(),
             tickets: HashMap::new(),
             owner_forgets: HashMap::new(),
             principal_watches: HashMap::new(),
@@ -6041,7 +6249,7 @@ impl RelayHandle {
             )),
             admission_turns: Arc::new(tokio::sync::Semaphore::new(MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
-            identity_log: Default::default(),
+            device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
             session_terminal_events: VecDeque::new(),
@@ -6139,6 +6347,7 @@ impl RelayHandle {
             .await
             .is_err();
             if failed && !maintenance_shared_cancel.is_cancelled() {
+                fault.cancel();
                 maintenance_shared_cancel.cancel();
             }
             completion.completion.mark_done(failed);
@@ -7374,6 +7583,13 @@ struct RelayActor {
     rx: mpsc::Receiver<Command>,
     terminal_cleanup_rx: mpsc::Receiver<TerminalCleanup>,
     terminal_cleanup_overflowed: Arc<AtomicBool>,
+    /// Sessions that a planned stop has closed and whose sockets still write
+    /// what was queued. Dropping an entry ends that.
+    draining: Vec<SessionEnd>,
+    /// A fault anywhere in this relay. Whoever stops the relay because of one
+    /// cancels this before the shared token, which looks the same for every
+    /// stop. It ends `draining` too.
+    fault: CancellationToken,
     terminal_cleanup_notify: Arc<Notify>,
     sessions: HashMap<DeviceScope, DeviceSession>,
     /// Exact active-session counts keyed by tenant and device owner user.
@@ -7389,7 +7605,7 @@ struct RelayActor {
     /// tenant is learned from the catalog asynchronously, so this bounded
     /// pre-resolution set is keyed by the complete observed credential rather
     /// than collapsing distinct tenant/device pairs onto a UUID.
-    pending_registering: HashSet<PendingRegistrationKey>,
+    pending_registering: BTreeSet<PendingRegistrationKey>,
     tickets: HashMap<String, Ticket>,
     /// Owner-originated STREAM_FORGETs waiting for bounded control-queue
     /// capacity. The complete SessionKey fences a retry from a successor
@@ -7412,7 +7628,8 @@ struct RelayActor {
     /// bounded maintenance tick; the next tick resumes after it so identity
     /// re-checks rotate fairly when sessions exceed the per-tick bound.
     maintenance_cursor: Option<DeviceScope>,
-    identity_log: identity_changes::IdentityLog,
+    /// Whether any known device changed (M6-C900).
+    device_watch: device_changes::DeviceWatch,
     /// Exact keys waiting for a maintenance round.  The entry set is bounded
     /// by the configured session ceiling and contains no payload or authority
     /// strings; those are cloned only at dispatch time.
@@ -7669,6 +7886,23 @@ impl RelayActor {
         self.close_all().await;
     }
 
+    /// The relay is closing because it was asked to, and no fault showed up
+    /// meanwhile that its loop had not come to yet.
+    fn stops_as_planned(&self) -> bool {
+        self.lifecycle == ActorLifecycle::Closing(StopCause::Requested)
+            && !self.fault.is_cancelled()
+            && !self.terminal_cleanup_overflowed.load(Ordering::Acquire)
+            && !self.background_failure.load(Ordering::Acquire)
+    }
+
+    /// A stop that began as planned may meet a fault later. What the closed
+    /// sessions still have queued is not to be trusted then either.
+    fn end_draining_at_fault(&self) {
+        if !self.stops_as_planned() {
+            self.fault.cancel();
+        }
+    }
+
     /// The only place the actor's lifecycle changes.
     fn lifecycle_event(
         &mut self,
@@ -7728,6 +7962,7 @@ impl RelayActor {
                     );
                     if error.is_panic() {
                         self.background_failure.store(true, Ordering::Release);
+                        self.end_draining_at_fault();
                     }
                 }
                 Ok(None) => break,
@@ -7751,6 +7986,7 @@ impl RelayActor {
         }
         if !joined {
             self.background_failure.store(true, Ordering::Release);
+            self.end_draining_at_fault();
         }
         joined
     }
@@ -7946,7 +8182,10 @@ impl RelayActor {
                 renewed,
                 identity,
             } => {
-                self.finish_maintenance(key, renewed, identity).await;
+                self.finish_maintenance_round(key, renewed, identity).await;
+            }
+            Command::DeviceChanges { asked, answer } => {
+                self.finish_device_changes(asked, *answer);
             }
             Command::IdentityRechecked {
                 key,
@@ -7955,9 +8194,6 @@ impl RelayActor {
             } => {
                 self.finish_idle_identity_recheck(key, deadline, *read)
                     .await;
-            }
-            Command::IdentityLogRead { started, changes } => {
-                self.finish_identity_log_read(started, changes);
             }
             Command::OwnerWriteReconciled { key, read } => {
                 self.finish_owner_write_reconciliation(key, read).await;
@@ -8116,7 +8352,9 @@ impl RelayActor {
                 let session = self.sessions.get(&scope);
                 let held = if session.is_some_and(|it| !it.closed && it.owner == owner) {
                     Custody::Held
-                } else if self.registering.contains(&scope) {
+                } else if self.registering.contains(&scope)
+                    || self.pending_registration(owner.device_id)
+                {
                     Custody::Coming
                 } else {
                     Custody::Gone
@@ -8336,7 +8574,7 @@ impl RelayActor {
         let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
-                let _turn = admission_turn(turns, &mut response).await?;
+                let _turn = admission_turn(turns, &mut response, &cancel).await?;
                 let at = Utc::now();
                 let device_identity = catalog
                     .resolve_device(&spki, at)
@@ -8366,6 +8604,9 @@ impl RelayActor {
                 };
                 if response.is_closed() {
                     return Err(DEVICE_LEFT.into());
+                }
+                if cancel.is_cancelled() {
+                    return Err(RelayError::Shutdown.into());
                 }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
@@ -8523,7 +8764,7 @@ impl RelayActor {
         let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
-                let _turn = admission_turn(turns, &mut response).await?;
+                let _turn = admission_turn(turns, &mut response, &cancel).await?;
                 let at = Utc::now();
                 let session_id = wire::random_token();
                 let lease_expires_at = at
@@ -8540,6 +8781,9 @@ impl RelayActor {
                 };
                 if response.is_closed() {
                     return Err(DEVICE_LEFT.into());
+                }
+                if cancel.is_cancelled() {
+                    return Err(RelayError::Shutdown.into());
                 }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
@@ -8624,6 +8868,17 @@ impl RelayActor {
             )
             .await;
         });
+    }
+
+    /// Whether a device with this id registers over its own TLS connection.
+    /// Its tenant is not known yet.
+    fn pending_registration(&self, device_id: Uuid) -> bool {
+        let first = PendingRegistrationKey {
+            device_id,
+            spki: String::new(),
+        };
+        let mut from = self.pending_registering.range(first..);
+        from.next().is_some_and(|key| key.device_id == device_id)
     }
 
     async fn enqueue_cleanup(&mut self, owner: OwnerToken) {
@@ -9146,11 +9401,11 @@ impl RelayActor {
                 queued_bytes: 0,
                 queue_budget: queue_budget.clone(),
                 identity_recheck: None,
+                settled: Default::default(),
                 last_lease_renewal: Instant::now(),
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
-                // Its identity was read before it was here to be found.
-                check_identity_now: self.reads_identity_log(),
                 closed: false,
+                end: Default::default(),
                 principal_sessions_end: advertises_principal_sessions_end,
                 http_windows: http_stream::HttpWindows::negotiate_configured_with_pool(
                     &queue_budget,
@@ -9611,6 +9866,7 @@ impl RelayActor {
             connection_id: ticket.connection_id.clone(),
         };
         let context = carrier.context();
+        let (ended, draining) = (session.end.ended.clone(), session.end.draining.clone());
         if let Some(purpose) = ticket.kind.candidate_purpose() {
             let Some(rotation) = session.rotation.as_mut() else {
                 return Err(RelayError::Conflict("rotation candidate is not expected"));
@@ -9709,6 +9965,8 @@ impl RelayActor {
             rx,
             warm: None,
             disconnecting,
+            ended,
+            draining,
             place: None,
         })
     }
@@ -12152,6 +12410,30 @@ impl RelayActor {
         let StreamWriteReply::Echo(response) = response else {
             return;
         };
+        // MPATH-06: a live writer that is only full for a moment is back
+        // pressure for an echo record too, as it is for a raw chunk above
+        // (M6-C190).  Refusing it closed the consumer's stream when many
+        // records were due at once, as after a handover on a busy machine.
+        // Nothing is sequenced for a parked record.
+        if echo_waits_for_writer(data_tx, record_len) {
+            if stream.pending_records.len() < max_pending_operations
+                && stream.pending_record_bytes.saturating_add(body.len()) <= max_queue_bytes
+                && reserve_m2_bytes(&queue_budget, stream, body.len())
+            {
+                stream.pending_record_bytes =
+                    stream.pending_record_bytes.saturating_add(body.len());
+                stream
+                    .pending_records
+                    .push_front((body, StreamWriteReply::Echo(response)));
+                self.http_maintenance.note_writer_held(&key, stream_id);
+            } else {
+                let _ = response.send(Err(EchoOutcome::Failure {
+                    code: "RESOURCE_EXHAUSTED",
+                    execution: "not_dispatched",
+                }));
+            }
+            return;
+        }
         let mut record = Vec::with_capacity(record_len);
         record.extend_from_slice(&record_len_u32.to_be_bytes());
         record.extend_from_slice(&body);
@@ -12326,8 +12608,8 @@ impl RelayActor {
                     // A parked body is already charged. Keep it in place
                     // until its encoding would also fit. Never return a
                     // parked record to the pump or let a FIN pass it.
-                    let needs_writer = raw
-                        && (writer.capacity()
+                    let needs_writer = if raw {
+                        writer.capacity()
                             < record_len.div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN).max(1)
                             || (matches!(response, StreamWriteReply::Http(_))
                                 && !writer.is_closed()
@@ -12335,7 +12617,10 @@ impl RelayActor {
                                     &session.queue_budget,
                                     record_len,
                                     body.len(),
-                                )));
+                                ))
+                    } else {
+                        echo_waits_for_writer(writer, record_len)
+                    };
                     let record_len = u64::try_from(record_len).ok()?;
                     Some((
                         body.len(),
@@ -12392,8 +12677,8 @@ impl RelayActor {
         }
     }
 
-    /// Retry every HTTP stream whose head record a full writer queue parked
-    /// (M6-C190), data first and then any terminal waiting behind it.  A
+    /// Retry every stream whose head record a full writer queue parked
+    /// (M6-C190, MPATH-06), data first and then any terminal waiting behind it.  A
     /// no-op when nothing is parked.  This is the explicit fleet-wide pass;
     /// ordinary command and tick paths use [`Self::retry_writer_held_http_for`]
     /// so a parked session is not rescanned once per sibling session.
@@ -21423,6 +21708,8 @@ impl RelayActor {
         let tick_started = Instant::now();
         self.close_sessions_when_node_fenced().await;
         let now = Instant::now();
+        let wall = Utc::now();
+        self.ask_for_device_changes();
         let mut keys = Vec::new();
         let mut maintenance_epoch = Vec::with_capacity(self.sessions.len());
         let mut oldest_confirmed_lease_age = Duration::ZERO;
@@ -21444,10 +21731,9 @@ impl RelayActor {
                 if !session.lease_maintenance.is_in_flight() {
                     maintenance_epoch.push(MaintenanceEpochKey {
                         scope: session.key.scope(),
-                        last_lease_renewal: self
-                            .identity_check_due(session, now)
-                            .unwrap_or(session.last_lease_renewal),
+                        last_lease_renewal: session.last_lease_renewal,
                         owner_write_unknown: false,
+                        settled: self.device_watch.is_settled(&session.settled, now, wall),
                     });
                 }
             } else {
@@ -21650,10 +21936,9 @@ impl RelayActor {
             }
             maintenance_epoch.push(MaintenanceEpochKey {
                 scope: key.scope(),
-                last_lease_renewal: self
-                    .identity_check_due(session, now)
-                    .unwrap_or(session.last_lease_renewal),
+                last_lease_renewal: session.last_lease_renewal,
                 owner_write_unknown: session.lease_maintenance.is_outcome_unknown(),
+                settled: self.device_watch.is_settled(&session.settled, now, wall),
             });
         }
         for (key, close_reason) in self.start_scheduled_rotations(due_rotations, &keys) {
@@ -21661,7 +21946,6 @@ impl RelayActor {
             self.close_session(&key, close_reason).await;
         }
         self.start_maintenance_epoch(maintenance_epoch);
-        self.read_identity_log();
         // Sessions omitted by only_authority_due have no streams, an
         // inactive freeze and no rotation work. Recheck every other exact
         // key after rotation and closure, including in-flight lease reads.
@@ -21683,11 +21967,14 @@ impl RelayActor {
     /// result callbacks refill the 64 authority slots without another session
     /// scan.
     fn start_maintenance_epoch(&mut self, mut epoch: Vec<MaintenanceEpochKey>) {
+        self.device_watch.taken = 0;
         if epoch.is_empty() {
             self.pump_maintenance();
             return;
         }
-        let eligible = epoch.len();
+        // Of all sessions: those with a round under way now are due as well
+        // before the fourth round.
+        let eligible = epoch.len().max(self.sessions.len());
         let owner_lease = self.options.owner_lease;
         let backlog_capacity = self.maintenance_backlog_capacity();
         let now = Instant::now();
@@ -21701,6 +21988,7 @@ impl RelayActor {
             })
             .collect();
         let mut rechecks = epoch;
+        rechecks.retain(|candidate| !candidate.settled);
         // A single epoch partitions distinct session scopes. Its own
         // renewals cannot overlap the rechecks. Only a previous backlog
         // can preempt the prefix under normal operation.
@@ -21720,11 +22008,22 @@ impl RelayActor {
             }
         }
 
+        let target = maintenance_recheck_target(eligible, rechecks.len());
+        self.start_rechecks(rechecks, target, had_backlog);
+        self.pump_maintenance();
+    }
+
+    /// Queue the next `target` of these devices for a read, in their turn.
+    fn start_rechecks(
+        &mut self,
+        mut rechecks: Vec<MaintenanceEpochKey>,
+        target: usize,
+        had_backlog: bool,
+    ) {
+        let backlog_capacity = self.maintenance_backlog_capacity();
         let available = backlog_capacity.saturating_sub(self.maintenance_backlog.len());
-        let mut target = maintenance_recheck_target(eligible, rechecks.len()).min(available);
-        if self.identity_log_covers_everyone() {
-            target = 0;
-        }
+        let target = target.min(available);
+        self.device_watch.taken += target;
         if target > 0 {
             let cursor = self.maintenance_cursor.clone();
             if had_backlog {
@@ -21747,7 +22046,6 @@ impl RelayActor {
                 );
             }
         }
-        self.pump_maintenance();
     }
 
     fn retain_unqueued_maintenance_rechecks(&self, rechecks: &mut Vec<MaintenanceEpochKey>) {
@@ -21796,7 +22094,8 @@ impl RelayActor {
             let Some((key, origin)) = self.maintenance_backlog.pop_next() else {
                 break;
             };
-            let Some((owner_write_unknown, renew, spki, owner)) =
+            let (now, wall) = (Instant::now(), Utc::now());
+            let Some((owner_write_unknown, renew, read, spki, owner)) =
                 self.sessions.get(&key.scope()).and_then(|session| {
                     if session.closed
                         || session.key != key
@@ -21806,11 +22105,17 @@ impl RelayActor {
                     }
                     let owner_write_unknown = session.lease_maintenance.is_outcome_unknown();
                     let renew = owner_write_unknown
-                        || session.check_identity_now
                         || session.last_lease_renewal.elapsed() >= self.options.owner_lease / 3;
+                    let read = !owner_write_unknown
+                        && !self.device_watch.is_settled(&session.settled, now, wall);
+                    if !renew && !read {
+                        // Its device was read since it was queued.
+                        return None;
+                    }
                     Some((
                         owner_write_unknown,
                         renew,
+                        read,
                         (!owner_write_unknown).then(|| session.identity.spki_fingerprint.clone()),
                         renew.then(|| session.owner.clone()),
                     ))
@@ -21830,8 +22135,7 @@ impl RelayActor {
             {
                 continue;
             }
-            // A readback asks nothing about the identity.
-            session.check_identity_now &= owner_write_unknown;
+            self.device_watch.ask(&mut session.settled);
             self.maintenance_in_flight += 1;
             if owner_write_unknown || renew {
                 // Count the authority operation actually dispatched, rather
@@ -21914,16 +22218,21 @@ impl RelayActor {
                 };
                 let spki = spki.expect("ordinary maintenance has an SPKI fingerprint");
                 let started = Instant::now();
-                let identity = catalog
-                    .resolve_device(&spki, Utc::now())
-                    .await
-                    .map_err(|error| {
+                // A refused renewal can be the first sign of a revocation,
+                // which ends the session for another reason than a new owner.
+                let read = read || matches!(renewed, Some((_, Ok(false))));
+                let identity = if read {
+                    let identity = catalog.resolve_device(&spki, Utc::now()).await;
+                    Some(identity.map_err(|error| {
                         MaintenanceAuthorityFailure::from_catalog(
                             MaintenanceAuthorityOperation::ResolveDevice,
                             &error,
                             started.elapsed(),
                         )
-                    });
+                    }))
+                } else {
+                    None
+                };
                 send_background_command(
                     &cancel,
                     &command_tx,
@@ -22077,11 +22386,22 @@ impl RelayActor {
         }
     }
 
+    #[cfg(test)]
     async fn finish_maintenance(
         &mut self,
         key: SessionKey,
         renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
         identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
+    ) {
+        self.finish_maintenance_round(key, renewed, Some(identity))
+            .await;
+    }
+
+    async fn finish_maintenance_round(
+        &mut self,
+        key: SessionKey,
+        renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
+        identity: Option<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>,
     ) {
         self.maintenance_round_returned();
         // A renewal that timed out before it was sent changed nothing, and the
@@ -22091,7 +22411,7 @@ impl RelayActor {
             &renewed,
             Some((_, Err(error))) if error.category == MaintenanceAuthorityCategory::Timeout
         );
-        if let Err(error) = &identity
+        if let Some(Err(error)) = &identity
             && (renewal_not_sent || matches!(renewed, None | Some((_, Ok(true)))))
         {
             if let Some((asked, Ok(true))) = renewed
@@ -22117,7 +22437,12 @@ impl RelayActor {
         let mut renew_error = false;
         let mut unknown_owner_write = false;
         let node_fenced = self.node_fence.is_fenced();
-        if let Some(session) = self.session_mut(&key) {
+        let device_watch = &self.device_watch;
+        if let Some(session) = self
+            .sessions
+            .get_mut(&key.scope())
+            .filter(|session| session.key == key)
+        {
             // The round is settled here; only a renewal whose reply was lost
             // leaves the unknown-outcome state behind.
             let lost_reply = match &renewed {
@@ -22168,7 +22493,8 @@ impl RelayActor {
                         renew_error = error.operation == MaintenanceAuthorityOperation::RenewOwner
                             && error.category != MaintenanceAuthorityCategory::OutcomeUnknown;
                         // The next tick tries again while there is a lease to
-                        // renew.  The identity below was read in this round.
+                        // renew.  The identity below was read in this round,
+                        // or is as it was last read.
                         if !renewal_not_sent || session.last_lease_renewal.elapsed() >= lease {
                             authority_failure = Some(error);
                             close_reason = Some(AUTHORITY_UNAVAILABLE);
@@ -22177,15 +22503,21 @@ impl RelayActor {
                 }
             }
             match identity {
-                Ok(Some(current))
+                // Nothing changed since the last read, and the credential of
+                // that read is still valid (M6-C900).
+                None => {}
+                Some(Ok(Some(current)))
                     if current.tenant_id == key.tenant_id
                         && current.device_id == key.device_id
                         && current.device_version == session.identity.device_version
                         && current.spki_fingerprint == session.identity.spki_fingerprint
                         && current.device_active
                         && current.credential_active
-                        && current.credential_revoked_at.is_none() => {}
-                Ok(None) | Ok(Some(_)) => {
+                        && current.credential_revoked_at.is_none() =>
+                {
+                    device_watch.settle(&mut session.settled, &current);
+                }
+                Some(Ok(_)) => {
                     // A confirmed authorization denial is more specific than
                     // an independent authority error, and it also outranks a
                     // failed renewal seen in the same round: revoking a
@@ -22199,7 +22531,7 @@ impl RelayActor {
                     // with a still-authorized identity stays OWNER_FENCED.
                     close_reason = Some("AUTHORIZATION_REVOKED");
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     if error.operation == MaintenanceAuthorityOperation::ResolveDevice {
                         identity_lookup_timeout =
                             Some(error.category == MaintenanceAuthorityCategory::Timeout);
@@ -22654,6 +22986,13 @@ impl RelayActor {
         let Some(mut session) = self.remove_session(&key.scope()) else {
             return;
         };
+        // Before anything else, the release of the owner above all: no data
+        // socket of this session writes another queued frame.
+        if self.stops_as_planned() {
+            self.draining.push(std::mem::take(&mut session.end));
+        } else {
+            session.end.now();
+        }
         self.deadline_wakes.remove(key);
         self.http_maintenance.status_wakes.remove(key);
         self.http_maintenance.writer_held.remove(key);
@@ -22917,6 +23256,13 @@ impl RelayActor {
             );
         }
         let deadline = tokio::time::Instant::now() + CLEANUP_SHUTDOWN_TIMEOUT;
+        // From here on no exit is listened to. Otherwise its last words could
+        // cost it what is still queued for it.
+        if self.stops_as_planned() {
+            for session in self.sessions.values() {
+                session.end.drain();
+            }
+        }
         let refused_count = owner_cleanup_dispatcher(&self.cleanup)
             .map(|dispatcher| dispatcher.refused_count.clone());
         // Stop every background result sender before the actor stops draining
@@ -22947,6 +23293,18 @@ impl RelayActor {
         for key in keys {
             self.close_session(&key, "SHUTDOWN").await;
         }
+        // The sockets of these sessions end by themselves behind their
+        // queues. One that is stuck by then is broken off like any other, and
+        // all of them are at the first fault that shows up until then.
+        let draining = std::mem::take(&mut self.draining);
+        if !draining.is_empty() {
+            let fault = self.fault.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout_at(deadline, fault.cancelled()).await;
+                drop(draining);
+            });
+        }
+        self.end_draining_at_fault();
         self.release_held_opens_at_shutdown();
         self.tickets.clear();
         let graceful_deadline = deadline - CLEANUP_OPERATION_TIMEOUT;
@@ -22988,6 +23346,7 @@ impl RelayActor {
         {
             self.background_failure.store(true, Ordering::Release);
         }
+        self.end_draining_at_fault();
         // Release the guards the worker's queue had no room for, directly
         // against the catalog and fenced exactly as the worker releases them,
         // within what is left of this same deadline (task row M6-C179).  One
@@ -24353,8 +24712,12 @@ fn drop_embedded_request_headers(router: Router, names: &[String]) -> Router {
 /// relay task.  A listener returning while the shared token is still live is
 /// itself a failure: keeping sibling listeners alive would leave a partially
 /// serving relay with inconsistent ownership state.
+///
+/// `fault` is marked first, so that the actor knows such a stop from one that
+/// was asked for.
 fn spawn_transport_listener<F>(
     cancel: CancellationToken,
+    fault: CancellationToken,
     serve: F,
 ) -> JoinHandle<Result<(), tunnel_transport::TransportError>>
 where
@@ -24375,6 +24738,7 @@ where
             result
         };
         if !cancel.is_cancelled() {
+            fault.cancel();
             cancel.cancel();
         }
         result
@@ -25444,6 +25808,7 @@ impl Relay {
                 let peer_planned_for_task = peer_planned_cancel.clone();
                 let peer_state = peer_runtime.clone();
                 let peer_shared_cancel = cancel.clone();
+                let peer_fault = handle.fault.clone();
                 let task = tokio::spawn(async move {
                     let serve = async {
                         // Catch a supervisor panic in this task so the
@@ -25487,6 +25852,7 @@ impl Relay {
                     };
                     peer_state.set_peer_listener_state(PeerListenerState::Draining);
                     if !peer_shared_cancel.is_cancelled() && !planned {
+                        peer_fault.cancel();
                         peer_shared_cancel.cancel();
                     }
                     result
@@ -25568,71 +25934,76 @@ impl Relay {
                         .as_ref()
                         .is_some_and(http::forward::is_http_proxy_only),
                 );
-                let consumer_task = spawn_transport_listener(cancel.clone(), async move {
-                    tunnel_transport::serve_with_http2_window(
-                        consumer_listener,
-                        consumer_router,
-                        consumer_tls,
-                        consumer_cancel,
-                        consumer_socket_options,
-                        request_window,
-                    )
-                    .await
-                });
-                let stop_masque = stop_accepting.clone();
-                let device_task = spawn_transport_listener(cancel.clone(), async move {
-                    if let Some(origin) = listener_options.cloudfront {
-                        return tunnel_transport::serve_with_pinned_origin(
-                            device_listener,
-                            http::cloudfront::with_cloudfront_viewer(device_router, origin.viewer),
-                            device_tls,
-                            device_cancel,
-                            device_socket_options,
-                            origin.pins,
+                let consumer_task =
+                    spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
+                        tunnel_transport::serve_with_http2_window(
+                            consumer_listener,
+                            consumer_router,
+                            consumer_tls,
+                            consumer_cancel,
+                            consumer_socket_options,
+                            request_window,
                         )
-                        .await;
-                    }
-                    let h2 = masque_server.as_ref().map(|_| {
-                        let handler = masque_handler.clone();
-                        let serve: tunnel_transport::AuthenticatedH2 =
-                            Arc::new(move |io, identity, place| {
-                                let handler = handler.clone();
-                                Box::pin(async move {
-                                    let _ = tunnel_masque::serve_h2(
-                                        io,
-                                        identity,
-                                        device_addr,
-                                        handler,
-                                        Box::new(place),
-                                    )
-                                    .await;
-                                })
-                            });
-                        serve
+                        .await
                     });
-                    let tcp = tunnel_transport::serve_with_authenticated_h2(
-                        device_listener,
-                        device_router,
-                        device_tls,
-                        device_cancel.clone(),
-                        device_socket_options,
-                        h2,
-                    );
-                    if let Some(server) = masque_server {
-                        let udp = async move {
-                            server
-                                .serve(masque_handler, stop_masque, device_cancel)
-                                .await
-                                .map_err(|error| {
-                                    tunnel_transport::TransportError::Http(error.to_string())
-                                })
-                        };
-                        tokio::try_join!(tcp, udp)?;
-                        Ok(())
-                    } else {
-                        tcp.await
-                    }
-                });
+                let stop_masque = stop_accepting.clone();
+                let device_task =
+                    spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
+                        if let Some(origin) = listener_options.cloudfront {
+                            return tunnel_transport::serve_with_pinned_origin(
+                                device_listener,
+                                http::cloudfront::with_cloudfront_viewer(
+                                    device_router,
+                                    origin.viewer,
+                                ),
+                                device_tls,
+                                device_cancel,
+                                device_socket_options,
+                                origin.pins,
+                            )
+                            .await;
+                        }
+                        let h2 = masque_server.as_ref().map(|_| {
+                            let handler = masque_handler.clone();
+                            let serve: tunnel_transport::AuthenticatedH2 =
+                                Arc::new(move |io, identity, place| {
+                                    let handler = handler.clone();
+                                    Box::pin(async move {
+                                        let _ = tunnel_masque::serve_h2(
+                                            io,
+                                            identity,
+                                            device_addr,
+                                            handler,
+                                            Box::new(place),
+                                        )
+                                        .await;
+                                    })
+                                });
+                            serve
+                        });
+                        let tcp = tunnel_transport::serve_with_authenticated_h2(
+                            device_listener,
+                            device_router,
+                            device_tls,
+                            device_cancel.clone(),
+                            device_socket_options,
+                            h2,
+                        );
+                        if let Some(server) = masque_server {
+                            let udp = async move {
+                                server
+                                    .serve(masque_handler, stop_masque, device_cancel)
+                                    .await
+                                    .map_err(|error| {
+                                        tunnel_transport::TransportError::Http(error.to_string())
+                                    })
+                            };
+                            tokio::try_join!(tcp, udp)?;
+                            Ok(())
+                        } else {
+                            tcp.await
+                        }
+                    });
                 (consumer_task, device_task, None)
             }
             PublicListeners::Embedded(embedded) => {
@@ -26620,10 +26991,11 @@ mod stream_identity_tests {
             queued_bytes: 0,
             queue_budget: queue_budget.clone(),
             identity_recheck: None,
+            settled: Default::default(),
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
-            check_identity_now: false,
             closed: false,
+            end: Default::default(),
             principal_sessions_end: false,
             http_windows: super::http_stream::HttpWindows::legacy(
                 crate::wire::M2_INITIAL_WINDOW_BYTES,
@@ -26662,6 +27034,8 @@ mod stream_identity_tests {
             rx: command_rx,
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: dispatcher.overflowed.clone(),
+            draining: Vec::new(),
+            fault: tokio_util::sync::CancellationToken::new(),
             terminal_cleanup_notify: dispatcher.notify.clone(),
             sessions,
             active_sessions_by_user,
@@ -26680,7 +27054,7 @@ mod stream_identity_tests {
             )),
             admission_turns: Arc::new(tokio::sync::Semaphore::new(super::MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
-            identity_log: Default::default(),
+            device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
             session_terminal_events: VecDeque::new(),
@@ -28826,10 +29200,11 @@ mod stream_identity_tests {
                     queued_bytes: 0,
                     queue_budget: queue_budget.clone(),
                     identity_recheck: None,
+                    settled: Default::default(),
                     last_lease_renewal: std::time::Instant::now(),
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
-                    check_identity_now: false,
                     closed: false,
+                    end: Default::default(),
                     principal_sessions_end: false,
                     http_windows: super::http_stream::HttpWindows::legacy(
                         crate::wire::M2_INITIAL_WINDOW_BYTES,
@@ -28882,6 +29257,8 @@ mod stream_identity_tests {
         drop(data_receiver);
         let data_registration = DataRegistration {
             disconnecting: Default::default(),
+            ended: Default::default(),
+            draining: Default::default(),
             carrier: carrier.clone(),
             rx: data_rx,
             warm: None,
@@ -33185,10 +33562,11 @@ mod stream_identity_tests {
             queued_bytes: 0,
             queue_budget,
             identity_recheck: None,
+            settled: Default::default(),
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
-            check_identity_now: false,
             closed: false,
+            end: Default::default(),
             principal_sessions_end: false,
             http_windows: super::http_stream::HttpWindows::legacy(
                 crate::wire::M2_INITIAL_WINDOW_BYTES,

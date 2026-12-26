@@ -4038,8 +4038,8 @@ impl PeerClient {
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
-            local_generation,
             silent,
+            local_generation,
             carrier,
             runs_over: self.dialers[carrier].carrier(),
             _connection_permit: connection_permit,
@@ -5767,11 +5767,17 @@ where
                 let connection_bytes = connection_bytes.clone();
                 let connection_diagnostics = connection_diagnostics.clone();
                 let planned = planned.clone();
-                // A caller that has sent its whole request can only give up the
-                // answer. A reset request is found when it is resolved below.
-                let gone = resolver.transport_stream().stopped();
                 stream_tasks.spawn(async move {
-                    let Some(permit) = place.take(&stream_cancel, gone).await else {
+                    let mut resolver = resolver;
+                    let waited = matches!(place, Place::Wait(..));
+                    let mut permit = place.take(&stream_cancel, std::future::pending()).await;
+                    // A caller that has sent its whole request can only give up
+                    // the answer. A reset request is found when it is resolved
+                    // below.
+                    if waited && permit.is_some() && resolver.transport_stream().is_stopped() {
+                        permit = None;
+                    }
+                    let Some(permit) = permit else {
                         if let Some(connection_diagnostics) = &connection_diagnostics {
                             connection_diagnostics.requests.record_refused();
                         }

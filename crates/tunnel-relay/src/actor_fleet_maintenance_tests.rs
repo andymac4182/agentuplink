@@ -29,6 +29,7 @@ fn epoch_key(index: usize) -> MaintenanceEpochKey {
         scope: key(index).scope(),
         last_lease_renewal: Instant::now(),
         owner_write_unknown: false,
+        settled: false,
     }
 }
 
@@ -649,6 +650,77 @@ async fn result_callbacks_refill_the_cap_without_waiting_for_a_tick() {
     assert_eq!(actor.maintenance_backlog.len(), 0);
 }
 
+/// A change that names no device, as one by an older release, starts the read
+/// of all devices with the answer, and the last is read three rounds later. No
+/// round reads more than its quarter for it (M6-C900).
+#[tokio::test]
+async fn a_change_without_a_name_is_read_in_quarters_that_start_with_the_answer() {
+    const DEVICES: usize = 300;
+    let mut actor = actor_with_sessions(DEVICES);
+    // Take each read that was queued or sent, as if it was answered at once.
+    let answer = async |actor: &mut RelayActor| {
+        let mut read = HashSet::new();
+        while actor.maintenance_in_flight > 0 {
+            let sent: Vec<_> = actor
+                .sessions
+                .values()
+                .filter(|session| session.lease_maintenance.is_in_flight())
+                .map(|session| (session.key.clone(), session.identity.clone()))
+                .collect();
+            for (key, identity) in sent {
+                read.insert(key.device_id);
+                actor
+                    .finish_maintenance(key, None, Ok(Some(identity)))
+                    .await;
+            }
+        }
+        assert_eq!(actor.maintenance_backlog.len(), 0);
+        read
+    };
+    let any = |number| {
+        let mark = tunnel_catalog::DeviceChangeMark {
+            redis_run: "run".into(),
+            number,
+        };
+        Ok(Some(tunnel_catalog::DeviceChanges {
+            mark,
+            devices: None,
+            more: false,
+        }))
+    };
+    let mut seen = HashSet::new();
+    for round in 0..4 {
+        actor.tick().await;
+        if round == 0 {
+            // The tick took a quarter before the answer, so that is all.
+            assert_eq!(answer(&mut actor).await.len(), DEVICES / 4);
+            actor.finish_device_changes(Instant::now(), any(1));
+            assert_eq!(answer(&mut actor).await.len(), 0);
+        }
+        answer(&mut actor).await;
+    }
+    actor.tick().await;
+    answer(&mut actor).await;
+    // All are settled but two, whose turn it is anyway. That round's quarter
+    // is a whole one all the same, or two would be left for a fifth round.
+    for index in [7, 250] {
+        let session = actor.sessions.get_mut(&key(index).scope()).unwrap();
+        session.settled = Default::default();
+    }
+    actor.tick().await;
+    assert_eq!(answer(&mut actor).await.len(), 2);
+    actor.finish_device_changes(Instant::now(), any(2));
+    for round in 0..4 {
+        if round > 0 {
+            actor.tick().await;
+        }
+        let read = answer(&mut actor).await;
+        assert_eq!(read.len(), DEVICES / 4, "round {round}");
+        seen.extend(read);
+    }
+    assert_eq!(seen.len(), DEVICES);
+}
+
 /// As many idle devices as there are slots have a lookup that timed out, and
 /// a renewal is due: it goes at once (M6-C894).
 #[tokio::test]
@@ -999,112 +1071,4 @@ fn twenty_five_thousand_synthetic_keys_remain_bounded_and_deduplicated() {
     }
     assert_eq!(popped, SESSIONS);
     assert_eq!(backlog.len(), 0);
-}
-
-/// With `identity_checks = "on-change"` a tick asks about nobody while the
-/// catalog's log is read, and at once about whoever the log names.
-#[tokio::test]
-async fn a_log_of_changes_takes_the_place_of_the_sweep() {
-    let log = |devices| {
-        Ok(tunnel_catalog::IdentityChanges {
-            read_at: 1,
-            devices: Some(devices),
-        })
-    };
-    let mut actor = actor_with_sessions(5);
-    actor.tick().await;
-    assert_eq!(actor.maintenance_in_flight, 5, "the sweep asks about all");
-
-    let mut actor = actor_with_sessions(5);
-    actor.options.limits.identity_checks = crate::config::IdentityChecks::OnChange;
-    actor.finish_identity_log_read(Instant::now(), log(vec![]));
-    actor.tick().await;
-    assert_eq!(actor.maintenance_in_flight, 0);
-
-    // One of ours, and one that another relay has.
-    let (ours, theirs) = (key(3), key(9));
-    let changed = [&ours, &theirs].map(|key| (key.tenant_id, key.device_id));
-    actor.finish_identity_log_read(Instant::now(), log(changed.to_vec()));
-    assert_eq!(actor.maintenance_in_flight, 1);
-    let asked = |actor: &RelayActor| {
-        let sessions = actor.sessions.values();
-        let asked = sessions.filter(|session| session.lease_maintenance.is_in_flight());
-        asked.map(|session| session.key.clone()).collect::<Vec<_>>()
-    };
-    assert_eq!(asked(&actor), std::slice::from_ref(&ours));
-
-    // It may have asked too early for a change that is read meanwhile, so it
-    // asks again.
-    actor.finish_identity_log_read(Instant::now(), log(vec![changed[0]]));
-    actor.tick().await;
-    assert_eq!(actor.maintenance_in_flight, 1);
-    let current = actor.sessions[&ours.scope()].identity.clone();
-    actor
-        .finish_maintenance(
-            ours.clone(),
-            Some((Instant::now(), Ok(true))),
-            Ok(Some(current)),
-        )
-        .await;
-    assert_eq!(actor.maintenance_in_flight, 0);
-    actor.tick().await;
-    assert_eq!(asked(&actor), [ours]);
-
-    // A credential that ends does so without a change.
-    let ended = key(1);
-    let session = actor.sessions.get_mut(&ended.scope()).expect("a session");
-    session.identity.expires_at = Utc::now();
-    actor.tick().await;
-    assert_eq!(asked(&actor).len(), 2);
-
-    // Nobody reads the log any more.
-    let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(4));
-    actor.finish_identity_log_read(long_ago.expect("a clock"), log(vec![]));
-    actor.tick().await;
-    assert_eq!(actor.maintenance_in_flight, 5);
-}
-
-/// Devices that join at once are checked soon, but not ahead of a renewal that
-/// is late: 64 of them at a time could hold it back until its lease ends.
-#[tokio::test]
-async fn devices_that_join_do_not_hold_back_a_late_renewal() {
-    let mut actor = actor_with_sessions(200);
-    actor.options.limits.identity_checks = crate::config::IdentityChecks::OnChange;
-    let lease = actor.options.owner_lease;
-    let now = Instant::now();
-    let ago = |part: std::time::Duration| now.checked_sub(part).expect("a clock");
-    let (late, in_time) = (key(0), key(1));
-    for session in actor.sessions.values_mut() {
-        session.check_identity_now = true;
-    }
-    for (key, renewed) in [
-        (&late, ago(lease * 29 / 30)),
-        (&in_time, ago(lease * 11 / 30)),
-    ] {
-        let session = actor.sessions.get_mut(&key.scope()).expect("a session");
-        session.check_identity_now = false;
-        session.last_lease_renewal = renewed;
-    }
-    // Every authority slot is taken, so the order is seen in the backlog.
-    actor.maintenance_in_flight = MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT;
-    actor.tick().await;
-    let order: Vec<_> = std::iter::from_fn(|| actor.maintenance_backlog.pop_next())
-        .map(|(key, _)| key)
-        .collect();
-    assert_eq!(order.len(), 200);
-    assert_eq!(order.first(), Some(&late));
-    assert_eq!(order.last(), Some(&in_time));
-
-    // One that is named by the log keeps its place when it is late itself.
-    let named = [(late.tenant_id, late.device_id)];
-    actor.finish_identity_log_read(
-        now,
-        Ok(tunnel_catalog::IdentityChanges {
-            read_at: 1,
-            devices: Some(named.to_vec()),
-        }),
-    );
-    actor.tick().await;
-    let first = actor.maintenance_backlog.pop_next().map(|(key, _)| key);
-    assert_eq!(first, Some(late));
 }

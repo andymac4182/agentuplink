@@ -14,6 +14,7 @@ mod handler;
 mod join;
 mod key;
 mod proxy;
+mod sealed;
 
 use std::{
     path::{Path, PathBuf},
@@ -31,6 +32,7 @@ pub use allow::{Rule, Rules};
 pub use approval::{Asked, Request, ask, leave};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
 pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder, SignIn};
+pub use sealed::Sealing;
 
 use crate::{
     ClientError, ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth,
@@ -72,6 +74,9 @@ pub struct ConnectorOptions {
     /// What may be opened through this device ([`Rules`]).  It is read again
     /// while the connector runs, and may come to be later.
     pub allow_file: Option<PathBuf>,
+    /// Take connections that the relay cannot read.  `None` leaves all as it
+    /// is without them.
+    pub sealing: Option<Sealing>,
 }
 
 /// What the session, the heartbeat and the streams see of each other.
@@ -82,6 +87,7 @@ struct Shared {
     rules: watch::Sender<Rules>,
     /// For connections that people open through this device.
     places: Arc<Semaphore>,
+    sealed: Option<sealed::Sealed>,
 }
 
 /// The public CAs as one PEM bundle.
@@ -138,7 +144,14 @@ pub async fn run(
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION"),
     });
+    let sealed = match options.sealing {
+        Some(sealing) => {
+            Some(sealed::Sealed::open(sealing, &options.state_dir, observer.clone()).await?)
+        }
+        None => None,
+    };
     let shared = Arc::new(Shared {
+        sealed,
         observer,
         connected: watch::Sender::new(false),
         origin: watch::Sender::new(None),
@@ -290,7 +303,7 @@ impl Connector {
         let through = connection.proxy_address().map_err(failed)?;
         let joined = tokio::select! {
             () = stop.cancelled() => return Ok(()),
-            joined = join::join(&self.token, &self.key.request, self.tls.clone(), through) => joined,
+            joined = join::join(&self.token, &self.key.request, self.tls.clone(), through.clone()) => joined,
         };
         let configuration = joined.map_err(|error| match error {
             JoinError::Rejected(code) => Ended::Rejected(code),
@@ -299,6 +312,9 @@ impl Connector {
             }
         })?;
         shared.origin.send_replace(Some(configuration.origin));
+        if let Some(sealed) = &shared.sealed {
+            sealed.at(&configuration.hostname).await.map_err(failed)?;
+        }
         let mut options = ConnectOptions::new(self.config(&configuration, connection)?);
         options.cancellation = stop.child_token();
         let export = HttpExport {
@@ -334,6 +350,8 @@ impl Connector {
             origin: origin.url(),
         });
 
+        let telling = self.tell_door(shared, through);
+        let mut telling = std::pin::pin!(telling);
         let mut readiness = connection.readiness();
         loop {
             if let Readiness::Closed { reason } = &*readiness.borrow_and_update() {
@@ -350,6 +368,25 @@ impl Connector {
                     return Ok(());
                 }
                 changed = readiness.changed() => if changed.is_err() { return Ok(()) },
+                () = &mut telling => {}
+            }
+        }
+    }
+
+    /// Keep the relay told what to know this machine's tickets by, for as long
+    /// as it is polled.  Without that apps come in as ever, but for
+    /// when strangers have all places.
+    async fn tell_door(&self, shared: &Shared, through: Option<(String, u16)>) {
+        let Some(sealed) = &shared.sealed else {
+            return std::future::pending().await;
+        };
+        let mut told = None;
+        loop {
+            let door = sealed.door_to_tell(told.as_ref()).await;
+            let telling = join::tell_door(&self.token, &door, self.tls.clone(), through.clone());
+            match telling.await {
+                Ok(()) => told = Some((door, Instant::now())),
+                Err(_) => tokio::time::sleep(sealed::TRY_AGAIN).await,
             }
         }
     }

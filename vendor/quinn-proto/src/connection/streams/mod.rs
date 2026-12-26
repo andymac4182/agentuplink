@@ -225,8 +225,17 @@ impl<'a> SendStream<'a> {
 
     /// Send data on the given stream
     ///
-    /// Returns the number of bytes successfully written.
+    /// Returns the number of bytes successfully written. Writing nothing only
+    /// tells whether the stream was stopped or closed. It waits for no credit
+    /// and queues nothing.
     pub fn write(&mut self, data: &[u8]) -> Result<usize, WriteError> {
+        if data.is_empty() && !self.conn_state.is_closed() {
+            return match self.state.send.get(&self.id) {
+                None => Err(WriteError::ClosedStream),
+                Some(None) => Ok(0),
+                Some(Some(stream)) => stream.writable().map(|()| 0),
+            };
+        }
         Ok(self.write_source(&mut ByteSlice::from_slice(data))?.bytes)
     }
 

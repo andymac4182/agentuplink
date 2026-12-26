@@ -139,6 +139,8 @@ to the new shard's `secrets_dir` too, and register nothing new at the provider.
 - **Never on both.** `export` marks the customer as gone before it writes anything. The
   old shard then refuses `resume`, and closes every machine's session. What `import`
   adds stays suspended until `resume`.
+- **Cloud machines stay behind.** They belong to the old shard's machine manager, so
+  `export` refuses while the customer has any. Their work moves only by hand.
 - **The way back**, until the new shard has resumed: `public take-back` at the old
   shard, and `public suspend` and `remove` at the new one. Afterwards, a way back is a
   move in the other direction, and what happened in between moves with it.
@@ -165,10 +167,6 @@ holds about 13,300, and 20,000 when one of the three is lost, which is
 ```toml
 max_devices = 21000
 max_pending_operations = 4096
-identity_checks = "on-change"
-
-[cluster]
-tolerated_unreachable_peers = 1
 ```
 
 **Do not leave `max_pending_operations` at 128.** It is the number of calls that a relay
@@ -209,8 +207,7 @@ been measured. Over WebSocket, 300 machines noticed at once and all were back af
 sysctl -w net.ipv4.ip_local_port_range="12000 65535"
 target/release/examples/relay_groups --exits 20000 --processes 3 --shares 1,2,0 \
   --placement direct --transport masque --connect-rate 180 --rps 100 --seconds 150 --stop kill \
-  --relay-settings "$(printf 'identity_checks = "on-change"\nmax_pending_operations = 4096')" \
-  --cluster-settings 'tolerated_unreachable_peers = 1'
+  --relay-settings 'max_pending_operations = 4096'
 ```
 
 ## What was tested

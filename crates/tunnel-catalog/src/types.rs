@@ -126,16 +126,6 @@ pub struct DeviceIdentity {
     pub last_seen_at: Option<DateTime<Utc>>,
 }
 
-/// What [`crate::Catalog::identity_changes`] found.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct IdentityChanges {
-    /// What the next call gives as `after`: the authority's clock.
-    pub read_at: u64,
-    /// `None` when any device may have changed: at a first call, after a long
-    /// gap, or when there are more changes than fit an answer.
-    pub devices: Option<Vec<(TenantId, DeviceId)>>,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServiceRecord {
     pub tenant_id: TenantId,
@@ -288,6 +278,8 @@ pub enum ServiceQuery<'a> {
         device_id: DeviceId,
         service_id: ServiceId,
         operation: &'a str,
+        /// Also read which relay owns the device, for a permitted request.
+        owner: bool,
     },
     Group(ServiceOwnerQuery<'a>),
 }
@@ -315,7 +307,16 @@ pub struct DeviceService {
     pub service_id: ServiceId,
     pub device: Option<DeviceSummary>,
     pub grant: Option<GrantSnapshot>,
+    /// The device's live owner, read in the same operation when the query
+    /// asked for it.  `None` without that request, and without a live grant
+    /// for the query's operation: a caller that is not permitted learns
+    /// nothing about presence.
+    pub owner: Option<OwnerRead>,
 }
+
+/// The answer to a read of a device's owner: its live claim, or none.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnerRead(pub Option<crate::OwnerClaim>);
 
 /// A hint for combining a service listing with checks on a small group.
 /// The registered capabilities must match an entire entry. A different
@@ -364,6 +365,27 @@ pub struct RelayBeacon {
     pub deployment_incarnation: String,
     pub node_id: String,
     pub boot_id: String,
+}
+
+/// How far a reader of [`crate::Catalog::device_changes`] has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceChangeMark {
+    /// The Redis run that answered. Numbers of two runs say nothing of each
+    /// other.
+    pub redis_run: String,
+    pub number: u64,
+}
+
+/// What changed since a [`DeviceChangeMark`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceChanges {
+    /// How far this answer goes.
+    pub mark: DeviceChangeMark,
+    /// The tenant and id of each device whose record or credential changed,
+    /// oldest first. `None` if it may be any.
+    pub devices: Option<Vec<(Uuid, Uuid)>>,
+    /// There is more after `mark` already.
+    pub more: bool,
 }
 
 /// What the authority holds about one relay node's liveness, read in one

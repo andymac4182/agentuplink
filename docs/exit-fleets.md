@@ -51,10 +51,11 @@ listener_max_connections = 256
 * `max_devices` limits simultaneous sessions on this relay, across all
   tenants. It defaults to 1,024. Allow headroom for reconnects and for
   sessions arriving from another relay during failover.
-* `max_devices_per_user` defaults to 16 and accepts 1 through 64. It applies
+* `max_devices_per_user` defaults to 16 and accepts 1 through 1,000,000. It applies
   to the owning user within the tenant. For example, 20,000 online exits
   with 16 per owner need at least 1,250 owners. Caller grant counts are
-  independent. Running 20,000 sessions under one device owner cannot work.
+  independent. Raise it when one person has a machine for every task, as with
+  [cloud machines](cloud-machines.md).
 * `listener_max_connections` controls handshakes and HTTP connections
   before upgrade. Size it for the connection ramp and ingress traffic.
   A successful upgrade transfers the WebSocket to the device pool.
@@ -75,63 +76,26 @@ acknowledgement cannot prove that an origin completed an HTTP operation.
 | Upgraded socket budget including replacement slots | 40,157 | 50,196 |
 | Data replacements needed per second for a 300 s interval | 66.7 | 83.3 |
 | Approximate owner renewals per second with 30 s leases renewed at one third | 2,000 | 2,500 |
+| Additional identity checks a second while no device changes (M6-C900) | 330 | 420 |
 | Maximum additional identity checks selected per 500 ms tick | 5,000 | 6,250 |
 
-The relay checks an exit's identity during a normal lease renewal. It
+Each tick the relay asks Redis which devices changed since the last one and
+checks those ([the device change number](cluster.md#the-device-change-number-m6-c900)).
+It checks each exit again after 45 to 75 seconds. While it can't know what
+changed, it checks an exit's identity with each lease renewal and
 also selects up to one quarter of eligible sessions each tick, rounded
 up with a minimum target of 64 and capped by the remaining candidates.
 The cursor advances on dispatch. Renewals and uncertain writes take
 priority. The relay runs up to 64 maintenance rounds at once and refills
 free slots as replies arrive. Missed ticks coalesce.
 
-For 20,000 eligible sessions, budget for about 10,000 background identity
+That happens after a change by a relay or tool of a release before M6-C900, and
+in a mixed group with every join through such a relay. For 20,000 eligible
+sessions, budget for it: about 10,000 background identity
 lookups per second plus the 2,000 renewals and their identity lookups,
 before counting new connections and caller traffic. Measure actual
 dispatches, queue depth and lease age. A backlog can reduce throughput
 even when a single HTTP call is fast.
-
-### Ask only about exits that changed
-
-Most of those lookups find nothing new. With this setting, at the top of every
-relay's file, a relay reads one short log each half second in place of asking
-about a quarter of its exits:
-
-```toml
-identity_checks = "on-change"    # the default is "sweep"
-```
-
-Whatever ends an exit's identity (revoking the device or its credential,
-replacing its key, ending its session) writes the exit into the log in the same
-Redis script. A relay asks at once about each exit in the log that it holds, so a
-revoked one is closed sooner than by the sweep.
-
-Measured on one 4-core Linux machine with 20,000 real exits on one relay, over all
-transports (`scripts/relay-fleet.py`, 2,500 WebSocket, 2,500 HTTP/2, 11,000 HTTP/3 and
-4,000 T3 Connect):
-
-| | `sweep` | `on-change` |
-| --- | ---: | ---: |
-| Redis CPU, idle, cores | 0.32 | 0.09 |
-| Relay CPU, idle, cores | 0.72 | 0.38 |
-| Redis CPU at 1,000 calls a second to all exits in turn | 0.45 | 0.35 |
-| Calls answered | 15,000 of 15,000 | 15,000 of 15,000 |
-
-With 1,500 idle exits on three relays, read-only scripts went from 907 to 148 a second.
-
-**How many exits one Redis carries.** Redis runs commands on one core. In proportion,
-40,000 exits with 2,000 calls a second to all of them in turn take 0.7 of it with the
-log and 0.9 with the sweep. 60,000 with 3,000 calls take all of it even with the log.
-Both are worked out; one Redis has not been run with more than 20,000 exits.
-
-* **Nothing else rests on the log.** Every lease renewal, each ten seconds, still
-  reads the exit's identity and compares its complete owner token.
-* **The sweep is back within three seconds** when the log can't be read, and for the
-  first 13 seconds of a relay, after a gap of a minute, and after more than 256 changes
-  between two reads.
-* **A tool of an older release** revokes without writing to the log. Relays notice
-  within ten seconds then, in place of two.
-* **`recover` of an older release** refuses a namespace with a log in it. The log is
-  gone a minute after the last change.
 
 Those are planning figures. The catalog can group up to 32 simultaneous
 renewals in one Redis command, with a 1 ms collection window. The group

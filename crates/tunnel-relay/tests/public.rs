@@ -26,8 +26,14 @@ mod http_proxy;
 mod links;
 #[path = "public/load.rs"]
 mod load;
+#[path = "public/machine_ai.rs"]
+mod machine_ai;
+#[path = "public/machines.rs"]
+mod machines;
 #[path = "public/managed.rs"]
 mod managed;
+#[path = "public/many_machines.rs"]
+mod many_machines;
 #[path = "public/passkeys.rs"]
 mod passkeys;
 #[path = "public/provider.rs"]
@@ -37,6 +43,8 @@ mod races;
 #[cfg(unix)]
 #[path = "public/restart.rs"]
 mod restart;
+#[path = "public/sealed.rs"]
+mod sealed;
 #[path = "public/sealed_push.rs"]
 mod sealed_push;
 #[path = "public/shards.rs"]
@@ -45,7 +53,11 @@ mod shards;
 mod sign_in;
 #[path = "public/slow_link.rs"]
 mod slow_link;
+#[path = "public/stalled.rs"]
+mod stalled;
 #[path = "public/support.rs"]
 mod support;
 #[path = "public/tenants.rs"]
 mod tenants;
+#[path = "public/tickets.rs"]
+mod tickets;

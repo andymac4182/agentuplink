@@ -28,8 +28,6 @@ pub const MAX_SIGNED_RECORD_BYTES: usize = 16 * 1024;
 pub const MAX_RECORD_BYTES: usize = MAX_SIGNED_RECORD_BYTES;
 /// A deployment cannot authorize more than this many relay nodes.
 pub const MAX_AUTHORIZED_NODES: usize = 32;
-/// Compatibility name for the deployment node bound.
-pub const MAX_NODES: usize = MAX_AUTHORIZED_NODES;
 /// A node may publish a current and a next peer certificate key.
 pub const MAX_KEYS_PER_NODE: usize = 2;
 /// Compatibility name for the per-node key bound.
@@ -1070,6 +1068,13 @@ impl MembershipVerifier {
         Ok(())
     }
 
+    /// One node's retained verified record, whether or not a checkpoint still
+    /// authorizes the node; see [`Self::retained_memberships`].
+    #[must_use]
+    pub fn retained_membership(&self, node_id: &str) -> Option<&VerifiedMembership> {
+        self.highest_memberships.get(node_id)?.verified.as_ref()
+    }
+
     /// Return all retained verified records.  No record is evicted when a
     /// checkpoint removes a node; callers must use checkpoint authorization
     /// before routing and can inspect this bounded set for diagnostics.
@@ -1176,11 +1181,7 @@ pub fn spki_sha256_hex(spki_der: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Compatibility aliases for callers that use the shorter design names.
-pub type MembershipKey = RelayKey;
-pub type SignedMembership = SignedMembershipRecord;
 pub type Checkpoint = MembershipCheckpoint;
-pub type SignedCheckpoint = SignedMembershipCheckpoint;
 
 /// Namespace for issuer-only integration and fixture helpers.  Keeping this
 /// separate makes it harder for relay wiring to accidentally depend on a

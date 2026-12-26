@@ -1216,6 +1216,58 @@ async fn peer_server_planned_drain_joins_cleanly_when_peer_resets_admitted_strea
     Ok(())
 }
 
+/// Task row MPATH-03: a peer that takes nothing holds a large send only until
+/// its deadline, whichever way the body is passed, and a cancelled send lets
+/// go of an owned body once its stream is gone.
+#[tokio::test]
+async fn a_large_body_to_a_peer_that_reads_nothing_ends_at_its_deadline() -> TestResult {
+    const PATIENCE: Duration = Duration::from_millis(400);
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("slow-peer-client");
+    let server_leaf = pki.issue_peer("slow-peer-server");
+    let server = PlannedPeerServerFixture::start(&pki, &server_leaf, &client_leaf);
+    let mut client_endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("slow-peer client endpoint");
+    let client_config = load_peer_client_config_from_pem(
+        pki.chain(&client_leaf).as_bytes(),
+        client_leaf.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )
+    .expect("slow-peer client TLS config");
+    client_endpoint.set_default_client_config(client_config);
+    let pins = ApprovedPeerPins::new([
+        spki_sha256_from_der(&server_leaf.der).expect("slow-peer server pin")
+    ])
+    .expect("slow-peer client pins");
+    let client = PeerClient::new(client_endpoint, pins, limits()).expect("slow-peer client");
+
+    let body = Bytes::from(vec![7_u8; 4 * 1024 * 1024]);
+    for owned in [false, true] {
+        let connection = client.connect(server.destination.clone()).await?;
+        let (mut send, recv) = connection.open(request()).await?.split();
+        timeout(CASE_TIMEOUT, server.admitted.notified()).await?;
+        let started = Instant::now();
+        let sent = if owned {
+            let body = tunnel_transport::PeerSendBody::Owned(body.clone());
+            send.send_body_until(body, started + PATIENCE).await
+        } else {
+            send.send_chunked_until(&body, started + PATIENCE).await
+        };
+        assert!(
+            matches!(sent, Err(PeerTransportError::Timeout)),
+            "owned={owned}: {sent:?}"
+        );
+        assert!(started.elapsed() >= PATIENCE, "owned={owned}");
+        assert!(started.elapsed() < CASE_TIMEOUT, "owned={owned}");
+        drop((send, recv, connection));
+        assert!(body.is_unique(), "owned={owned}: nothing keeps the body");
+    }
+    server.release.send_replace(true);
+    server.cancel.cancel();
+    client.shutdown().await?;
+    Ok(())
+}
+
 /// A raw authenticated HTTP/3 owner that refuses its first request without
 /// processing it.  This is the wire shape an ingress observes when it opens a
 /// stream after the owner closed planned admission but before the ingress
@@ -1447,11 +1499,13 @@ async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
         let pins = ApprovedPeerPins::new([spki_sha256_from_der(&server_leaf.der)?])?;
         let client = PeerClient::new(client_endpoint, pins, limits())?;
         let connection = client.connect(destination).await?;
-        let mut stream = connection.open(request()).await?;
+        // The refusal can be there before the request is known to be sent.
+        let opened = connection.open(request()).await;
         timeout(CASE_TIMEOUT, refusals.wait_for(|refused| *refused == 1)).await??;
         // Time for the refusal to get here.  It is only to be told now.
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let answer = timeout(Duration::from_millis(30), stream.recv_response())
+        let answer = async { opened?.recv_response().await };
+        let answer = timeout(Duration::from_millis(30), answer)
             .await
             .map_err(|_| format!("{goaway:?}: a known refusal became a timeout"))?;
         match (goaway, answer) {
@@ -1459,11 +1513,10 @@ async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
             | (GoAwayFrame::Lost | GoAwayFrame::Late, Err(PeerTransportError::Capacity)) => {}
             (_, answer) => return Err(format!("{goaway:?}: {answer:?}").into()),
         }
-        drop(stream);
         if matches!(goaway, GoAwayFrame::Lost) {
             // The connection is as good as before.
-            let mut again = connection.open(request()).await?;
-            let answer = timeout(CASE_TIMEOUT, again.recv_response()).await?;
+            let again = async { connection.open(request()).await?.recv_response().await };
+            let answer = timeout(CASE_TIMEOUT, again).await?;
             assert!(
                 matches!(answer, Err(PeerTransportError::Capacity)),
                 "{answer:?}"
