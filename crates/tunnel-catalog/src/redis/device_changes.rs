@@ -325,7 +325,6 @@ mod tests {
             ("SCRIPT_CLEAR_RELAY_DEPARTURE", Nothing),
             ("SCRIPT_ISSUE_ATTACHMENT_TICKET", Nothing),
             ("SCRIPT_CONSUME_ATTACHMENT_TICKET", Nothing),
-            ("SCRIPT_PUBLISH_MEMBERSHIP", Nothing),
             ("SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY", Nothing),
             ("SCRIPT_DELETE_GROUP_PAGE", Nothing),
             ("SCRIPT_ADD_GROUP_PAGE", Nothing),
