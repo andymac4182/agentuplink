@@ -495,6 +495,44 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.deepEqual([w.provider.held.size, state, reason, unsaved], [1, 'paused', 'unsaved_work', null]);
   });
 
+  it('keeps a machine that someone came back to during the first look', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    let looks = 0;
+    let answer = '';
+    w.provider.answers = async () => {
+      looks += 1;
+      if (looks === 1) {
+        answer = (await w.manager.extend(ann, id)).state;
+      }
+      return { exitCode: 0, output: '{"unsaved":0}' };
+    };
+    await assert.rejects(w.manager.remove(ann, id), { code: 'unsaved_work' });
+    await w.pass(MINUTE, 1000);
+    assert.deepEqual([looks, answer, (await w.one(ann, id)).state, w.provider.countRunning()], [1, 'running', 'running', 1]);
+    // Asked again, nobody comes.
+    await w.manager.remove(ann, id);
+    await w.pass(MINUTE, 1000);
+    assert.equal(w.provider.held.size, 0);
+  });
+
+  it('still pauses the machine of someone who left when the provider failed meanwhile', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    await w.manager.pause(ann, id);
+    await w.after(1000);
+    await w.manager.resume(ann, id);
+    await w.manager.personLeft('acme', 'ann');
+    w.provider.fail('resume', 'unavailable');
+    await w.after(1000);
+    assert.equal((await w.one(ann, id)).reason, 'provider_unavailable');
+    await w.pass(MINUTE, 1000);
+    const { state, reason } = await w.one(ann, id);
+    assert.deepEqual([state, reason, w.provider.countRunning()], ['paused', 'person_left', 0]);
+  });
+
   it('calls off a pause that waits when someone comes back, and resumes after one that has begun', async (t) => {
     const w = await world(t);
     const ann = w.person('ann');
@@ -597,8 +635,9 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
     await second.tick();
-    // It is not told that it is kept, though that worker would keep it.
-    assert.deepEqual([(await w.one(ann, id)).state, w.provider.calls.includes('pause')], ['deleting', false]);
+    // It is not told that it is kept, though that worker would keep it.  The first one paused it.
+    const pauses = w.provider.calls.filter((call) => call === 'pause').length;
+    assert.deepEqual([(await w.one(ann, id)).state, pauses], ['deleting', 1]);
     goesOn();
     await slow;
     assert.deepEqual([(await w.one(ann, id)).state, w.provider.held.size], ['deleted', 0]);
@@ -606,6 +645,8 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
 
   it('waits for a delete that may still happen before it decides anew', async (t) => {
     const w = await world(t);
+    // Else it is paused first, and there is nothing to decide.
+    w.provider.description = { pause: null };
     const ann = w.person('ann');
     const { id } = await w.running(ann);
     finds(w, () => 0);

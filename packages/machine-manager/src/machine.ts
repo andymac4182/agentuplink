@@ -111,12 +111,19 @@ export interface MachineRecord {
   thenResume?: boolean;
   /** The one pause or delete that is under way, by a name of its own. */
   job?: string;
-  /** Why this pause began, whatever has kept it since. */
+  /** Why it is paused, or will be as soon as it runs, whatever has kept it since. */
   cause?: Reason;
-  /** How often someone used the machine, or an agent worked on it, since the job began. */
+  /** How often someone used the machine, or an agent worked on it, ever. */
   uses?: number;
-  /** The provider is being asked to pause or delete it, or was.  Until then no other worker does anything to it. */
+  /** `uses` as it was when this state began, or for a delete when the look at it did. */
+  usesAt?: number;
+  /**
+   * The provider is being asked to pause or delete it, or was.  Until then, by
+   * the clock of Redis, no other worker does anything to it.
+   */
   claimedUntil?: number;
+  /** Nothing was on it, and it was paused right then so that nothing can come.  `generation` is of that pause. */
+  frozen?: { generation: string; at: number };
   /** The provider has nothing of it any more. */
   cleaned?: boolean;
   /** The relay knows that it is gone, or did not want to hear it. */
@@ -154,6 +161,11 @@ export interface MachineView {
   unsaved: number | null;
   work: string[];
   estimatedCostUsd: number;
+}
+
+/** How often it was used since the state it is in began. */
+export function usedSince({ uses = 0, usesAt = 0 }: MachineRecord): number {
+  return uses - usesAt;
 }
 
 export function costMicros(record: MachineRecord, now: number): number {

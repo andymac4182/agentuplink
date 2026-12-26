@@ -14,7 +14,10 @@ import { REDIS_URL, SETTINGS, World } from './support.ts';
 
 const DOC = new URL('../../../docs/cloud-machine-states.md', import.meta.url);
 
-async function whatComes(situation: string, event: (one: One) => Promise<unknown>): Promise<string> {
+/** What the provider fails to do once.  A look that fails is another matter: then nobody can tell what is there. */
+const FAILS = ['create', 'get', 'list', 'delete', 'pause', 'resume', 'renew'] as const;
+
+async function whatComes(situation: string, event: (one: One) => Promise<unknown>, fails = false): Promise<string> {
   const { reach, settings = {}, describe: description = {} } = SITUATIONS[situation] ?? assert.fail(situation);
   const w = await World.start();
   try {
@@ -33,10 +36,13 @@ async function whatComes(situation: string, event: (one: One) => Promise<unknown
     }
     const hadWork = (one.unsaved ?? 1) > 0 && one.held() !== undefined;
     const wasTold = (await one.record()).said?.wasTold === true;
+    if (fails) {
+      FAILS.forEach((call) => w.provider.fail(call, 'unavailable'));
+    }
     // Not so long that an idle machine is paused again.
-    for (let gone = 0; gone < 10; gone += 1) {
+    for (let gone = 0; gone < (fails ? 24 : 10); gone += 1) {
       await w.after(20_000);
-      await w.manager.sweep();
+      await w.manager.sweep().catch(() => {});
     }
     const last = await one.record();
     const isUnknown = (await w.store.unknown('acme')).length === 1;
@@ -88,6 +94,9 @@ describe('one machine', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
           if (process.env['STATES_WRITE'] === undefined) {
             assert.equal(cell, tables.get(heading)?.get(situation)?.get(name));
           }
+        });
+        it(`${situation}: ${name}, and then the provider fails once`, async () => {
+          assert.equal(await whatComes(situation, event, true), await whatComes(situation, event));
         });
       }
     }

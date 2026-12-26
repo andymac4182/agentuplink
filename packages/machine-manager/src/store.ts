@@ -96,6 +96,9 @@ export interface Store {
   saveUnknown(tenant: string, machine: Unknown): Promise<void>;
   forgetUnknown(tenant: string, id: string): Promise<void>;
 
+  /** The one clock that every process sees alike. */
+  time(): Promise<number>;
+
   /** When a manager last wrote that it is at work. */
   lastBeat(): Promise<number | null>;
   beat(now: number): Promise<void>;
@@ -373,6 +376,11 @@ export class RedisStore implements Store {
 
   async forgetUnknown(tenant: string, id: string): Promise<void> {
     await this.#redis.hDel(this.#key(tenant, 'unknown'), id);
+  }
+
+  async time(): Promise<number> {
+    const [seconds, micros] = await this.#redis.sendCommand(['TIME']) as [string, string];
+    return Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
   }
 
   async lastBeat(): Promise<number | null> {
