@@ -1373,8 +1373,10 @@ impl CarrierReader for PeerHopReader {
                 flow.consumed(now, cost);
                 let window = flow.window();
                 flow.announced(now, self.consumed_bytes.saturating_add(window));
-                if let Some(hint) = flow.learned()
-                    && flow.has_grown()
+                let earlier = shared.aggregate.hint();
+                let hint = flow.learned(earlier);
+                if hint != earlier
+                    && let Some(hint) = hint
                 {
                     shared.aggregate.learn(hint);
                 }

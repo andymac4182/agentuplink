@@ -65,6 +65,7 @@ pub async fn origin() -> Outcome {
         .map_err(|error| error.to_string())
 }
 
+#[derive(Clone)]
 pub struct Caller {
     pub relay: SocketAddr,
     pub tls: Arc<rustls::ClientConfig>,
@@ -140,6 +141,24 @@ impl Caller {
         })
     }
 
+    /// Start a download and stop after `read` bytes. The body stays open.
+    pub async fn stall(
+        &self,
+        connection: &mut Connection,
+        length: usize,
+        read: usize,
+    ) -> Outcome<hyper::body::Incoming> {
+        let answer = self.ask(connection, false, length).await?;
+        let mut body = answer.into_body();
+        let mut arrived = 0;
+        while arrived < read {
+            let frame = body.frame().await.ok_or("the body ended")?;
+            let frame = frame.map_err(|error| error.to_string())?;
+            arrived += frame.data_ref().map_or(0, Bytes::len);
+        }
+        Ok(body)
+    }
+
     /// Send or fetch `length` bytes on `connection`.
     pub async fn transfer(
         &self,
@@ -147,47 +166,9 @@ impl Caller {
         up: bool,
         length: usize,
     ) -> Outcome<Done> {
-        let (method, path) = if up {
-            ("POST", "/count".to_owned())
-        } else {
-            ("GET", format!("/bytes/{length}"))
-        };
-        let mut request = Request::builder()
-            .method(method)
-            .uri(format!("https://localhost{path}"))
-            .header("authorization", format!("Bearer {}", self.token))
-            .header("x-service-id", &self.service)
-            .header("x-exit-node-id", &self.device);
-        if !self.http2 {
-            request = request.uri(path).header("host", "localhost");
-        }
-        let body: Payload = if up {
-            request = request
-                .header("content-length", length)
-                .header("content-type", "application/octet-stream");
-            BodyExt::boxed(StreamBody::new(
-                pieces(length).map(|piece| piece.map(Frame::data)),
-            ))
-        } else {
-            http_body_util::Empty::new().boxed()
-        };
-        let request = request.body(body).map_err(|error| error.to_string())?;
+        let method = if up { "POST" } else { "GET" };
         let began = Instant::now();
-        let answer = match &mut connection.sender {
-            Sender::Two(sender) => {
-                sender.ready().await.map_err(|error| error.to_string())?;
-                sender.send_request(request).await
-            }
-            Sender::One(back) => {
-                let idle = connection.idle.as_mut().ok_or("no connection")?;
-                let mut sender = idle.recv().await.ok_or("the connection ended")?;
-                sender.ready().await.map_err(|error| error.to_string())?;
-                let answer = sender.send_request(request).await;
-                let _ = back.try_send(sender);
-                answer
-            }
-        }
-        .map_err(|error| format!("{method}: {error}"))?;
+        let answer = self.ask(connection, up, length).await?;
         let first_byte = began.elapsed().as_secs_f64();
         let status = answer.status();
         let mut body = answer.into_body();
@@ -225,6 +206,54 @@ impl Caller {
             course,
         })
     }
+
+    async fn ask(
+        &self,
+        connection: &mut Connection,
+        up: bool,
+        length: usize,
+    ) -> Outcome<hyper::Response<hyper::body::Incoming>> {
+        let (method, path) = if up {
+            ("POST", "/count".to_owned())
+        } else {
+            ("GET", format!("/bytes/{length}"))
+        };
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("https://localhost{path}"))
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("x-service-id", &self.service)
+            .header("x-exit-node-id", &self.device);
+        if !self.http2 {
+            request = request.uri(path).header("host", "localhost");
+        }
+        let body: Payload = if up {
+            request = request
+                .header("content-length", length)
+                .header("content-type", "application/octet-stream");
+            BodyExt::boxed(StreamBody::new(
+                pieces(length).map(|piece| piece.map(Frame::data)),
+            ))
+        } else {
+            http_body_util::Empty::new().boxed()
+        };
+        let request = request.body(body).map_err(|error| error.to_string())?;
+        match &mut connection.sender {
+            Sender::Two(sender) => {
+                sender.ready().await.map_err(|error| error.to_string())?;
+                sender.send_request(request).await
+            }
+            Sender::One(back) => {
+                let idle = connection.idle.as_mut().ok_or("no connection")?;
+                let mut sender = idle.recv().await.ok_or("the connection ended")?;
+                sender.ready().await.map_err(|error| error.to_string())?;
+                let answer = sender.send_request(request).await;
+                let _ = back.try_send(sender);
+                answer
+            }
+        }
+        .map_err(|error| format!("{method}: {error}"))
+    }
 }
 
 impl Done {
@@ -242,6 +271,48 @@ impl Done {
         let round = |value: f64| (value * 1_000.0).round() / 1_000.0;
         json!({"seconds": round(self.seconds), "first_byte": round(self.first_byte),
             "mb_s": round(length as f64 / 1e6 / self.seconds), "later_mb_s": self.later().map(round)})
+    }
+}
+
+/// Small calls on a connection of their own, 25 each second, beside whatever
+/// else runs.
+pub struct SmallCalls {
+    stop: tokio::sync::oneshot::Sender<()>,
+    calls: tokio::task::JoinHandle<Outcome<Vec<f64>>>,
+}
+
+impl SmallCalls {
+    pub async fn start(caller: &Caller) -> Outcome<Self> {
+        let caller = caller.clone();
+        let mut connection = caller.connect().await?;
+        caller.transfer(&mut connection, false, 100).await?;
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let calls = tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_millis(40));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut took = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => return Ok(took),
+                    _ = every.tick() => {}
+                }
+                let done = caller.transfer(&mut connection, false, 100).await?;
+                took.push(done.seconds * 1_000.0);
+            }
+        });
+        Ok(Self { stop, calls })
+    }
+
+    /// How long they took, in milliseconds.
+    pub async fn stop(self) -> Outcome<serde_json::Value> {
+        let _ = self.stop.send(());
+        let mut took = self.calls.await.map_err(|error| error.to_string())??;
+        took.sort_by(f64::total_cmp);
+        let at = |part: f64| {
+            let index = ((took.len() as f64 * part) as usize).min(took.len().saturating_sub(1));
+            took.get(index).map(|ms| (ms * 10.0).round() / 10.0)
+        };
+        Ok(json!({"calls": took.len(), "p50": at(0.5), "p99": at(0.99), "most": at(1.0)}))
     }
 }
 

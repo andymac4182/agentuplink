@@ -252,6 +252,8 @@ struct FlowMeter {
     most: u64,
     /// Round trips in a row that used less than a third of the window.
     roomy: u32,
+    /// What a round trip delivered when the window was last lowered.
+    settled: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -285,6 +287,7 @@ impl FlowMeter {
             previous: 0,
             most: 0,
             roomy: 0,
+            settled: None,
         }
     }
 
@@ -345,11 +348,15 @@ impl FlowMeter {
             self.roomy += 1;
             if self.roomy >= ROOMY_ROUND_TRIPS {
                 self.roomy = 0;
+                self.settled = Some(taken);
                 return Verdict::Lower(taken.saturating_mul(2));
             }
             return Verdict::Keep;
         }
         self.roomy = 0;
+        if self.settled.is_some_and(|settled| taken > settled) {
+            self.settled = None;
+        }
         let target = taken.saturating_mul(if rising { 3 } else { 2 });
         // Less than half used in a round trip: something else is the limit.
         if taken < window / 2 || target <= window {
@@ -460,14 +467,24 @@ impl ReceiveFlow {
             .saturating_sub(before)
     }
 
-    /// What the next transfer on this path can start from.
+    /// What the next transfer on this path can start from, given what an
+    /// earlier one found. A short transfer never sees all that a path can do,
+    /// so only one that had window to spare for a while makes it less.
     #[must_use]
-    pub fn learned(&self) -> Option<FlowHint> {
-        Some(FlowHint {
-            round_trip: self.meter.round_trip?,
-            delivered: self.meter.most,
+    pub fn learned(&self, earlier: Option<FlowHint>) -> Option<FlowHint> {
+        if !self.has_grown() {
+            return earlier;
+        }
+        let round_trip = self.meter.round_trip?;
+        let delivered = match (self.meter.settled, earlier) {
+            (Some(settled), _) => settled,
+            (None, Some(earlier)) => self.meter.most.max(earlier.delivered),
+            (None, None) => self.meter.most,
+        };
+        (delivered > 0).then_some(FlowHint {
+            round_trip,
+            delivered,
         })
-        .filter(|hint| hint.delivered > 0)
     }
 }
 
@@ -599,12 +616,17 @@ mod tests {
         assert!(flow.window() <= 420_000_000, "{}", flow.window());
 
         // The next one starts there.
-        let hint = flow.learned().unwrap();
+        let hint = flow.learned(None).unwrap();
         assert!(hint.round_trip >= round_trip && hint.round_trip.as_millis() == 80);
         drop(flow);
         assert_eq!(budget.used(), 0);
         let mut next = ReceiveFlow::new(128 * KIB, 512 * MIB, lease(&budget), Some(hint));
         let first = run(&mut next, rate, round_trip, 1);
+        // A short one in between takes nothing away from that.
+        let mut short = ReceiveFlow::new(128 * KIB, 512 * MIB, lease(&budget), Some(hint));
+        run_for(&mut short, rate, round_trip, Duration::from_millis(250));
+        let after = short.learned(Some(hint)).unwrap();
+        assert!(after.delivered >= hint.delivered);
         let mut cold = ReceiveFlow::new(128 * KIB, 512 * MIB, lease(&budget), None);
         let slow = run(&mut cold, rate, round_trip, 1);
         assert!(first > slow + slow / 2, "{first} after {slow}");
@@ -642,6 +664,8 @@ mod tests {
         // Then the link gives a tenth. Whatever is queued delays a keypress.
         run(&mut flow, 12_500_000, round_trip, 10);
         assert!(flow.window() <= 3 * MIB, "{}", flow.window());
+        let settled = flow.learned(None).unwrap().delivered;
+        assert!((900_000..1_200_000).contains(&settled), "{settled}");
         assert!(flow.window() >= 1_000_000, "{}", flow.window());
     }
 

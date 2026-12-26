@@ -37,6 +37,7 @@ def main():
     parser.add_argument("--buffer-ms", type=float, default=50)
     parser.add_argument("--tcp-buffer", type=int, default=268_435_456, help="ceiling in bytes; 0 for Linux's own")
     parser.add_argument("--congestion", default="cubic", help="of the kernel")
+    parser.add_argument("--sysctl", action="append", default=[], help="NAME=VALUE for every host")
     parser.add_argument("--target", default=os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     parser.add_argument("--name", default="", help="a word for the result lines")
     parser.add_argument("--out", type=pathlib.Path)
@@ -81,7 +82,7 @@ def main():
             if options.tcp_buffer:
                 values += [f"net.ipv4.tcp_rmem=4096 131072 {options.tcp_buffer}",
                            f"net.ipv4.tcp_wmem=4096 16384 {options.tcp_buffer}"]
-            run("ip", "netns", "exec", space, "sysctl", "-qw", *values)
+            run("ip", "netns", "exec", space, "sysctl", "-qw", *values, *options.sysctl)
             # Every program knows the others as `localhost`, which is the name
             # in the certificates.
             home = {1: "10.78.0.1", 2: "10.78.0.1", 3: f"10.{77 if 'exit' in far else 78}.0.3"}.get(node, "127.0.0.1")

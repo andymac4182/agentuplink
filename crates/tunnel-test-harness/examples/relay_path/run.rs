@@ -12,22 +12,42 @@ use tunnel_test_harness::{FixturePki, OidcFixture};
 use super::{
     group::{Group, Shared, cpu_seconds, private_directory, resident},
     network::{Leg, Network},
-    transfer::{Caller, within},
+    transfer::{Caller, SmallCalls, within},
 };
 
 pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "relay_path --tag NAMESPACES --directory NEW_DIRECTORY [--far caller,relay,exit] \
 [--through other|same] [--transport websocket|masque|masque-h2] [--http 1|2] \
-[--runs down:BYTES:AT_ONCE,up:BYTES:AT_ONCE] [--rounds 3] [--relay-settings TOML] \
+[--runs down|up|both|stall:BYTES:AT_ONCE,idle:SECONDS:1] [--rounds 3] [--relay-settings TOML] \
 [--cluster-settings TOML] [--exit-settings TOML] [--binaries target/release[,FOR_THE_SECOND]]";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Down,
+    Up,
+    /// Every other one goes up.
+    Both,
+    /// Start downloads, read 1 MB of each and leave them so until the end of
+    /// the round.
+    Stall,
+    /// Nothing but small calls.
+    Idle,
+}
+
+struct Work {
+    way: Way,
+    /// Bytes, or seconds of `Idle`.
+    amount: usize,
+    at_once: usize,
+}
 
 pub struct Options {
     pub network: Network,
     pub same: bool,
     pub transport: String,
     http2: bool,
-    runs: Vec<(bool, usize, usize)>,
+    runs: Vec<Work>,
     rounds: usize,
     pub relay_settings: String,
     pub cluster_settings: String,
@@ -57,11 +77,23 @@ impl Options {
         let runs = take("--runs", "down:50000000:1,up:50000000:1");
         let runs = runs.split(',').map(|run| {
             let parts: Vec<_> = run.split(':').collect();
-            let [way @ ("up" | "down"), bytes, at_once] = parts[..] else {
+            let [way, bytes, at_once] = parts[..] else {
                 return Err(USAGE.to_owned());
             };
+            let way = match way {
+                "down" => Way::Down,
+                "up" => Way::Up,
+                "both" => Way::Both,
+                "stall" => Way::Stall,
+                "idle" => Way::Idle,
+                _ => return Err(USAGE.to_owned()),
+            };
             let number = |text: &str| text.parse::<usize>().map_err(|_| USAGE.to_owned());
-            Ok((way == "up", number(bytes)?, number(at_once)?))
+            Ok(Work {
+                way,
+                amount: number(bytes)?,
+                at_once: number(at_once)?,
+            })
         });
         let options = Self {
             network: Network {
@@ -247,7 +279,39 @@ pub async fn run() -> Outcome {
     say("ready", json!({"after_seconds": began.elapsed().as_secs()}));
 
     for round in 0..options.rounds {
-        for &(up, length, at_once) in &options.runs {
+        let mut stalled = Vec::new();
+        for &Work {
+            way,
+            amount: length,
+            at_once,
+        } in &options.runs
+        {
+            if way == Way::Stall {
+                for _ in 0..at_once {
+                    let mut connection = caller.connect().await?;
+                    let reading = caller.stall(&mut connection, length, 1_000_000);
+                    stalled.push((within(limit, reading).await?, connection));
+                }
+                sleep(Duration::from_secs(1)).await;
+                let relays = group.processes();
+                say(
+                    "stalled",
+                    json!({"round": round, "bytes": length, "readers": at_once,
+                        "memory_mib_relay0_relay1_exit":
+                            [resident(relays[0]), resident(relays[1]), resident(exit.0.id())]}),
+                );
+                continue;
+            }
+            let up = way == Way::Up;
+            let small = SmallCalls::start(&caller).await?;
+            if way == Way::Idle {
+                sleep(Duration::from_secs(length as u64)).await;
+                say(
+                    "idle",
+                    json!({"round": round, "small_calls_ms": small.stop().await?}),
+                );
+                continue;
+            }
             let mut connections = Vec::new();
             for _ in 0..at_once {
                 connections.push(caller.connect().await?);
@@ -258,12 +322,14 @@ pub async fn run() -> Outcome {
             }
             let before = processor(&group, &exit);
             let began = Instant::now();
-            let transfers = connections
-                .iter_mut()
-                .map(|connection| within(limit, caller.transfer(connection, up, length)));
+            let transfers = connections.iter_mut().enumerate().map(|(n, connection)| {
+                let up = up || (way == Way::Both && n % 2 == 1);
+                within(limit, caller.transfer(connection, up, length))
+            });
             let done = futures_util::future::join_all(transfers).await;
             let seconds = began.elapsed().as_secs_f64();
             let after = processor(&group, &exit);
+            let small = small.stop().await?;
             let per_gb = |n: usize| {
                 let bytes = (length * at_once) as f64 / 1e9;
                 ((after[n] - before[n]) / bytes * 100.0).round() / 100.0
@@ -278,7 +344,8 @@ pub async fn run() -> Outcome {
             let relays = group.processes();
             say(
                 "transfer",
-                json!({"round": round, "up": up, "bytes": length, "at_once": at_once,
+                json!({"round": round, "up": up, "both": way == Way::Both,
+                    "small_calls_ms": small, "stalled": stalled.len(), "bytes": length, "at_once": at_once,
                     "mb_s": ((length * at_once) as f64 / 1e6 / seconds).round(), "each": facts,
                     "cpu_s_per_gb_relay0_relay1_exit_caller": [per_gb(0), per_gb(1), per_gb(2), per_gb(3)],
                     "memory_mib_relay0_relay1_exit":

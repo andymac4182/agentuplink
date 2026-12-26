@@ -300,12 +300,7 @@ impl SessionFlow {
     }
 
     fn learn(&mut self, stream: &StreamFlow) {
-        // A short transfer never saw what the path can do.
-        if stream.receive.has_grown()
-            && let Some(hint) = stream.receive.learned()
-        {
-            self.hint = Some(hint);
-        }
+        self.hint = stream.receive.learned(self.hint);
     }
 }
 
