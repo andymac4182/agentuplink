@@ -542,7 +542,8 @@ impl PeerRequestHandler for EarlyHandler {
         Box::pin(async move {
             let (mut send, recv) = stream.split();
             send.send_response(Response::new(())).await?;
-            let Receiver::Request(mut recv) = inbound_receiver(identity, request, recv, Admission::Absent)
+            let Receiver::Request(mut recv) =
+                inbound_receiver(identity, request, recv, Admission::Absent)
             else {
                 unreachable!("request direction");
             };
