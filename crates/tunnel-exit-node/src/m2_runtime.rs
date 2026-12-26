@@ -409,12 +409,6 @@ pub(super) async fn connect_m2(
     }
     let welcome =
         super::receive_welcome(&mut control, hello.message_id(), &options.cancellation).await?;
-    if welcome.protocol_major != super::PROTOCOL_MAJOR {
-        return Err(ClientError::Protocol(format!(
-            "relay selected unsupported protocol major {}",
-            welcome.protocol_major
-        )));
-    }
     if !welcome
         .supported_features
         .iter()

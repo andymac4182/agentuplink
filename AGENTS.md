@@ -20,3 +20,11 @@
 
 - Use gpt-5.6-luna subagents with max reasoning for most implementation work unless the user changes this preference.
 - Redis is the only authoritative catalog and coordination store. Preserve atomic tenant-scoped authorization, revocation, and owner fencing; never add a PostgreSQL dependency. Durable catalog keys must survive deployment-incarnation changes.
+
+## Working in a large checkout
+
+Scope a known Rust symbol to its crate first, for example
+`rg -F -g '*.rs' 'fn send_body_until(' crates/tunnel-transport`.
+Expand to the workspace for cross-crate callers. Coordinate builds so one
+Cargo process writes each target directory at a time. Keep full suite logs
+outside the checkout and inspect the failed test names before rerunning.

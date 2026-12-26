@@ -13,6 +13,8 @@ pub(super) struct Send {
     pub(super) fin_pending: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
+    /// Waiting for this reader's next credit update while protecting siblings.
+    pub(super) reserve_blocked: bool,
     /// Value of `max_data` for which a `STREAM_DATA_BLOCKED` frame was most recently queued
     ///
     /// A new frame is only queued once the peer has raised the limit.
@@ -30,6 +32,7 @@ impl Send {
             priority: 0,
             fin_pending: false,
             connection_blocked: false,
+            reserve_blocked: false,
             data_blocked_limit: None,
             stop_reason: None,
         })
@@ -132,7 +135,8 @@ impl Send {
         if offset <= self.max_data || self.state != SendState::Ready {
             return false;
         }
-        let was_blocked = self.pending.offset() == self.max_data;
+        let was_blocked = self.reserve_blocked || self.pending.offset() == self.max_data;
+        self.reserve_blocked = false;
         self.max_data = offset;
         was_blocked
     }

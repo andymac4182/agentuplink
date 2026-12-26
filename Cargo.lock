@@ -2062,6 +2062,7 @@ name = "mesh-test-support"
 version = "0.1.0"
 dependencies = [
  "quinn",
+ "tokio",
 ]
 
 [[package]]
@@ -2794,6 +2795,13 @@ dependencies = [
  "url",
  "webpki-roots",
  "xxhash-rust",
+]
+
+[[package]]
+name = "redis-transport"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -4217,6 +4225,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "jsonwebtoken",
+ "mesh-test-support",
  "redis",
  "ring",
  "rustls",
@@ -4432,6 +4441,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "mesh-http",
  "tokio",
  "tokio-util",
  "tunnel-http-forward",
@@ -4564,6 +4574,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonwebtoken",
+ "mesh-http",
  "rcgen",
  "redis",
  "rustls",
@@ -4729,6 +4740,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mesh-http",
+ "mesh-test-support",
+ "mesh-transport",
  "quinn",
  "rcgen",
  "rustix",

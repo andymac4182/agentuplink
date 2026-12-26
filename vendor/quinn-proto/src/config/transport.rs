@@ -29,6 +29,7 @@ pub struct TransportConfig {
     pub(crate) max_concurrent_uni_streams: VarInt,
     pub(crate) max_idle_timeout: Option<VarInt>,
     pub(crate) stream_receive_window: VarInt,
+    pub(crate) shared_stream_credit: bool,
     pub(crate) receive_window: VarInt,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
@@ -112,6 +113,7 @@ impl TransportConfig {
     /// chooses not to read from a large stream for a time while still requiring data on other
     /// streams.
     pub fn stream_receive_window(&mut self, value: VarInt) -> &mut Self {
+        self.shared_stream_credit = false;
         self.stream_receive_window = value;
         self
     }
@@ -123,7 +125,30 @@ impl TransportConfig {
     /// desired throughput. Larger values can be useful to allow maximum throughput within a
     /// stream while another is blocked.
     pub fn receive_window(&mut self, value: VarInt) -> &mut Self {
+        self.shared_stream_credit = false;
         self.receive_window = value;
+        self
+    }
+
+    /// Size a legacy sender's first flight before learning its policy.
+    /// Even if every stream goes quiet, allow for a MAX_DATA interval.
+    pub(crate) fn stream_offer(&self) -> VarInt {
+        if !self.shared_stream_credit {
+            return self.stream_receive_window;
+        }
+        let slots = self.max_concurrent_bidi_streams.into_inner()
+            + self.max_concurrent_uni_streams.into_inner();
+        let window = self.receive_window.into_inner();
+        let safe = ((window - window / 8) / (slots + 1)).max(1024);
+        self.stream_receive_window
+            .min(VarInt::from_u64(safe).unwrap())
+    }
+
+    /// Enable H3 credit sharing between peers with matching connection and
+    /// stream windows and stream counts. Configure the windows first. Only one
+    /// side may initiate bidirectional streams.
+    pub fn share_stream_receive_window(&mut self) -> &mut Self {
+        self.shared_stream_credit = true;
         self
     }
 
@@ -375,6 +400,7 @@ impl Default for TransportConfig {
             // 30 second default recommended by RFC 9308 § 3.2
             max_idle_timeout: Some(VarInt(30_000)),
             stream_receive_window: STREAM_RWND.into(),
+            shared_stream_credit: false,
             receive_window: VarInt::MAX,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
@@ -413,6 +439,7 @@ impl fmt::Debug for TransportConfig {
             max_concurrent_uni_streams,
             max_idle_timeout,
             stream_receive_window,
+            shared_stream_credit,
             receive_window,
             send_window,
             send_fairness,
@@ -442,6 +469,7 @@ impl fmt::Debug for TransportConfig {
             .field("max_concurrent_uni_streams", max_concurrent_uni_streams)
             .field("max_idle_timeout", max_idle_timeout)
             .field("stream_receive_window", stream_receive_window)
+            .field("shared_stream_credit", shared_stream_credit)
             .field("receive_window", receive_window)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)

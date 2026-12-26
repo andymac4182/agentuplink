@@ -89,7 +89,7 @@ fn exchange(credit: usize) -> (Exchange, crate::FrameReceiver) {
 }
 
 fn encoder(declared: Option<u64>) -> Option<Encoder> {
-    Encoder::for_body(true, &HeaderMap::new(), declared)
+    Encoder::for_body(true, false, &HeaderMap::new(), declared)
 }
 
 /// Pump source chunks and return every DATA write, END excluded.
@@ -362,7 +362,7 @@ fn only_some_bodies_are_tried() {
     let tried = |name: http::HeaderName, value: &'static str| {
         let mut headers = HeaderMap::new();
         headers.insert(name, HeaderValue::from_static(value));
-        Encoder::for_body(true, &headers, None).is_some()
+        Encoder::for_body(true, false, &headers, None).is_some()
     };
     for (value, expected) in [
         ("application/json", true),
@@ -391,10 +391,13 @@ fn only_some_bodies_are_tried() {
     }
     assert!(tried(header::CONTENT_ENCODING, "Identity"));
     assert!(!tried(header::CONTENT_ENCODING, "gzip"));
+    assert!(!tried(header::SET_COOKIE, "a=1"));
+    assert!(!tried(header::CACHE_CONTROL, "private, no-store"));
     let none = HeaderMap::new();
-    assert!(Encoder::for_body(false, &none, None).is_none());
-    assert!(Encoder::for_body(true, &none, Some(511)).is_none());
-    assert!(Encoder::for_body(true, &none, Some(512)).is_some());
+    assert!(Encoder::for_body(false, false, &none, None).is_none());
+    assert!(Encoder::for_body(true, false, &none, Some(511)).is_none());
+    assert!(Encoder::for_body(true, false, &none, Some(512)).is_some());
+    assert!(Encoder::for_body(true, true, &none, None).is_none());
 }
 
 #[tokio::test]
@@ -471,15 +474,67 @@ fn malformed_payloads_are_corrupt() {
     }
 }
 
+/// How long a fuzz test runs, and its random numbers.
+/// `TUNNEL_BODY_ZSTD_FUZZ_SECONDS` runs it for a time instead of a number of
+/// rounds, and `TUNNEL_BODY_ZSTD_FUZZ_SEED` gives it other numbers.
+struct Fuzz {
+    name: &'static str,
+    started: Instant,
+    seconds: Option<u64>,
+    rounds: u64,
+    round: u64,
+}
+
+impl Fuzz {
+    fn start(name: &'static str, rounds: u64) -> (Self, Rng) {
+        let read = |name| {
+            std::env::var(name)
+                .ok()
+                .map(|text| text.parse::<u64>().expect("a whole number"))
+        };
+        let seconds = read("TUNNEL_BODY_ZSTD_FUZZ_SECONDS");
+        let seed = read("TUNNEL_BODY_ZSTD_FUZZ_SEED").unwrap_or(0x7a73_7464);
+        assert_ne!(seed, 0, "a seed of 0 gives no random numbers");
+        let fuzz = Self {
+            name,
+            started: Instant::now(),
+            seconds,
+            rounds,
+            round: 0,
+        };
+        (fuzz, Rng(seed))
+    }
+
+    /// The next round's number, or `None` when the run is over.
+    fn next(&mut self) -> Option<u64> {
+        let done = match self.seconds {
+            Some(seconds) => self.started.elapsed() >= Duration::from_secs(seconds),
+            None => self.round == self.rounds,
+        };
+        if done {
+            return None;
+        }
+        self.round += 1;
+        Some(self.round - 1)
+    }
+
+    /// Say what a timed run did. Shown with `--nocapture`.
+    fn finish(self, counts: &str) {
+        eprintln!(
+            "{}: {} rounds in {} s, {counts}",
+            self.name,
+            self.round,
+            self.started.elapsed().as_secs()
+        );
+    }
+}
+
 /// Seeded arbitrary and mutated payloads, on a new and on a reused context.
-/// `TUNNEL_BODY_ZSTD_FUZZ_SECONDS` runs it for longer, with new seeds.
+/// Each has an allocation of its own exact size, so that AddressSanitizer
+/// sees a read of one byte past it.
 #[test]
 fn hostile_payloads_never_break_the_expander() {
-    let seconds: Option<u64> = std::env::var("TUNNEL_BODY_ZSTD_FUZZ_SECONDS")
-        .ok()
-        .map(|text| text.parse().expect("whole seconds"));
-    let started = Instant::now();
-    let mut rng = Rng(0x7a73_7464);
+    let (mut fuzz, mut rng) = Fuzz::start("expander", 20_000);
     let mut valid = Vec::new();
     for len in [512usize, 513, 700, 2048, 5000, 16_383, 16_384] {
         let mut mixed = json(len, len);
@@ -493,15 +548,8 @@ fn hostile_payloads_never_break_the_expander() {
         }
     }
     let mut reused = expander();
-    let (mut accepted, mut refused, mut round) = (0u64, 0u64, 0u64);
-    loop {
-        let done = match seconds {
-            Some(seconds) => started.elapsed() >= Duration::from_secs(seconds),
-            None => round == 20_000,
-        };
-        if done {
-            break;
-        }
+    let (mut accepted, mut refused) = (0u64, 0u64);
+    while let Some(round) = fuzz.next() {
         let (good, raw) = &valid[rng.below(valid.len())];
         let raw_len = raw.len() as u16;
         let mut block = good[ZSTD_FRAME_PREFIX_LEN..].to_vec();
@@ -543,6 +591,7 @@ fn hostile_payloads_never_break_the_expander() {
                 framed(raw_len, &block)
             }
         };
+        let bytes = bytes.into_boxed_slice();
         let old = expand(&mut reused, &bytes, claimed);
         assert_eq!(old, expand(&mut expander(), &bytes, claimed));
         match old {
@@ -561,10 +610,57 @@ fn hostile_payloads_never_break_the_expander() {
         if round.is_multiple_of(16) {
             assert_eq!(&expand(&mut reused, good, raw_len).unwrap(), raw);
         }
-        round += 1;
     }
+    fuzz.finish(&format!("{accepted} accepted, {refused} refused"));
     // Both outcomes must be reached, or the mutations are not doing much.
     assert!(accepted > 100 && refused > 1000, "{accepted} {refused}");
+}
+
+/// Bodies that a caller or an origin could choose: runs, copies, noise and
+/// text in any order. A compressed one must come back as it was.
+#[test]
+fn hostile_bodies_survive_the_round_trip() {
+    let (mut fuzz, mut rng) = Fuzz::start("round trip", 2_000);
+    let (mut compressor, mut expander) = (compressor(), expander());
+    let (mut hits, mut misses) = (0u64, 0u64);
+    while fuzz.next().is_some() {
+        let len = MIN_ZSTD_RAW_LEN + rng.below(MAX_ZSTD_RAW_LEN - MIN_ZSTD_RAW_LEN + 1);
+        let mut raw = Vec::with_capacity(len);
+        while raw.len() < len {
+            let left = len - raw.len();
+            // Mostly short parts, sometimes the whole rest.
+            let most = 1 << (1 + rng.below(14));
+            let part = 1 + rng.below(left.min(most));
+            match rng.below(5) {
+                0 => raw.extend(rng.bytes(part)),
+                1 => raw.resize(raw.len() + part, rng.next() as u8),
+                2 => raw.extend(json(rng.below(1000), part)),
+                3 => raw.extend((0..part).map(|_| b'a' + rng.below(4) as u8)),
+                _ => {
+                    // A copy from an earlier place, which may overlap itself.
+                    let distance = 1 + rng.below(raw.len().max(1));
+                    for _ in 0..part {
+                        let byte = raw.len().checked_sub(distance).map_or(0, |at| raw[at]);
+                        raw.push(byte);
+                    }
+                }
+            }
+        }
+        let raw = raw.into_boxed_slice();
+        let mut out = Vec::new();
+        match compress(&mut compressor, &raw, &mut out) {
+            Ok(()) => {
+                let sent = out.split_off(RECORD_HEADER_LEN).into_boxed_slice();
+                let back = expand(&mut expander, &sent, raw.len() as u16).unwrap();
+                assert_eq!(back[..], raw[..]);
+                hits += 1;
+            }
+            Err(Miss::LittleSaving | Miss::OverRatio) => misses += 1,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    fuzz.finish(&format!("{hits} compressed, {misses} sent plain"));
+    assert!(hits > 100 && misses > 10, "{hits} {misses}");
 }
 
 #[test]

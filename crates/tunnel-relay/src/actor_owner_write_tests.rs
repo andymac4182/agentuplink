@@ -47,11 +47,13 @@ enum OwnerReadMode {
     Fail,
     /// The authority reports no owner at all.
     Absent,
+    /// The read gets no answer in time.
+    TimeOut,
 }
 
 impl OwnerReadMode {
     fn from_discriminant(value: u8) -> Self {
-        [Self::Authoritative, Self::Fail, Self::Absent]
+        [Self::Authoritative, Self::Fail, Self::Absent, Self::TimeOut]
             .into_iter()
             .find(|mode| *mode as u8 == value)
             .expect("a stored owner read mode")
@@ -64,6 +66,9 @@ impl OwnerReadMode {
 struct LostReplyCatalog {
     inner: MemoryCatalog,
     lose_renew_reply: AtomicBool,
+    /// The next claims commit and report an unknown outcome.
+    lose_claim_replies: AtomicUsize,
+    claim_calls: AtomicUsize,
     renew_calls: AtomicUsize,
     current_owner_calls: AtomicUsize,
     /// An [`OwnerReadMode`] discriminant.
@@ -71,6 +76,11 @@ struct LostReplyCatalog {
     /// The authority is away for owner releases: each one fails.
     release_away: AtomicBool,
     release_calls: AtomicUsize,
+    /// Device lookups get no answer.
+    lookups_hang: AtomicBool,
+    lookup_calls: AtomicUsize,
+    /// Those that wait now.
+    lookups_waiting: AtomicUsize,
 }
 
 impl LostReplyCatalog {
@@ -78,11 +88,16 @@ impl LostReplyCatalog {
         Self {
             inner: MemoryCatalog::new(),
             lose_renew_reply: AtomicBool::new(false),
+            lose_claim_replies: AtomicUsize::new(0),
+            claim_calls: AtomicUsize::new(0),
             renew_calls: AtomicUsize::new(0),
             current_owner_calls: AtomicUsize::new(0),
             owner_read: AtomicU8::new(OwnerReadMode::Authoritative as u8),
             release_away: AtomicBool::new(false),
             release_calls: AtomicUsize::new(0),
+            lookups_hang: AtomicBool::new(false),
+            lookup_calls: AtomicUsize::new(0),
+            lookups_waiting: AtomicUsize::new(0),
         }
     }
 
@@ -129,6 +144,18 @@ impl Catalog for LostReplyCatalog {
         spki_fingerprint: &str,
         at: DateTime<Utc>,
     ) -> Result<Option<DeviceIdentity>, CatalogError> {
+        self.lookup_calls.fetch_add(1, Ordering::AcqRel);
+        if self.lookups_hang.load(Ordering::Acquire) {
+            struct Gone<'a>(&'a AtomicUsize);
+            impl Drop for Gone<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            self.lookups_waiting.fetch_add(1, Ordering::AcqRel);
+            let _gone = Gone(&self.lookups_waiting);
+            std::future::pending::<()>().await;
+        }
         self.inner.resolve_device(spki_fingerprint, at).await
     }
 
@@ -210,7 +237,19 @@ impl Catalog for LostReplyCatalog {
     }
 
     async fn claim_owner(&self, request: &OwnerClaimRequest) -> Result<OwnerClaim, CatalogError> {
-        self.inner.claim_owner(request).await
+        self.claim_calls.fetch_add(1, Ordering::AcqRel);
+        let claim = self.inner.claim_owner(request).await?;
+        let lost =
+            self.lose_claim_replies
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                });
+        if lost.is_ok() {
+            return Err(CatalogError::WriteOutcomeUnknown(
+                UnknownWriteCause::ReplyTimeout,
+            ));
+        }
+        Ok(claim)
     }
 
     async fn renew_owner(
@@ -256,6 +295,9 @@ impl Catalog for LostReplyCatalog {
                 std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
             )),
             OwnerReadMode::Absent => Ok(None),
+            OwnerReadMode::TimeOut => Err(CatalogError::Database(
+                std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+            )),
         }
     }
 
@@ -755,7 +797,7 @@ async fn identity_timeout_blocks_admission_and_rechecks_exact_owner_without_exte
     assert!(session.lease_maintenance.blocks_admission());
     assert_eq!(session.owner, fixture.claim.token);
     assert_eq!(session.last_lease_renewal, anchor);
-    assert_eq!(fixture.actor.maintenance_in_flight, 1);
+    assert_eq!(fixture.actor.maintenance_in_flight, 0);
     assert!(matches!(
         dispatch_outcome(&mut fixture).await,
         Some(EchoOutcome::Failure {
@@ -768,7 +810,7 @@ async fn identity_timeout_blocks_admission_and_rechecks_exact_owner_without_exte
     assert_eq!(fixture.catalog.release_calls.load(Ordering::Acquire), 0);
 
     let command = identity_recheck_command(&mut fixture.actor, &key).await;
-    assert_eq!(fixture.actor.maintenance_in_flight, 1);
+    assert_eq!(fixture.actor.maintenance_in_flight, 0);
     fixture.actor.handle(command).await;
 
     let session = fixture
@@ -855,6 +897,154 @@ async fn a_failed_or_absent_identity_recheck_owner_read_closes_without_retry() {
     }
 }
 
+// ---- M6-C894: a Redis that doesn't answer for a while ends no idle session
+// whose lease still has time.
+
+fn timed_out(operation: MaintenanceAuthorityOperation) -> MaintenanceAuthorityFailure {
+    authority_failure(operation, MaintenanceAuthorityCategory::Timeout)
+}
+
+/// Leave the lease of the session this long before its safe end.
+fn leave_lease_time(fixture: &mut Fixture, left: Duration) {
+    let lease = fixture
+        .actor
+        .options
+        .owner_lease
+        .checked_sub(super::OWNER_LEASE_SAFETY_MARGIN)
+        .expect("a lease longer than its margin");
+    fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("session")
+        .last_lease_renewal = Instant::now()
+        .checked_sub(lease.checked_sub(left).expect("less than the lease"))
+        .expect("a clock older than the lease");
+}
+
+#[tokio::test]
+async fn a_renewal_that_was_never_sent_is_tried_again_while_the_lease_lasts() {
+    let mut fixture = owned_session_fixture("renewal-not-sent").await;
+    let key = fixture.key.clone();
+    let (_, identity) = eligible_identity_round(&mut fixture);
+    leave_lease_time(&mut fixture, Duration::from_secs(5));
+    let anchor = fixture.actor.sessions[&key.scope()].last_lease_renewal;
+    let not_sent = Err(timed_out(MaintenanceAuthorityOperation::RenewOwner));
+    let not_sent = Some((Instant::now(), not_sent));
+    fixture
+        .actor
+        .finish_maintenance(key.clone(), not_sent, Ok(Some(identity.clone())))
+        .await;
+    let session = &fixture.actor.sessions[&key.scope()];
+    assert_eq!(
+        session.last_lease_renewal, anchor,
+        "a renewal that never happened extends nothing"
+    );
+    assert_eq!(fixture.actor.maintenance_in_flight, 0);
+
+    maintenance_round(&mut fixture.actor).await;
+    assert_eq!(fixture.catalog.renew_calls.load(Ordering::Acquire), 1);
+    assert!(fixture.actor.sessions[&key.scope()].last_lease_renewal > anchor);
+
+    // With no time left the session ends, as it did before.
+    eligible_identity_round(&mut fixture);
+    leave_lease_time(&mut fixture, Duration::ZERO);
+    fixture
+        .actor
+        .finish_maintenance(key.clone(), not_sent, Ok(Some(identity)))
+        .await;
+    assert!(!fixture.actor.sessions.contains_key(&key.scope()));
+}
+
+#[tokio::test]
+async fn an_idle_session_outlasts_unanswered_checks_with_admission_stopped() {
+    for (label, renewed) in [
+        ("held-no-renewal", None),
+        ("held-renewed", Some(Ok(true))),
+        (
+            "held-not-sent",
+            Some(Err(timed_out(MaintenanceAuthorityOperation::RenewOwner))),
+        ),
+    ] {
+        let mut fixture = owned_session_fixture(label).await;
+        let key = fixture.key.clone();
+        eligible_identity_round(&mut fixture);
+        leave_lease_time(&mut fixture, Duration::from_secs(10));
+        let anchor = fixture.actor.sessions[&key.scope()].last_lease_renewal;
+        fixture.catalog.set_owner_read(OwnerReadMode::TimeOut);
+        fixture
+            .actor
+            .finish_maintenance(
+                key.clone(),
+                renewed.map(|renewed| (Instant::now(), renewed)),
+                Err(timed_out(MaintenanceAuthorityOperation::ResolveDevice)),
+            )
+            .await;
+        let session = fixture.actor.sessions.get(&key.scope()).expect(label);
+        assert_eq!(
+            session.last_lease_renewal > anchor,
+            matches!(renewed, Some(Ok(true))),
+            "{label}: only a confirmed renewal moves the lease"
+        );
+        while fixture.catalog.current_owner_calls.load(Ordering::Acquire) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            matches!(
+                dispatch_outcome(&mut fixture).await,
+                Some(EchoOutcome::Failure {
+                    code: super::AUTHORITY_UNAVAILABLE,
+                    execution: "not_dispatched",
+                    ..
+                })
+            ),
+            "{label}: nothing is admitted without an answer"
+        );
+        assert!(fixture.actor.rx.try_recv().is_err());
+
+        fixture.catalog.set_owner_read(OwnerReadMode::Authoritative);
+        let command = identity_recheck_command(&mut fixture.actor, &key).await;
+        fixture.actor.handle(command).await;
+        assert!(matches!(
+            fixture.actor.sessions[&key.scope()].lease_maintenance,
+            super::LeaseMaintenance::Idle
+        ));
+        assert_eq!(fixture.actor.maintenance_in_flight, 0);
+        assert_eq!(fixture.catalog.release_calls.load(Ordering::Acquire), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_idle_session_without_an_answer_ends_before_its_lease() {
+    let mut fixture = owned_session_fixture("held-to-the-end").await;
+    let key = fixture.key.clone();
+    eligible_identity_round(&mut fixture);
+    leave_lease_time(&mut fixture, Duration::from_millis(700));
+    let safe_end = Instant::now() + Duration::from_millis(700);
+    fixture.catalog.set_owner_read(OwnerReadMode::TimeOut);
+    fixture
+        .actor
+        .finish_maintenance(
+            key.clone(),
+            None,
+            Err(timed_out(MaintenanceAuthorityOperation::ResolveDevice)),
+        )
+        .await;
+    let command = identity_recheck_command(&mut fixture.actor, &key).await;
+    assert!(Instant::now() < safe_end, "the last check ends in time");
+    fixture.actor.handle(command).await;
+    assert!(!fixture.actor.sessions.contains_key(&key.scope()));
+    assert_eq!(
+        fixture
+            .actor
+            .session_terminal_events
+            .back()
+            .map(|event| event.reason),
+        Some(AUTHORITY_UNAVAILABLE)
+    );
+    assert_eq!(fixture.actor.maintenance_in_flight, 0);
+}
+
 #[tokio::test]
 async fn transport_or_coupled_renewal_result_closes_without_an_identity_retry() {
     let cases = [
@@ -864,9 +1054,9 @@ async fn transport_or_coupled_renewal_result_closes_without_an_identity_retry() 
             MaintenanceAuthorityCategory::RedisIo,
         ),
         (
-            "identity-recheck-renewed",
+            "identity-recheck-renewed-transport",
             Some(Ok(true)),
-            MaintenanceAuthorityCategory::Timeout,
+            MaintenanceAuthorityCategory::RedisIo,
         ),
         (
             "identity-recheck-fenced",
@@ -899,7 +1089,7 @@ async fn transport_or_coupled_renewal_result_closes_without_an_identity_retry() 
             .actor
             .finish_maintenance(
                 key.clone(),
-                renewed,
+                renewed.map(|renewed| (Instant::now(), renewed)),
                 Err(authority_failure(
                     MaintenanceAuthorityOperation::ResolveDevice,
                     identity_category,
@@ -1222,4 +1412,210 @@ async fn a_release_waiting_on_the_authority_does_not_hold_relay_shutdown() {
         current_session(&catalog, &request).await.as_deref(),
         Some("retry-shutdown")
     );
+}
+
+#[tokio::test]
+async fn joining_devices_take_turns_and_one_that_leaves_gives_its_turn_up() {
+    let turns = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut first, _first_waits) = oneshot::channel::<()>();
+    let held = super::admission_turn(Arc::clone(&turns), &mut first)
+        .await
+        .expect("a free turn");
+
+    let (order_tx, mut order) = mpsc::channel(4);
+    let mut waiting = Vec::new();
+    let mut receivers = Vec::new();
+    for index in 0..4 {
+        let (mut response, receiver) = oneshot::channel::<()>();
+        receivers.push(Some(receiver));
+        let (turns, order) = (Arc::clone(&turns), order_tx.clone());
+        waiting.push(tokio::spawn(async move {
+            let turn = super::admission_turn(turns, &mut response).await;
+            if turn.is_ok() {
+                order.try_send(index).expect("room for each");
+            }
+            turn.is_ok()
+        }));
+        tokio::task::yield_now().await;
+    }
+    receivers[1] = None;
+    assert!(
+        !(&mut waiting[1]).await.expect("the one that left"),
+        "it doesn't wait for a turn it has no use for"
+    );
+    assert!(order.try_recv().is_err());
+    drop(held);
+    for index in [0, 2, 3] {
+        assert!((&mut waiting[index]).await.expect("a turn"));
+        assert_eq!(order.try_recv(), Ok(index), "first come, first served");
+    }
+}
+
+/// M6-C892: Redis ran a claim, and its answer was lost with the rest of its
+/// batch.  What that costs is one admission: the relay does not take the
+/// device for admitted, does not claim again, finds the claim by its exact
+/// identity, releases it, and admits the device when it comes back.  The
+/// costs of a renewal whose answer was lost are in
+/// `lost_renewal_reply_keeps_the_session_unready_without_replay_until_the_owner_is_read_back`
+/// and `failed_owner_read_keeps_the_session_unready_until_the_confirmed_lease_runs_out`.
+#[tokio::test]
+async fn a_claim_whose_answer_was_lost_costs_one_admission_and_one_release() {
+    let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+    let catalog = Arc::new(LostReplyCatalog::new());
+    catalog.seed_fixture(&fixture).await.expect("seed");
+    let identity = catalog
+        .resolve_device(&spki, Utc::now())
+        .await
+        .expect("resolve")
+        .expect("device");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC key");
+    let approved =
+        tunnel_catalog::ApprovedJwk::from_ed25519_der("lost-claim", key.public_key_raw())
+            .expect("OIDC verification key");
+    let oidc = tunnel_catalog::OidcConfig::new(
+        "https://lost-claim.example",
+        ["lost-claim".to_owned()],
+        vec![approved],
+    )
+    .expect("OIDC config");
+    let oidc = tunnel_catalog::OidcVerifier::new(oidc).expect("OIDC verifier");
+    let handle = crate::RelayHandle::spawn(
+        crate::config::RelayOptions::new(Arc::new(oidc)),
+        Arc::clone(&catalog) as SharedCatalog,
+    );
+    let join = |name: &str| {
+        let mut hello = tunnel_protocol::Hello::new(name, device_id.to_string(), 1, 0);
+        hello.features = vec![
+            super::wire::M1_PROFILE_FEATURE.to_owned(),
+            super::wire::ORDERED_ROTATION_FEATURE.to_owned(),
+            "echo".to_owned(),
+        ];
+        handle.register_forwarded_control(identity.clone(), spki.clone(), hello)
+    };
+    catalog.lose_claim_replies.store(1, Ordering::Release);
+    let lost = join("lost").await;
+    assert!(
+        matches!(lost, Err(crate::RelayError::Catalog(_))),
+        "an unknown claim admits nobody"
+    );
+    assert_eq!(catalog.claim_calls.load(Ordering::Acquire), 1, "no replay");
+
+    // The release runs by itself, with nothing else to wake it.
+    let released = async {
+        while catalog
+            .inner
+            .current_owner(tenant_id, device_id, Utc::now())
+            .await
+            .expect("owner read")
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), released)
+        .await
+        .expect("the claim is released long before its lease ends");
+    assert_eq!(catalog.current_owner_calls.load(Ordering::Acquire), 1);
+    assert_eq!(catalog.release_calls.load(Ordering::Acquire), 1);
+
+    let back = join("back").await.expect("nothing in its way");
+    let owner = catalog
+        .inner
+        .current_owner(tenant_id, device_id, Utc::now())
+        .await
+        .expect("owner read")
+        .expect("one owner");
+    assert_eq!(owner.token.session_id, back.key.session_id);
+    assert_eq!(catalog.claim_calls.load(Ordering::Acquire), 2);
+    let _ = handle.shutdown().await;
+}
+
+/// The checks of a held device share a few turns with those of all others,
+/// and end when its session does (M6-C894).
+#[tokio::test]
+async fn checks_of_held_devices_share_turns_and_end_with_the_session() {
+    let mut fixture = owned_session_fixture("held-checks").await;
+    let key = fixture.key.clone();
+    let catalog = Arc::clone(&fixture.catalog);
+    catalog.lookups_hang.store(true, Ordering::Release);
+
+    // Every turn but one is taken by other devices.
+    let turns = Arc::clone(&fixture.actor.idle_rechecks);
+    let others = u32::try_from(super::idle_identity::RECHECKS_IN_FLIGHT - 1).unwrap();
+    let _others = turns.acquire_many(others).await.unwrap();
+    let timed_out = authority_failure(
+        MaintenanceAuthorityOperation::ResolveDevice,
+        MaintenanceAuthorityCategory::Timeout,
+    );
+    eligible_identity_round(&mut fixture);
+    let actor = &mut fixture.actor;
+    actor
+        .finish_maintenance(key.clone(), None, Err(timed_out))
+        .await;
+    assert_eq!(actor.maintenance_in_flight, 0, "its slot is free again");
+    let waits = async |count| {
+        while catalog.lookups_waiting.load(Ordering::Acquire) != count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), waits(1))
+        .await
+        .expect("the last turn is its own");
+    assert_eq!(turns.available_permits(), 0);
+
+    actor.close_session(&key, "TEST").await;
+    tokio::time::timeout(Duration::from_secs(1), waits(0))
+        .await
+        .expect("the check ends with the session");
+    assert_eq!(turns.available_permits(), 1);
+    let calls = catalog.lookup_calls.load(Ordering::Acquire);
+    tokio::time::sleep(2 * Duration::from_millis(250)).await;
+    assert_eq!(catalog.lookup_calls.load(Ordering::Acquire), calls);
+    assert_eq!(actor.maintenance_in_flight, 0);
+}
+
+/// A check that got no turn in its time asks nothing (M6-C894).
+#[tokio::test]
+async fn a_check_without_a_turn_never_reaches_redis() {
+    let fixture = owned_session_fixture("no-turn").await;
+    let turns = tokio::sync::Semaphore::new(super::idle_identity::RECHECKS_IN_FLIGHT);
+    let _all = turns.acquire_many(16).await.unwrap();
+    let catalog: tunnel_catalog::SharedCatalog = fixture.catalog.clone();
+    let calls = fixture.catalog.lookup_calls.load(Ordering::Acquire);
+    let soon = Instant::now() + Duration::from_millis(50);
+    let read = super::idle_identity::read_until(&catalog, &fixture.key, "spki", soon, &turns).await;
+    assert!(matches!(
+        read,
+        Err(super::idle_identity::Refusal::Unavailable(failure))
+            if failure.category == MaintenanceAuthorityCategory::Timeout
+    ));
+    assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), calls);
+}
+
+/// The lease that a renewal left started when it was asked for, however long
+/// the check after it took (M6-C894).
+#[tokio::test]
+async fn a_renewed_lease_counts_from_the_renewal() {
+    for answered in [true, false] {
+        let mut fixture = owned_session_fixture("renewed").await;
+        let key = fixture.key.clone();
+        let (_, identity) = eligible_identity_round(&mut fixture);
+        let asked = Instant::now() - Duration::from_secs(2);
+        let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+        session.last_lease_renewal = asked - Duration::from_secs(5);
+        let check = if answered {
+            Ok(Some(identity))
+        } else {
+            Err(authority_failure(
+                MaintenanceAuthorityOperation::ResolveDevice,
+                MaintenanceAuthorityCategory::Timeout,
+            ))
+        };
+        fixture
+            .actor
+            .finish_maintenance(key.clone(), Some((asked, Ok(true))), check)
+            .await;
+        let session = &fixture.actor.sessions[&key.scope()];
+        assert_eq!(session.last_lease_renewal, asked);
+    }
 }

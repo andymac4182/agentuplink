@@ -129,6 +129,16 @@ pub struct StreamsState {
     pub(super) send_window: u64,
     /// Configured upper bound for how much unacked data the peer can send us per stream
     pub(super) stream_receive_window: u64,
+    pub(crate) shared_stream_credit: bool,
+    pub(crate) first_burst: u64,
+    pub(super) send_reserve: u64,
+    /// Least surplus that can unblock a writer. MAX means no waiters.
+    pub(super) reserve_wake_at: u64,
+    /// Derived once when both ends agree on a fixed initial credit profile.
+    pub(super) startup_reserve: u64,
+    pub(super) bulk_target: u64,
+    pub(super) shared_extension: u64,
+    pub(super) stream_growth_limit: u64,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -181,6 +191,14 @@ impl StreamsState {
             buffered_data: 0,
             send_window,
             stream_receive_window: stream_receive_window.into(),
+            shared_stream_credit: false,
+            first_burst: stream_receive_window.into_inner(),
+            reserve_wake_at: u64::MAX,
+            startup_reserve: 0,
+            bulk_target: 0,
+            send_reserve: 0,
+            shared_extension: 0,
+            stream_growth_limit: 0,
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -203,6 +221,7 @@ impl StreamsState {
         self.initial_max_stream_data_bidi_remote = params.initial_max_stream_data_bidi_remote;
         self.max[Dir::Bi as usize] = params.initial_max_streams_bidi.into();
         self.max[Dir::Uni as usize] = params.initial_max_streams_uni.into();
+        self.configure_shared_credit(params);
         self.received_max_data(params.initial_max_data);
         for i in 0..self.max_remote[Dir::Bi as usize] {
             let id = StreamId::new(!self.side, Dir::Bi, i);
@@ -210,6 +229,62 @@ impl StreamsState {
                 s.max_data = params.initial_max_stream_data_bidi_local.into();
             }
         }
+    }
+
+    /// Limit sender read-ahead by propagation delay. A lower sample can
+    /// pause future writes but cannot retract any advertised wire credit.
+    pub(crate) fn update_stream_growth(&mut self, min_rtt: std::time::Duration) {
+        // Leave the base window alone on short links. After the 3 ms
+        // allowance, the target reaches half the link budget at 80 ms.
+        let micros = min_rtt.as_micros().saturating_sub(3000).min(154_000);
+        let target = (u128::from(self.receive_window) * micros / 154_000) as u64;
+        self.stream_growth_limit = target.saturating_sub(self.first_burst);
+    }
+
+    fn configure_shared_credit(&mut self, params: &TransportParameters) {
+        self.shared_extension = 0;
+        self.send_reserve = 0;
+        let initial = params.initial_max_stream_data_bidi_remote.into_inner();
+        let window = self.receive_window;
+        if !self.shared_stream_credit
+            || initial < 8
+            || params.initial_max_data.into_inner() != window
+            || params.initial_max_stream_data_bidi_local.into_inner() != initial
+            || params.initial_max_stream_data_uni.into_inner() != initial
+            || self.max != self.max_concurrent_remote_count
+        {
+            return;
+        }
+        let slots = self.max[0].saturating_add(self.max[1]);
+        let floors = (initial / 8).saturating_mul(slots);
+        // A fixed-window Quinn reader releases MAX_DATA every window/8.
+        // Protect its siblings too, even if it predates the receive pool.
+        let fixed = floors.saturating_add(window / 8);
+        if fixed == 0 || fixed > window.saturating_sub(initial) {
+            return;
+        }
+        self.send_reserve = fixed;
+        if initial != self.stream_receive_window || params.shared_stream_version.into_inner() != 1 {
+            return;
+        }
+        // Bidirectional readers send credit at their reserved share. Unidirectional
+        // readers retain the ordinary S/8 update.
+        let floors = super::credit_quantum(initial)
+            .saturating_mul(self.max[Dir::Bi as usize])
+            .saturating_add((initial / 8).saturating_mul(self.max[Dir::Uni as usize]));
+        let reserve = floors.saturating_add(initial / 2);
+        let usable = window.saturating_sub(reserve);
+        if initial < 16 || usable - usable / 3 <= initial {
+            return;
+        }
+        self.send_reserve = reserve;
+        self.startup_reserve = usable - usable / 4;
+        self.bulk_target = usable / 6;
+        // Leave one third of the surplus for other active transfers, even
+        // if a single large download stops reading after its first burst.
+        self.shared_extension = (usable - usable / 3)
+            .saturating_sub(initial)
+            .min(32 * 1024 * 1024);
     }
 
     /// Ensure we have space for at least a full flow control window of remotely-initiated streams
@@ -788,7 +863,28 @@ impl StreamsState {
 
     /// Handle increase to connection-level flow control limit
     pub(crate) fn received_max_data(&mut self, n: VarInt) {
-        self.max_data = self.max_data.max(n.into());
+        let limit = n.into_inner();
+        if limit <= self.max_data {
+            return;
+        }
+        self.max_data = limit;
+        let surplus = (limit - self.data_sent).saturating_sub(self.send_reserve);
+        if surplus >= self.reserve_wake_at {
+            self.wake_reserve_waiters();
+        }
+    }
+
+    fn wake_reserve_waiters(&mut self) {
+        // Reuse the normal wake list. It also checks the local send window
+        // and drops stale entries. No scan for sub-threshold increases.
+        self.reserve_wake_at = u64::MAX;
+        for (&id, stream) in &mut self.send {
+            let Some(stream) = stream else { continue };
+            if mem::take(&mut stream.reserve_blocked) && !stream.connection_blocked {
+                stream.connection_blocked = true;
+                self.connection_blocked.push(id);
+            }
+        }
     }
 
     pub(crate) fn received_max_stream_data(
@@ -994,7 +1090,11 @@ impl StreamsState {
         // the decision, to accommodate for connection using bigger windows requiring
         // less updates.
         let diff = self.local_max_data - self.sent_max_data.into_inner();
-        ShouldTransmit(diff >= (self.receive_window / 8))
+        let mut threshold = self.receive_window / 8;
+        if self.send_reserve != 0 {
+            threshold = threshold.min(self.stream_receive_window / 2);
+        }
+        ShouldTransmit(diff >= threshold)
     }
 
     /// Update counters for removal of a stream
@@ -1012,6 +1112,10 @@ impl StreamsState {
         }
         if half == StreamHalf::Send {
             self.send_streams -= 1;
+            // The startup allowance also depends on the writer count.
+            if self.reserve_wake_at != u64::MAX {
+                self.wake_reserve_waiters();
+            }
         }
     }
 
@@ -1072,6 +1176,338 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
         )
+    }
+
+    fn share_state() -> (StreamsState, TransportParameters) {
+        let mut state = StreamsState::new(
+            Side::Client,
+            16u32.into(),
+            128u32.into(),
+            8 * 1024 * 1024,
+            (8 * 1024 * 1024u32).into(),
+            (256 * 1024u32).into(),
+        );
+        state.shared_stream_credit = true;
+        let params = TransportParameters {
+            shared_stream_version: 1u32.into(),
+            initial_max_streams_bidi: 128u32.into(),
+            initial_max_streams_uni: 16u32.into(),
+            initial_max_data: (8 * 1024 * 1024u32).into(),
+            initial_max_stream_data_bidi_remote: (256 * 1024u32).into(),
+            initial_max_stream_data_bidi_local: (256 * 1024u32).into(),
+            initial_max_stream_data_uni: (256 * 1024u32).into(),
+            ..TransportParameters::default()
+        };
+        (state, params)
+    }
+
+    #[test]
+    fn shared_credit_wakes_on_either_update_without_a_false_blocked_frame() {
+        for change_connection in [true, false] {
+            let (mut state, params) = share_state();
+            state.set_params(&params);
+            assert!(state.shared_extension > 3 * 1024 * 1024);
+            state.data_sent = state.max_data - state.send_reserve;
+            let conn_state = ConnState::Established;
+            let id = Streams {
+                state: &mut state,
+                conn_state: &conn_state,
+            }
+            .open(Dir::Bi)
+            .unwrap();
+            let mut pending = Retransmits::default();
+            {
+                let mut stream = SendStream {
+                    id,
+                    state: &mut state,
+                    pending: &mut pending,
+                    conn_state: &conn_state,
+                };
+                assert_eq!(stream.write(&[0; 16513]).unwrap(), 16512);
+                assert_eq!(stream.write(&[0]), Err(WriteError::Blocked));
+            }
+            assert!(pending.stream_data_blocked.is_empty());
+            assert!(!pending.data_blocked);
+            assert!(state.poll().is_none());
+            if change_connection {
+                state.received_max_data((8 * 1024 * 1024u32 + 1).into());
+                assert!(state.poll().is_none());
+                state.set_send_window(1);
+                state.received_max_data((8 * 1024 * 1024u32 + 65536).into());
+                assert!(state.poll().is_none());
+                state.set_send_window(65536);
+            } else {
+                state
+                    .received_max_stream_data(id, 256 * 1024 + state.shared_extension + 16512)
+                    .unwrap();
+            }
+            assert!(
+                matches!(state.poll(), Some(StreamEvent::Writable { id: actual }) if actual == id)
+            );
+            assert!(state.poll().is_none());
+            let mut stream = SendStream {
+                id,
+                state: &mut state,
+                pending: &mut pending,
+                conn_state: &conn_state,
+            };
+            assert_eq!(stream.write(&[1]).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn a_sibling_returning_connection_credit_wakes_a_limited_starter() {
+        let (mut state, params) = share_state();
+        state.set_params(&params);
+        let conn_state = ConnState::Established;
+        let mut streams = Streams {
+            state: &mut state,
+            conn_state: &conn_state,
+        };
+        let id = streams.open(Dir::Bi).unwrap();
+        let other = streams.open(Dir::Bi).unwrap();
+        let mut pending = Retransmits::default();
+        let mut stream = SendStream {
+            id,
+            state: &mut state,
+            pending: &mut pending,
+            conn_state: &conn_state,
+        };
+        let state = &mut *stream.state;
+        let start = state.max_data;
+        state.data_sent = start - state.send_reserve - 400_000;
+        let data = vec![0; 64 * 1024];
+        assert_eq!(stream.write(&data).unwrap(), 40_000);
+        assert_eq!(stream.write(&data), Err(WriteError::Blocked));
+        // R / (5 * 2) cannot grow by one until ten bytes have been returned.
+        stream
+            .state
+            .received_max_data(VarInt::from_u64(start + 9).unwrap());
+        assert!(stream.state.poll().is_none());
+        stream
+            .state
+            .received_max_data(VarInt::from_u64(start + 10).unwrap());
+        assert!(
+            matches!(stream.state.poll(), Some(StreamEvent::Writable { id: got }) if got == id)
+        );
+        assert_eq!(stream.write(&data).unwrap(), 1);
+        assert_eq!(stream.write(&data), Err(WriteError::Blocked));
+        stream.state.send.remove(&other);
+        stream.state.stream_freed(other, StreamHalf::Send);
+        assert!(
+            matches!(stream.state.poll(), Some(StreamEvent::Writable { id: got }) if got == id)
+        );
+        assert_eq!(stream.write(&data).unwrap(), 40_001);
+    }
+
+    #[test]
+    fn partial_readers_leave_more_than_the_minimum_for_later_streams() {
+        // Immediately return both credits for each consumed prefix, then
+        // fill every loan to its limit. Keep all those streams open.
+        for (readers, prefix, rtt) in [
+            (100, 100 * 1024, 10),
+            (8, 512 * 1024, 80),
+            (8, 2 * 1024 * 1024, 160),
+        ] {
+            let (mut state, mut params) = share_state();
+            let offer = VarInt::from_u32(50_639);
+            state.stream_receive_window = offer.into();
+            params.initial_max_stream_data_bidi_remote = offer;
+            params.initial_max_stream_data_bidi_local = offer;
+            params.initial_max_stream_data_uni = offer;
+            state.set_params(&params);
+            state.update_stream_growth(std::time::Duration::from_millis(rtt));
+            let base = state.stream_receive_window + state.shared_extension;
+            let mut pending = Retransmits::default();
+            let conn_state = ConnState::Established;
+            let data = vec![0; 64 * 1024];
+            for _ in 0..readers {
+                let id = Streams {
+                    state: &mut state,
+                    conn_state: &conn_state,
+                }
+                .open(Dir::Bi)
+                .unwrap();
+                let write = |state: &mut StreamsState, pending: &mut Retransmits, len| {
+                    SendStream {
+                        id,
+                        state,
+                        pending,
+                        conn_state: &conn_state,
+                    }
+                    .write(&data[..len])
+                };
+                let mut read = 0;
+                while read < prefix {
+                    let n = write(&mut state, &mut pending, data.len().min(prefix - read)).unwrap();
+                    assert_ne!(n, 0);
+                    let send = state.send.get_mut(&id).unwrap().as_mut().unwrap();
+                    let (offsets, _) = send.pending.poll_transmit(n + 16);
+                    assert_eq!(offsets, read as u64..(read + n) as u64);
+                    state.received_ack_of(frame::StreamMeta {
+                        id,
+                        offsets,
+                        fin: false,
+                    });
+                    read += n;
+                    state.received_max_data(VarInt::from_u64(state.max_data + n as u64).unwrap());
+                    state
+                        .received_max_stream_data(id, base + read as u64)
+                        .unwrap();
+                }
+                loop {
+                    match write(&mut state, &mut pending, data.len()) {
+                        Ok(n) => assert_ne!(n, 0),
+                        Err(WriteError::Blocked) => break,
+                        Err(e) => panic!("unexpected send error {e:?}"),
+                    }
+                }
+            }
+            let free = (state.max_data - state.data_sent).saturating_sub(state.send_reserve);
+            assert!(free >= 512 * 1024, "{readers} readers left {free} bytes");
+        }
+    }
+
+    #[test]
+    fn measured_delay_limits_only_sender_read_ahead() {
+        use std::time::Duration;
+        let (mut state, params) = share_state();
+        state.set_params(&params);
+        let available = state.shared_extension;
+        assert_eq!(state.stream_growth_limit, 0);
+        state.update_stream_growth(Duration::from_millis(3));
+        assert_eq!(state.stream_growth_limit, 0);
+        state.update_stream_growth(Duration::from_millis(10));
+        assert_eq!(
+            state.stream_growth_limit,
+            (8 * 1024 * 1024 / 22) - 256 * 1024
+        );
+        state.update_stream_growth(Duration::from_millis(80));
+        assert!(state.stream_growth_limit >= available);
+        state.update_stream_growth(Duration::MAX);
+        assert_eq!(
+            state.stream_growth_limit,
+            state.receive_window - state.stream_receive_window
+        );
+        assert_eq!(state.shared_extension, available);
+    }
+
+    #[test]
+    fn legacy_and_unknown_versions_get_no_extension() {
+        for version in [0u32, 2] {
+            let (mut state, mut params) = share_state();
+            params.shared_stream_version = version.into();
+            state.set_params(&params);
+            assert_eq!(state.shared_extension, 0);
+            assert_eq!(state.send_reserve, 144 * 32768 + 1024 * 1024);
+        }
+        let (mut state, params) = share_state();
+        state.shared_stream_credit = false;
+        state.set_params(&params);
+        assert_eq!((state.shared_extension, state.send_reserve), (0, 0));
+    }
+
+    #[test]
+    fn each_reader_reports_only_actual_consumption_above_the_extension() {
+        let (mut state, params) = share_state();
+        state.set_params(&params);
+        let initial = state.stream_receive_window;
+        let extension = state.shared_extension;
+        assert!(extension > 0);
+        let mut pending = Retransmits::default();
+        for i in 0..2 {
+            let id = StreamId::new(Side::Server, Dir::Bi, i);
+            state
+                .received(
+                    frame::Stream {
+                        id,
+                        offset: 0,
+                        fin: false,
+                        data: Bytes::from_static(&[1; 33024]),
+                    },
+                    33024,
+                )
+                .unwrap();
+            for (n, total) in [(16511, 16511), (1, 16512), (16512, 33024)] {
+                let mut stream = RecvStream {
+                    id,
+                    state: &mut state,
+                    pending: &mut pending,
+                };
+                let mut chunks = stream.read(true).unwrap();
+                assert_eq!(chunks.next(n).unwrap().unwrap().bytes.len(), n);
+                let _ = chunks.finalize();
+                let recv = state
+                    .recv
+                    .get_mut(&id)
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .as_open_recv_mut()
+                    .unwrap();
+                let (max, transmit) = recv.max_stream_data(initial);
+                if total < super::super::credit_quantum(initial) {
+                    assert!(!transmit.0);
+                    assert_eq!(max, initial + total);
+                } else {
+                    assert!(transmit.0);
+                    assert_eq!(max, initial + extension + total);
+                    recv.record_sent_max_stream_data(max);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_reader_releases_sender_capacity_without_fin() {
+        let (mut state, params) = share_state();
+        state.set_params(&params);
+        let idle = ConnState::Established;
+        let mut pending = Retransmits::default();
+        let id = Streams {
+            state: &mut state,
+            conn_state: &idle,
+        }
+        .open(Dir::Bi)
+        .unwrap();
+        let base = state.stream_receive_window;
+        let extension = state.shared_extension;
+        let bytes = vec![0; base as usize];
+        let write = |state: &mut StreamsState, pending: &mut Retransmits| {
+            SendStream {
+                id,
+                state,
+                pending,
+                conn_state: &idle,
+            }
+            .write(&bytes)
+        };
+        assert_eq!(write(&mut state, &mut pending).unwrap(), base as usize);
+        // The offset includes the negotiated extension. On a short link
+        // the sender can refill only the bytes actually consumed so far.
+        state
+            .received_max_stream_data(id, base + extension + 16512)
+            .unwrap();
+        assert_eq!(write(&mut state, &mut pending).unwrap(), 16512);
+        assert_eq!(write(&mut state, &mut pending), Err(WriteError::Blocked));
+        assert!(pending.stream_data_blocked.is_empty());
+        state
+            .received_max_stream_data(id, base + extension + base + 16512)
+            .unwrap();
+        assert!(matches!(state.poll(),Some(StreamEvent::Writable {id: ready}) if ready==id));
+        assert_eq!(write(&mut state, &mut pending).unwrap(), base as usize);
+    }
+
+    #[test]
+    fn different_peer_windows_and_tiny_budgets_use_fixed_credit() {
+        for (window, streams) in [(64 * 1024, 128), (8 * 1024 * 1024, 64)] {
+            let (mut state, mut params) = share_state();
+            params.initial_max_streams_bidi = VarInt::from_u32(streams);
+            state.receive_window = window;
+            params.initial_max_data = VarInt::from_u64(window).unwrap();
+            state.set_params(&params);
+            assert_eq!((state.send_reserve, state.shared_extension), (0, 0));
+        }
     }
 
     #[test]
@@ -1530,6 +1966,9 @@ mod tests {
         stream.state.events.clear();
 
         assert_eq!(stream.write(&[]), Err(WriteError::Stopped(error_code)));
+        // No further MAX_DATA or stream event is required to observe STOP.
+        stream.state.data_sent = stream.state.max_data;
+        assert_eq!(stream.write(&[1]), Err(WriteError::Stopped(error_code)));
 
         stream.reset(0u32.into()).unwrap();
         assert_eq!(stream.write(&[]), Err(WriteError::ClosedStream));

@@ -253,6 +253,42 @@ a terminal that counts, and renews its sign-in every 55 minutes. Whatever closes
 stands still is written down with its time and opened again. It fails at the end if
 anything took longer than 60 seconds, or stood still without the app being told.
 
+Day-long runs are on hold. The only one so far was stopped after 5 h 55 min on
+2026-12-26: five hourly closes, each working again in 2 to 3 seconds. It did not reach
+the 24 hours of a stream, so line 15 stays open.
+
+`limits` shows the limits of a day in under 20 minutes. It also goes alone, and needs
+programs built with the feature `short-limits`, which a release build refuses:
+
+```sh
+cargo build --locked -p tunnel-relay -p tunnel-exit-node \
+  --features tunnel-relay/short-limits,tunnel-exit-node/short-limits
+node scripts/t3-connect/accept.mjs ../t3code limits
+T3_CONNECT_TEST_BYTE_STREAMS=1 node scripts/t3-connect/accept.mjs ../t3code limits
+```
+
+A connection then lasts 90 seconds in place of 24 hours, a sign-in's token 2 minutes
+in place of an hour, and a session of T3 Code's host on the second machine 45 seconds
+in place of an hour. Two apps load pages of 1 MiB without a pause while CloudFront
+closes everything, 200 apps vanish in the middle of opening, a connector is killed,
+Redis restarts and a machine loses its network, five times each; then the relay is
+killed. It fails if
+
+- an app does not work again within 60 seconds,
+- a line of a terminal is missing or comes twice within a connection,
+- a page comes with other bytes, or is cut off when nothing was, or
+- memory, open files or lasting keys in Redis grow from the first round to the last.
+
+On 2026-12-26 it passed 10 of 10 on one Mac on each path. The hour was T3 Code's own
+host all along: it gives an app that comes through T3 Connect a session of an hour that
+cannot be renewed. Two things it cannot show are what grows only over days, and T3 Code's
+screen.
+
+**A restart of Redis may cut every app off for a few seconds.** The relay ends a
+machine's session as soon as one check of its ownership fails, and Redis is away for
+about a second. Whether a check falls into that second is chance: in 6 of 10 restarts
+an app was cut off, and it was back within 7 seconds. A new request is refused meanwhile.
+
 The other parts are `use`, `work`, `path`, `machine`, `cloudfront`, `relay`, `redis`,
 `remove` and `reboot`, and run in that order. Every run joins two people and links their
 machines first, which is lines 1, 2, 5, 7, 9 and 10.
@@ -267,6 +303,7 @@ machines first, which is lines 1, 2, 5, 7, 9 and 10.
 | `relay`, `redis`, `reboot` | 16, 23, 24 | What they say, for every tenant |
 | `remove` | 11, 12 | Its own second person |
 | `day` | 15, without an app's screen | Nothing |
+| `limits` | 15 and 16, with shorter limits and without an app's screen | Its own relay, Redis and machines |
 
 ## Run it against a deployed relay
 

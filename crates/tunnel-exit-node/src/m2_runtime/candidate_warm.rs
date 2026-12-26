@@ -71,6 +71,28 @@ pub(super) struct WarmTotals {
     largest_round: AtomicU64,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
+    #[cfg(test)]
+    pub(super) hold: WriteHold,
+}
+
+/// Lets a test start a filler write that does not end until it says so,
+/// whatever the socket would still take.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct WriteHold {
+    pub(super) wanted: std::sync::atomic::AtomicBool,
+    pub(super) started: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl WriteHold {
+    async fn pass(&self) {
+        if self.wanted.load(Ordering::Relaxed) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+    }
 }
 
 impl WarmTotals {
@@ -253,13 +275,15 @@ impl WarmWriting {
         let Some(message) = self.sender.next_message(self.now_ms()) else {
             return FillerWrite::Written;
         };
+        let write = async {
+            #[cfg(test)]
+            self.totals.hold.pass().await;
+            sink.send(Message::Binary(message.into())).await
+        };
         let written = tokio::select! {
             biased;
             () = closing.cancelled() => return FillerWrite::Cancelled,
-            written = tokio::time::timeout(
-                WARM_WRITE_LIMIT,
-                sink.send(Message::Binary(message.into())),
-            ) => written,
+            written = tokio::time::timeout(WARM_WRITE_LIMIT, write) => written,
         };
         if !matches!(written, Ok(Ok(()))) {
             return FillerWrite::Failed;
