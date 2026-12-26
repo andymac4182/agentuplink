@@ -15,11 +15,11 @@
 #[path = "exit_groups/delay.rs"]
 mod delay;
 #[cfg(unix)]
-#[path = "relay_groups/exits.rs"]
+#[path = "exit_groups/exits.rs"]
 #[allow(dead_code)]
 mod exits;
 #[cfg(unix)]
-#[path = "relay_groups/group.rs"]
+#[path = "exit_groups/group.rs"]
 #[allow(dead_code)]
 mod group;
 #[cfg(unix)]
