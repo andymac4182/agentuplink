@@ -10,8 +10,16 @@ os.homedir = () => home;
 require("node:module").syncBuiltinESMExports();
 
 // macOS names the keychain item after the app: "<name> Safe Storage".
-app.setName(process.env.TRY_NAME);
+const setName = app.setName.bind(app);
+setName(process.env.TRY_NAME);
 app.setName = () => {};
+// Electron itself then sets app.name to the productName in package.json, without calling setName.
+// app.name can't be redefined, but Electron calls setDesktopName right after it and before the app's code.
+const setDesktopName = app.setDesktopName.bind(app);
+app.setDesktopName = (name) => {
+  setDesktopName(name);
+  setName(process.env.TRY_NAME);
+};
 // Links to t3code: must go on opening the installed app.
 app.setAsDefaultProtocolClient = () => false;
 

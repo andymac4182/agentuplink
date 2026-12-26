@@ -134,7 +134,7 @@ const theirs = () => {
   const real = process.env.HOME;
   const names = mac ? ["Library/Application Support/t3code-v2/gpu-cache-electron-version"] : [".config/t3code-v2/gpu-cache-electron-version"];
   const files = names.map((name) => fs.statSync(path.join(real, name), { throwIfNoEntry: false })?.mtimeMs ?? "none");
-  const item = mac ? spawnSync("security", ["find-generic-password", "-s", "T3 Code Beta Safe Storage"], { encoding: "utf8" }).stdout.match(/"mdat".*/)?.[0] ?? "none" : "none";
+  const item = mac ? spawnSync("security", ["find-generic-password", "-s", "T3 Code (Beta) Safe Storage"], { encoding: "utf8" }).stdout.match(/"mdat".*/)?.[0] ?? "none" : "none";
   return JSON.stringify([files, item]);
 };
 
