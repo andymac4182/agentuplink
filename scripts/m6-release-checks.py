@@ -557,6 +557,87 @@ SECRET_ALLOWLIST: tuple[Allow, ...] = (
             "commit that added this entry."
         ),
     ),
+    # The seven entries below are made-up Redis addresses of the redis-transport
+    # crate, on main since 72e8c161 and so in history for good.  Each entry is
+    # scoped to one file and one exact digest.
+    Allow(
+        pattern_name="url-inline-password",
+        digest="2a47e4f5bef8efdddec6044de2f50d1c6f5289ca2b37894c264d9e2cb81f179b",
+        path_regex=r"^crates/redis-transport/README\.md$",
+        reason=(
+            "The example in the README, with the words `user`, `password` and "
+            "`host` in the places of a login and a host. Reviewed 2026-12-27; "
+            "gone from the README since the commit that added this entry."
+        ),
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="ce26628a4ab93402bb4658de902ccb95e15d56fbf5b3e07ee2ca007adae3d170",
+        path_regex=r"^crates/redis-transport/tests/connect\.rs$",
+        reason=(
+            "Made-up URL without a user in the unit test "
+            "`a_url_is_read_whole_or_refused`, which shows that an escaped "
+            "password is read right. The host is under the reserved `.example` "
+            "name. Reviewed 2026-12-27; split since the commit that added this "
+            "entry."
+        ),
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="af3628df91e126409f0b83b8e35178697677416330cd407e490e5a370494816b",
+        path_regex=r"^crates/redis-transport/tests/connect\.rs$",
+        reason=(
+            "Made-up URL with one letter for the user, the start of the "
+            "password and the host in the unit test "
+            "`a_url_is_read_whole_or_refused`, which shows that the last at "
+            "sign ends a login. Reviewed 2026-12-27; split since the commit "
+            "that added this entry."
+        ),
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="788a33e3a15a6c25e4782922e7dd879cab8863dfa6a1ede64491fbb9871566d0",
+        path_regex=r"^crates/redis-transport/tests/connect\.rs$",
+        reason=(
+            "Made-up URL with a cut-off escape in the unit test "
+            "`a_url_is_read_whole_or_refused`, which shows that it is refused "
+            "and that the error never prints it. Reviewed 2026-12-27; split "
+            "since the commit that added this entry."
+        ),
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="e30f44409a5c1ddb505083f2b2bd02de27fae37921445544edcbb7ddc1624896",
+        path_regex=r"^crates/redis-transport/tests/connect\.rs$",
+        reason=(
+            "Made-up URL with an escape that is not UTF-8 in the unit test "
+            "`a_url_is_read_whole_or_refused`, which shows that it is refused "
+            "and that the error never prints it. Reviewed 2026-12-27; split "
+            "since the commit that added this entry."
+        ),
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="9b6e0546b6c76d5fd0075752d9785fc38415ea9d6c2ca3ac85394a9aa0061de9",
+        path_regex=r"^crates/redis-transport/tests/connect\.rs$",
+        reason=(
+            "Made-up URL with a line break and a second command in the unit "
+            "test `a_url_is_read_whole_or_refused`, which shows that it is "
+            "refused and that the error never prints it. Reviewed 2026-12-27; "
+            "split since the commit that added this entry."
+        ),
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="e41aea8a7f982a5120bfd0cdd3ee54f2b23a082c033dca892d0edd4fd54b1aed",
+        path_regex=r"^crates/redis-transport/tests/connect\.rs$",
+        reason=(
+            "Made-up URL that asks for TLS where none is configured in the unit "
+            "test `a_url_is_read_whole_or_refused`, which shows that it is "
+            "refused and that the error never prints it. Reviewed 2026-12-27; "
+            "split since the commit that added this entry."
+        ),
+    ),
 )
 
 
