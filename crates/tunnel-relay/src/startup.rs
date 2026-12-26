@@ -492,6 +492,9 @@ pub async fn start_cluster(
         Duration::from_secs(cluster.peer_idle_timeout_seconds),
         Duration::from_secs(cluster.peer_drain_timeout_seconds),
     )?;
+    if let Some(links) = cluster.peer_links {
+        peer_limits = peer_limits.spreading_over(links);
+    }
     if cluster.tolerated_unreachable_peers > 0 {
         // One lost relay costs its own devices alone, so it may be given up
         // before the liveness timeout.

@@ -172,6 +172,9 @@ pub struct PeerTransportLimits {
     /// Give a peer that acknowledges nothing up long before the liveness
     /// timeout ([`PeerSilence`]).  `None`, the default, leaves it to QUIC.
     pub silence: Option<PeerSilence>,
+    /// Whether requests to one destination are spread over several
+    /// connections, as [`Self::spreading_over`] says.
+    pub spread: bool,
 }
 
 impl Default for PeerTransportLimits {
@@ -191,6 +194,7 @@ impl Default for PeerTransportLimits {
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
             silence: None,
+            spread: false,
         }
     }
 }
@@ -247,6 +251,7 @@ impl PeerTransportLimits {
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
             silence: None,
+            spread: false,
         };
         limits.validate()?;
         Ok(limits)
@@ -296,6 +301,22 @@ impl PeerTransportLimits {
         self.drain_timeout = drain_timeout;
         self.validate()?;
         Ok(self)
+    }
+
+    /// Return these limits with up to `links` connections each way, and
+    /// requests to one relay spread over several of them.
+    ///
+    /// A device's data socket often arrives at another relay than the one
+    /// that owns its session, and then holds one request stream between the
+    /// two for as long as it is open.  One connection has too few for the
+    /// devices of a large relay.  Every connection keeps the bounds it was
+    /// agreed with, so `links` bounds what all of them can hold.
+    #[must_use]
+    pub fn spreading_over(mut self, links: usize) -> Self {
+        self.max_connections = links;
+        self.max_destinations = self.max_destinations.max(links);
+        self.spread = true;
+        self
     }
 
     /// Return these limits with a peer given up once it is silent.
@@ -473,6 +494,9 @@ pub struct PeerDestination {
     pub address: SocketAddr,
     /// TLS server name expected for the peer certificate.
     pub server_name: String,
+    /// Which of the connections to the destination.  The first carries the
+    /// readiness probe as well.
+    link: usize,
 }
 
 impl PeerDestination {
@@ -482,6 +506,14 @@ impl PeerDestination {
         Self {
             address,
             server_name: server_name.into(),
+            link: 0,
+        }
+    }
+
+    fn on_link(&self, link: usize) -> Self {
+        Self {
+            link,
+            ..self.clone()
         }
     }
 }
@@ -2917,6 +2949,9 @@ enum PoolCommand {
     /// checkout that arrives meanwhile is answered when that turn ends.
     Checkout {
         destination: PeerDestination,
+        /// Take the first connection to the destination with room, and one
+        /// more when none has.
+        spread: bool,
         /// The caller's pin snapshot, taken when its checkout began.
         pins: PeerPinSnapshot,
         /// Read by the pool task when it answers, so a caller that waited
@@ -2968,6 +3003,7 @@ enum Checkout {
     Reuse(PeerConnectionHandle),
     /// The caller holds the destination's dial turn.
     Dial {
+        destination: PeerDestination,
         /// An unusable pooled connection the pool removed for this
         /// destination.  The caller shuts it down before dialing.
         previous: Option<Arc<ClientConnection>>,
@@ -3092,11 +3128,13 @@ impl PeerPool {
         match command {
             PoolCommand::Checkout {
                 destination,
+                spread,
                 pins,
                 local_identity,
                 reply,
             } => self.checkout(
                 destination,
+                spread,
                 CheckoutWaiter {
                     pins,
                     local_identity,
@@ -3146,7 +3184,19 @@ impl PeerPool {
     /// Admit one checkout: answer it now when its destination has no dial in
     /// flight, queue it behind the turn that is, or refuse a destination
     /// beyond the pool bound.
-    fn checkout(&mut self, destination: PeerDestination, waiter: CheckoutWaiter) {
+    fn checkout(&mut self, destination: PeerDestination, spread: bool, waiter: CheckoutWaiter) {
+        let destination = if spread {
+            self.forget_ended_links();
+            match self.link_with_room(&destination) {
+                Some(link) => destination.on_link(link),
+                None => {
+                    let _ = waiter.reply.send(Err(PeerTransportError::Capacity));
+                    return;
+                }
+            }
+        } else {
+            destination
+        };
         match self.dials.get_mut(&destination) {
             Some(DialSlot::Dialing { waiters, .. }) => {
                 waiters.push_back(waiter);
@@ -3166,6 +3216,64 @@ impl PeerPool {
         let mut queue = std::collections::VecDeque::new();
         queue.push_back(waiter);
         self.settle(destination, queue, false);
+    }
+
+    /// Forget the further links that have ended, unless one is being dialed.
+    /// The first of each destination is replaced when it is next asked for.
+    fn forget_ended_links(&mut self) {
+        let connections = &mut self.connections;
+        self.dials.retain(|destination, slot| {
+            let ended = destination.link > 0
+                && matches!(slot, DialSlot::Idle)
+                && connections
+                    .get(destination)
+                    .is_none_or(|it| it.connection.close_reason().is_some());
+            if ended {
+                connections.remove(destination);
+            }
+            !ended
+        });
+    }
+
+    /// The first link to a destination that has room for one more request, or
+    /// the number of a new one.  `None` when there can be none.
+    fn link_with_room(&self, destination: &PeerDestination) -> Option<usize> {
+        // On every link some streams stay free: on the first for the probe,
+        // and on the others for what `Self::used` can't see yet.
+        let room = self.limits.max_streams_per_connection
+            - (self.limits.max_streams_per_connection / 16).max(1);
+        let same = |other: &PeerDestination| {
+            other.address == destination.address && other.server_name == destination.server_name
+        };
+        let mut links: Vec<_> = self.dials.keys().filter(|it| same(it)).collect();
+        links.sort_unstable_by_key(|it| it.link);
+        if let Some(with_room) = links.iter().find(|it| self.used(it) < room) {
+            return Some(with_room.link);
+        }
+        // The last eighth is for first links and for replaced ones.
+        let most = self.limits.max_connections - self.limits.max_connections / 8;
+        let free = links
+            .iter()
+            .enumerate()
+            .find_map(|(n, it)| (it.link != n).then_some(n))
+            .unwrap_or(links.len());
+        (free == 0 || self.dials.len() < most).then_some(free)
+    }
+
+    /// The requests that a link carries or is about to.  One counts twice
+    /// between its checkout and its stream, so a link may seem full early and
+    /// never late.
+    fn used(&self, link: &PeerDestination) -> usize {
+        let waiting = match self.dials.get(link) {
+            Some(DialSlot::Dialing { waiters, .. }) => waiters.len() + 1,
+            Some(DialSlot::Idle) | None => 0,
+        };
+        let carried = self.connections.get(link).map_or(0, |connection| {
+            let free = connection.stream_permits.available_permits();
+            let handed_out = connection.handles.load(Ordering::Acquire);
+            self.limits.max_streams_per_connection - free + handed_out
+        });
+        waiting + carried
     }
 
     /// A dial turn ended: pool what it dialed, then answer the waiters.
@@ -3279,6 +3387,7 @@ impl PeerPool {
         };
         let (outcome, turn_ended) = oneshot::channel();
         match reply.send(Ok(Checkout::Dial {
+            destination: destination.clone(),
             previous,
             local_generation,
             turn: DialTurn { outcome },
@@ -3459,6 +3568,12 @@ impl PeerClient {
         self
     }
 
+    /// The bounds every connection of this client has.
+    #[must_use]
+    pub const fn limits(&self) -> &PeerTransportLimits {
+        &self.limits
+    }
+
     /// The way to this client's pool task, which the first use spawns.
     fn pool(&self) -> &mpsc::Sender<PoolCommand> {
         self.state.commands.get_or_init(|| {
@@ -3520,6 +3635,26 @@ impl PeerClient {
         &self,
         destination: PeerDestination,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        self.connect_to(destination, false).await
+    }
+
+    /// [`Self::connect`] for a request, which may go over any of the
+    /// connections to its destination if the limits spread them
+    /// ([`PeerTransportLimits::spreading_over`]).  When every one is full and
+    /// there can be no more, this fails at once with
+    /// [`PeerTransportError::Capacity`].
+    pub async fn connect_for_request(
+        &self,
+        destination: PeerDestination,
+    ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        self.connect_to(destination, self.limits.spread).await
+    }
+
+    async fn connect_to(
+        &self,
+        destination: PeerDestination,
+        spread: bool,
+    ) -> Result<PeerConnectionHandle, PeerTransportError> {
         if self.cancel.is_cancelled() {
             return Err(PeerTransportError::Cancelled);
         }
@@ -3534,6 +3669,7 @@ impl PeerClient {
             deadline,
             self.pool().send(PoolCommand::Checkout {
                 destination: destination.clone(),
+                spread,
                 pins: current_pins,
                 local_identity: self.local_identity.clone(),
                 reply,
@@ -3546,13 +3682,14 @@ impl PeerClient {
         let checkout = with_checkout_deadline(&self.cancel, deadline, checkout)
             .await?
             .map_err(|_| PeerTransportError::Cancelled)??;
-        let (previous, local_generation, turn) = match checkout {
+        let (destination, previous, local_generation, turn) = match checkout {
             Checkout::Reuse(handle) => return Ok(handle),
             Checkout::Dial {
+                destination,
                 previous,
                 local_generation,
                 turn,
-            } => (previous, local_generation, turn),
+            } => (destination, previous, local_generation, turn),
         };
         // An error below drops `turn`, which ends it as a failed dial.
         if let Some(previous) = previous {
@@ -5829,6 +5966,7 @@ mod tests {
         let (reply, answer) = oneshot::channel();
         pool.handle(PoolCommand::Checkout {
             destination: destination.clone(),
+            spread: false,
             pins: SharedPeerPins::empty().snapshot(),
             local_identity: None,
             reply,
@@ -6107,6 +6245,7 @@ mod tests {
         drop(answer);
         pool.handle(PoolCommand::Checkout {
             destination: dropped_destination,
+            spread: false,
             pins: SharedPeerPins::empty().snapshot(),
             local_identity: None,
             reply,

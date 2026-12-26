@@ -46,7 +46,7 @@ use tunnel_cluster::{
     membership::VerifiedPeerBinding,
     peer_frame::{
         ConnectionBudget, PeerFrameError, PeerRecord, PeerRecordDecoder, PeerRecordKind,
-        StreamBudget,
+        StreamBudget, TotalBytes,
     },
 };
 use tunnel_transport::{
@@ -874,7 +874,15 @@ pub struct PeerRuntime {
     /// direct destination.  The transport applies an independent connection
     /// budget to the encoded HTTP/3 body.
     budgets: Arc<DestinationBudgets>,
+    /// What all records from peers may hold together, when each peer may open
+    /// more than one connection.
+    received: Option<TotalBytes>,
 }
+
+/// The value of [`PeerRuntime::received`].  A record is held from its first
+/// byte until it is passed on, so this is what a thousand slow receivers of
+/// four full records each take up.
+const MAX_RECEIVED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Commands queued for the destination-budget task.  The queue is bounded;
 /// an open waits its turn while it is full, as it waits for the answer.
@@ -890,19 +898,22 @@ struct BudgetCheckout {
 /// whole; clones of the runtime share the task.
 struct DestinationBudgets {
     owner: OwnerTask<BudgetCheckout>,
+    /// As many as the transport keeps connections for.
+    most: usize,
 }
 
 impl DestinationBudgets {
-    const fn new() -> Self {
+    const fn new(most: usize) -> Self {
         Self {
             owner: OwnerTask::new(),
+            most,
         }
     }
 
-    async fn run(mut checkouts: mpsc::Receiver<BudgetCheckout>) {
+    async fn run(mut checkouts: mpsc::Receiver<BudgetCheckout>, most: usize) {
         let mut budgets: HashMap<PeerDestination, ConnectionBudget> = HashMap::new();
         while let Some(BudgetCheckout { destination, reply }) = checkouts.recv().await {
-            if budgets.len() >= tunnel_transport::DEFAULT_PEER_DESTINATIONS
+            if budgets.len() >= most
                 && !budgets.contains_key(&destination)
                 && let Some(evicted) = budgets.keys().next().cloned()
             {
@@ -919,10 +930,13 @@ impl DestinationBudgets {
         &self,
         destination: PeerDestination,
     ) -> Result<ConnectionBudget, PeerRuntimeError> {
+        let most = self.most;
         self.owner
-            .request(DESTINATION_BUDGET_COMMANDS, Self::run, |reply| {
-                BudgetCheckout { destination, reply }
-            })
+            .request(
+                DESTINATION_BUDGET_COMMANDS,
+                move |checkouts| Self::run(checkouts, most),
+                |reply| BudgetCheckout { destination, reply },
+            )
             .await
             .ok_or(PeerRuntimeError::Closed)
     }
@@ -1229,14 +1243,18 @@ impl PeerRuntime {
         source_boot_id: impl Into<String>,
         readiness: Option<Arc<PeerReadiness>>,
     ) -> Self {
+        let limits = client.limits();
+        let budgets = Arc::new(DestinationBudgets::new(limits.max_destinations));
+        let received = limits.spread.then(|| TotalBytes::new(MAX_RECEIVED_BYTES));
         Self {
+            received,
             client,
             router,
             bindings,
             source: PeerIdentity::new(source_node_id, source_boot_id),
             readiness,
             liveness: None,
-            budgets: Arc::new(DestinationBudgets::new()),
+            budgets,
         }
     }
 
@@ -2049,7 +2067,7 @@ impl PeerRuntime {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::PoolConnect);
         }
-        let connection = match self.client.connect(destination.clone()).await {
+        let connection = match self.client.connect_for_request(destination).await {
             Ok(connection) => connection,
             Err(error) => {
                 // A dial refused because *this* relay publishes no approved
@@ -2183,7 +2201,10 @@ impl PeerRuntime {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::EnvelopeSend);
         }
-        let budget = self.budgets.checkout(destination).await?;
+        let budget = self
+            .budgets
+            .checkout(connection.destination().clone())
+            .await?;
         // A stream that raced the peer's GOAWAY may still be refused after it
         // was opened; the hook withdraws this route's readiness on that typed
         // outcome exactly as an open-time failure does above.
@@ -2293,7 +2314,10 @@ impl PeerRuntime {
         }
         let expected_path = request.uri().path();
         let (mut send, mut recv) = stream.split();
-        let connection_budget = ConnectionBudget::new();
+        let connection_budget = match &self.received {
+            Some(total) => ConnectionBudget::within(total),
+            None => ConnectionBudget::new(),
+        };
         let stream_budget = connection_budget
             .open_stream()
             .map_err(PeerFrameError::from)?;

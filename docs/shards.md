@@ -180,6 +180,10 @@ for healthy machines refused. 4,096 also leaves room for 1,000 calls a second th
 `max_devices`, because it depends on how many calls come and how long they take, and 20,000
 idle machines need none.
 
+Behind a load balancer that spreads sockets at random, machines that connect over WebSocket
+also need `peer_links = 96` under `[cluster]` ([why](cluster.md)). Machines over HTTP/3, or
+behind a balancer that keeps a machine on one relay, do not.
+
 **When the shard is full and a relay crashes**, the lost third comes back while the other
 relays carry their own. One surviving relay's share of that, 13,328 idle machines and
 6,672 that lost theirs, was run on one 4-core computer with everything on it, over HTTP/3:

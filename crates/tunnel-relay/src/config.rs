@@ -634,6 +634,14 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub tolerated_unreachable_peers: usize,
 
+    /// Up to how many connections this relay opens to its peers, and how many
+    /// it takes from them (task row M7-C223).  Not set, there is one to each
+    /// peer and room for 16.  Set, a relay opens another one to a peer when
+    /// the 128 streams of the others are nearly used: every device whose data
+    /// socket arrived at another relay than its session holds one.
+    #[serde(default)]
+    pub peer_links: Option<usize>,
+
     /// Optional successor peer certificate chain and private key for a live
     /// peer-key rotation (task row M8-C46).  Both or neither.  The relay reads
     /// them only when the operator sends `SIGHUP`, validates them against
@@ -778,6 +786,12 @@ impl ClusterConfig {
             return Err(ConfigError::Invalid(
                 "cluster.tolerated_unreachable_peers must be 0..=31",
             ));
+        }
+        if self
+            .peer_links
+            .is_some_and(|links| !PEER_LINKS.contains(&links))
+        {
+            return Err(ConfigError::Invalid("cluster.peer_links must be 16..=512"));
         }
         if self.membership_refresh_seconds > self.membership_record_lifetime_seconds {
             return Err(ConfigError::Invalid(
@@ -2397,6 +2411,8 @@ const MAX_CLUSTER_RECONCILE_SECONDS: u64 = 5;
 const MAX_CLUSTER_IDLE_TIMEOUT_SECONDS: u64 = 60;
 const MAX_CLUSTER_DRAIN_SECONDS: u64 = 30;
 const MAX_CLUSTER_CHECKPOINT_TIMEOUT_SECONDS: u64 = 2;
+/// What `cluster.peer_links` may be.
+const PEER_LINKS: std::ops::RangeInclusive<usize> = 16..=512;
 /// The one cluster-internal skew bound (M7-C173); the refusal text above
 /// names it, so a change to it must change that text.
 const MAX_CLUSTER_CLOCK_SKEW_SECONDS: u64 = tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS;
@@ -4256,21 +4272,29 @@ profiles = ["http-proxy-v1"]
         );
     }
 
-    /// M7-C225: as before unless it is set, and no number that no cluster can
-    /// use.
+    /// M7-C223 and M7-C225: both are as before unless they are set, and
+    /// neither takes a number that no cluster can use.
     #[test]
-    fn a_cluster_tolerates_no_missing_peer_unless_told_to() {
+    fn a_cluster_tolerates_and_widens_nothing_unless_told_to() {
         let with = |line: &str| {
             let toml = valid_cluster_toml().replace("[cluster]\n", &format!("[cluster]\n{line}\n"));
             ServeConfig::parse(&toml).map(|config| config.cluster.expect("cluster"))
         };
-        let tolerated = |line: &str| with(line).map(|it| it.tolerated_unreachable_peers);
-        assert_eq!(tolerated("").expect("unset"), 0);
-        assert_eq!(
-            tolerated("tolerated_unreachable_peers = 31").expect("in bounds"),
-            31
-        );
-        assert!(tolerated("tolerated_unreachable_peers = 32").is_err());
+        let unset = with("").expect("neither");
+        assert_eq!(unset.tolerated_unreachable_peers, 0);
+        assert_eq!(unset.peer_links, None);
+        for links in [16, 96, 512] {
+            let set = with(&format!("peer_links = {links}")).expect("in bounds");
+            assert_eq!(set.peer_links, Some(links));
+        }
+        for refused in [
+            "peer_links = 0",
+            "peer_links = 15",
+            "peer_links = 513",
+            "tolerated_unreachable_peers = 32",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]
