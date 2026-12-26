@@ -5210,7 +5210,9 @@ struct DeviceSession {
     /// The writer-freeze state last published to this session's HTTP
     /// exchange tasks; streams are re-published only when it changes.
     http_freeze_published: bool,
-    rotation: Option<RotationRuntime>,
+    /// Boxed, because [`RelayActor::with_rotation_mut`] takes it out and puts
+    /// it back, and it is 1.7 KB.
+    rotation: Option<Box<RotationRuntime>>,
     last_rotation: Instant,
     /// When the policy timer first held this session's due rotation back
     /// (task row E1-34), for either reason: the relay would have refused the
@@ -9385,7 +9387,7 @@ impl RelayActor {
                 data_connection_id.clone(),
                 protocol_config,
             ) {
-                Ok(state) => Some(RotationRuntime {
+                Ok(state) => Some(Box::new(RotationRuntime {
                     state,
                     max_roster_entries,
                     attempt: None,
@@ -9418,7 +9420,7 @@ impl RelayActor {
                     pending_recovery: None,
                     recovery: None,
                     completed_rotation_diagnostics: None,
-                }),
+                })),
                 Err(error) => {
                     let token = claim.token;
                     if let Some(cleanup) = owner_cleanup.as_mut() {
@@ -15548,9 +15550,17 @@ impl RelayActor {
         &mut self,
         key: &SessionKey,
     ) -> Result<(), tunnel_protocol::rotation::RotationError> {
-        if self
+        // Every inbound frame asks, and only these phases owe a message here.
+        let owes = |rotation: &RotationRuntime| {
+            matches!(
+                rotation.state.phase(),
+                RotationPhase::Draining | RotationPhase::Committing | RotationPhase::Retiring
+            )
+        };
+        if !self
             .session_for(key)
-            .is_none_or(|session| session.rotation.is_none())
+            .and_then(|session| session.rotation.as_deref())
+            .is_some_and(owes)
         {
             return Ok(());
         }
@@ -18483,7 +18493,7 @@ impl RelayActor {
             .ok_or(tunnel_protocol::rotation::RotationError::Closed)?;
         let (result, deadline_event) = {
             let mut rotation = rotation;
-            let result = function(session, &mut rotation);
+            let result = function(session, rotation.as_mut());
             let deadline_event = match &result {
                 Err(tunnel_protocol::rotation::RotationError::DeadlineExpired {
                     now,
@@ -33928,7 +33938,7 @@ mod stream_identity_tests {
         now: u64,
         attempt: RotationAttemptIdentity,
         deadline: u64,
-    ) -> RotationRuntime {
+    ) -> Box<RotationRuntime> {
         test_rotation_runtime_with_config(now, attempt, deadline, RotationConfig::default())
     }
 
@@ -33943,11 +33953,11 @@ mod stream_identity_tests {
         attempt: RotationAttemptIdentity,
         deadline: u64,
         config: RotationConfig,
-    ) -> RotationRuntime {
+    ) -> Box<RotationRuntime> {
         let session_id = attempt.session_id.clone();
         let owner_id = attempt.owner_id.clone();
         let epoch = attempt.epoch;
-        RotationRuntime {
+        Box::new(RotationRuntime {
             state: RotationState::new(
                 session_id,
                 owner_id,
@@ -33983,7 +33993,7 @@ mod stream_identity_tests {
             pending_recovery: None,
             recovery: None,
             completed_rotation_diagnostics: None,
-        }
+        })
     }
 
     pub(super) fn enable_active_rotation(actor: &mut RelayActor, key: &SessionKey) {
@@ -36157,7 +36167,7 @@ mod stream_identity_tests {
     fn install_rotation_due_session(
         actor: &mut RelayActor,
         key: &SessionKey,
-        rotation: RotationRuntime,
+        rotation: Box<RotationRuntime>,
         old_connection_id: &str,
         queue_budget: QueueBudget,
     ) -> mpsc::Receiver<DataOutbound> {
