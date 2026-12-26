@@ -46,6 +46,9 @@ pub struct Open {
     /// Cancelled with the tenant's connections.  Survives a change of
     /// settings that takes nothing from anyone.
     streams: CancellationToken,
+    /// Cancelled when nothing of an earlier key is left.  Kept until the next
+    /// key, so that other settings do not have every address read again.
+    old_ended: CancellationToken,
     /// Ends the tenant's own work with it.
     _work: DropGuard,
 }
@@ -293,7 +296,17 @@ impl Registry {
         });
         let router = routes::router(&tenant)?;
         let work = self.stop.child_token();
-        self.tasks.spawn(until(&work, end_old(tenant.clone())));
+        let old_ended = known
+            .filter(|known| {
+                known.entry.id == entry.id
+                    && known.tenant.settings.key_generation == tenant.settings.key_generation
+            })
+            .map(|known| known.old_ended.clone())
+            .unwrap_or_default();
+        if !old_ended.is_cancelled() {
+            let end = end_old(tenant.clone(), old_ended.clone());
+            self.tasks.spawn(until(&work, end));
+        }
         self.tasks
             .spawn(until(&work, held::keep_draining(tenant.clone())));
         Ok(Open {
@@ -301,6 +314,7 @@ impl Registry {
             tenant,
             entry,
             streams,
+            old_ended,
             _work: work.drop_guard(),
         })
     }
@@ -359,7 +373,7 @@ fn same_access(one: &TenantSettings, other: &TenantSettings) -> bool {
 }
 
 /// End what earlier keys of the tenant made.  Nothing serves it any more.
-async fn end_old(tenant: Arc<Tenant>) {
+async fn end_old(tenant: Arc<Tenant>, ended: CancellationToken) {
     let catalog = tenant.tunnels.catalog();
     let work = async {
         for device in catalog.public_addresses(tenant.id).await? {
@@ -370,7 +384,10 @@ async fn end_old(tenant: Arc<Tenant>) {
         }
         Ok::<_, tunnel_catalog::CatalogError>(())
     };
-    if let Err(error) = work.await {
-        tracing::warn!("public: {}: old addresses: {error}", tenant.settings.label);
+    match work.await {
+        Ok(()) => ended.cancel(),
+        Err(error) => {
+            tracing::warn!("public: {}: old addresses: {error}", tenant.settings.label);
+        }
     }
 }

@@ -43,7 +43,7 @@ use t3_connect::contract::{
     time::iso,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
 };
@@ -314,6 +314,36 @@ state_dir = "{directory}/state"
     pub async fn shared(&self) -> (Arc<RedisCatalog>, Store) {
         let (catalog, store) = open(&self.redis, &self.config.redis_namespace).await;
         (Arc::new(catalog), store)
+    }
+
+    /// Every command from now on that Redis gets with this in it, as it says
+    /// them itself.
+    pub async fn watch_redis(&self, wanted: &str) -> mpsc::UnboundedReceiver<String> {
+        let mut redis = self.plain_redis().await;
+        redis.write_all(b"MONITOR\r\n").await.expect("asked");
+        let mut lines = tokio::io::BufReader::new(redis).lines();
+        assert_eq!(
+            lines.next_line().await.expect("read").as_deref(),
+            Some("+OK")
+        );
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let wanted = wanted.to_owned();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains(&wanted) && sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        receiver
+    }
+
+    /// A connection to Redis with nothing of the relay's in between.
+    pub async fn plain_redis(&self) -> TcpStream {
+        let address = self.redis.trim_start_matches("redis://");
+        TcpStream::connect(address.trim_end_matches('/'))
+            .await
+            .expect("Redis")
     }
 
     pub fn relay(&self) -> &RunningRelay {
