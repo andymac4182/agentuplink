@@ -25,7 +25,7 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
-const CONNECTION_LIMIT: usize = 8;
+const CONNECTION_LIMIT: usize = 2 * (1 + tunnel_catalog::LANE_CONNECTIONS);
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(5);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
