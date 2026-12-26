@@ -183,7 +183,8 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
   do, every four minutes while one works, and the relay tells the manager. The image turns
   this on. The relay then keeps the titles of threads and projects for a day, as it does for
   the phones of anyone who has alerts on.
-- **A machine stops by itself** within 30 minutes if the manager is gone.
+- **A machine stops by itself** within 30 minutes if the manager is gone. Its time is renewed
+  every 15 minutes, whatever people do on it.
 - **The provider is asked again** until it has done what was wanted. A start that
   cannot work, or that no provider has room for within 30 minutes, fails.
 - **What ran is never taken for a failed start.** If the manager was gone when a machine
@@ -213,19 +214,22 @@ and one place makes the call. All of this has to hold:
 1. **A person said that this machine goes**: its owner, or an admin. Time, a failed start, a
    missing record, a lost Redis and someone's leaving are no reasons.
 2. **They knew what goes with it.** Either they confirmed `unsaved_work`, and then it goes,
-   whatever it does by now. Or they were told that nothing is on it, and then this is checked
-   once more when it is deleted:
-   - A machine that runs is looked at again. Anything but a plain zero keeps it.
-   - A machine that is paused has not run since the pause that found nothing. The provider's
-     driver has to say so, with a `generation` that is new each time a machine runs. With a
-     provider that cannot say it, people have to confirm.
-   - One that has failed is kept, and one in between is waited for.
+   whatever it does by now. Or it was running, and a look at it found nothing. Then it is
+   looked at once more right before it is deleted. Anything but a plain zero keeps it, and so
+   does anyone who used it, or an agent that began, during that look.
+
+So a paused machine always needs a confirmation. What its pause found may be days old: when a
+branch has been deleted from its remote since, the machine has the only copy. The answer says
+what was found and when (`unsaved`, `work` and `asOf`), and `unsaved` is `null` when the
+machine ran again since. A provider's driver says so with a `generation`, which is new each
+time a machine runs. A machine that has failed is kept, and one in between is waited for.
 
 What is kept in the end is paused, and its person sees why. What the provider has is read
 once for each decision, so that nothing that appears later goes with it.
 
 **One gap is left.** No provider can look at a machine and pause or delete it in one step. What
-is written in the moment between the two is not seen.
+is written in the moment between the two is not seen. If someone comes back to an idle machine
+while it is looked at, it is not paused.
 
 `test/disposal.test.ts` puts starts, pauses, deletes, late answers, a manager that dies before
 or after any call, machines that others wake and use, sweeps and an older copy of Redis in

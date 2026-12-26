@@ -220,7 +220,10 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.ok(!w.provider.calls.includes('delete'));
     const [one, other] = [await w.one(ann, saved.id), await w.one(ann, unknown.id)];
     assert.deepEqual([one.state, one.reason, other.state, other.reason], ['paused', 'expired', 'paused', 'unsaved_work']);
-    await w.manager.remove(ann, saved.id);
+    // Its branch may be gone from the remote since, so its person is told so first.
+    const asOf = one.pausedAt;
+    await assert.rejects(w.manager.remove(ann, saved.id), refused('unsaved_work', { unsaved: 0, asOf }));
+    await w.manager.remove(ann, saved.id, { confirmed: ['unsaved_work'] });
     await w.manager.tick();
     assert.deepEqual([...w.provider.held.values()].map(({ machine }) => machine.operationId), [`m-${unknown.id}`]);
   });
@@ -410,25 +413,21 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.equal(listed + (await w.manager.unknown(w.admin())).machines.length, 1);
   });
 
-  it('keeps a machine that ran again after its person was told that nothing is lost', async (t) => {
+  it('looks again right before a delete, and keeps what it finds', async (t) => {
     const w = await world(t);
     const ann = w.person('ann');
     const { id } = await w.running(ann);
     finds(w, () => 0);
-    await w.manager.pause(ann, id);
-    await w.manager.tick();
+    // Its time ran out before it was deleted, so nobody can look again.
+    await w.manager.remove(ann, id);
     const [held] = [...w.provider.held.values()];
     assert.ok(held !== undefined);
-    await w.manager.remove(ann, id);
-    w.provider.wake(held);
-    w.provider.settle();
     held.machine = { ...held.machine, state: 'paused' };
     await w.manager.tick();
     const kept = await w.one(ann, id);
     assert.deepEqual([kept.state, kept.reason, kept.unsaved], ['paused', 'unsaved_work', null]);
     await assert.rejects(w.manager.remove(ann, id), refused('unsaved_work', { unsaved: null }));
 
-    // One that runs is looked at again.
     await w.manager.resume(ann, id);
     await w.manager.tick();
     await w.manager.remove(ann, id);
@@ -436,9 +435,60 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     await w.manager.tick();
     const [still] = (await w.manager.list(ann)).machines;
     assert.deepEqual([still?.state, still?.unsaved, still?.work], ['paused', 2, ['app: 2 files']]);
-    await w.manager.remove(ann, id, { confirmed: ['unsaved_work'] });
+
+    // An agent begins while the machine is looked at.
+    await w.manager.resume(ann, id);
     await w.manager.tick();
+    finds(w, () => 0);
+    await w.manager.remove(ann, id);
+    w.provider.answers = async () => {
+      await w.manager.report('acme', id, { busy: true });
+      return { exitCode: 0, output: '{"unsaved":0}' };
+    };
+    await w.pass(MINUTE, 1000);
+    assert.deepEqual([(await w.one(ann, id)).state, w.provider.held.size], ['paused', 1]);
+    await w.manager.remove(ann, id, { confirmed: ['unsaved_work'] });
+    await w.pass(MINUTE, 1000);
     assert.equal(w.provider.held.size, 0);
+  });
+
+  it('does not pause a machine that someone came back to', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    let looks = 0;
+    w.provider.answers = async () => {
+      looks += 1;
+      if (looks === 1) {
+        await w.manager.extend(ann, id).catch(() => w.manager.report('acme', id, { busy: true }));
+      }
+      return { exitCode: 0, output: '{"unsaved":0}' };
+    };
+    await w.pass(32 * MINUTE);
+    const stayed = await w.one(ann, id);
+    assert.deepEqual([looks, stayed.state, stayed.reason, w.provider.countRunning()], [1, 'running', undefined, 1]);
+
+    // A person's own word stands, and what was found no longer counts.
+    await w.manager.pause(ann, id, { confirmed: ['busy'] });
+    looks = 0;
+    w.now += 11 * MINUTE;
+    await w.pass(MINUTE, 1000);
+    const paused = await w.one(ann, id);
+    assert.deepEqual([looks, paused.state, paused.unsaved], [1, 'paused', null]);
+  });
+
+  it('renews in time however often someone uses a machine', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    // Two leases of 30 minutes, from every offset that a renewal could fall into.
+    for (let gone = 0; gone < 3600; gone += 10) {
+      await w.after(10_000);
+      const [held] = [...w.provider.held.values()];
+      assert.ok(held !== undefined && held.endsAt - w.now > 13 * MINUTE, `${gone} s: ${(held?.endsAt ?? 0) - w.now} ms left`);
+      await w.manager.extend(ann, id);
+    }
+    assert.equal((await w.one(ann, id)).state, 'running');
   });
 
   it('no longer believes a look once the machine may have run again', async (t) => {
