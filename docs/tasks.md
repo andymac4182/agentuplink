@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T01:25:47+10:00
+Last updated: 2026-12-27T01:29:44+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5348,3 +5348,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T23:37:39+10:00 | M6-C867 | progress note (row stays open) | An answer that only says `no-store` is compressed from 64 KiB, or after its first 64 KiB if it does not declare a length. Cookies, `no-store` event streams, and sign-in, token and key calls stay plain at any size: `only_large_answers_that_say_no_store_are_compressed` and `a_no_store_body_of_unknown_length_starts_plain`. Real relay and exit programs compressed 100 of 100 such answers of 64 KiB and of 1 MiB. Before the merge with main: 4,951 workspace tests passed, two permission tests failed as root and passed as another user. Measured where compression stops paying, in [compression.md](compression.md#fast-links-and-busy-relays). |
 | 2026-12-27T00:22:34+10:00 | M6-C867 | progress note (row stays open) | On `3a4786c5`: 4,971 workspace tests and 93 public tests with Redis passed. Three permission tests failed as root and passed as another user. Afterwards, a sign-in path that is encoded up to three times is seen as one, with new cases in `other_sign_in_paths_are_private_however_they_are_written`. Blurring sizes was measured and not built, and [compression.md](compression.md#which-services-should-turn-it-off) says which services should turn compression off. |
 | 2026-12-27T00:34:54+10:00 | M6-C867 | progress note (row stays open) | Codex's review of `3a4786c5`: a `no-store` answer without a length is now compressed exactly after its first 64 KiB, also when it comes as one large piece, and a `no-store` event stream stays plain also with a declared length. Tests cover 66,047, 66,048, 80,511 and 80,512 bytes and pieces of up to 200,000. |
+| 2026-12-27T01:29:44+10:00 | M6-C867 | progress note (row stays open) | On branch `claude/zstd-busy-relay`, in review: a relay whose worker threads are at least 85% busy opens calls without compression, until they are below 45% (`http_body_zstd_max_busy_percent`, 100 turns it off). [compression.md](compression.md) has the measurements and what a server throttled from outside shows. |
