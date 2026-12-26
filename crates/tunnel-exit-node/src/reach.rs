@@ -150,6 +150,13 @@ mod tests {
 
     /// Dial it once. Answers what was noted, and what the relay had read.
     async fn dial_once(relay: Relay) -> (Option<NotOpened>, ClientError, Vec<u8>) {
+        dial_with(DeviceTransport::from(client()), relay).await
+    }
+
+    async fn dial_with(
+        transport: DeviceTransport,
+        relay: Relay,
+    ) -> (Option<NotOpened>, ClientError, Vec<u8>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
         let address = listener.local_addr().expect("address");
         let scheme = if matches!(relay, Relay::TakesTheRequest) {
@@ -188,7 +195,7 @@ mod tests {
         };
         let error = crate::open_socket_noting_refusal(
             &url,
-            client(),
+            transport,
             Some("synthetic-ticket"),
             crate::DATA_SUBPROTOCOL,
             tunnel_protocol::MAX_FRAME_LEN,
@@ -218,6 +225,31 @@ mod tests {
         // The request was read, so a candidate may have attached.
         let (noted, error, read) = dial_once(Relay::TakesTheRequest).await;
         assert!(String::from_utf8_lossy(&read).contains("synthetic-ticket"));
+        assert_eq!(noted, None, "{error:?}");
+    }
+
+    /// The same over HTTP/2 and HTTP/3. There the time to reach a relay is set
+    /// by the transport itself.
+    #[cfg(feature = "masque")]
+    #[tokio::test]
+    async fn a_lost_relay_is_told_apart_over_masque_too() {
+        use crate::config::ConnectionTransport;
+
+        let over = |transport| DeviceTransport::from(client()).over(transport);
+        for (transport, relay) in [
+            (ConnectionTransport::MasqueH2, Relay::Gone),
+            (ConnectionTransport::MasqueH2, Relay::Closes),
+            (ConnectionTransport::Masque, Relay::Gone),
+        ] {
+            let (noted, error, _) = dial_with(over(transport), relay).await;
+            assert_eq!(
+                noted,
+                Some(NotOpened::Unreached),
+                "{transport:?}: {error:?}"
+            );
+        }
+        let revoked = Relay::Alerts(44);
+        let (noted, error, _) = dial_with(over(ConnectionTransport::MasqueH2), revoked).await;
         assert_eq!(noted, None, "{error:?}");
     }
 

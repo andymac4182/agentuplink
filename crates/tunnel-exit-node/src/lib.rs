@@ -1198,7 +1198,10 @@ async fn try_open_masque_socket(
                         }
                         .into(),
                     );
-                } else if matches!(error, tunnel_masque::Error::Unavailable) {
+                } else if matches!(
+                    error,
+                    tunnel_masque::Error::Unavailable | tunnel_masque::Error::BrokenOff
+                ) {
                     // Every answer of this kind is given before the request
                     // that carries a ticket.
                     dial.not_opened = Some(m2_runtime::NotOpened::Unreached);

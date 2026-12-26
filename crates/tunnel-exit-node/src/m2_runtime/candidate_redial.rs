@@ -560,6 +560,73 @@ mod tests {
             assert_eq!(never, Err(DialFailure::RefusedBeforeUpgrade));
         }
 
+        /// How the exits of a lost relay come back, all from the same instant:
+        /// the dials that reach a living relay in each 100 ms.
+        async fn come_back(exits: u32, dead_until: Duration, dead_in: u32) -> Vec<u32> {
+            // Every exit draws from one row of numbers, so a run repeats.
+            thread_local! {
+                static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+            }
+            fn random() -> u64 {
+                let mut seed = SEED.get();
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                SEED.set(seed);
+                seed
+            }
+            SEED.set(0x9e37_79b9_7f4a_7c15);
+            let started = Instant::now();
+            let arrived = std::cell::RefCell::new(vec![0; 101]);
+            let stop = CancellationToken::new();
+            let back = futures_util::future::join_all((0..exits).map(|_| {
+                let (arrived, stop) = (&arrived, &stop);
+                dial(
+                    move || async move {
+                        let now = started.elapsed();
+                        // One in `dead_in` dials is led to the lost relay.
+                        if now < dead_until && random().is_multiple_of(u64::from(dead_in)) {
+                            return Err(Some(NotOpened::Unreached));
+                        }
+                        arrived.borrow_mut()[now.as_millis() as usize / 100] += 1;
+                        Ok(())
+                    },
+                    Duration::from_secs(10),
+                    stop,
+                    random,
+                )
+            }))
+            .await;
+            assert!(back.iter().all(Option::is_some), "an exit gave up");
+            arrived.into_inner()
+        }
+
+        /// A shard of 20,000 exits loses one of its three relays, and with it
+        /// the data connections of a third of them. The load balancer needs 5 s
+        /// to notice. Two thirds of the first dials reach a relay at once, as
+        /// before there were redials. What the redials add is spread.
+        #[tokio::test(start_paused = true)]
+        async fn redials_after_a_lost_relay_come_spread() {
+            const EXITS: u32 = 6_700;
+            let arrived = come_back(EXITS, Duration::from_secs(5), 3).await;
+            println!("one of three lost: {arrived:?}");
+            assert_eq!(arrived.iter().sum::<u32>(), EXITS);
+            let most = arrived[1..].iter().max().copied().unwrap_or(0);
+            assert!(most <= 450, "{most} redials within 100 ms");
+        }
+
+        /// The worst case: no relay is reached for 5 s, and then one takes
+        /// them all.
+        #[tokio::test(start_paused = true)]
+        async fn redials_do_not_storm_the_only_relay_that_comes_back() {
+            const EXITS: u32 = 6_700;
+            let arrived = come_back(EXITS, Duration::from_secs(5), 1).await;
+            println!("none for 5 s: {:?}", &arrived[50..]);
+            assert_eq!(arrived.iter().sum::<u32>(), EXITS);
+            let most = arrived.iter().max().copied().unwrap_or(0);
+            assert!(most <= EXITS / 10, "{most} redials within 100 ms");
+        }
+
         /// A TLS refusal, another status or a close after the upgrade is one
         /// prompt failure and no second dial.
         #[tokio::test(start_paused = true)]
