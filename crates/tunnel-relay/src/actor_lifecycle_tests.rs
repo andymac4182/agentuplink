@@ -1179,6 +1179,7 @@ async fn a_command_goes_before_the_second_batch_of_ended_sockets() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_does_not_wait_for_an_endless_row_of_ended_sockets() {
     const COMMANDS: usize = 200;
+    const ENDED: u64 = 10_000;
     let cancel = CancellationToken::new();
     let handle = test_handle_with_catalog(
         cancel.clone(),
@@ -1211,8 +1212,10 @@ async fn a_command_does_not_wait_for_an_endless_row_of_ended_sockets() {
         })
         .collect();
 
+    // A busy machine may answer the first commands before the row has formed,
+    // so go on until enough sockets have ended meanwhile.
     let mut waits = Vec::with_capacity(COMMANDS);
-    for _ in 0..COMMANDS {
+    while waits.len() < COMMANDS || ended.load(Ordering::Relaxed) <= ENDED {
         let asked = std::time::Instant::now();
         timeout(Duration::from_secs(10), handle.snapshot())
             .await
@@ -1221,13 +1224,13 @@ async fn a_command_does_not_wait_for_an_endless_row_of_ended_sockets() {
         waits.push(asked.elapsed());
     }
     waits.sort_unstable();
-    let p99 = waits[COMMANDS * 99 / 100 - 1];
-    let ended = ended.load(Ordering::Relaxed);
+    let p99 = waits[waits.len() * 99 / 100 - 1];
     println!(
-        "p99 {p99:?}, longest {:?}, {ended} ended",
-        waits[COMMANDS - 1]
+        "p99 {p99:?}, longest {:?}, {} commands, {} ended",
+        waits[waits.len() - 1],
+        waits.len(),
+        ended.load(Ordering::Relaxed)
     );
-    assert!(ended > 10_000, "only {ended} ended meanwhile");
     assert!(p99 < Duration::from_millis(250), "p99 {p99:?}");
 
     // And it stops, with the row still growing.

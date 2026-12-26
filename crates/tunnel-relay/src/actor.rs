@@ -6110,6 +6110,29 @@ impl RelayHandle {
         .await
     }
 
+    /// Keep the actor from taking commands and fill its mailbox, so that the
+    /// next one waits for room. Dropping the returned sender stops the relay
+    /// as planned. Blocks a thread meanwhile.
+    pub(crate) async fn stop_behind_a_full_mailbox_for_test(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (entered, blocked) = oneshot::channel();
+        self.tx
+            .send(Command::TestMutate(Box::new(move |actor| {
+                let _ = entered.send(());
+                let _ = held.recv();
+                actor.options.shutdown.cancel();
+            })))
+            .await
+            .expect("actor accepts the test mutation");
+        blocked.await.expect("the actor is held");
+        while self
+            .tx
+            .try_send(Command::TestMutate(Box::new(|_| {})))
+            .is_ok()
+        {}
+        release
+    }
+
     async fn mutate_for_test<T: Send + 'static>(
         &self,
         mutate: impl FnOnce(&mut RelayActor) -> T + Send + 'static,
