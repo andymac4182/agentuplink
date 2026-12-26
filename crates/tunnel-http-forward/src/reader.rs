@@ -8,6 +8,9 @@
 //! Grammar violations are decided from the fixed record header, before a
 //! wrong HEAD or BODY payload is read or allocated.  Errors are sticky.
 
+use std::sync::Arc;
+
+use crate::Profile;
 use crate::decoder::{PartialRecord, RecordDecoder, RecordEvent};
 use crate::error::CodecError;
 use crate::head::{
@@ -362,11 +365,37 @@ macro_rules! common_reader_methods {
     };
 }
 
+/// Whose policy a reader checks against: its own, or one half of a profile
+/// that many exchanges share.
+#[derive(Debug)]
+enum Rules<P> {
+    Own(P),
+    Shared(Arc<Profile>),
+}
+
+impl Rules<RequestPolicy> {
+    fn get(&self) -> &RequestPolicy {
+        match self {
+            Self::Own(policy) => policy,
+            Self::Shared(profile) => &profile.request,
+        }
+    }
+}
+
+impl Rules<ResponsePolicy> {
+    fn get(&self) -> &ResponsePolicy {
+        match self {
+            Self::Own(policy) => policy,
+            Self::Shared(profile) => &profile.response,
+        }
+    }
+}
+
 /// The owner→device request receiver.
 #[derive(Debug)]
 pub struct RequestReader {
     core: Core,
-    policy: RequestPolicy,
+    policy: Rules<RequestPolicy>,
 }
 
 impl RequestReader {
@@ -374,7 +403,16 @@ impl RequestReader {
     pub fn new(policy: RequestPolicy) -> Self {
         Self {
             core: Core::new(Direction::Request, policy.body_limit()),
-            policy,
+            policy: Rules::Own(policy),
+        }
+    }
+
+    /// [`Self::new`] for the request policy of `profile`, without a copy.
+    #[must_use]
+    pub fn shared(profile: Arc<Profile>) -> Self {
+        Self {
+            core: Core::new(Direction::Request, profile.request.body_limit()),
+            policy: Rules::Shared(profile),
         }
     }
 
@@ -392,11 +430,11 @@ impl RequestReader {
         Ok(match self.core.next(input)? {
             None => None,
             Some(Raw::Head(payload)) => {
-                let head = match parse_request_head(&payload, &self.policy) {
+                let head = match parse_request_head(&payload, self.policy.get()) {
                     Ok(head) => head,
                     Err(error) => return Err(self.core.fail(error)),
                 };
-                self.core.limit = self.policy.body_limit_for(&head);
+                self.core.limit = self.policy.get().body_limit_for(&head);
                 self.core.accept_head(head.body_length, false)?;
                 Some(RequestEvent::Head(head))
             }
@@ -412,7 +450,7 @@ impl RequestReader {
 #[derive(Debug)]
 pub struct ResponseReader {
     core: Core,
-    policy: ResponsePolicy,
+    policy: Rules<ResponsePolicy>,
     request_method: Method,
 }
 
@@ -421,7 +459,17 @@ impl ResponseReader {
     pub fn new(policy: ResponsePolicy, request_method: Method) -> Self {
         Self {
             core: Core::new(Direction::Response, policy.body_limit()),
-            policy,
+            policy: Rules::Own(policy),
+            request_method,
+        }
+    }
+
+    /// [`Self::new`] for the response policy of `profile`, without a copy.
+    #[must_use]
+    pub fn shared(profile: Arc<Profile>, request_method: Method) -> Self {
+        Self {
+            core: Core::new(Direction::Response, profile.response.body_limit()),
+            policy: Rules::Shared(profile),
             request_method,
         }
     }
@@ -439,12 +487,13 @@ impl ResponseReader {
         Ok(match self.core.next(input)? {
             None => None,
             Some(Raw::Head(payload)) => {
-                let head = match parse_response_head(&payload, &self.policy, self.request_method) {
-                    Ok(head) => head,
-                    Err(error) => return Err(self.core.fail(error)),
-                };
+                let head =
+                    match parse_response_head(&payload, self.policy.get(), self.request_method) {
+                        Ok(head) => head,
+                        Err(error) => return Err(self.core.fail(error)),
+                    };
                 let zero = requires_zero_body(self.request_method, head.status);
-                self.core.limit = self.policy.body_limit_for(&head);
+                self.core.limit = self.policy.get().body_limit_for(&head, self.request_method);
                 self.core.accept_head(head.body_length, zero)?;
                 Some(ResponseEvent::Head(head))
             }

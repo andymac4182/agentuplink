@@ -59,6 +59,7 @@ fn build_request(
         Method::Patch => http::Method::PATCH,
         Method::Delete => http::Method::DELETE,
         Method::Options => http::Method::OPTIONS,
+        Method::Connect => http::Method::CONNECT,
     };
     let (sender, body) = ChannelBody::channel(queue, head.body_length, None);
     let mut request = Request::new(body);
@@ -176,20 +177,13 @@ where
     let request = request_pump(
         &exchange,
         from_owner,
-        RequestReader::new(profile.request.clone()).with_body_zstd(config.body_zstd()),
+        RequestReader::shared(Arc::clone(&profile)).with_body_zstd(config.body_zstd()),
         dispatch_tx,
         config.body_queue(),
         &cancel,
         discard_until,
     );
-    let response = response_pump(
-        &exchange,
-        &profile,
-        config.body_zstd(),
-        dispatch_rx,
-        prepare,
-        handler,
-    );
+    let response = response_pump(&exchange, &profile, &config, dispatch_rx, prepare, handler);
     let watchdog = async {
         let deadline = tokio::time::sleep_until(deadline_at);
         let finished = async {
@@ -411,10 +405,50 @@ async fn request_pump(
     }
 }
 
+/// Run the handler on a task of its own. `None` when the exchange stopped
+/// first, and `Some(None)` when the handler panicked.
+async fn handle_apart<F>(exchange: &Exchange, handling: F) -> Option<Option<F::Output>>
+where
+    F: Future<Output: Send> + Send + 'static,
+{
+    // Aborted on drop: if this exchange is itself abandoned (the connector
+    // aborts its task when it reclaims the stream) while the handler has not
+    // answered, the handler future is dropped with it rather than detached
+    // with no deadline, head bound or discard bound (task row M3-53).
+    let mut task = AbortOnDrop(tokio::spawn(handling));
+    tokio::select! {
+        biased;
+        () = exchange.stopped() => {
+            // Wait until the handler future has actually been dropped, so the
+            // terminal report never precedes the handler's cancellation.
+            task.0.abort();
+            let _ = (&mut task.0).await;
+            None
+        }
+        joined = &mut task.0 => Some(joined.ok()),
+    }
+}
+
+/// `None` when `future` panicked, as a task of its own would report it.
+async fn caught<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|context| {
+        // After a panic the future is only dropped.
+        let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            future.as_mut().poll(context)
+        }));
+        match poll {
+            Ok(poll) => poll.map(Some),
+            Err(_) => std::task::Poll::Ready(None),
+        }
+    })
+    .await
+}
+
 async fn response_pump<P, R, H, F, B, E>(
     exchange: &Exchange,
     profile: &Profile,
-    body_zstd: bool,
+    config: &BridgeConfig,
     dispatch: oneshot::Receiver<(Method, Request<ChannelBody>)>,
     prepare: P,
     handler: H,
@@ -448,25 +482,26 @@ async fn response_pump<P, R, H, F, B, E>(
     if !exchange.begin_dispatch() {
         return;
     }
-    // Aborted on drop: if this exchange is itself abandoned (the connector
-    // aborts its task when it reclaims the stream) while the handler has not
-    // answered, the handler future is dropped with it rather than detached
-    // with no deadline, head bound or discard bound (task row M3-53).
-    let mut task = AbortOnDrop(tokio::spawn(async move { handler(request).await }));
-    let joined = tokio::select! {
-        biased;
-        () = exchange.stopped() => {
-            // Wait until the handler future has actually been dropped, so the
-            // terminal report never precedes the handler's cancellation.
-            task.0.abort();
-            let _ = (&mut task.0).await;
-            return;
+    let answered = if config.handler_in_place() {
+        // Dropped before this returns, so here too the terminal report never
+        // precedes the handler's cancellation.
+        let handling = caught(async move { handler(request).await });
+        tokio::select! {
+            biased;
+            () = exchange.stopped() => None,
+            answered = handling => Some(answered.and_then(Result::ok)),
         }
-        joined = &mut task.0 => joined,
+    } else {
+        handle_apart(exchange, async move { handler(request).await })
+            .await
+            .map(|answered| answered.and_then(Result::ok))
+    };
+    let Some(answered) = answered else {
+        return;
     };
     // A panic, a cancelled task and a handler error are indistinguishable to
     // the peer; none of their messages is carried.
-    let Ok(Ok(response)) = joined else {
+    let Some(response) = answered else {
         exchange.abort(HttpErrorCode::StreamInterrupted);
         return;
     };
@@ -489,23 +524,28 @@ async fn response_pump<P, R, H, F, B, E>(
         return;
     }
     // A WebSocket is not compressed: its messages are small and live, and may
-    // be compressed already.
-    let body_zstd = body_zstd && !profile.response.opened_websocket(&prepared.head);
+    // be compressed already.  What a connection carries is mostly encrypted.
+    let body_zstd = config.body_zstd()
+        && !profile.response.opened_websocket(&prepared.head)
+        && !profile.response.connected(&prepared.head, method);
     let declared = prepared.head.body_length;
-    let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
-    let result = match pump::send(exchange, prepared.record).await {
-        Ok(()) => {
-            pump::pump_body(
-                exchange,
-                body,
-                prepared.head.body_length,
-                profile.response.body_limit_for(&prepared.head),
-                encoder,
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    };
+    let mut encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
+    let limit = profile.response.body_limit_for(&prepared.head, method);
+    let result = async {
+        let (lead, rest) = pump::Opening::gather(
+            exchange,
+            prepared.record,
+            body.as_mut(),
+            declared,
+            limit,
+            &mut encoder,
+        )
+        .await?
+        .into_parts();
+        pump::send(exchange, lead).await?;
+        pump::pump_body(exchange, body, declared, limit, encoder, rest).await
+    }
+    .await;
     match result {
         Ok(()) => exchange.complete(Dir::Response),
         Err(PumpError::Stopped) => {}

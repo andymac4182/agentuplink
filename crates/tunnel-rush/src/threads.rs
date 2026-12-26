@@ -228,7 +228,7 @@ mod tests {
         // After the end a connection has no more turns.
         end();
         let (turn, ended) = oneshot::channel();
-        let task = async move { drop(turn.send(())) };
+        let task = async move { turn.send(()).expect("a receiver") };
         FirstTurns::spawn(Box::pin(task), drop);
         assert!(ended.await.is_err());
     }

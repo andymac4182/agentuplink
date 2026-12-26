@@ -203,7 +203,7 @@ async fn m6c180_a_grant_revoked_before_a_late_unary_challenge_is_still_refused()
     };
     admitted
         .actor
-        .finish_device_challenge(key, challenge, *result);
+        .finish_device_challenge(key, *challenge, *result);
 
     match admitted.response_rx.try_recv() {
         Ok(EchoOutcome::Failure { code, execution }) => {

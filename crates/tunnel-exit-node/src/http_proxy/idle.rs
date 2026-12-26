@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -13,11 +13,12 @@ use std::{
 };
 
 use bytes::Bytes;
+use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
 use hyper::{body::Incoming, client::conn::http1::SendRequest};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::watch,
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -27,9 +28,57 @@ use super::destination::ApprovedAddresses;
 use crate::m2_runtime::HttpPoolScope;
 
 const MAX_IDLE: usize = 64;
+/// How long a connection is kept when nobody says how long.
 const IDLE_FOR: Duration = Duration::from_secs(2);
-const MAX_AGE: Duration = Duration::from_secs(60);
+/// The longest that a service can be asked, or can ask, to be kept.
+pub(super) const MAX_KEEP_SECONDS: u8 = 60;
+const MAX_AGE: Duration = Duration::from_secs(MAX_KEEP_SECONDS as u64);
 const MAX_EXCHANGES: usize = 8_192;
+
+/// How long the exit keeps a connection after this answer. The owner's
+/// `setting` holds, but not past what the service says in `Keep-Alive`. Zero
+/// keeps none.
+///
+/// A service closes at the end of its time without asking, and a request that
+/// is on its way then is lost. So the exit stops a second earlier.
+pub(super) fn keep_for(setting: Option<u8>, headers: &HeaderMap) -> Duration {
+    let service = service_keeps(headers).map(|kept| kept - Duration::from_secs(1));
+    match (
+        setting.map(|seconds| Duration::from_secs(seconds.into())),
+        service,
+    ) {
+        (Some(setting), Some(service)) => setting.min(service),
+        (Some(setting), None) => setting,
+        (None, Some(service)) => service,
+        (None, None) => IDLE_FOR,
+    }
+    .min(MAX_AGE)
+}
+
+/// The `timeout` of one `Keep-Alive` header, in whole seconds from 1 up to a
+/// day. It is a hint: one that is missing, doubled or anything else says
+/// nothing.
+fn service_keeps(headers: &HeaderMap) -> Option<Duration> {
+    let mut values = headers.get_all("keep-alive").iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let mut timeouts = value.split(',').filter_map(|part| {
+        let (name, seconds) = part.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("timeout")
+            .then_some(seconds.trim())
+    });
+    let seconds = timeouts.next()?;
+    if timeouts.next().is_some() || !seconds.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = seconds.parse::<u32>().ok()?;
+    (1..=86_400)
+        .contains(&seconds)
+        .then(|| Duration::from_secs(seconds.into()))
+}
 
 /// The scope binds session, grant revision, tenant, caller, device and
 /// service. An export's candidate table and configured Host are immutable.
@@ -51,27 +100,54 @@ pub(super) struct Connection {
     pub received: Received,
 }
 
-/// A count that only its connection adds to.
-#[derive(Clone, Default)]
-pub(super) struct Received(Arc<AtomicU64>);
+/// What only its connection writes: how much came from the service, and when.
+#[derive(Clone)]
+pub(super) struct Received(Arc<Arrivals>);
+
+struct Arrivals {
+    bytes: AtomicU64,
+    dialed: Instant,
+    /// Milliseconds after `dialed`.
+    latest: AtomicU64,
+}
+
+impl Default for Received {
+    fn default() -> Self {
+        Self(Arc::new(Arrivals {
+            bytes: AtomicU64::new(0),
+            dialed: Instant::now(),
+            latest: AtomicU64::new(0),
+        }))
+    }
+}
 
 impl Received {
     pub(super) fn bytes(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.bytes.load(Ordering::Acquire)
+    }
+
+    /// A time before which the service has not sent its last byte, and the
+    /// latest that is known. Bytes that are read without a wait may have lain
+    /// in the socket since the first of them, while a slow caller read on.
+    fn latest(&self) -> Instant {
+        self.0.dialed + Duration::from_millis(self.0.latest.load(Ordering::Acquire))
     }
 
     pub(super) fn on<S>(&self, stream: S) -> Counted<S> {
         Counted {
             stream,
             received: self.clone(),
+            waited: true,
         }
     }
 }
 
-/// A stream that counts what is read from it.
+/// A stream that notes what is read from it.
 pub(super) struct Counted<S> {
     stream: S,
     received: Received,
+    /// There was nothing to read the last time.
+    waited: bool,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
@@ -82,8 +158,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
     ) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let read = Pin::new(&mut self.stream).poll_read(cx, buf);
+        if read.is_pending() {
+            self.waited = true;
+            return read;
+        }
         let bytes = (buf.filled().len() - before) as u64;
-        self.received.0.fetch_add(bytes, Ordering::Release);
+        let arrivals = &self.received.0;
+        if self.waited && bytes > 0 {
+            let latest = u64::try_from(arrivals.dialed.elapsed().as_millis()).unwrap_or(u64::MAX);
+            arrivals.latest.store(latest, Ordering::Release);
+        }
+        arrivals.bytes.fetch_add(bytes, Ordering::Release);
+        self.waited = false;
         read
     }
 }
@@ -130,94 +216,116 @@ impl Connection {
 struct Idle {
     key: Key,
     connection: Connection,
+    since: Instant,
     expires: Instant,
-    // Count returned connections waiting in the mailbox too.
-    _slot: OwnedSemaphorePermit,
 }
 
-enum Command {
-    Return(Idle),
-    Take(Key, oneshot::Sender<Option<Connection>>),
+impl Idle {
+    fn kept(&self, now: Instant) -> bool {
+        now < self.expires && self.connection.viable(now)
+    }
+}
+
+/// The parked connections, each taken and returned in one step by the
+/// exchange itself. They had a task of their own before, which every call
+/// woke twice and waited for once.
+#[derive(Default)]
+struct Parked {
+    idle: Vec<Idle>,
+    /// A task drops what expires. It runs only while something is parked.
+    swept: bool,
 }
 
 pub(super) struct Pool {
-    slots: Arc<Semaphore>,
-    actor: OnceLock<mpsc::Sender<Command>>,
+    parked: Arc<watch::Sender<Parked>>,
 }
 
 impl Default for Pool {
     fn default() -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(MAX_IDLE)),
-            actor: OnceLock::new(),
+            parked: Arc::new(watch::Sender::new(Parked::default())),
         }
     }
 }
 
 impl Pool {
-    pub(super) async fn take(&self, key: Key, approved: &ApprovedAddresses) -> Option<Connection> {
-        let actor = self.actor.get()?;
-        let (tx, rx) = oneshot::channel();
-        actor.try_send(Command::Take(key, tx)).ok()?;
-        let connection = rx.await.ok()??;
+    pub(super) fn take(&self, key: Key, approved: &ApprovedAddresses) -> Option<Connection> {
+        let now = Instant::now();
+        let mut found = None;
+        self.parked.send_if_modified(|parked| {
+            found = parked
+                .idle
+                .iter()
+                .rposition(|entry| {
+                    entry.key == key && entry.kept(now) && entry.connection.sender.is_ready()
+                })
+                .map(|index| parked.idle.swap_remove(index).connection);
+            // Nobody watches: this only changes the list.
+            false
+        });
         // DNS may have changed while the connection was idle.
-        (approved.contains(connection.address)
-            && connection.viable(Instant::now())
-            && connection.sender.is_ready())
-        .then_some(connection)
+        found.filter(|connection| approved.contains(connection.address))
     }
 
-    fn put(&self, key: Key, mut connection: Connection) {
+    fn put(&self, key: Key, mut connection: Connection, keep: Duration) {
         connection.exchanges += 1;
         let now = Instant::now();
         // An early response can finish while hyper is still streaming the
         // upload. Do not park a connection with a live request body.
-        if !connection.viable(now) || !connection.sender.is_ready() {
+        // The service counts from its last byte, not from when it was read.
+        let expires = (connection.received.latest() + keep).min(connection.created + MAX_AGE);
+        if now >= expires || !connection.viable(now) || !connection.sender.is_ready() {
             return;
         }
-        let Ok(slot) = self.slots.clone().try_acquire_owned() else {
-            return;
-        };
-        let actor = self.actor.get_or_init(|| {
-            let (tx, rx) = mpsc::channel(MAX_IDLE * 2);
-            tokio::spawn(own_idle(rx));
-            tx
-        });
-        let _ = actor.try_send(Command::Return(Idle {
+        let entry = Idle {
             key,
-            expires: (now + IDLE_FOR).min(connection.created + MAX_AGE),
+            since: now,
+            expires,
             connection,
-            _slot: slot,
-        }));
+        };
+        let mut sweep = false;
+        let mut dropped = Vec::new();
+        self.parked.send_if_modified(|parked| {
+            if parked.idle.len() >= MAX_IDLE {
+                dropped.extend(parked.idle.extract_if(.., |entry| !entry.kept(now)));
+            }
+            if parked.idle.len() >= MAX_IDLE
+                && let Some(oldest) =
+                    (0..parked.idle.len()).min_by_key(|&index| parked.idle[index].since)
+            {
+                // Callers who left must not keep out those who come back.
+                dropped.push(parked.idle.swap_remove(oldest));
+            }
+            parked.idle.push(entry);
+            sweep = !std::mem::replace(&mut parked.swept, true);
+            false
+        });
+        if sweep {
+            tokio::spawn(sweep_idle(Arc::downgrade(&self.parked)));
+        }
     }
 }
 
-async fn own_idle(mut rx: mpsc::Receiver<Command>) {
-    let mut idle = Vec::<Idle>::with_capacity(MAX_IDLE);
-    loop {
-        let next = idle.iter().map(|entry| entry.expires).min();
-        let message = if let Some(at) = next {
-            tokio::time::timeout_at(at, rx.recv()).await
-        } else {
-            Ok(rx.recv().await)
-        };
+/// Drop each parked connection within two seconds of its end, and end with
+/// the last one or with the export.
+async fn sweep_idle(parked: Weak<watch::Sender<Parked>>) {
+    while let Some(pool) = parked.upgrade() {
         let now = Instant::now();
-        idle.retain(|entry| now < entry.expires && entry.connection.viable(now));
-        match message {
-            Err(_) => continue,
-            Ok(None) => return,
-            Ok(Some(Command::Take(key, reply))) => {
-                let found = idle
-                    .iter()
-                    .rposition(|entry| entry.key == key && entry.connection.sender.is_ready());
-                let _ = reply.send(found.map(|index| idle.swap_remove(index).connection));
-            }
-            Ok(Some(Command::Return(entry))) => {
-                if now < entry.expires && entry.connection.viable(now) {
-                    idle.push(entry);
-                }
-            }
-        }
+        let mut dropped = Vec::new();
+        let mut next = None;
+        pool.send_if_modified(|parked| {
+            dropped.extend(parked.idle.extract_if(.., |entry| !entry.kept(now)));
+            next = parked.idle.iter().map(|entry| entry.expires).min();
+            parked.swept = next.is_some();
+            false
+        });
+        drop((dropped, pool));
+        let Some(next) = next else {
+            return;
+        };
+        // One that is parked meanwhile may end before this one, and a service
+        // may close any of them.
+        tokio::time::sleep_until(next.min(now + IDLE_FOR)).await;
     }
 }
 
@@ -227,6 +335,7 @@ pub(super) struct ResponseBody {
     body: Incoming,
     connection: Option<Connection>,
     destination: Option<(Arc<Pool>, Key)>,
+    keep: Duration,
     cancelled: CancellationToken,
 }
 
@@ -235,12 +344,14 @@ impl ResponseBody {
         body: Incoming,
         connection: Connection,
         destination: Option<(Arc<Pool>, Key)>,
+        keep: Duration,
         cancelled: CancellationToken,
     ) -> Self {
         Self {
             body,
             connection: Some(connection),
-            destination,
+            destination: destination.filter(|_| !keep.is_zero()),
+            keep,
             cancelled,
         }
     }
@@ -250,7 +361,7 @@ impl ResponseBody {
             && let Some((pool, key)) = self.destination.take()
             && !self.cancelled.is_cancelled()
         {
-            pool.put(key, connection);
+            pool.put(key, connection, self.keep);
         }
     }
 }

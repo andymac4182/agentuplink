@@ -227,7 +227,7 @@ class FleetTests(unittest.TestCase):
                         peakSocketSlots=30048, peakIngressPermits=30048, peakQueue=60, queueCapacity=128,
                         peakDevicePressure=0, uncertainOwners=0, deviceRefusals=0, registrationConflicts=0,
                         actorBusyMicroseconds=750000, peakLeaseAgeMs=29470, peakMaintenanceQueued=13500,
-                        peakMaintenanceInFlight=64, dueDispatches=10000, identityRechecks=60000,
+                        peakMaintenanceInFlight=256, dueDispatches=10000, identityRechecks=60000,
                         identityLookupErrors=0, identityTimeouts=0, renewErrors=0,
                         unknownOwnerWrites=0, unknownOwnerReadbacks=0, authoritySessionClosures=12)
 
@@ -274,7 +274,7 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(data["ramp"], legacy)
         for change in ({"ingressHighWater": 40158}, {"ingressHighWater": 40156},
                        {"authoritySessionClosures": 1}, {"identityLookupErrors": 1}, {"renewErrors": 1},
-                       {"unknownOwnerWrites": 1}, {"peakLeaseAgeMs": 30000}, {"peakMaintenanceInFlight": 65},
+                       {"unknownOwnerWrites": 1}, {"peakLeaseAgeMs": 30000}, {"peakMaintenanceInFlight": 257},
                        {"peakIngressPermits": 40158}, {"peakSocketSlots": 60001}):
             data = {}
             failed = {**healthy, **change}

@@ -19,7 +19,7 @@ use tunnel_http_forward::{
 use crate::body::{BodySender, ChannelBody};
 use crate::body_zstd::{BodyZstdAnswer, Collector, Encoder};
 use crate::exchange::{Dir, Exchange};
-use crate::normalize;
+use crate::normalize::{self, IngressRequest};
 use crate::private::{no_store, private_path};
 use crate::progress::{
     self, BudgetClock, PauseSignal, ProgressKind, WaitMark, track_partial_record,
@@ -332,20 +332,57 @@ where
     B: Body<Data = Bytes> + Send + 'static,
 {
     let (parts, body) = request.into_parts();
-    let ingress = match normalize::request_head(&parts, &profile.request) {
-        Ok(ingress) => ingress,
+    match normalize::request_head(&parts, &profile.request) {
+        Ok(ingress) => {
+            let request = Request::from_parts(parts, body);
+            begin_normalized(
+                ingress,
+                request,
+                profile,
+                config,
+                to_device,
+                from_device,
+                pause,
+            )
+        }
         Err(error) => {
             let (response, handle) =
                 rejected(error.status(), error.code(), Execution::NotDispatched);
-            return (handle, Box::pin(std::future::ready(response)));
+            (handle, Box::pin(std::future::ready(response)))
         }
-    };
+    }
+}
+
+/// [`begin_paused`] for a caller that has already normalized the head of
+/// `request`, to refuse it early.  `ingress` must be what
+/// [`normalize::request_head`] made of this request's head and
+/// `profile.request`: it is what the device gets, and it is not checked again.
+pub fn begin_normalized<B>(
+    ingress: IngressRequest,
+    request: Request<B>,
+    profile: Arc<Profile>,
+    config: BridgeConfig,
+    to_device: FrameSender,
+    from_device: FrameReceiver,
+    pause: PauseSignal,
+) -> (ExchangeHandle, PendingHead)
+where
+    B: Body<Data = Bytes> + Send + 'static,
+{
+    let (parts, body) = request.into_parts();
+    debug_assert!(
+        normalize::request_head(&parts, &profile.request)
+            .is_ok_and(|again| again.head == ingress.head && again.record == ingress.record),
+        "the head was made from another request or other rules"
+    );
     let method = ingress.head.method;
     let declared = ingress.head.body_length;
     let limit = profile.request.body_limit_for(&ingress.head);
     // A WebSocket is not compressed: what a caller sends on one is masked, so
     // it does not shrink.
-    let body_zstd = config.body_zstd() && !profile.request.opens_websocket(&ingress.head);
+    let body_zstd = config.body_zstd()
+        && !profile.request.opens_websocket(&ingress.head)
+        && method != Method::Connect;
     // Large `no-store` bodies are compressed only as answers. Few callers say
     // it of what they send, and those stay plain.
     let private = private_path(&ingress.head.path) || no_store(&parts.headers);
@@ -456,20 +493,36 @@ where
     let head_at = config.response_head_deadline().map(|bound| started + bound);
     let discard_until = started + config.discard_bound();
     let request = async {
+        let mut encoder = encoder;
+        let mut body = std::pin::pin!(body);
+        let opening = pump::Opening::gather(
+            exchange,
+            head_record,
+            body.as_mut(),
+            declared,
+            limit,
+            &mut encoder,
+        );
+        let (lead, rest) = match opening.await {
+            Ok(opening) => opening.into_parts(),
+            Err(error) => {
+                owner.pump_failed(error);
+                return;
+            }
+        };
         // A head no larger than the credit capacity is one queue item: it is
         // either wholly queued or not queued at all.  Only once it is queued
         // can the request reach the device.  A larger head could be partly
         // queued before a failure, so it is `unknown` from the start.
-        if head_record.len() > exchange.peer.capacity() {
+        if lead.len() > exchange.peer.capacity() {
             exchange.set_execution(Execution::Unknown);
         }
-        if let Err(error) = pump::send(exchange, head_record).await {
+        if let Err(error) = pump::send(exchange, lead).await {
             owner.pump_failed(error);
             return;
         }
         exchange.set_execution(Execution::Unknown);
-        let body = std::pin::pin!(body);
-        match pump::pump_body(exchange, body, declared, limit, encoder).await {
+        match pump::pump_body(exchange, body, declared, limit, encoder, rest).await {
             Ok(()) => exchange.complete(Dir::Request),
             Err(error) => owner.pump_failed(error),
         }
@@ -477,7 +530,7 @@ where
     let response = response_pump(
         &owner,
         from_device,
-        ResponseReader::new(profile.response.clone(), method).with_body_zstd(config.body_zstd()),
+        ResponseReader::shared(Arc::clone(&profile), method).with_body_zstd(config.body_zstd()),
         // The first response bytes come after the answer to this.
         answer.filter(|_| config.body_zstd()),
         method,

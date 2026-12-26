@@ -1407,8 +1407,9 @@ a saturated host (M6-C182) and raised other users' latency about 17×
 client must wait at least the refusal's `retry_after_ms` (or `Retry-After`,
 in seconds) before its next attempt. The shipped clients: `tunnel-exit-node
 connect` treats a `CONNECTION_LIMIT` refusal of its WebSocket upgrade as a
-retryable transport failure and never retries sooner than the hint (it floors
-its own backoff at `retry_after_ms`, capped at 300 s; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
+retryable transport failure and never retries sooner than the hint (it adds
+its own backoff to `retry_after_ms`, which it caps at 300 s, so that everyone
+who was refused at once comes back spread out; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
 (`mcp-demo-client`, `acp-demo-client`) have no retry loop of their own: a
 refusal ends the demo with an error. The TypeScript
 client (`packages/client`) retries nothing itself; since M6-C200 it reports
@@ -1784,7 +1785,9 @@ Every setting follows from how the binaries stop and reconnect
   (measured by the M6-C23 review: exit `7` after 60.7 s). A relay with the
   M6-C68 fix ends such a session within 30 s of the device's last frame
   (section 3.1), inside the client's 60 s `OWNER_BUSY` window, so the client
-  reconnects without exiting. The unit settings stay, because they are what
+  reconnects without exiting. Since LOSS-09 a client that has served in this
+  process does not exit over `OWNER_BUSY` at all; it asks less often after
+  60 s of refusals. The unit settings stay, because they are what
   keeps the state visible and self-healing wherever the relay does not let
   go in time -- an older relay, or a device attached through a non-owner
   cluster relay (not yet covered): a restart cannot help while the relay
@@ -1943,6 +1946,13 @@ end.
 | An open request or download | Goes on through a gap of about a second. In a longer one it ends, at the latest about 3 seconds after Redis last confirmed it. The device stays |
 | A device that joins, or lost its own connection | Waits until Redis answers |
 | A device with an echo under way, one that is just resuming a lost data connection, or one that is taking over from another session | May end, and joins again |
+
+How long a gap may be, and how soon the next may come, was measured with 20,000
+devices and a Redis 2 ms away: three gaps of 8 and 10 seconds in a row, with
+Redis answering for 12 seconds after each, ended none. A Redis that falls silent
+for 3 seconds again and again, and answers for a third of a second in between,
+leaves no time to renew that many leases: most of the devices end 21 to 30
+seconds after it began.
 
 A device that you revoke while the relay hears nothing gets nothing new. What it
 has open ends within those 3 seconds, and its connection with the first answer,

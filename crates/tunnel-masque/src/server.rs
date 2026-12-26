@@ -349,7 +349,7 @@ impl Server {
         server
             .transport_config(quic_config(quic))
             .max_incoming(limit)
-            .migration(false);
+            .migration(quic.follow_network);
         let endpoint = udp::server(server, addr, restart).map_err(|_| Error::Transport)?;
         let local = endpoint.local_addr().map_err(|_| Error::Transport)?;
         Ok(Self {
@@ -482,7 +482,8 @@ async fn associate(
     server_profile: WindowProfile,
     occupied: Occupied,
 ) -> Result<Ready, Error> {
-    let quic = tunnel_rush::threads::apart(async { incoming.await })
+    let quic = HANDSHAKES
+        .apart(async { incoming.await })
         .await
         .map_err(|_| Error::Transport)?;
     let identity = quic

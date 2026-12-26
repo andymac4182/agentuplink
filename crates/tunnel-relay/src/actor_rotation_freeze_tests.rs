@@ -147,6 +147,7 @@ fn fixture_stream(
         late_response_records: 0,
         send_bytes: 0,
         receive_bytes: 0,
+        opened_at: Instant::now(),
         authorized_until: Some(Instant::now() + StdDuration::from_secs(60)),
         consumer_expires_at,
         challenge_id: None,
@@ -3553,6 +3554,63 @@ async fn http_budget_wait_is_bounded_and_cancelled_with_the_stream() {
     assert!(acquire().is_ok());
 }
 
+/// A piece of an upload waits at its call while enough of it is queued for
+/// the exit; a small write of any call goes on (M6-C948).
+#[tokio::test]
+async fn an_upload_leaves_the_way_to_the_exit_free_for_small_writes() {
+    use super::http_stream::BULK_QUEUE_BYTES;
+    let mut fixture = FreezeFixture::new("http-upload-queue", false);
+    let _watchers = attach_http(&mut fixture);
+    let budget = fixture.session().queue_budget.clone();
+    // What uploads have queued for the exit's data socket.
+    let queued = |bytes| super::QueuedBytes::for_test(vec![0; bytes], &budget);
+    let mut ahead = queued(BULK_QUEUE_BYTES);
+    let piece = vec![9; 32 * 1024];
+    let Ok(Ok(super::HttpWrite::Waiting(wait))) =
+        submit_http(&mut fixture, piece.clone()).try_recv()
+    else {
+        panic!("a piece of an upload waits")
+    };
+    assert!(fixture.old_rx.is_empty());
+    assert!(matches!(
+        submit_http(&mut fixture, vec![1; 100]).try_recv(),
+        Ok(Ok(super::HttpWrite::Accepted))
+    ));
+    {
+        let writable = wait.writable();
+        tokio::pin!(writable);
+        assert!(futures_util::poll!(writable.as_mut()).is_pending());
+        // The socket has written a frame: the upload goes on.
+        ahead.release();
+        assert!(futures_util::poll!(writable.as_mut()).is_ready());
+    }
+    assert!(matches!(
+        submit_http(&mut fixture, wait.body).try_recv(),
+        Ok(Ok(super::HttpWrite::Accepted))
+    ));
+    let sizes: Vec<_> = drain_data(&mut fixture.old_rx)
+        .into_iter()
+        .map(|item| match item {
+            Observed::Frame(frame) => frame.payload.len(),
+            _ => panic!("only frames"),
+        })
+        .collect();
+    assert_eq!(sizes, [100, piece.len()]);
+
+    // Waiting is never a reason to refuse: with much waiting already, the
+    // piece is queued as it always was.
+    let _ahead = queued(BULK_QUEUE_BYTES);
+    let limit = budget.data_limit().min(4 * 1024 * 1024);
+    budget
+        .usage
+        .waiting_http_bytes
+        .store(limit / 2, std::sync::atomic::Ordering::Release);
+    assert!(matches!(
+        submit_http(&mut fixture, piece).try_recv(),
+        Ok(Ok(super::HttpWrite::Accepted))
+    ));
+}
+
 #[tokio::test]
 async fn http_budget_wait_rechecks_expiry_before_dispatch() {
     let mut fixture = FreezeFixture::new("http-budget-expiry", false);
@@ -3638,7 +3696,7 @@ async fn http_freeze_is_republished_only_on_its_own_sessions_transition() {
     let unrelated = super::DeviceScope::new(Uuid::from_u128(9_001), Uuid::from_u128(9_002));
 
     let inbound = super::Command::InboundData {
-        carrier: fixture.old_carrier.clone(),
+        carrier: fixture.old_carrier.clone().into(),
         prepared: super::prepare_carrier_data([]),
     };
     assert_eq!(
@@ -4534,7 +4592,7 @@ async fn session_teardown_records_an_http_stream_with_a_deferred_terminal() {
         fixture
             .actor
             .http_forward_diagnostics
-            .snapshot()
+            .snapshot(&fixture.actor.http_owner_records)
             .owner_streams
             .iter()
             .filter(|record| record.stream_id == STREAM_ID)
@@ -6340,7 +6398,7 @@ impl FreezeFixture {
                 result,
             } = command
             {
-                return (key, challenge, *result);
+                return (key, *challenge, *result);
             }
         }
     }

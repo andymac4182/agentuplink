@@ -92,12 +92,10 @@ impl Rush {
     /// Wait for the time to start a handshake that came at `came`.  `false`,
     /// mostly at once, when that is more than `patience` away: the caller is
     /// better off asking again than waiting for an answer that comes too late.
-    pub async fn may_start(&'static self, came: Instant, patience: Duration) -> bool {
-        // On the threads that will do it: how late they are is what counts.
-        threads::apart(self.wait_to_start(came, patience)).await
-    }
-
-    async fn wait_to_start(&self, came: Instant, patience: Duration) -> bool {
+    ///
+    /// Called where the connection goes on after its handshake: most of the
+    /// work of a join is done there, so how late that runtime is counts.
+    pub async fn may_start(&self, came: Instant, patience: Duration) -> bool {
         let mut due = came;
         loop {
             let now = Instant::now();
@@ -159,7 +157,23 @@ impl Rush {
         T: Send + 'static,
         E: Send + 'static,
     {
-        threads::apart(self.run_and_learn(handshake)).await
+        self.apart(self.run_and_learn(handshake)).await
+    }
+
+    /// Run a part of a handshake on the threads that are for it. When they
+    /// come to it late, the relay is behind too.
+    pub async fn apart<T: Send + 'static>(
+        &'static self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> T {
+        let due = Instant::now();
+        threads::apart(async move {
+            if due.elapsed() >= LATE {
+                self.change(Instant::now(), true);
+            }
+            work.await
+        })
+        .await
     }
 
     async fn run_and_learn<T, E>(
@@ -285,10 +299,10 @@ mod tests {
         let rush = Rush::new();
         let began = Instant::now();
         for _ in 0..=AT_ONCE {
-            assert!(rush.wait_to_start(Instant::now(), PATIENCE).await);
+            assert!(rush.may_start(Instant::now(), PATIENCE).await);
         }
         assert!(began.elapsed() <= Duration::from_millis(1));
-        assert!(rush.wait_to_start(Instant::now(), PATIENCE).await);
+        assert!(rush.may_start(Instant::now(), PATIENCE).await);
         assert!(began.elapsed() >= Duration::from_nanos(FIRST / 2));
     }
 
@@ -301,7 +315,7 @@ mod tests {
         let mut all = tokio::task::JoinSet::new();
         for _ in 0..5_000 {
             let rush = Arc::clone(&rush);
-            all.spawn(async move { (rush.wait_to_start(came, PATIENCE).await, came.elapsed()) });
+            all.spawn(async move { (rush.may_start(came, PATIENCE).await, came.elapsed()) });
         }
         let mut started = 0;
         while let Some(result) = all.join_next().await {
@@ -322,7 +336,7 @@ mod tests {
             rush.started();
         }
         let came = Instant::now();
-        assert!(rush.wait_to_start(came, PATIENCE).await);
+        assert!(rush.may_start(came, PATIENCE).await);
         assert!(came.elapsed() > Duration::from_millis(400));
     }
 
@@ -409,6 +423,6 @@ mod tests {
         assert_eq!(rush.between.load(Relaxed), rush.longest());
         // One that came too long ago is not started for nobody.
         let came = Instant::now().checked_sub(PATIENCE * 2).unwrap();
-        assert!(!rush.wait_to_start(came, PATIENCE).await);
+        assert!(!rush.may_start(came, PATIENCE).await);
     }
 }

@@ -396,8 +396,18 @@ impl H3PeerFixture {
     /// with this code, before any answer.
     async fn reset_the_next_request(&mut self, code: h3::error::Code) -> JoinHandle<()> {
         self.stop_server().await;
-        let endpoint = quinn::Endpoint::server(self.server_config.clone(), self.destination_addr)
-            .expect("the owner's address is free");
+        // A connection that was in use keeps the address for a moment.
+        let endpoint = timeout(Duration::from_secs(3), async {
+            loop {
+                let config = self.server_config.clone();
+                match quinn::Endpoint::server(config, self.destination_addr) {
+                    Ok(endpoint) => return endpoint,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the owner's address is free");
         tokio::spawn(async move {
             let connection = endpoint
                 .accept()

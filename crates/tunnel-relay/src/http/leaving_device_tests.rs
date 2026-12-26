@@ -119,14 +119,17 @@ impl Stage {
             any(move |upgrade: WebSocketUpgrade| async move {
                 upgrade.on_upgrade(move |socket| async move {
                     let socket = masque::DeviceSocket::WebSocket(Box::new(socket));
-                    handle_control(Box::new(ControlSocket {
+                    let task = handle_control(Box::new(ControlSocket {
                         socket,
                         identity,
-                        handle: relay,
+                        handle: Arc::new(relay),
                         control_attach_barrier: None,
                         operation_timeout: BUDGET,
-                    }))
-                    .await;
+                    }));
+                    // 20,000 exits hold 20,000 of these.
+                    let size = size_of_val(&task);
+                    assert!(size <= 800, "the control socket's task has {size} bytes");
+                    task.await;
                     ended_tx.send_modify(|ended| *ended += 1);
                 })
             }),

@@ -659,10 +659,10 @@ async fn session_with_place(
     }
     let Some(scope_permit) = state
         .scoped_admission
-        .try_acquire(OwnerScope::new(
-            admitted.grant.tenant_id,
-            admitted.device_id,
-        ))
+        .try_acquire(
+            OwnerScope::new(admitted.grant.tenant_id, admitted.device_id),
+            admitted.grant.principal_id,
+        )
         .await
     else {
         return fs_error(
@@ -706,7 +706,14 @@ async fn session_with_place(
             match session {
                 peer::Admission::Local(registration) => {
                     let (sink, stream) = socket.split();
-                    pump(sink, stream, handle, *registration, consumer_expires_at).await;
+                    pump(
+                        sink,
+                        stream,
+                        crate::RelayHandle::clone(&handle),
+                        *registration,
+                        consumer_expires_at,
+                    )
+                    .await;
                 }
                 peer::Admission::Remote(admission) => {
                     peer::bridge(socket, *admission, consumer_expires_at).await;

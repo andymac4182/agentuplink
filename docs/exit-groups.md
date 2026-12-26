@@ -47,6 +47,43 @@ With 500 lease renewals a second beside the calls, in bursts of 50, the
 renewals' slowest 1% stayed where the bursts and the full machine put it: 16
 to 25 ms before and 16 to 27 ms after, with no order between the two.
 
+## A list kept for a second
+
+The read of a whole group grows with its members. `exit_group_list_ms` in the
+relay's file, up to 1000, lets the relay choose from what it last read of the
+group for this caller. It is 0 by default, which reads the group for each call.
+
+The list decides only which exit to ask about. Before the call goes out, one
+script reads the caller, its grant, that exit's service and its owner afresh,
+as for a call that names the exit. The call goes there only if the caller is
+the same, the grant still allows it, the exit is still in the group and still
+on the same connection. Otherwise the list is thrown away and the group is read
+whole, as without a list. So a withdrawn grant or exit stops the next call,
+with or without a list. What can be a second late is an exit that joins, or
+that connects again: until then it gets no calls from this relay.
+
+From half its time on, one call reads the group again and the others go on
+with the list. A call that finds every exit of the list full or offline reads
+the group too. A relay keeps up to 1,024 lists with 8,192 members in all, by a
+digest of the caller, the group and the service.
+
+Same setup as above, median and where the slowest 1% begins in milliseconds.
+The middle of three runs with 32 members and the mean of two with three, with
+and without a list in turn:
+
+| Members | Each call reads the group | With a list | Redis for each call | 36 callers at once |
+| --- | --- | --- | --- | --- |
+| 3 | 5.9, 9.5 | 5.3, 9.4 | 0.67 → 0.55 ms | 1,239 → 1,438 a second |
+| 32 | 8.2, 14.4 | 6.2, 10.9 | 1.65 → 0.64 ms | 568 → 1,160 a second |
+
+A call that names an exit on another relay takes 5.4, 7.8 and 0.63 ms of Redis
+there. With an exit lost halfway through 6 s at 150 calls a second, no call
+failed, with a list or without. With a relay killed halfway, a list changed
+nothing either: taking turns, 128 of 923 calls failed with one and 128 of 895
+without, and 2 of 840 with a list and `"local-first"` (one run each; see the
+table of lost exits and relays below). [When a call may go to another
+exit](exit-groups-lost-relay.md) says why, and what helps.
+
 ## Which exit a call goes to
 
 `exit_groups` in the relay's file chooses between two ways. A call that names
@@ -93,12 +130,24 @@ relay believes it for one second, and only from the exit's present owner. An
 older relay says nothing. Its exits then get one call at a time from a relay
 whose own exits are overloaded, or more when those are full.
 
+With `cluster.tolerated_unreachable_peers` above 0, both ways pass over an exit
+whose relay is [known to be gone](exit-groups-lost-relay.md), until that relay
+answers again.
+
 The counts decide only the order. Grants, owners and limits are checked as
 with `"even"`. A call is sent once, and an open response never moves.
 
 With all callers on one relay, `"local-first"` leaves the exits of the others
 idle until the local one is overloaded. Use `"even"` where every exit should
 get the same share, for example to spread a cost.
+
+Known limits together with `share_exit_between_callers`, which `small-256`
+turns on:
+
+- A caller whose unanswered calls hold its whole share of an exit does not find
+  out whether that exit works again until one of them ends. Other callers do.
+- With such an exit in the group, a caller at its share of all the others is sent
+  to it instead of waiting for a free place on a good one.
 
 ### What it gains
 
@@ -180,11 +229,11 @@ two older ones, failed no call.
 
 ## What is left
 
-- The read of 32 members holds Redis for about 1.3 ms. Redis runs one script
-  at a time, so about 700 such calls a second fill it. A cache inside the
-  script, so that no field is read twice, changed nothing: the time goes into
-  the number of fields and their way into the script. Prefer several smaller
-  groups to one of 32.
+- Without a list, the read of 32 members holds Redis for about 1.3 ms. Redis
+  runs one script at a time, so about 700 such calls a second fill it. A cache
+  inside the script, so that no field is read twice, changed nothing.
+- A list helps callers that call often. One call a second from each caller
+  reads the group every time.
 - With `"local-first"`, a call whose service sends nothing for a second or
   longer, such as a long poll or a long upload, looks like a silent exit when
   it is the exit's only one. Other calls then go elsewhere, one a second
