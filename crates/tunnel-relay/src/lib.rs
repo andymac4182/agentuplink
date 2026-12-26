@@ -33,6 +33,7 @@ mod owner_task;
 pub mod ownership_surrender;
 mod peer_consumer_transport_diagnostics;
 pub mod peer_fault_diagnostics;
+pub mod peer_links;
 pub mod peer_rekey;
 pub mod peer_runtime;
 mod peer_transport_diagnostics;

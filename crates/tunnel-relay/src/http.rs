@@ -2147,6 +2147,10 @@ async fn handle_consumer_stream(
 /// The WebSocket close code of a local echo stream whose OPEN the connector
 /// refused during a scheduled rotation freeze: 1013, Try Again Later.
 pub(crate) const ROTATION_FREEZE_STREAM_CLOSE_CODE: u16 = 1013;
+/// The close of a device socket that finds no place to its owner's relay: Try
+/// Again Later.
+const NO_PLACE_CLOSE_CODE: u16 = 1013;
+const NO_PLACE_CLOSE_REASON: &str = "NO_PLACE_BETWEEN_RELAYS";
 
 /// The WebSocket close code of a stream whose OPEN the device refused for a
 /// reason other than a freeze or its capacity (`DEVICE_REJECTED`): 1011
@@ -3933,7 +3937,23 @@ async fn handle_remote_device_data(
             bytes: Vec::new(),
         }),
     );
-    let exchange = peer.open(&route, envelope).await?;
+    let exchange = match peer.open(&route, envelope).await {
+        Ok(exchange) => exchange,
+        Err(error) => {
+            if matches!(
+                error,
+                PeerRuntimeError::Transport(PeerTransportError::Capacity)
+            ) {
+                log_device_refusal(
+                    "data_forwarded",
+                    "no_place_between_relays",
+                    identity.role_id(),
+                );
+                let _ = send_device_socket(&mut socket, no_place_close()).await;
+            }
+            return Err(error);
+        }
+    };
     let (mut send, mut recv) = exchange.split();
     // The ticket is private device-authentication material.  It is carried
     // only inside the mTLS peer stream before any data frame and is consumed
@@ -5859,6 +5879,15 @@ fn forwarded_control_refusal_status(error: &RelayError) -> StatusCode {
     }
 }
 
+/// Every place for devices on the connections to the owner's relay is taken.
+/// The device tries again later, as it does after any close it does not know.
+fn no_place_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: NO_PLACE_CLOSE_CODE,
+        reason: NO_PLACE_CLOSE_REASON.into(),
+    }))
+}
+
 /// The ingress half of [`forwarded_control_refusal_status`].
 fn remote_control_refusal_close(error: &PeerRuntimeError) -> Option<(Message, &'static str)> {
     match error {
@@ -5872,6 +5901,9 @@ fn remote_control_refusal_close(error: &PeerRuntimeError) -> Option<(Message, &'
         // covers refusals that heal: keep it retryable (see above).
         PeerRuntimeError::RemoteStatus(StatusCode::UPGRADE_REQUIRED) => {
             Some((protocol_unsupported_close(), "protocol_major_unsupported"))
+        }
+        PeerRuntimeError::Transport(PeerTransportError::Capacity) => {
+            Some((no_place_close(), "no_place_between_relays"))
         }
         _ => None,
     }

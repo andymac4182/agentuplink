@@ -17,7 +17,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -51,8 +51,9 @@ use tunnel_cluster::{
 };
 use tunnel_transport::{
     PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
-    PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerServerRecv,
-    PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage, TlsIdentity,
+    PeerHandlerFuture, PeerOpenProgress, PeerPlaces, PeerRefusals, PeerRequestHandler,
+    PeerRequestPolicy, PeerServerRecv, PeerServerSend, PeerServerStream, PeerTransportError,
+    PeerTransportOpenStage, PeerUse, TlsIdentity,
 };
 use uuid::Uuid;
 
@@ -160,7 +161,7 @@ const PEER_ADMISSION_CAPACITY: &str = "capacity";
 /// ingress drops its cached route so that retry performs a fresh lookup.
 const PEER_ADMISSION_OWNER_CHANGED: &str = "owner_changed";
 const PEER_ERROR_EXECUTION_HEADER: &str = "x-agent-tunnel-execution";
-use crate::http::forward::HOP_AGGREGATE_BYTES;
+use crate::{http::forward::HOP_AGGREGATE_BYTES, peer_links::PeerLinks};
 
 const PEER_ERROR_CODE_HEADER: &str = "x-agent-tunnel-error-code";
 const PEER_RETRYABLE_HEADER: &str = "x-agent-tunnel-retryable";
@@ -174,6 +175,9 @@ const PEER_BODY_ZSTD_V1: &str = "v1";
 /// sender of this takes from the other relay at once, for all HTTP together.
 /// An older relay ignores it and keeps to [`HOP_AGGREGATE_BYTES`].
 const PEER_HOP_CREDIT_HEADER: &str = "x-agent-tunnel-hop-credit";
+/// On the answer to a health probe: how many connections this relay takes from
+/// the one that asked. An older relay says nothing and gets one.
+const PEER_CONNECTIONS_HEADER: &str = "x-agent-tunnel-peer-connections";
 /// The most that is believed of what the other relay says it takes.
 const MAX_HOP_CREDIT: u64 = (crate::config::MAX_PEER_HOP_MIB * 1024 * 1024) as u64;
 pub(crate) const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
@@ -882,6 +886,37 @@ pub struct PeerRuntime {
     /// direct destination.  The transport applies an independent connection
     /// budget to the encoded HTTP/3 body.
     budgets: Arc<DestinationBudgets>,
+    /// How many connections this relay takes from the others. `None` says
+    /// nothing to them, and they open one.
+    links: Option<PeerLinks>,
+    /// When the log last said that there is no place to another relay.
+    said_full: Arc<Throttle>,
+}
+
+/// Lets one line through in a while, whoever comes first.
+struct Throttle {
+    began: std::time::Instant,
+    /// Milliseconds since then, 0 before the first.
+    last: AtomicU64,
+}
+
+impl Throttle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            began: std::time::Instant::now(),
+            last: AtomicU64::new(0),
+        })
+    }
+
+    fn passes(&self) -> bool {
+        const EVERY: u64 = 10_000;
+        let now = self.began.elapsed().as_millis() as u64 + 1;
+        self.last
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                (last == 0 || now >= last + EVERY).then_some(now)
+            })
+            .is_ok()
+    }
 }
 
 /// Commands queued for the destination-budget task.  The queue is bounded;
@@ -1250,6 +1285,8 @@ impl PeerRuntime {
             readiness,
             liveness: None,
             budgets: Arc::new(DestinationBudgets::new()),
+            links: None,
+            said_full: Throttle::new(),
         }
     }
 
@@ -1265,6 +1302,13 @@ impl PeerRuntime {
     #[must_use]
     pub fn with_relay_liveness(mut self, liveness: Arc<RelayLiveness>) -> Self {
         self.liveness = Some(liveness);
+        self
+    }
+
+    /// Tell the others how many connections this relay takes from them.
+    #[must_use]
+    pub const fn with_peer_links(mut self, links: PeerLinks) -> Self {
+        self.links = Some(links);
         self
     }
 
@@ -1492,6 +1536,12 @@ impl PeerRuntime {
             (carrier.as_str(), count)
         };
         self.client.carriers().into_iter().map(over).collect()
+    }
+
+    /// The places for calls and device sockets on the connections that this
+    /// relay opens to the others, and how many requests found none.
+    pub(crate) async fn places(&self) -> (PeerPlaces, PeerRefusals) {
+        (self.client.places().await, self.client.refusals())
     }
 
     /// What this relay may reach the others over, the preferred one first.
@@ -1732,9 +1782,12 @@ impl PeerRuntime {
             .parse::<SocketAddr>()
             .map_err(|error| PeerRuntimeError::InvalidEndpoint(error.to_string()))?;
         let destination = PeerDestination::new(address, target.server_name());
-        let connection = timeout_at(expires_at, self.client.connect(destination))
-            .await
-            .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??;
+        let connection = timeout_at(
+            expires_at,
+            self.client.connect_for(destination.clone(), PeerUse::Own),
+        )
+        .await
+        .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??;
         let identity = connection.peer_identity();
         let observed_spki = identity.spki_sha256().to_hex();
         if !identity.role().is_peer()
@@ -1770,7 +1823,15 @@ impl PeerRuntime {
             .await
             .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??
         {
-            None => Ok(observed_spki),
+            None => {
+                let takes = response
+                    .headers()
+                    .get(PEER_CONNECTIONS_HEADER)
+                    .and_then(|takes| takes.to_str().ok()?.parse().ok())
+                    .unwrap_or(1);
+                self.client.peer_takes(destination, takes).await;
+                Ok(observed_spki)
+            }
             Some(_) => {
                 // A readiness probe has no application body.  Stop at the
                 // first unexpected chunk rather than draining an unbounded or
@@ -1841,7 +1902,18 @@ impl PeerRuntime {
                 return Err(PeerRuntimeError::Closed);
             }
         }
-        send.send_response(Response::new(())).await?;
+        let peers = self
+            .readiness
+            .as_ref()
+            .map_or(1, |readiness| readiness.snapshot().required_routes);
+        let mut response = Response::new(());
+        if let Some(links) = self.links {
+            let takes = axum::http::HeaderValue::from(links.from_each(peers));
+            response
+                .headers_mut()
+                .insert(PEER_CONNECTIONS_HEADER, takes);
+        }
+        send.send_response(response).await?;
         send.finish().await.map_err(Into::into)
     }
 
@@ -2074,7 +2146,12 @@ impl PeerRuntime {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::PoolConnect);
         }
-        let connection = match self.client.connect(destination.clone()).await {
+        let used_for = match envelope.route {
+            InternalRoute::DeviceControl | InternalRoute::DeviceData => PeerUse::Device,
+            InternalRoute::Health => PeerUse::Own,
+            InternalRoute::ConsumerStreams | InternalRoute::OperationStatus => PeerUse::Call,
+        };
+        let connection = match self.client.connect_for(destination.clone(), used_for).await {
             Ok(connection) => connection,
             Err(error) => {
                 // A dial refused because *this* relay publishes no approved
@@ -2083,10 +2160,22 @@ impl PeerRuntime {
                 // unreachability would drop route readiness for a condition
                 // entirely local to this process, and the readiness probe
                 // that would clear it again needs the same missing evidence.
+                // Nor does having no place left for one more request: the
+                // others are being served.
+                if matches!(error, PeerTransportError::Capacity) && self.said_full.passes() {
+                    tracing::warn!(
+                        node_id = binding.node_id(),
+                        kind = ?used_for,
+                        "every place on the connections to this relay is taken"
+                    );
+                }
                 // Every other transport error did reach, or fail to reach,
                 // the peer, and still marks the route.
                 if let Some(readiness) = &self.readiness
-                    && !matches!(error, PeerTransportError::PinsUnavailable)
+                    && !matches!(
+                        error,
+                        PeerTransportError::PinsUnavailable | PeerTransportError::Capacity
+                    )
                 {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
@@ -2191,7 +2280,12 @@ impl PeerRuntime {
         let stream = match stream_result {
             Ok(stream) => stream,
             Err(error) => {
-                if let Some(readiness) = &self.readiness {
+                if let Some(readiness) = &self.readiness
+                    && !matches!(
+                        error,
+                        PeerRuntimeError::Transport(PeerTransportError::Capacity)
+                    )
+                {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
                 return Err(error);

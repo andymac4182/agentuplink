@@ -673,21 +673,17 @@ pub struct ClusterConfig {
     /// first, then change `peer_transport`.
     #[serde(default, deserialize_with = "accepted_peer_carriers")]
     pub peer_accept: Option<Vec<PeerCarrier>>,
-    /// The most connections this relay opens to each other relay, 1 by
-    /// default. Each takes 128 calls at a time. More are opened as calls need
-    /// them and closed when they are unused. Give every relay the same value:
-    /// it also decides how many connections one takes from the others.
-    #[serde(default = "one")]
-    pub peer_connections: usize,
+    /// The most connections this relay opens to each other one, and takes
+    /// from it. Each carries 128 calls and device sockets at a time. They are
+    /// opened as these need them and closed when they are unused. Unset, the
+    /// relay's memory decides ([`crate::peer_links`]).
+    #[serde(default)]
+    pub peer_connections: Option<usize>,
     /// How this relay slows down for loss when it sends to the others:
     /// `cubic` (the default) or `bbr`, which keeps far more speed on a long
     /// link that loses packets.
     #[serde(default)]
     pub peer_congestion: MasqueCongestion,
-}
-
-const fn one() -> usize {
-    1
 }
 
 fn http3_alone() -> Vec<PeerCarrier> {
@@ -749,7 +745,10 @@ impl ClusterConfig {
                 "cluster.peer_accept must name at least one transport, and none twice",
             ));
         }
-        if !(1..=tunnel_transport::MAX_PEER_LANES).contains(&self.peer_connections) {
+        if self
+            .peer_connections
+            .is_some_and(|most| !(1..=tunnel_transport::MAX_PEER_LANES).contains(&most))
+        {
             return Err(ConfigError::Invalid(
                 "cluster.peer_connections must be 1..=512",
             ));
@@ -2947,7 +2946,7 @@ consumer_tls_private_key = "consumer-key.pem"
         assert_eq!(today.peer_transport, [PeerCarrier::Http3]);
         assert_eq!(today.accepted_peer_transports(), [PeerCarrier::Http3]);
         assert_eq!(today.peer_congestion, MasqueCongestion::Cubic);
-        assert_eq!(today.peer_connections, 1);
+        assert_eq!(today.peer_connections, None);
 
         // A relay accepts what it uses, and only that, unless told otherwise.
         let plain = cluster("peer_transport = \"http1-plain\"\npeer_congestion = \"bbr\"");

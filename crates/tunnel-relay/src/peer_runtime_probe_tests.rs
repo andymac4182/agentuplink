@@ -498,8 +498,16 @@ impl H3Fixture {
             stream_timeout,
             idle_timeout,
             None,
+            None,
         )
         .await
+    }
+
+    /// The server says how many connections it takes, or as an older one,
+    /// nothing.
+    async fn new_with_links(links: Option<PeerLinks>) -> Self {
+        let second = Duration::from_secs(1);
+        Self::new_with_optional_handler(ProbeMode::Runtime, 64, second, second, None, links).await
     }
 
     async fn new_with_handler(handler: Arc<dyn PeerRequestHandler>) -> Self {
@@ -509,6 +517,7 @@ impl H3Fixture {
             Duration::from_secs(2),
             Duration::from_secs(2),
             Some(handler),
+            None,
         )
         .await
     }
@@ -519,6 +528,7 @@ impl H3Fixture {
         stream_timeout: Duration,
         idle_timeout: Duration,
         handler_override: Option<Arc<dyn PeerRequestHandler>>,
+        links: Option<PeerLinks>,
     ) -> Self {
         let PeerRouteParts {
             server_endpoint,
@@ -533,6 +543,10 @@ impl H3Fixture {
             server_route,
             target,
         } = peer_route_parts(max_streams_per_connection, stream_timeout, idle_timeout).await;
+        let server_runtime = match links {
+            Some(links) => Arc::new((*server_runtime).clone().with_peer_links(links)),
+            None => server_runtime,
+        };
         let mode = Arc::new(AtomicU8::new(mode as u8));
         let customer_started = Arc::new(tokio::sync::Notify::new());
         let release_customer = Arc::new(tokio::sync::Notify::new());
@@ -1812,4 +1826,54 @@ async fn peer_runtime_resolve_returns_the_read_epoch_not_a_superseded_cached_one
         "PeerRuntime::resolve returned a superseded cached owner epoch"
     );
     assert!(route.peer_binding().is_some());
+}
+
+/// Every health probe learns how many connections the other relay takes. One
+/// that says nothing, an older relay, gets one, also when it said more before
+/// it was replaced.
+#[tokio::test]
+async fn a_probe_learns_how_many_connections_the_peer_takes() {
+    let links = PeerLinks {
+        all: 80,
+        to_each: 512,
+    };
+    // Of 64 places on the first connection 16 are for the relays themselves.
+    // The server has one peer, for which 80 - 32 connections are left.
+    for (links, places) in [(Some(links), 48 * 64 - 16), (None, 64 - 16)] {
+        let fixture = H3Fixture::new_with_links(links).await;
+        let mut runtime = (*fixture.client_runtime).clone();
+        runtime.client = runtime.client.clone().with_offered_connections(64);
+        assert_eq!(runtime.places().await.0.all, 0);
+        // A share from before does not outlive the relay that gave it.
+        runtime.client.peer_takes(fixture.destination(), 7).await;
+        runtime
+            .refresh_required_routes(vec![fixture.target.clone()])
+            .await
+            .expect("probe");
+        assert_eq!(runtime.places().await.0.all, places);
+        assert!(fixture.client_readiness.is_ready());
+
+        // With every other place taken, a probe still finds one.
+        let mut held = Vec::new();
+        if links.is_none() {
+            let connect = || {
+                runtime
+                    .client
+                    .connect_for(fixture.destination(), PeerUse::Call)
+            };
+            for _ in 0..places {
+                let connection = connect().await.expect("a place");
+                held.push(connection.open(H3Fixture::health_request()).await);
+            }
+            assert!(matches!(connect().await, Err(PeerTransportError::Capacity)));
+            runtime
+                .refresh_required_routes(vec![fixture.target.clone()])
+                .await
+                .expect("a probe beside a full link");
+            assert!(fixture.client_readiness.is_ready());
+        }
+        drop(held);
+        runtime.client.shutdown().await.expect("shutdown");
+        fixture.shutdown().await;
+    }
 }

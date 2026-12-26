@@ -64,30 +64,58 @@ each listed transport.
 
 ### How many calls
 
-A pair of relays keeps one connection each way, and it takes 128 calls at a
-time, on every transport. The next call waits for a place. A long-lived socket,
-such as an open terminal, holds its place as long as it is open.
+Every forwarded call holds a place on a connection between two relays while it
+is open. So does a device whose two connections reached different relays, as
+long as it is connected: behind a load balancer that picks at random, two of
+three devices with three relays. A connection has 128 places.
 
-For more, let a relay open more connections as calls need them, and let it take
-more from each of the others at once:
+A relay opens more connections as places run out, and closes those that nobody
+uses. Nothing needs to be set. Memory decides how many there can be:
+
+- One eighth of a relay's memory is for the connections it takes from the
+  others, at 3 MiB for each, and one eighth for those it opens. With 4 GiB it
+  takes up to 138 from the others together. It reads the limit of a container
+  or a service, too. Where the system does not say how much memory there is, as
+  on macOS, it counts on 4 GiB.
+- Every relay tells each of the others, with the answer to the health probe
+  every few seconds, how many connections it takes from it: an equal share. The
+  shares change when relays join or leave.
+- An older relay says nothing and gets one connection, as before.
+
+Three relays with 4 GiB each can so forward 6,600 devices and 2,200 calls from
+each one to each other one. 20,000 devices behind such a load balancer need
+2,200 places for each direction, and 5,000 with one relay lost.
+
+**When all places are taken:**
+
+- Devices take three quarters of the places at most, so calls to them still get
+  through. A device that finds none is closed at once with code 1013 and
+  `NO_PLACE_BETWEEN_RELAYS`, and tries again later.
+- A call waits 2 seconds for a place. Then the caller gets `503
+  PEER_UNAVAILABLE` with `not_dispatched`.
+- On the first connection 16 places are only for the relays themselves, so a
+  full link does not look like a broken one.
+- The log says so, at most every 10 seconds, and
+  `tunnel_relay_peer_places_refused_total` counts it. Watch
+  `tunnel_relay_peer_places_taken` against `tunnel_relay_peer_places` to see it
+  come.
+
+To allow fewer connections, or to let more unread data wait:
 
 ```toml
 [cluster]
-peer_connections = 80   # 1 to 512, each takes 128 calls
+peer_connections = 8    # 1 to 512 with each other relay, unset by default
 
 [limits]
 peer_hop_mib = 64       # 4 to 1024, for each other relay
 ```
 
-- `peer_connections` is the most that this relay opens to each other one. It
-  opens them as calls come and closes the unused ones.
-- `peer_hop_mib` is the most memory that forwarded HTTP from one other relay
-  can hold here while nobody reads it. Every call that nobody reads keeps up to
-  192 KiB of it, and less as it fills, so that others still get through. When
-  many calls are stuck at once, each keeps at least its first piece, up to
-  64 KiB. So 4 MiB can be used up by 64 stuck downloads, and 64 MiB by 1,000.
-- The other relay learns the number when a call is opened. One that is older
-  keeps to 4 MiB.
+`peer_hop_mib` is the most memory that forwarded HTTP from one other relay can
+hold here while nobody reads it. Every call that nobody reads keeps up to 192 KiB
+of it, and less as it fills, so that others still get through. When many calls
+are stuck at once, each keeps at least its first piece, up to 64 KiB. So 4 MiB
+can be used up by 64 stuck downloads, and 64 MiB by 1,000. The other relay learns
+the number when a call is opened. One that is older keeps to 4 MiB.
 
 ## What "plain" leaves open
 

@@ -386,6 +386,9 @@ pub(crate) struct PeerRouteMetrics {
     pub(crate) liveness: Option<crate::RelayLivenessDiagnostics>,
     /// Open connections to other relays over each listed transport (M7-C239).
     pub(crate) connections: Vec<(&'static str, usize)>,
+    /// The places on them for calls and device sockets (M7-C250).
+    pub(crate) places: tunnel_transport::PeerPlaces,
+    pub(crate) refusals: tunnel_transport::PeerRefusals,
 }
 
 /// The fixed `listener` label for a named public listener, or `None` for a
@@ -1054,6 +1057,33 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         }
         gauge(
             &mut out,
+            "tunnel_relay_peer_places",
+            "Calls and device sockets that this relay can forward to other relays at once: the memory of both decides.",
+            routes.places.all as u64,
+        );
+        gauge(
+            &mut out,
+            "tunnel_relay_peer_places_taken",
+            "Of those, how many are taken.",
+            routes.places.taken as u64,
+        );
+        out.family(
+            "tunnel_relay_peer_places_refused_total",
+            "counter",
+            "Calls and device sockets refused because every place to the other relay was taken.",
+        );
+        for (kind, refused) in [
+            ("call", routes.refusals.calls),
+            ("device", routes.refusals.devices),
+        ] {
+            out.sample(
+                "tunnel_relay_peer_places_refused_total",
+                &[("kind", kind)],
+                refused,
+            );
+        }
+        gauge(
+            &mut out,
             "tunnel_relay_peer_routes_required",
             "Peer routes the current signed membership requires for readiness.",
             routes.required as u64,
@@ -1598,14 +1628,16 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         .peer
         .as_ref()
         .and_then(|peer| peer.membership_readiness());
-    let connections = match &state.peer {
-        Some(peer) => peer.connections_by_transport().await,
-        None => Vec::new(),
+    let (connections, (places, refusals)) = match &state.peer {
+        Some(peer) => (peer.connections_by_transport().await, peer.places().await),
+        None => Default::default(),
     };
     let peer_routes = state.peer.as_ref().and_then(|peer| {
         let readiness = peer.peer_readiness()?.snapshot();
         Some(PeerRouteMetrics {
             connections,
+            places,
+            refusals,
             required: readiness.required_routes,
             reachable: readiness.reachable_routes,
             excused: readiness.excused_routes,

@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
     ApprovedPeerPins, PeerCarrier, PeerClient, PeerClientStream, PeerCongestion, PeerDestination,
     PeerServer, PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
-    RotatingPeerIdentity, SharedPeerPins, SpkiSha256, StagedPeerIdentity, TlsIdentity,
+    PeerUse, RotatingPeerIdentity, SharedPeerPins, SpkiSha256, StagedPeerIdentity, TlsIdentity,
     spki_sha256_from_der,
 };
 
@@ -1968,6 +1968,142 @@ async fn a_waiting_call_takes_a_connection_that_comes_later() -> TestResult {
         other.shutdown().await?;
         let mut stream = timeout(Duration::from_secs(4), waiting).await???;
         echoes(&mut stream, b"here at last").await?;
+        assert_eq!(open_connections(&client).await, 2, "{carrier}");
+        server.stop().await?;
+    }
+    Ok(())
+}
+
+async fn open_for(
+    client: &PeerClient,
+    address: SocketAddr,
+    used_for: PeerUse,
+) -> Result<PeerClientStream, PeerTransportError> {
+    let destination = PeerDestination::new(address, SERVER_NAME);
+    let connection = client.connect_for(destination, used_for).await?;
+    let mut stream = connection.open(post("/echo")).await?;
+    stream.recv_response().await?;
+    Ok(stream)
+}
+
+/// Neither devices nor calls ever take the places of the relays themselves,
+/// and devices leave some to calls. Whoever finds none is told soon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn devices_and_calls_leave_the_relays_their_places() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    // Of 16 places 4 are for the relays, and devices may take 9 of the others.
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 16,
+        ..limits_for(16)
+    };
+    for carrier in PeerCarrier::ALL {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        // An older peer never says how many connections it takes.
+        let client = client.with_offered_connections(16);
+        let address = server.address(carrier);
+        let mut open = Vec::new();
+        for _ in 0..9 {
+            open.push(open_for(&client, address, PeerUse::Device).await?);
+        }
+        let began = Instant::now();
+        let refused = open_for(&client, address, PeerUse::Device).await;
+        assert!(matches!(refused, Err(PeerTransportError::Capacity)));
+        assert!(began.elapsed() < Duration::from_secs(1), "{carrier}");
+        for _ in 0..3 {
+            open.push(open_for(&client, address, PeerUse::Call).await?);
+        }
+        let began = Instant::now();
+        let refused = open_for(&client, address, PeerUse::Call).await;
+        assert!(matches!(refused, Err(PeerTransportError::Capacity)));
+        let waited = began.elapsed();
+        let patience = tunnel_transport::PLACE_PATIENCE;
+        assert!(waited >= patience && waited < 2 * patience, "{waited:?}");
+        let mut own = open_for(&client, address, PeerUse::Own).await?;
+        echoes(&mut own, b"are you there").await?;
+        assert_eq!(open_connections(&client).await, 1, "{carrier}");
+        let refusals = client.refusals();
+        assert_eq!((refusals.devices, refusals.calls), (1, 1));
+        let places = client.places().await;
+        assert_eq!((places.all, places.taken), (12, 12));
+
+        // A place that is free again goes to the next one.
+        let mut ended = open.remove(4);
+        ended.finish().await?;
+        assert!(timeout(PATIENCE, ended.recv_chunk()).await??.is_none());
+        drop(ended);
+        open.push(open_for(&client, address, PeerUse::Device).await?);
+        for stream in &mut open {
+            echoes(stream, b"still here").await?;
+        }
+        server.stop().await?;
+    }
+    Ok(())
+}
+
+/// A client opens more connections when the peer says that it takes them, and
+/// leaves those that it no longer takes as their requests end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_follow_what_the_peer_takes() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 16,
+        idle_timeout: Duration::from_secs(2),
+        ..limits_for(16)
+    };
+    for carrier in [PeerCarrier::Http3, PeerCarrier::Http2, PeerCarrier::Http1] {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let client = client.with_offered_connections(8);
+        let address = server.address(carrier);
+        let destination = PeerDestination::new(address, SERVER_NAME);
+        client.peer_takes(destination.clone(), 4).await;
+        // 64 places without the relays' own 4.
+        let mut open = Vec::new();
+        for _ in 0..45 {
+            open.push(open_for(&client, address, PeerUse::Device).await?);
+        }
+        for _ in 0..15 {
+            open.push(open_for(&client, address, PeerUse::Call).await?);
+        }
+        let refused = open_for(&client, address, PeerUse::Device).await;
+        assert!(matches!(refused, Err(PeerTransportError::Capacity)));
+        assert_eq!(open_connections(&client).await, 4, "{carrier}");
+
+        // It takes fewer: what is open stays, and nothing new comes in until
+        // there is a place on the one that is left.
+        client.peer_takes(destination.clone(), 1).await;
+        let refused = open_for(&client, address, PeerUse::Device).await;
+        assert!(matches!(refused, Err(PeerTransportError::Capacity)));
+        for stream in &mut open {
+            echoes(stream, b"still here").await?;
+        }
+        for mut stream in open {
+            stream.finish().await?;
+            assert!(timeout(PATIENCE, stream.recv_chunk()).await??.is_none());
+        }
+        client.peer_takes(destination.clone(), 1).await;
+        assert_eq!(client.places().await.all, 12, "{carrier}");
+        timeout(PATIENCE, async {
+            loop {
+                let mut call = open_for(&client, address, PeerUse::Call).await?;
+                call.finish().await?;
+                if open_connections(&client).await == 1 {
+                    return Ok::<_, PeerTransportError>(());
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await??;
+
+        // And more again.
+        client.peer_takes(destination, 2).await;
+        let mut open = Vec::new();
+        for _ in 0..20 {
+            open.push(open_for(&client, address, PeerUse::Device).await?);
+        }
         assert_eq!(open_connections(&client).await, 2, "{carrier}");
         server.stop().await?;
     }

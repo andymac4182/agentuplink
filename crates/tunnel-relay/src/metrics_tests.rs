@@ -249,6 +249,11 @@ fn rendered() -> String {
         ],
         peer_routes: Some(PeerRouteMetrics {
             connections: vec![("http2", 2), ("http3", 0)],
+            places: tunnel_transport::PeerPlaces { all: 9, taken: 4 },
+            refusals: tunnel_transport::PeerRefusals {
+                calls: 2,
+                devices: 7,
+            },
             required: 3,
             reachable: 2,
             excused: 1,
@@ -578,6 +583,10 @@ fn e1_14_peer_route_and_beacon_counters_are_scraped() {
     for line in [
         "tunnel_relay_peer_connections{transport=\"http2\"} 2",
         "tunnel_relay_peer_connections{transport=\"http3\"} 0",
+        "tunnel_relay_peer_places 9",
+        "tunnel_relay_peer_places_taken 4",
+        "tunnel_relay_peer_places_refused_total{kind=\"call\"} 2",
+        "tunnel_relay_peer_places_refused_total{kind=\"device\"} 7",
         "tunnel_relay_peer_routes_required 3",
         "tunnel_relay_peer_routes_reachable 2",
         "tunnel_relay_peer_routes_excused 1",

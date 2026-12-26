@@ -14,6 +14,11 @@
 //!
 //! Requests that find no place dial new lanes side by side, as many as they
 //! need. When all lanes are full they wait in the order they came.
+//!
+//! How many lanes there may be is either fixed, or what the peer last said it
+//! takes ([`super::PeerClient::with_offered_connections`]). In the second case
+//! the first lane keeps some places for what the relays say to each other, and
+//! devices never take all the others, so that calls get through to them.
 
 use std::{
     collections::HashMap,
@@ -30,6 +35,38 @@ use tokio::{
 };
 
 use super::{ClientConnection, PeerDestination, PeerTransportLimits};
+
+/// What a request between relays is for, which decides the places it may take
+/// and how long it waits for one.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PeerUse {
+    /// A call. It waits a moment when all places are taken.
+    #[default]
+    Call,
+    /// The socket of a device, which stays open as long as the device does. It
+    /// is refused when the places for devices are taken.
+    Device,
+    /// What the relays say to each other. Nothing else takes its places.
+    Own,
+}
+
+/// Requests that found no place since the client was made.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerRefusals {
+    /// Calls.
+    pub calls: u64,
+    /// Sockets of devices.
+    pub devices: u64,
+}
+
+/// The places for calls and devices on the connections to all peers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PeerPlaces {
+    /// How many there are, on the connections there may be.
+    pub all: usize,
+    /// How many are taken.
+    pub taken: usize,
+}
 
 /// The most connections a client can keep to one peer.
 pub const MAX_PEER_LANES: usize = 512;
@@ -56,6 +93,10 @@ const IN_USE: usize = 8;
 /// requests that come next.
 const SPARE: usize = 32;
 
+/// So many places of the first lane are for the relays themselves, where the
+/// peer says how many lanes it takes.
+const OWN: usize = 16;
+
 /// How long a peer that refused a further lane is not asked again.
 const REFUSED: Duration = Duration::from_secs(1);
 
@@ -63,6 +104,10 @@ const REFUSED: Duration = Duration::from_secs(1);
 pub(super) struct Load {
     /// Only a client with several lanes ever asks.
     counting: bool,
+    /// Places for calls and devices, and how many of them have one, from
+    /// choosing the connection until the stream ends.
+    places: usize,
+    taken: AtomicUsize,
     began: Instant,
     period: AtomicU64,
     now: AtomicU64,
@@ -73,9 +118,11 @@ pub(super) struct Load {
 }
 
 impl Load {
-    pub(super) fn new(counting: bool, permits: Arc<Semaphore>) -> Arc<Self> {
+    pub(super) fn new(counting: bool, places: usize, permits: Arc<Semaphore>) -> Arc<Self> {
         Arc::new(Self {
             counting,
+            places,
+            taken: AtomicUsize::new(0),
             began: Instant::now(),
             period: AtomicU64::new(0),
             now: AtomicU64::new(0),
@@ -124,9 +171,20 @@ impl Load {
     }
 
     fn free(&self) -> usize {
+        // The relays' own requests take permits, and leave these places alone.
         let kept = self.kept.load(Ordering::Acquire);
-        self.permits.available_permits().saturating_sub(kept)
+        let places = self
+            .places
+            .saturating_sub(self.taken.load(Ordering::Acquire));
+        places.min(self.permits.available_permits().saturating_sub(kept))
     }
+}
+
+/// One of the places on all lanes to a peer together.
+pub(super) struct Kept {
+    pub(super) _of_all: OwnedSemaphorePermit,
+    /// And one of those that devices may take.
+    pub(super) _of_devices: Option<OwnedSemaphorePermit>,
 }
 
 /// A place on a connection, kept from choosing the connection until its
@@ -135,18 +193,19 @@ impl Load {
 pub(super) struct Place {
     load: Arc<Load>,
     used: AtomicBool,
-    /// One of the places on all lanes together. The stream keeps it.
-    _of_all: OwnedSemaphorePermit,
+    /// The stream keeps it.
+    _kept: Kept,
 }
 
 impl Place {
     /// Only the pool's task keeps places, so what it saw free is still free.
-    pub(super) fn keep(load: &Arc<Load>, of_all: OwnedSemaphorePermit) -> Arc<Self> {
+    pub(super) fn keep(load: &Arc<Load>, kept: Kept) -> Arc<Self> {
         load.kept.fetch_add(1, Ordering::AcqRel);
+        load.taken.fetch_add(1, Ordering::AcqRel);
         Arc::new(Self {
             load: load.clone(),
             used: AtomicBool::new(false),
-            _of_all: of_all,
+            _kept: kept,
         })
     }
 
@@ -161,16 +220,33 @@ impl Place {
 impl Drop for Place {
     fn drop(&mut self) {
         self.used();
+        self.load.taken.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 impl ClientConnection {
     /// How many more requests can go here without waiting.
     pub(super) fn free(&self) -> usize {
+        self.room().unwrap_or_default()
+    }
+
+    /// The same, or `None` for a connection that takes nothing more.
+    fn room(&self) -> Option<usize> {
         let open = !self.connection.is_closed()
             && !self.cancel.is_cancelled()
             && !self.phase().remote_goaway();
-        if open { self.load.free() } else { 0 }
+        open.then(|| self.load.free())
+    }
+}
+
+/// How many places of the first lane calls and devices leave free.
+pub(super) const fn own_places(offered: bool, places_each: usize) -> usize {
+    if !offered {
+        0
+    } else if places_each / 4 < OWN {
+        places_each / 4
+    } else {
+        OWN
     }
 }
 
@@ -186,28 +262,61 @@ pub(super) enum Lane {
     Wait(u16),
 }
 
+/// Permits whose number can change while some are out.
+struct Room {
+    permits: Arc<Semaphore>,
+    size: usize,
+}
+
+impl Room {
+    fn new(size: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(size)),
+            size,
+        }
+    }
+
+    /// Permits that are out are taken back by a later call.
+    fn resize(&mut self, size: usize) {
+        if size > self.size {
+            self.permits.add_permits(size - self.size);
+            self.size = size;
+        } else {
+            self.size -= self.permits.forget_permits(self.size - size);
+        }
+    }
+}
+
 /// The lanes to one peer, as the pool's task sees them.
 struct Group {
+    /// How many there may be. A lane beyond them takes nothing new, and closes
+    /// when it is unused.
+    allowed: usize,
     open: Vec<Arc<ClientConnection>>,
     /// Lanes that are being dialed, and how many requests wait for each.
     dialing: HashMap<u16, usize>,
     /// The peer refused a further lane, or it could not be reached.
     refused_until: Option<Instant>,
     /// A permit for each place on all the lanes there may be.
-    places: Arc<Semaphore>,
+    places: Room,
+    /// The same for those that devices may take.
+    for_devices: Room,
 }
 
 /// The lanes to all peers.
 pub(super) struct Groups {
     most: usize,
+    /// Each peer says how many lanes it takes. Until then it is one.
+    offered: bool,
     places_each: usize,
     groups: HashMap<PeerDestination, Group>,
 }
 
 impl Groups {
-    pub(super) fn new(most: usize, limits: &PeerTransportLimits) -> Self {
+    pub(super) fn new(most: usize, offered: bool, limits: &PeerTransportLimits) -> Self {
         Self {
             most,
+            offered,
             places_each: limits.max_streams_per_connection,
             groups: HashMap::new(),
         }
@@ -217,25 +326,68 @@ impl Groups {
         self.most
     }
 
+    /// Whether there is nothing to choose: one lane, for whatever comes.
+    pub(super) const fn single(&self) -> bool {
+        self.most == 1 && !self.offered
+    }
+
+    /// The places for calls and devices on so many lanes, and how many of them
+    /// devices may take.
+    const fn room(&self, lanes: usize) -> (usize, usize) {
+        let all = lanes * self.places_each - own_places(self.offered, self.places_each);
+        (all, if self.offered { all - all / 4 } else { all })
+    }
+
     fn group(&mut self, destination: &PeerDestination) -> &mut Group {
-        let places = self.most * self.places_each;
+        let allowed = if self.offered { 1 } else { self.most };
+        let (all, for_devices) = self.room(allowed);
         self.groups
             .entry(destination.on_lane(0))
             .or_insert_with(|| Group {
+                allowed,
                 open: Vec::new(),
                 dialing: HashMap::new(),
                 refused_until: None,
-                places: Arc::new(Semaphore::new(places)),
+                places: Room::new(all),
+                for_devices: Room::new(for_devices),
             })
     }
 
-    /// All the places there may be to `destination`.
-    pub(super) fn places(&mut self, destination: &PeerDestination) -> Arc<Semaphore> {
-        self.group(destination).places.clone()
+    /// The peer takes so many lanes from this client from now on.
+    pub(super) fn allow(&mut self, destination: &PeerDestination, lanes: usize) {
+        if !self.offered {
+            return;
+        }
+        let allowed = lanes.clamp(1, self.most);
+        let (all, for_devices) = self.room(allowed);
+        let group = self.group(destination);
+        group.allowed = allowed;
+        group.places.resize(all);
+        group.for_devices.resize(for_devices);
+    }
+
+    /// All the places there may be to `destination`, and those for devices.
+    pub(super) fn places(
+        &mut self,
+        destination: &PeerDestination,
+    ) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        let group = self.group(destination);
+        let (all, for_devices) = (&group.places, &group.for_devices);
+        (all.permits.clone(), for_devices.permits.clone())
+    }
+
+    pub(super) fn usage(&self) -> PeerPlaces {
+        let mut usage = PeerPlaces::default();
+        for group in self.groups.values() {
+            let free = group.places.permits.available_permits();
+            usage.all += group.places.size;
+            usage.taken += group.places.size.saturating_sub(free);
+        }
+        usage
     }
 
     pub(super) fn opened(&mut self, connection: &Arc<ClientConnection>) {
-        if self.most == 1 {
+        if self.single() {
             return;
         }
         let lane = connection.destination.lane;
@@ -254,7 +406,7 @@ impl Groups {
 
     /// `waiting` requests wait for this lane's dial now, or it has ended.
     pub(super) fn dialing(&mut self, destination: &PeerDestination, waiting: Option<usize>) {
-        if self.most == 1 {
+        if self.single() {
             return;
         }
         let group = self.group(destination);
@@ -267,7 +419,7 @@ impl Groups {
     /// A lane could not be added. Whoever needs one tries it all the same
     /// while there is no connection at all.
     pub(super) fn refused(&mut self, destination: &PeerDestination) {
-        if self.most > 1 {
+        if !self.single() {
             self.group(destination).refused_until = Some(Instant::now() + REFUSED);
         }
     }
@@ -279,8 +431,9 @@ impl Groups {
 
     /// The lane for a new request.
     pub(super) fn choose(&mut self, destination: &PeerDestination) -> Lane {
-        let (most, places_each) = (self.most, self.places_each);
+        let places_each = self.places_each;
         let group = self.group(destination);
+        let most = group.allowed;
         let at = Instant::now();
         let (mut free, mut spread_over, mut spread) = (0, 0, 0);
         // Of each kind the best so far, with what makes it better.
@@ -289,12 +442,20 @@ impl Groups {
         let mut least: Option<(u64, u16)> = None;
         let mut emptiest: Option<(usize, u16)> = None;
         for connection in &group.open {
-            let room = connection.free();
             let lane = connection.destination.lane;
+            if usize::from(lane) >= most {
+                // The peer takes fewer than before.
+                break;
+            }
+            // Its number can be used again.
+            let Some(room) = connection.room() else {
+                continue;
+            };
+            let size = connection.load.places;
             let first = usize::from(lane) < SPREAD;
             if first {
                 spread_over += 1;
-                spread += places_each.saturating_sub(room);
+                spread += size.saturating_sub(room);
             }
             if emptiest.is_none_or(|(most, _)| room > most) {
                 emptiest = Some((room, lane));
@@ -309,7 +470,7 @@ impl Groups {
                     least = Some((recent, lane));
                 }
             } else if first {
-                let used = places_each.saturating_sub(room);
+                let used = size.saturating_sub(room);
                 if few.is_none_or(|(few, _)| used < few) {
                     few = Some((used, lane));
                 }
@@ -327,7 +488,7 @@ impl Groups {
                 group
                     .open
                     .binary_search_by_key(lane, |open| open.destination.lane)
-                    .is_ok()
+                    .is_ok_and(|place| group.open[place].room().is_some())
                     || group.dialing.contains_key(lane)
             };
             (0..most as u16)
