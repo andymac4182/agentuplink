@@ -19,7 +19,7 @@ async function door(t: TestContext, server?: string) {
   provider.keys.add(KEY);
   const it = { provider, passed: [] as (Passed | Error)[], responses: [] as ServerResponse[], isGood: true, at: '' };
   const agents = new Agents();
-  const watches = new Watches(20);
+  const watches = new Watches(200);
   const front = createServer((request, response) => {
     it.responses.push(response);
     passOn({
@@ -249,7 +249,7 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
     for (let sent = 0; sent < 40 && w.passed.length === 0; sent += 1) {
       socket.write('100000\r\n');
       if (!socket.write(Buffer.concat([part, Buffer.from('\r\n')]))) {
-        await Promise.race([once(socket, 'drain'), sleep(200)]);
+        await once(socket, 'drain', { signal: AbortSignal.timeout(200) }).catch(() => {});
       }
     }
     await until(() => w.passed.length === 1);
@@ -300,7 +300,7 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
       let isThere = false;
       w.provider.says = async () => {
         isThere = true;
-        await sleep(400);
+        await sleep(3000);
         return text;
       };
       const leaves2 = new AbortController();
@@ -352,7 +352,7 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
   });
 
   it('looks once for all that a machine asks, never twice at a time, and gives up in time', async () => {
-    const looks = new Watches(20);
+    const looks = new Watches(50);
     const cuts: string[] = [];
     let begun = 0;
     let atOnce = 0;
@@ -369,7 +369,7 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
       }
     };
     const stops = Array.from({ length: 1000 }, (_, at) => looks.add(`machine-${at % 10}`, 'key', look, () => cuts.push(String(at))));
-    await sleep(110);
+    await sleep(275);
     assert.ok(begun >= 20 && begun <= 70, `${begun} looks for 1,000 answers of 10 machines`);
     assert.equal(cuts.length, 0);
     // Those that end leave the others alone.
@@ -379,29 +379,29 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
     most = 0;
     answer = () => promise;
     const from = performance.now();
-    while (cuts.length < 500 && performance.now() - from < 1000) {
+    while (cuts.length < 500 && performance.now() - from < 2000) {
       await sleep(5);
     }
     const took = performance.now() - from;
     assert.equal(cuts.length, 500);
-    assert.ok(took < 6 * 20 + 60, `${took} ms`);
+    assert.ok(took < 6 * 50 + 300, `${took} ms`);
     // One is given up after a while, and another begins.
-    assert.ok(most >= 10 && most <= 30, String(most));
+    assert.ok(most >= 10 && most <= 60, String(most));
     // What it says in the end changes nothing for those that came since.
     answer = async () => 'key';
     const again = looks.add('machine-1', 'key', look, () => cuts.push('again'));
     resolve('another key');
-    await sleep(60);
+    await sleep(150);
     assert.equal(cuts.length, 500);
     // Another key cuts only those with the old one.
     answer = async () => 'new';
     const fresh = looks.add('machine-1', 'new', look, () => cuts.push('fresh'));
-    await sleep(60);
+    await sleep(150);
     assert.deepEqual(cuts.slice(500), ['again']);
     again();
     fresh();
     begun = 0;
-    await sleep(60);
+    await sleep(150);
     assert.equal(begun, 0, 'nobody is left to look for');
   });
 

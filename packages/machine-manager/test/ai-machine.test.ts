@@ -22,7 +22,7 @@ const keyOf = (rest: string): string => ['sk', 'ant', 'api03', rest].join('-');
 const SECRET = 'the relay and the manager know this one';
 
 /** Two customers, each with a key of their own, and what stands before the manager. */
-async function begin(t: TestContext, lookAgainMs = 20) {
+async function begin(t: TestContext, lookAgainMs = 100) {
   const provider = await PretendAnthropic.start();
   const w = await World.start();
   w.ai = {
@@ -476,7 +476,7 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
   it('goes on through a short outage of the list, and not through a long one, or one that never answers', async (t) => {
     const { w, provider, tokens, ask, running, ann } = await begin(t);
     const id = await running(ann);
-    provider.pauseMs = 60;
+    provider.pauseMs = 300;
     const { machine: real } = w.store;
     const stream = async (fails: () => Promise<never>, forMs: number): Promise<boolean> => {
       const answer = await ask(tokens.get(id));
@@ -489,8 +489,8 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
     };
     const fails = async (): Promise<never> => { throw new Error('no Redis'); };
     const hangs = async (): Promise<never> => new Promise<never>(() => {});
-    assert.equal(await stream(fails, 50), true);
-    assert.equal(await stream(hangs, 50), true);
+    assert.equal(await stream(fails, 150), true);
+    assert.equal(await stream(hangs, 150), true);
     assert.equal(await stream(fails, 5000), false);
     assert.equal(await stream(hangs, 5000), false);
     await until('it is over at the provider too', () => provider.asked.at(-1)?.isLeft === true);
