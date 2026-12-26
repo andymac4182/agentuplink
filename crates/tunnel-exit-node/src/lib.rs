@@ -1,11 +1,10 @@
-//! Connector library with explicit M1 and M2 transport profiles.
+//! Connector library.
 //!
-//! Both profiles establish one mutually authenticated control WSS and one
-//! mutually authenticated data WSS for a session. M1 is the baseline profile:
-//! transport loss closes the pair and requires a fresh session. M2 adds
-//! ordered data-carrier rotation and bounded retained replay, while preserving
-//! logical stream identity across physical connections. Neither profile
-//! resubmits application operations after an ambiguous transport outcome.
+//! A session has one mutually authenticated control WSS and one mutually
+//! authenticated data WSS, with ordered data-carrier rotation and bounded
+//! retained replay that preserve logical stream identity across physical
+//! connections. Application operations are never resubmitted after an
+//! ambiguous transport outcome.
 
 #![forbid(unsafe_code)]
 
@@ -40,7 +39,6 @@ use credentials::CredentialError;
 use futures_util::{SinkExt, StreamExt};
 pub use http_proxy::HttpProxyConfig;
 use std::{
-    collections::{BTreeMap, VecDeque},
     error::Error,
     fmt,
     net::SocketAddr,
@@ -71,13 +69,10 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 use tunnel_protocol::open_refusal::{self, OpenRefusal};
 use tunnel_protocol::{
-    AuthorizationChallenge, AuthorizationConfirmed, AuthorizationInvalidated,
     CONTROL_IDENTITY_REJECTED_CLOSE_CODE, CONTROL_IDENTITY_REJECTED_CLOSE_REASON,
     CONTROL_OWNER_BUSY_CLOSE_CODE, CONTROL_OWNER_BUSY_CLOSE_REASON,
-    CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON, Cancel,
-    ControlMessage, DataReady, Frame, FrameKind, Hello, MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN,
-    MAX_PAYLOAD_LEN, Open, Opened, Ping, Pong, Rejected, ServiceAdvertisement, Welcome,
-    decode_control, encode_control,
+    CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
+    ControlMessage, DataReady, Pong, ServiceAdvertisement, Welcome, decode_control, encode_control,
 };
 use url::Url;
 use uuid::Uuid;
@@ -135,33 +130,19 @@ pub use tokio_util::sync::CancellationToken as ConnectCancellation;
 /// the M6-06 review).
 pub const CLI_DIAGNOSTIC_EXIT_CODES: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 130];
 
-/// The M1 failure policy. A later caller can explicitly create a fresh
-/// session; the library never reconnects or replays an operation itself.
-pub const M1_TRANSPORT_FAILURE_POLICY: &str =
-    "close control and data and require a fresh session; no retained replay or automatic reconnect";
-
-/// The connector transport profile.  M1 is retained for the deterministic
-/// baseline harness; the foreground CLI and library constructor default to
-/// M2 so new sessions negotiate ordered rotation when the relay supports it.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum TransportProfile {
-    /// One control and one data socket; any transport failure ends the epoch.
-    M1,
-    /// Ordered stream state with scheduled data-carrier rotation and bounded
-    /// retained recovery.
-    #[default]
-    M2,
-}
+/// What one connect call does once its session has ended for good.
+///
+/// The loss of one data socket is not such an end: the session replaces the
+/// socket and replays what the other side had not acknowledged. After the
+/// end nothing is replayed. A caller can create a fresh session; the library
+/// never reconnects by itself.
+pub const TRANSPORT_FAILURE_POLICY: &str = "when the session ends, close control and data and require a fresh session; nothing is replayed after the end, and there is no automatic reconnect";
 
 const PROTOCOL_MAJOR: u16 = 1;
 const PROTOCOL_MINOR: u16 = 0;
-const DATA_CLOSE_AUTH_EXPIRED: u16 = 4_001;
-const DATA_CLOSE_PROTOCOL: u16 = 4_002;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const CONTROL_QUEUE_BYTES: usize = 64 * 1024;
-const DATA_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 use tunnel_protocol::{CONTROL_SUBPROTOCOL, DATA_SUBPROTOCOL};
 
 #[cfg(test)]
@@ -495,7 +476,7 @@ impl ConnectionLifecycle {
     }
 }
 
-/// Options for establishing one M1 connector session.
+/// Options for establishing one connector session.
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
     /// Validated runtime configuration.
@@ -503,9 +484,6 @@ pub struct ConnectOptions {
     /// Cancellation owned by the caller. Cancelling before or during
     /// admission closes both sockets and joins all connector tasks.
     pub cancellation: CancellationToken,
-    /// Explicit transport profile.  `M2` is the default for callers using
-    /// [`ConnectOptions::new`]; M1 callers must opt into the baseline policy.
-    pub profile: TransportProfile,
 }
 
 impl ConnectOptions {
@@ -514,7 +492,6 @@ impl ConnectOptions {
         Self {
             config,
             cancellation: CancellationToken::new(),
-            profile: TransportProfile::M2,
         }
     }
 }
@@ -1073,9 +1050,8 @@ impl Drop for ConnectionHandle {
     }
 }
 
-/// Connect the M2 control/data pair with in-process `http-forward/1`
-/// handlers registered for the configured `http-forward` exports.  The M1
-/// profile has no HTTP exports and is rejected.
+/// [`connect`] with in-process `http-forward/1` handlers registered for the
+/// configured `http-forward` exports.
 pub async fn connect_with_http_handlers(
     options: ConnectOptions,
     handlers: http_forward::HttpHandlers,
@@ -1090,123 +1066,16 @@ pub(crate) async fn connect_and_note_hello(
     handlers: http_forward::HttpHandlers,
     hello_sent: &AtomicBool,
 ) -> Result<ConnectionHandle, ClientError> {
-    if options.profile != TransportProfile::M2 {
-        return Err(ClientError::Invalid(
-            "http-forward exports require the M2 transport profile",
-        ));
-    }
     m2_runtime::connect_m2(options, handlers, hello_sent).await
 }
 
 /// Connect the control/data pair, perform HELLO/WELCOME and DATA_READY, then
 /// return a handle for the running session actor.
 pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, ClientError> {
-    if options.profile == TransportProfile::M2 {
-        let handlers = http_forward::HttpHandlers::new()
-            .with_proxy_exports(&options.config)
-            .map_err(|error| ClientError::Config(config::RuntimeConfigError::Invalid(error)))?;
-        return m2_runtime::connect_m2(options, handlers, &AtomicBool::new(false)).await;
-    }
-    options.config.validate()?;
-    if options.cancellation.is_cancelled() {
-        return Err(ClientError::Cancelled);
-    }
-    let tls = device_transport::DeviceTransport::from_config(&options.config)?;
-    let control_url = Url::parse(&options.config.relay_url)
-        .map_err(|_| ClientError::Invalid("relay_url is not a valid URL"))?;
-    let (readiness_tx, readiness_rx) = watch::channel(Readiness::Connecting);
-    let (_, status_rx) = watch::channel(ConnectionStatus::default());
-
-    let mut control = open_socket(
-        &control_url,
-        tls.clone(),
-        None,
-        CONTROL_SUBPROTOCOL,
-        MAX_CONTROL_MESSAGE_BYTES,
-        &options.cancellation,
-    )
-    .await?;
-    readiness_tx
-        .send(Readiness::ControlOpen)
-        .map_err(|_| ClientError::Cancelled)?;
-    let hello = ControlMessage::Hello(Hello {
-        message_id: message_id(),
-        connector_id: options.config.device_id.clone(),
-        protocol_major: PROTOCOL_MAJOR,
-        protocol_minor: PROTOCOL_MINOR,
-        features: vec![
-            "m1-control-data".to_owned(),
-            "authorization-challenge".to_owned(),
-            "echo".to_owned(),
-        ],
-        services: configured_services(&options.config),
-        rotation_policy: None,
-    });
-    tokio::select! {
-        _ = options.cancellation.cancelled() => return Err(ClientError::Cancelled),
-        result = send_control_direct(&mut control, &hello) => result?,
-    }
-    let welcome = receive_welcome(&mut control, hello.message_id(), &options.cancellation).await?;
-    let session = SessionInfo {
-        session_id: welcome.session_id.clone(),
-        epoch: welcome.epoch,
-        generation: welcome.generation,
-    };
-    let data_url = data_url_for(&control_url);
-    readiness_tx
-        .send(Readiness::DataOpening)
-        .map_err(|_| ClientError::Cancelled)?;
-    let selected = tls.transport();
-    let data = open_socket(
-        &data_url,
-        tls,
-        Some(&welcome.attachment_ticket),
-        DATA_SUBPROTOCOL,
-        MAX_FRAME_LEN,
-        &options.cancellation,
-    )
-    .await?;
-
-    // Data attachment is authenticated by mTLS and the one-use ticket. No
-    // application bytes are sent on the data socket before DATA_READY.
-    let data_ready = receive_data_ready(&mut control, &options.cancellation).await?;
-    validate_data_ready(&data_ready, &session, &welcome)?;
-
-    let (control_sink, control_stream) = split_device_socket(control);
-    let (data_sink, data_stream) = split_device_socket(data);
-    let cancellation = options.cancellation.clone();
-    let actor_config = options.config.clone();
-    let actor_readiness = readiness_tx.clone();
-    let actor_cancel = cancellation.clone();
-    let ready_info = SessionInfo {
-        session_id: data_ready.session_id,
-        epoch: data_ready.epoch,
-        generation: data_ready.generation,
-    };
-    let join = tokio::spawn(async move {
-        run_session(
-            actor_config,
-            session,
-            welcome,
-            control_sink,
-            control_stream,
-            data_sink,
-            data_stream,
-            actor_cancel,
-            actor_readiness,
-        )
-        .await
-    });
-    readiness_tx
-        .send(Readiness::Ready(ready_info))
-        .map_err(|_| ClientError::Cancelled)?;
-    let lifecycle = ConnectionLifecycle::spawn(cancellation, join);
-    Ok(ConnectionHandle {
-        transport: selected,
-        readiness: readiness_rx,
-        status: status_rx,
-        lifecycle,
-    })
+    let handlers = http_forward::HttpHandlers::new()
+        .with_proxy_exports(&options.config)
+        .map_err(|error| ClientError::Config(config::RuntimeConfigError::Invalid(error)))?;
+    m2_runtime::connect_m2(options, handlers, &AtomicBool::new(false)).await
 }
 
 fn configured_services(config: &RuntimeConfig) -> Vec<ServiceAdvertisement> {
@@ -1756,24 +1625,6 @@ async fn receive_data_ready(
     }
 }
 
-fn validate_data_ready(
-    ready: &DataReady,
-    session: &SessionInfo,
-    welcome: &Welcome,
-) -> Result<(), ClientError> {
-    if ready.session_id != session.session_id
-        || ready.epoch != session.epoch
-        || ready.generation != welcome.generation
-        || ready.connection_id != welcome.connection_id
-        || ready.reply_to != welcome.message_id
-    {
-        return Err(ClientError::Protocol(
-            "DATA_READY context does not match WELCOME".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn data_url_for(control: &Url) -> Url {
     let mut url = control.clone();
     let path = control.path();
@@ -1855,51 +1706,18 @@ impl Drop for QueuedMessage {
 struct OutboundQueue {
     sender: mpsc::Sender<QueuedMessage>,
     budget: Arc<QueueBudget>,
-    cancellation: CancellationToken,
 }
 
 impl OutboundQueue {
-    fn new(
-        max_frames: usize,
-        maximum_bytes: usize,
-        cancellation: CancellationToken,
-    ) -> (Self, mpsc::Receiver<QueuedMessage>) {
+    fn new(max_frames: usize, maximum_bytes: usize) -> (Self, mpsc::Receiver<QueuedMessage>) {
         let (sender, receiver) = mpsc::channel(max_frames.max(1));
         (
             Self {
                 sender,
                 budget: Arc::new(QueueBudget::new(maximum_bytes)),
-                cancellation,
             },
             receiver,
         )
-    }
-
-    async fn send(
-        &self,
-        message: Message,
-        deadline: Option<DualDeadline>,
-    ) -> Result<(), ClientError> {
-        let bytes = message_size(&message);
-        self.budget.reserve(bytes)?;
-        let item = QueuedMessage {
-            message,
-            bytes,
-            budget: self.budget.clone(),
-            deadline,
-        };
-        if let Some(deadline) = deadline {
-            tokio::select! {
-                result = self.sender.send(item) => result.map_err(|_| ClientError::Transport { scope: "writer", detail: "writer stopped".to_owned() }),
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline.monotonic)) => Err(ClientError::AuthorizationExpired),
-                _ = self.cancellation.cancelled() => Err(ClientError::Cancelled),
-            }
-        } else {
-            tokio::select! {
-                result = self.sender.send(item) => result.map_err(|_| ClientError::Transport { scope: "writer", detail: "writer stopped".to_owned() }),
-                _ = self.cancellation.cancelled() => Err(ClientError::Cancelled),
-            }
-        }
     }
 
     #[cfg(test)]
@@ -1908,10 +1726,8 @@ impl OutboundQueue {
     }
 
     /// Enqueue without waiting for capacity, while retaining the writer-side
-    /// deadline used by authorization-bearing control messages. M1 continues
-    /// to use [`Self::send`] and its cancellation/deadline-aware backpressure;
-    /// M2 actors use this bounded path so a full writer queue cannot stall the
-    /// actor.
+    /// deadline used by authorization-bearing control messages, so a full
+    /// writer queue cannot stall the actor.
     fn try_send_with_deadline(
         &self,
         message: Message,
@@ -1990,17 +1806,11 @@ impl OutboundQueue {
     }
 }
 
-#[derive(Clone, Copy)]
-enum WriterKind {
-    Control,
-    Data,
-}
+/// The control writer ended.
+struct WriterFailure;
 
-#[derive(Clone, Copy)]
-struct WriterFailure(WriterKind);
-
+/// Writes the control socket. The data carriers have writers of their own.
 async fn writer_loop(
-    kind: WriterKind,
     mut sink: ClientSink,
     mut receiver: mpsc::Receiver<QueuedMessage>,
     failure: mpsc::Sender<WriterFailure>,
@@ -2020,8 +1830,7 @@ async fn writer_loop(
                     return Ok(());
                 };
                 #[cfg(test)]
-                if matches!(kind, WriterKind::Control)
-                    && let Some(gate) = _test_gate.as_ref()
+                if let Some(gate) = _test_gate.as_ref()
                     && gate
                         .block_once
                         .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -2039,12 +1848,12 @@ async fn writer_loop(
                     }
                 }
                 if item.deadline.is_some_and(DualDeadline::expired) {
-                    let _ = failure.send(WriterFailure(kind)).await;
+                    let _ = failure.send(WriterFailure).await;
                     return Err(ClientError::AuthorizationExpired);
                 }
                 if let Err(error) = send_writer_message(&mut sink, item.message.clone(), &cancellation).await {
                     if !matches!(&error, &ClientError::Cancelled) {
-                        let _ = failure.send(WriterFailure(kind)).await;
+                        let _ = failure.send(WriterFailure).await;
                     }
                     return Err(error);
                 }
@@ -2314,139 +2123,6 @@ enum BufferedInput {
     Fin,
 }
 
-#[derive(Debug)]
-struct StreamContext {
-    export: ExportConfig,
-    auth: AuthContext,
-    inbound_sequence: u64,
-    outbound_sequence: u64,
-    inbound_fin: bool,
-    outbound_fin: bool,
-    pending: VecDeque<BufferedInput>,
-    pending_bytes: usize,
-}
-
-struct SessionActor {
-    config: RuntimeConfig,
-    session: SessionInfo,
-    control_queue: OutboundQueue,
-    data_queue: OutboundQueue,
-    streams: BTreeMap<u64, StreamContext>,
-    queued_bytes: usize,
-    accepting: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_session(
-    config: RuntimeConfig,
-    session: SessionInfo,
-    _welcome: Welcome,
-    control_sink: ClientSink,
-    mut control_stream: ClientStream,
-    data_sink: ClientSink,
-    mut data_stream: ClientStream,
-    cancellation: CancellationToken,
-    readiness: watch::Sender<Readiness>,
-) -> Result<(), ClientError> {
-    let (control_queue, control_receiver) = OutboundQueue::new(
-        config.limits.max_queue_frames.min(16),
-        CONTROL_QUEUE_BYTES.min(config.limits.max_queue_bytes),
-        cancellation.clone(),
-    );
-    let (data_queue, data_receiver) = OutboundQueue::new(
-        config.limits.max_queue_frames,
-        DATA_QUEUE_BYTES.min(config.limits.max_queue_bytes),
-        cancellation.clone(),
-    );
-    let (writer_failure_tx, mut writer_failure_rx) = mpsc::channel(2);
-    let control_writer = tokio::spawn(writer_loop(
-        WriterKind::Control,
-        control_sink,
-        control_receiver,
-        writer_failure_tx.clone(),
-        cancellation.clone(),
-        None,
-    ));
-    let data_writer = tokio::spawn(writer_loop(
-        WriterKind::Data,
-        data_sink,
-        data_receiver,
-        writer_failure_tx,
-        cancellation.clone(),
-        None,
-    ));
-    let mut actor = SessionActor {
-        config,
-        session,
-        control_queue,
-        data_queue,
-        streams: BTreeMap::new(),
-        queued_bytes: 0,
-        accepting: true,
-    };
-    let result = loop {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => break Ok(()),
-            failure = writer_failure_rx.recv() => {
-                break writer_failure_result(
-                    cancellation.is_cancelled(),
-                    failure.map(|failure| failure.0),
-                );
-            }
-            control = control_stream.next() => {
-                match control {
-                    Some(Ok(message)) => {
-                        if let Err(error) = actor.handle_control_message(message).await {
-                            break session_failure_result(cancellation.is_cancelled(), error);
-                        }
-                    }
-                    Some(Err(error)) => break session_failure_result(
-                        cancellation.is_cancelled(),
-                        ClientError::Transport { scope: "control read", detail: sanitize_error(&error.to_string()) },
-                    ),
-                    None => break session_failure_result(
-                        cancellation.is_cancelled(),
-                        ClientError::Transport { scope: "control read", detail: "control socket closed".to_owned() },
-                    ),
-                }
-            }
-            data = data_stream.next() => {
-                match data {
-                    Some(Ok(message)) => {
-                        if let Err(error) = actor.handle_data_message(message).await {
-                            break session_failure_result(cancellation.is_cancelled(), error);
-                        }
-                    }
-                    Some(Err(error)) => break session_failure_result(
-                        cancellation.is_cancelled(),
-                        ClientError::Transport { scope: "data read", detail: sanitize_error(&error.to_string()) },
-                    ),
-                    None => break session_failure_result(
-                        cancellation.is_cancelled(),
-                        ClientError::Transport { scope: "data read", detail: "data socket closed".to_owned() },
-                    ),
-                }
-            }
-        }
-    };
-    readiness.send(Readiness::Stopping).ok();
-    cancellation.cancel();
-    let _ = control_writer.await;
-    let _ = data_writer.await;
-    let closed_reason = match &result {
-        Ok(()) => "stopped".to_owned(),
-        Err(ClientError::Cancelled) => "cancelled".to_owned(),
-        Err(error) => error.safe_message(),
-    };
-    readiness
-        .send(Readiness::Closed {
-            reason: closed_reason,
-        })
-        .ok();
-    result
-}
-
 fn session_failure_result(
     cancellation_requested: bool,
     error: ClientError,
@@ -2455,720 +2131,6 @@ fn session_failure_result(
         Ok(())
     } else {
         Err(error)
-    }
-}
-
-fn writer_failure_result(
-    cancellation_requested: bool,
-    kind: Option<WriterKind>,
-) -> Result<(), ClientError> {
-    if cancellation_requested {
-        return Ok(());
-    }
-    let scope = match kind {
-        Some(WriterKind::Control) => "control writer",
-        Some(WriterKind::Data) => "data writer",
-        None => "writer",
-    };
-    session_failure_result(
-        cancellation_requested,
-        ClientError::Transport {
-            scope,
-            detail: "writer stopped".to_owned(),
-        },
-    )
-}
-
-impl SessionActor {
-    async fn handle_control_message(&mut self, message: Message) -> Result<(), ClientError> {
-        match message {
-            Message::Text(text) => {
-                let control = decode_control(text.as_bytes())
-                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                self.handle_control(control).await
-            }
-            Message::Binary(_) => Err(ClientError::Protocol(
-                "binary message on control socket".to_owned(),
-            )),
-            // The WebSocket layer answers a Ping by itself, before it reads
-            // the next frame; a second Pong queued here reached the relay as
-            // well (task row E1-28).  The data socket below never sent one.
-            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(()),
-            Message::Close(_) => Err(ClientError::Transport {
-                scope: "control read",
-                detail: "control socket closed".to_owned(),
-            }),
-        }
-    }
-
-    async fn handle_control(&mut self, message: ControlMessage) -> Result<(), ClientError> {
-        match message {
-            ControlMessage::Open(open) => self.handle_open(open).await,
-            ControlMessage::AuthorizationConfirmed(confirmed) => {
-                self.handle_authorization_confirmed(confirmed).await
-            }
-            ControlMessage::AuthorizationInvalidated(invalidated) => {
-                self.handle_authorization_invalidated(invalidated).await
-            }
-            ControlMessage::Cancel(cancel) => self.handle_cancel(cancel).await,
-            ControlMessage::Ping(ping) => self.handle_ping(ping).await,
-            ControlMessage::GoAway(goaway) => {
-                if goaway.session_id == self.session.session_id
-                    && goaway.epoch == self.session.epoch
-                {
-                    self.accepting = false;
-                }
-                Ok(())
-            }
-            ControlMessage::Welcome(_)
-            | ControlMessage::DataReady(_)
-            | ControlMessage::Opened(_)
-            | ControlMessage::Rejected(_)
-            | ControlMessage::Hello(_)
-            | ControlMessage::Pong(_)
-            | ControlMessage::AuthorizationChallenge(_)
-            // M3-16: the M1 profile serves no MCP export, so there is no
-            // session to end; the message is advisory and ignored.
-            | ControlMessage::PrincipalSessionsEnd(_) => Ok(()),
-            ControlMessage::ResultStatus(_)
-            | ControlMessage::RotateRequest(_)
-            | ControlMessage::RotatePrepare(_)
-            | ControlMessage::RotateQuiesce(_)
-            | ControlMessage::RotateFrozen(_)
-            | ControlMessage::RotateDrained(_)
-            | ControlMessage::RotateCommit(_)
-            | ControlMessage::RotateCommitted(_)
-            | ControlMessage::RotateRetire(_)
-            | ControlMessage::RotateRetired(_)
-            | ControlMessage::RotateComplete(_)
-            | ControlMessage::RotateAbort(_)
-            | ControlMessage::RotateAborted(_)
-            | ControlMessage::RotateCandidateFailed(_)
-            | ControlMessage::RotateWarm(_)
-            | ControlMessage::StreamForget(_)
-            | ControlMessage::HttpStreamForget(_)
-            | ControlMessage::StreamReclaimed(_)
-            | ControlMessage::Resume(_)
-            | ControlMessage::RecoveryBegin(_)
-            | ControlMessage::RecoveryClosed(_)
-            | ControlMessage::OwnerFence(_)
-            | ControlMessage::OwnerFenced(_)
-            | ControlMessage::Resumed(_) => Err(ClientError::Protocol(
-                "M2 control message received while using the explicit M1 profile".to_owned(),
-            )),
-        }
-    }
-
-    async fn handle_open(&mut self, open: Open) -> Result<(), ClientError> {
-        if open.session_id != self.session.session_id || open.epoch != self.session.epoch {
-            return Err(ClientError::Protocol(
-                "OPEN context does not match the authenticated session".to_owned(),
-            ));
-        }
-        let export = self.config.exports.get(&open.service_id).cloned();
-        if !self.accepting {
-            return self
-                .send_rejected(&open, open_refusal::CONNECTOR_DRAINING)
-                .await;
-        }
-        if self.streams.len() >= self.config.limits.max_streams {
-            return self.send_rejected(&open, open_refusal::STREAM_LIMIT).await;
-        }
-        let Some(export) = export else {
-            return self
-                .send_rejected(&open, open_refusal::EXPORT_NOT_ALLOWLISTED)
-                .await;
-        };
-        if export.kind != ExportKind::Echo || open.operation != "echo" {
-            return self
-                .send_rejected(&open, open_refusal::ECHO_OPERATION_ONLY)
-                .await;
-        }
-        if self.streams.contains_key(&open.stream_id) {
-            return self.send_rejected(&open, open_refusal::STREAM_ACTIVE).await;
-        }
-        let opened = ControlMessage::Opened(Opened::new(
-            message_id(),
-            open.message_id.clone(),
-            self.session.session_id.clone(),
-            self.session.epoch,
-            open.stream_id,
-            open.operation_id.clone(),
-            open.initial_receive_window,
-            open.initial_send_window,
-        ));
-        self.send_control(opened, None).await?;
-
-        // The monotonic deadline starts before the challenge can wait behind a
-        // bounded control queue. The wall-clock anchor is captured alongside
-        // it so system suspend cannot make a stale grant usable.
-        let started = Instant::now();
-        let started_wall = SystemTime::now();
-        let challenge_id = message_id();
-        let nonce = message_id();
-        let permission_digest = open
-            .metadata
-            .get("permission_digest")
-            .cloned()
-            .unwrap_or_else(|| "m1-echo".to_owned());
-        let grant_revision = open
-            .metadata
-            .get("grant_revision")
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        let challenge = ControlMessage::AuthorizationChallenge(AuthorizationChallenge::new(
-            message_id(),
-            self.session.session_id.clone(),
-            self.session.epoch,
-            open.stream_id,
-            challenge_id.clone(),
-            nonce.clone(),
-            open.service_id.clone(),
-            permission_digest.clone(),
-            grant_revision,
-        ));
-        let deadline = DualDeadline::new(
-            started,
-            started_wall,
-            Duration::from_millis(self.config.limits.grant_timeout_ms),
-        )
-        .ok_or_else(|| ClientError::Protocol("authorization deadline overflow".to_owned()))?;
-        let operation_deadline = DualDeadline::new(
-            started,
-            started_wall,
-            Duration::from_millis(self.config.limits.operation_timeout_ms),
-        )
-        .ok_or_else(|| ClientError::Protocol("operation deadline overflow".to_owned()))?;
-        let stream_id = open.stream_id;
-        let context = StreamContext {
-            export,
-            auth: AuthContext {
-                challenge_id,
-                nonce,
-                permission_digest,
-                grant_revision,
-                deadline,
-                operation_deadline,
-                state: AuthLifecycle::unconfirmed(),
-            },
-            inbound_sequence: 0,
-            outbound_sequence: 0,
-            inbound_fin: false,
-            outbound_fin: false,
-            pending: VecDeque::new(),
-            pending_bytes: 0,
-        };
-        self.streams.insert(stream_id, context);
-        self.send_control(challenge, None).await
-    }
-
-    async fn send_rejected(&self, open: &Open, refusal: OpenRefusal) -> Result<(), ClientError> {
-        self.send_control(
-            ControlMessage::Rejected(Rejected::new(
-                message_id(),
-                open.message_id.clone(),
-                self.session.session_id.clone(),
-                self.session.epoch,
-                open.stream_id,
-                open.operation_id.clone(),
-                refusal.code(),
-                refusal.reason(),
-            )),
-            None,
-        )
-        .await
-    }
-
-    async fn handle_authorization_confirmed(
-        &mut self,
-        confirmed: AuthorizationConfirmed,
-    ) -> Result<(), ClientError> {
-        if confirmed.session_id != self.session.session_id || confirmed.epoch != self.session.epoch
-        {
-            return Err(ClientError::Protocol(
-                "authorization confirmation context mismatch".to_owned(),
-            ));
-        }
-        let stream_id = confirmed.stream_id;
-        let decision: (bool, VecDeque<BufferedInput>, usize) = {
-            let Some(context) = self.streams.get_mut(&stream_id) else {
-                return Ok(());
-            };
-            let now = Instant::now();
-            let wall_now = SystemTime::now();
-            if context.auth.confirmed() {
-                // A confirmation is one-shot. Ignore a replay rather than
-                // allowing the same nonce to move the deadline again.
-                return Ok(());
-            }
-            let valid = context.auth.challenge_id == confirmed.challenge_id
-                && context.auth.nonce == confirmed.nonce
-                && context.auth.permission_digest == confirmed.permission_digest
-                && context.auth.grant_revision == confirmed.grant_revision
-                && !context.auth.invalidated()
-                && (1..=5_000).contains(&confirmed.remaining_ms)
-                && !context.auth.deadline.expired_at(now, wall_now)
-                && !context.auth.operation_deadline.expired_at(now, wall_now);
-            if !valid {
-                (false, VecDeque::new(), 0)
-            } else {
-                // The relay's remaining lifetime is anchored to the
-                // device-created challenge. It can shorten this local
-                // deadline but never extend it.
-                let Some(anchored_deadline) = context.auth.deadline.shorten(Duration::from_millis(
-                    confirmed
-                        .remaining_ms
-                        .min(self.config.limits.grant_timeout_ms),
-                )) else {
-                    return self.expire_stream(stream_id).await;
-                };
-                context.auth.deadline = anchored_deadline;
-                if context.auth.deadline.expired_at(now, wall_now)
-                    || context.auth.operation_deadline.expired_at(now, wall_now)
-                {
-                    (false, VecDeque::new(), 0)
-                } else {
-                    // Not confirmed and not invalidated (both checked
-                    // above), so the confirmation is always accepted.
-                    let _ = context.auth.transition(AuthEvent::Confirm);
-                    context.auth.nonce.clear();
-                    let pending = std::mem::take(&mut context.pending);
-                    let pending_bytes = context.pending_bytes;
-                    context.pending_bytes = 0;
-                    (true, pending, pending_bytes)
-                }
-            }
-        };
-        if !decision.0 {
-            return self.expire_stream(stream_id).await;
-        }
-        let (_, pending, pending_bytes) = decision;
-        self.queued_bytes = self.queued_bytes.saturating_sub(pending_bytes);
-        for item in pending {
-            match item {
-                BufferedInput::Data(payload) => self.dispatch_payload(stream_id, payload).await?,
-                BufferedInput::Fin => self.dispatch_fin(stream_id).await?,
-            }
-        }
-        Ok(())
-    }
-
-    async fn handle_authorization_invalidated(
-        &mut self,
-        invalidated: AuthorizationInvalidated,
-    ) -> Result<(), ClientError> {
-        if invalidated.session_id != self.session.session_id
-            || invalidated.epoch != self.session.epoch
-        {
-            return Err(ClientError::Protocol(
-                "authorization invalidation context mismatch".to_owned(),
-            ));
-        }
-        if self
-            .streams
-            .get(&invalidated.stream_id)
-            .is_some_and(|context| context.auth.challenge_id == invalidated.challenge_id)
-        {
-            self.expire_stream(invalidated.stream_id).await?;
-        }
-        Ok(())
-    }
-
-    async fn handle_cancel(&mut self, cancel: Cancel) -> Result<(), ClientError> {
-        if cancel.session_id != self.session.session_id || cancel.epoch != self.session.epoch {
-            return Err(ClientError::Protocol("CANCEL context mismatch".to_owned()));
-        }
-        if let Some(context) = self.streams.remove(&cancel.stream_id) {
-            self.queued_bytes = self.queued_bytes.saturating_sub(context.pending_bytes);
-            self.send_control(
-                ControlMessage::Rejected(Rejected::new(
-                    message_id(),
-                    cancel.message_id,
-                    self.session.session_id.clone(),
-                    self.session.epoch,
-                    cancel.stream_id,
-                    cancel.operation_id,
-                    open_refusal::ECHO_CANCELLED.code(),
-                    open_refusal::ECHO_CANCELLED.reason(),
-                )),
-                None,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    async fn handle_ping(&self, ping: Ping) -> Result<(), ClientError> {
-        if ping.session_id != self.session.session_id || ping.epoch != self.session.epoch {
-            return Err(ClientError::Protocol("PING context mismatch".to_owned()));
-        }
-        self.send_control(
-            ControlMessage::Pong(Pong::new(
-                message_id(),
-                ping.message_id,
-                self.session.session_id.clone(),
-                self.session.epoch,
-                ping.nonce,
-            )),
-            None,
-        )
-        .await
-    }
-
-    async fn handle_data_message(&mut self, message: Message) -> Result<(), ClientError> {
-        match message {
-            Message::Binary(bytes) => {
-                let frame = Frame::decode(&bytes)
-                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                if frame.epoch != self.session.epoch {
-                    return Err(ClientError::Protocol(
-                        "data frame epoch does not match session".to_owned(),
-                    ));
-                }
-                self.handle_frame(frame).await
-            }
-            Message::Text(_) => Err(ClientError::Protocol(
-                "text message on data socket".to_owned(),
-            )),
-            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Ok(()),
-            Message::Close(_) => Err(ClientError::Transport {
-                scope: "data read",
-                detail: "data socket closed".to_owned(),
-            }),
-        }
-    }
-
-    async fn handle_frame(&mut self, frame: Frame) -> Result<(), ClientError> {
-        let stream_id = frame.stream_id;
-        if frame.generation != self.session.generation {
-            return Err(ClientError::Protocol(
-                "data frame generation does not match active socket".to_owned(),
-            ));
-        }
-        if matches!(
-            frame.kind,
-            FrameKind::Data | FrameKind::Fin | FrameKind::Reset
-        ) && self
-            .streams
-            .get(&stream_id)
-            .is_some_and(|context| frame.ack > context.outbound_sequence)
-        {
-            return Err(ClientError::Protocol(
-                "piggybacked data ACK exceeds emitted sequence".to_owned(),
-            ));
-        }
-        if self
-            .streams
-            .get(&stream_id)
-            .is_some_and(|context| context.auth.operation_deadline.expired())
-        {
-            return self.expire_stream(stream_id).await;
-        }
-        match frame.kind {
-            FrameKind::Data => {
-                let payload_len = frame.payload.len();
-                let queued_bytes = self.queued_bytes;
-                let decision = {
-                    let Some(context) = self.streams.get_mut(&stream_id) else {
-                        return self.send_reset(stream_id, DATA_CLOSE_PROTOCOL).await;
-                    };
-                    if context.inbound_fin || frame.sequence <= context.inbound_sequence {
-                        return Err(ClientError::Protocol(
-                            "duplicate or post-FIN DATA frame".to_owned(),
-                        ));
-                    } else if context.inbound_sequence.checked_add(1) != Some(frame.sequence) {
-                        Err(())
-                    } else {
-                        context.inbound_sequence = frame.sequence;
-                        let confirmed = context.auth.confirmed();
-                        let exceeds = !confirmed
-                            && (context.pending_bytes.saturating_add(payload_len)
-                                > self.config.limits.max_queue_bytes
-                                || queued_bytes.saturating_add(payload_len)
-                                    > self.config.limits.max_queue_bytes);
-                        if !confirmed && !exceeds {
-                            context.pending_bytes += payload_len;
-                            context
-                                .pending
-                                .push_back(BufferedInput::Data(frame.payload.clone()));
-                        }
-                        Ok((frame.sequence, confirmed, exceeds))
-                    }
-                };
-                let Ok((acknowledged, confirmed, exceeds)) = decision else {
-                    return self.send_reset(stream_id, DATA_CLOSE_PROTOCOL).await;
-                };
-                self.send_ack(stream_id, acknowledged).await?;
-                if exceeds {
-                    return self.expire_stream(stream_id).await;
-                }
-                if confirmed {
-                    self.dispatch_payload(stream_id, frame.payload).await
-                } else {
-                    self.queued_bytes = self.queued_bytes.saturating_add(payload_len);
-                    Ok(())
-                }
-            }
-            FrameKind::Fin => {
-                let decision = {
-                    let Some(context) = self.streams.get_mut(&stream_id) else {
-                        return self.send_reset(stream_id, DATA_CLOSE_PROTOCOL).await;
-                    };
-                    if context.inbound_fin || frame.sequence <= context.inbound_sequence {
-                        return Err(ClientError::Protocol(
-                            "duplicate or repeated FIN frame".to_owned(),
-                        ));
-                    } else if context.inbound_sequence.checked_add(1) != Some(frame.sequence) {
-                        Err(())
-                    } else {
-                        context.inbound_sequence = frame.sequence;
-                        context.inbound_fin = true;
-                        let confirmed = context.auth.confirmed();
-                        if !confirmed {
-                            context.pending.push_back(BufferedInput::Fin);
-                        }
-                        Ok((frame.sequence, confirmed))
-                    }
-                };
-                let Ok((acknowledged, confirmed)) = decision else {
-                    return self.send_reset(stream_id, DATA_CLOSE_PROTOCOL).await;
-                };
-                self.send_ack(stream_id, acknowledged).await?;
-                if confirmed {
-                    self.dispatch_fin(stream_id).await
-                } else {
-                    Ok(())
-                }
-            }
-            FrameKind::Ack => {
-                let terminal = {
-                    let Some(context) = self.streams.get(&stream_id) else {
-                        // A terminal ACK may arrive again after the stream was
-                        // retired.  Ignore unknown ACKs in M1 rather than
-                        // creating a RESET ping-pong loop.
-                        return Ok(());
-                    };
-                    if frame.ack > context.outbound_sequence {
-                        return Err(ClientError::Protocol(
-                            "data ACK exceeds emitted sequence".to_owned(),
-                        ));
-                    }
-                    context.inbound_fin
-                        && context.outbound_fin
-                        && frame.ack == context.outbound_sequence
-                };
-                if terminal && let Some(context) = self.streams.remove(&stream_id) {
-                    self.queued_bytes = self.queued_bytes.saturating_sub(context.pending_bytes);
-                }
-                Ok(())
-            }
-            FrameKind::WindowUpdate => Ok(()),
-            FrameKind::Reset => {
-                let valid_terminal = {
-                    let Some(context) = self.streams.get_mut(&stream_id) else {
-                        return self.send_reset(stream_id, DATA_CLOSE_PROTOCOL).await;
-                    };
-                    if !terminal_sequence_valid(
-                        context.inbound_sequence,
-                        frame.sequence,
-                        context.inbound_fin,
-                    ) {
-                        false
-                    } else {
-                        context.inbound_sequence = frame.sequence;
-                        true
-                    }
-                };
-                if !valid_terminal {
-                    return Err(ClientError::Protocol(
-                        "RESET sequence is stale, gapped, or follows FIN".to_owned(),
-                    ));
-                }
-                if let Some(context) = self.streams.remove(&stream_id) {
-                    self.queued_bytes = self.queued_bytes.saturating_sub(context.pending_bytes);
-                }
-                Ok(())
-            }
-        }
-    }
-
-    async fn dispatch_payload(
-        &mut self,
-        stream_id: u64,
-        payload: Vec<u8>,
-    ) -> Result<(), ClientError> {
-        let (deadline, canary, ack, current_sequence) = {
-            let Some(context) = self.streams.get(&stream_id) else {
-                return Ok(());
-            };
-            if !context.auth.confirmed() || context.auth.invalidated() {
-                return Ok(());
-            }
-            if context.outbound_fin {
-                return Err(ClientError::Protocol(
-                    "DATA received after local FIN".to_owned(),
-                ));
-            }
-            (
-                context.auth.deadline.min(context.auth.operation_deadline),
-                context.export.device_canary.clone(),
-                context.inbound_sequence,
-                context.outbound_sequence,
-            )
-        };
-        if deadline.expired() {
-            return self.expire_stream(stream_id).await;
-        }
-        let canary_len = canary.as_ref().map_or(0, String::len);
-        let output_len = checked_echo_output_len(canary_len, payload.len())
-            .ok_or_else(|| ClientError::Protocol("echo output length overflow".to_owned()))?;
-        let mut output = Vec::with_capacity(output_len);
-        if let Some(canary) = canary {
-            output.extend_from_slice(canary.as_bytes());
-        }
-        output.extend_from_slice(&payload);
-        let chunk_count = output.len().div_ceil(MAX_PAYLOAD_LEN);
-        let (next_sequence, _last_sequence) =
-            reserve_outbound_sequences(current_sequence, chunk_count)
-                .ok_or_else(|| ClientError::Protocol("outbound sequence exhausted".to_owned()))?;
-
-        for (offset, chunk) in output.chunks(MAX_PAYLOAD_LEN).enumerate() {
-            if deadline.expired() {
-                return self.expire_stream(stream_id).await;
-            }
-            let offset = u64::try_from(offset).map_err(|_| {
-                ClientError::Protocol("echo output frame index overflow".to_owned())
-            })?;
-            let sequence = next_sequence + offset;
-            let frame = Frame::data(
-                self.session.epoch,
-                self.session.generation,
-                stream_id,
-                sequence,
-                ack,
-                chunk.to_vec(),
-            );
-            let encoded = frame
-                .encode()
-                .map_err(|error| ClientError::Protocol(error.to_string()))?;
-            self.data_queue
-                .send(Message::Binary(encoded.into()), Some(deadline))
-                .await?;
-            if let Some(context) = self.streams.get_mut(&stream_id) {
-                context.outbound_sequence = sequence;
-            }
-            if deadline.expired() {
-                // The frame is already admitted to the writer queue. Do not
-                // enqueue a RESET with a reused sequence; fail the session so
-                // the uncertain queued side effect cannot be replayed.
-                return Err(ClientError::AuthorizationExpired);
-            }
-        }
-        Ok(())
-    }
-
-    async fn dispatch_fin(&mut self, stream_id: u64) -> Result<(), ClientError> {
-        let (deadline, ack, next_sequence) = {
-            let Some(context) = self.streams.get(&stream_id) else {
-                return Ok(());
-            };
-            if !context.auth.confirmed() || context.auth.invalidated() || context.outbound_fin {
-                return Ok(());
-            }
-            (
-                context.auth.deadline.min(context.auth.operation_deadline),
-                context.inbound_sequence,
-                reserve_outbound_sequences(context.outbound_sequence, 1)
-                    .map(|(first, _)| first)
-                    .ok_or_else(|| {
-                        ClientError::Protocol("outbound sequence exhausted".to_owned())
-                    })?,
-            )
-        };
-        if deadline.expired() {
-            return self.expire_stream(stream_id).await;
-        }
-        let frame = Frame::fin(
-            self.session.epoch,
-            self.session.generation,
-            stream_id,
-            next_sequence,
-            ack,
-        );
-        let encoded = frame
-            .encode()
-            .map_err(|error| ClientError::Protocol(error.to_string()))?;
-        self.data_queue
-            .send(Message::Binary(encoded.into()), Some(deadline))
-            .await?;
-        if let Some(context) = self.streams.get_mut(&stream_id) {
-            context.outbound_sequence = next_sequence;
-            context.outbound_fin = true;
-        }
-        if deadline.expired() {
-            return Err(ClientError::AuthorizationExpired);
-        }
-        Ok(())
-    }
-
-    async fn send_ack(&self, stream_id: u64, acknowledged: u64) -> Result<(), ClientError> {
-        let frame = Frame::ack(
-            self.session.epoch,
-            self.session.generation,
-            stream_id,
-            acknowledged,
-        );
-        let encoded = frame
-            .encode()
-            .map_err(|error| ClientError::Protocol(error.to_string()))?;
-        self.data_queue
-            .send(Message::Binary(encoded.into()), None)
-            .await
-    }
-
-    async fn send_reset(&mut self, stream_id: u64, reason: u16) -> Result<(), ClientError> {
-        let sequence = self.streams.get(&stream_id).map_or(1, |context| {
-            context.outbound_sequence.checked_add(1).unwrap_or(1)
-        });
-        let frame = Frame::reset(
-            self.session.epoch,
-            self.session.generation,
-            stream_id.max(1),
-            sequence,
-            self.streams
-                .get(&stream_id)
-                .map_or(0, |context| context.inbound_sequence),
-            reason,
-        );
-        let encoded = frame
-            .encode()
-            .map_err(|error| ClientError::Protocol(error.to_string()))?;
-        self.data_queue
-            .send(Message::Binary(encoded.into()), None)
-            .await?;
-        if let Some(context) = self.streams.remove(&stream_id) {
-            self.queued_bytes = self.queued_bytes.saturating_sub(context.pending_bytes);
-        }
-        Ok(())
-    }
-
-    async fn expire_stream(&mut self, stream_id: u64) -> Result<(), ClientError> {
-        self.send_reset(stream_id, DATA_CLOSE_AUTH_EXPIRED).await
-    }
-
-    async fn send_control(
-        &self,
-        message: ControlMessage,
-        deadline: Option<DualDeadline>,
-    ) -> Result<(), ClientError> {
-        let bytes =
-            encode_control(&message).map_err(|error| ClientError::Protocol(error.to_string()))?;
-        let text = String::from_utf8(bytes).map_err(|_| {
-            ClientError::Protocol("control codec produced non-UTF-8 JSON".to_owned())
-        })?;
-        self.control_queue
-            .send(Message::Text(text.into()), deadline)
-            .await
     }
 }
 
@@ -3184,23 +2146,6 @@ fn message_size(message: &Message) -> usize {
 
 fn message_id() -> String {
     Uuid::new_v4().to_string()
-}
-
-fn terminal_sequence_valid(current: u64, incoming: u64, fin_seen: bool) -> bool {
-    !fin_seen && current.checked_add(1) == Some(incoming)
-}
-
-fn reserve_outbound_sequences(current: u64, frame_count: usize) -> Option<(u64, u64)> {
-    if frame_count == 0 {
-        return Some((current, current));
-    }
-    let first = current.checked_add(1)?;
-    let last_offset = u64::try_from(frame_count - 1).ok()?;
-    Some((first, first.checked_add(last_offset)?))
-}
-
-fn checked_echo_output_len(canary_len: usize, payload_len: usize) -> Option<usize> {
-    canary_len.checked_add(payload_len)
 }
 
 /// `Transport` scope of a handshake the relay refused with a
@@ -4482,8 +3427,7 @@ mod tests {
 
     #[tokio::test]
     async fn try_send_with_deadline_is_bounded_and_preserves_deadline() {
-        let cancellation = CancellationToken::new();
-        let (queue, mut receiver) = OutboundQueue::new(1, 64, cancellation);
+        let (queue, mut receiver) = OutboundQueue::new(1, 64);
         let deadline = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(1))
             .expect("valid deadline");
 
@@ -4761,21 +3705,6 @@ mod tests {
     }
 
     #[test]
-    fn reset_requires_the_next_receive_sequence_and_single_terminal_event() {
-        assert!(terminal_sequence_valid(4, 5, false));
-        assert!(!terminal_sequence_valid(4, 4, false));
-        assert!(!terminal_sequence_valid(4, 6, false));
-        assert!(!terminal_sequence_valid(4, 5, true));
-    }
-
-    #[test]
-    fn outbound_sequence_reservation_happens_before_queue_deadline_race() {
-        assert_eq!(reserve_outbound_sequences(4, 2), Some((5, 6)));
-        assert_eq!(reserve_outbound_sequences(u64::MAX, 1), None);
-        assert_eq!(reserve_outbound_sequences(9, 0), Some((9, 9)));
-    }
-
-    #[test]
     fn owner_busy_is_typed_actionable_and_non_retryable() {
         let error = ClientError::OwnerBusy;
         assert_eq!(error.code(), "OWNER_BUSY");
@@ -4862,45 +3791,6 @@ mod tests {
         };
         assert!(classify_initial_control_close(&wrong_reason).is_none());
     }
-
-    #[test]
-    fn echo_canary_output_splits_a_64kib_input_into_bounded_frames() {
-        let input_len = 65_536;
-        let canary_len = 256;
-        let output_len = checked_echo_output_len(canary_len, input_len).expect("bounded length");
-        assert_eq!(output_len, input_len + canary_len);
-        assert!(output_len > MAX_PAYLOAD_LEN);
-        assert_eq!(output_len.div_ceil(MAX_PAYLOAD_LEN), 2);
-        assert!(checked_echo_output_len(usize::MAX, 1).is_none());
-    }
-
-    #[tokio::test]
-    async fn cancellation_wins_when_writer_failure_is_already_ready() {
-        let cancellation = CancellationToken::new();
-        let (failure_tx, mut failure_rx) = mpsc::channel(1);
-        cancellation.cancel();
-        failure_tx
-            .send(WriterFailure(WriterKind::Data))
-            .await
-            .expect("failure receiver remains available");
-
-        let result = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Ok(()),
-            failure = failure_rx.recv() => writer_failure_result(
-                cancellation.is_cancelled(),
-                failure.map(|failure| failure.0),
-            ),
-        };
-
-        assert!(result.is_ok());
-        assert_eq!(
-            writer_failure_result(false, Some(WriterKind::Data))
-                .unwrap_err()
-                .code(),
-            "TRANSPORT_ERROR"
-        );
-    }
 }
 
 /// Task row M7-C160: the connector sends only refusals from
@@ -4955,7 +3845,7 @@ mod open_refusal_source_tests {
 
     #[test]
     fn every_connector_rejected_comes_from_the_refusal_table() {
-        assert_rejected_built_only_from_the_table("lib.rs", include_str!("lib.rs"), 2);
+        assert_rejected_built_only_from_the_table("lib.rs", include_str!("lib.rs"), 0);
         assert_rejected_built_only_from_the_table(
             "m2_runtime.rs",
             include_str!("m2_runtime.rs"),

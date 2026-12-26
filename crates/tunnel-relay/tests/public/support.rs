@@ -49,7 +49,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{CatalogFixture, RedisCatalog};
-use tunnel_exit_node::connector::{self, ConnectorOptions, Event, Observer, Rejection};
+use tunnel_exit_node::connector::{self, ConnectorOptions, Event, Observer, Rejection, Sealing};
 use tunnel_public::{Operator, Service, Store, StoreTls};
 use tunnel_relay::{RunningRelay, ServeConfig, public};
 use uuid::Uuid;
@@ -179,6 +179,15 @@ impl Deployment {
     /// The same, for a cluster.
     pub async fn connecting_directly(settings: &str) -> Self {
         Self::build(settings, "[public.connect]\n", false).await
+    }
+
+    /// With a machine manager, and no tenant.
+    pub async fn with_machines(secret: &std::path::Path, manager: Option<SocketAddr>) -> Self {
+        let mut table = format!("[public.machines]\nsecret_file = \"{}\"", secret.display());
+        if let Some(manager) = manager {
+            table += &format!("\nmanager = \"{manager}\"");
+        }
+        Self::build("", &table, false).await
     }
 
     async fn build(settings: &str, tables: &str, edge: bool) -> Self {
@@ -509,6 +518,22 @@ web_origins = ["https://app.example.test"]
 
     /// Start it on the machine of that name.
     pub fn connect_machine(&self, token: &str, machine: &str) -> Connector {
+        // Nothing else may change when a machine also takes connections that
+        // the relay cannot read, so every test can run with that on.
+        let sealing = std::env::var_os("T3_CONNECT_TEST_SEALED").map(|_| Sealing {
+            origin: tunnel_connector::LoopbackOrigin::new("127.0.0.1", 9).expect("an origin"),
+            only: false,
+        });
+        self.connect_sealed(token, machine, sealing)
+    }
+
+    /// Start it with connections that the relay cannot read, or without.
+    pub fn connect_sealed(
+        &self,
+        token: &str,
+        machine: &str,
+        sealing: Option<Sealing>,
+    ) -> Connector {
         let stop = CancellationToken::new();
         let (sender, events) = mpsc::unbounded_channel();
         let connected = watch::Sender::new(false);
@@ -518,6 +543,7 @@ web_origins = ["https://app.example.test"]
             extra_ca_file: Some(self.directory.join("ca.pem")),
             proxy: Some(self.proxy.clone()),
             allow_file: Some(self.directory.join(format!("{machine}.toml"))),
+            sealing,
         };
         let observer = Arc::new(Events {
             sender,

@@ -6,12 +6,15 @@
 use std::sync::Arc;
 
 use http::{Request, Response};
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 use tunnel_connector::LoopbackOrigin;
 use tunnel_http_bridge::{ChannelBody, PASSED_ERROR};
 use tunnel_http_forward::proxy::Options;
 
-use super::Shared;
+use super::{
+    Shared,
+    sealed::{self, Sealed},
+};
 use crate::{
     http_forward::{HttpBody, HttpExport, HttpHandler, HttpHandlerError, HttpHandlerFuture},
     http_proxy::HttpProxyConfig,
@@ -40,6 +43,7 @@ pub(super) fn export(
         hostname: hostname.to_owned(),
         options: options.clone(),
         current: watch::Sender::new((origin, first.handler)),
+        sealed: OnceCell::new(),
     });
     Ok(HttpExport {
         profile: first.profile,
@@ -57,6 +61,8 @@ struct Service {
     options: Options,
     /// With an origin go its idle connections.
     current: watch::Sender<(LoopbackOrigin, Arc<dyn HttpHandler>)>,
+    /// Leads to where this machine takes sealed connections.
+    sealed: OnceCell<Arc<dyn HttpHandler>>,
 }
 
 impl Service {
@@ -72,10 +78,31 @@ impl Service {
         Ok(handler)
     }
 
+    /// Pass a connection on that nobody on the way can read.
+    async fn seal(
+        &self,
+        sealed: &Sealed,
+        request: Request<ChannelBody>,
+    ) -> Result<Response<HttpBody>, HttpHandlerError> {
+        let open = || async {
+            let door = sealed.door().await.map_err(|_| HttpHandlerError)?;
+            let export = config(door, &self.hostname, &self.options).export();
+            export.map(|it| it.handler).map_err(|_| HttpHandlerError)
+        };
+        self.sealed.get_or_try_init(open).await?.call(request).await
+    }
+
     async fn serve(
         &self,
         request: Request<ChannelBody>,
     ) -> Result<Response<HttpBody>, HttpHandlerError> {
+        match &self.shared.sealed {
+            Some(sealed) if sealed::is_sealed(&request) => {
+                return self.seal(sealed, request).await;
+            }
+            Some(sealed) if sealed.only() => return Ok(sealed::refusal(request.into_body())),
+            _ => {}
+        }
         let origin = self.shared.origin.borrow().ok_or(HttpHandlerError)?;
         let handler = self.handler(origin).map_err(|_| HttpHandlerError)?;
         let answer = handler.call(request).await;

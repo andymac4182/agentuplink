@@ -40,7 +40,7 @@ pub mod status;
 pub mod stream;
 pub mod websocket;
 
-pub use addressed::{Addressed, PASSED_ERROR};
+pub use addressed::{Addressed, PASSED_ERROR, Relays};
 pub use body::{BodyError, BodySender, ChannelBody};
 pub use body_zstd::{
     BodyZstdAnswer, BodyZstdRefusal, BodyZstdTotals, PlainBodies, body_zstd_totals,

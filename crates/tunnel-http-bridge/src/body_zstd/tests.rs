@@ -394,12 +394,88 @@ fn only_some_bodies_are_tried() {
     assert!(tried(header::CONTENT_ENCODING, "Identity"));
     assert!(!tried(header::CONTENT_ENCODING, "gzip"));
     assert!(!tried(header::SET_COOKIE, "a=1"));
-    assert!(!tried(header::CACHE_CONTROL, "private, no-store"));
     let none = HeaderMap::new();
     assert!(Encoder::for_body(false, false, &none, None).is_none());
     assert!(Encoder::for_body(true, false, &none, Some(511)).is_none());
     assert!(Encoder::for_body(true, false, &none, Some(512)).is_some());
     assert!(Encoder::for_body(true, true, &none, None).is_none());
+    assert!(Encoder::for_body(true, true, &none, Some(1 << 30)).is_none());
+}
+
+/// The original bytes that went plain before the first compressed record, or
+/// `None` if there was none, and the original bytes in all.
+fn plain_start(writes: &[Bytes]) -> (Option<usize>, usize) {
+    let (mut first, mut raw) = (None, 0);
+    for mut write in writes.iter().map(|write| &write[..]) {
+        while let Some((header, rest)) = write.split_first_chunk() {
+            let header = RecordHeader::decode(*header).unwrap();
+            let payload = header.payload_len() as usize;
+            if header.kind() == RecordKind::BodyZstd {
+                first = first.or(Some(raw));
+                raw += usize::from(header.raw_len());
+            } else {
+                raw += payload;
+            }
+            write = &rest[payload..];
+        }
+    }
+    (first, raw)
+}
+
+/// A `no-store` body that does not say its length is counted first. However
+/// it is cut, compression starts after exactly 64 KiB, unless the piece that
+/// is left of that chunk is too short to try.
+#[tokio::test]
+async fn a_no_store_body_of_unknown_length_starts_plain() {
+    const START: usize = 65_536;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    for size in [
+        600, 1000, 4096, 16_000, 16_384, 65_528, 65_536, 131_072, 200_000,
+    ] {
+        for total in [
+            30_000,
+            65_535,
+            65_536,
+            66_047,
+            66_048,
+            80_000,
+            80_511,
+            80_512,
+            131_072,
+            200_000_usize,
+        ] {
+            let mut body = json(0, total);
+            body.truncate(total);
+            let chunks: Vec<_> = body.chunks(size).map(<[u8]>::to_vec).collect();
+            let encoder = Encoder::for_body(true, false, &headers, None);
+            let writes = writes(&chunks, encoder).await;
+            let (first, raw) = plain_start(&writes);
+            assert_eq!(raw, total);
+            // Each frame is cut to records again. Where does the first piece
+            // that is long enough begin?
+            let mut at = 0;
+            let mut expected = None;
+            for piece in chunks
+                .iter()
+                .flat_map(|chunk| chunk.chunks(MAX_BODY_PAYLOAD_LEN))
+            {
+                let begin = at.max(START);
+                at += piece.len();
+                if at >= begin + MIN_ZSTD_RAW_LEN {
+                    expected = expected.or(Some(begin));
+                }
+            }
+            assert_eq!(first, expected, "{total} bytes in frames of {size}");
+            let plain: usize = chunks
+                .iter()
+                .flat_map(|chunk| chunk.chunks(MAX_BODY_PAYLOAD_LEN))
+                .map(|piece| piece.len() + RECORD_HEADER_LEN)
+                .sum();
+            let sent: usize = writes.iter().map(Bytes::len).sum();
+            assert!(sent <= plain, "{sent} of {plain}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -416,12 +492,12 @@ async fn a_stop_is_seen_between_the_pieces_of_a_chunk() {
 /// Task row MPATH-05: a body starts plain while the far end has yet to agree,
 /// and waits before it sends more than a little that could be compressed.
 #[tokio::test]
-async fn a_body_waits_for_the_answer_after_its_first_16_kib() {
+async fn a_body_waits_for_the_answer_after_the_calls_first_16_kib() {
     let (exchange, _rx) = exchange(1024 * 1024);
     let chunk = json(0, 10_000);
     for agreed in [true, false] {
         let answer = BodyZstdAnswer::default();
-        let mut encoder = encoder(None).unwrap().after(Some(answer.clone()));
+        let mut encoder = encoder(None).unwrap().after(Some(answer.clone()), 300);
         assert_eq!(encoder.encode(&exchange, &chunk).await, Ok(None));
         let sent = {
             let mut second = std::pin::pin!(encoder.encode(&exchange, &chunk));
@@ -444,8 +520,9 @@ async fn a_body_waits_for_the_answer_after_its_first_16_kib() {
     // An owner that refuses the call never answers. The call's end is seen.
     let mut encoder = encoder(None)
         .unwrap()
-        .after(Some(BodyZstdAnswer::default()));
-    let large = json(0, 20_000);
+        .after(Some(BodyZstdAnswer::default()), 300);
+    // A chunk of 16 KiB does not fit beside the head and its own frame.
+    let large = json(0, 16_384);
     let (result, ()) = tokio::join!(biased; encoder.encode(&exchange, &large), async {
         exchange.abort(HttpErrorCode::Cancelled);
     });

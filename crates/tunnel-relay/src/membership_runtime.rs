@@ -1269,11 +1269,6 @@ impl PeerAdmission {
         }
     }
 
-    #[must_use]
-    pub fn cancellation_token(&self) -> CancellationToken {
-        self.invalidation.token.clone()
-    }
-
     /// Return the token, its live invalidation cause, and the admission's
     /// monotonic trust deadline as one bounded value.
     #[must_use]

@@ -110,6 +110,8 @@ struct TwoRelays {
     key: SessionKey,
     control_rx: mpsc::Receiver<ControlOutbound>,
     _data_rx: mpsc::Receiver<DataOutbound>,
+    /// The ingress relay's router, as its listener at `address` serves it.
+    router: axum::Router,
     address: SocketAddr,
     token: String,
     oidc: Arc<OidcVerifier>,
@@ -264,6 +266,8 @@ impl TwoRelays {
         options.deployment_incarnation = DEPLOYMENT_INCARNATION.to_owned();
         if silent {
             options.limits.operation_timeout = SILENT_OWNER_TIMEOUT;
+            // So that a call finds out whether the one before it has ended.
+            options.limits.max_pending_operations = 1;
         }
         let limits = options.limits.clone();
         let ingress = RelayHandle::spawn(options, fixture.catalog.clone());
@@ -280,8 +284,9 @@ impl TwoRelays {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
+        let served = router.clone();
         tokio::spawn(async move {
-            axum::serve(listener, router.into_make_service())
+            axum::serve(listener, served.into_make_service())
                 .await
                 .expect("ingress consumer router");
         });
@@ -309,6 +314,7 @@ impl TwoRelays {
             key,
             control_rx,
             _data_rx: data_rx,
+            router,
             address,
             token,
             oidc,
@@ -840,6 +846,77 @@ async fn mpath02_a_broken_request_is_answered_before_a_silent_owner() {
     assert!(record.error_code.is_some(), "{record:?}");
     assert_eq!(asked.load(Ordering::Acquire), 1, "sent once");
     relays.shutdown().await;
+}
+
+impl TwoRelays {
+    /// Begin a call whose body has `size` bytes, and wait until the owner has
+    /// its envelope. Dropping the future is what a server does with the call
+    /// of a caller that left.
+    async fn ask_a_silent_owner(
+        &self,
+        asked: &AtomicUsize,
+        size: usize,
+    ) -> impl Future<Output = StatusCode> + use<> {
+        use tower::ServiceExt as _;
+        let before = asked.load(Ordering::Acquire);
+        let path = format!(
+            "/v1/devices/{}/services/{}/http/mcp",
+            device_id(),
+            http_service_id()
+        );
+        let mut body = br#"{"jsonrpc":"2.0","id":1,"method":"ping","p":""#.to_vec();
+        body.resize(size - 2, b'x');
+        body.extend(br#""}"#);
+        let request = Request::post(path)
+            .header("host", "127.0.0.1")
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("content-length", size)
+            .body(axum::body::Body::from(body))
+            .expect("request");
+        let mut call = Box::pin(self.router.clone().oneshot(request));
+        tokio::select! {
+            early = &mut call => panic!("{size}: answered early: {early:?}"),
+            () = async {
+                while asked.load(Ordering::Acquire) == before {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // The whole body, and what ends it, wait behind the answer.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } => {}
+        }
+        async move { call.await.expect("infallible").status() }
+    }
+}
+
+/// Task row MPATH-05: a caller that leaves takes its call along, also when
+/// more of it waits for the owner's answer than may leave before that. Its
+/// place, and what it held of the connection between the relays, are free long
+/// before the owner's time to answer is over.
+#[tokio::test]
+async fn mpath05_a_caller_that_leaves_before_the_answer_ends_its_call() {
+    for size in [100, 16_000, 16_384, 40_000, 400_000] {
+        let (relays, asked) = TwoRelays::with_a_silent_owner("mpath05-leaves").await;
+        let live = || {
+            let diagnostics = relays.ingress.http_forward_diagnostics();
+            diagnostics.snapshot().live_peer_hops.len()
+        };
+        let caller = relays.ask_a_silent_owner(&asked, size).await;
+        assert_eq!(live(), 1, "{size}");
+        drop(caller);
+        timeout(SILENT_OWNER_TIMEOUT / 3, async {
+            while live() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{size}: the call outlives its caller"));
+        // This relay has one place for a call.
+        drop(relays.ask_a_silent_owner(&asked, 100).await);
+        relays.shutdown().await;
+    }
 }
 
 /// Task row MPATH-02: a stopping relay resets a request that it never looked

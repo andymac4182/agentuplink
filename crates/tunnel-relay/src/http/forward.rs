@@ -1386,7 +1386,7 @@ impl PeerHop {
     }
 
     /// Let the writer flush its terminal record, then stop both tasks.
-    async fn finish(self, grace: Duration) {
+    pub(crate) async fn finish(self, grace: Duration) {
         let Self {
             shared,
             writer_task,
@@ -1657,6 +1657,11 @@ impl HopReaderState {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn unshared_aggregate() -> Arc<HopAggregate> {
+    HopAggregate::new(HOP_AGGREGATE_BYTES)
 }
 
 /// Start one credited peer hop over an established request stream.
@@ -3314,6 +3319,7 @@ async fn http_forward_route_inner(
                     return response;
                 }
             };
+        let tried = known_route.is_some();
         let route = match known_route.take() {
             Some(route) => route,
             None => match owner_route(&state, prepared.scope, owner_read.take()).await {
@@ -3326,6 +3332,34 @@ async fn http_forward_route_inner(
                 }
             },
         };
+        // The owner can have changed since the sender chose this way for it.
+        if let Some((_, route @ OwnerRoute::Remote { .. })) = &route
+            && let Some(relays) = addressed.as_ref().and_then(|it| it.relays.as_ref())
+        {
+            let takes = relays.take_it(route.node_id(), route.boot_id());
+            // The answer can take longer than a call that waits has left, and
+            // no further try begins after that.
+            let takes = match wait.as_ref().map(ExitWait::deadline) {
+                Some(deadline) => tokio::time::timeout_at(deadline, takes)
+                    .await
+                    .ok()
+                    .filter(|_| !tried || tokio::time::Instant::now() < deadline),
+                None => Some(takes.await),
+            };
+            if takes != Some(true) {
+                let response = gateway_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PEER_UNAVAILABLE",
+                    "not_dispatched",
+                );
+                match (&mut wait, takes) {
+                    (Some(wait), None) => wait.end(WaitOutcome::ExitNotReady),
+                    (Some(wait), Some(_)) => wait.refused(response.status()),
+                    (None, _) => {}
+                }
+                return response;
+            }
+        }
         admission_us += proxy_stage_us(&mut stage_start);
         let refusal = match open_exchange(
             &state,
@@ -3414,6 +3448,7 @@ async fn http_forward_route_inner(
                     let (tell, answer) = tokio::sync::oneshot::channel();
                     let pending = OwnerAnswer::Unanswered(Box::new(PendingAnswer {
                         answer_by,
+                        given_up: to_device_rx.reset_signal(),
                         handle: state.handle.clone(),
                         fault,
                         asked_body_zstd,
@@ -3949,6 +3984,8 @@ struct EarlyRefusal {
 /// What the wait for an owner's answer needs.
 struct PendingAnswer {
     answer_by: tokio::time::Instant,
+    /// The call's own RESET, whether or not its FIN went first.
+    given_up: ResetSignal,
     handle: RelayHandle,
     fault: PeerFaultObserver,
     asked_body_zstd: bool,
@@ -3964,13 +4001,16 @@ struct PendingAnswer {
 /// |--------------|--------------------------------|------------|
 /// | `Unanswered` | the owner admits               | `Admitted` |
 /// | `Unanswered` | refusal, failure or deadline   | `Refused`  |
+/// | `Unanswered` | the call ends here first       | `GivenUp`  |
 ///
-/// Leaving `Unanswered` records any fault and tells the call, once.  Only
+/// Leaving `Unanswered` records any fault and tells the call, once.  A call
+/// that ended here is no fault of the owner, and is told nothing.  Only
 /// `Admitted` reads records.
 enum OwnerAnswer {
     Unanswered(Box<PendingAnswer>),
     Admitted,
     Refused,
+    GivenUp,
 }
 
 /// The receive half of an ingress hop.
@@ -3985,13 +4025,32 @@ impl PeerRecvHalf for OwnerRecv {
     }
 
     async fn answered(&mut self, deadline: tokio::time::Instant) {
-        let OwnerAnswer::Unanswered(pending) = &self.answer else {
+        let OwnerAnswer::Unanswered(pending) = &mut self.answer else {
             return;
         };
         let answer_by = pending.answer_by.min(deadline);
-        let head = tokio::time::timeout_at(answer_by, self.recv.accept_response()).await;
+        let head = {
+            let mut head = pin!(self.recv.accept_response());
+            let head = tokio::time::timeout_at(answer_by, async {
+                let reset = tokio::select! {
+                    biased;
+                    head = &mut head => return Some(head),
+                    reset = pending.given_up.wait() => reset.detail,
+                };
+                // Nothing that waits here, its FIN and RESET included, can
+                // reach an owner that does not read.  But an owner that
+                // refuses interrupts the call too, and its answer may be
+                // just behind.
+                if reset.code != HttpErrorCode::StreamInterrupted {
+                    return None;
+                }
+                tokio::time::timeout(RELAY_TERMINAL_GRACE, head).await.ok()
+            });
+            head.await
+        };
         let (next, unanswered) = match head {
-            Ok(Ok(response)) => {
+            Ok(None) => (OwnerAnswer::GivenUp, None),
+            Ok(Some(Ok(response))) => {
                 open_retry::tell_body_zstd(
                     &pending.handle,
                     pending.asked_body_zstd,
@@ -4001,12 +4060,16 @@ impl PeerRecvHalf for OwnerRecv {
                 );
                 (OwnerAnswer::Admitted, None)
             }
-            Ok(Err(error)) => (OwnerAnswer::Refused, Some(Unanswered::Refused(error))),
+            Ok(Some(Err(error))) => (OwnerAnswer::Refused, Some(Unanswered::Refused(error))),
             Err(_) => (OwnerAnswer::Refused, Some(Unanswered::Late)),
         };
         let OwnerAnswer::Unanswered(pending) = std::mem::replace(&mut self.answer, next) else {
             return;
         };
+        if matches!(self.answer, OwnerAnswer::GivenUp) {
+            self.recv.cancel();
+            return;
+        }
         let refusal = unanswered.map(|unanswered| EarlyRefusal {
             not_dispatched: unanswered.not_dispatched(),
             answer: unanswered.refusal(&pending.handle, &pending.fault),

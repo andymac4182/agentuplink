@@ -20,7 +20,7 @@ use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
 use zstd::zstd_safe::{CCtx, CParameter, DCtx, ErrorCode, ResetDirective};
 
 use crate::exchange::Exchange;
-use crate::private::private_head;
+use crate::private::{PrivateHead, private_head};
 use crate::pump::PumpError;
 
 /// Level 1 with a search table of 16 KiB instead of 128. It fits the first
@@ -46,9 +46,15 @@ const EXPAND_YIELD_BYTES: usize = 65_536;
 #[derive(Clone, Copy, Debug)]
 pub struct PlainBodies;
 
-/// What a body that could be compressed may send plain while the far end has
-/// yet to say whether it takes BODY_ZSTD records. More than this waits.
-const PLAIN_BEFORE_ANSWER: usize = 16_384;
+/// What a call whose body could be compressed may send while the far end has
+/// yet to say whether it takes BODY_ZSTD records: its head, and plain body
+/// records. More than this waits. The relays let no more go before that
+/// answer either, so a larger allowance would only choose plain records for
+/// bytes that then leave after it.
+const SENT_BEFORE_ANSWER: usize = 16_384;
+/// What a frame may add to its record on the way there, the record's own
+/// header included.
+const FRAME_OVERHEAD: usize = 32;
 
 /// Request extension: the far end still has to say whether this stream uses
 /// BODY_ZSTD records. The head and a small body go out without waiting for
@@ -485,6 +491,8 @@ impl Attempt {
 #[derive(Debug)]
 pub(crate) struct Encoder {
     attempt: Attempt,
+    /// Original bytes still to go out plain before the first try.
+    plain_first: u64,
     small_body: bool,
     /// Original bytes compressed since the last yield.
     since_yield: usize,
@@ -507,7 +515,8 @@ impl Encoder {
         if !enabled || declared == Some(0) {
             return None;
         }
-        let untried = if private || private_head(headers) {
+        let head = private_head(headers, declared);
+        let untried = if private || head == PrivateHead::Always {
             Some(Untried::Private)
         } else if declared.is_some_and(|length| length < MIN_ZSTD_RAW_LEN as u64) {
             Some(Untried::ShortBody)
@@ -522,17 +531,23 @@ impl Encoder {
         }
         Some(Self {
             attempt: Attempt::START,
+            plain_first: match head {
+                PrivateHead::Until(bytes) => bytes,
+                PrivateHead::Always | PrivateHead::No => 0,
+            },
             small_body: declared.is_some_and(|length| length <= SMALL_BODY_BYTES),
             since_yield: 0,
             unanswered: None,
-            plain_left: PLAIN_BEFORE_ANSWER,
+            plain_left: SENT_BEFORE_ANSWER,
         })
     }
 
-    /// Compress only once `answer` says that the far end agrees.
-    pub(crate) fn after(self, answer: Option<BodyZstdAnswer>) -> Self {
+    /// Compress only once `answer` says that the far end agrees. The head
+    /// record goes first, and the end record last.
+    pub(crate) fn after(self, answer: Option<BodyZstdAnswer>, head: usize) -> Self {
         Self {
             unanswered: answer,
+            plain_left: SENT_BEFORE_ANSWER.saturating_sub(head + 2 * FRAME_OVERHEAD),
             ..self
         }
     }
@@ -546,10 +561,12 @@ impl Encoder {
         chunk: &[u8],
     ) -> Result<Option<Bytes>, PumpError> {
         if let Some(answer) = &self.unanswered {
-            let agreed = match (answer.get(), self.plain_left.checked_sub(chunk.len())) {
+            let left = self.plain_left.checked_sub(chunk.len() + FRAME_OVERHEAD);
+            let agreed = match (answer.get(), left) {
                 (Some(agreed), _) => agreed,
                 (None, Some(left)) => {
                     self.plain_left = left;
+                    self.plain_first = self.plain_first.saturating_sub(chunk.len() as u64);
                     return Ok(None);
                 }
                 (None, None) => tokio::select! {
@@ -563,6 +580,14 @@ impl Encoder {
                 self.attempt = self.attempt.on_event(AttemptEvent::Refused);
             }
         }
+        // The chunk that holds the end of the plain part goes out as a plain
+        // record and compressed ones.
+        let plain = usize::try_from(self.plain_first).map_or(chunk.len(), |at| at.min(chunk.len()));
+        self.plain_first -= plain as u64;
+        let (plain, chunk) = chunk.split_at(plain);
+        if !plain.is_empty() && chunk.len() < MIN_ZSTD_RAW_LEN {
+            return Ok(None);
+        }
         if !matches!(self.attempt, Attempt::Try { .. }) {
             self.attempt = self.attempt.on_event(AttemptEvent::Skipped);
             return Ok(None);
@@ -572,6 +597,10 @@ impl Encoder {
             return Ok(None);
         }
         let mut records = Vec::new();
+        if !plain.is_empty() {
+            encode_record(RecordKind::Body, plain, &mut records)
+                .map_err(|_| PumpError::Source(HttpErrorCode::BadRecord))?;
+        }
         for (index, piece) in chunk.chunks(MAX_ZSTD_RAW_LEN).enumerate() {
             if self.since_yield >= COMPRESS_YIELD_BYTES {
                 self.since_yield = 0;

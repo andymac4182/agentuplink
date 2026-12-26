@@ -16,8 +16,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The size of the fixed peer-record prefix.
 pub const PREFIX_LEN: usize = 8;
-/// Alias for [`PREFIX_LEN`] used by transport code.
-pub const PEER_RECORD_PREFIX_LEN: usize = PREFIX_LEN;
 
 /// Maximum body size for a complete device-data WebSocket message.
 pub const MAX_DEVICE_DATA_BODY: usize = 65_600;
@@ -73,14 +71,6 @@ pub const MAX_CONTROL_BYTES: usize = 64 * 1024;
 /// decoder never allocates an output vector with an input-derived capacity.
 pub const MAX_RECORDS_PER_PUSH: usize = MAX_RECORDS_PER_STREAM;
 
-/// The largest encoded peer record for each record class.
-pub const MAX_DEVICE_DATA_RECORD: usize = PREFIX_LEN + MAX_DEVICE_DATA_BODY;
-/// The largest encoded control text record.
-pub const MAX_CONTROL_TEXT_RECORD: usize = PREFIX_LEN + MAX_CONTROL_TEXT_BODY;
-/// The largest encoded consumer chunk record.
-pub const MAX_CONSUMER_CHUNK_RECORD: usize = PREFIX_LEN + MAX_CONSUMER_CHUNK_BODY;
-/// The largest encoded close record.
-pub const MAX_CLOSE_RECORD: usize = PREFIX_LEN + MAX_CLOSE_BODY;
 /// The largest (and only) encoded keepalive record: the bare prefix.
 pub const MAX_KEEPALIVE_RECORD: usize = PREFIX_LEN + MAX_KEEPALIVE_BODY;
 
@@ -338,9 +328,6 @@ pub struct ConnectionBudget {
     inner: Arc<ConnectionState>,
 }
 
-/// The shared resource budget for one peer connection.
-pub type ResourceBudget = ConnectionBudget;
-
 impl Default for ConnectionBudget {
     fn default() -> Self {
         Self::new()
@@ -374,11 +361,6 @@ impl ConnectionBudget {
         })
     }
 
-    /// Alias for [`Self::open_stream`].
-    pub fn try_open_stream(&self) -> Result<StreamBudget, ResourceError> {
-        self.open_stream()
-    }
-
     /// Return the current connection-wide usage.
     #[must_use]
     pub fn usage(&self) -> ResourceUsage {
@@ -396,12 +378,6 @@ impl ConnectionBudget {
     pub fn active_streams(&self) -> usize {
         self.inner.active_streams.load(Ordering::Acquire)
     }
-
-    /// Return the remaining connection byte capacity.
-    #[must_use]
-    pub fn remaining_bytes(&self) -> usize {
-        CONNECTION_BYTE_BUDGET.saturating_sub(self.reserved_bytes())
-    }
 }
 
 /// The shared resource budget for one peer request stream.
@@ -409,9 +385,6 @@ impl ConnectionBudget {
 pub struct StreamBudget {
     inner: Arc<StreamState>,
 }
-
-/// Alias used by transport code that names the peer explicitly.
-pub type PeerStreamBudget = StreamBudget;
 
 impl From<&StreamBudget> for StreamBudget {
     fn from(value: &StreamBudget) -> Self {
@@ -684,12 +657,6 @@ impl StreamBudget {
     #[must_use]
     pub fn reserved_bytes(&self) -> usize {
         self.inner.bytes.load(Ordering::Acquire)
-    }
-
-    /// Return the remaining stream byte capacity.
-    #[must_use]
-    pub fn remaining_bytes(&self) -> usize {
-        STREAM_BYTE_BUDGET.saturating_sub(self.reserved_bytes())
     }
 }
 
@@ -1168,12 +1135,6 @@ impl PeerRecord {
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         PREFIX_LEN + self.body.len()
-    }
-
-    /// Whether this record carries a live resource reservation.
-    #[must_use]
-    pub fn is_charged(&self) -> bool {
-        self.reservation.is_some()
     }
 
     /// Return the live reservation, if any.

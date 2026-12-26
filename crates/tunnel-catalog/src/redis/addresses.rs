@@ -5,12 +5,14 @@
 //! same script, whether or not it ever joined, so there is no state in which
 //! one of the two is left.
 
+use std::sync::LazyLock;
+
 use chrono::Utc;
 use uuid::Uuid;
 
 use super::{
-    LUA_DAY2_PRECONDITIONS, LUA_DECIMAL_HELPERS, RedisCatalog, bound_run_id, datetime_micros,
-    day2_reply,
+    CachedReadOnlyScript, LUA_DAY2_PRECONDITIONS, LUA_DECIMAL_HELPERS, RedisCatalog, bound_run_id,
+    datetime_micros, day2_reply,
 };
 use crate::CatalogError;
 
@@ -129,6 +131,49 @@ const FIELDS: [&str; 7] = [
     "generation",
 ];
 
+/// Records asked for in one go. Redis answers others between two of them.
+const PAGE: usize = 128;
+
+/// KEYS[1] the name. ARGV[1] what the keys of the tenant's addresses start
+/// with, then the [`FIELDS`]. Both are read in one step, so a name that goes
+/// to another device meanwhile can't mix the two.
+const SCRIPT_ADDRESS_NAMED: &str = r#"
+local device = redis.call('GET', KEYS[1])
+if not device then return {} end
+return {device, unpack(redis.call('HMGET', ARGV[1] .. device, unpack(ARGV, 2)))}
+"#;
+static ADDRESS_NAMED: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_ADDRESS_NAMED));
+
+/// The record of a device's address, `None` if there is none.
+fn address_from(
+    tenant_id: Uuid,
+    device_id: Uuid,
+    fields: Vec<Option<String>>,
+) -> Result<Option<PublicAddress>, CatalogError> {
+    if fields.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let read = || {
+        let mut fields = fields.into_iter();
+        let mut next = || fields.next().flatten();
+        Some(PublicAddress {
+            tenant_id,
+            device_id,
+            name: next()?,
+            account: next()?,
+            origin_host: next()?,
+            origin_port: next()?.parse().ok()?,
+            access: AddressAccess::parse(&next()?)?,
+            hold: next()?,
+            generation: next()?.parse().ok()?,
+        })
+    };
+    read()
+        .map(Some)
+        .ok_or_else(|| CatalogError::Serialization("invalid public address record".into()))
+}
+
 /// KEYS[5] tenant, [6] device, [7] address, [8] name, [9] addresses index.
 /// ARGV[3] tenant, [4] device, [5..11] as [`FIELDS`], [12] now, [13] how many
 /// the account may have, [14] what the keys of the tenant's addresses start
@@ -150,7 +195,7 @@ redis.call('HSET', KEYS[7], 'tenant_id', ARGV[3], 'device_id', ARGV[4],
   'access', ARGV[9], 'hold', ARGV[10], 'generation', ARGV[11], 'created_at_us', ARGV[12])
 redis.call('SET', KEYS[8], ARGV[4])
 redis.call('SADD', KEYS[9], ARGV[4])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 
@@ -158,13 +203,18 @@ return {'ok'}
 const SCRIPT_MOVE_ADDRESS_BODY: &str = r#"
 if redis.call('EXISTS', KEYS[5]) == 0 then return {'none'} end
 redis.call('HSET', KEYS[5], 'origin_host', ARGV[3], 'origin_port', ARGV[4])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 
 impl RedisCatalog {
     pub(super) fn address_key(&self, tenant: Uuid, device: Uuid) -> String {
-        format!("{}address:{tenant}:{device}", self.prefix)
+        format!("{}{device}", self.address_prefix(tenant))
+    }
+
+    /// What the key of each of a tenant's addresses starts with.
+    fn address_prefix(&self, tenant: Uuid) -> String {
+        format!("{}address:{tenant}:", self.prefix)
     }
 
     /// What the key of each of a tenant's names starts with.
@@ -223,9 +273,7 @@ impl RedisCatalog {
                     address.generation.to_string(),
                     datetime_micros(Utc::now())?.to_string(),
                     most.to_string(),
-                    self.address_key(tenant, Uuid::nil())
-                        .trim_end_matches(&Uuid::nil().to_string())
-                        .to_owned(),
+                    self.address_prefix(tenant),
                 ],
             )
             .await?;
@@ -293,28 +341,31 @@ impl RedisCatalog {
         command
             .arg(self.address_key(tenant_id, device_id))
             .arg(&FIELDS);
-        let fields: Vec<Option<String>> = self.connection.query(&command).await?;
-        if fields.iter().all(Option::is_none) {
-            return Ok(None);
+        address_from(tenant_id, device_id, self.connection.query(&command).await?)
+    }
+
+    /// Every address of a tenant. One that ends meanwhile may be missing.
+    ///
+    /// # Errors
+    /// As [`Self::public_address`].
+    pub async fn public_address_records(
+        &self,
+        tenant: Uuid,
+    ) -> Result<Vec<PublicAddress>, CatalogError> {
+        let mut found = Vec::new();
+        for devices in self.public_addresses(tenant).await?.chunks(PAGE) {
+            let mut pipeline = redis::pipe();
+            for device in devices {
+                let key = self.address_key(tenant, *device);
+                pipeline.cmd("HMGET").arg(key).arg(&FIELDS);
+            }
+            let records: Vec<Vec<Option<String>>> =
+                self.connection.query_pipeline(&pipeline).await?;
+            for (device, fields) in devices.iter().zip(records) {
+                found.extend(address_from(tenant, *device, fields)?);
+            }
         }
-        let read = || {
-            let mut fields = fields.into_iter();
-            let mut next = || fields.next().flatten();
-            Some(PublicAddress {
-                tenant_id,
-                device_id,
-                name: next()?,
-                account: next()?,
-                origin_host: next()?,
-                origin_port: next()?.parse().ok()?,
-                access: AddressAccess::parse(&next()?)?,
-                hold: next()?,
-                generation: next()?.parse().ok()?,
-            })
-        };
-        read()
-            .map(Some)
-            .ok_or_else(|| CatalogError::Serialization("invalid public address record".into()))
+        Ok(found)
     }
 
     /// The address with this name.
@@ -329,20 +380,18 @@ impl RedisCatalog {
         if !is_address_name(name) {
             return Ok(None);
         }
-        let mut command = redis::cmd("GET");
-        command.arg(self.address_names(tenant) + name);
-        let device: Option<String> = self.connection.query(&command).await?;
-        let Some(device) = device else {
+        let mut args = vec![self.address_prefix(tenant)];
+        args.extend(FIELDS.map(str::to_owned));
+        let keys = [self.address_names(tenant) + name];
+        let reply = self.connection.query_evalsha(&ADDRESS_NAMED, &keys, &args);
+        let mut reply: Vec<Option<String>> = reply.await?;
+        if reply.is_empty() {
             return Ok(None);
-        };
+        }
+        let device = reply.remove(0).and_then(|device| device.parse().ok());
         let device = device
-            .parse()
-            .map_err(|_| CatalogError::Serialization("invalid address name record".into()))?;
-        // Between the two reads the name may have gone to another device.
-        Ok(self
-            .public_address(tenant, device)
-            .await?
-            .filter(|address| address.name == name))
+            .ok_or_else(|| CatalogError::Serialization("invalid address name record".into()))?;
+        Ok(address_from(tenant, device, reply)?.filter(|address| address.name == name))
     }
 
     /// The devices that have an address in a tenant.
