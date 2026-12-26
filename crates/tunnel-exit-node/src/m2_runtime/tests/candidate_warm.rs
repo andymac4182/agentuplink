@@ -167,6 +167,16 @@ impl Warm {
         }
     }
 
+    /// The bytes sent, and when that number was first seen.
+    fn progress_since(&self, last: (u64, Instant)) -> (u64, Instant) {
+        let now = self.counts().bytes_sent;
+        if now == last.0 {
+            last
+        } else {
+            (now, Instant::now())
+        }
+    }
+
     async fn stop(mut self) {
         self.active = None;
         self.actor.cancellation.cancel();
@@ -584,19 +594,36 @@ async fn a_stuck_filler_write_is_reported_after_quiesce_too() {
 async fn stuck_filler_write(quiesced: bool) {
     let (mut warm, mut owner) = Warm::filling().await;
     let round_end = owner.up_to_a_large_round().await;
-    let started = Instant::now();
+    let mut last = (warm.counts().bytes_sent, Instant::now());
     if quiesced {
-        warm.stuck(round_end).await;
+        // QUIESCE stops filler after the current message, so that message
+        // must be the one that never ends. Windows can take more data after
+        // a pause of some hundred milliseconds.
+        while last.1.elapsed() < AT_ONCE {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            last = warm.progress_since(last);
+        }
         let quiesce = warm.quiesce();
         warm.actor.handle_control(quiesce).await.expect("QUIESCE");
         assert_eq!(warm.actor.rotation.phase(), RotationPhase::Quiescing);
     }
-    let event = timeout(WITHIN, warm.events.recv())
-        .await
-        .expect("the write limit passes")
-        .expect("the queue is open");
+    // The limit is for one message, so it counts from the last one written.
+    let event = timeout(WITHIN, async {
+        loop {
+            tokio::select! {
+                biased;
+                event = warm.events.recv() => return event,
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            last = warm.progress_since(last);
+        }
+    })
+    .await
+    .expect("the write limit passes")
+    .expect("the queue is open");
+    let waited = warm.progress_since(last).1.elapsed();
     let limit = tunnel_protocol::WARM_WRITE_LIMIT;
-    assert!(started.elapsed() < limit + AT_ONCE);
+    assert!(waited < limit + AT_ONCE, "reported after {waited:?}");
     assert!(warm.counts().bytes_sent < round_end);
     assert!(matches!(
         &event,

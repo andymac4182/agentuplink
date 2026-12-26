@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T16:57:40+10:00
+Last updated: 2026-12-26T17:32:50+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5254,3 +5254,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T17:20:00+10:00 | M6-C880 | new scope and first completion | 20,000 mixed exits connected in 94 s for the last 10,000, lost none, and were all back 114 s after the relay was killed. Clippy and the full workspace tests passed on Linux, apart from two that need another user than root; one more passed once a package it reads was fetched. 72 of 73 public address tests passed against Redis, the other needs another user than root. |
 | 2026-12-26T17:20:00+10:00 | M6-C881, M6-C882, M6-C883 | new scope and first completion | Found while measuring M6-C880. |
 | 2026-12-26T17:20:00+10:00 | M6-C884 | new scope | Measure the relay with the exits and callers on other machines. |
+| 2026-12-26T17:32:50+10:00 | M6-C824 | evidence | Hosted CI of `eb4b84f0` failed on Windows in `a_stuck_filler_write_loses_the_candidate_at_its_limit` and `a_stuck_filler_write_is_reported_after_quiesce_too`. The tests took a pause of 150 ms for a blocked socket. They now wait for one second without progress and count the write limit from the last message written. On a hosted Windows runner the 17 warming tests passed 15 of 15 times, and all 628 library tests of the exit passed once. The product code did not change. |
