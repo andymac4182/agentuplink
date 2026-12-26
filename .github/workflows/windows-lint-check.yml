@@ -1,0 +1,44 @@
+# On a scratch branch only: what CI's Rust job does on Windows.
+name: Windows lint check
+
+on:
+  push:
+    branches: [claude/scratch-windows-lint]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-lint-check
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lints, tests]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - if: matrix.part == 'lints'
+        run: |
+          cargo +1.100.1 fmt --all -- --check
+          cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
+      - if: matrix.part == 'tests'
+        run: |
+          cargo +1.100.1 test --workspace --all-targets --locked --no-fail-fast --exclude tunnel-relay
+          cargo +1.100.1 run --locked -p tunnel-exit-node -- config check --config examples/m1-client.toml
+          cargo +1.100.1 run --locked -p tunnel-exit-node -- check-config examples/client.toml
