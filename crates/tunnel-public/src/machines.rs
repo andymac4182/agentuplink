@@ -8,15 +8,23 @@
 //! of an email address, so that a program which asks an address for approval
 //! can show it unchanged.  `.invalid` never is a real domain.
 
-use std::{fmt, net::SocketAddr, path::Path, time::Duration};
+use std::{
+    fmt,
+    net::SocketAddr,
+    path::Path,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use aws_lc_rs::hmac;
 use bytes::Bytes;
-use http::{Method, Request, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, de::DeserializeOwned};
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, task::JoinSet};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -25,13 +33,18 @@ use crate::{config, digest::from_base64url};
 const DOMAIN: &str = "@machine.invalid";
 const PASS: &str = "agentuplink-machine-pass-v1";
 const ENDED: &str = "agentuplink-machine-ended-v1";
-const GIT: &str = "agentuplink-machine-git-v1";
+const ACCESS: &str = "agentuplink-machine-access-v1";
+const AI: &str = "agentuplink-machine-ai-v1";
 /// The manager gives them an hour.
 const LONGEST_SECONDS: i64 = 24 * 60 * 60;
 const MIN_SECRET: usize = 32;
 /// Longer than the manager waits for a change, or looks for unsaved work, and
 /// shorter than CloudFront waits for an answer.
 pub const DEADLINE: Duration = Duration::from_secs(28);
+/// Until an AI provider begins to answer, by way of the manager.
+const AI_DEADLINE: Duration = Duration::from_secs(10 * 60);
+/// What the manager believes about who asks begins with this.
+const OURS: &str = "x-agentuplink-";
 /// A list of some thousand machines.
 const MAX_ANSWER: usize = 8 * 1024 * 1024;
 
@@ -54,14 +67,26 @@ pub struct MachineEnded {
     pub expires_at: i64,
 }
 
-/// What a machine shows for access to its repository.  The manager takes the
+/// What a machine shows for the tokens that it may have.  The manager takes the
 /// ticket in it once.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct GitTicket {
+pub struct AccessTicket {
     pub account: String,
     pub machine: String,
     pub ticket: String,
+    pub expires_at: i64,
+}
+
+/// What a machine shows with each request to an AI provider.  It holds as long
+/// as the manager says so: until the machine stops, at the latest.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AiToken {
+    pub account: String,
+    pub machine: String,
+    /// When the machine was started or resumed.
+    pub run: u64,
     pub expires_at: i64,
 }
 
@@ -130,9 +155,7 @@ impl Machines {
         target: &str,
         body: Bytes,
     ) -> Result<(StatusCode, Bytes), Unanswered> {
-        let address = self
-            .manager
-            .ok_or_else(|| Unanswered("public.machines.manager is not set".into()))?;
+        let address = self.address()?;
         tokio::time::timeout(DEADLINE, self.send(address, asker, method, target, body))
             .await
             .map_err(|_| Unanswered("timeout".into()))?
@@ -146,24 +169,73 @@ impl Machines {
         target: &str,
         body: Bytes,
     ) -> Result<(StatusCode, Bytes), Unanswered> {
-        let failed = |error: &dyn fmt::Display| Unanswered(error.to_string());
-        let mut request = Request::builder()
+        let request = Request::builder()
             .method(method)
             .uri(target)
-            .header(header::HOST, address.to_string())
             .header(header::CONTENT_TYPE, "application/json")
-            .header(
-                header::AUTHORIZATION,
-                format!("Bearer {}", self.secret.as_str()),
-            )
-            .header("x-agentuplink-tenant", asker.tenant.to_string())
-            .header("x-agentuplink-origin", asker.origin)
-            .header("x-agentuplink-account", asker.account);
-        if asker.admin {
-            request = request.header("x-agentuplink-admin", "1");
-        }
-        let request = request
             .body(Full::new(body))
+            .map_err(|error| failed(&error))?;
+        let (response, _connection) = self.open(address, asker, request).await?;
+        let status = response.status();
+        let body = Limited::new(response.into_body(), MAX_ANSWER)
+            .collect()
+            .await
+            .map_err(|error| failed(&error))?
+            .to_bytes();
+        Ok((status, body))
+    }
+
+    /// Pass a machine's request to an AI provider on to the manager, and what
+    /// comes back as it comes.  The request's target is one that the caller has
+    /// made, and none of its headers says who asks.
+    ///
+    /// # Errors
+    /// No answer.
+    pub async fn stream<B>(
+        &self,
+        asker: Asker<'_>,
+        run: u64,
+        mut request: Request<B>,
+    ) -> Result<Response<Streamed>, Unanswered>
+    where
+        B: Body<Data: Send, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
+    {
+        let address = self.address()?;
+        let headers = request.headers_mut();
+        let theirs: Vec<_> = headers
+            .keys()
+            .filter(|name| name.as_str().starts_with(OURS))
+            .cloned()
+            .collect();
+        for name in theirs {
+            headers.remove(name);
+        }
+        headers.insert("x-agentuplink-run", HeaderValue::from(run));
+        let opened = tokio::time::timeout(AI_DEADLINE, self.open(address, asker, request));
+        let (response, connection) = opened.await.map_err(|_| Unanswered("timeout".into()))??;
+        Ok(response.map(|body| Streamed {
+            body,
+            _connection: connection,
+        }))
+    }
+
+    fn address(&self) -> Result<SocketAddr, Unanswered> {
+        self.manager
+            .ok_or_else(|| Unanswered("public.machines.manager is not set".into()))
+    }
+
+    /// The connection ends with what is returned beside the answer, so the
+    /// manager stops working for someone who has gone.
+    async fn open<B>(
+        &self,
+        address: SocketAddr,
+        asker: Asker<'_>,
+        mut request: Request<B>,
+    ) -> Result<(Response<Incoming>, JoinSet<hyper::Result<()>>), Unanswered>
+    where
+        B: Body<Data: Send, Error: Into<Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
+    {
+        self.introduce(address, asker, request.headers_mut())
             .map_err(|error| failed(&error))?;
         let tcp = TcpStream::connect(address)
             .await
@@ -171,21 +243,31 @@ impl Machines {
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
             .await
             .map_err(|error| failed(&error))?;
-        // It ends with this request, however that ends, so the manager stops
-        // waiting for an app that has gone.
-        let mut connection = tokio::task::JoinSet::from_iter([connection]);
+        let connection = JoinSet::from_iter([connection]);
         let response = sender
             .send_request(request)
             .await
             .map_err(|error| failed(&error))?;
-        let status = response.status();
-        let body = Limited::new(response.into_body(), MAX_ANSWER)
-            .collect()
-            .await
-            .map_err(|error| failed(&error))?
-            .to_bytes();
-        connection.abort_all();
-        Ok((status, body))
+        Ok((response, connection))
+    }
+
+    /// Say who asks, and prove that it is the relay that says so.
+    fn introduce(
+        &self,
+        address: SocketAddr,
+        asker: Asker<'_>,
+        headers: &mut HeaderMap,
+    ) -> Result<(), http::header::InvalidHeaderValue> {
+        let secret = Zeroizing::new(format!("Bearer {}", self.secret.as_str()));
+        headers.insert(header::HOST, address.to_string().try_into()?);
+        headers.insert(header::AUTHORIZATION, secret.as_str().try_into()?);
+        headers.insert("x-agentuplink-tenant", asker.tenant.to_string().try_into()?);
+        headers.insert("x-agentuplink-origin", asker.origin.try_into()?);
+        headers.insert("x-agentuplink-account", asker.account.try_into()?);
+        if asker.admin {
+            headers.insert("x-agentuplink-admin", HeaderValue::from_static("1"));
+        }
+        Ok(())
     }
 
     /// The pass in an address, if this manager made it for the tenant at
@@ -203,11 +285,18 @@ impl Machines {
         holds(ended.expires_at, now).then_some(ended)
     }
 
-    /// As [`Self::read`], for a machine that wants to reach its repository.
+    /// As [`Self::read`], for a machine that wants its tokens.
     #[must_use]
-    pub fn read_git(&self, origin: &str, said: &str, now: i64) -> Option<GitTicket> {
-        let ticket: GitTicket = self.signed(GIT, origin, said)?;
+    pub fn read_access(&self, origin: &str, said: &str, now: i64) -> Option<AccessTicket> {
+        let ticket: AccessTicket = self.signed(ACCESS, origin, said)?;
         holds(ticket.expires_at, now).then_some(ticket)
+    }
+
+    /// As [`Self::read`], for a machine that asks an AI provider something.
+    #[must_use]
+    pub fn read_ai(&self, origin: &str, said: &str, now: i64) -> Option<AiToken> {
+        let token: AiToken = self.signed(AI, origin, said)?;
+        holds(token.expires_at, now).then_some(token)
     }
 
     fn signed<T: DeserializeOwned>(&self, purpose: &str, origin: &str, text: &str) -> Option<T> {
@@ -215,6 +304,36 @@ impl Machines {
         let signed = format!("{purpose}\n{origin}\n{payload}");
         hmac::verify(&self.key, signed.as_bytes(), &from_base64url(signature)?).ok()?;
         serde_json::from_slice(&from_base64url(payload)?).ok()
+    }
+}
+
+fn failed(error: &dyn fmt::Display) -> Unanswered {
+    Unanswered(error.to_string())
+}
+
+/// What the manager answers, as it comes.  The connection ends with it.
+pub struct Streamed {
+    body: Incoming,
+    _connection: JoinSet<hyper::Result<()>>,
+}
+
+impl Body for Streamed {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
 

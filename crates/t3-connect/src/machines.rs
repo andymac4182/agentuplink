@@ -2,18 +2,19 @@
 //! of them.  An app's request goes on to the machine manager with who asks,
 //! which is checked here, and a machine's link is told to it.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes, HttpBody},
     extract::{DefaultBodyLimit, Path, State},
     middleware::from_fn,
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{any, delete, get, post, put},
 };
 use chrono::{DateTime, Utc};
-use http::{HeaderValue, Method, StatusCode, Uri, header};
+use http::{HeaderValue, Method, Request, StatusCode, Uri, header};
+use http_body_util::{BodyExt, Limited};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tunnel_public::{
@@ -22,7 +23,7 @@ use tunnel_public::{
 };
 
 use crate::{
-    api::{Client, Failure, finish_machines},
+    api::{Client, Failure, bearer, finish_machines},
     app::App,
     contract::{activity::is_working, claims::SCOPE_CONNECT, error::ApiError},
     link,
@@ -39,11 +40,14 @@ struct Ended {
     ended: String,
 }
 
-/// What a machine shows to reach its repository.
+/// What a machine shows for its tokens.
 #[derive(Deserialize)]
 struct Shown {
     ticket: String,
 }
+
+/// As much as Anthropic takes in one request.
+const MAX_AI_BODY: usize = 32 * 1024 * 1024;
 
 /// The machine that an environment runs on, by the environment's identity.
 #[derive(Deserialize, Serialize)]
@@ -83,10 +87,13 @@ pub(crate) fn router() -> Router<Arc<App>> {
             "/v1/machine-github",
             get(pass_on).put(pass_on).delete(pass_on),
         )
+        .route("/v1/machine-ai-keys/{provider}", put(ai_key).delete(ai_key))
         .route("/v1/machine-ended", post(ended))
-        .route("/v1/machine-git", post(git))
+        .route("/v1/machine-access", post(access))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(from_fn(finish_machines))
+        // An answer goes on for minutes, and no browser asks for one.
+        .route("/v1/machine-ai/{*path}", any(ai))
 }
 
 fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
@@ -112,6 +119,21 @@ async fn one(
 ) -> Result<Response, Failure> {
     // As the manager writes them, so that no path leads anywhere else.
     if machine.len() != 20 || !machine.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(nothing().await);
+    }
+    pass_on(state, client, method, uri, body).await
+}
+
+async fn ai_key(
+    state: State<Arc<App>>,
+    client: Client,
+    Path(provider): Path<String>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    let plain = |it: u8| it.is_ascii_lowercase() || it.is_ascii_digit() || it == b'-';
+    if !provider.bytes().all(plain) {
         return Ok(nothing().await);
     }
     pass_on(state, client, method, uri, body).await
@@ -304,12 +326,12 @@ async fn ended(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, Fai
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// A machine swaps a ticket for a token of its repository.  Nobody is signed
+/// A machine swaps a ticket for its tokens.  Nobody is signed
 /// in: the manager signed the ticket, gave it to that machine and takes it once.
-async fn git(State(app): State<Arc<App>>, body: Bytes) -> Response {
+async fn access(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let shown = serde_json::from_slice::<Shown>(&body).ok().and_then(|it| {
         let machines = app.service.machines.as_ref()?;
-        machines.read_git(&app.origin, &it.ticket, Utc::now().timestamp())
+        machines.read_access(&app.origin, &it.ticket, Utc::now().timestamp())
     });
     let (Some(shown), Some(manager)) = (shown, manager(&app)) else {
         return refusal(
@@ -324,9 +346,112 @@ async fn git(State(app): State<Arc<App>>, body: Bytes) -> Response {
         account: &shown.account,
         admin: false,
     };
-    let target = format!("/internal/machines/{}/token", shown.machine);
+    let target = format!("/internal/machines/{}/access", shown.machine);
     let body = json!({ "ticket": shown.ticket }).to_string().into();
     answer_of(manager, asker, Method::POST, &target, body).await
+}
+
+/// A machine's agent asks an AI provider something.  The manager puts the
+/// customer's own key to it, which no machine ever gets.
+async fn ai(
+    State(app): State<Arc<App>>,
+    Path(path): Path<String>,
+    request: Request<Body>,
+) -> Response {
+    let token = bearer(request.headers()).ok().and_then(|token| {
+        let machines = app.service.machines.as_ref()?;
+        machines.read_ai(&app.origin, token, Utc::now().timestamp())
+    });
+    let (Some(token), Some(manager)) = (token, manager(&app)) else {
+        read_out(request.into_body()).await;
+        // Claude Code asks for another token then, and tries again.
+        return ai_refusal(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "This machine's token is not good, or not any more.",
+        );
+    };
+    let plain = |it: u8| it.is_ascii_alphanumeric() || b"/-_.".contains(&it);
+    if !path.bytes().all(plain)
+        || path
+            .split('/')
+            .any(|it| it.is_empty() || it.starts_with('.'))
+    {
+        return ai_refusal(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "There is nothing here.",
+        );
+    }
+    let asker = Asker {
+        tenant: app.id,
+        origin: &app.origin,
+        account: &token.account,
+        admin: false,
+    };
+    let query = request
+        .uri()
+        .query()
+        .map_or(String::new(), |it| format!("?{it}"));
+    let target = format!("/internal/machines/{}/ai/{path}{query}", token.machine);
+    let (parts, body) = request.into_parts();
+    let asks = parts.method == Method::POST;
+    // Nothing says where such a body ends on its way to the provider, and what
+    // follows it there would pass for someone else's request.
+    if !asks && !body.is_end_stream() {
+        read_out(body).await;
+        return ai_refusal(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "There can be nothing in this request.",
+        );
+    }
+    let body = if asks { body } else { Body::empty() };
+    let mut passed = Request::new(Limited::new(body, MAX_AI_BODY));
+    *passed.method_mut() = parts.method;
+    *passed.uri_mut() = match target.parse() {
+        Ok(target) => target,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    *passed.headers_mut() = parts
+        .headers
+        .into_iter()
+        .filter_map(|(name, value)| name.map(|name| (name, value)))
+        .filter(|(name, _)| goes_to_ai(name.as_str()))
+        .collect();
+    match manager.stream(asker, token.run, passed).await {
+        Ok(answer) => answer.map(Body::new),
+        Err(error) => {
+            tracing::warn!("t3-connect: {error}");
+            // Claude Code waits and tries again.
+            ai_refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "The server cannot reach the AI provider now. Try again.",
+            )
+        }
+    }
+}
+
+/// Whoever still sends their question does not listen for the answer.
+async fn read_out(body: Body) {
+    let mut body = Limited::new(body, MAX_AI_BODY);
+    let read = async { while let Some(Ok(_)) = body.frame().await {} };
+    let _ = tokio::time::timeout(Duration::from_secs(10), read).await;
+}
+
+/// Neither the machine's token nor what is about the connection to the relay.
+fn goes_to_ai(name: &str) -> bool {
+    // How long the body is, hyper says from the body itself.
+    matches!(name, "accept" | "content-type" | "user-agent")
+        || name.starts_with("anthropic-")
+        || name.starts_with("x-claude-code-")
+}
+
+/// As Anthropic's API says it, since its own clients read this.
+fn ai_refusal(status: StatusCode, kind: &str, message: &str) -> Response {
+    let body = json!({ "type": "error", "error": { "type": kind, "message": message } });
+    (status, Json(body)).into_response()
 }
 
 /// An environment is linked to nobody any more.

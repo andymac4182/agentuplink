@@ -14,6 +14,8 @@ import type { Caller, Log, Manager } from './manager.ts';
 
 const MAX_BODY = 256 * 1024;
 const LONGEST_WAIT_MS = 25_000;
+/** From a machine's agent, once the relay has checked its token. */
+const TO_AI = /^\/internal\/machines\/([0-9a-f]{20})\/ai\/([a-z0-9-]{1,32})(\/.+)$/u;
 
 export interface HttpOptions {
   manager: Manager;
@@ -132,14 +134,22 @@ function routes(manager: Manager): [method: string, path: RegExp, handler: Handl
       return { status: 204 };
     }],
 
+    ['PUT', /^\/v1\/machine-ai-keys\/([a-z0-9-]{1,32})$/u, async ({ caller, request }, name) => ok(
+      await manager.changeAiKey(caller, name, await bodyOf(request)),
+    )],
+    ['DELETE', /^\/v1\/machine-ai-keys\/([a-z0-9-]{1,32})$/u, async ({ caller }, name) => {
+      await manager.removeAiKey(caller, name);
+      return { status: 204 };
+    }],
+
     // From the relay itself, which must not pass these on for anyone.
     ['POST', /^\/internal\/machines\/([0-9a-f]{20})\/report$/u, async ({ caller, request }, id) => {
       await manager.report(caller.tenant, id, await bodyOf(request));
       return { status: 204 };
     }],
-    ['POST', /^\/internal\/machines\/([0-9a-f]{20})\/token$/u, async ({ caller, request }, id) => {
+    ['POST', /^\/internal\/machines\/([0-9a-f]{20})\/access$/u, async ({ caller, request }, id) => {
       const { ticket } = fields(await bodyOf(request), 'the request', ['ticket']);
-      return ok(await manager.takeToken(caller, id, text(ticket, 'ticket', 64)));
+      return ok(await manager.takeAccess(caller, id, text(ticket, 'ticket', 64)));
     }],
     ['POST', /^\/internal\/person-left$/u, async ({ caller }) => {
       await manager.personLeft(caller.tenant, caller.user);
@@ -179,7 +189,10 @@ export function serve({ manager, secret, ready = () => true, log = () => {} }: H
   const expected = digest(`Bearer ${secret}`);
   const table = routes(manager);
 
-  const answer = async (request: IncomingMessage, signal: AbortSignal): Promise<Answer> => {
+  /** Nothing when the answer has gone out already. */
+  const answer = async (
+    request: IncomingMessage, response: ServerResponse, signal: AbortSignal,
+  ): Promise<Answer | undefined> => {
     const url = new URL(request.url ?? '/', 'http://machines.invalid');
     if (url.pathname === '/healthz' && request.method === 'GET') {
       return ready() ? ok({ ok: true }) : { status: 503, body: { ok: false } };
@@ -188,6 +201,15 @@ export function serve({ manager, secret, ready = () => true, log = () => {} }: H
       return { status: 401, body: { error: 'unauthorized', message: 'This is not the relay.' } };
     }
     const caller = callerOf(request);
+    const [, id = '', name = '', path = ''] = TO_AI.exec(url.pathname) ?? [];
+    if (id !== '') {
+      await manager.passToAi({
+        ...caller, id, name, request, response,
+        path: `${path}${url.search}`,
+        run: numberOf(String(request.headers['x-agentuplink-run'] ?? '')) ?? 0,
+      });
+      return undefined;
+    }
     let isKnown = false;
     for (const [method, path, handler] of table) {
       const found = path.exec(url.pathname);
@@ -214,8 +236,8 @@ export function serve({ manager, secret, ready = () => true, log = () => {} }: H
   return createServer((request, response) => {
     const left = new AbortController();
     response.on('close', () => left.abort());
-    answer(request, left.signal).then(
-      (it) => send(response, it),
+    answer(request, response, left.signal).then(
+      (it) => { if (it !== undefined) { send(response, it); } },
       (error: unknown) => {
         if (error instanceof MachinesError) {
           send(response, {

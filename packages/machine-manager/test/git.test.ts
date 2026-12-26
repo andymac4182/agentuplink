@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { type TestContext, describe, it } from 'node:test';
 
+import type { MachineAccess } from '../src/manager.ts';
 import { MachinesError, type MachinesErrorCode } from '../src/index.ts';
 import { PretendGitHub } from '../src/testing/index.ts';
 import { MINUTE, REDIS_URL, World } from './support.ts';
@@ -44,7 +45,7 @@ async function begin(t: TestContext, { withApp = true, write = true } = {}) {
   };
   w.provider.answers = async (command) => {
     const [, program, what = '', shown] = command;
-    if (program !== '/opt/agentuplink/git-access.mjs') {
+    if (program !== '/opt/agentuplink/access.mjs') {
       return { exitCode: 0, output: '{"unsaved":0}' };
     }
     machine.asked.push(what);
@@ -60,9 +61,10 @@ async function begin(t: TestContext, { withApp = true, write = true } = {}) {
     machine.tickets.push(ticket);
     let hasAccess = false;
     if (machine.swaps) {
-      ({ token: machine.token } = await w.manager.takeToken({ tenant: 'acme', user: ticket.user }, ticket.id, ticket.ticket)
-        .catch(() => ({ token: undefined })));
-      hasAccess = machine.token !== undefined;
+      const got = await w.manager.takeAccess({ tenant: 'acme', user: ticket.user }, ticket.id, ticket.ticket)
+        .catch(() => undefined);
+      machine.token = got?.git?.token ?? (got?.isPart ? machine.token : undefined);
+      hasAccess = got !== undefined && got.isPart !== true;
     }
     return { exitCode: 0, output: JSON.stringify({ checkout: machine.checkout, hasAccess }) };
   };
@@ -107,7 +109,7 @@ describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TES
     machine.swaps = false;
     const { id } = await w.running(ann);
     const show = async (ticket: string, user = 'ann', which = id): Promise<unknown> => (
-      w.manager.takeToken({ tenant: 'acme', user }, which, ticket)
+      w.manager.takeAccess({ tenant: 'acme', user }, which, ticket)
     );
     await w.after(1000);
     const first = machine.tickets[0]?.ticket ?? '';
@@ -191,6 +193,31 @@ describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TES
     }
     assert.equal(github.issued.length, 1);
     assert.equal((await w.one(ann, id)).state, 'running');
+  });
+
+  it('lets an agent ask an AI provider while GitHub is down, and gets git its token after', async (t) => {
+    const { w, github, machine, ann } = await begin(t);
+    w.ai = { aiToken: ({ id }) => `token-of-${id}` };
+    w.open();
+    await w.store.changeCustomer('acme', (it) => ({
+      ...it, ai: { anthropic: { sealedKey: '', keyHint: '', by: '', checkedAt: 0 } },
+    }));
+    github.isDown = true;
+    const { id } = await w.running(ann);
+    const { takeAccess } = w.manager;
+    const got: MachineAccess[] = [];
+    w.manager.takeAccess = async (...about) => {
+      const it = await takeAccess.apply(w.manager, about);
+      got.push(it);
+      return it;
+    };
+    await w.after(1000);
+    assert.deepEqual(got.map(({ ai, git, isPart }) => [ai?.token, git, isPart]), [[`token-of-${id}`, undefined, true]]);
+    github.isDown = false;
+    await w.after(10_000);
+    assert.equal(github.tokens.size, 1);
+    assert.equal(got.at(-1)?.git?.token, machine.token);
+    assert.equal(got.at(-1)?.ai?.token, `token-of-${id}`);
   });
 
   it('gets another token when the answer with the first one is lost, or the machine loses it', async (t) => {

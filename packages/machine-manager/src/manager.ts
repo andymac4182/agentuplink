@@ -8,6 +8,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import {
   type CustomerSettings, type Limits, allows, fields, settingsOf, startOf, text,
@@ -17,14 +18,15 @@ import {
 } from './driver.ts';
 import { type Verdict, mayGo } from './disposal.ts';
 import { MachinesError } from './errors.ts';
-import { GIT_ACCESS, type GitBoot, type GitSaid, gitSaid } from './git.ts';
+import { type AccessBoot, MACHINE_ACCESS, type GitSaid, gitSaid } from './git.ts';
 import { type AppAbout, GitHubApp, GitHubError, type Reach, fingerprintOf, isPrivateKey } from './github.ts';
 import {
   type Event, type MachineRecord, type MachineView, type Reason, type Say, type Stored, microsFor, next, usedSince, view,
 } from './machine.ts';
+import { type AiProvider, AiRefused, Agents, KeyRefused, Watches, answerInFull, anthropic, isTaken, passOn, weigh } from './ai.ts';
 import type { Vault } from './secrets.ts';
 import { type Findings, LOOK, findingsOf } from './unsaved.ts';
-import { type Customer, type GitHubAccount, NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
+import { type AiAccount, type Customer, type GitHubAccount, NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -84,9 +86,13 @@ export interface ManagerOptions {
   installation: string;
   drivers: Record<string, DriverFactory>;
   /** What a machine is given to join with, and to fetch its repository. */
-  boot(record: MachineRecord, git: GitBoot): string;
-  /** Signs what a machine can swap for a token.  Without it machines only fetch what is public. */
-  gitTicket?(record: MachineRecord, ticket: string, expiresAt: number): string;
+  boot(record: MachineRecord, git: AccessBoot): string;
+  /** Signs what a machine can swap for its tokens.  Without it machines only fetch what is public. */
+  accessTicket?(record: MachineRecord, ticket: string, expiresAt: number): string;
+  /** Signs what a machine shows to ask an AI provider something, while its present run lasts. */
+  aiToken?(record: MachineRecord, expiresAt: number): string;
+  /** By the names that machines and admins use. */
+  ai?: Record<string, AiProvider>;
   github?: GitHubServer;
   /** Tell the relay that a machine which had joined is gone.  Asked again if it fails. */
   ended?(record: MachineRecord): Promise<void>;
@@ -94,6 +100,8 @@ export interface ManagerOptions {
   log?: Log;
   /** How far ahead the time is set at which a machine stops by itself. */
   windowMs?: number;
+  /** How often an AI request that goes on is checked again. */
+  lookAgainMs?: number;
   /** Requests to one customer's provider at the same time. */
   atOnce?: number;
 }
@@ -110,13 +118,35 @@ export interface GitHubServer {
 const GITHUB: GitHubServer = { host: 'github.com', api: 'https://api.github.com', web: 'https://github.com' };
 
 /** What a machine gets for its ticket. */
-export interface MachineToken {
-  token: string;
-  expiresAt: number;
-  /** Where the machine ends it. */
-  api: string;
-  author: { name: string; email: string };
+export interface MachineAccess {
+  git?: {
+    token: string;
+    expiresAt: number;
+    /** Where the machine ends it. */
+    api: string;
+    author: { name: string; email: string };
+  };
+  ai?: { token: string; expiresAt: number };
+  /** GitHub did not answer, so it is worth asking again. */
+  isPart?: true;
 }
+
+export interface AiQuestion {
+  tenant: string;
+  user: string;
+  id: string;
+  /** Of the token: when the machine was started or resumed. */
+  run: number;
+  /** Which provider. */
+  name: string;
+  /** What to ask there, with its query. */
+  path: string;
+  request: IncomingMessage;
+  response: ServerResponse;
+}
+
+/** Whether a machine may still use what was handed to it. */
+const mayReach = ({ state, cause }: MachineRecord): boolean => state === 'running' && cause !== 'person_left';
 
 interface Account {
   driver: MachineDriver;
@@ -133,6 +163,17 @@ interface Asked {
 
 /** What the vault knows the App's key by, beside the names of providers. */
 const GITHUB_KEY = 'github-app';
+const aiKey = (name: string): string => `ai:${name}`;
+/** Requests of one machine to an AI provider. */
+const AI_AT_ONCE = 64;
+const FIRST_LOOK_MS = 10 * SECOND;
+
+/** What takes longer counts as failed, whatever comes of it later. */
+async function within<T>(milliseconds: number, work: Promise<T>): Promise<T> {
+  const late = Promise.withResolvers<never>();
+  const timer = setTimeout(() => late.reject(new Error('it took too long')), milliseconds);
+  return Promise.race([work, late.promise]).finally(() => clearTimeout(timer));
+}
 
 const monthOf = (now: number): string => new Date(now).toISOString().slice(0, 7);
 
@@ -187,6 +228,11 @@ export class Manager {
   readonly #options: ManagerOptions;
   readonly #store: Store;
   readonly #now: () => number;
+  readonly #ai: Record<string, AiProvider>;
+  /** Requests to AI providers that go on, by machine. */
+  readonly #agents = new Agents();
+  readonly #watches: Watches;
+  readonly #asking = new Map<string, number>();
   readonly #log: Log;
   readonly #window: number;
   readonly #changed = new EventEmitter().setMaxListeners(0);
@@ -204,6 +250,8 @@ export class Manager {
     this.#store = options.store;
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
+    this.#ai = options.ai ?? { anthropic: anthropic() };
+    this.#watches = new Watches(options.lookAgainMs);
     this.#window = options.windowMs ?? 30 * MINUTE;
     this.#store.onChange((tenant, user) => {
       this.#changed.emit(tenant);
@@ -537,7 +585,8 @@ export class Manager {
 
   async customer(caller: Caller): Promise<unknown> {
     this.#adminOnly(caller);
-    const { settings, provider, github } = await this.#store.customer(caller.tenant);
+    const { settings, provider, github, ai = {} } = await this.#store.customer(caller.tenant);
+    const month = monthOf(this.#now());
     return {
       settings: settings ?? null,
       provider: provider === undefined ? null : {
@@ -553,9 +602,13 @@ export class Manager {
         write: github.write,
         checkedAt: new Date(github.checkedAt).toISOString(),
       },
+      ai: Object.fromEntries(Object.entries(ai).map(([name, { keyHint, by, checkedAt }]) => (
+        [name, { keyHint, by, checkedAt: new Date(checkedAt).toISOString() }]
+      ))),
+      aiTokensThisMonth: (await this.#store.aiTokens(caller.tenant, month, '')).all,
       // An admin has to look at these.
       unknownMachines: (await this.#store.unknown(caller.tenant)).filter(({ kept }) => kept !== true).length,
-      bookedThisMonthUsd: (await this.#store.bookedMicros(caller.tenant, monthOf(this.#now()))) / 1_000_000,
+      bookedThisMonthUsd: (await this.#store.bookedMicros(caller.tenant, month)) / 1_000_000,
     };
   }
 
@@ -843,7 +896,7 @@ export class Manager {
       owner: this.#owner(record.tenant),
       image: settings.image,
       size: record.size,
-      boot: this.#options.boot(record, this.#gitBoot(record, await this.#store.customer(record.tenant))),
+      boot: this.#options.boot(record, this.#accessBoot(record, await this.#store.customer(record.tenant))),
       runUntil: new Date(until),
     });
     if (made.state === 'creating') {
@@ -1110,7 +1163,7 @@ export class Manager {
 
   // Its repository
 
-  #gitBoot(record: MachineRecord, customer: Customer): GitBoot {
+  #accessBoot(record: MachineRecord, customer: Customer): AccessBoot {
     const server = this.#options.github ?? GITHUB;
     const [host, ...path] = record.repository.split('/');
     return {
@@ -1118,6 +1171,7 @@ export class Manager {
       url: `${host === server.host ? server.web : `https://${host}`}/${path.join('/')}`,
       ...(record.branch === undefined ? {} : { branch: record.branch }),
       waits: this.#accessOf(record, customer) !== null,
+      ...(this.#hasAi(customer) ? { ai: true } : {}),
     };
   }
 
@@ -1125,7 +1179,7 @@ export class Manager {
   #accessOf(record: MachineRecord, { settings, github }: Customer): { github: GitHubAccount; repository: string } | null {
     const { host } = this.#options.github ?? GITHUB;
     const [on, owner, name, ...more] = record.repository.replace(/\.git$/u, '').split('/');
-    if (github === undefined || settings === undefined || this.#options.gitTicket === undefined
+    if (github === undefined || settings === undefined || this.#options.accessTicket === undefined
       || on !== host || owner === undefined || name === undefined || more.length > 0
       || !allows(settings, record.repository)) {
       return null;
@@ -1149,7 +1203,9 @@ export class Manager {
     const { settings } = customer;
     const access = this.#accessOf(record, customer);
     const { git = { tries: 0 } } = record;
-    const isTokenDue = access !== null && now >= (git.gotAt ?? -Infinity) + TOKEN_USED_FOR;
+    // One that had a way to an AI provider also has to hear that it is over.
+    const needsToken = access !== null || this.#hasAi(customer) || git.ai === true;
+    const isTokenDue = needsToken && now >= (git.gotAt ?? -Infinity) + TOKEN_USED_FOR;
     let { plan = 0 } = git;
     let ticket: string | undefined;
     if (driver.run !== undefined && isTokenDue) {
@@ -1162,7 +1218,7 @@ export class Manager {
       if (await this.#saveAt(record, asks, undefined, false) === null) {
         return;
       }
-      ticket = this.#options.gitTicket?.(record, ticket, ticketUntil);
+      ticket = this.#options.accessTicket?.(record, ticket, ticketUntil);
     }
     const said = await this.#askGit(record, driver, 'give', ...(ticket === undefined ? [] : [ticket]));
     await this.#change(record.tenant, record.id, ({ record: found }, at) => {
@@ -1171,7 +1227,7 @@ export class Manager {
       }
       const { ticket: _, ticketUntil: __, nextAt: ___, ...rest } = found.git;
       // The swap worked, but what came back never reached the machine, or it lost it since.
-      const isLost = ticket === undefined ? access !== null && said.hasAccess === false : said.hasAccess !== true;
+      const isLost = ticket === undefined ? needsToken && said.hasAccess === false : said.hasAccess !== true;
       if (isLost) {
         delete rest.gotAt;
       }
@@ -1183,7 +1239,7 @@ export class Manager {
       );
       const isFetching = said.checkout !== undefined && said.checkout !== 'ready';
       const times = [
-        ...(access === null && said.checkout !== undefined ? [] : [again]),
+        ...(!needsToken && said.checkout !== undefined ? [] : [again]),
         ...(isFetching ? [at + (at - (found.runningSince ?? at) < 2 * MINUTE ? 3 * SECOND : 30 * SECOND)] : []),
       ];
       return {
@@ -1205,7 +1261,7 @@ export class Manager {
       return {};
     }
     try {
-      const { exitCode, output } = await driver.run(record.providerId, [...GIT_ACCESS, ...what], GIT_SECONDS);
+      const { exitCode, output } = await driver.run(record.providerId, [...MACHINE_ACCESS, ...what], GIT_SECONDS);
       return exitCode === 0 ? gitSaid(output) : {};
     } catch (error) {
       this.#log('git_not_asked', { tenant: record.tenant, machine: record.id, code: driverError(error).code });
@@ -1221,29 +1277,204 @@ export class Manager {
   }
 
   /** A machine shows its ticket, by way of the relay.  It is good once. */
-  async takeToken(caller: Pick<Caller, 'tenant' | 'user'>, id: string, shown: string): Promise<MachineToken> {
+  async takeAccess(caller: Pick<Caller, 'tenant' | 'user'>, id: string, shown: string): Promise<MachineAccess> {
     const { tenant } = caller;
-    const spent = await this.#change(tenant, id, ({ record }, now) => {
-      const { git } = record;
-      if (record.user !== caller.user || record.state !== 'running' || git?.ticket === undefined
+    const { record } = await this.#change(tenant, id, ({ record: found }, now) => {
+      const { git } = found;
+      if (found.user !== caller.user || !mayReach(found) || git?.ticket === undefined
         || git.ticket !== shown || now >= (git.ticketUntil ?? 0)) {
         throw new MachinesError('forbidden', 'This ticket is not good, or not any more.');
       }
       const { ticket: _, ticketUntil: __, ...rest } = git;
-      return { isNews: false, record: { ...record, git: rest } };
+      return { isNews: false, record: { ...found, git: rest } };
     });
-    const access = this.#accessOf(spent.record, await this.#store.customer(tenant));
-    if (access === null) {
-      throw new MachinesError('repository_not_allowed', 'An admin has to allow this repository first.');
+    const customer = await this.#store.customer(tenant);
+    const expiresAt = this.#now() + HOUR;
+    const token = this.#hasAi(customer) ? this.#options.aiToken?.(record, expiresAt) : undefined;
+    const ai = token === undefined ? {} : { ai: { token, expiresAt } };
+    let git: MachineAccess['git'];
+    const access = this.#accessOf(record, customer);
+    if (access !== null) {
+      const { github, repository } = access;
+      try {
+        git = {
+          ...await this.#github(tenant, id, () => this.#app(tenant, github).token(repository, github.write)),
+          api: (this.#options.github ?? GITHUB).api,
+          author: github.author,
+        };
+      } catch (error) {
+        // An agent can work without it.
+        if (!(error instanceof MachinesError) || token === undefined) {
+          throw error;
+        }
+        return { ...ai, isPart: true };
+      }
+      this.#log('git_access', { tenant, machine: id, repository, write: github.write ? 1 : 0 });
     }
-    const { github, repository } = access;
-    const { token, expiresAt } = await this.#github(tenant, id, () => (
-      this.#app(tenant, github).token(repository, github.write)
-    ));
-    await this.#change(tenant, id, ({ record }, now) => (record.git === undefined
-      ? null : { isNews: false, record: { ...record, git: { ...record.git, gotAt: now } } }));
-    this.#log('git_access', { tenant, machine: id, repository, write: github.write ? 1 : 0 });
-    return { token, expiresAt, api: (this.#options.github ?? GITHUB).api, author: github.author };
+    await this.#change(tenant, id, ({ record: found }, now) => {
+      if (found.git === undefined) {
+        return null;
+      }
+      const { ai: _, ...rest } = found.git;
+      return { isNews: false, record: { ...found, git: { ...rest, gotAt: now, ...(token === undefined ? {} : { ai: true }) } } };
+    });
+    return { ...ai, ...(git === undefined ? {} : { git }) };
+  }
+
+  // AI providers
+
+  #hasAi({ ai = {} }: Customer): boolean {
+    return this.#options.aiToken !== undefined && Object.keys(ai).some((name) => Object.hasOwn(this.#ai, name));
+  }
+
+  async changeAiKey(caller: Caller, name: string, body: unknown): Promise<unknown> {
+    this.#adminOnly(caller);
+    const provider = Object.hasOwn(this.#ai, name) ? this.#ai[name] : undefined;
+    if (provider === undefined || this.#options.aiToken === undefined) {
+      throw new MachinesError('invalid', 'This server has no AI provider of this name.');
+    }
+    const key = text(fields(body, 'the AI key', ['key'])['key'], 'key', 512);
+    if (!/^[\x21-\x7e]+$/u.test(key)) {
+      throw new MachinesError('invalid', 'The key has a character that no key has.');
+    }
+    const { ai: before = {} } = await this.#store.customer(caller.tenant);
+    const isGood = await isTaken(provider, key).catch(() => {
+      throw new MachinesError('ai_unavailable', `${provider.title} did not answer. The key was not saved.`);
+    });
+    if (!isGood) {
+      throw new MachinesError('ai_refused', `${provider.title} refused this key.`);
+    }
+    const account: AiAccount = {
+      sealedKey: this.#options.vault.seal(caller.tenant, aiKey(name), key),
+      keyHint: key.length >= 16 ? key.slice(-4) : '',
+      by: caller.user,
+      checkedAt: this.#now(),
+    };
+    await this.#store.changeCustomer(caller.tenant, (customer) => {
+      if (customer.ai?.[name]?.sealedKey !== before[name]?.sealedKey) {
+        throw new MachinesError('changed', 'Someone else has just changed this key. Look again.');
+      }
+      return { ...customer, ai: { ...customer.ai, [name]: account } };
+    });
+    this.#log('ai_key_changed', { tenant: caller.tenant, provider: name, by: caller.user });
+    await this.#tellAll(caller.tenant);
+    return this.customer(caller);
+  }
+
+  /** Nothing asks with it from here on, and what goes on is cut. */
+  async removeAiKey(caller: Caller, name: string): Promise<void> {
+    this.#adminOnly(caller);
+    await this.#store.changeCustomer(caller.tenant, ({ ai = {}, ...customer }) => {
+      const { [name]: _, ...others } = ai;
+      return { ...customer, ...(Object.keys(others).length === 0 ? {} : { ai: others }) };
+    });
+    this.#log('ai_key_removed', { tenant: caller.tenant, provider: name, by: caller.user });
+    await this.#tellAll(caller.tenant);
+  }
+
+  /** Machines that run hear now what they may reach, and others when they do. */
+  async #tellAll(tenant: string): Promise<void> {
+    const { settings } = await this.#store.customer(tenant);
+    const { machines } = await this.#store.machines(tenant, null);
+    for (const { record } of machines.filter((it) => it.record.state === 'running')) {
+      await this.#change(tenant, record.id, ({ record: { git, ...found } }, now) => (found.state === 'running' ? {
+        isNews: false,
+        record: this.#scheduled({
+          ...found, git: { tries: 0, nextAt: now, plan: (git?.plan ?? 0) + 1, ...(git?.ai === undefined ? {} : { ai: git.ai }) },
+        }, settings),
+      } : null)).catch((error: unknown) => {
+        // It was forgotten meanwhile.
+        if (!(error instanceof MachinesError) || error.code !== 'not_found') {
+          throw error;
+        }
+      });
+    }
+  }
+
+  /**
+   * A machine's agent asks an AI provider something, with a token that the relay
+   * has checked.  The customer's key is put to it here, and goes to nobody else.
+   * Resolves when the answer has gone out to its end.
+   */
+  async passToAi({ tenant, user, id, run, name, path, request, response }: AiQuestion): Promise<void> {
+    const provider = Object.hasOwn(this.#ai, name) ? this.#ai[name] : undefined;
+    if (provider === undefined) {
+      throw new MachinesError('not_found', 'There is nothing here.');
+    }
+    const about = { tenant, machine: id, provider: name };
+    const atOnce = this.#asking.get(id) ?? 0;
+    this.#asking.set(id, atOnce + 1);
+    try {
+      if (!provider.mayAsk(request.method ?? '', path.replace(/\?.*$/su, ''))) {
+        throw new AiRefused('unknown', 'Cloud machines cannot ask this.');
+      }
+      if (atOnce >= AI_AT_ONCE) {
+        throw new AiRefused('busy', 'This machine asks too much at the same time.');
+      }
+      const right = async (isFirst = false): Promise<string> => {
+        const found = await this.#store.machine(tenant, id);
+        if (found === null || found.record.user !== user || found.record.runningSince !== run || !mayReach(found.record)) {
+          throw new AiRefused('token', 'This machine’s token is not good, or not any more.');
+        }
+        const { ai = {}, settings } = await this.#store.customer(tenant);
+        const account = Object.hasOwn(ai, name) ? ai[name] : undefined;
+        if (account === undefined) {
+          throw new AiRefused('stopped', `Your team has no ${provider.title} key for cloud machines. An admin has to add one.`);
+        }
+        // A limit is for the next one.
+        if (isFirst) {
+          const { all, machine } = await this.#store.aiTokens(tenant, monthOf(this.#now()), id);
+          const { monthlyAiTokens = null, monthlyAiTokensPerMachine = null } = settings?.limits ?? {};
+          if (all >= (monthlyAiTokens ?? Infinity) || machine >= (monthlyAiTokensPerMachine ?? Infinity)) {
+            throw new AiRefused('limit', 'Your team’s limit for AI on cloud machines is reached for this month. An admin can raise it.');
+          }
+        }
+        if (this.#now() - found.record.activeAt >= SOONEST) {
+          await this.#asks(tenant, id);
+        }
+        return account.sealedKey;
+      };
+      const sealedKey = await within(FIRST_LOOK_MS, right(true));
+      const passed = await passOn({
+        provider, path, request, response,
+        key: this.#options.vault.open(tenant, aiKey(name), sealedKey),
+        agent: this.#agents.get(tenant, provider),
+        watch: (cut) => this.#watches.add(`${id} ${run} ${name}`, sealedKey, () => right().catch((error: unknown) => {
+          if (error instanceof AiRefused) {
+            return null;
+          }
+          throw error;
+        }), cut),
+      });
+      const { tokens, status, isCut, isEstimate } = passed;
+      const weight = weigh(tokens);
+      if (weight > 0) {
+        await this.#store.addAiTokens(tenant, monthOf(this.#now()), id, weight);
+      }
+      this.#log('ai_asked', { ...about, status, cut: isCut ? 1 : 0, estimate: isEstimate ? 1 : 0, ...tokens });
+    } catch (error) {
+      const refused = error instanceof AiRefused ? error
+        : error instanceof KeyRefused ? new AiRefused('stopped', `${provider.title} does not take your team’s key any more. An admin has to give a new one.`)
+          : error instanceof RangeError ? new AiRefused('too_large', 'This request is too large.')
+            : new AiRefused('unavailable', `${provider.title} cannot be reached now. Try again.`);
+      this.#log('ai_refused', { ...about, kind: refused.kind, ...(error instanceof KeyRefused ? { key: 'refused' } : {}) });
+      const { status, body } = provider.error(refused.kind, refused.message);
+      await answerInFull(request, response, status, body);
+    } finally {
+      const left = (this.#asking.get(id) ?? 1) - 1;
+      if (left === 0) {
+        this.#asking.delete(id);
+      } else {
+        this.#asking.set(id, left);
+      }
+    }
+  }
+
+  /** An agent that waits for an answer works, though T3 Code may not have said so. */
+  async #asks(tenant: string, id: string): Promise<void> {
+    const { settings } = await this.#store.customer(tenant);
+    await this.#change(tenant, id, ({ record }, now) => (record.state !== 'running' || now - record.activeAt < SOONEST
+      ? null : { isNews: false, record: this.#scheduled(this.#used(record, now), settings) }));
   }
 
   async #github<T>(tenant: string, machine: string, ask: () => Promise<T>): Promise<T> {
@@ -1291,13 +1522,7 @@ export class Manager {
       }
       return { ...found, github };
     });
-    // Machines that run get access now, and others when they do.
-    const { machines } = await this.#store.machines(caller.tenant, null);
-    for (const { record } of machines.filter((it) => it.record.state === 'running')) {
-      await this.#change(caller.tenant, record.id, ({ record: found }, now) => (found.state === 'running'
-        ? { record: this.#scheduled({ ...found, git: { tries: 0, nextAt: now, plan: (found.git?.plan ?? 0) + 1 } }, customer.settings) }
-        : null));
-    }
+    await this.#tellAll(caller.tenant);
     return this.customer(caller);
   }
 

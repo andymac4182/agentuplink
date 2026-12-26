@@ -58,7 +58,7 @@ export interface Say {
   wasTold: boolean;
 }
 
-/** A running machine's way to its repository.  It never holds a token. */
+/** A running machine's way to its repository and to AI providers.  It never holds a token. */
 export interface GitAccess {
   /** When the machine is asked again.  Absent: it needs nothing more. */
   nextAt?: number;
@@ -68,8 +68,10 @@ export interface GitAccess {
   /** What the machine can swap for a token, once, until `ticketUntil`. */
   ticket?: string;
   ticketUntil?: number;
-  /** When it last got a token. */
+  /** When it last got its tokens. */
   gotAt?: number;
+  /** One of them is for AI providers. */
+  ai?: true;
 }
 
 /** Times are milliseconds since 1970. */

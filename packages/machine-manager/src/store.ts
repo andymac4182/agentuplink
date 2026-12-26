@@ -39,10 +39,21 @@ export interface GitHubAccount {
   checkedAt: number;
 }
 
+/** A customer's own key at an AI provider. */
+export interface AiAccount {
+  sealedKey: string;
+  keyHint: string;
+  /** Which admin gave it. */
+  by: string;
+  checkedAt: number;
+}
+
 export interface Customer {
   settings?: CustomerSettings;
   provider?: Provider;
   github?: GitHubAccount;
+  /** By the provider's name. */
+  ai?: Record<string, AiAccount>;
 }
 
 export interface SaveLimits {
@@ -51,6 +62,8 @@ export interface SaveLimits {
   monthlyMicros: number | null;
 }
 
+/** Seconds after the last request of the month. */
+const AI_TOKENS_KEPT = 100 * 24 * 60 * 60;
 /** The relay waits longer than this for an answer. */
 const CHANGE_WITHIN_MS = 5000;
 
@@ -115,6 +128,9 @@ export interface Store {
   count(tenant: string): Promise<number>;
   forget(tenant: string, stored: Stored): Promise<boolean>;
   bookedMicros(tenant: string, month: string): Promise<number>;
+  /** What agents took from AI providers that month, weighed: all of the customer's, and one machine's. */
+  aiTokens(tenant: string, month: string, id: string): Promise<{ all: number; machine: number }>;
+  addAiTokens(tenant: string, month: string, id: string, tokens: number): Promise<void>;
 
   /** Called after every change to a machine, whichever process made it. */
   onChange(listener: (tenant: string, user: string) => void): void;
@@ -407,6 +423,16 @@ export class RedisStore implements Store {
 
   async bookedMicros(tenant: string, month: string): Promise<number> {
     return Number(await this.#redis.get(this.#key(tenant, 'booked', month)) ?? 0);
+  }
+
+  async aiTokens(tenant: string, month: string, id: string): Promise<{ all: number; machine: number }> {
+    const [all, machine] = await this.#redis.hmGet(this.#key(tenant, 'ai-tokens', month), ['all', id]);
+    return { all: Number(all ?? 0), machine: Number(machine ?? 0) };
+  }
+
+  async addAiTokens(tenant: string, month: string, id: string, tokens: number): Promise<void> {
+    const key = this.#key(tenant, 'ai-tokens', month);
+    await this.#redis.multi().hIncrBy(key, 'all', tokens).hIncrBy(key, id, tokens).expire(key, AI_TOKENS_KEPT).exec();
   }
 
   async unknown(tenant: string): Promise<Unknown[]> {

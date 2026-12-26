@@ -16,7 +16,7 @@ import { it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-import { DockerDriver, Manager, RedisStore, Vault, gitTicket } from '../src/index.ts';
+import { DockerDriver, Manager, RedisStore, Vault, accessTicket } from '../src/index.ts';
 import { PretendGitHub } from '../src/testing/index.ts';
 import { DOCKER_TESTS } from './image.ts';
 import { REDIS_URL } from './support.ts';
@@ -38,14 +38,14 @@ if (process.argv[2] === 'serve') {
 function buildImage(): void {
   const folder = mkdtempSync(join(tmpdir(), 'git-image-'));
   const machine = fileURLToPath(new URL('../machine/', import.meta.url));
-  for (const file of ['Dockerfile', 'start.mjs', 'git-access.mjs']) {
+  for (const file of ['Dockerfile', 'start.mjs', 'access.mjs']) {
     cpSync(join(machine, file), join(folder, file));
   }
   execFileSync('mkdir', ['-p', join(folder, 't3')]);
   writeFileSync(join(folder, 't3/t3'), T3, { mode: 0o755 });
   writeFileSync(join(folder, 'tunnel-exit-node'), '');
   try {
-    execFileSync('docker', ['build', '-q', '-t', IMAGE, folder], { stdio: ['ignore', 'ignore', 'inherit'] });
+    execFileSync('docker', ['build', '-q', '--target', 'machine', '-t', IMAGE, folder], { stdio: ['ignore', 'ignore', 'inherit'] });
   } finally {
     rmSync(folder, { recursive: true });
   }
@@ -76,10 +76,10 @@ it('a machine fetches its repository, pushes to it, and keeps no token', { skip,
     }
     const { ticket } = JSON.parse(Buffer.concat(parts).toString()) as { ticket: string };
     const [payload = '', signature] = ticket.split('.');
-    const right = createHmac('sha256', secret).update(`agentuplink-machine-git-v1\n${origin}\n${payload}`).digest('base64url');
+    const right = createHmac('sha256', secret).update(`agentuplink-machine-access-v1\n${origin}\n${payload}`).digest('base64url');
     assert.equal(signature, right);
     const said = JSON.parse(Buffer.from(payload, 'base64url').toString()) as Record<string, string>;
-    const answer = await manager.takeToken({ tenant: 'acme', user: said['account'] ?? '' }, said['machine'] ?? '', said['ticket'] ?? '')
+    const answer = await manager.takeAccess({ tenant: 'acme', user: said['account'] ?? '' }, said['machine'] ?? '', said['ticket'] ?? '')
       .then((body) => ({ status: 200, body: body as object }), () => ({ status: 403, body: {} }));
     swaps.push({ ticket, status: answer.status });
     response.writeHead(answer.status).end(JSON.stringify(answer.body));
@@ -92,7 +92,7 @@ it('a machine fetches its repository, pushes to it, and keeps no token', { skip,
     installation: namespace,
     drivers: { docker: { needsKey: false, open: () => driver } },
     boot: (_, git) => JSON.stringify({ join: 'pass@machine.invalid', env: {}, git }),
-    gitTicket: ({ id, user }, ticket, expiresAt) => gitTicket(secret, { origin, account: user, machine: id, expiresAt }, ticket),
+    accessTicket: ({ id, user }, ticket, expiresAt) => accessTicket(secret, { origin, account: user, machine: id, expiresAt }, ticket),
     github: github.server,
     log: (event, about) => logs.push(JSON.stringify({ event, ...about })),
   });
@@ -157,7 +157,7 @@ it('a machine fetches its repository, pushes to it, and keeps no token', { skip,
   );
   // The App has the other repository too, and this machine has not.
   assert.notEqual((await inside(`GIT_TERMINAL_PROMPT=0 git ls-remote ${github.url}/example/other`)).exitCode, 0);
-  assert.notEqual((await inside(`node /opt/agentuplink/git-access.mjs give ${swaps[0]?.ticket}`)).output.includes('"hasAccess":true'), true);
+  assert.notEqual((await inside(`node /opt/agentuplink/access.mjs give ${swaps[0]?.ticket}`)).output.includes('"hasAccess":true'), true);
   assert.deepEqual(swaps.map(({ status }) => status), [200, 403]);
 
   /** Wherever a snapshot, an image or a log could have it. */
