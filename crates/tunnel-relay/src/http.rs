@@ -6,6 +6,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -1181,8 +1182,14 @@ impl HttpState {
         &self,
         oidc: &OidcVerifier,
         authorization: &str,
+        connection: Option<&tunnel_transport::ConnectionStanding>,
     ) -> Result<(ValidatedClaims, OwnedSemaphorePermit), NotEntered> {
         let claims = oidc.identify(authorization)?;
+        // Its connection keeps its place from now on, also while the call
+        // waits for one (M6-C946).
+        if !keeps_its_place(connection) {
+            return Err(NotEntered::Full);
+        }
         let line = &self.scoped_admission.line;
         if let Some(place) = line.place_now() {
             return Ok((claims, place));
@@ -1647,8 +1654,12 @@ fn device_routes_and_state(
     (router, router_state)
 }
 
-async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    let (claims, _permit) = match enter(&state, &headers, "devices").await {
+async fn list_devices(
+    State(state): State<HttpState>,
+    connection: Connection,
+    headers: HeaderMap,
+) -> Response {
+    let (claims, _permit) = match enter(&state, &headers, connection.as_deref(), "devices").await {
         Ok(entered) => entered,
         Err(response) => return response,
     };
@@ -1675,10 +1686,11 @@ async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Res
 
 async fn list_services(
     State(state): State<HttpState>,
+    connection: Connection,
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Response {
-    let (claims, _permit) = match enter(&state, &headers, "services").await {
+    let (claims, _permit) = match enter(&state, &headers, connection.as_deref(), "services").await {
         Ok(entered) => entered,
         Err(response) => return response,
     };
@@ -1732,6 +1744,7 @@ async fn list_services(
 
 async fn echo(
     State(state): State<HttpState>,
+    connection: Connection,
     headers: HeaderMap,
     Path((device, service)): Path<(String, String)>,
     request: Request,
@@ -1739,7 +1752,7 @@ async fn echo(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    let (claims, permit) = match enter(&state, &headers, "echo").await {
+    let (claims, permit) = match enter(&state, &headers, connection.as_deref(), "echo").await {
         Ok(entered) => entered,
         Err(response) => return response,
     };
@@ -2114,6 +2127,7 @@ async fn revalidate_owner_before_upgrade(
 
 async fn echo_stream(
     State(state): State<HttpState>,
+    connection: Connection,
     headers: HeaderMap,
     Path((device, service)): Path<(String, String)>,
     upgrade: WebSocketUpgrade,
@@ -2129,7 +2143,7 @@ async fn echo_stream(
             "not_dispatched",
         );
     }
-    let (claims, permit) = match enter(&state, &headers, "stream").await {
+    let (claims, permit) = match enter(&state, &headers, connection.as_deref(), "stream").await {
         Ok(entered) => entered,
         Err(response) => return response,
     };
@@ -3452,13 +3466,14 @@ async fn service_and_grant_from_read(
 async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
+    connection: Option<&tunnel_transport::ConnectionStanding>,
     route: &'static str,
 ) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
     let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
         return Err(catalog_missing_response());
     };
     state
-        .enter(oidc, bearer(headers))
+        .enter(oidc, bearer(headers), connection)
         .await
         .map_err(|refused| refused.response(route))
 }
@@ -3475,6 +3490,16 @@ async fn resolve(
     oidc.resolve(&**catalog, claims, None)
         .await
         .map_err(|error| consumer_authentication_response(&error, route))
+}
+
+/// The connection a request came on, where the listener makes room.
+type Connection = Option<Extension<tunnel_transport::ConnectionStanding>>;
+
+/// A token was good, so the connection keeps its place from now on (M6-C946).
+/// `false` if the listener has just given the place away: the caller will never
+/// see an answer, so nothing may be started for it.
+fn keeps_its_place(connection: Option<&tunnel_transport::ConnectionStanding>) -> bool {
+    connection.is_none_or(tunnel_transport::ConnectionStanding::has_shown_who_it_is)
 }
 
 fn catalog_missing_response() -> Response {
@@ -4485,34 +4510,66 @@ where
     A: std::future::Future<Output = ()>,
     F: std::future::Future<Output = P>,
 {
-    tokio::select! {
-        biased;
-        // A buffered device frame wins a simultaneous deadline. Only these
-        // frames renew the deadline; even continuous output must not. Under
-        // constant inbound traffic nothing else may be polled, which is
-        // intended: a Ping would prove nothing more, and a device can slow
-        // nobody's session but its own.
-        inbound = socket.next() => {
-            liveness.observe_inbound(tokio::time::Instant::now());
-            DeviceControlEvent::Device(inbound)
-        }
-        // Before the questions, however many come.
-        () = tokio::time::sleep_until(liveness.deadline()) => DeviceControlEvent::IdleTimeout,
-        // Asked while something else was written.
-        () = std::future::ready(()), if liveness.owes_ping() => {
-            liveness.pinged(tokio::time::Instant::now());
-            DeviceControlEvent::Ping
-        }
-        // A new connection for this device was refused. Find out now whether
-        // anyone is still here. Output that never ends must not hide it.
-        () = asked => {
-            liveness.ask(tokio::time::Instant::now());
-            liveness.pinged(tokio::time::Instant::now());
-            DeviceControlEvent::Ping
-        }
-        _ = pings.tick() => DeviceControlEvent::Ping,
-        item = outbound => DeviceControlEvent::Outbound(item),
+    let mut gone = std::pin::pin!(tokio::time::sleep_until(liveness.deadline()));
+    let mut asked = std::pin::pin!(asked);
+    let mut outbound = std::pin::pin!(outbound);
+    std::future::poll_fn(|cx| {
+        poll_device_control_event(
+            cx,
+            socket,
+            liveness,
+            pings,
+            gone.as_mut(),
+            |cx| asked.as_mut().poll(cx),
+            |cx| outbound.as_mut().poll(cx),
+        )
+    })
+    .await
+}
+
+/// The scheduling rules of [`next_device_control_event`]. `gone` ends at the
+/// deadline that `liveness` had when the wait began: only an event moves it.
+fn poll_device_control_event<S, E, P>(
+    cx: &mut Context<'_>,
+    socket: &mut S,
+    liveness: &mut ControlLiveness,
+    pings: &mut tokio::time::Interval,
+    gone: Pin<&mut tokio::time::Sleep>,
+    asked: impl FnOnce(&mut Context<'_>) -> Poll<()>,
+    outbound: impl FnOnce(&mut Context<'_>) -> Poll<P>,
+) -> Poll<DeviceControlEvent<E, P>>
+where
+    S: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+{
+    // A buffered device frame wins a simultaneous deadline. Only these
+    // frames renew the deadline; even continuous output must not. Under
+    // constant inbound traffic nothing else may be polled, which is
+    // intended: a Ping would prove nothing more, and a device can slow
+    // nobody's session but its own.
+    if let Poll::Ready(inbound) = Pin::new(socket).poll_next(cx) {
+        liveness.observe_inbound(tokio::time::Instant::now());
+        return Poll::Ready(DeviceControlEvent::Device(inbound));
     }
+    // Before the questions, however many come.
+    if gone.poll(cx).is_ready() {
+        return Poll::Ready(DeviceControlEvent::IdleTimeout);
+    }
+    // Asked while something else was written.
+    if liveness.owes_ping() {
+        liveness.pinged(tokio::time::Instant::now());
+        return Poll::Ready(DeviceControlEvent::Ping);
+    }
+    // A new connection for this device was refused. Find out now whether
+    // anyone is still here. Output that never ends must not hide it.
+    if asked(cx).is_ready() {
+        liveness.ask(tokio::time::Instant::now());
+        liveness.pinged(tokio::time::Instant::now());
+        return Poll::Ready(DeviceControlEvent::Ping);
+    }
+    if pings.poll_tick(cx).is_ready() {
+        return Poll::Ready(DeviceControlEvent::Ping);
+    }
+    outbound(cx).map(DeviceControlEvent::Outbound)
 }
 
 async fn handle_remote_device_data(
@@ -6002,20 +6059,13 @@ async fn handle_control(start: Box<ControlSocket>) {
             break cause;
         }
     };
-    let ControlSocketTask {
-        socket: _socket,
-        mut rx,
-        handle,
-        key,
-        ..
-    } = task;
     // Close admission to this writer before releasing every queued charge.
     // The actor may still hold a sender until it processes the disconnect.
-    rx.close();
-    while rx.try_recv().is_ok() {}
+    task.rx.close();
+    while task.rx.try_recv().is_ok() {}
     Box::pin(finish_control_task(
-        &handle,
-        key,
+        &task.handle,
+        task.key.clone(),
         closure_cause,
         &mut cleanup,
     ))
@@ -6127,13 +6177,19 @@ impl ControlSocketTask {
             self.liveness.observe_inbound(tokio::time::Instant::now());
             return ControlEvent::Device(Some(Ok(message)));
         }
-        next_device_control_event(
-            &mut self.socket,
-            &mut self.liveness,
-            &mut self.pings,
-            self.silence_check.asked(),
-            self.rx.recv(),
-        )
+        // Polled in place: 20,000 exits hold 20,000 of these waits.
+        let mut gone = std::pin::pin!(tokio::time::sleep_until(self.liveness.deadline()));
+        std::future::poll_fn(move |cx| {
+            poll_device_control_event(
+                cx,
+                &mut self.socket,
+                &mut self.liveness,
+                &mut self.pings,
+                gone.as_mut(),
+                |cx| self.silence_check.poll_asked(cx),
+                |cx| self.rx.poll_recv(cx),
+            )
+        })
         .await
     }
 
