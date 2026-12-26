@@ -971,7 +971,8 @@ async fn a_renewal_that_was_never_sent_is_tried_again_while_the_lease_lasts() {
     let (_, identity) = eligible_identity_round(&mut fixture);
     leave_lease_time(&mut fixture, Duration::from_secs(5));
     let anchor = fixture.actor.sessions[&key.scope()].last_lease_renewal;
-    let not_sent = Some(Err(timed_out(MaintenanceAuthorityOperation::RenewOwner)));
+    let not_sent = Err(timed_out(MaintenanceAuthorityOperation::RenewOwner));
+    let not_sent = Some((Instant::now(), not_sent));
     fixture
         .actor
         .finish_maintenance(key.clone(), not_sent, Ok(Some(identity.clone())))
@@ -1017,7 +1018,7 @@ async fn an_idle_session_outlasts_unanswered_checks_with_admission_stopped() {
             .actor
             .finish_maintenance(
                 key.clone(),
-                renewed,
+                renewed.map(|renewed| (Instant::now(), renewed)),
                 Err(timed_out(MaintenanceAuthorityOperation::ResolveDevice)),
             )
             .await;
@@ -1130,7 +1131,7 @@ async fn transport_or_coupled_renewal_result_closes_without_an_identity_retry() 
             .actor
             .finish_maintenance(
                 key.clone(),
-                renewed,
+                renewed.map(|renewed| (Instant::now(), renewed)),
                 Err(authority_failure(
                     MaintenanceAuthorityOperation::ResolveDevice,
                     identity_category,
@@ -1771,4 +1772,50 @@ async fn a_second_change_while_all_devices_are_read_is_not_lost() {
     }
     assert!(fixture.actor.sessions.is_empty());
     assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
+}
+
+/// A check that got no turn in its time asks nothing (M6-C894).
+#[tokio::test]
+async fn a_check_without_a_turn_never_reaches_redis() {
+    let fixture = owned_session_fixture("no-turn").await;
+    let turns = tokio::sync::Semaphore::new(super::idle_identity::RECHECKS_IN_FLIGHT);
+    let _all = turns.acquire_many(16).await.unwrap();
+    let catalog: tunnel_catalog::SharedCatalog = fixture.catalog.clone();
+    let calls = fixture.catalog.lookup_calls.load(Ordering::Acquire);
+    let soon = Instant::now() + Duration::from_millis(50);
+    let read = super::idle_identity::read_until(&catalog, &fixture.key, "spki", soon, &turns).await;
+    assert!(matches!(
+        read,
+        Err(super::idle_identity::Refusal::Unavailable(failure))
+            if failure.category == MaintenanceAuthorityCategory::Timeout
+    ));
+    assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), calls);
+}
+
+/// The lease that a renewal left started when it was asked for, however long
+/// the check after it took (M6-C894).
+#[tokio::test]
+async fn a_renewed_lease_counts_from_the_renewal() {
+    for answered in [true, false] {
+        let mut fixture = owned_session_fixture("renewed").await;
+        let key = fixture.key.clone();
+        let (_, identity) = eligible_identity_round(&mut fixture);
+        let asked = Instant::now() - Duration::from_secs(2);
+        let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+        session.last_lease_renewal = asked - Duration::from_secs(5);
+        let check = if answered {
+            Ok(Some(identity))
+        } else {
+            Err(authority_failure(
+                MaintenanceAuthorityOperation::ResolveDevice,
+                MaintenanceAuthorityCategory::Timeout,
+            ))
+        };
+        fixture
+            .actor
+            .finish_maintenance(key.clone(), Some((asked, Ok(true))), check)
+            .await;
+        let session = &fixture.actor.sessions[&key.scope()];
+        assert_eq!(session.last_lease_renewal, asked);
+    }
 }

@@ -3229,6 +3229,52 @@ pub(crate) struct ControlRegistration {
     pub(crate) place: Option<CleanupPlace>,
 }
 
+/// What a socket gets when it is admitted, and the actor's cleanup of it.
+trait Admitted: Sized {
+    fn place(&mut self) -> &mut Option<CleanupPlace>;
+    fn cleanup(&self) -> TerminalCleanup;
+}
+
+impl Admitted for ControlRegistration {
+    fn place(&mut self) -> &mut Option<CleanupPlace> {
+        &mut self.place
+    }
+
+    fn cleanup(&self) -> TerminalCleanup {
+        TerminalCleanup::Control(self.key.clone())
+    }
+}
+
+impl Admitted for DataRegistration {
+    fn place(&mut self) -> &mut Option<CleanupPlace> {
+        &mut self.place
+    }
+
+    fn cleanup(&self) -> TerminalCleanup {
+        TerminalCleanup::Data(self.carrier.clone())
+    }
+}
+
+/// A socket's task that waits to be admitted.  The actor ends an admission
+/// that it cannot deliver.  One that it has delivered and nobody took, because
+/// the task ended just then, is ended here: its device would find it in its
+/// way (M6-C893).
+struct Waiting<'a, R: Admitted> {
+    handle: &'a RelayHandle,
+    receiver: oneshot::Receiver<Result<R, RelayError>>,
+    place: Option<CleanupPlace>,
+}
+
+impl<R: Admitted> Drop for Waiting<'_, R> {
+    fn drop(&mut self) {
+        self.receiver.close();
+        if let Ok(Ok(admitted)) = self.receiver.try_recv() {
+            let dispatcher = &self.handle.terminal_cleanup;
+            drop(dispatcher.guard(admitted.cleanup(), self.place.take(), None));
+        }
+    }
+}
+
 pub(crate) struct DataRegistration {
     pub(crate) carrier: CarrierKey,
     pub(crate) rx: mpsc::Receiver<DataOutbound>,
@@ -5245,7 +5291,9 @@ enum Command {
     },
     MaintenanceResult {
         key: SessionKey,
-        renewed: Option<Result<bool, MaintenanceAuthorityFailure>>,
+        /// What a renewal came to, and when it was asked for: that is when
+        /// the lease that it left starts.
+        renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
         /// `None` when the device needed no read (M6-C900).
         identity: Option<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>,
     },
@@ -6117,6 +6165,23 @@ impl RelayHandle {
 
     /// Wait for one command's reply, bounded by the actor's own completion
     /// (task row M6-C162; see [`ActorCompletion::reply`]).
+    /// The answer to an admission that has a place in the cleanup queue.
+    async fn admitted<R: Admitted>(
+        &self,
+        receiver: oneshot::Receiver<Result<R, RelayError>>,
+        place: CleanupPlace,
+    ) -> Result<R, RelayError> {
+        let mut waiting = Waiting {
+            handle: self,
+            receiver,
+            place: Some(place),
+        };
+        let reply = self.actor_completion.reply(&mut waiting.receiver).await;
+        let mut admitted = reply.ok_or(RelayError::Shutdown)??;
+        *admitted.place() = waiting.place.take();
+        Ok(admitted)
+    }
+
     async fn reply<T>(&self, mut receiver: oneshot::Receiver<T>) -> Option<T> {
         self.actor_completion.reply(&mut receiver).await
     }
@@ -6200,9 +6265,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place).await
     }
 
     /// Register a device control stream that arrived through an authenticated
@@ -6226,9 +6289,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place).await
     }
 
     pub(crate) async fn attach_data(
@@ -6248,9 +6309,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place).await
     }
 
     /// Attach a data carrier whose device TLS session terminated at another
@@ -6273,9 +6332,7 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
-        registration.place = Some(place);
-        Ok(registration)
+        self.admitted(receiver, place).await
     }
 
     pub(crate) async fn inbound_control(
@@ -21790,11 +21847,12 @@ impl RelayActor {
                 }
                 let renewed = if renew {
                     let owner = owner.expect("ordinary maintenance has an owner token");
+                    let started = Instant::now();
                     let lease_expires_at = Utc::now()
                         + ChronoDuration::from_std(owner_lease)
                             .unwrap_or_else(|_| ChronoDuration::seconds(30));
-                    let started = Instant::now();
-                    Some(
+                    Some((
+                        started,
                         catalog
                             .renew_owner(&owner, lease_expires_at)
                             .await
@@ -21818,7 +21876,7 @@ impl RelayActor {
                                     started.elapsed(),
                                 )
                             }),
-                    )
+                    ))
                 } else {
                     None
                 };
@@ -21826,7 +21884,7 @@ impl RelayActor {
                 let started = Instant::now();
                 // A refused renewal can be the first sign of a revocation,
                 // which ends the session for another reason than a new owner.
-                let read = read || matches!(renewed, Some(Ok(false)));
+                let read = read || matches!(renewed, Some((_, Ok(false))));
                 let identity = if read {
                     let identity = catalog.resolve_device(&spki, Utc::now()).await;
                     Some(identity.map_err(|error| {
@@ -21996,7 +22054,7 @@ impl RelayActor {
     async fn finish_maintenance(
         &mut self,
         key: SessionKey,
-        renewed: Option<Result<bool, MaintenanceAuthorityFailure>>,
+        renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
         identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
     ) {
         self.finish_maintenance_round(key, renewed, Some(identity))
@@ -22006,7 +22064,7 @@ impl RelayActor {
     async fn finish_maintenance_round(
         &mut self,
         key: SessionKey,
-        renewed: Option<Result<bool, MaintenanceAuthorityFailure>>,
+        renewed: Option<(Instant, Result<bool, MaintenanceAuthorityFailure>)>,
         identity: Option<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>,
     ) {
         self.maintenance_round_returned();
@@ -22015,15 +22073,15 @@ impl RelayActor {
         // has its own state, and a refusal ends the session below.
         let renewal_not_sent = matches!(
             &renewed,
-            Some(Err(error)) if error.category == MaintenanceAuthorityCategory::Timeout
+            Some((_, Err(error))) if error.category == MaintenanceAuthorityCategory::Timeout
         );
         if let Some(Err(error)) = &identity
-            && (renewal_not_sent || matches!(renewed, None | Some(Ok(true))))
+            && (renewal_not_sent || matches!(renewed, None | Some((_, Ok(true)))))
         {
-            if matches!(renewed, Some(Ok(true)))
+            if let Some((asked, Ok(true))) = renewed
                 && let Some(session) = self.session_mut(&key)
             {
-                session.last_lease_renewal = Instant::now();
+                session.last_lease_renewal = asked;
             }
             if self.start_idle_identity_recheck(&key, *error) {
                 if renewal_not_sent {
@@ -22052,7 +22110,7 @@ impl RelayActor {
             // The round is settled here; only a renewal whose reply was lost
             // leaves the unknown-outcome state behind.
             let lost_reply = match &renewed {
-                Some(Err(error))
+                Some((_, Err(error)))
                     if error.category == MaintenanceAuthorityCategory::OutcomeUnknown =>
                 {
                     unknown_owner_write =
@@ -22067,9 +22125,9 @@ impl RelayActor {
             let _ = session
                 .lease_maintenance
                 .on_event(LeaseEvent::RoundFinished { lost_reply });
-            if let Some(renewed) = renewed {
+            if let Some((asked, renewed)) = renewed {
                 match renewed {
-                    Ok(true) => session.last_lease_renewal = Instant::now(),
+                    Ok(true) => session.last_lease_renewal = asked,
                     Ok(false) if node_fenced => {
                         close_reason = Some(crate::node_fence::NODE_FENCED);
                     }
@@ -28486,6 +28544,62 @@ mod stream_identity_tests {
         handle.shutdown().await.expect("shutdown relay actor");
     }
 
+    /// The actor has delivered the admission, and the device's task ends
+    /// before it looks at it (M6-C893).
+    #[tokio::test]
+    async fn an_admission_that_nobody_took_is_not_in_the_way_of_the_next() {
+        let (fixture, device_id, _, _, spki, _) = shared_device_fixture();
+        let catalog = MemoryCatalog::new();
+        catalog.seed_fixture(&fixture).await.expect("seed");
+        let identity = catalog
+            .resolve_device(&spki, Utc::now())
+            .await
+            .expect("resolve")
+            .expect("identity");
+        let key = ApprovedJwk::from_ed25519_der("test", &[0_u8; 32]).expect("key");
+        let audience = ["audience".to_owned()];
+        let oidc = OidcConfig::new("https://issuer.example", audience, vec![key]).expect("config");
+        let oidc = Arc::new(OidcVerifier::new(oidc).expect("verifier"));
+        let handle = RelayHandle::spawn(super::RelayOptions::new(oidc), Arc::new(catalog));
+        let join = |name| {
+            handle.register_forwarded_control(
+                identity.clone(),
+                spki.clone(),
+                hello(device_id, name),
+            )
+        };
+        let sessions = async |count| {
+            let reached = async {
+                while handle.snapshot().await.expect("snapshot").sessions.len() != count {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), reached)
+                .await
+                .expect("so many sessions");
+        };
+
+        let mut leaves = Box::pin(join("leaves"));
+        assert!(futures_util::poll!(leaves.as_mut()).is_pending());
+        sessions(1).await;
+        drop(leaves);
+        sessions(0).await;
+        let next = async {
+            loop {
+                match join("next").await {
+                    // Its lease is given back after its session has ended.
+                    Err(RelayError::OwnerBusy) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    other => break other,
+                }
+            }
+        };
+        let next = tokio::time::timeout(std::time::Duration::from_secs(5), next).await;
+        next.expect("not in its way").expect("admitted");
+        handle.shutdown().await.expect("shutdown");
+    }
+
     #[tokio::test]
     async fn control_registration_conflict_counter_classifies_owner_busy_only() {
         let (fixture, device_id, tenant_a, _tenant_b, spki_a, _spki_b) = shared_device_fixture();
@@ -32872,7 +32986,11 @@ mod stream_identity_tests {
     ) -> String {
         let (mut actor, registration) = admitted_control_actor(identity, key.clone());
         actor
-            .finish_maintenance(key, renewed, identity_result)
+            .finish_maintenance(
+                key,
+                renewed.map(|renewed| (std::time::Instant::now(), renewed)),
+                identity_result,
+            )
             .await;
         assert!(
             actor.sessions.is_empty(),

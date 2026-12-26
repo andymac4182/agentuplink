@@ -47,7 +47,7 @@ pub(super) enum Refusal {
 pub(super) type ReadResult = Result<Confirmation, Refusal>;
 
 /// Check until Redis answers. Only a timeout is worth another check.
-async fn read_until(
+pub(super) async fn read_until(
     catalog: &SharedCatalog,
     key: &SessionKey,
     spki: &str,
@@ -56,7 +56,13 @@ async fn read_until(
 ) -> ReadResult {
     let mut pause = RECHECK_PAUSE;
     loop {
-        let turn = tokio::time::timeout_at(deadline.into(), turns.acquire()).await;
+        let turn = tokio::time::timeout_at(deadline.into(), turns.acquire());
+        let Ok(Ok(turn)) = turn.await else {
+            return Err(Refusal::Unavailable(timed_out(
+                MaintenanceAuthorityOperation::ResolveDevice,
+                Duration::ZERO,
+            )));
+        };
         let limit = deadline.min(Instant::now() + RECHECK_LIMIT);
         let result = read(catalog, key, spki, limit).await;
         drop(turn);
@@ -100,23 +106,36 @@ async fn read(
     Ok(Confirmation { identity, owner })
 }
 
+fn timed_out(
+    operation: MaintenanceAuthorityOperation,
+    elapsed: Duration,
+) -> MaintenanceAuthorityFailure {
+    MaintenanceAuthorityFailure {
+        operation,
+        category: MaintenanceAuthorityCategory::Timeout,
+        elapsed_ms: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+        unknown_cause: None,
+    }
+}
+
 async fn lookup<T>(
     operation: MaintenanceAuthorityOperation,
     deadline: Instant,
     request: impl Future<Output = Result<T, tunnel_catalog::CatalogError>>,
 ) -> Result<T, Refusal> {
     let started = Instant::now();
+    if started >= deadline {
+        return Err(Refusal::Unavailable(timed_out(operation, Duration::ZERO)));
+    }
     match tokio::time::timeout_at(deadline.into(), request).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(Refusal::Unavailable(
             MaintenanceAuthorityFailure::from_catalog(operation, &error, started.elapsed()),
         )),
-        Err(_) => Err(Refusal::Unavailable(MaintenanceAuthorityFailure {
+        Err(_) => Err(Refusal::Unavailable(timed_out(
             operation,
-            category: MaintenanceAuthorityCategory::Timeout,
-            elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-            unknown_cause: None,
-        })),
+            started.elapsed(),
+        ))),
     }
 }
 
