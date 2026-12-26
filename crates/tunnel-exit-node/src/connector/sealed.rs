@@ -7,12 +7,17 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use http::{Request, Response};
-use http_body_util::BodyExt;
+use bytes::Bytes;
+use http::{Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+    sync::{OnceCell, watch},
+    task::JoinSet,
     time::timeout,
 };
+use tokio_util::task::AbortOnDropHandle;
 use tunnel_connector::{LoopbackOrigin, TunnelIo, write_channel};
 use tunnel_http_bridge::ChannelBody;
 use tunnel_sealed::{Machine, PATH, Store};
@@ -40,10 +45,15 @@ pub struct Sealing {
     pub only: bool,
 }
 
+/// What a caller gets where only sealed connections are taken.
+const WHY: &str = "This machine only takes connections that the relay cannot read.\n";
+
 pub(super) struct Sealed {
-    machine: Machine,
+    machine: Arc<Machine>,
     only: bool,
-    hostname: tokio::sync::watch::Sender<String>,
+    hostname: watch::Sender<String>,
+    /// Where the HTTP proxy leads such a connection, once it needs to.
+    door: OnceCell<(LoopbackOrigin, AbortOnDropHandle<()>)>,
 }
 
 impl Sealed {
@@ -71,9 +81,10 @@ impl Sealed {
             only: sealing.only,
         });
         Ok(Self {
-            machine,
+            machine: Arc::new(machine),
             only: sealing.only,
-            hostname: tokio::sync::watch::Sender::new(String::new()),
+            hostname: watch::Sender::new(String::new()),
+            door: OnceCell::new(),
         })
     }
 
@@ -90,6 +101,63 @@ impl Sealed {
         }
         Ok(())
     }
+
+    /// An address on this machine that takes sealed connections, for the HTTP
+    /// proxy, which hands requests on by address.  Whoever else finds it gets
+    /// no further than a stranger on the internet.
+    pub(super) async fn door(&self) -> std::io::Result<LoopbackOrigin> {
+        let open = || async {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let port = listener.local_addr()?.port();
+            let origin = LoopbackOrigin::new("127.0.0.1", port).map_err(std::io::Error::other)?;
+            let (machine, hostname) = (self.machine.clone(), self.hostname.subscribe());
+            let serving = tokio::spawn(async move {
+                // They end with this machine's connector.
+                let mut open = JoinSet::new();
+                loop {
+                    let accepted = tokio::select! {
+                        accepted = listener.accept() => accepted,
+                        Some(_) = open.join_next() => continue,
+                    };
+                    let Ok((socket, _)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let _ = socket.set_nodelay(true);
+                    let (machine, hostname) = (machine.clone(), hostname.borrow().clone());
+                    open.spawn(async move {
+                        let _ = machine.serve_websocket(socket, &hostname).await;
+                    });
+                }
+            });
+            Ok::<_, std::io::Error>((origin, AbortOnDropHandle::new(serving)))
+        };
+        self.door
+            .get_or_try_init(open)
+            .await
+            .map(|(origin, _)| *origin)
+    }
+}
+
+/// Whether a request of its own asks for a sealed connection.
+pub(super) fn is_sealed<B>(request: &Request<B>) -> bool {
+    request.method() == http::Method::GET && request.uri().path() == PATH
+}
+
+/// The answer to any other request where only those are taken.
+pub(super) fn refusal(mut unread: ChannelBody) -> Response<HttpBody> {
+    // A body that is dropped early takes the answer with it.
+    let rest = async move { while let Some(Ok(_)) = unread.frame().await {} };
+    tokio::spawn(timeout(LEAVE, rest));
+    let body = Full::new(Bytes::from_static(WHY.as_bytes()));
+    let mut answer = Response::new(body.map_err(|never| match never {}).boxed());
+    *answer.status_mut() = StatusCode::FORBIDDEN;
+    let headers = answer.headers_mut();
+    let text = http::HeaderValue::from_static("text/plain; charset=UTF-8");
+    headers.insert(header::CONTENT_TYPE, text);
+    let store = http::HeaderValue::from_static("no-store");
+    headers.insert(header::CACHE_CONTROL, store);
+    answer
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,8 +243,7 @@ async fn begin(io: &mut (impl AsyncRead + Unpin)) -> Option<(Kind, Vec<u8>)> {
     }
 }
 
-async fn refuse(mut io: TunnelIo) {
-    const WHY: &str = "This machine only takes connections that the relay cannot read.\n";
+async fn refuse(mut io: impl AsyncRead + AsyncWrite + Unpin) {
     let answer = format!(
         "HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain; charset=UTF-8\r\n\
          cache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{WHY}",
