@@ -22,6 +22,9 @@
 //! metadata; failures after headers error the body stream and emit RESET,
 //! never a fabricated END.
 
+#[cfg(all(feature = "short-limits", not(debug_assertions)))]
+compile_error!("`short-limits` is for `scripts/t3-connect/accept.mjs limits`, not for a release");
+
 mod addressed;
 pub mod body;
 mod body_zstd;
@@ -30,6 +33,7 @@ pub mod device;
 mod exchange;
 pub mod normalize;
 pub mod owner;
+mod private;
 pub mod progress;
 mod pump;
 pub mod status;
@@ -38,7 +42,10 @@ pub mod websocket;
 
 pub use addressed::{Addressed, PASSED_ERROR};
 pub use body::{BodyError, BodySender, ChannelBody};
-pub use body_zstd::{BodyZstdRefusal, BodyZstdTotals, body_zstd_totals, count_refused_record};
+pub use body_zstd::{
+    BodyZstdAnswer, BodyZstdRefusal, BodyZstdTotals, PlainBodies, body_zstd_totals,
+    count_refused_record,
+};
 pub use carrier::{
     CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, HANDOFF_CAPACITY, InboundEnd,
     OutboundEnd, detail_from_reason, detail_from_status, pump_inbound, pump_outbound,

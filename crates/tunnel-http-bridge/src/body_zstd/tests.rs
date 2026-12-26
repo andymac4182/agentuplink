@@ -89,7 +89,7 @@ fn exchange(credit: usize) -> (Exchange, crate::FrameReceiver) {
 }
 
 fn encoder(declared: Option<u64>) -> Option<Encoder> {
-    Encoder::for_body(true, &HeaderMap::new(), declared)
+    Encoder::for_body(true, false, &HeaderMap::new(), declared)
 }
 
 /// Pump source chunks and return every DATA write, END excluded.
@@ -330,7 +330,7 @@ async fn misses_back_off_and_a_body_that_improves_recovers() {
 
 #[test]
 fn the_attempt_table() {
-    use AttemptEvent::{Hit, Miss, Skipped};
+    use AttemptEvent::{Hit, Miss, Refused, Skipped};
     let large = Miss { small_body: false };
     let small = Miss { small_body: true };
     let skip = |left, penalty| Attempt::Skip { left, penalty };
@@ -352,6 +352,8 @@ fn the_attempt_table() {
         (Attempt::GivenUp, large, Attempt::GivenUp),
         (Attempt::GivenUp, small, Attempt::GivenUp),
         (Attempt::GivenUp, Skipped, Attempt::GivenUp),
+        (ready(4), Refused, Attempt::GivenUp),
+        (skip(4, 8), Refused, Attempt::GivenUp),
     ] {
         assert_eq!(state.on_event(event), next, "{state:?} + {event:?}");
     }
@@ -362,7 +364,7 @@ fn only_some_bodies_are_tried() {
     let tried = |name: http::HeaderName, value: &'static str| {
         let mut headers = HeaderMap::new();
         headers.insert(name, HeaderValue::from_static(value));
-        Encoder::for_body(true, &headers, None).is_some()
+        Encoder::for_body(true, false, &headers, None).is_some()
     };
     for (value, expected) in [
         ("application/json", true),
@@ -391,10 +393,13 @@ fn only_some_bodies_are_tried() {
     }
     assert!(tried(header::CONTENT_ENCODING, "Identity"));
     assert!(!tried(header::CONTENT_ENCODING, "gzip"));
+    assert!(!tried(header::SET_COOKIE, "a=1"));
+    assert!(!tried(header::CACHE_CONTROL, "private, no-store"));
     let none = HeaderMap::new();
-    assert!(Encoder::for_body(false, &none, None).is_none());
-    assert!(Encoder::for_body(true, &none, Some(511)).is_none());
-    assert!(Encoder::for_body(true, &none, Some(512)).is_some());
+    assert!(Encoder::for_body(false, false, &none, None).is_none());
+    assert!(Encoder::for_body(true, false, &none, Some(511)).is_none());
+    assert!(Encoder::for_body(true, false, &none, Some(512)).is_some());
+    assert!(Encoder::for_body(true, true, &none, None).is_none());
 }
 
 #[tokio::test]
@@ -406,6 +411,66 @@ async fn a_stop_is_seen_between_the_pieces_of_a_chunk() {
         exchange.abort(HttpErrorCode::Cancelled);
     });
     assert_eq!(result, Err(PumpError::Stopped));
+}
+
+/// Task row MPATH-05: a body starts plain while the far end has yet to agree,
+/// and waits before it sends more than a little that could be compressed.
+#[tokio::test]
+async fn a_body_waits_for_the_answer_after_its_first_16_kib() {
+    let (exchange, _rx) = exchange(1024 * 1024);
+    let chunk = json(0, 10_000);
+    for agreed in [true, false] {
+        let answer = BodyZstdAnswer::default();
+        let mut encoder = encoder(None).unwrap().after(Some(answer.clone()));
+        assert_eq!(encoder.encode(&exchange, &chunk).await, Ok(None));
+        let sent = {
+            let mut second = std::pin::pin!(encoder.encode(&exchange, &chunk));
+            tokio::select! {
+                biased;
+                early = &mut second => panic!("{early:?} did not wait"),
+                () = std::future::ready(()) => {}
+            }
+            answer.tell(agreed);
+            second.await.unwrap()
+        };
+        assert_eq!(sent.is_some(), agreed);
+        if let Some(records) = sent {
+            assert_eq!(decode(&records).0, chunk);
+        }
+        // The answer holds for the rest of the body.
+        let third = encoder.encode(&exchange, &chunk).await.unwrap();
+        assert_eq!(third.is_some(), agreed);
+    }
+    // An owner that refuses the call never answers. The call's end is seen.
+    let mut encoder = encoder(None)
+        .unwrap()
+        .after(Some(BodyZstdAnswer::default()));
+    let large = json(0, 20_000);
+    let (result, ()) = tokio::join!(biased; encoder.encode(&exchange, &large), async {
+        exchange.abort(HttpErrorCode::Cancelled);
+    });
+    assert_eq!(result, Err(PumpError::Stopped));
+}
+
+/// A far end that has not agreed must not send compressed records either.
+#[tokio::test]
+async fn a_response_is_held_to_the_answer() {
+    for (told, accepted) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let answer = BodyZstdAnswer::default();
+        if let Some(told) = told {
+            answer.tell(told);
+        }
+        let download = json(7, 40_000);
+        // Random bytes go plain, so only the response is compressed.
+        let mut upload = Request::new(Rng(6).bytes(8_000));
+        upload.extensions_mut().insert(answer);
+        let (response, handle, device) = round_trip(upload, download.clone()).await;
+        let body = response.into_body().collect().await;
+        assert_eq!(body.is_ok(), accepted, "{told:?}");
+        let error = (!accepted).then_some(HttpErrorCode::BadRecord);
+        assert_eq!(handle.report().await.error, error, "{told:?}");
+        device.await.unwrap();
+    }
 }
 
 // ----- expanding -------------------------------------------------------------
@@ -471,15 +536,67 @@ fn malformed_payloads_are_corrupt() {
     }
 }
 
+/// How long a fuzz test runs, and its random numbers.
+/// `TUNNEL_BODY_ZSTD_FUZZ_SECONDS` runs it for a time instead of a number of
+/// rounds, and `TUNNEL_BODY_ZSTD_FUZZ_SEED` gives it other numbers.
+struct Fuzz {
+    name: &'static str,
+    started: Instant,
+    seconds: Option<u64>,
+    rounds: u64,
+    round: u64,
+}
+
+impl Fuzz {
+    fn start(name: &'static str, rounds: u64) -> (Self, Rng) {
+        let read = |name| {
+            std::env::var(name)
+                .ok()
+                .map(|text| text.parse::<u64>().expect("a whole number"))
+        };
+        let seconds = read("TUNNEL_BODY_ZSTD_FUZZ_SECONDS");
+        let seed = read("TUNNEL_BODY_ZSTD_FUZZ_SEED").unwrap_or(0x7a73_7464);
+        assert_ne!(seed, 0, "a seed of 0 gives no random numbers");
+        let fuzz = Self {
+            name,
+            started: Instant::now(),
+            seconds,
+            rounds,
+            round: 0,
+        };
+        (fuzz, Rng(seed))
+    }
+
+    /// The next round's number, or `None` when the run is over.
+    fn next(&mut self) -> Option<u64> {
+        let done = match self.seconds {
+            Some(seconds) => self.started.elapsed() >= Duration::from_secs(seconds),
+            None => self.round == self.rounds,
+        };
+        if done {
+            return None;
+        }
+        self.round += 1;
+        Some(self.round - 1)
+    }
+
+    /// Say what a timed run did. Shown with `--nocapture`.
+    fn finish(self, counts: &str) {
+        eprintln!(
+            "{}: {} rounds in {} s, {counts}",
+            self.name,
+            self.round,
+            self.started.elapsed().as_secs()
+        );
+    }
+}
+
 /// Seeded arbitrary and mutated payloads, on a new and on a reused context.
-/// `TUNNEL_BODY_ZSTD_FUZZ_SECONDS` runs it for longer, with new seeds.
+/// Each has an allocation of its own exact size, so that AddressSanitizer
+/// sees a read of one byte past it.
 #[test]
 fn hostile_payloads_never_break_the_expander() {
-    let seconds: Option<u64> = std::env::var("TUNNEL_BODY_ZSTD_FUZZ_SECONDS")
-        .ok()
-        .map(|text| text.parse().expect("whole seconds"));
-    let started = Instant::now();
-    let mut rng = Rng(0x7a73_7464);
+    let (mut fuzz, mut rng) = Fuzz::start("expander", 20_000);
     let mut valid = Vec::new();
     for len in [512usize, 513, 700, 2048, 5000, 16_383, 16_384] {
         let mut mixed = json(len, len);
@@ -493,15 +610,8 @@ fn hostile_payloads_never_break_the_expander() {
         }
     }
     let mut reused = expander();
-    let (mut accepted, mut refused, mut round) = (0u64, 0u64, 0u64);
-    loop {
-        let done = match seconds {
-            Some(seconds) => started.elapsed() >= Duration::from_secs(seconds),
-            None => round == 20_000,
-        };
-        if done {
-            break;
-        }
+    let (mut accepted, mut refused) = (0u64, 0u64);
+    while let Some(round) = fuzz.next() {
         let (good, raw) = &valid[rng.below(valid.len())];
         let raw_len = raw.len() as u16;
         let mut block = good[ZSTD_FRAME_PREFIX_LEN..].to_vec();
@@ -543,6 +653,7 @@ fn hostile_payloads_never_break_the_expander() {
                 framed(raw_len, &block)
             }
         };
+        let bytes = bytes.into_boxed_slice();
         let old = expand(&mut reused, &bytes, claimed);
         assert_eq!(old, expand(&mut expander(), &bytes, claimed));
         match old {
@@ -561,10 +672,57 @@ fn hostile_payloads_never_break_the_expander() {
         if round.is_multiple_of(16) {
             assert_eq!(&expand(&mut reused, good, raw_len).unwrap(), raw);
         }
-        round += 1;
     }
+    fuzz.finish(&format!("{accepted} accepted, {refused} refused"));
     // Both outcomes must be reached, or the mutations are not doing much.
     assert!(accepted > 100 && refused > 1000, "{accepted} {refused}");
+}
+
+/// Bodies that a caller or an origin could choose: runs, copies, noise and
+/// text in any order. A compressed one must come back as it was.
+#[test]
+fn hostile_bodies_survive_the_round_trip() {
+    let (mut fuzz, mut rng) = Fuzz::start("round trip", 2_000);
+    let (mut compressor, mut expander) = (compressor(), expander());
+    let (mut hits, mut misses) = (0u64, 0u64);
+    while fuzz.next().is_some() {
+        let len = MIN_ZSTD_RAW_LEN + rng.below(MAX_ZSTD_RAW_LEN - MIN_ZSTD_RAW_LEN + 1);
+        let mut raw = Vec::with_capacity(len);
+        while raw.len() < len {
+            let left = len - raw.len();
+            // Mostly short parts, sometimes the whole rest.
+            let most = 1 << (1 + rng.below(14));
+            let part = 1 + rng.below(left.min(most));
+            match rng.below(5) {
+                0 => raw.extend(rng.bytes(part)),
+                1 => raw.resize(raw.len() + part, rng.next() as u8),
+                2 => raw.extend(json(rng.below(1000), part)),
+                3 => raw.extend((0..part).map(|_| b'a' + rng.below(4) as u8)),
+                _ => {
+                    // A copy from an earlier place, which may overlap itself.
+                    let distance = 1 + rng.below(raw.len().max(1));
+                    for _ in 0..part {
+                        let byte = raw.len().checked_sub(distance).map_or(0, |at| raw[at]);
+                        raw.push(byte);
+                    }
+                }
+            }
+        }
+        let raw = raw.into_boxed_slice();
+        let mut out = Vec::new();
+        match compress(&mut compressor, &raw, &mut out) {
+            Ok(()) => {
+                let sent = out.split_off(RECORD_HEADER_LEN).into_boxed_slice();
+                let back = expand(&mut expander, &sent, raw.len() as u16).unwrap();
+                assert_eq!(back[..], raw[..]);
+                hits += 1;
+            }
+            Err(Miss::LittleSaving | Miss::OverRatio) => misses += 1,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    fuzz.finish(&format!("{hits} compressed, {misses} sent plain"));
+    assert!(hits > 100 && misses > 10, "{hits} {misses}");
 }
 
 #[test]
@@ -670,9 +828,10 @@ impl Drop for NoContexts {
     }
 }
 
-/// Send `upload`, answer with `download`, all on this test's thread.
+/// Send `upload` with its extensions, answer with `download`, all on this
+/// test's thread.
 async fn round_trip(
-    upload: Vec<u8>,
+    upload: Request<Vec<u8>>,
     download: Vec<u8>,
 ) -> (
     Response<ChannelBody>,
@@ -691,6 +850,7 @@ async fn round_trip(
     let config = BridgeConfig::default().with_body_zstd(true);
     let (to_device, device_rx, _) = channel(1 << 18);
     let (to_owner, owner_rx, _) = channel(1 << 18);
+    let sent = upload.body().len();
     let device = tokio::spawn(crate::serve(
         profile.clone(),
         config,
@@ -698,13 +858,13 @@ async fn round_trip(
         to_owner,
         move |request: Request<ChannelBody>| async move {
             let body = request.into_body().collect().await.map_err(|_| ())?;
-            assert_eq!(body.to_bytes().len() as u64, 40_000);
+            assert_eq!(body.to_bytes().len(), sent);
             Ok::<_, ()>(Response::new(ChannelBody::full(download.into())))
         },
     ));
-    let request = Request::post("/echo")
-        .body(ChannelBody::full(upload.into()))
-        .unwrap();
+    let mut request = upload.map(|upload| ChannelBody::full(upload.into()));
+    *request.method_mut() = http::Method::POST;
+    *request.uri_mut() = http::Uri::from_static("/echo");
     let (response, handle) = crate::forward(request, profile, config, to_device, owner_rx).await;
     (response, handle, device)
 }
@@ -716,7 +876,8 @@ async fn without_a_compressor_both_directions_go_plain() {
     let _no_expander = NoContexts::expander();
     let before = body_zstd_totals().misses_compressor_failed;
     let download = json(7, 40_000);
-    let (response, handle, device) = round_trip(json(0, 40_000), download.clone()).await;
+    let (response, handle, device) =
+        round_trip(Request::new(json(0, 40_000)), download.clone()).await;
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body, download);
     assert_eq!(handle.report().await.error, None);
@@ -729,7 +890,7 @@ async fn without_a_compressor_both_directions_go_plain() {
 async fn without_an_expander_the_exit_fails_the_request() {
     let _none = NoContexts::expander();
     let before = body_zstd_totals().local_failures;
-    let (response, handle, device) = round_trip(json(0, 40_000), Vec::new()).await;
+    let (response, handle, device) = round_trip(Request::new(json(0, 40_000)), Vec::new()).await;
     let code = HttpErrorCode::StreamInterrupted;
     let device = device.await.unwrap();
     assert_eq!(
@@ -751,7 +912,7 @@ async fn without_an_expander_the_relay_fails_the_response_body() {
     let _none = NoContexts::expander();
     // Random bytes go plain, so only the response needs a context.
     let upload = Rng(6).bytes(40_000);
-    let (response, handle, device) = round_trip(upload, json(0, 40_000)).await;
+    let (response, handle, device) = round_trip(Request::new(upload), json(0, 40_000)).await;
     let code = HttpErrorCode::StreamInterrupted;
     assert_eq!(response.status(), http::StatusCode::OK);
     let error = response.into_body().collect().await.unwrap_err();

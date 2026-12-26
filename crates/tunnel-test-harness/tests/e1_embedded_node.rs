@@ -67,6 +67,7 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, http::HeaderValue, protocol::frame::coding::CloseCode,
 };
+use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{Catalog, RedisCatalog};
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DEVICE_PROOF_REJECTED_CLOSE_REASON, DeviceProof,
@@ -1299,7 +1300,17 @@ impl Deployment {
             self.keep(format!("host-{index}-stop-failed"), &process);
             return fail(error.to_string());
         }
-        let status = match wait_for_exit(&mut process, Duration::from_secs(30)).await {
+        let exited = CancellationToken::new();
+        let (status, survivors) = tokio::join!(
+            async {
+                let status = wait_for_exit(&mut process, Duration::from_secs(30)).await;
+                exited.cancel();
+                status
+            },
+            self.survivors_keep_serving(index, &exited),
+        );
+        survivors?;
+        let status = match status {
             Ok(status) => status,
             Err(error) => {
                 self.keep(format!("host-{index}-did-not-exit"), &process);
@@ -1314,6 +1325,64 @@ impl Deployment {
             status.success() && stdout.contains("\"event\":\"stopped\""),
             format!("host {index} did not stop in order: {status} {stdout}{stderr}"),
         )
+    }
+
+    /// Call the device through the other hosts while host `index` stops in
+    /// order, until each has served it again without that host (task row
+    /// MPATH-07).
+    ///
+    /// Calls may be refused while the device moves, but no host may go on
+    /// answering that its cluster is unready because the stopped one is away.
+    /// Each did, for five to ten seconds, when a call was on its way to the
+    /// stopping relay at the wrong moment.  And every call ends, those that
+    /// were open when the host stopped too: served whole, or refused.
+    async fn survivors_keep_serving(&self, index: usize, exited: &CancellationToken) -> Gate {
+        const PATIENCE: Duration = Duration::from_secs(1);
+        let ask = |instance: usize| async move {
+            let label = format!("host {instance}, while host {index} stopped");
+            let body = format!("beside-{index}-{}", Uuid::new_v4().simple());
+            let served = format!("{CANARY}{body}");
+            let deadline = Instant::now() + STEP;
+            let mut unready_since = None;
+            loop {
+                let after_exit = exited.is_cancelled();
+                let call = self.echo(0, instance, body.as_bytes());
+                let (status, answer) = timeout(Duration::from_secs(10), call)
+                    .await
+                    .map_err(|_| format!("{label}: a call never ended"))?
+                    .map_err(|error| format!("{label}: a call ended without an answer: {error}"))?;
+                if status == 200 {
+                    require(
+                        answer == served.as_bytes(),
+                        format!("{label}: an echo returned other bytes"),
+                    )?;
+                    if after_exit {
+                        return Ok(());
+                    }
+                    unready_since = None;
+                } else {
+                    let refusal: Value = serde_json::from_slice(&answer).unwrap_or_default();
+                    let code = refusal["code"].as_str().unwrap_or_default().to_owned();
+                    // Without a code it is Envoy that found no ready host.
+                    if !code.is_empty() && code != "CLUSTER_UNREADY" {
+                        // A ready relay said this about the device or its owner.
+                        unready_since = None;
+                    } else if unready_since.get_or_insert_with(Instant::now).elapsed() > PATIENCE {
+                        return fail(format!("{label}: unready for {PATIENCE:?}"));
+                    }
+                    require(
+                        Instant::now() < deadline,
+                        format!("{label}: the device was not served again: {status} {code}"),
+                    )?;
+                }
+                sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let others = (0..self.hosts.len())
+            .filter(|other| *other != index && self.hosts[*other].process.is_some());
+        futures_util::future::try_join_all(others.map(ask))
+            .await
+            .map(drop)
     }
 
     /// Kill host `index` with no chance to release anything.

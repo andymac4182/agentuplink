@@ -18,7 +18,7 @@ use tokio::{
 use crate::{
     addresses,
     beside::OWN_LISTENERS,
-    support::{Connector, Deployment, HTTP_PROXY, Host},
+    support::{BYTE_STREAMS, Connector, Deployment, Host},
 };
 
 /// What the AWS script adds to a relay that has listeners of its own.
@@ -76,7 +76,7 @@ async fn service(listener: TcpListener, connections: Arc<AtomicUsize>) {
 async fn start(settings: &str) -> Deployment {
     let deployment = Deployment::forwarding(settings).await;
     // The settings are for byte streams.
-    let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
+    let file = deployment.settings("home", "").replace(BYTE_STREAMS, "");
     let (native, _) = file.split_once("[adapter]").expect("an adapter");
     deployment.add_file("home", native).await;
     deployment
@@ -295,8 +295,9 @@ async fn the_librarys_open_answers_with_a_stream_or_its_refusal() {
         consumer,
         edge_key: SigningKey::from_pem(&pem).expect("key"),
         open_timeout: Duration::from_secs(5),
+        cluster: None,
     };
-    let tunnels = Tunnels::new(Arc::new(relay), Uuid::new_v4(), None);
+    let tunnels = Tunnels::new(Arc::new(relay), Uuid::new_v4(), None, false);
 
     let refused = tunnels.open(Uuid::new_v4()).await;
     assert!(matches!(refused, Err(TunnelError::Down)), "{refused:?}");
