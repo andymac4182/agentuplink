@@ -52,8 +52,7 @@ use tunnel_cluster::{
 use tunnel_transport::{
     PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
     PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerServerRecv,
-    PeerServerSend, PeerServerStream, PeerSilence, PeerTransportError, PeerTransportOpenStage,
-    TlsIdentity,
+    PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage, TlsIdentity,
 };
 use uuid::Uuid;
 
@@ -1622,16 +1621,8 @@ impl PeerRuntime {
         }
     }
 
-    /// Whether the last pass left a required route without an answer, where
-    /// unreachable peers are tolerated.
-    pub(crate) fn misses_a_route(&self) -> bool {
-        self.readiness.as_ref().is_some_and(|readiness| {
-            let routes = readiness.snapshot();
-            readiness.tolerates_unreachable() && routes.reachable_routes < routes.required_routes
-        })
-    }
-
-    /// Whether the owner that `route` names is such a peer.
+    /// Whether the owner that `route` names is a peer that does not answer,
+    /// where such peers are tolerated.
     pub(crate) fn misses(&self, route: &OwnerRoute) -> bool {
         let OwnerRoute::Remote {
             peer: Some(binding),
@@ -1645,35 +1636,6 @@ impl PeerRuntime {
             readiness.tolerates_unreachable()
                 && readiness.route_refusal(&target) == Some(RouteRefusal::Gone)
         })
-    }
-
-    /// Whether one of `targets` that the last pass did not reach answers now.
-    pub(crate) async fn unreachable_route_answers(&self, targets: Vec<PeerRouteTarget>) -> bool {
-        let Some(readiness) = &self.readiness else {
-            return false;
-        };
-        let missing = targets.into_iter().filter(|target| {
-            readiness
-                .route_readiness(target.node_id())
-                .is_none_or(|route| {
-                    !matches!(
-                        route.state,
-                        PeerProbeState::Reachable | PeerProbeState::CapacityExhausted
-                    )
-                })
-        });
-        // A new link asks again after a second, so give it more than one.
-        let expires_at = TokioInstant::now() + PeerSilence::default().connect;
-        let answers = stream::iter(missing.map(|target| async move {
-            self.probe_route_until(&target, expires_at, &mut false)
-                .await
-                .is_ok()
-        }))
-        .buffer_unordered(MAX_CONCURRENT_PEER_PROBES)
-        .any(|answers| async move { answers });
-        tokio::time::timeout_at(expires_at, answers)
-            .await
-            .unwrap_or(false)
     }
 
     /// Replace the required route set from current verified membership and
