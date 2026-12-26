@@ -663,18 +663,24 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
         server.planned.cancel();
 
         // A request that comes too late is told that nothing ran.
+        // So is one that already finds nobody at the address.
         let late = timeout(PATIENCE, async {
             loop {
                 match exchange(&client, address, "/echo", b"late").await {
-                    Err(PeerTransportError::GoAway) => break true,
-                    // Or it finds that nobody takes connections any more.
-                    Err(error) if error.to_string().contains("refused") => break true,
-                    Err(_) | Ok(_) => sleep(Duration::from_millis(5)).await,
+                    // Over HTTP/3 the refusal can come before the GOAWAY. It
+                    // then says only that nothing ran.
+                    Ok(_) | Err(PeerTransportError::Capacity) => {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(error) => break error,
                 }
             }
         })
         .await?;
-        assert!(late, "{carrier}");
+        assert!(
+            matches!(late, PeerTransportError::GoAway),
+            "{carrier}: {late}"
+        );
 
         // Its successor takes over the address while the first request is
         // still held. New requests go there, and none waits for the old one.
@@ -716,6 +722,49 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
         if let Some(successor) = successor {
             successor.stop().await?;
         }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_finds_only_a_closing_peer_is_told_that_it_never_ran() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    for carrier in PeerCarrier::ALL {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let address = server.address(carrier);
+        let destination = PeerDestination::new(address, SERVER_NAME);
+        let mut held = client.open(destination, post("/hold")).await?;
+        timeout(PATIENCE, server.held.notified()).await?;
+        server.planned.cancel();
+
+        // The client hears that the peer closes, and nobody takes over the
+        // address, while the first request is still open.
+        if carrier != PeerCarrier::Http3 {
+            timeout(PATIENCE, async {
+                while TcpStream::connect(address).await.is_ok() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+        }
+        sleep(Duration::from_millis(100)).await;
+        let late = exchange(&client, address, "/echo", b"late");
+        let late = timeout(PATIENCE, late).await?;
+        assert!(
+            matches!(late, Err(PeerTransportError::GoAway)),
+            "{carrier}: {late:?}"
+        );
+
+        server.release.send_replace(true);
+        held.finish().await?;
+        timeout(PATIENCE, held.recv_response()).await??;
+        while timeout(PATIENCE, held.recv_chunk()).await??.is_some() {}
+        drop(held);
+        let ended = timeout(PATIENCE, server.task).await??;
+        assert!(ended.is_ok(), "{carrier}: {ended:?}");
     }
     Ok(())
 }
@@ -1002,7 +1051,9 @@ async fn many_peers_that_stop_at_once_are_let_go_in_turn() -> TestResult {
         server.planned.cancel();
     }
     sleep(Duration::from_millis(200)).await;
-    let not_there = |answer: &Result<_, PeerTransportError>| matches!(answer, Err(error) if error.to_string().contains("refused"));
+    // The client let the old connection go, and found nobody new.
+    let not_there =
+        |answer: &Result<_, PeerTransportError>| matches!(answer, Err(PeerTransportError::GoAway));
     for (place, (server, ..)) in peers.iter().enumerate() {
         let answer = exchange(&client, server.tcp, "/echo", b"x").await;
         if place < 4 {

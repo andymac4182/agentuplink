@@ -1215,9 +1215,12 @@ where
                 }
                 request = connection.accept() => match request {
                     Some(Ok((_, mut reply))) => reply.send_reset(h2::Reason::REFUSED_STREAM),
-                    // The peer may close as soon as it has its answers,
-                    // before this side has written its last frame.
-                    Some(Err(error)) if error.is_io() && streams.is_empty() => {
+                    // The peer leaves, as it was asked to. How it closes the
+                    // socket depends on the carrier, and so does whether that
+                    // reads as an end or as an error. Its callers know what
+                    // became of any request that was still open.
+                    Some(Err(error)) if error.is_io() => {
+                        tracing::debug!(%error, "a relay peer left during a planned drain");
                         drain.on_event(DrainEvent::H3Complete);
                     }
                     Some(Err(error)) => {
