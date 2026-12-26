@@ -1439,7 +1439,7 @@ struct ReconnectState {
     /// Attempts that failed in a row, and sessions in a row that did not stay
     /// ready for `max`.  Each has a wait that grows by itself: a relay that
     /// accepts and drops at once is met with longer and longer waits, and one
-    /// that serves again owes nothing to the time when it did not (M6-C936).
+    /// that serves again owes nothing to the time when it did not (M6-C941).
     failed: u32,
     ended_soon: u32,
     /// Sessions that became ready in this process.
@@ -4537,7 +4537,7 @@ mod tests {
     }
 
     /// A relay that serves again owes nothing to the time when it did not
-    /// (M6-C936).  In a crash of a full relay the exits that had failed most
+    /// (M6-C941).  In a crash of a full relay the exits that had failed most
     /// often before it stayed away longest.
     #[test]
     fn an_old_outage_does_not_hold_up_an_exits_next_return() {

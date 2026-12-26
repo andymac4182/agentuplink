@@ -60,7 +60,7 @@ use crate::{
 pub(crate) const MAX_CONNECTIONS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a handshake to start, after a place was found for its connection.
-const HANDSHAKE_PATIENCE: Duration = tunnel_identity::rush::PATIENCE;
+const HANDSHAKE_PATIENCE: Duration = tunnel_rush::PATIENCE;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests still running when the relay stops get this long.
 const DRAIN: Duration = Duration::from_secs(5);

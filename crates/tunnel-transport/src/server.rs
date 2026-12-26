@@ -1046,7 +1046,7 @@ const LISTEN_BACKLOG: u32 = 4_096;
 ///
 /// The public listener's is the same. In a crowd all times up to the longest
 /// patience are taken, and whoever has less would find none.
-const HANDSHAKE_PATIENCE: std::time::Duration = tunnel_identity::rush::PATIENCE;
+const HANDSHAKE_PATIENCE: std::time::Duration = tunnel_rush::PATIENCE;
 
 /// Open a public listener.
 ///
