@@ -1844,6 +1844,16 @@ both refuse such a file and change nothing.
 - `subscribe_ms`, in an exit node's `[exports.ID.acp.deadlines]`: set
   `connection_subscribe_ms` and `session_subscribe_ms` to its value. The error
   gives the line and not the name.
+- `[adapter.clerk]` in a customer's settings (T3C-54): sign people in with
+  `[passkeys]` or a `[provider]`. The relay uses the copy that `public add` or
+  `public update` put into Redis, so look there. The relay starts without that
+  customer and logs that it "is not open", while `public list` still shows it as
+  active. This reads only names, and the count of `"label":` is the number of
+  customers:
+
+  ```text
+  redis-cli GET '{public:NAMESPACE}:tenants' | grep -oE '"(label|clerk)":' | sort | uniq -c
+  ```
 - The commands `tunnel-relay check-config` and `tunnel-exit-node check-config`
   are gone from both programs. The two commands above check the files that are
   used; `tunnel-authority check-config` stays.
@@ -1888,8 +1898,9 @@ before that setting existed.
 1. While the newer relay still runs, take the settings below out of each file.
    For a customer's file use the newer program's `tunnel-relay public update`.
 2. Check each file with the **older** programs: `tunnel-relay check-serve-config
-   --config PATH` and `tunnel-exit-node config check --config PATH`. They open
-   nothing, so they can run beside the newer ones.
+   --config PATH`, `tunnel-relay public check --config PATH --tenant FILE` and
+   `tunnel-exit-node config check --config PATH`. They change nothing, so they
+   can run beside the newer ones.
 3. Install the older bundle and start it.
 
 <!-- settings-since: written by scripts/settings-since.py --write -->
