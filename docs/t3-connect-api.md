@@ -28,7 +28,7 @@ sign-in, so a tool that reads OpenAPI can take it from there. The sources are
 
 | Caller | Sends | Gets it from |
 | --- | --- | --- |
-| A signed-in app | `Authorization: Bearer <access token>` | `/oauth/token`, or Clerk where the tenant uses it |
+| A signed-in app | `Authorization: Bearer <access token>` | `/oauth/token` |
 | An app that reaches a machine, or a phone | `Authorization: DPoP <token>` and a `DPoP` proof for this method and address | `/v1/client/dpop-token` |
 | A linked machine | `Authorization: Bearer <credential>` | The answer that linked it |
 

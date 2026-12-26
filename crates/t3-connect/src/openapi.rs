@@ -56,7 +56,7 @@ fn shared() -> Map<String, Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "description": "T3 Code's relay contract, and the sign-in its apps use here.",
     });
-    let bearer = "The access token of a sign-in at this server, or a Clerk session where the tenant uses Clerk.";
+    let bearer = "The access token of a sign-in at this server.";
     document["components"]["securitySchemes"]["clientBearer"]["description"] = bearer.into();
     let exchange = &mut document["paths"]["/v1/client/dpop-token"]["post"];
     exchange["summary"] = "Exchange a sign-in for a DPoP access token".into();

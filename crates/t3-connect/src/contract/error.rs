@@ -302,7 +302,6 @@ impl From<AccessError> for ApiError {
         match error {
             AccessError::Invalid => Self::Auth(AuthReason::InvalidBearer),
             AccessError::NotAuthorized => Self::Auth(AuthReason::NotAuthorized),
-            AccessError::Upstream => Self::Upstream,
             AccessError::Store => Self::Store,
             AccessError::Internal => Self::Internal,
         }

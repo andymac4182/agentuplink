@@ -28,19 +28,16 @@ const SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Everything at a tenant's own address.
 pub fn router(tenant: &Arc<Tenant>) -> Result<Router, String> {
-    let mut router = Router::new()
+    let router = Router::new()
         .route(
             &format!("{ENROLL_PATH}/{{device}}"),
             post(enroll)
                 .delete(leave)
                 .layer(DefaultBodyLimit::max(2 * MAX_REQUEST_BYTES)),
         )
-        .route("/", get(front_page));
-    if tenant.provider.is_some() || tenant.passkeys.is_some() {
-        router = router
-            .merge(signin::token_routes().layer(axum::middleware::from_fn(signin::for_any_page)))
-            .merge(signin::page_routes());
-    }
+        .route("/", get(front_page))
+        .merge(signin::token_routes().layer(axum::middleware::from_fn(signin::for_any_page)))
+        .merge(signin::page_routes());
     let noted = axum::middleware::from_fn_with_state(tenant.clone(), refusals::note);
     let router = router.route_layer(noted).with_state(tenant.clone());
     Ok(match &tenant.adapter {

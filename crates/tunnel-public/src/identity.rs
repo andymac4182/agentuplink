@@ -1,13 +1,9 @@
 //! Who a caller is, and whether the operator lets them in.
 
-use std::sync::Arc;
-
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tunnel_catalog::CatalogError;
 
 use crate::{
-    adapter::ForeignPeople,
     digest::{base64url, sha256},
     grants::{Grant, Grants},
     passkeys,
@@ -15,11 +11,8 @@ use crate::{
     store::{Record, Store, StoreError},
 };
 
-/// Accounts the relay named.  A foreign issuer's own ids may not look like
-/// this.
+/// Accounts the relay named.
 const ACCOUNT_PREFIX: &str = "acct_";
-/// How old what a foreign issuer said may be.
-const FOREIGN_PERSON_SECONDS: i64 = 60 * 60;
 
 /// Why nobody gets in with what they showed, or not now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,8 +21,6 @@ pub enum AccessError {
     Invalid,
     /// Known, and not let in.
     NotAuthorized,
-    /// Another issuer does not answer.
-    Upstream,
     Store,
     Internal,
 }
@@ -39,7 +30,6 @@ impl std::fmt::Display for AccessError {
         formatter.write_str(match self {
             Self::Invalid => "the credential is not valid",
             Self::NotAuthorized => "the account is not let in",
-            Self::Upstream => "the issuer does not answer",
             Self::Store => "Redis failed",
             Self::Internal => "internal error",
         })
@@ -96,7 +86,6 @@ pub struct Identity {
     /// Whether people the relay knows by itself count.
     passkeys: bool,
     grants: Grants,
-    foreign: Option<Arc<dyn ForeignPeople>>,
 }
 
 fn account(issuer: &str, subject: &str) -> String {
@@ -105,12 +94,7 @@ fn account(issuer: &str, subject: &str) -> String {
 }
 
 impl Identity {
-    pub fn new(
-        store: Store,
-        settings: &TenantSettings,
-        grants: Grants,
-        foreign: Option<Arc<dyn ForeignPeople>>,
-    ) -> Self {
+    pub fn new(store: Store, settings: &TenantSettings, grants: Grants) -> Self {
         let provider = settings.provider.as_ref();
         Self {
             store,
@@ -119,7 +103,6 @@ impl Identity {
             issuer: provider.map(|provider| provider.issuer.trim_end_matches('/').to_owned()),
             trust_unverified: provider.is_some_and(|provider| provider.trust_unverified_email),
             grants,
-            foreign,
         }
     }
 
@@ -130,19 +113,10 @@ impl Identity {
     /// The account of a person.  It says which provider vouched, so the same
     /// subject at two providers is two accounts.
     pub fn account_of(&self, person: &Person) -> String {
-        // Its own apps know such a person by the issuer's id.
-        if self.is_foreign(person) {
-            return person.subject.clone();
-        }
         if person.issuer == passkeys::ISSUER {
             return passkeys::account(&person.subject);
         }
         account(&person.issuer, &person.subject)
-    }
-
-    fn is_foreign(&self, person: &Person) -> bool {
-        let foreign = self.foreign.as_ref();
-        foreign.is_some_and(|foreign| foreign.issuer() == person.issuer)
     }
 
     /// The addresses that count as a person's under the present settings.
@@ -167,18 +141,10 @@ impl Identity {
             let named = |name: &String| self.access.blocks_name(name);
             return self.passkeys && !person.name.as_ref().is_some_and(named);
         }
-        let by_provider = self.issuer.as_ref() == Some(&person.issuer)
-            && (self.access.any_user || self.access.subjects.contains(&person.subject));
-        let foreign = self.is_foreign(person);
-        by_provider
-            || ((self.issuer.as_ref() == Some(&person.issuer) || foreign)
-                && self.access.admits_address(&self.addresses_of(person)))
-            || (foreign && self.admits_foreign(&person.subject))
-    }
-
-    fn admits_foreign(&self, subject: &str) -> bool {
-        let foreign = self.foreign.as_ref();
-        foreign.is_some_and(|foreign| foreign.admits(subject))
+        self.issuer.as_ref() == Some(&person.issuer)
+            && (self.access.any_user
+                || self.access.subjects.contains(&person.subject)
+                || self.access.admits_address(&self.addresses_of(person)))
     }
 
     /// Whether the settings let a person in who signed in at that time.
@@ -232,10 +198,6 @@ impl Identity {
         if self.access.blocks(account) {
             return Ok(false);
         }
-        // A foreign issuer's people need no record when the operator named them.
-        if !account.starts_with(ACCOUNT_PREFIX) && self.admits_foreign(account) {
-            return Ok(true);
-        }
         let person = self.person(account).await?;
         Ok(person.is_some_and(|person| self.admits_since(&person, given_at)))
     }
@@ -244,7 +206,6 @@ impl Identity {
         if self.is_allowed_since(&account, signed_in_at).await? {
             return Ok(account);
         }
-        // What an operator needs to add a foreign person.
         tracing::warn!(
             "public: refused account {}: not let in by the tenant's settings",
             account.escape_debug()
@@ -252,12 +213,12 @@ impl Identity {
         Err(AccessError::NotAuthorized)
     }
 
-    /// The account behind a bearer token of any kind.
+    /// The account behind a bearer token.
     ///
     /// # Errors
     /// Whoever is not let in, and what does not answer.
     pub async fn authenticate(&self, token: &str) -> Result<String, AccessError> {
-        self.account_behind(token, false, |_| true).await
+        self.authenticate_app(token, |_| true).await
     }
 
     /// The account behind a token that an app holds.  `may` says which of the
@@ -270,38 +231,10 @@ impl Identity {
         token: &str,
         may: impl Fn(&str) -> bool,
     ) -> Result<String, AccessError> {
-        self.account_behind(token, true, may).await
-    }
-
-    async fn account_behind(
-        &self,
-        token: &str,
-        app: bool,
-        may: impl Fn(&str) -> bool,
-    ) -> Result<String, AccessError> {
-        if let Some(grant) = self.grants.by_access_token(token).await? {
-            if !may(&grant.client_id) {
-                return Err(AccessError::Invalid);
-            }
-            return self.allowed(grant.account, grant.created_at).await;
-        }
-        let foreign = self.foreign.as_ref().ok_or(AccessError::Invalid)?;
-        let subject = foreign.subject(token, app).await?;
-        if subject.is_empty() || subject.starts_with(ACCOUNT_PREFIX) {
-            return Err(AccessError::Invalid);
-        }
-        if foreign.knows_people() {
-            let known = self.person(&subject).await?;
-            let oldest = Utc::now().timestamp() - FOREIGN_PERSON_SECONDS;
-            if known.is_none_or(|known| known.seen_at < oldest) {
-                match foreign.person(&subject).await {
-                    Ok(person) => self.remember(&subject, &person).await?,
-                    // What is known still decides.
-                    Err(_) => tracing::warn!("public: {} does not answer", foreign.issuer()),
-                }
-            }
-        }
-        self.allowed(subject, i64::MAX).await
+        let grant = self.grants.by_access_token(token).await?;
+        let grant = grant.filter(|grant| may(&grant.client_id));
+        let grant = grant.ok_or(AccessError::Invalid)?;
+        self.allowed(grant.account, grant.created_at).await
     }
 
     /// The mail addresses that are proven to be an account's.

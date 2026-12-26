@@ -679,59 +679,6 @@ subject_claim = "id"
     deployment.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn clerk_is_one_provider_among_others() {
-    let deployment = Deployment::empty().await;
-    let file = format!(
-        "label = \"clerk\"\nname = \"Clerk\"\n[adapter]\nkind = \"t3-connect\"\n[adapter.clerk]\nissuer = \"{}\"\nca_file = \"ca.pem\"\n\
-         oauth_client_ids = [\"cli\"]\nusers = [\"user_ann\"]",
-        deployment.provider.issuer
-    );
-    deployment.add_file("clerk", &file).await;
-    let clerk = deployment.tenant("clerk");
-    let token = |typ: &str, claims: Value| deployment.provider.clerk_token(typ, &claims);
-    let session = |user: &str| token("JWT", json!({ "sub": user, "aud": "t3-code-relay" }));
-
-    assert_eq!(clerk.lists(&session("user_ann")).await, StatusCode::OK);
-    let scope = "environment:status";
-    assert_eq!(
-        exchange(&clerk, &session("user_ann"), "t3-web", scope).await,
-        StatusCode::OK
-    );
-    // The command line's token lists machines and cannot become an app's.
-    let cli = token("at+jwt", json!({ "sub": "user_ann", "client_id": "cli" }));
-    assert_eq!(clerk.lists(&cli).await, StatusCode::OK);
-    assert_eq!(
-        exchange(&clerk, &cli, "t3-web", scope).await,
-        StatusCode::UNAUTHORIZED
-    );
-    for wrong in [
-        session("user_eve"),
-        token("JWT", json!({ "sub": "user_ann", "aud": "other" })),
-        token("at+jwt", json!({ "sub": "user_ann", "client_id": "other" })),
-        token(
-            "JWT",
-            json!({ "sub": "user_ann", "aud": "t3-code-relay", "exp": 1 }),
-        ),
-        token(
-            "JWT",
-            json!({ "sub": "user_ann", "aud": "t3-code-relay", "iss": "https://a.test" }),
-        ),
-    ] {
-        assert_eq!(clerk.lists(&wrong).await, StatusCode::UNAUTHORIZED);
-    }
-    // A tenant with nothing but Clerk signs nobody in itself.
-    let answer = clerk.get(&authorize_path(WEB, &[], &verifier())).await;
-    assert!(!answer.headers.contains_key(header::LOCATION));
-
-    // And Clerk's tokens are nothing to a tenant that does not have it.
-    deployment.add("home", "").await;
-    let home = deployment.tenant("home");
-    assert_eq!(home.lists(&session("ann")).await, StatusCode::UNAUTHORIZED);
-    deployment.stop().await;
-}
-
 /// Every request asks the settings of that moment, whatever let the person in.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]

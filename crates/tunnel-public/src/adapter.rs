@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use tunnel_catalog::PublicAddress;
 
 use crate::{
-    identity::{AccessError, Person},
+    identity::AccessError,
     settings::TenantSettings,
     signin::Client,
     store::{HeldRequest, Store, StoreError},
@@ -63,11 +63,6 @@ pub trait Opened: Send + Sync {
         Vec::new()
     }
 
-    /// People who come with tokens of another issuer.
-    fn people(&self) -> Option<Arc<dyn ForeignPeople>> {
-        None
-    }
-
     /// More members of the tenant's OpenID discovery document.
     fn discovery(&self, _tenant: &TenantSettings) -> Map<String, Value> {
         Map::new()
@@ -104,25 +99,4 @@ pub trait Opened: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<HeaderMap>, AccessError>> {
         Box::pin(async { Ok(None) })
     }
-}
-
-/// An issuer that signs people in elsewhere.
-pub trait ForeignPeople: Send + Sync {
-    fn issuer(&self) -> &str;
-
-    /// Whether the operator let this person in by the issuer's id of them.
-    fn admits(&self, subject: &str) -> bool;
-
-    /// The issuer's id of the person behind a token.  `app` when it has to be
-    /// one that an app of theirs holds.
-    fn subject<'a>(
-        &'a self,
-        token: &'a str,
-        app: bool,
-    ) -> BoxFuture<'a, Result<String, AccessError>>;
-
-    /// Whether [`Self::person`] can be asked.
-    fn knows_people(&self) -> bool;
-
-    fn person<'a>(&'a self, subject: &'a str) -> BoxFuture<'a, Result<Person, AccessError>>;
 }

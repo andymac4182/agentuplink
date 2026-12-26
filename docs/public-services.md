@@ -518,7 +518,7 @@ session.
 | --- | --- |
 | Public names, the listener, forwarding, shares | The other program's API and errors |
 | Tenants: directory, settings, commands | Its own table in a tenant's file |
-| Sign-in: the OAuth server and the provider client | Its client IDs and scopes, as data; foreign tokens |
+| Sign-in: the OAuth server and the provider client | Its client IDs and scopes, as data |
 | Joining, connector tokens, the connector protocol | Whatever ends in a connector token |
 | Requests held while a device is away | The envelope the program expects around one |
 

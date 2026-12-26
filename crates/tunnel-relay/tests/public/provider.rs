@@ -131,7 +131,6 @@ impl Provider {
         });
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
-            // Clerk's keys are found from its issuer alone.
             .route("/.well-known/jwks.json", get(keys))
             .route("/token", post(token))
             .route("/userinfo", get(information))
@@ -186,16 +185,6 @@ impl Provider {
             );
         });
         format!("{}?code={code}&state={state}", back.path())
-    }
-
-    /// A token as Clerk signs them.
-    pub fn clerk_token(&self, typ: &str, claims: &Value) -> String {
-        let now = Utc::now().timestamp();
-        let claims = altered(
-            json!({ "iss": self.issuer, "iat": now, "exp": now + 60 }),
-            claims,
-        );
-        sign(&self.shared.keys, "RS256", typ, &claims)
     }
 }
 

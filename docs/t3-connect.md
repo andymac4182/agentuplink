@@ -34,14 +34,13 @@ answers with.
 T3 Code derives its sign-in addresses from the domain inside a Clerk key. The
 relay answers at those addresses itself, asks for a passkey or sends people on
 to your provider, so the key a host is given holds the tenant's own domain and
-Clerk is not involved.
+no Clerk account is involved.
 
 | T3 Code part | Can it use this server? |
 | --- | --- |
 | Host (`t3 serve`, `t3 connect`, the background service) | Yes, from our fork, with a few environment variables. No Clerk. |
 | Web, desktop and mobile apps as T3 publishes them | No. Their server and Clerk key are fixed when they are built. |
-| The same apps, built by you with your own Clerk application | Yes, for a tenant with an `[adapter.clerk]` table. |
-| The same apps, changed to sign in at an address a person types | Yes, for any tenant. They need [the relay's sign-in](#signing-in) in place of Clerk's. |
+| The same apps, changed to sign in at an address a person types | Yes. They need [the relay's sign-in](#signing-in) in place of Clerk's. |
 
 The published apps can still add one host by its address and a pairing code.
 That uses the tunnel and none of the rest. `t3 auth pairing create` prints a
@@ -174,25 +173,6 @@ was paired with a machine directly, on the same network or by its tunnel
 address, because the machine itself lets that phone in. Someone signed in on an
 unmanaged device can also still see the names of their own machines, and link or
 unlink them.
-
-### With Clerk
-
-A tenant can also accept a Clerk application's tokens, which T3 Code's own apps
-send when you build them with your Clerk key. Use this table beside
-`[provider]` or `[passkeys]`, or in place of them:
-
-```toml
-[adapter.clerk]
-issuer = "https://clerk.example.com"      # the Frontend API URL
-oauth_client_ids = ["..."]                # the command line's OAuth client
-users = ["user_..."]                      # or any_user = true
-# secret_key_file = "clerk"  # for opaque tokens and verified addresses
-```
-
-T3 Code's `docs/operations/02_connect-setup.md` describes the application: a
-JWT template with the audience `t3-code-relay`, and a public OAuth client.
-Without `[provider]` and `[passkeys]`, hosts keep Clerk's own values and only
-`T3CODE_RELAY_URL` is the tenant's.
 
 ## Design
 
@@ -365,5 +345,5 @@ No phone, app screen or MDM is part of it.
 
 On the AWS demo, behind the real CloudFront, only its [first
 answers](../deploy/aws/t3-connect.md#what-was-tested) were tested. Nobody has signed
-in there. Not tested at all: a commercial provider, a real Clerk application, a real browser or phone with a
+in there. Not tested at all: a commercial provider, a real browser or phone with a
 passkey, and the web, desktop and mobile apps themselves.

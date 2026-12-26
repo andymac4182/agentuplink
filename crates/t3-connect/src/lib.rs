@@ -13,7 +13,6 @@ mod activity;
 mod api;
 mod app;
 mod apps;
-mod clerk;
 pub mod contract;
 mod environment;
 mod hooks;
@@ -34,16 +33,15 @@ use serde_json::{Map, Value, json};
 use tunnel_catalog::PublicAddress;
 use tunnel_public::{
     Adapter, Opened, Tenant, TenantSettings,
-    adapter::{BoxFuture, ForeignPeople},
+    adapter::BoxFuture,
     identity::AccessError,
     signin::Client,
     store::{HeldRequest, Store, StoreError},
 };
 
 pub use sealed_push::{SealedPushMetrics, sealed_push_metrics};
-pub use settings::{ClerkSettings, SealedPushSettings, T3Settings};
+pub use settings::{SealedPushSettings, T3Settings};
 
-use clerk::Clerk;
 use records::Records;
 use sealed_push::Gateway;
 
@@ -52,11 +50,13 @@ pub struct T3Connect;
 
 struct OpenT3Connect {
     settings: T3Settings,
-    clerk: Option<Arc<Clerk>>,
     sealed_push: Option<Arc<Gateway>>,
 }
 
 fn read(table: &Map<String, Value>) -> Result<T3Settings, String> {
+    if table.contains_key("clerk") {
+        return Err("[adapter.clerk] is not supported any more: remove it, and sign people in with [passkeys] or a [provider]".into());
+    }
     serde_json::from_value(Value::Object(table.clone()))
         .map_err(|error| format!("[adapter]: {error}"))
 }
@@ -66,9 +66,9 @@ impl Adapter for T3Connect {
         "t3-connect"
     }
 
-    fn check(&self, tenant: &TenantSettings, table: &mut Map<String, Value>) -> Result<(), String> {
+    fn check(&self, _: &TenantSettings, table: &mut Map<String, Value>) -> Result<(), String> {
         let mut settings = read(table)?;
-        settings.normalize(tenant)?;
+        settings.normalize()?;
         if let Ok(Value::Object(normal)) = serde_json::to_value(settings) {
             *table = normal;
         }
@@ -82,11 +82,6 @@ impl Adapter for T3Connect {
         secrets: &Path,
     ) -> Result<Arc<dyn Opened>, String> {
         let settings = read(table)?;
-        let clerk = settings
-            .clerk
-            .clone()
-            .map(|clerk| Clerk::new(clerk, secrets).map(Arc::new))
-            .transpose()?;
         let sealed_push = settings
             .sealed_push
             .as_ref()
@@ -94,7 +89,6 @@ impl Adapter for T3Connect {
             .transpose()?;
         Ok(Arc::new(OpenT3Connect {
             settings,
-            clerk,
             sealed_push,
         }))
     }
@@ -107,11 +101,7 @@ impl Adapter for T3Connect {
         Box::pin(async move { Records(store.clone()).forget_account(account).await })
     }
 
-    fn guide(&self, tenant: &TenantSettings, _: &Map<String, Value>, origin: &str) -> String {
-        if tenant.provider.is_none() && tenant.passkeys.is_none() {
-            return "Set T3CODE_RELAY_URL to this address on each host, beside Clerk's own settings."
-                .to_owned();
-        }
+    fn guide(&self, _: &TenantSettings, _: &Map<String, Value>, origin: &str) -> String {
         let host = origin.trim_start_matches("https://");
         let key = STANDARD.encode(format!("{host}$"));
         let cli = apps::CLI_CLIENT_ID;
@@ -128,11 +118,6 @@ impl Adapter for T3Connect {
 impl Opened for OpenT3Connect {
     fn clients(&self) -> Vec<Client> {
         apps::clients(&self.settings.web_origins)
-    }
-
-    fn people(&self) -> Option<Arc<dyn ForeignPeople>> {
-        let clerk = self.clerk.clone()?;
-        Some(clerk)
     }
 
     fn discovery(&self, tenant: &TenantSettings) -> Map<String, Value> {
@@ -179,5 +164,21 @@ impl Opened for OpenT3Connect {
         request: &'a HeldRequest,
     ) -> BoxFuture<'a, Result<Option<HeaderMap>, AccessError>> {
         Box::pin(hooks::seal(tenant, address, request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_for_clerk_is_refused_by_name() {
+        let table = Map::from_iter([("clerk".to_owned(), json!({ "issuer": "https://a.test" }))]);
+        let error = read(&table).unwrap_err();
+        assert!(
+            error.starts_with("[adapter.clerk] is not supported"),
+            "{error}"
+        );
+        assert!(read(&Map::new()).is_ok());
     }
 }

@@ -239,8 +239,7 @@ impl Registry {
             service.config.origin(&settings.label),
             settings.session_days,
         );
-        let foreign = adapter.as_ref().and_then(|adapter| adapter.people());
-        let identity = Identity::new(store.clone(), &settings, grants, foreign);
+        let identity = Identity::new(store.clone(), &settings, grants);
         let passkeys = settings
             .passkeys
             .map(|_| {

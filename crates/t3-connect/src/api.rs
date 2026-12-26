@@ -37,9 +37,7 @@ use tunnel_public::{
 use crate::{
     activity,
     app::App,
-    apps,
-    clerk::OPAQUE_PREFIX,
-    environment, hooks, host_requests,
+    apps, environment, hooks, host_requests,
     link::{self, TunnelClaim, authenticate_credential, authenticate_environment},
     openapi,
     records::EnvironmentOwner,
@@ -121,9 +119,6 @@ fn bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
     authorization(headers, "bearer").ok_or(ApiError::Auth(AuthReason::InvalidBearer))
 }
 
-/// How often one network may show a token that only Clerk's API can check.
-const OPAQUE_TOKENS_PER_WINDOW: u32 = 100;
-
 /// A signed-in user.
 struct User(String);
 
@@ -132,16 +127,6 @@ impl FromRequestParts<Arc<App>> for User {
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Failure> {
         let token = bearer(&parts.headers)?;
-        // Every one of these is a question to Clerk's API, junk included.
-        if token.starts_with(OPAQUE_PREFIX)
-            && let Some(client) = parts.extensions.get::<ClientAddress>()
-            && !app
-                .within_rate("opaque-token", *client, OPAQUE_TOKENS_PER_WINDOW)
-                .await
-                .map_err(ApiError::from)?
-        {
-            return Err(ApiError::Upstream.into());
-        }
         Ok(Self(app.identity.authenticate(token).await?))
     }
 }

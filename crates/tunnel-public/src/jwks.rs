@@ -15,7 +15,7 @@ const LEEWAY_SECONDS: u64 = 5;
 
 /// Every algorithm with a public key.  An HMAC would make the published key
 /// the secret.
-pub const PUBLIC_KEY_ALGORITHMS: &[Algorithm] = &[
+const PUBLIC_KEY_ALGORITHMS: &[Algorithm] = &[
     Algorithm::RS256,
     Algorithm::RS384,
     Algorithm::RS512,
@@ -36,9 +36,7 @@ pub enum TokenError {
 
 pub struct Expected<'a> {
     pub issuer: &'a str,
-    /// `None` leaves the audience to the caller.
-    pub audience: Option<&'a str>,
-    pub algorithms: &'a [Algorithm],
+    pub audience: &'a str,
 }
 
 pub struct KeySet {
@@ -76,7 +74,7 @@ impl KeySet {
         header: &Header,
         expected: &Expected<'_>,
     ) -> Result<T, TokenError> {
-        if !expected.algorithms.contains(&header.alg) {
+        if !PUBLIC_KEY_ALGORITHMS.contains(&header.alg) {
             return Err(TokenError::Invalid("algorithm"));
         }
         let encoded = token.split('.').next().unwrap_or_default();
@@ -107,16 +105,8 @@ impl KeySet {
         validation.leeway = LEEWAY_SECONDS;
         validation.validate_nbf = true;
         validation.set_issuer(&[expected.issuer]);
-        match expected.audience {
-            Some(audience) => {
-                validation.set_audience(&[audience]);
-                validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
-            }
-            None => {
-                validation.validate_aud = false;
-                validation.set_required_spec_claims(&["exp", "iss", "sub"]);
-            }
-        }
+        validation.set_audience(&[expected.audience]);
+        validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
         let issued = jsonwebtoken::decode::<IssuedAt>(token, &key, &validation)
             .map_err(|_| TokenError::Invalid("claims or signature"))?;
         #[allow(clippy::cast_precision_loss)]

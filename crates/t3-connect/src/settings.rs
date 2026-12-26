@@ -1,13 +1,8 @@
 //! `[adapter]` with `kind = "t3-connect"` in a tenant's file.
 
 use serde::{Deserialize, Serialize};
-use tunnel_public::settings::{TenantSettings, https_url, is_file_name};
+use tunnel_public::settings::{https_url, is_file_name};
 use url::Url;
-
-use crate::contract::jwt::normalize_issuer;
-
-/// The audience T3 Code's own web, desktop and mobile apps ask Clerk for.
-const T3_CODE_AUDIENCE: &str = "t3-code-relay";
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -19,10 +14,6 @@ pub struct T3Settings {
     /// The web app that T3 Code's own links are sent on to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_app_url: Option<String>,
-    /// Also accept the tokens of a Clerk application, which is what T3
-    /// Code's apps have when nothing in them is changed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clerk: Option<ClerkSettings>,
     /// Where alerts go that a machine encrypted for a phone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_push: Option<SealedPushSettings>,
@@ -39,39 +30,8 @@ pub struct SealedPushSettings {
     pub ca_file: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClerkSettings {
-    /// The application's Frontend API URL.
-    pub issuer: String,
-    /// Defaults to `<issuer>/.well-known/jwks.json`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub jwks_uri: Option<String>,
-    #[serde(default = "default_audience")]
-    pub audience: String,
-    /// OAuth clients whose access tokens are accepted, the T3 Code CLI's.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub oauth_client_ids: Vec<String>,
-    /// A Clerk secret key in the secrets directory.  Lets the relay check
-    /// opaque Clerk tokens and learn people's verified addresses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_key_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ca_file: Option<String>,
-    /// Clerk's ids of the people who may.  `access.emails` and
-    /// `access.email_domains` let people in too when there is a secret key.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub users: Vec<String>,
-    #[serde(default)]
-    pub any_user: bool,
-}
-
-fn default_audience() -> String {
-    T3_CODE_AUDIENCE.to_owned()
-}
-
 impl T3Settings {
-    pub(crate) fn normalize(&mut self, tenant: &TenantSettings) -> Result<(), String> {
+    pub(crate) fn normalize(&mut self) -> Result<(), String> {
         for origin in &mut self.web_origins {
             *origin = web_origin(origin)?;
         }
@@ -80,15 +40,6 @@ impl T3Settings {
         }
         if let Some(sealed_push) = &mut self.sealed_push {
             sealed_push.normalize()?;
-        }
-        if let Some(clerk) = &mut self.clerk {
-            clerk.normalize()?;
-            let by_address = clerk.secret_key_file.is_some() && tenant.access.by_address();
-            if !clerk.any_user && clerk.users.is_empty() && !by_address {
-                return Err("[adapter.clerk] lets nobody in: set users or any_user, or secret_key_file together with access.emails".into());
-            }
-        } else if tenant.provider.is_none() && tenant.passkeys.is_none() {
-            return Err("a tenant needs [passkeys], a [provider] or [adapter.clerk]".into());
         }
         Ok(())
     }
@@ -135,75 +86,19 @@ impl SealedPushSettings {
     }
 }
 
-impl ClerkSettings {
-    fn normalize(&mut self) -> Result<(), String> {
-        self.issuer = normalize_issuer(&self.issuer);
-        https_url(&self.issuer, "adapter.clerk.issuer")?;
-        if let Some(url) = &self.jwks_uri {
-            https_url(url, "adapter.clerk.jwks_uri")?;
-        }
-        if self.audience.is_empty() {
-            return Err("adapter.clerk.audience must not be empty".into());
-        }
-        for (what, file) in [
-            ("secret_key_file", &self.secret_key_file),
-            ("ca_file", &self.ca_file),
-        ] {
-            if file.as_deref().is_some_and(|file| !is_file_name(file)) {
-                return Err(format!(
-                    "adapter.clerk.{what} must be the name of a file in the secrets directory"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn jwks_uri(&self) -> String {
-        self.jwks_uri
-            .clone()
-            .unwrap_or_else(|| format!("{}/.well-known/jwks.json", self.issuer))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn read(tenant: &str, table: &str) -> Result<T3Settings, String> {
-        let tenant = TenantSettings::parse(&format!(
-            "label = \"home\"\nname = \"Home\"\n{tenant}\n[adapter]\nkind = \"t3-connect\"\n"
-        ))?;
+    fn read(table: &str) -> Result<T3Settings, String> {
         let mut settings: T3Settings = toml::from_str(table).map_err(|error| error.to_string())?;
-        settings.normalize(&tenant)?;
+        settings.normalize()?;
         Ok(settings)
-    }
-
-    const CLERK: &str = "[clerk]\nissuer = \"https://clerk.example.test/\"\n";
-
-    #[test]
-    fn a_tenant_may_have_only_clerk_when_clerk_lets_someone_in() {
-        assert!(read("", "").is_err(), "nowhere to sign in");
-        assert!(read("", CLERK).is_err(), "nobody is let in");
-        let users = format!("{CLERK}users = [\"user_1\"]\n");
-        let clerk = read("", &users).unwrap().clerk.unwrap();
-        assert_eq!(clerk.issuer, "https://clerk.example.test");
-        assert_eq!(clerk.audience, T3_CODE_AUDIENCE);
-        // Addresses are known only through Clerk's API.
-        let access = "[access]\nemails = [\"ann@example.test\"]";
-        assert!(read(access, CLERK).is_err());
-        assert!(read(access, &format!("{CLERK}secret_key_file = \"key\"\n")).is_ok());
-        assert!(read(access, &format!("{CLERK}secret_key_file = \"../key\"\n")).is_err());
     }
 
     #[test]
     fn a_push_gateway_is_an_https_origin() {
-        let with = |gateway: &str| {
-            let users = format!("{CLERK}users = [\"user_1\"]\n");
-            read(
-                "",
-                &format!("{users}[sealed_push]\ngateway = \"{gateway}\"\n"),
-            )
-        };
+        let with = |gateway: &str| read(&format!("[sealed_push]\ngateway = \"{gateway}\"\n"));
         // As T3 Code spells the address it compares this with.
         let settings = with("https://Push.example.test/").unwrap();
         assert_eq!(
@@ -223,8 +118,7 @@ mod tests {
 
     #[test]
     fn a_web_app_is_an_https_origin() {
-        let users = format!("{CLERK}users = [\"user_1\"]\n");
-        let with = |origin: &str| read("", &format!("web_origins = [\"{origin}\"]\n{users}"));
+        let with = |origin: &str| read(&format!("web_origins = [\"{origin}\"]\n"));
         assert_eq!(
             with("https://App.example.test/").unwrap().web_origins,
             ["https://app.example.test"]

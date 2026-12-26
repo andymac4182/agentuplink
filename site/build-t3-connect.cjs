@@ -33,7 +33,7 @@ const parts = {
   },
   provider: {
     name: 'Sign-in provider',
-    ours: 'Any OpenID Connect or OAuth 2.0 provider, Clerk included. The relay is its client, and is itself the OAuth server that T3 Code sees. With passkeys you need no provider.',
+    ours: 'Any OpenID Connect or OAuth 2.0 provider. The relay is its client, and is itself the OAuth server that T3 Code sees. With passkeys you need no provider.',
     theirs: 'Clerk, with T3\'s own application.',
     differs: 'You choose the provider and who may come in: by email address, email domain or the provider\'s ID of a person. Or you invite each person to a passkey.',
   },
@@ -394,7 +394,7 @@ const comparison = [
   ['Who carries the traffic', 'Cloudflare\'s network. T3\'s relay is not in the path.', 'Your relay. Its location and bandwidth set the speed.'],
   ['In front of the relay', 'Cloudflare\'s network', 'Nothing, or <a href="#cloudfront">a CloudFront distribution</a>'],
   ['Accounts and API', 'T3\'s relay, a Cloudflare Worker', 'An adapter inside your relay'],
-  ['Sign-in', 'Clerk', '<a href="#sign-in">Passkeys</a> with no provider, or any OpenID Connect or OAuth 2.0 provider, Clerk included'],
+  ['Sign-in', 'Clerk', '<a href="#sign-in">Passkeys</a> with no provider, or any OpenID Connect or OAuth 2.0 provider'],
   ['Stored state', 'Postgres at PlanetScale', 'Your Redis'],
   ['Webhooks held while offline', 'A Durable Object for each link', 'Your Redis, with the same day and 100 for each webhook'],
   ['Separate groups', 'None: one shared service with accounts', 'Tenants, each with its own address, sign-in and keys'],
@@ -411,7 +411,6 @@ const missing = [
 const apps = [
   ['T3 Code on the machine you code on', 'Yes, from our fork', 'It needs a change that starts the exit node. The change is in <a href="https://github.com/andymac4182/t3code">our fork</a> and not in T3\'s releases yet.'],
   ['Web, desktop and phone apps from T3', 'By pairing code only', 'They can\'t sign in to your relay. They can add one machine by its public name and a pairing code.'],
-  ['The same apps, built with your own Clerk application', 'Yes, by design', 'For a tenant that accepts Clerk. Not tried with a real Clerk application.'],
   ['The same apps, changed to sign in at an address you type', 'Yes', 'Changed web and desktop apps passed against an earlier relay, all on one computer. The changed phone app hasn\'t been on a real phone. None of them is published yet.'],
 ];
 
@@ -463,7 +462,7 @@ function render({ code, table, note }) {
       <li><strong>Passed on one computer:</strong> T3 Code from our fork, with passkeys made in software and a stand-in for CloudFront. Two people linked a machine each, and neither could reach the other's. A person who was removed lost access within 10 seconds.</li>
       <li><strong>Recovered by itself there:</strong> an app was working again within a minute after the relay restarted, every connection was closed, a machine lost its network, or Redis restarted with its data.</li>
       <li><strong>Doesn't recover by itself yet:</strong> when the whole server restarts, Redis and the relay together, the relay stays down until an operator runs a command.</li>
-      <li><strong>Not tested:</strong> a passkey from a real phone or laptop, linking a machine to the live demo, this version with the apps' own screens, an app left open for a day, a commercial sign-in provider, a real Clerk application, and Windows machines.</li>
+      <li><strong>Not tested:</strong> a passkey from a real phone or laptop, linking a machine to the live demo, this version with the apps' own screens, an app left open for a day, a commercial sign-in provider, and Windows machines.</li>
     </ul>
     <p>Read ${guide('', 'the design and its limits')}. T3's side of this page comes from ${t3('docs/internals/06_t3-connect.md', 'its T3 Connect notes')} and ${t3('infra/relay/README.md', 'its relay\'s source')}, read on 25 December 2026. Both can change.</p>`;
 }

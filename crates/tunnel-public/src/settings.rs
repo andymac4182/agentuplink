@@ -285,8 +285,8 @@ impl TenantSettings {
             }
         }
         self.access.normalize()?;
-        if self.provider.is_none() && self.passkeys.is_none() && self.adapter.is_none() {
-            return Err("a tenant needs [passkeys] or a [provider]".into());
+        if self.provider.is_none() && self.passkeys.is_none() {
+            return Err("a tenant needs [passkeys] or a [provider] to sign people in".into());
         }
         if self.provider.is_some() && self.access.is_empty() {
             return Err(
@@ -387,8 +387,7 @@ impl AccessSettings {
         Ok(())
     }
 
-    #[must_use]
-    pub fn by_address(&self) -> bool {
+    fn by_address(&self) -> bool {
         !self.emails.is_empty() || !self.email_domains.is_empty()
     }
 

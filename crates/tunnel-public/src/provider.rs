@@ -20,7 +20,7 @@ use crate::{
     digest::{base64url, sha256},
     https::{FetchError, HttpsClient},
     identity::Person,
-    jwks::{Expected, KeySet, PUBLIC_KEY_ALGORITHMS, TokenError},
+    jwks::{Expected, KeySet, TokenError},
     settings::{ClientAuth, ProviderSettings, is_address},
 };
 
@@ -378,8 +378,7 @@ impl Provider {
                 &header,
                 &Expected {
                     issuer,
-                    audience: Some(client_id),
-                    algorithms: PUBLIC_KEY_ALGORITHMS,
+                    audience: client_id,
                 },
             )
             .await

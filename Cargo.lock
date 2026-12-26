@@ -3628,7 +3628,6 @@ dependencies = [
  "chrono",
  "http",
  "http-body-util",
- "jsonwebtoken",
  "redis",
  "serde",
  "serde_json",
@@ -3641,7 +3640,6 @@ dependencies = [
  "tunnel-public",
  "url",
  "uuid",
- "zeroize",
 ]
 
 [[package]]
