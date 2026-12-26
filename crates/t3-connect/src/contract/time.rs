@@ -12,7 +12,3 @@ pub fn parse_iso(text: &str) -> Option<DateTime<Utc>> {
         .ok()
         .map(|at| at.with_timezone(&Utc))
 }
-
-pub fn from_seconds(seconds: i64) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(seconds, 0)
-}

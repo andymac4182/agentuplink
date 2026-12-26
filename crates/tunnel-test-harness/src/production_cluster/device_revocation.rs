@@ -761,7 +761,6 @@ impl super::ProductionCluster {
                 tunnel_exit_node::connect(ConnectOptions {
                     config: profile.config,
                     cancellation: CancellationToken::new(),
-                    profile: TransportProfile::M2,
                 }),
             )
             .await
@@ -858,7 +857,6 @@ impl super::ProductionCluster {
                 tunnel_exit_node::connect(ConnectOptions {
                     config: profile_b.config,
                     cancellation: CancellationToken::new(),
-                    profile: TransportProfile::M2,
                 }),
             )
             .await

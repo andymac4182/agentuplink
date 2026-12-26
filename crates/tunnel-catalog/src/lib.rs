@@ -120,16 +120,6 @@ pub trait Catalog: Send + Sync {
             .map(|consumer| (consumer, None)))
     }
 
-    /// Compatibility spelling for the consumer-authentication boundary.
-    async fn authenticate_consumer(
-        &self,
-        issuer: &str,
-        subject: &str,
-        tenant_id: Option<Uuid>,
-    ) -> Result<Option<AuthenticatedConsumer>, CatalogError> {
-        self.resolve_consumer(issuer, subject, tenant_id).await
-    }
-
     /// Take an authorization snapshot whose validity is bounded from the
     /// authoritative read start.  `read_started_at` is supplied by the caller
     /// so a relay can anchor its monotonic deadline before queueing work.
@@ -351,11 +341,6 @@ pub trait Catalog: Send + Sync {
     /// Release only an exact owner token.  Cleanup from a stale process cannot
     /// delete a successor's lease.
     async fn release_owner(&self, token: &OwnerToken) -> Result<bool, CatalogError>;
-
-    /// Compatibility spelling for owner-epoch cleanup paths.
-    async fn release_epoch(&self, token: &OwnerToken) -> Result<bool, CatalogError> {
-        self.release_owner(token).await
-    }
 
     /// Read the current owner token for diagnostics and direct routing.
     async fn current_owner(
@@ -582,8 +567,6 @@ pub type SharedCatalog = std::sync::Arc<dyn Catalog>;
 /// The `CatalogError::Conflict` detail [`Catalog::resolve_device`] returns for
 /// a credential that is not valid yet.
 pub const RESOLVE_NOT_YET_VALID: &str = "device credential is not yet valid";
-
-pub const MAX_AUTHORIZATION_SNAPSHOT: chrono::Duration = chrono::Duration::seconds(5);
 
 #[cfg(test)]
 mod tests {

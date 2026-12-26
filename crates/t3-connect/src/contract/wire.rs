@@ -14,10 +14,6 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
-/// The kind of an endpoint this server carries.  T3 Code runs the exit node
-/// for it.
-pub const MANAGED_PROVIDER_KIND: &str = "t3_relay";
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedEndpoint {
