@@ -748,3 +748,23 @@ async fn a_service_with_a_queue_moves_only_its_own_calls() {
     assert!(alone[0] * 3 > alone[1], "{alone:?} of the one with a queue");
     assert!(beside[0] * 20 < beside[1], "{beside:?} of the other");
 }
+
+/// Calls have waited at one exit here. The next one here, which has shown
+/// nothing yet, is taken to be like it.
+#[tokio::test(start_paused = true)]
+async fn an_exit_here_learns_from_the_one_beside_it() {
+    let mut relay = Relay::new(64, &[HERE, ALSO_HERE, THERE]);
+    let _ = relay.order();
+    for exit in [HERE, ALSO_HERE, THERE] {
+        relay.answered(exit, 20 * MS, false).await;
+    }
+    let _both = [relay.to(HERE), relay.to(ALSO_HERE)];
+    relay.told(THERE, 0);
+    assert_ne!(relay.mostly(), THERE, "nobody has waited yet");
+    let two = relay.many(HERE, 2);
+    advance(40 * MS).await;
+    two.iter().for_each(|call| call.answered(false));
+    drop(two);
+    relay.told(THERE, 0);
+    assert_eq!(relay.mostly(), THERE);
+}

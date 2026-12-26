@@ -109,10 +109,11 @@ pub(crate) struct ExitLoad {
     uneven: AtomicU32,
     /// How many calls the exit runs side by side before they wait for each
     /// other, as far as their times have shown, in parts of a call. 0 before
-    /// one that began beside another has shown anything.
+    /// calls that began beside another have shown anything.
     fits: AtomicU32,
-    /// The last call at more than `fits` waited for no other.
-    fitted: AtomicBool,
+    /// The parts of the last call at more than `fits` if it waited for no
+    /// other, and 0 once as many have.
+    fitted: AtomicU32,
     /// One did not, and none has been seen to wait since.
     rising: AtomicBool,
     /// The share of calls that failed lately, of [`WHOLE`].
@@ -179,7 +180,7 @@ impl ExitLoad {
             alone: AtomicU32::new(0),
             uneven: AtomicU32::new(0),
             fits: AtomicU32::new(0),
-            fitted: AtomicBool::new(false),
+            fitted: AtomicU32::new(0),
             rising: AtomicBool::new(false),
             failing: AtomicU32::new(0),
             others: AtomicU32::new(0),
@@ -225,7 +226,7 @@ impl ExitLoad {
         self.alone.store(0, Relaxed);
         self.uneven.store(0, Relaxed);
         self.fits.store(0, Relaxed);
-        self.fitted.store(false, Relaxed);
+        self.fitted.store(0, Relaxed);
         self.rising.store(false, Relaxed);
         self.failing.store(0, Relaxed);
     }
@@ -266,15 +267,18 @@ impl ExitLoad {
             return;
         }
         self.rising.store(quick, Relaxed);
-        let again = self.fitted.swap(quick && fits > 0, Relaxed);
+        let before = self.fitted.load(Relaxed);
+        if quick && before == 0 {
+            self.fitted.store(depth, Relaxed);
+            return;
+        }
+        if quick || depth <= before {
+            self.fitted.store(0, Relaxed);
+        }
         let now = match (fits, quick) {
+            // Where so many fit there is mostly no queue at all.
+            (_, true) => depth + if depth >= WIDE { depth / 2 } else { 0 },
             (0, false) => less,
-            (0, true) => depth,
-            (_, true) if again => {
-                self.fitted.store(false, Relaxed);
-                // Where so many fit there is mostly no queue at all.
-                depth + if depth >= WIDE { depth / 2 } else { 0 }
-            }
             (_, false) if fits > less => fits - (fits - less).div_ceil(4),
             _ => return,
         };
@@ -634,6 +638,15 @@ impl Loads {
         let busy = |(_, view): &(Uuid, View)| (view.full, view.unanswered);
         let fewest = |of: &mut Vec<(Uuid, View)>| of.sort_by_key(busy);
         fewest(&mut good_here);
+        // An exit that has not shown it yet is taken for the slowest beside
+        // it. Else each would let calls wait to find out the same.
+        let shown = good_here.iter().map(|(_, view)| view.fits);
+        let least = shown.filter(|&fits| fits > 0).min();
+        if let (Some((_, view)), Some(least)) = (good_here.first_mut(), least)
+            && view.fits == 0
+        {
+            view.fits = least;
+        }
         // Those without a free place come last, and are no choice.
         good_there.sort_by_key(|(_, view)| view.full);
         let free = good_there.partition_point(|(_, view)| !view.full);

@@ -66,12 +66,15 @@ one that is slow or fails moves no calls to the exit's other services.
 1. Among the exits of this relay, the one with the fewest unanswered calls
    comes first. Equal ones take turns.
 2. A call leaves this relay when that exit has no place left. It also leaves
-   when the exit has at least three unanswered calls, at least two more than
-   the other, and this call would likely wait there. The relay learns how many
-   calls fit side by side: calls that took no longer than a lone one show that
-   so many do. The next one waits, or the calls that run fill half of the
-   exit's places. Many calls that don't wait for each other are no reason to
+   when the other has fewer unanswered calls and this call would likely wait
+   here for longer than the other takes. The relay learns how many calls fit
+   side by side for each service: calls that took no longer than a lone one,
+   give or take what lone ones differ by, show that so many do. While that is
+   not known, a call leaves behind three unanswered ones, if the other has at
+   least two fewer. Many calls that don't wait for each other are no reason to
    leave, and neither is an exit that is slower even when nothing waits there.
+   One call in 128 stays all the same, and one in eight while that goes well,
+   so that an exit that recovers or gets more workers gets its calls back.
    If the other lately answers in less than half the time that this one needs
    at its quickest, the call need not be likely to wait.
 3. The other exit is the less busy one of two picked at random from those with
