@@ -68,6 +68,27 @@ A pair of relays keeps one connection each way, and it takes 128 calls at a
 time, on every transport. The next call waits for a place. A long-lived socket,
 such as an open terminal, holds its place as long as it is open.
 
+For more, let a relay open more connections as calls need them, and let it take
+more from each of the others at once:
+
+```toml
+[cluster]
+peer_connections = 80   # 1 to 512, each takes 128 calls
+
+[limits]
+peer_hop_mib = 64       # 4 to 1024, for each other relay
+```
+
+- `peer_connections` is the most that this relay opens to each other one. It
+  opens them as calls come and closes the unused ones.
+- `peer_hop_mib` is the most memory that forwarded HTTP from one other relay
+  can hold here while nobody reads it. Every call that nobody reads keeps up to
+  192 KiB of it, and less as it fills, so that others still get through. When
+  many calls are stuck at once, each keeps at least its first piece, up to
+  64 KiB. So 4 MiB can be used up by 64 stuck downloads, and 64 MiB by 1,000.
+- The other relay learns the number when a call is opened. One that is older
+  keeps to 4 MiB.
+
 ## What "plain" leaves open
 
 The relays' own mutual TLS 1.3 connection runs end to end on all five. With

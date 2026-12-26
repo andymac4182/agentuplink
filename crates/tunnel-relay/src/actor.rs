@@ -5975,7 +5975,9 @@ impl RelayHandle {
             peer_consumer_diagnostics: PeerConsumerDiagnostics::default(),
             peer_fault_diagnostics: PeerFaultDiagnostics::default(),
             http_forward_diagnostics: HttpForwardDiagnostics::default(),
-            http_hop_aggregates: crate::http::forward::HopAggregates::default(),
+            http_hop_aggregates: crate::http::forward::HopAggregates::new(
+                options.limits.peer_hop_mib * 1024 * 1024,
+            ),
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),

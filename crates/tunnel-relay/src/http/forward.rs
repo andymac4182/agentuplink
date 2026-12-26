@@ -70,7 +70,7 @@ use crate::body_zstd::{HopOutcome, RefusedCall, exchange_label, log_refused_call
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
-use crate::peer_runtime::PeerBodyZstd;
+use crate::peer_runtime::{HttpHopTerms, PeerBodyZstd, offered_hop_credit};
 
 mod aggregate;
 pub(crate) mod authorization;
@@ -3700,6 +3700,7 @@ async fn open_remote_http_admission(
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
     ask_body_zstd: bool,
+    aggregate: &HopAggregate,
 ) -> Result<(RemoteConsumerAdmission, PeerBodyZstd), PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
@@ -3718,12 +3719,21 @@ async fn open_remote_http_admission(
         }),
     );
     let exchange = peer
-        .open_with_diagnostics(route, envelope, diagnostic, ask_body_zstd)
+        .open_http(
+            route,
+            envelope,
+            diagnostic,
+            HttpHopTerms {
+                body_zstd: ask_body_zstd,
+                credit: aggregate.offer(),
+            },
+        )
         .await?;
     let (send, recv) = exchange.split();
     let mut admission = RemoteConsumerAdmission::new(request_id, send, recv);
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
     let response = admission.accept_response().await?;
+    aggregate.offered(offered_hop_credit(response.headers()));
     Ok((admission, PeerBodyZstd::read(response.headers())))
 }
 
@@ -3838,6 +3848,7 @@ pub(crate) async fn handle_peer_http_stream(
         return Err(PeerRuntimeError::Closed);
     };
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
+    aggregate.offered(offered_hop_credit(request.request().headers()));
     let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
     let mut registration = match handle
         .open_http_stream(
@@ -3909,7 +3920,13 @@ pub(crate) async fn handle_peer_http_stream(
         admission_context.clone(),
     );
     let (mut send, recv) = request.split();
-    if let Err(error) = send.accept_http_stream(body_zstd).await {
+    if let Err(error) = send
+        .accept_http_stream(HttpHopTerms {
+            body_zstd,
+            credit: aggregate.offer(),
+        })
+        .await
+    {
         let _ = handle
             .close_echo_stream_with_cause(key, stream_id, operation_id, None)
             .await;
@@ -4844,6 +4861,7 @@ mod tests {
     /// return the peak in-flight and queued aggregate bytes.
     async fn saturate(limit: usize) -> (u64, u64, Vec<HopPair>, Vec<JoinHandle<bool>>) {
         let send_aggregate = HopAggregate::new(limit);
+        send_aggregate.offered(limit as u64);
         let receive_aggregate = HopAggregate::new(limit);
         let mut pairs = Vec::new();
         let mut writers = Vec::new();

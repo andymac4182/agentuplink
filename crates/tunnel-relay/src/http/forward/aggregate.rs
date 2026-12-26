@@ -18,7 +18,9 @@
 //!   send aggregate for this relay bounds it; a violation closes the stream.
 //!
 //! With half the connection ceiling per direction, both directions together
-//! stay within 8 MiB.
+//! stay within 8 MiB.  A relay with many calls can offer more for what it
+//! receives (`peer_hop_mib`).  It says so when a stream is opened, so a relay
+//! that does not know of it, or offers nothing, keeps to this bound.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,7 +46,10 @@ pub(crate) struct HopAggregate {
     send_high_water: AtomicU64,
     receive_high_water: AtomicU64,
     changed: Notify,
-    limit: u64,
+    /// What the peer takes, as it last said.
+    send_limit: AtomicU64,
+    /// What this relay takes, as it tells the peer.
+    receive_limit: u64,
 }
 
 impl HopAggregate {
@@ -55,8 +60,22 @@ impl HopAggregate {
             send_high_water: AtomicU64::new(0),
             receive_high_water: AtomicU64::new(0),
             changed: Notify::new(),
-            limit: limit as u64,
+            send_limit: AtomicU64::new(HOP_AGGREGATE_BYTES.min(limit) as u64),
+            receive_limit: limit as u64,
         })
+    }
+
+    /// What this relay takes from the peer, for it to know.
+    pub(crate) const fn offer(&self) -> u64 {
+        self.receive_limit
+    }
+
+    /// The peer said how much it takes.  A smaller amount than before, after
+    /// it was restarted, takes back nothing that is under way.
+    pub(crate) fn offered(&self, bytes: u64) {
+        if self.send_limit.swap(bytes, Ordering::AcqRel) < bytes {
+            self.changed.notify_waiters();
+        }
     }
 
     /// Wait until `cost` more in-flight bytes fit, then charge them.
@@ -81,13 +100,14 @@ impl HopAggregate {
             // A single chunk larger than the whole bound still proceeds once
             // nothing else is in flight, so no stream can wedge.
             let own = own();
+            let limit = self.send_limit.load(Ordering::Acquire);
             let charged =
                 self.sent_in_flight
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |in_flight| {
                         let next = in_flight.saturating_add(cost);
-                        let fair = own == 0
-                            || own.saturating_add(cost) <= self.limit.saturating_sub(in_flight);
-                        (in_flight == 0 || (next <= self.limit && fair)).then_some(next)
+                        let fair =
+                            own == 0 || own.saturating_add(cost) <= limit.saturating_sub(in_flight);
+                        (in_flight == 0 || (next <= limit && fair)).then_some(next)
                     });
             if let Ok(before) = charged {
                 self.send_high_water
@@ -116,7 +136,9 @@ impl HopAggregate {
         let charged =
             self.received_queued
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                    queued.checked_add(bytes).filter(|next| *next <= self.limit)
+                    queued
+                        .checked_add(bytes)
+                        .filter(|next| *next <= self.receive_limit)
                 });
         match charged {
             Ok(before) => {
@@ -171,8 +193,10 @@ struct HopAggregateLookup {
 /// The map is owned by one registry task, started by the first lookup on the
 /// runtime that performs it; every clone of this handle reaches the same
 /// task, which ends when the last clone is dropped.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct HopAggregates {
+    /// What each peer may have under way to this relay.
+    receive_limit: usize,
     lookups: Arc<OnceLock<mpsc::Sender<HopAggregateLookup>>>,
     /// Set by the first lookup that found the registry task gone, so that
     /// is logged once per relay.
@@ -185,7 +209,21 @@ impl std::fmt::Debug for HopAggregateLookup {
     }
 }
 
+impl Default for HopAggregates {
+    fn default() -> Self {
+        Self::new(HOP_AGGREGATE_BYTES)
+    }
+}
+
 impl HopAggregates {
+    pub(crate) fn new(receive_limit: usize) -> Self {
+        Self {
+            receive_limit,
+            lookups: Arc::default(),
+            registry_gone_logged: Arc::default(),
+        }
+    }
+
     /// The shared aggregate for `peer_node`.  Idle entries are evicted
     /// before the bounded map grows past the peer destination bound.
     ///
@@ -195,7 +233,7 @@ impl HopAggregates {
     pub(crate) async fn for_peer(&self, peer_node: &str) -> Option<Arc<HopAggregate>> {
         let lookups = self.lookups.get_or_init(|| {
             let (lookups, queued) = mpsc::channel(HOP_AGGREGATE_LOOKUP_QUEUE);
-            tokio::spawn(run_registry(queued));
+            tokio::spawn(run_registry(queued, self.receive_limit));
             lookups
         });
         let (reply, answer) = oneshot::channel();
@@ -218,7 +256,7 @@ impl HopAggregates {
     }
 }
 
-async fn run_registry(mut lookups: mpsc::Receiver<HopAggregateLookup>) {
+async fn run_registry(mut lookups: mpsc::Receiver<HopAggregateLookup>, receive_limit: usize) {
     let mut map: HashMap<String, Arc<HopAggregate>> = HashMap::new();
     while let Some(HopAggregateLookup { peer_node, reply }) = lookups.recv().await {
         let aggregate = match map.get(&peer_node) {
@@ -227,7 +265,7 @@ async fn run_registry(mut lookups: mpsc::Receiver<HopAggregateLookup>) {
                 if map.len() >= tunnel_transport::DEFAULT_PEER_DESTINATIONS {
                     map.retain(|_, aggregate| Arc::strong_count(aggregate) > 1);
                 }
-                let aggregate = HopAggregate::new(HOP_AGGREGATE_BYTES);
+                let aggregate = HopAggregate::new(receive_limit);
                 map.insert(peer_node, Arc::clone(&aggregate));
                 aggregate
             }
@@ -310,6 +348,38 @@ mod tests {
                 aggregate.release_send(PIECE);
             }
         }
+    }
+
+    /// A relay sends more than the usual bound only once the peer has offered
+    /// it, and keeps to a smaller offer after that.
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_goes_by_what_the_peer_offers() {
+        const USUAL: u64 = HOP_AGGREGATE_BYTES as u64;
+        let aggregate = HopAggregate::new(8 * HOP_AGGREGATE_BYTES);
+        assert_eq!(aggregate.offer(), 8 * USUAL);
+        assert!(aggregate.charge_receive(8 * USUAL));
+        assert!(!aggregate.charge_receive(1));
+        assert!(
+            aggregate
+                .acquire_send(|| 0, USUAL, std::future::pending())
+                .await
+        );
+        let more = {
+            let aggregate = Arc::clone(&aggregate);
+            tokio::spawn(async move {
+                aggregate
+                    .acquire_send(|| 0, 1, std::future::pending())
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(!more.is_finished(), "the peer has offered nothing yet");
+        aggregate.offered(2 * USUAL);
+        assert!(more.await.expect("join"));
+        aggregate.offered(USUAL);
+        assert!(!aggregate.acquire_send(|| 0, 1, async {}).await);
+        aggregate.release_send(2);
+        assert!(aggregate.acquire_send(|| 0, 1, async {}).await);
     }
 
     #[test]

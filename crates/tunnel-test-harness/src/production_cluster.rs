@@ -6487,6 +6487,7 @@ async fn start_relay(
         http_open_reservations: false,
         http_window_large_pool: false,
         http_wide_credit_mib: tunnel_relay::DEFAULT_HTTP_WIDE_CREDIT_MIB,
+        peer_hop_mib: tunnel_relay::DEFAULT_PEER_HOP_MIB,
         http_open_profile: Default::default(),
         // As an operator who sets nothing gets it.
         http_body_zstd: tunnel_relay::RelayLimits::default().http_body_zstd,

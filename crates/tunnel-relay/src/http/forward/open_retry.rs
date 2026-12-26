@@ -145,6 +145,7 @@ pub(super) async fn open_exchange(
         request_id.clone(),
         fault.diagnostic(),
         ask_body_zstd,
+        &aggregate,
     );
     match timeout(state.limits.operation_timeout, open).await {
         Ok(Ok((admission, body_zstd))) => {

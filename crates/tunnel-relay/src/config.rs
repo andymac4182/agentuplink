@@ -52,6 +52,12 @@ const STANDARD_RECORDS_PER_STREAM: usize = 128;
 /// trip within one data centre, less than one across a city or over Wi-Fi.
 pub const DEFAULT_HTTP_BODY_ZSTD_MIN_RTT: Duration = Duration::from_millis(2);
 
+/// The default of [`RelayLimits::peer_hop_mib`], which is also what a relay
+/// that does not offer more takes.
+pub const DEFAULT_PEER_HOP_MIB: usize = 4;
+/// The most that [`RelayLimits::peer_hop_mib`] can be.
+pub(crate) const MAX_PEER_HOP_MIB: usize = 1024;
+
 /// The default of [`RelayLimits::http_wide_credit_mib`]: more than the streams
 /// a relay admits by default can be granted.
 pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
@@ -141,6 +147,11 @@ pub struct RelayLimits {
     /// bounds it.  A stream that opens while it is used up gets the ordinary
     /// window for as long as it lasts.
     pub http_wide_credit_mib: usize,
+    /// What each other relay may have under way to this one for all HTTP that
+    /// they forward to each other, in MiB.  It is held only by what nobody
+    /// reads.  Above 4, the other relay is told, and one that does not know of
+    /// it keeps to 4.
+    pub peer_hop_mib: usize,
     pub operation_timeout: Duration,
 }
 
@@ -166,6 +177,7 @@ impl Default for RelayLimits {
             http_body_zstd: true,
             http_body_zstd_min_rtt: DEFAULT_HTTP_BODY_ZSTD_MIN_RTT,
             http_wide_credit_mib: DEFAULT_HTTP_WIDE_CREDIT_MIB,
+            peer_hop_mib: DEFAULT_PEER_HOP_MIB,
             operation_timeout: Duration::from_secs(30),
         }
     }
@@ -327,6 +339,9 @@ impl RelayLimits {
             return Err(ConfigError::Invalid(
                 "http_body_zstd_min_rtt_ms must be 0..=1000",
             ));
+        }
+        if !(DEFAULT_PEER_HOP_MIB..=MAX_PEER_HOP_MIB).contains(&self.peer_hop_mib) {
+            return Err(ConfigError::Invalid("peer_hop_mib must be 4..=1024"));
         }
         if !(1..=1_048_576).contains(&self.http_wide_credit_mib) {
             return Err(ConfigError::Invalid(
@@ -1170,6 +1185,10 @@ pub struct ServeConfig {
     /// way, in MiB ([`RelayLimits::http_wide_credit_mib`]).
     #[serde(default = "default_http_wide_credit_mib")]
     pub http_wide_credit_mib: usize,
+    /// What each other relay may have under way to this one, in MiB
+    /// ([`RelayLimits::peer_hop_mib`]).
+    #[serde(default = "default_peer_hop_mib")]
+    pub peer_hop_mib: usize,
     /// Opt in on new sessions only. Old exits retain their ordinary challenge.
     #[serde(default)]
     pub http_open_reservations: bool,
@@ -1720,6 +1739,7 @@ impl ServeConfig {
         limits.http_window_kib = self.http_window_kib;
         limits.http_window_large_pool = self.http_window_large_pool;
         limits.http_wide_credit_mib = self.http_wide_credit_mib;
+        limits.peer_hop_mib = self.peer_hop_mib;
         limits.http_open_reservations = self.http_open_reservations;
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;
@@ -2427,6 +2447,10 @@ fn default_max_pending_operations_per_owner() -> usize {
 
 fn default_max_queue_messages() -> usize {
     RelayLimits::default().max_queue_messages
+}
+
+fn default_peer_hop_mib() -> usize {
+    DEFAULT_PEER_HOP_MIB
 }
 
 fn default_http_wide_credit_mib() -> usize {

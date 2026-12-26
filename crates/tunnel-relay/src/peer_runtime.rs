@@ -160,6 +160,8 @@ const PEER_ADMISSION_CAPACITY: &str = "capacity";
 /// ingress drops its cached route so that retry performs a fresh lookup.
 const PEER_ADMISSION_OWNER_CHANGED: &str = "owner_changed";
 const PEER_ERROR_EXECUTION_HEADER: &str = "x-agent-tunnel-execution";
+use crate::http::forward::HOP_AGGREGATE_BYTES;
+
 const PEER_ERROR_CODE_HEADER: &str = "x-agent-tunnel-error-code";
 const PEER_RETRYABLE_HEADER: &str = "x-agent-tunnel-retryable";
 const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
@@ -168,6 +170,12 @@ const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
 /// so the stream then stays plain.
 pub(crate) const PEER_BODY_ZSTD_HEADER: &str = "x-agent-tunnel-body-zstd";
 const PEER_BODY_ZSTD_V1: &str = "v1";
+/// On a forwarded HTTP request and on the owner's answer: how many bytes the
+/// sender of this takes from the other relay at once, for all HTTP together.
+/// An older relay ignores it and keeps to [`HOP_AGGREGATE_BYTES`].
+const PEER_HOP_CREDIT_HEADER: &str = "x-agent-tunnel-hop-credit";
+/// The most that is believed of what the other relay says it takes.
+const MAX_HOP_CREDIT: u64 = (crate::config::MAX_PEER_HOP_MIB * 1024 * 1024) as u64;
 pub(crate) const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
 /// Retry hint for a request whose owner relay is excused as absent
 /// (E1-14).  One route refresh interval: the soonest a returned peer can be
@@ -1935,7 +1943,8 @@ impl PeerRuntime {
         route: &OwnerRoute,
         envelope: RequestEnvelope,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, None, None, false).await
+        self.open_inner(route, envelope, None, None, HttpHopTerms::default())
+            .await
     }
 
     /// Open one request through the ordinary validation/readiness path while
@@ -1956,7 +1965,7 @@ impl PeerRuntime {
             envelope,
             diagnostic,
             Some((barrier, scope, budget)),
-            false,
+            HttpHopTerms::default(),
         )
         .await
     }
@@ -1973,7 +1982,22 @@ impl PeerRuntime {
         diagnostic: &PeerOpenDiagnostic,
         body_zstd: bool,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, Some(diagnostic), None, body_zstd)
+        let asks = HttpHopTerms {
+            body_zstd,
+            credit: 0,
+        };
+        self.open_http(route, envelope, diagnostic, asks).await
+    }
+
+    /// Open a forwarded HTTP stream on these terms.
+    pub(crate) async fn open_http(
+        &self,
+        route: &OwnerRoute,
+        envelope: RequestEnvelope,
+        diagnostic: &PeerOpenDiagnostic,
+        asks: HttpHopTerms,
+    ) -> Result<PeerExchange, PeerRuntimeError> {
+        self.open_inner(route, envelope, Some(diagnostic), None, asks)
             .await
     }
 
@@ -1983,7 +2007,7 @@ impl PeerRuntime {
         envelope: RequestEnvelope,
         diagnostic: Option<&PeerOpenDiagnostic>,
         admission_barrier: Option<(&PeerAdmissionBarrier, PeerAdmissionScope, Duration)>,
-        body_zstd: bool,
+        asks: HttpHopTerms,
     ) -> Result<PeerExchange, PeerRuntimeError> {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::Validation);
@@ -2029,9 +2053,7 @@ impl PeerRuntime {
             .header("content-type", "application/octet-stream")
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
-        if body_zstd {
-            set_body_zstd(request.headers_mut());
-        }
+        asks.write(request.headers_mut());
         let readiness_target = PeerRouteTarget::from_verified_binding(binding);
         // A route the refresh pass currently excuses as absent is not
         // routable (E1-14).  Answer at once instead of spending the peer
@@ -2246,7 +2268,7 @@ impl PeerRuntime {
     ) -> Result<Vec<u8>, PeerRuntimeError> {
         let framed_body = frame_consumer_unary_body(body)?;
         let exchange = self
-            .open_inner(route, envelope, diagnostic, None, false)
+            .open_inner(route, envelope, diagnostic, None, HttpHopTerms::default())
             .await?;
         let (mut send, mut recv) = exchange.split();
         if let Some(diagnostic) = diagnostic {
@@ -2937,6 +2959,41 @@ impl PeerBodyZstd {
     }
 }
 
+/// What one relay tells the other about a forwarded HTTP stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HttpHopTerms {
+    /// It can handle, or uses, BODY_ZSTD records.
+    pub(crate) body_zstd: bool,
+    /// What it takes at once ([`HopAggregate::offer`]).
+    pub(crate) credit: u64,
+}
+
+impl HttpHopTerms {
+    fn write(self, headers: &mut axum::http::HeaderMap) {
+        if self.body_zstd {
+            set_body_zstd(headers);
+        }
+        // Nothing is said of the usual amount, so the bytes stay as they were.
+        if self.credit > HOP_AGGREGATE_BYTES as u64 {
+            headers.insert(PEER_HOP_CREDIT_HEADER, self.credit.into());
+        }
+    }
+}
+
+/// How much the other relay takes at once.
+pub(crate) fn offered_hop_credit(headers: &axum::http::HeaderMap) -> u64 {
+    let usual = HOP_AGGREGATE_BYTES as u64;
+    let mut values = headers.get_all(PEER_HOP_CREDIT_HEADER).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .map_or(usual, |bytes: u64| bytes.clamp(usual, MAX_HOP_CREDIT)),
+        _ => usual,
+    }
+}
+
 fn set_body_zstd(headers: &mut axum::http::HeaderMap) {
     headers.insert(
         PEER_BODY_ZSTD_HEADER,
@@ -2959,20 +3016,17 @@ impl InboundPeerSend {
         send_server_response(&mut self.send, response, self.admission_context.as_ref()).await
     }
 
-    /// Accept a forwarded HTTP stream, telling the ingress whether it uses
-    /// BODY_ZSTD records.
+    /// Accept a forwarded HTTP stream on these terms.
     pub(crate) async fn accept_http_stream(
         &mut self,
-        body_zstd: bool,
+        terms: HttpHopTerms,
     ) -> Result<(), PeerRuntimeError> {
         let mut response = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/octet-stream")
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
-        if body_zstd {
-            set_body_zstd(response.headers_mut());
-        }
+        terms.write(response.headers_mut());
         self.respond_with_headers(response).await
     }
 
@@ -3533,6 +3587,36 @@ mod tests {
         PeerRecordDecoder,
     };
     use tunnel_transport::DEFAULT_PEER_BODY_CHUNK_BYTES;
+
+    #[test]
+    fn the_hop_credit_header_counts_only_once_and_never_below_the_usual() {
+        let usual = HOP_AGGREGATE_BYTES as u64;
+        for (values, expected) in [
+            (&[][..], usual),
+            (&["67108864"], 67_108_864),
+            (&["1"], usual),
+            (&["99999999999999"], MAX_HOP_CREDIT),
+            (&["-1"], usual),
+            (&["many"], usual),
+            (&["67108864", "67108864"], usual),
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            for value in values {
+                headers.append(PEER_HOP_CREDIT_HEADER, value.parse().expect("value"));
+            }
+            assert_eq!(offered_hop_credit(&headers), expected, "{values:?}");
+        }
+        for (credit, said) in [(0, false), (usual, false), (2 * usual, true)] {
+            let mut headers = axum::http::HeaderMap::new();
+            let terms = HttpHopTerms {
+                credit,
+                ..HttpHopTerms::default()
+            };
+            terms.write(&mut headers);
+            assert_eq!(!headers.is_empty(), said);
+            assert_eq!(offered_hop_credit(&headers), credit.max(usual));
+        }
+    }
 
     #[test]
     fn the_body_zstd_header_counts_only_once_and_only_as_v1() {
