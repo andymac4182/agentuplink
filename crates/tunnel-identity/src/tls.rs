@@ -1079,12 +1079,55 @@ pub fn load_direct_device_client_config_from_signing_key_with_alpn(
     let roots = require_ml_dsa_65_root_certificates(server_ca_pem)?;
     require_ml_dsa_65_signing_key(signing_key.as_ref())?;
     build_client_config_with_signing_key(
-        certificate_chain,
+        without_own_roots(certificate_chain),
         signing_key,
         roots,
         hybrid_only_provider(),
         alpn_protocols,
     )
+}
+
+/// Leave out every certificate after the leaf that its own key has signed.
+///
+/// No verifier can use such a root from the wire: either it trusts that root
+/// already, or the root proves nothing (RFC 8446, section 4.4.2). An ML-DSA-65
+/// root has 5.5 KiB, and a relay's TLS state keeps a copy of the client's
+/// chain as long as the connection lives. A certificate that only has its own
+/// name as issuer stays: it can lead from an authority's old key to its new one.
+fn without_own_roots(chain: Vec<CertificateDer<'static>>) -> Vec<CertificateDer<'static>> {
+    let mut place = 0_usize;
+    chain
+        .into_iter()
+        .filter(|certificate| {
+            place += 1;
+            place == 1 || !is_signed_by_its_own_key(certificate)
+        })
+        .collect()
+}
+
+fn is_signed_by_its_own_key(der: &CertificateDer<'_>) -> bool {
+    let Ok((_, parsed)) = parse_x509_certificate(der.as_ref()) else {
+        return false;
+    };
+    if parsed.issuer().as_raw() != parsed.subject().as_raw() {
+        return false;
+    }
+    let Ok(certificate) = webpki::EndEntityCert::try_from(der) else {
+        return false;
+    };
+    aws_lc_rs_provider()
+        .signature_verification_algorithms
+        .all
+        .iter()
+        .any(|algorithm| {
+            certificate
+                .verify_signature(
+                    *algorithm,
+                    parsed.tbs_certificate.as_ref(),
+                    &parsed.signature_value.data,
+                )
+                .is_ok()
+        })
 }
 
 fn build_client_config_with_signing_key(
@@ -1528,6 +1571,49 @@ mod tests {
             KeyProofSigner::new_ml_dsa_65(&key_der),
             Err(KeyProofError::UnsupportedScheme)
         ));
+    }
+
+    /// What a direct exit sends: the root that the relay has anyway is left
+    /// out, and everything that a path can need stays, also a certificate that
+    /// only looks like a root.
+    #[test]
+    fn a_direct_exit_sends_its_chain_without_the_root() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+            PKCS_ML_DSA_65,
+        };
+
+        let key = || KeyPair::generate_for(&PKCS_ML_DSA_65).expect("key");
+        let authority = |name: &str| {
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+            params
+        };
+        let root_key = key();
+        let root = authority("root").self_signed(&root_key).expect("root");
+        let root_issuer = Issuer::new(authority("root"), root_key);
+        // The authority's next key, under the same name, signed by the last one.
+        let next_key = key();
+        let next = authority("root")
+            .signed_by(&next_key, &root_issuer)
+            .expect("the next key's certificate");
+        let next_issuer = Issuer::new(authority("root"), next_key);
+        let middle_key = key();
+        let middle = authority("middle")
+            .signed_by(&middle_key, &next_issuer)
+            .expect("intermediate");
+        let leaf = CertificateParams::default()
+            .signed_by(&key(), &Issuer::new(authority("middle"), middle_key))
+            .expect("leaf");
+        let der = |certificate: &rcgen::Certificate| certificate.der().clone();
+
+        let whole = vec![der(&leaf), der(&middle), der(&next), der(&root)];
+        assert_eq!(super::without_own_roots(whole.clone()), whole[..3]);
+        assert_eq!(super::without_own_roots(whole[..3].to_vec()), whole[..3]);
+        // Its first certificate is what the exit is, whoever signed it.
+        assert_eq!(super::without_own_roots(vec![der(&root)]), [der(&root)]);
     }
 
     #[test]
