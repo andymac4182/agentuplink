@@ -1,8 +1,9 @@
-# Design: ride out a short Redis gap (T3C-60)
+# Design: ride out a short Redis gap (T3C-67)
 
-Status: part 1 is built on the branch `claude/redis-gap-streams` and waits for
-review. Part 2 is not built; it belongs to the work on `claude/redis-use`.
-Decisions for the owner are at the end.
+Status: both parts are built and on main. The owner chose
+to keep machines in use connected (decision 1 at the end). Part 2 is M6-C905
+and M6-C906 in the tracker; [cluster.md](cluster.md#idle-identity-confirmation)
+says how it behaves.
 
 A restart of Redis takes a fraction of a second, but it can cut off apps and
 machines. Two reads of Redis are to blame, and either one is enough:
@@ -46,7 +47,8 @@ a relay while its connections to Redis were cut for 0.3 s, eight times:
 | It did not, without part 1 | 1 | 19 of 24 | 5, each ended its stream |
 
 So part 1 alone helps in about half of such gaps, and part 2 is needed for the
-others (`open_streams_outlast_a_short_gap` in `failures.rs`).
+others. With both, `open_streams_outlast_a_short_gap` in `failures.rs` lets no
+gap end a stream or the session.
 
 ## What happens now
 

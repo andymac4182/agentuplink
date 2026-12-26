@@ -289,11 +289,9 @@ async fn a_person_signs_in_although_redis_falls_silent() {
     a_person_signs_in(Redis::Silent).await;
 }
 
-/// How many streams are open, how often Redis goes at most, and how many gaps
-/// that kept the session are enough.
+/// How many streams are open, and how often Redis goes.
 const STREAMS: usize = 24;
-const GAPS: usize = 14;
-const ENOUGH: usize = 3;
+const GAPS: usize = 8;
 
 /// Answers with a stream that has a byte every 50 ms and no end.
 async fn ticking(listener: TcpListener) {
@@ -338,9 +336,8 @@ async fn counters<const N: usize>(deployment: &Deployment, names: [&str; N]) -> 
     })
 }
 
-/// T3C-60, part 1: a gap that is shorter than their permission ends no stream
-/// by itself. It can still end the session with all of them, which part 2 is
-/// for, so those gaps are counted and not judged.
+/// T3C-67: a gap that is shorter than their permission ends no stream, and not
+/// the session with all of them either.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn open_streams_outlast_a_short_gap() {
@@ -363,11 +360,8 @@ async fn open_streams_outlast_a_short_gap() {
         "stream_renewals_answered_late",
         "maintenance_authority_session_closures",
     ];
-    let (mut kept, mut sessions_ended, mut repeated) = (0, 0, 0);
+    let mut repeated = 0;
     for gap in 0..GAPS {
-        if kept >= ENOUGH && repeated > 0 {
-            break;
-        }
         until_redis_answers(&home).await;
         running.ready().await;
         once_it_can(async || {
@@ -408,15 +402,10 @@ async fn open_streams_outlast_a_short_gap() {
              {late} answered late, {ended} sessions ended"
         );
         repeated += late;
-        sessions_ended += ended;
-        if ended == 0 {
-            kept += 1;
-            assert_eq!(open, STREAMS, "a stream ended by itself");
-            assert_eq!(unanswered, late);
-        }
+        assert_eq!(ended, 0, "the session ended");
+        assert_eq!(open, STREAMS, "a stream ended by itself");
+        assert_eq!(unanswered, late);
     }
-    assert!(kept > 0, "every gap ended the session");
-    println!("{kept} gaps kept the session, {sessions_ended} ended it, {repeated} renewals saved");
     assert!(repeated > 0, "no renewal fell into a gap");
     running.stop().await;
     serving.abort();
