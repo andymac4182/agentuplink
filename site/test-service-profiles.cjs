@@ -202,7 +202,7 @@ async function runOfflineChecks({ binDir = DEFAULT_BIN_DIR, masque = false } = {
     const http = exportEntries.find(entry => entry.kind === 'http');
     const variants = [
       ...model.HTTP_WINDOW_KIB.map(httpWindowKib => ({ httpWindowKib })),
-      { httpOpenReservations: true },
+      { httpOpenReservations: false },
       { httpOpenProfile: 'bulk-64' },
       { httpOpenProfile: 'small-256' },
     ];

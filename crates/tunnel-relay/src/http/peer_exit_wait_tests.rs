@@ -751,6 +751,35 @@ async fn wait05_a_read_whose_offer_came_too_late_is_opened_once_more() {
     }
 }
 
+/// A call on an offer leaves a trip earlier, so its owner can go away while
+/// the call may already have run. The caller is never told that it did not.
+#[tokio::test]
+async fn wait05_a_call_on_an_offer_whose_owner_goes_away_may_have_run() {
+    let limits = crate::RelayLimits {
+        http_open_reservations: true,
+        ..crate::RelayLimits::default()
+    };
+    let wait = Duration::from_secs(5);
+    let mut ingress = ProxyIngress::build("offer-owner-gone", wait, 2, limits).await;
+    ingress.slots.clear();
+    let first = answer(ingress.send(&selector(), 0).await);
+    ingress.offer("the-offer").await;
+    let second = answer(ingress.send(&selector(), 0).await);
+    let open = ingress.relays.next_open().await;
+    let named = open
+        .metadata
+        .get(tunnel_protocol::http_open::RESERVATION)
+        .map(String::as_str);
+    assert_eq!(named, Some("the-offer"));
+    ingress.relays.fixture.stop_server().await;
+    let (_, body) = second.await.expect("an answer");
+    let body = body.get("error").unwrap_or(&body);
+    assert_eq!(body["execution"], "unknown", "{body}");
+    assert_eq!(ingress.relays.more_opens(), 0, "never sent again");
+    first.abort();
+    ingress.relays.shutdown().await;
+}
+
 /// Says so many times that a relay takes requests of this process, and then
 /// `last`, after a while.
 struct Told {

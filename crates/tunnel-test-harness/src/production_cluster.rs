@@ -6501,7 +6501,7 @@ async fn start_relay(
         exit_group_move: false,
         max_queue_messages: tunnel_relay::RelayLimits::default().max_queue_messages,
         http_window_kib: harness.http_window_kib,
-        http_open_reservations: false,
+        http_open_reservations: tunnel_relay::RelayLimits::default().http_open_reservations,
         http_open_renew: false,
         http_window_large_pool: false,
         http_wide_credit_mib: tunnel_relay::DEFAULT_HTTP_WIDE_CREDIT_MIB,

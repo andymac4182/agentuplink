@@ -1456,7 +1456,8 @@ the pinned 335-second check with `--tunnel-transport masque-h2` or
 ```bash
 cargo build --release --locked -p tunnel-relay -p tunnel-exit-node --bins
 
-# Compare cold and warm openings. Repeat with --http-open-reservations.
+# Compare cold and warm openings. Repeat with --http-open-reservations. Without
+# it the tool turns the relay's default off, so that the two runs differ.
 python3 -I -B scripts/http-load.py local --connection h2 --selector a --profiles small \
   --tunnel-rtt-ms 200 --steps 1,16,48,64 --seconds 12 --warmup 8 --rate 1500 --path-timing
 

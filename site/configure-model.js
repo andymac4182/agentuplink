@@ -37,7 +37,7 @@
     keyPolicy: 'software',
     httpWindowKib: 128,
     httpOpenProfile: 'ordinary',
-    httpOpenReservations: false,
+    httpOpenReservations: true,
     demo: true,
     services: {
       http: {
@@ -360,7 +360,7 @@
   function httpPerformance(input) {
     const state = normalize(input);
     if (state.demo || !enabledHttpProfile(state)) {
-      return { profile: 'ordinary', reservations: false, window: 128, largePool: false };
+      return { profile: 'ordinary', reservations: DEFAULTS.httpOpenReservations, window: 128, largePool: false };
     }
     const profile = parseHttpOpenProfile(state.httpOpenProfile) || 'ordinary';
     const largePool = profile !== 'ordinary';
@@ -461,8 +461,8 @@
     const httpOpenProfile = parseHttpOpenProfile(state.httpOpenProfile);
     if (httpOpenProfile === null) errors.push('HTTP opening profile must be ordinary, bulk-64 or small-256.');
     if (typeof state.httpOpenReservations !== 'boolean') errors.push('HTTP opening reservations must be a boolean.');
-    if (!hasHttp && (httpOpenProfile !== 'ordinary' || state.httpOpenReservations === true)) errors.push('HTTP opening settings require an enabled HTTP export.');
-    if (state.demo && (httpOpenProfile !== 'ordinary' || state.httpOpenReservations === true)) errors.push('HTTP opening settings are available only for self-hosted HTTP profiles.');
+    if (!hasHttp && httpOpenProfile !== 'ordinary') errors.push('HTTP opening settings require an enabled HTTP export.');
+    if (state.demo && httpOpenProfile !== 'ordinary') errors.push('HTTP opening settings are available only for self-hosted HTTP profiles.');
 
     if (state.demo) {
       const http = entries.find(entry => entry.kind === 'http');
@@ -500,7 +500,10 @@
   }
 
   function relayHttpLimitLines(settings) {
-    const lines = settings.reservations ? ['http_open_reservations = true'] : [];
+    // On by default. A larger profile names it, for a relay from before that.
+    const lines = [];
+    if (!settings.reservations) lines.push('http_open_reservations = false');
+    else if (settings.largePool) lines.push('http_open_reservations = true');
     lines.push(...httpWindowLines(settings, RELAY_HTTP_QUEUE_BYTES));
     if (settings.profile === 'small-256') {
       lines.push('http_open_profile = "small-256"', 'max_streams_per_device = 256',

@@ -165,6 +165,7 @@ fn use_wide_windows(limits: &mut RelayLimits) {
     // cannot join past that.
     limits.max_devices_per_user = limits.max_devices;
     if limits.http_open_profile != HttpOpenProfile::Standard
+        || limits.http_open_reservations != usual.http_open_reservations
         || limits.http_window_kib != usual.http_window_kib
         || limits.max_streams_per_device != usual.max_streams_per_device
         || limits.max_pending_operations != usual.max_pending_operations
@@ -644,6 +645,24 @@ mod tests {
         let place = tokio::time::timeout(moment, call).await.expect("at once");
         both.admit(place.expect("a place"), healthy).await;
         assert!(silent.len() > 100);
+    }
+
+    #[test]
+    fn wait06_reservations_that_the_file_turns_off_stay_off() {
+        let mut limits = RelayLimits::default();
+        use_wide_windows(&mut limits);
+        assert_eq!(limits.http_open_profile, HttpOpenProfile::Small256);
+        assert!(limits.http_open_reservations);
+        limits.validate().expect("the wide profile");
+
+        let mut limits = RelayLimits {
+            http_open_reservations: false,
+            ..RelayLimits::default()
+        };
+        use_wide_windows(&mut limits);
+        assert_eq!(limits.http_open_profile, HttpOpenProfile::Standard);
+        assert!(!limits.http_open_reservations);
+        limits.validate().expect("the ordinary profile");
     }
 
     #[test]
