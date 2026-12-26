@@ -1579,14 +1579,16 @@ POLICY is prefer-hardware (default), require-hardware, or software.\n\n",
         "tunnel-exit-node — Agent Uplink exit node\n\n\
 Usage:\n\
   tunnel-exit-node --help | --version\n\
-  tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME [--access WHO] [--webhooks BELOW] [--sealed (off | on | only)]\n\
+  tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME [--access WHO] [--webhooks BELOW] [--sealed SEALED]\n\
   tunnel-exit-node leave https://SERVER --name NAME\n\
   tunnel-exit-node allow [--remove] RULE\n\
   tunnel-exit-node forward ADDRESS --to TARGET [--listen PORT] [--udp]\n\
   tunnel-exit-node forward ADDRESS --to TARGET [--stdio] [--connect-to RELAY]\n\
   tunnel-exit-node forward ADDRESS --print-token\n\
   tunnel-exit-node forward ADDRESS --sign-out\n\
-  tunnel-exit-node apps (invite | list | remove ID) (https://SERVER --name NAME | --state-dir DIRECTORY)\n\
+  tunnel-exit-node apps invite https://SERVER --name NAME\n\
+  tunnel-exit-node apps list https://SERVER --name NAME\n\
+  tunnel-exit-node apps remove ID https://SERVER --name NAME\n\
   tunnel-exit-node check-config [PATH]\n\
   tunnel-exit-node config check --config PATH [--json]\n\
   tunnel-exit-node doctor --config PATH [--json]\n\
@@ -1836,6 +1838,7 @@ mod tests {
                         "TARGET" => "localhost:5900",
                         "PORT" => "5901",
                         "RELAY" => "relay.example.com:8445",
+                        "SEALED" => "only",
                         _ => word,
                     })
                 })
@@ -1876,6 +1879,7 @@ mod tests {
                             | "TARGET"
                             | "PORT"
                             | "RELAY"
+                            | "SEALED"
                     )
                 );
                 let without: Vec<&str> = full
