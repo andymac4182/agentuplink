@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 redis = { version = "=1.8.5", default-features = false, features = ["script", "tls-rustls-webpki-roots", "tokio-comp", "tokio-rustls-comp"] }
 redis-transport = { path = ".." }
+redis-twin = { path = "../../redis-twin" }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 tokio = { version = "=1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
