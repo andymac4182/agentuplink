@@ -227,7 +227,7 @@ These are the exit statuses `tunnel-exit-node` selects, and they are implemented
 
 The **relay** does not use this table. `tunnel-relay` exits `0` or `1` per its bootstrap behavior (see the dry-run section below), plus `130` when a stop request ends `serve` before an orderly completion or a second one abandons a writing command -- the one status it shares with the client, with the same meaning (see the next section). Wiring the relay to the rest of this vocabulary waits for relay CLI parsing and its compatibility tests.
 
-Terminal causes exit without a retry loop; retryable ones are retried by `connect` itself unless reconnect is off (M6-C23). **With reconnect on, statuses `4`, `5` and `7` reach a supervisor only in three cases:** `reconnect.max_attempts` was reached (the last attempt's status, with `gave up after N consecutive reconnect attempts` appended to its message), `OWNER_BUSY` on a first attempt or outside the stale-lease window, or `--no-reconnect` / `enabled = false`. Which cause is which, and why, is [Reconnecting `connect`](#reconnecting-connect).
+Terminal causes exit without a retry loop; retryable ones are retried by `connect` itself unless reconnect is off (M6-C23). **With reconnect on, statuses `4`, `5` and `7` reach a supervisor only in three cases:** `reconnect.max_attempts` was reached (the last attempt's status, with `gave up after N consecutive reconnect attempts` appended to its message), `OWNER_BUSY` in a process that never had a session (at the first refusal, or after the window or the grace below), or `--no-reconnect` / `enabled = false`. Which cause is which, and why, is [Reconnecting `connect`](#reconnecting-connect).
 
 ### Stopping `connect` and `serve`
 

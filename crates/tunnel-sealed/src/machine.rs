@@ -15,7 +15,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_tungstenite::tungstenite::handshake;
-use tunnel_connector::LoopbackOrigin;
+use tunnel_connector::{Door, LoopbackOrigin};
 
 use crate::{
     ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Refusal, Store,
@@ -27,7 +27,10 @@ use crate::{
     to_sign, write_frame,
 };
 
-/// For each of the WebSocket, TLS and the hello, from someone unknown.
+/// For the request that a connection begins with.  A relay has all of it
+/// before it opens one.
+pub(crate) const ASK: Duration = Duration::from_secs(5);
+/// For each of TLS and the hello, from someone unknown.
 const STEP: Duration = Duration::from_secs(15);
 /// For an app to read why it was refused.
 const LEAVE: Duration = Duration::from_secs(5);
@@ -40,6 +43,9 @@ const ASK_IF_THERE: Duration = Duration::from_secs(60);
 const STREAM_WINDOW: u32 = 8 << 20;
 const CONNECTION_WINDOW: u32 = 16 << 20;
 const STREAMS: u32 = 256;
+/// What an app gets with each connection.  It needs one for each time that it
+/// finds no place at the relay.
+const TICKETS: usize = 8;
 
 /// How an app's TLS begins, from the header of its request.
 fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
@@ -148,6 +154,28 @@ impl Machine {
             .map_err(io::Error::other)?
     }
 
+    /// What the relay is to know the tickets of this machine's apps by.
+    ///
+    /// # Errors
+    /// Files that cannot be used.
+    pub async fn door(&self) -> io::Result<Door> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.door())
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// None when they cannot be made now: an app can do without.
+    async fn tickets(&self, app: Fingerprint) -> Vec<String> {
+        let store = self.store.clone();
+        let made = tokio::task::spawn_blocking(move || store.tickets(app, TICKETS)).await;
+        let tickets = made.ok().and_then(Result::ok).unwrap_or_default();
+        tickets
+            .iter()
+            .map(|it| URL_SAFE_NO_PAD.encode(it))
+            .collect()
+    }
+
     /// Serve one connection that begins with a request for the WebSocket at
     /// [`crate::PATH`].
     pub async fn serve_websocket(&self, io: impl Io + 'static, hostname: &str) -> Ended {
@@ -168,7 +196,7 @@ impl Machine {
         );
         let accepted = tokio::select! {
             () = guest.has_to_leave() => return Ended::Crowded,
-            accepted = timeout(STEP, accepting) => accepted,
+            accepted = timeout(ASK, accepting) => accepted,
         };
         match accepted {
             Ok(Ok(socket)) => {
@@ -283,7 +311,10 @@ impl Machine {
         let unpacks = hello.zstd;
         let app = self.check(&exported, hello).await;
         let answer = match app {
-            Ok(_) => Answer::Welcome { zstd: true },
+            Ok(app) => Answer::Welcome {
+                zstd: true,
+                tickets: self.tickets(app).await,
+            },
             Err(why) => Answer::Refused { why },
         };
         timeout(STEP, write_frame(&mut tls, &answer))

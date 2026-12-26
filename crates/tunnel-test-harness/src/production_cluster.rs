@@ -6160,6 +6160,8 @@ async fn start_relay(
         membership_refresh_seconds: 20,
         membership_reconcile_seconds: 1,
         peer_idle_timeout_seconds: 60,
+        tolerated_unreachable_peers: 0,
+        peer_links: None,
         peer_drain_timeout_seconds: 5,
         checkpoint_timeout_seconds: 2,
         max_clock_skew_seconds: tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS,
@@ -6574,6 +6576,7 @@ async fn start_relay(
                 device_masque: config.device_masque,
                 device_masque_congestion: config.device_masque_congestion,
                 device_follow_network: config.device_follow_network,
+                device_masque_restart: None,
                 cloudfront: None,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,

@@ -16,7 +16,6 @@ use tunnel_connector::{DeviceRequest, JoinRequest, LoopbackOrigin};
 use uuid::Uuid;
 
 use crate::{
-    config::address_label,
     config::is_label,
     held,
     identity::AccessError,
@@ -76,8 +75,9 @@ impl Join {
     /// The question to the person, as HTML.
     pub fn describe(&self, tenant: &Tenant, who: &str, user_code: &str) -> String {
         let server = escape(&tenant.settings.name);
-        let label = address_label(&self.name, &tenant.settings.label);
-        let host = escape(&tenant.service.config.origin(&label));
+        let config = &tenant.service.config;
+        let label = config.address_label(&self.name, &tenant.settings.label);
+        let host = escape(&config.origin(&label));
         let reach = match self.access() {
             AddressAccess::Owner => "Only you can open it, after signing in.".to_owned(),
             AddressAccess::Members => format!("Everyone who may sign in to {server} can open it."),

@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, mpsc, oneshot},
+    net::{TcpListener, UdpSocket},
+    sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -25,8 +25,8 @@ use tunnel_identity::{
     load_client_config_from_pem, load_server_config_from_pem, parse_leaf_identity,
 };
 use tunnel_masque::{
-    Error, Handler, Message, QuicProfile, Role, Server, Socket, WindowProfile, connect, connect_h2,
-    connect_h2_with_profile, connect_with_profile, serve_h2,
+    Error, Handler, Message, QuicProfile, RestartSecret, Role, Server, Socket, WindowProfile,
+    connect, connect_h2, connect_h2_with_profile, connect_with_profile, serve_h2,
 };
 use tunnel_protocol::{MAX_CONTROL_MESSAGE_BYTES, MAX_FRAME_LEN, congestion::MasqueCongestion};
 
@@ -281,7 +281,12 @@ async fn an_accepted_association_leaves_its_place_to_the_next() {
                 assert_eq!(socket.next().await.unwrap().unwrap(), sent, "{carrier:?}");
             }
             // One that nobody has accepted does keep its place.
-            let waiting: Vec<_> = (0..PLACES)
+            // Over HTTP/3 one address has five eighths of them.
+            let places = match carrier {
+                Carrier::H3 => PLACES - PLACES / 4 - PLACES / 8,
+                Carrier::H2 => PLACES,
+            };
+            let waiting: Vec<_> = (0..places)
                 .map(|_| {
                     let (h2, h3, tls) = (fixture.h2_port, fixture.h3_port, fixture.client.clone());
                     tokio::spawn(async move {
@@ -298,21 +303,62 @@ async fn an_accepted_association_leaves_its_place_to_the_next() {
                 })
                 .collect();
             tokio::time::sleep(Duration::from_secs(1)).await;
-            assert!(
-                fixture
-                    .dial(carrier, Role::Data, Some("stay"))
-                    .await
-                    .is_err(),
-                "{carrier:?} must refuse while its places are taken"
-            );
+            let mut late = Box::pin(fixture.dial(carrier, Role::Data, Some("stay")));
+            let first = timeout(Duration::from_millis(500), &mut late).await;
+            match carrier {
+                Carrier::H2 => assert!(matches!(first, Ok(Err(_))), "no place is free"),
+                // It asks again, and has the first place that comes back.
+                Carrier::H3 => assert!(first.is_err(), "no place is free"),
+            }
             for task in waiting {
                 task.abort();
+            }
+            if matches!(carrier, Carrier::H3) {
+                late.await.expect("a place is free again");
             }
         }
         fixture.shutdown().await;
     })
     .await
     .expect("associations timed out");
+}
+
+/// A device's second connection does not wait behind those that anyone can
+/// open, or it would lose the session that it is being given.
+#[tokio::test]
+async fn a_device_finds_a_place_for_its_second_connection() {
+    let handler: Handler = Arc::new(|incoming| {
+        Box::pin(async move {
+            if incoming.ticket() != Some("second") {
+                return std::future::pending().await;
+            }
+            let _socket = incoming.accept(MAX_FRAME_LEN).await.expect("accept");
+            std::future::pending::<()>().await;
+        })
+    });
+    let fixture = Fixture::start("device", handler).await;
+    let dial = |role, ticket| {
+        let (port, tls) = (fixture.h3_port, fixture.client.clone());
+        let limit = if role == Role::Control {
+            MAX_CONTROL_MESSAGE_BYTES
+        } else {
+            MAX_FRAME_LEN
+        };
+        async move { connect("127.0.0.1", port, tls, role, ticket, limit).await }
+    };
+    // All that one address can have, and the last is a device's first one.
+    let mut waiting = JoinSet::new();
+    for _ in 1..PLACES - PLACES / 4 - PLACES / 8 {
+        waiting.spawn(dial(Role::Data, Some("wait")));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    waiting.spawn(dial(Role::Control, None));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let soon = || timeout(Duration::from_millis(500), dial(Role::Data, Some("second")));
+    let _second = soon().await.expect("a place").expect("accepted");
+    assert!(soon().await.is_err(), "there was one second connection");
+    waiting.shutdown().await;
+    fixture.shutdown().await;
 }
 
 /// What still has a connection counts: a refused one until it is closed, and
@@ -818,4 +864,159 @@ async fn automatic_pongs_keep_the_original_ping_visible_to_silence_detection() {
     })
     .await
     .expect("automatic pong timed out");
+}
+
+/// Nothing tells a device over HTTP/3 that its relay's process has gone.  The
+/// next process at that address does, once the device sends something, if it
+/// has the secret of the first.
+#[tokio::test]
+async fn a_restarted_listener_ends_the_connections_of_the_one_before() {
+    timeout(Duration::from_secs(30), async {
+        assert!(hears_of_the_restart(b"the listener's key").await);
+        assert!(!hears_of_the_restart(b"another key").await);
+    })
+    .await
+    .expect("a device hears of the restart or not");
+}
+
+async fn hears_of_the_restart(successor: &[u8]) -> bool {
+    let (tls, client) = certificates("device");
+    let handler: Handler = Arc::new(|incoming| {
+        Box::pin(async move {
+            let Ok(mut socket) = incoming.accept(MAX_CONTROL_MESSAGE_BYTES).await else {
+                return;
+            };
+            while let Some(Ok(message)) = socket.next().await {
+                socket.send(message).await.expect("echo");
+            }
+        })
+    });
+    let stop = CancellationToken::new();
+    let mut tasks = JoinSet::new();
+    let mut listen = |key: &[u8]| {
+        let server = Server::bind_after_restart(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            tls.clone(),
+            PLACES,
+            WindowProfile::Standard,
+            Some(&RestartSecret::derive(key, b"relay")),
+        )
+        .expect("bind");
+        let address = server.local_addr();
+        tasks.spawn(server.serve(handler.clone(), CancellationToken::new(), stop.clone()));
+        address
+    };
+    // Packets go to the first listener, and to its successor from one moment
+    // on, as when a process is killed and another takes its port.
+    let (first, second) = (listen(b"the listener's key"), listen(successor));
+    let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let (switch, mut to) = watch::channel(first);
+    let path = tokio::spawn(async move {
+        let (mut out, mut home) = ([0; 2048], [0; 2048]);
+        let mut device = None;
+        loop {
+            tokio::select! {
+                Ok((length, from)) = front.recv_from(&mut out) => {
+                    device = Some(from);
+                    let to = *to.borrow_and_update();
+                    back.send_to(&out[..length], to).await.unwrap();
+                }
+                Ok((length, from)) = back.recv_from(&mut home) => {
+                    if from == *to.borrow() && let Some(device) = device {
+                        front.send_to(&home[..length], device).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let limit = MAX_CONTROL_MESSAGE_BYTES;
+    let mut socket = connect("127.0.0.1", port, client, Role::Control, None, limit)
+        .await
+        .expect("connect");
+    let ping = Message::Ping(Bytes::from_static(b"still there?"));
+    socket.send(ping.clone()).await.unwrap();
+    assert_eq!(socket.next().await.unwrap().unwrap(), ping);
+
+    switch.send_replace(second);
+    let _ = socket.send(ping).await;
+    let heard = match timeout(Duration::from_secs(3), socket.next()).await {
+        Err(_) => false,
+        Ok(None | Some(Err(_))) => true,
+        Ok(Some(Ok(message))) => panic!("the successor answered {message:?}"),
+    };
+    path.abort();
+    stop.cancel();
+    tasks.shutdown().await;
+    heard
+}
+
+/// A busy relay may need longer for a handshake than a device waits for a
+/// silent one.  Once the relay has answered, the device stays.
+#[tokio::test]
+async fn a_device_waits_for_a_relay_that_has_answered() {
+    timeout(Duration::from_secs(20), async {
+        // The answer arrives, and what the device says to it for 3 s does not.
+        let started = std::time::Instant::now();
+        assert!(joins_over_a_path_that_stalls(Duration::from_secs(3)).await);
+        assert!(started.elapsed() >= Duration::from_secs(3));
+    })
+    .await
+    .expect("the device joins");
+}
+
+/// The path carries the first packets both ways, then nothing towards the
+/// relay for `stall`.
+async fn joins_over_a_path_that_stalls(stall: Duration) -> bool {
+    let (tls, client) = certificates("device");
+    let handler: Handler = Arc::new(|incoming| {
+        Box::pin(async move {
+            if let Ok(mut socket) = incoming.accept(MAX_CONTROL_MESSAGE_BYTES).await {
+                while let Some(Ok(_)) = socket.next().await {}
+            }
+        })
+    });
+    let stop = CancellationToken::new();
+    let server = Server::bind_with_profile(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        tls,
+        PLACES,
+        WindowProfile::Standard,
+    )
+    .expect("bind");
+    let relay = server.local_addr();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(server.serve(handler, CancellationToken::new(), stop.clone()));
+    let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let path = tokio::spawn(async move {
+        let (mut out, mut home) = ([0; 2048], [0; 2048]);
+        let mut device = None;
+        let mut answered = None;
+        loop {
+            tokio::select! {
+                Ok((length, from)) = front.recv_from(&mut out) => {
+                    device = Some(from);
+                    let stalled = answered
+                        .is_some_and(|since: std::time::Instant| since.elapsed() < stall);
+                    if !stalled {
+                        back.send_to(&out[..length], relay).await.unwrap();
+                    }
+                }
+                Ok((length, _)) = back.recv_from(&mut home) => {
+                    answered.get_or_insert_with(std::time::Instant::now);
+                    front.send_to(&home[..length], device.unwrap()).await.unwrap();
+                }
+            }
+        }
+    });
+    let limit = MAX_CONTROL_MESSAGE_BYTES;
+    let joined = connect("127.0.0.1", port, client, Role::Control, None, limit).await;
+    path.abort();
+    stop.cancel();
+    tasks.shutdown().await;
+    joined.is_ok()
 }
