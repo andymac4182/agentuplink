@@ -22,3 +22,10 @@ send FIN after a partial HEADERS or DATA frame, forcing a connection error
 for sibling requests. A completed write still finishes normally. A reset
 discards the unsent buffer and disarms the drop path. The adapter adds no
 new state and leaves unidirectional control streams alone.
+
+A frame goes to Quinn in one write. Upstream writes its header and its payload
+apart, and Quinn takes the connection's lock and wakes the connection for each.
+A payload of 16 KiB or more is handed over without a copy. A smaller one is
+copied behind its header, because it may be a piece of a much larger buffer,
+which Quinn would keep until the peer has acknowledged it.
+`tunnel-masque/src/h3_frames_tests.rs` checks the bytes around every limit.

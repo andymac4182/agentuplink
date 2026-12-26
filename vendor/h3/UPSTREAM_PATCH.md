@@ -30,3 +30,6 @@ Only externally supplied frame streams need their state reassigned. Both
 paths share the same connection-wide budget for ignored frames.
 
 Re-run the M7 GOAWAY and request-cancellation tests whenever this changes.
+
+`WriteBuf::copy_to_bytes` hands over the payload without a copy once the header
+has gone, for the single write of our `h3-quinn`.
