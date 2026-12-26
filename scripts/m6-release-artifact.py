@@ -1703,7 +1703,8 @@ DOCS_PINNED_SECTIONS: dict[str, tuple[int, int, int]] = {
     # runs, one of them a two-line refusal), 9 assertions, and the seven
     # Redis-writing day-2 commands as shape-only.
     # Point the rehearsal configuration at its generated public device CA.
-    "2. Credential provisioning": (45, 51, 9),
+    # M6-C867 added `set-body-zstd`, which writes to Redis, as shape-only.
+    "2. Credential provisioning": (45, 51, 10),
     # M6-C23 (reconnect): section 3.1's unreachable-relay rehearsal now
     # appends a bounded `[reconnect]` table (`printf`, exit status only) and
     # shows the backoff events of one retry (five assertion lines), then the
