@@ -198,6 +198,9 @@ impl HttpPoolScope {
     }
 }
 
+/// The largest read that joins several received payloads.
+const JOINED_READ_BYTES: usize = 16 * 1024;
+
 /// How far past the bridge's own terminal bound the actor's operation
 /// deadline for an admitted HTTP exchange lies.  The bridge ends the
 /// exchange itself, with the right code; the actor's deadline is only the
@@ -437,11 +440,6 @@ impl DeviceHttpState {
         if self.first_confirmation_ms.is_none() {
             self.first_confirmation_ms = Some(self.age_ms());
         }
-        // A reader can be waiting on authorization for input that arrived
-        // before the challenge. There need not be another DATA or FIN.
-        if !self.chunks.is_empty() || self.request.fin_received() && !self.request.fin_delivered() {
-            self.wake_reader();
-        }
     }
 
     pub(super) fn pause_dispatch_for_refresh(&mut self) {
@@ -455,11 +453,12 @@ impl DeviceHttpState {
             .saturating_add(self.writer.parked_len().unwrap_or(0))
     }
 
-    fn wake_reader(&mut self) {
-        if let Some(reader) = self.reader.take() {
-            // An empty chunk only wakes the reader, which re-reads.
-            let _ = reader.send(DeviceRead::Data(Vec::new()));
-        }
+    /// The waiting reader, if there is something to read. It can wait for
+    /// DATA, for the FIN or, with either held, for an authorization.
+    fn take_due_reader(&mut self) -> Option<oneshot::Sender<DeviceRead>> {
+        let readable =
+            !self.chunks.is_empty() || self.request.fin_received() && !self.request.fin_delivered();
+        if readable { self.reader.take() } else { None }
     }
 
     /// Accept a peer or local RESET: unread bytes are dropped, the reader
@@ -499,7 +498,6 @@ impl DeviceHttpState {
         self.buffered = self.buffered.saturating_add(payload.len());
         self.buffered_high_water = self.buffered_high_water.max(self.buffered);
         self.chunks.push_back(payload);
-        self.wake_reader();
     }
 
     /// The request FIN: delivered after every buffered chunk.
@@ -507,7 +505,6 @@ impl DeviceHttpState {
         // A repeated FIN, or one after its delivery, changes nothing; after a
         // RESET it is only recorded as received.
         let _ = self.request.transition(RequestEvent::Fin);
-        self.wake_reader();
     }
 
     fn park_reader(&mut self, reply: oneshot::Sender<DeviceRead>) {
@@ -528,11 +525,29 @@ impl DeviceHttpState {
     fn serve_read(&mut self, reply: oneshot::Sender<DeviceRead>) -> usize {
         if let Some(reason) = self.request.reset_reason() {
             let _ = reply.send(DeviceRead::Reset(reason));
-        } else if let Some(chunk) = self.chunks.pop_front() {
+        } else if let Some(mut chunk) = self.chunks.pop_front() {
+            // A small request comes as its head, its body and its END. What
+            // is here already is one read.
+            while let Some(next) = self
+                .chunks
+                .pop_front_if(|next| chunk.len() + next.len() <= JOINED_READ_BYTES)
+            {
+                chunk.extend_from_slice(&next);
+            }
             let len = chunk.len();
-            if let Err(DeviceRead::Data(chunk)) = reply.send(DeviceRead::Data(chunk)) {
+            let mut next = self.request;
+            let last = self.chunks.is_empty() && next.transition(RequestEvent::DeliverFin).is_ok();
+            let read = if last {
+                DeviceRead::Last(chunk)
+            } else {
+                DeviceRead::Data(chunk)
+            };
+            if let Err(DeviceRead::Data(chunk) | DeviceRead::Last(chunk)) = reply.send(read) {
                 self.chunks.push_front(chunk);
                 return 0;
+            }
+            if last {
+                self.request = next;
             }
             self.buffered = self.buffered.saturating_sub(len);
             return len;
@@ -816,6 +831,7 @@ impl M2Actor {
             stream_id,
             signal,
             pending: None,
+            fin: false,
         };
         let writer = DeviceWriter {
             sink: sink.clone(),
@@ -931,6 +947,7 @@ impl M2Actor {
             stream_id,
             signal,
             pending: None,
+            fin: false,
         };
         let writer = DeviceWriter {
             sink: sink.clone(),
@@ -1214,7 +1231,16 @@ impl M2Actor {
         if released > 0 {
             let active_key = self.active.key.clone();
             self.defer_window_update(&active_key, stream_id, released)?;
-            self.flush_pending_carrier_controls_for_key(&active_key)?;
+            // Only this read's own credit is urgent. Nothing is due when the
+            // whole request has arrived.
+            if self
+                .active
+                .pending_controls
+                .get(&stream_id)
+                .is_some_and(|control| control.window_limit.is_some())
+            {
+                self.flush_pending_carrier_controls_matching(&active_key, Some(stream_id))?;
+            }
             self.publish_frame_status(stream_id, FrameKind::Data);
         }
         Ok(())
@@ -1864,6 +1890,24 @@ impl M2Actor {
         http.task.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
+    /// Answer the readers that waited for what this turn of the actor
+    /// brought. Each read is the one the reader would make once woken, with
+    /// the same checks, but costs neither side another turn. A request whose
+    /// DATA and FIN arrive together is then one read.
+    pub(super) async fn serve_due_readers(&mut self) -> Result<(), ClientError> {
+        while let Some(stream_id) = self.due_readers.pop() {
+            if let Some(reply) = self
+                .streams
+                .get_mut(&stream_id)
+                .and_then(|stream| stream.http.as_mut())
+                .and_then(DeviceHttpState::take_due_reader)
+            {
+                self.http_read(stream_id, reply).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Deliver post-authorization request DATA to the HTTP reader.
     pub(super) fn http_dispatch_payload(&mut self, stream_id: u64, payload: Vec<u8>) {
         if let Some(http) = self
@@ -1872,6 +1916,7 @@ impl M2Actor {
             .and_then(|stream| stream.http.as_mut())
         {
             http.accept_payload(payload);
+            self.due_readers.push(stream_id);
         }
     }
 
@@ -1881,6 +1926,7 @@ impl M2Actor {
             stream.input.transition(InputEvent::Fin);
             if let Some(http) = stream.http.as_mut() {
                 http.accept_fin();
+                self.due_readers.push(stream_id);
             }
         }
     }
@@ -2226,7 +2272,7 @@ mod tests {
         assert_eq!(
             released,
             match &read {
-                Some(DeviceRead::Data(bytes)) => bytes.len(),
+                Some(DeviceRead::Data(bytes) | DeviceRead::Last(bytes)) => bytes.len(),
                 _ => 0,
             }
         );
@@ -2236,13 +2282,16 @@ mod tests {
     #[test]
     fn the_request_fin_is_a_half_close_delivered_after_buffered_chunks() {
         let (mut http, _, _) = state();
-        let (reader, mut woken) = oneshot::channel();
+        let (reader, _waiting) = oneshot::channel();
         http.park_reader(reader);
+        assert!(http.take_due_reader().is_none());
         http.accept_payload(b"head".to_vec());
-        assert!(matches!(woken.try_recv(), Ok(DeviceRead::Data(data)) if data.is_empty()));
+        http.accept_payload(b"body".to_vec());
+        assert!(http.take_due_reader().is_some());
         http.accept_fin();
-        assert!(matches!(read_now(&mut http), Some(DeviceRead::Data(chunk)) if chunk == b"head"));
-        assert!(matches!(read_now(&mut http), Some(DeviceRead::Fin)));
+        assert!(
+            matches!(read_now(&mut http), Some(DeviceRead::Last(chunk)) if chunk == b"headbody")
+        );
         assert!(read_now(&mut http).is_none());
         // The response direction is untouched: a write is still accepted.
         assert!(http.accepts_write());
@@ -2251,42 +2300,43 @@ mod tests {
     #[test]
     fn refused_data_and_fin_keep_their_order_and_byte_charge() {
         let (mut http, _, _) = state();
-        let first = vec![1; 32];
+        let first = vec![1; 12_000];
         let allocation = first.as_ptr();
         http.accept_payload(first);
-        http.accept_payload(vec![2; 16]);
+        http.accept_payload(vec![2; 8_000]);
         http.accept_fin();
 
         let (reply, receiver) = oneshot::channel();
         drop(receiver);
         assert_eq!(http.serve_read(reply), 0);
-        assert_eq!(http.buffered, 48);
-        assert_eq!(http.retained_bytes(), 48);
+        assert_eq!(http.buffered, 20_000);
+        assert_eq!(http.retained_bytes(), 20_000);
         assert!(!http.request.fin_delivered());
 
         let (reply, mut receiver) = oneshot::channel();
-        assert_eq!(http.serve_read(reply), 32);
+        assert_eq!(http.serve_read(reply), 12_000);
         let Some(DeviceRead::Data(first)) = receiver.try_recv().ok() else {
             panic!("the refused DATA was lost");
         };
         assert_eq!(first.as_ptr(), allocation);
-        assert_eq!(first, vec![1; 32]);
-        assert_eq!(http.buffered, 16);
-        assert_eq!(http.retained_bytes(), 16);
+        assert_eq!(first, vec![1; 12_000]);
+        assert_eq!(http.buffered, 8_000);
+        assert_eq!(http.retained_bytes(), 8_000);
 
-        let (reply, mut receiver) = oneshot::channel();
-        assert_eq!(http.serve_read(reply), 16);
-        assert!(matches!(
-            receiver.try_recv(),
-            Ok(DeviceRead::Data(data)) if data == vec![2; 16]
-        ));
-        assert_eq!(http.buffered, 0);
-
+        // The last DATA and its FIN are refused together, too.
         let (reply, receiver) = oneshot::channel();
         drop(receiver);
         assert_eq!(http.serve_read(reply), 0);
+        assert_eq!(http.buffered, 8_000);
         assert!(!http.request.fin_delivered());
-        assert!(matches!(read_now(&mut http), Some(DeviceRead::Fin)));
+
+        let (reply, mut receiver) = oneshot::channel();
+        assert_eq!(http.serve_read(reply), 8_000);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(DeviceRead::Last(data)) if data == vec![2; 8_000]
+        ));
+        assert_eq!(http.buffered, 0);
         assert!(http.request.fin_delivered());
         assert!(read_now(&mut http).is_none());
         assert_eq!(http.retained_bytes(), 0);
@@ -2302,14 +2352,10 @@ mod tests {
         http.park_reader(cancelled);
 
         http.accept_payload(vec![7]);
-        assert!(matches!(
-            fresh_receiver.try_recv(),
-            Ok(DeviceRead::Data(data)) if data.is_empty()
-        ));
-        let (reply, mut receiver) = oneshot::channel();
+        let reply = http.take_due_reader().expect("the fresh reader waits");
         assert_eq!(http.serve_read(reply), 1);
         assert!(matches!(
-            receiver.try_recv(),
+            fresh_receiver.try_recv(),
             Ok(DeviceRead::Data(data)) if data == vec![7]
         ));
     }
@@ -2752,9 +2798,7 @@ mod tests {
                 ))
                 .await
                 .expect("renew");
-            assert!(matches!(rx.try_recv(), Ok(DeviceRead::Data(bytes)) if bytes.is_empty()));
-            let (tx, mut rx) = oneshot::channel();
-            actor.http_read(1, tx).await.expect("read after renewal");
+            actor.serve_due_readers().await.expect("read after renewal");
             let read = rx.try_recv().expect("released immediately");
             if payload {
                 assert!(matches!(read, DeviceRead::Data(bytes) if bytes == [7; 16]));
@@ -2870,6 +2914,66 @@ mod tests {
             assert!(outcome.invalidated, "fin_first={fin_first}");
             assert_eq!(outcome.withheld, 0, "fin_first={fin_first}");
         }
+    }
+
+    /// One small call as the actor sees it: the request's DATA and FIN are
+    /// one read without a WINDOW_UPDATE, and the answer's DATA and FIN are
+    /// one write, whose first frame brings the ACK.
+    #[tokio::test]
+    async fn a_small_call_is_one_read_and_one_write() {
+        let (mut actor, key, mut carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = http_stream(Some(state().0));
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
+        actor.streams.insert(1, stream);
+        let mut sent = move || {
+            let mut frames = Vec::new();
+            while let Ok(CarrierCommand::Frame(frame)) = carrier.try_recv() {
+                let frame = tunnel_protocol::Frame::decode(&frame.bytes).unwrap();
+                frames.push((frame.kind, frame.ack));
+            }
+            frames
+        };
+
+        let (reader, mut read) = oneshot::channel();
+        actor.http_read(1, reader).await.unwrap();
+        actor
+            .handle_frame(
+                key.clone(),
+                tunnel_protocol::Frame::data(1, 1, 1, 1, 0, vec![7; 16]),
+            )
+            .await
+            .unwrap();
+        actor
+            .handle_frame(key.clone(), tunnel_protocol::Frame::fin(1, 1, 1, 2, 0))
+            .await
+            .unwrap();
+        actor.serve_due_readers().await.unwrap();
+        assert!(matches!(read.try_recv(), Ok(DeviceRead::Last(data)) if data == [7; 16]));
+        assert_eq!(sent(), [], "the answer brings the ACK");
+        assert_eq!(
+            actor.active.pending_controls[&1].acknowledged,
+            Some(2),
+            "or else the next tick"
+        );
+
+        let (reply, mut written) = oneshot::channel();
+        actor
+            .handle_http_request(HttpActorRequest::Write {
+                stream_id: 1,
+                data: vec![9; 8],
+                fin: true,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(written.try_recv(), Ok(true));
+        assert_eq!(sent(), [(FrameKind::Data, 2), (FrameKind::Fin, 2)]);
+        assert!(actor.active.pending_controls.is_empty());
+        assert!(actor.streams[&1].output.fin());
     }
 
     /// A last write that has to wait parks with its FIN behind it, and its

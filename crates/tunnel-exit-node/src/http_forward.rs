@@ -556,6 +556,8 @@ impl HttpHandlers {
 #[derive(Debug)]
 pub(crate) enum DeviceRead {
     Data(Vec<u8>),
+    /// The last DATA, with the FIN that was already received behind it.
+    Last(Vec<u8>),
     Fin,
     Reset(u16),
     Closed,
@@ -733,12 +735,17 @@ pub(crate) struct DeviceReader<S> {
     pub(crate) stream_id: u64,
     pub(crate) signal: ResetSignal,
     pub(crate) pending: Option<oneshot::Receiver<DeviceRead>>,
+    /// The FIN came with the DATA returned before.
+    pub(crate) fin: bool,
 }
 
 impl<S: ActorSink> CarrierReader for DeviceReader<S> {
     #[allow(clippy::manual_async_fn)]
     fn next(&mut self) -> impl Future<Output = CarrierEvent> + Send {
         async move {
+            if std::mem::take(&mut self.fin) {
+                return CarrierEvent::Fin;
+            }
             loop {
                 if self.pending.is_none() {
                     let (reply, receiver) = oneshot::channel();
@@ -764,6 +771,10 @@ impl<S: ActorSink> CarrierReader for DeviceReader<S> {
                 match read {
                     DeviceRead::Data(data) if data.is_empty() => {}
                     DeviceRead::Data(data) => return CarrierEvent::Data(Bytes::from(data)),
+                    DeviceRead::Last(data) => {
+                        self.fin = true;
+                        return CarrierEvent::Data(Bytes::from(data));
+                    }
                     DeviceRead::Fin => return CarrierEvent::Fin,
                     DeviceRead::Reset(reason) => {
                         return CarrierEvent::Reset(tunnel_http_bridge::detail_from_reason(reason));
@@ -905,6 +916,7 @@ mod stranded_reply_tests {
             stream_id: 1,
             signal,
             pending: None,
+            fin: false,
         };
         let event = tokio::time::timeout(BOUND, reader.next())
             .await

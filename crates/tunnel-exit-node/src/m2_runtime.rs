@@ -2552,6 +2552,9 @@ struct M2Actor {
     /// by the noncritical control writer. Kept sorted for deterministic
     /// bounded batches and retried on the ordinary deadline tick.
     pending_http_reclaims: BTreeSet<u64>,
+    /// Streams whose waiting reader may have something to read. Emptied at
+    /// the end of every turn; see `serve_due_readers`.
+    due_readers: Vec<u64>,
     /// Ended streams that owe their carrier nothing any more; see
     /// `refresh_forget_proofs_of`.
     due_proofs: Vec<u64>,
@@ -2858,6 +2861,7 @@ async fn run_m2_session(
         pending_retire: None,
         pending_forgets: BTreeMap::new(),
         pending_http_reclaims: BTreeSet::new(),
+        due_readers: Vec::new(),
         due_proofs: Vec::new(),
         open_retention_exhausted_since: None,
         open_retention_paused_at: None,
@@ -3024,6 +3028,9 @@ async fn run_m2_session(
             break Err(ClientError::Protocol(
                 "HTTP opening escrow could not be reset during admission freeze".to_owned(),
             ));
+        }
+        if let Err(error) = actor.serve_due_readers().await {
+            break Err(error);
         }
         writer_wait =
             if actor.pending_outputs.is_empty() && actor.active.pending_controls.is_empty() {
@@ -6819,6 +6826,8 @@ impl M2Actor {
                         }
                         if let Some(http) = stream.http.as_mut() {
                             http.note_confirmation(deadline.min(stream.auth.operation_deadline));
+                            // It can hold input from before the challenge.
+                            self.due_readers.push(stream_id);
                         }
                         (std::mem::take(&mut stream.pending), stream.pending_bytes)
                     }
@@ -8690,7 +8699,22 @@ impl M2Actor {
                             .get(&stream_id)
                             .is_some_and(|peer| peer.last_emitted == received_cursor)
                 });
-            if (replay_fence || matches!(frame_kind, FrameKind::Fin | FrameKind::Reset))
+            // While the answer to an HTTP request is still to come, its first
+            // frame can carry that ACK as well: the owner's proof also waits
+            // for this connector's own terminal, and that frame acknowledges
+            // all that was received. An answer that takes longer than a tick
+            // leaves the ACK to the tick.
+            let rides_with_the_answer = frame_kind == FrameKind::Fin
+                && self.rotation.phase() == RotationPhase::Active
+                && self.recovery.is_none()
+                && self.streams.get(&stream_id).is_some_and(|stream| {
+                    stream.operation == HTTP_FORWARD_OPERATION
+                        && !stream.output.fin()
+                        && !stream.output.reset()
+                });
+            if (replay_fence
+                || matches!(frame_kind, FrameKind::Fin | FrameKind::Reset)
+                    && !rides_with_the_answer)
                 && !has_pending_output_for_stream(&self.pending_outputs, stream_id)
             {
                 self.flush_pending_carrier_controls_matching(&key, Some(stream_id))?;
@@ -8791,10 +8815,12 @@ impl M2Actor {
                 "window update for unknown stream".to_owned(),
             ));
         };
-        let mut current = stream
-            .sequence
-            .direction(Direction::RelayToConnector)
-            .receive_credit();
+        let incoming = stream.sequence.direction(Direction::RelayToConnector);
+        if incoming.receive_terminal_sequence() == Some(incoming.recv_contiguous()) {
+            // Everything has arrived. The relay has no use for more credit.
+            return Ok(());
+        }
+        let mut current = incoming.receive_credit();
         // A replacement can still owe the previous limit. Add each fresh
         // release once to the largest outstanding limit, never to a stale
         // copy of the last advertised credit (M6-C561).
@@ -9541,6 +9567,29 @@ impl M2Actor {
         Ok(())
     }
 
+    /// Every frame acknowledges what was received before it, so an ACK that
+    /// waited on the same carrier has nothing left to say.
+    fn settle_carried_ack(&mut self, stream_id: u64, ack: u64) {
+        let std::collections::btree_map::Entry::Occupied(mut control) =
+            self.active.pending_controls.entry(stream_id)
+        else {
+            return;
+        };
+        if control
+            .get()
+            .acknowledged
+            .is_some_and(|waiting| waiting <= ack)
+        {
+            control.get_mut().acknowledged = None;
+        }
+        if control.get().is_empty() {
+            control.remove();
+            if self.pending_forgets.contains_key(&stream_id) {
+                self.due_proofs.push(stream_id);
+            }
+        }
+    }
+
     fn emit_output_now(&mut self, output: &mut PendingOutput) -> Result<(), ClientError> {
         let critical = matches!(
             output.kind,
@@ -9685,6 +9734,7 @@ impl M2Actor {
             bytes_len: encoded_len,
             budget,
         }));
+        self.settle_carried_ack(output.stream_id, ack);
         self.publish_frame_status(output.stream_id, output.kind);
         Ok(())
     }
@@ -12491,6 +12541,7 @@ mod tests {
             pending_retire: None,
             pending_forgets: BTreeMap::new(),
             pending_http_reclaims: BTreeSet::new(),
+            due_readers: Vec::new(),
             due_proofs: Vec::new(),
             open_retention_exhausted_since: None,
             open_retention_paused_at: None,
@@ -14872,12 +14923,13 @@ mod tests {
         );
         let mut frames = Vec::new();
         while let Ok(CarrierCommand::Frame(frame)) = rx.try_recv() {
-            frames.push(Frame::decode(&frame.bytes).unwrap().kind);
+            let frame = Frame::decode(&frame.bytes).unwrap();
+            frames.push((frame.kind, frame.ack));
         }
-        assert_eq!(
-            frames,
-            [FrameKind::Data, FrameKind::Ack, FrameKind::WindowUpdate]
-        );
+        // The retained DATA goes first and brings the ACK with it.
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], (FrameKind::Data, 1));
+        assert_eq!(frames[1].0, FrameKind::WindowUpdate);
         assert!(actor.active.pending_controls.is_empty());
     }
 
@@ -14954,7 +15006,8 @@ mod tests {
                 frames.push(Frame::decode(&frame.bytes).expect("deferred frame should decode"));
             }
         }
-        assert_eq!(frames.len(), 5);
+        // No ACK of its own: the first retained DATA acknowledges all three.
+        assert_eq!(frames.len(), 4);
         assert_eq!(frames[0].kind, FrameKind::Data);
         assert_eq!(frames[1].kind, FrameKind::Data);
         assert_eq!(frames[2].kind, FrameKind::Fin);
@@ -14963,11 +15016,10 @@ mod tests {
         assert_eq!(frames[2].sequence, 3);
         assert_eq!(frames[0].payload, first);
         assert_eq!(frames[1].payload, second);
-        assert_eq!(frames[3].kind, FrameKind::Ack);
-        assert_eq!(frames[3].ack, 3);
-        assert_eq!(frames[4].kind, FrameKind::WindowUpdate);
+        assert!(frames[..3].iter().all(|frame| frame.ack == 3));
+        assert_eq!(frames[3].kind, FrameKind::WindowUpdate);
         assert_eq!(
-            frames[4].window,
+            frames[3].window,
             1_024 + first.len() as u64 + second.len() as u64
         );
     }
