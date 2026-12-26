@@ -1632,6 +1632,12 @@ async fn finding_room_on_the_last_of_512_links() -> TestResult {
         }
         eprintln!("{links} links: {:?} for each", began.elapsed() / ASKED);
     }
+    held.extend(hold_many(&client, &to, 2).await?);
+    let began = Instant::now();
+    for _ in 0..ASKED {
+        assert!(client.connect_for_request(to.clone()).await.is_err());
+    }
+    eprintln!("all full: {:?} for each", began.elapsed() / ASKED);
     drop(held);
     let _ = client.shutdown().await;
     Ok(())

@@ -573,3 +573,125 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
     assert_eq!(labels, ["on"]);
 }
+
+impl ProxyIngress {
+    /// Send one call for this exit.  No slot is needed for it.
+    async fn call(&self, exit: Uuid) -> JoinHandle<Reply> {
+        let waiting = self.scoped.waiting().await;
+        answer(self.send(&format!("x-exit-node-id: {exit}"), waiting).await)
+    }
+
+    async fn reconnect(&self, exit: Uuid) -> Exit {
+        let fixture = &self.relays.fixture;
+        Exit::connect_to(&fixture.handle, &fixture.catalog, tenant_id(), exit).await
+    }
+
+    /// End the exit's session, and return once its claim is gone.
+    async fn disconnect(&self, exit: Exit, device: Uuid) {
+        let fixture = &self.relays.fixture;
+        assert!(fixture.handle.disconnect_control(exit.key.clone()).await);
+        let gone = || async {
+            let owner = fixture
+                .catalog
+                .current_owner(tenant_id(), device, Utc::now());
+            owner.await.expect("read the claim").is_none()
+        };
+        until(gone).await;
+    }
+
+    /// Return once so many calls for the exit wait, and hold no permit.
+    async fn until_moving(&self, exit: Uuid, calls: usize) {
+        let scope = OwnerScope::new(tenant_id(), exit);
+        until(|| async {
+            self.scoped.in_flight(scope).await == calls
+                && self.admission.available_permits() == PERMITS
+        })
+        .await;
+    }
+}
+
+/// Each call arrives once, and nothing more does.
+async fn arrive_once(exit: &mut Exit, calls: Vec<JoinHandle<Reply>>) {
+    let mut streams = BTreeSet::new();
+    for _ in &calls {
+        streams.insert(exit.answer_open().await.stream_id);
+    }
+    assert_eq!(streams.len(), calls.len());
+    for call in calls {
+        let reply = call.await.expect("an answer");
+        assert_refused(&reply, 503, "DEVICE_REJECTED", "");
+    }
+    assert!(exit.open_within(QUIET).await.is_none(), "one OPEN each");
+}
+
+/// Calls for two exits on their way to another relay use up every place of
+/// this one, and still a third exit is served.  One exit comes back late: each
+/// call reaches it once.  The other never does: its calls end in time.
+#[tokio::test]
+async fn calls_for_exits_on_their_way_take_no_place_from_others() {
+    let mut ingress =
+        ProxyIngress::with_slots("peer-move-places", Duration::from_secs(5), PERMITS / 2).await;
+    ingress.slots.clear();
+    let [late, lost, group] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    for exit in [late, lost] {
+        let mut connected = ingress.second_exit(exit, group).await;
+        let known = ingress.call(exit).await;
+        arrive_once(&mut connected, vec![known]).await;
+        ingress.disconnect(connected, exit).await;
+    }
+    let left = Instant::now();
+    let mut calls = [Vec::new(), Vec::new()];
+    for (exit, calls) in [late, lost].into_iter().zip(&mut calls) {
+        for _ in 0..PERMITS / 2 {
+            calls.push(ingress.call(exit).await);
+        }
+    }
+    let [to_late, to_lost] = calls;
+    for exit in [late, lost] {
+        ingress.until_moving(exit, PERMITS / 2).await;
+    }
+
+    let healthy = ingress.call(device_id()).await;
+    let refusal = tunnel_protocol::open_refusal::EXPORT_NOT_ALLOWLISTED;
+    ingress.relays.refuse_open(refusal, false).await;
+    let reply = healthy.await.expect("an answer");
+    assert_refused(&reply, 503, "DEVICE_REJECTED", "");
+    assert!(left.elapsed() < Duration::from_secs(1));
+
+    tokio::time::sleep_until(left + Duration::from_millis(1_550)).await;
+    let mut late = ingress.reconnect(late).await;
+    arrive_once(&mut late, to_late).await;
+    for call in to_lost {
+        let reply = call.await.expect("an answer");
+        assert_refused(&reply, 503, "DEVICE_OFFLINE", "");
+    }
+    assert!(left.elapsed() < Duration::from_secs(3));
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// Calls that had waited for a slot go on with an exit that moves as well.
+#[tokio::test]
+async fn calls_that_waited_for_a_slot_follow_an_exit_that_moves() {
+    const CALLS: usize = 3;
+    let ingress = ProxyIngress::with_slots("peer-move-queued", Duration::from_secs(5), CALLS).await;
+    let [exit, group] = [Uuid::new_v4(), Uuid::new_v4()];
+    let mut connected = ingress.second_exit(exit, group).await;
+    let known = ingress.call(exit).await;
+    arrive_once(&mut connected, vec![known]).await;
+    let slots = hold_slots(&ingress.scoped, exit, CALLS).await;
+    let mut calls = Vec::new();
+    for waiting in 1..=CALLS {
+        let selector = format!("x-exit-node-id: {exit}");
+        calls.push(answer(ingress.send(&selector, waiting).await));
+    }
+    ingress.disconnect(connected, exit).await;
+    drop(slots);
+    ingress.until_moving(exit, CALLS).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(calls.iter().all(|call| !call.is_finished()));
+    let mut connected = ingress.reconnect(exit).await;
+    arrive_once(&mut connected, calls).await;
+    ingress
+        .finish_all(WaitOutcome::Admitted, CALLS as u64)
+        .await;
+}

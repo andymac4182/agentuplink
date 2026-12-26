@@ -441,6 +441,13 @@ impl ConnectionBudget {
         self.open_stream()
     }
 
+    /// Whether anything else holds this budget: a stream, a record that was
+    /// kept, or whoever is about to open one.
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
+    }
+
     /// Return the current connection-wide usage.
     #[must_use]
     pub fn usage(&self) -> ResourceUsage {

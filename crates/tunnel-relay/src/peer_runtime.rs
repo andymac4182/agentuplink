@@ -33,7 +33,7 @@ use axum::http::{Request, Response, StatusCode};
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::stream::{self, StreamExt};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{Instant as TokioInstant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -63,6 +63,7 @@ use self::peer_readiness::{
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
+    actor::Custody,
     http::{PeerAdmissionBarrier, PeerAdmissionScope},
     membership_runtime::PeerAdmissionCancellation,
     routing::{OwnerRoute, OwnerRouter, OwnerRoutingError, OwnerScope},
@@ -877,6 +878,7 @@ pub struct PeerRuntime {
     /// What all records from and to peers may hold together, when there may be
     /// more than one connection to each peer.
     records: Option<TotalBytes>,
+    waiting_places: Arc<Semaphore>,
 }
 
 /// The value of [`PeerRuntime::records`].  A record is held from its first
@@ -884,6 +886,10 @@ pub struct PeerRuntime {
 /// four full records each take up.  It does not bound what QUIC and HTTP/3
 /// hold below the records, which every connection has its own bounds for.
 const MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
+
+/// How many requests of this relay may wait at once for a device on its way
+/// from one relay to another.
+const MOVE_WAITING_PLACES: usize = 1_024;
 
 /// Commands queued for the destination-budget task.  The queue is bounded;
 /// an open waits its turn while it is full, as it waits for the answer.
@@ -904,7 +910,8 @@ enum BudgetOf {
 
 struct BudgetCheckout {
     of: BudgetOf,
-    reply: oneshot::Sender<ConnectionBudget>,
+    /// `None` when the table has no room.
+    reply: oneshot::Sender<Option<ConnectionBudget>>,
 }
 
 /// The bounded table of record budgets.  One task owns the
@@ -912,7 +919,9 @@ struct BudgetCheckout {
 /// whole; clones of the runtime share the task.
 struct DestinationBudgets {
     owner: OwnerTask<BudgetCheckout>,
-    /// As many as the transport keeps connections for.
+    /// As many as the transport keeps connections for.  Links that drain and
+    /// records that outlive their link need entries too, so there may be twice
+    /// as many while all are in use.
     most: usize,
     /// What all of them may hold together.
     total: Option<TotalBytes>,
@@ -940,15 +949,17 @@ impl DestinationBudgets {
         let mut budgets: HashMap<BudgetOf, ConnectionBudget> = HashMap::new();
         while let Some(BudgetCheckout { of, reply }) = checkouts.recv().await {
             if budgets.len() >= most && !budgets.contains_key(&of) {
-                // A link that ended has no streams left.
-                let unused = budgets.iter().find(|(_, it)| it.active_streams() == 0);
-                let evicted = unused.or_else(|| budgets.iter().next());
-                if let Some(evicted) = evicted.map(|(of, _)| of.clone()) {
-                    budgets.remove(&evicted);
+                // One in use must stay, or its link would get a second one.
+                let unused = budgets.iter().find(|(_, it)| !it.is_shared());
+                if let Some(unused) = unused.map(|(of, _)| of.clone()) {
+                    budgets.remove(&unused);
+                } else if budgets.len() >= most * 2 {
+                    let _ = reply.send(None);
+                    continue;
                 }
             }
             let budget = budgets.entry(of).or_insert_with(|| budget(total.as_ref()));
-            let _ = reply.send(budget.clone());
+            let _ = reply.send(Some(budget.clone()));
         }
     }
 
@@ -963,7 +974,8 @@ impl DestinationBudgets {
                 |reply| BudgetCheckout { of, reply },
             )
             .await
-            .ok_or(PeerRuntimeError::Closed)
+            .ok_or(PeerRuntimeError::Closed)?
+            .ok_or(PeerRuntimeError::Transport(PeerTransportError::Capacity))
     }
 }
 
@@ -1337,6 +1349,7 @@ impl PeerRuntime {
             readiness,
             liveness: None,
             budgets,
+            waiting_places: Arc::new(Semaphore::new(MOVE_WAITING_PLACES)),
         }
     }
 
@@ -2124,52 +2137,62 @@ impl PeerRuntime {
         self.bind_observed_route(scope, route, observed_at).await
     }
 
-    /// [`Self::resolve`] for a consumer's request, which has not left this
-    /// relay yet and so may still go anywhere.  A remembered route says that
-    /// the device is here for seconds after it went to another relay, so
-    /// `holds` is asked first.  A device that just left its relay is about to
-    /// come to another: the request waits for that, for as long as
-    /// [`crate::routing::MAX_MOVE_WAIT`] after the device left.
-    pub(crate) async fn resolve_for_request<F>(
+    /// [`Self::resolve`] for a consumer's request.  A remembered route says
+    /// that the device is here for seconds after it went to another relay, so
+    /// `held` is asked first.  What it finds out is remembered for the
+    /// requests that wait for the device ([`Self::whereabouts`]).
+    pub(crate) async fn locate<F>(
         &self,
         scope: OwnerScope,
-        holds: impl Fn(tunnel_catalog::OwnerToken) -> F,
+        held: impl Fn(tunnel_catalog::OwnerToken) -> F,
     ) -> Result<OwnerRoute, PeerRuntimeError>
     where
-        F: Future<Output = bool>,
+        F: Future<Output = Custody>,
     {
+        let mut asked = std::time::Instant::now();
         let mut route = self.resolve(scope, Utc::now()).await;
-        let mut read = false;
-        let mut pause = Duration::from_millis(50);
-        loop {
-            let gone = match &route {
-                Ok(OwnerRoute::Local { owner }) => !holds(owner.token.clone()).await,
-                Ok(OwnerRoute::Remote { .. }) => false,
+        for read in [false, true] {
+            match &route {
+                Ok(OwnerRoute::Local { owner }) => match held(owner.token.clone()).await {
+                    Custody::Held => {}
+                    Custody::Coming => {
+                        let retry_after_ms = OWNER_NOT_READY_RETRY_AFTER_MS;
+                        return Err(PeerRuntimeError::OwnerNotReady { retry_after_ms });
+                    }
+                    Custody::Gone => {
+                        self.router.leave(&owner.token).await;
+                        if read {
+                            return Err(OwnerRoutingError::NoLiveOwner(scope).into());
+                        }
+                        asked = std::time::Instant::now();
+                        route = self.resolve_fresh(scope, Utc::now()).await;
+                        continue;
+                    }
+                },
                 Err(PeerRuntimeError::Routing(OwnerRoutingError::NoLiveOwner(_))) => {
-                    read = true;
-                    true
+                    self.router.unowned(scope, asked).await;
                 }
-                Err(_) => false,
-            };
-            if !gone {
-                return route;
+                Ok(OwnerRoute::Remote { .. }) | Err(_) => {}
             }
-            if read {
-                let until = self.router.moving_until(scope, Utc::now()).await;
-                if until.is_none_or(|until| until < std::time::Instant::now() + pause) {
-                    return route;
-                }
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(Duration::from_millis(400));
-            }
-            route = self.resolve_fresh(scope, Utc::now()).await;
-            read = true;
+            break;
         }
+        route
     }
 
-    /// See [`OwnerRouter::moved_until`].
-    pub(crate) async fn moved_until(&self, scope: OwnerScope) -> Option<std::time::Instant> {
-        self.router.moved_until(scope).await
+    /// This relay just refused a request because the session of `owner` ended.
+    pub(crate) async fn left(&self, owner: &tunnel_catalog::OwnerToken) {
+        self.router.leave(owner).await;
+    }
+
+    /// See [`OwnerRouter::whereabouts`].
+    pub(crate) async fn whereabouts(&self, scope: OwnerScope) -> crate::routing::Whereabouts {
+        self.router.whereabouts(scope).await
+    }
+
+    /// A place among the requests that wait for a device on its way from one
+    /// relay to another.  They hold no relay-wide permit meanwhile.
+    pub(crate) fn waiting_place(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.waiting_places).try_acquire_owned().ok()
     }
 
     /// Recheck the directory before a device attachment or a new filesystem
@@ -2340,6 +2363,8 @@ impl PeerRuntime {
                     retry_after_ms: ABSENT_PEER_RETRY_AFTER_MS,
                 });
             }
+            // It tells of the first link only, and the pool knows them all.
+            Some(RouteRefusal::Full) if self.client.spreads() => {}
             Some(RouteRefusal::Full) => {
                 return Err(PeerRuntimeError::Capacity {
                     retry_after_ms: MAX_STREAM_LIMIT_RETRY_AFTER_MS,
@@ -2350,6 +2375,7 @@ impl PeerRuntime {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::PoolConnect);
         }
+        let link = destination.clone();
         let connection = match self.client.connect_for_request(destination).await {
             Ok(connection) => connection,
             Err(error) => {
@@ -2364,6 +2390,7 @@ impl PeerRuntime {
                 if let Some(readiness) = &self.readiness
                     && !matches!(error, PeerTransportError::PinsUnavailable)
                     && !(self.tells_full(readiness) && says_nothing_of_peer(&error, false))
+                    && !self.client.first_link_answers(&link).await
                 {
                     lose_route(readiness, &readiness_target, &error).await;
                 }
@@ -2477,6 +2504,7 @@ impl PeerRuntime {
                 );
                 if let Some(readiness) = &self.readiness
                     && !(full && self.tells_full(readiness))
+                    && !self.client.first_link_answers(&link).await
                 {
                     lose_route(readiness, &readiness_target, &error).await;
                 }
@@ -2502,10 +2530,8 @@ impl PeerRuntime {
                 .readiness
                 .as_ref()
                 .map(|readiness| (Arc::clone(readiness), readiness_target.clone())),
-            owner_route: (
-                Arc::clone(&self.router),
-                OwnerScope::new(owner.token.tenant_id, owner.token.device_id),
-            ),
+            link: (self.client.clone(), link),
+            owner_route: (Arc::clone(&self.router), owner.token.clone()),
         }));
         let exchange =
             PeerExchange::new(stream, envelope, budget, admission_cancellation, route_hook).await?;
@@ -2717,9 +2743,11 @@ impl PeerRuntime {
 /// target already validated for this request.
 struct RouteUnreachableHook {
     readiness: Option<(Arc<PeerReadiness>, PeerRouteTarget)>,
+    /// The peer, and who knows whether its first link answers.
+    link: (PeerClient, PeerDestination),
     /// The owner route cache this exchange was resolved through and the
-    /// scope it cached (task row M7-C110).
-    owner_route: (Arc<OwnerRouter<dyn Catalog>>, OwnerScope),
+    /// owner it named (task row M7-C110).
+    owner_route: (Arc<OwnerRouter<dyn Catalog>>, tunnel_catalog::OwnerToken),
 }
 
 impl RouteUnreachableHook {
@@ -2731,14 +2759,15 @@ impl RouteUnreachableHook {
                     PeerTransportError::GoAway | PeerTransportError::Silent
                 )
             )
+            && !self.link.0.first_link_answers(&self.link.1).await
         {
             lose_route(readiness, target, error).await;
         }
     }
 
     async fn invalidate_owner_route(&self) {
-        let (router, scope) = &self.owner_route;
-        router.invalidate(*scope).await;
+        let (router, owner) = &self.owner_route;
+        router.leave(owner).await;
     }
 }
 

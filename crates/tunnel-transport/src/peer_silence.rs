@@ -87,8 +87,12 @@ pub(crate) struct Unanswered {
     received: u64,
     asked: u64,
     steps: u32,
-    /// Everything asked by the last look, and the first look that saw it.
-    asked_again: (u64, u32),
+    /// Everything asked by the last look.
+    last_asked: u64,
+    /// The look that saw the first question after [`PeerSilence::close`].
+    /// Later ones do not count: a distant peer is asked again before its
+    /// answer to this one can be here.
+    last_question: Option<u32>,
 }
 
 impl Unanswered {
@@ -105,7 +109,8 @@ impl Unanswered {
                 received,
                 asked,
                 steps: 0,
-                asked_again: (asked, 0),
+                last_asked: asked,
+                last_question: None,
             };
             return Heard::Answering;
         }
@@ -115,15 +120,16 @@ impl Unanswered {
         // The look that first finds a question counts as none: it may have
         // been sent just now.
         let waited = STEP * self.steps;
-        if asked != self.asked_again.0 {
-            self.asked_again = (asked, self.steps);
-        }
-        // It was asked at most a step before the look that saw it.
-        let last_asked = STEP * self.asked_again.1.saturating_sub(1);
-        let answer_due = STEP * (self.steps - self.asked_again.1);
-        self.steps = self.steps.saturating_add(1);
         let distance = rtt * ROUND_TRIPS;
-        if last_asked >= limits.close.max(distance * 3) && answer_due >= distance.max(STEP * 2) {
+        // It was asked at most a step before the look that saw it.
+        let asked_at = STEP * self.steps.saturating_sub(1);
+        if asked != self.last_asked && asked_at >= limits.close.max(distance * 3) {
+            self.last_question.get_or_insert(self.steps);
+        }
+        self.last_asked = asked;
+        let answer_due = self.last_question.map(|asked| STEP * (self.steps - asked));
+        self.steps = self.steps.saturating_add(1);
+        if answer_due.is_some_and(|due| due >= distance.max(STEP * 2)) {
             Heard::Gone
         } else if waited >= limits.notice.max(distance) {
             Heard::Silent
@@ -298,6 +304,30 @@ mod tests {
         assert_eq!(after(&mut heard_once(), 8, far), Heard::Silent);
         // Twelve of them, and four more for the last answer.
         assert!(given_up(Duration::from_millis(600), far) >= Duration::from_secs(8));
+    }
+
+    /// A distant peer is asked again, every second at the least, before the
+    /// answer to the last question can be here.
+    #[test]
+    fn a_distant_peer_that_is_asked_all_the_time_is_given_up() {
+        for rtt in [1, 100, 200, 300, 400, 500] {
+            let rtt = Duration::from_millis(rtt);
+            for every in 1..=5 {
+                let mut unanswered = heard_once();
+                let mut asked = 1;
+                let gone = (0..400_u32).find(|step| {
+                    asked += u64::from(step % every == 0);
+                    let heard = unanswered.look(1, asked, rtt, &PeerSilence::default());
+                    heard == Heard::Gone
+                });
+                let gone = STEP * gone.expect("it is given up");
+                let distance = rtt * ROUND_TRIPS;
+                let close = PeerSilence::default().close.max(distance * 3);
+                assert!(gone >= close + distance, "{rtt:?} {every}: {gone:?}");
+                let most = close + distance.max(STEP * 2) + STEP * (every + 3);
+                assert!(gone <= most, "{rtt:?} {every}: {gone:?}");
+            }
+        }
     }
 
     #[test]

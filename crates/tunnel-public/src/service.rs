@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     adapter::Adapter,
+    cluster::{Cluster, Whereabouts},
     config::{Place, ServiceConfig},
     connect,
     edge::unavailable,
@@ -99,6 +100,8 @@ pub struct RelayAccess {
     /// Device sockets that take key proofs under
     /// [`State::device_ca_pem`] for [`ServiceConfig::relay_host`].
     pub devices: Router,
+    /// For a relay of a cluster: its own name, and where devices are.
+    pub cluster: Option<(String, Arc<dyn Whereabouts>)>,
     /// How many of the relay's devices may join here.
     pub max_devices: usize,
     /// How many streams [`Self::consumer`] admits.
@@ -157,6 +160,7 @@ impl Service {
             consumer,
             proxy,
             devices,
+            cluster,
             max_devices,
             max_streams,
         } = relay;
@@ -164,6 +168,8 @@ impl Service {
         let address = listener
             .local_addr()
             .map_err(|error| failed("listener", error))?;
+        let cluster = cluster
+            .map(|(name, whereabouts)| Arc::new(Cluster::new(store.clone(), name, whereabouts)));
         let shared = Arc::new(Shared {
             relay: Arc::new(Relay {
                 catalog,
@@ -171,6 +177,7 @@ impl Service {
                 proxy,
                 edge_key,
                 open_timeout: config.http_forward.open_timeout(),
+                cluster: cluster.clone(),
             }),
             shares: Shares::new(max_devices, max_streams),
             config,
@@ -189,6 +196,11 @@ impl Service {
             tasks.clone(),
             stop.clone(),
         ));
+        if let Some(cluster) = cluster {
+            // Before a device can connect here.
+            cluster.say().await.map_err(StartError::Redis)?;
+            tasks.spawn(until(&stop, cluster.keep_saying()));
+        }
         let (revision, complete) = registry.refresh().await.map_err(|error| match error {
             error @ StoreError::Redis(_) => StartError::Redis(error),
             error => failed("Redis", error),
@@ -928,7 +940,8 @@ impl Front {
         let held = self
             .service
             .shares
-            .stream(client.0, tenant.id, &address.account, device);
+            .stream_soon(client.0, tenant.id, &address.account, device)
+            .await;
         let Some(held) = held else {
             return unavailable(TunnelError::Busy);
         };
