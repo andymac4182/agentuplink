@@ -866,6 +866,32 @@ async fn mpath05_a_call_that_asks_for_compressed_bodies_starts_at_once() {
     bench.shutdown().await;
 }
 
+/// Task rows MPATH-02 and M7-C238: an owner that lets its exit go refuses an
+/// upload whose first part is there already. The next try sends the whole
+/// body, and the exit gets it once.
+#[tokio::test]
+async fn mpath02_an_upload_refused_unread_reaches_the_exit_whole() {
+    let mut bench = Bench::start(ALL_ON).await;
+    let (owner, ingress) = (bench.fixture.handle.clone(), bench.ingress.clone());
+    let key = bench.exit.key.clone();
+    let carrier = owner.take_carrier_for_test(key.clone()).await;
+    let ready_again = tokio::spawn(async move {
+        loop {
+            let snapshot = ingress.snapshot().await.expect("snapshot");
+            let refused = snapshot.peer_fault_diagnostics.recent.len();
+            if refused > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        owner.return_carrier_for_test(key, carrier).await;
+    });
+    exchange(&mut bench, Route::Forwarded, Service::Opted, true).await;
+    ready_again.await.expect("the owner refused it first");
+    assert_eq!(bench.hops(), [IngressSelected, OwnerSelected]);
+    bench.shutdown().await;
+}
+
 /// Each switch alone turns compression off, and every request still works.
 /// This is also how a relay or an exit without the feature behaves.
 #[tokio::test]

@@ -1670,7 +1670,7 @@ M7_CONNECTOR_RELAY_CASES: list[Case] = [
             (
                 PEER_RUNTIME,
                 "                if let Some(hook) = self.route_hook.as_ref() {\n"
-                "                    hook.invalidate_owner_route().await;\n"
+                "                    hook.invalidate_owner_route();\n"
                 "                }\n",
                 "",
             )

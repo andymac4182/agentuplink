@@ -1012,8 +1012,10 @@ impl Supervisor {
     ///
     /// # Errors
     /// [`LifecycleRule::UnknownRequestId`] when that permission is not
-    /// outstanding — which is exactly what a duplicate answer, and an answer
-    /// that lost the race with the deadline, both are.
+    /// outstanding, as for a duplicate answer.
+    /// [`LifecycleRule::PermissionAlreadyCancelled`] when it lost the race with
+    /// the deadline or with `session/cancel`. The agent is sent nothing in
+    /// either case.
     pub async fn answer_permission(
         &self,
         id: &RequestId,
