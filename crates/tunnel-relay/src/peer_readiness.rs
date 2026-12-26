@@ -1658,25 +1658,6 @@ impl PeerReadiness {
         .map(|_| ())
     }
 
-    /// Publish route-specific capacity only for the expected route revision.
-    pub async fn set_route_capacity_at(
-        &self,
-        revision: PeerReadinessRevision,
-        target: &PeerRouteTarget,
-        available_capacity: usize,
-    ) -> Result<bool, PeerReadinessError> {
-        self.change(
-            RouteTableChange::SetRouteCapacity {
-                revision: Some(revision),
-                target: target.clone(),
-                available_capacity,
-            },
-            Some(target),
-        )
-        .await
-        .map(|applied| applied.published)
-    }
-
     /// Mark a currently required route unavailable after a failed admitted
     /// open.  Unknown routes are ignored because membership may have already
     /// removed them during the same reconciliation pass.
