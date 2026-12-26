@@ -5254,3 +5254,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T16:51:42+10:00 | E2EE-02 | new scope | Let a machine take connections that the relay cannot read, off by default. |
 | 2026-12-26T16:51:42+10:00 | E2EE-03 | new scope and first completion | A relay can sign itself in to T3 Code as it is set up. Approval of new devices or `--sealed only` stops it. |
 | 2026-12-26T16:51:42+10:00 | E2EE-04, E2EE-05 | new scope | Sealed connections on the HTTP proxy, and passed straight through. |
+| 2026-12-26T17:12:43+10:00 | E2EE-02 | evidence | On Linux with Redis, on top of `098a7b8b`: formatting, Clippy and the workspace tests. The 88 public Redis tests that were there with byte streams, and 82 of them again with `T3_CONNECT_TEST_SEALED=1`, on `768a63f7`. The three tests of file permissions that root cannot run pass as another user. |
