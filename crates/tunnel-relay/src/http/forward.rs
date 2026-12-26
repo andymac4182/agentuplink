@@ -61,7 +61,7 @@ use tunnel_protocol::{ResultDetail, reset_reason};
 
 use tunnel_http_forward::proxy;
 
-use super::exit_node_group::{Choice, Selection};
+use super::exit_node_group::{Choice, Prefetched, Selection};
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
@@ -3140,21 +3140,22 @@ async fn http_forward_route_inner(
             return response;
         }
     };
-    let (mut pinned, candidates) =
-        match (proxy.as_ref().map(|(t, _)| t.selector), group_budget, read) {
-            (_, _, None) => (None, None),
-            (
-                Some(HttpProxySelector::Group(_)),
-                Some(budget),
-                Some(tunnel_catalog::ServiceRead::Group(snapshot)),
-            ) => (None, Some((budget, snapshot, read_start))),
-            (_, None, Some(tunnel_catalog::ServiceRead::Device(snapshot)))
-                if pinned_target.is_some() =>
-            {
-                (Some(snapshot), None)
-            }
-            _ => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
-        };
+    let (mut pinned, group_read) = match read {
+        None => (None, None),
+        Some(tunnel_catalog::ServiceRead::Group(read)) if group_budget.is_some() => {
+            (None, Some((read, read_start)))
+        }
+        Some(tunnel_catalog::ServiceRead::Device(read)) if pinned_target.is_some() => {
+            (Some(read), None)
+        }
+        Some(_) => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
+    };
+    // The time to choose began with the read of the caller, also when that
+    // read brought no group.
+    let mut prefetched = group_budget.map(|budget| Prefetched {
+        budget,
+        read: group_read,
+    });
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = match &addressed {
         Some(addressed) => addressed.bearer.to_string(),
@@ -3188,7 +3189,7 @@ async fn http_forward_route_inner(
                         target.service_id,
                         workload,
                         None,
-                        candidates,
+                        prefetched.take(),
                     )
                     .await;
                     let mut selection = match choice {
@@ -3243,8 +3244,8 @@ async fn http_forward_route_inner(
     };
     // Read with the grant and used only once that grant is judged.
     let mut owner_read = pinned
-        .as_ref()
-        .and_then(|read| read.owner.clone())
+        .as_mut()
+        .and_then(|read| read.owner.take())
         .map(|owner| (owner, read_start));
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,

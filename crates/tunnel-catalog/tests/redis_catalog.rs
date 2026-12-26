@@ -1786,7 +1786,11 @@ async fn redis_service_candidates_keep_visibility_and_owner_checks_atomic() {
         capabilities: &[],
         ..query
     };
-    assert!(lookup(&principal, any, Utc::now()).await.is_err());
+    // The one it cannot read is named, and does not hide the others.
+    let judged = check(&principal, any).await;
+    assert_eq!(judged.unreadable, BTreeSet::from([a]));
+    assert_eq!(judged.visible.len(), 2);
+    assert!(judged.authorized.unwrap().keys().eq([&b]));
     let mixed = check(
         &principal,
         ServiceOwnerQuery {
