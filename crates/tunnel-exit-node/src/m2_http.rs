@@ -2594,6 +2594,7 @@ mod tests {
         let (tx, mut rx) = oneshot::channel();
         actor.http_write(1, vec![9; 8], false, tx).await.unwrap();
         assert_eq!(rx.try_recv(), Ok(true));
+        actor.publish_due_status();
         assert!(!updates.has_changed().unwrap());
 
         // The ordinary 100 ms tick publishes even with no queued output
@@ -2610,11 +2611,14 @@ mod tests {
         for frame in [Frame::ack(1, 1, 1, 1), Frame::window_update(1, 1, 1, 2048)] {
             actor.handle_frame(key.clone(), frame).await.unwrap();
         }
+        actor.publish_due_status();
         assert!(!updates.has_changed().unwrap());
         actor
             .handle_frame(key.clone(), Frame::fin(1, 1, 1, 3, 1))
             .await
             .unwrap();
+        // The loop does this at the end of the same turn.
+        actor.publish_due_status();
         assert!(updates.has_changed().unwrap());
         assert_eq!(updates.borrow_and_update().received_sequences, 1);
         // A gap-closing DATA can make an already buffered FIN ready.
@@ -2622,6 +2626,7 @@ mod tests {
             .handle_frame(key, Frame::data(1, 1, 1, 2, 1, vec![8; 16]))
             .await
             .unwrap();
+        actor.publish_due_status();
         assert!(updates.has_changed().unwrap());
         let snapshot = updates.borrow_and_update();
         assert_eq!(snapshot.received_sequences, 3);
@@ -2637,6 +2642,7 @@ mod tests {
         stream.operation = FS_STREAM_OPERATION.to_owned();
         actor.streams.insert(1, stream);
         actor.publish_frame_status(1, FrameKind::Data);
+        actor.publish_due_status();
         assert!(
             updates.has_changed().unwrap(),
             "filesystem uses the same adapter"
@@ -2647,6 +2653,7 @@ mod tests {
         stream.operation = HTTP_FORWARD_OPERATION.to_owned();
         stream.auth.transition(AuthEvent::Refresh).unwrap();
         actor.publish_frame_status(1, FrameKind::WindowUpdate);
+        actor.publish_due_status();
         assert!(updates.has_changed().unwrap(), "refresh must stay visible");
         updates.mark_unchanged();
 
@@ -2658,8 +2665,10 @@ mod tests {
             .transition(AuthEvent::Confirm)
             .unwrap();
         actor.publish_frame_status(1, FrameKind::Ack);
+        actor.publish_due_status();
         assert!(!updates.has_changed().unwrap());
         actor.publish_frame_status(1, FrameKind::Reset);
+        actor.publish_due_status();
         assert!(updates.has_changed().unwrap(), "reset is immediate");
         updates.mark_unchanged();
         actor
@@ -2670,6 +2679,7 @@ mod tests {
             .transition(AuthEvent::Invalidate)
             .unwrap();
         actor.publish_frame_status(1, FrameKind::Ack);
+        actor.publish_due_status();
         assert!(
             updates.has_changed().unwrap(),
             "invalidated after confirmation"

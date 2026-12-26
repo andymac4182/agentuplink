@@ -2558,6 +2558,8 @@ struct M2Actor {
     /// Ended streams that owe their carrier nothing any more; see
     /// `refresh_forget_proofs_of`.
     due_proofs: Vec<u64>,
+    /// A frame of this turn changed the status; see `publish_frame_status`.
+    status_due: bool,
     /// When this session first refused an OPEN because its retention (the
     /// OPEN journal, or the retained stream table full of terminal streams)
     /// was exhausted, reset by the next reclamation (task row M7-C95).
@@ -2867,6 +2869,7 @@ async fn run_m2_session(
         pending_http_reclaims: BTreeSet::new(),
         due_readers: Vec::new(),
         due_proofs: Vec::new(),
+        status_due: false,
         open_retention_exhausted_since: None,
         open_retention_paused_at: None,
         #[cfg(test)]
@@ -3046,6 +3049,7 @@ async fn run_m2_session(
                     Err(error) => break Err(error),
                 }
             };
+        actor.publish_due_status();
         #[cfg(test)]
         tests::c240_actor_loop::observe(&actor, None);
     };
@@ -3760,23 +3764,34 @@ impl M2Actor {
     /// Ordinary HTTP counters are sampled on the maintenance tick by
     /// flush_maintenance_outputs, even if no new frames arrive. Keep control,
     /// terminals, and the entire handover immediately visible.
-    fn publish_frame_status(&self, id: u64, kind: FrameKind) {
+    ///
+    /// Outside a handover the frames of one turn share the snapshot at its
+    /// end: a small call has several, and nobody can act on the ones between.
+    fn publish_frame_status(&mut self, id: u64, kind: FrameKind) {
+        if self.rotation.phase() != RotationPhase::Active || self.recovery.is_some() {
+            self.publish_status();
+            return;
+        }
         if matches!(
             kind,
             FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate
-        ) && self.rotation.phase() == RotationPhase::Active
-            && self.recovery.is_none()
-            && self.streams.get(&id).is_some_and(|s| {
-                s.operation == HTTP_FORWARD_OPERATION
-                    && s.is_http()
-                    && !s.terminal()
-                    && s.auth.is_current()
-                    && !s.input.reset()
-            })
-        {
+        ) && self.streams.get(&id).is_some_and(|s| {
+            s.operation == HTTP_FORWARD_OPERATION
+                && s.is_http()
+                && !s.terminal()
+                && s.auth.is_current()
+                && !s.input.reset()
+        }) {
             return;
         }
-        self.publish_status();
+        self.status_due = true;
+    }
+
+    /// Publish what the frames of this turn changed.
+    fn publish_due_status(&mut self) {
+        if std::mem::take(&mut self.status_due) {
+            self.publish_status();
+        }
     }
 
     fn connection_status(&self) -> ConnectionStatus {
@@ -12590,6 +12605,7 @@ mod tests {
             pending_http_reclaims: BTreeSet::new(),
             due_readers: Vec::new(),
             due_proofs: Vec::new(),
+            status_due: false,
             open_retention_exhausted_since: None,
             open_retention_paused_at: None,
             #[cfg(test)]
