@@ -6,10 +6,12 @@
 //! the bytes go out as plain BODY.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use http::{HeaderMap, header};
+use tokio::sync::SetOnce;
 use tunnel_http_forward::{
     CodecError, HttpErrorCode, MAX_ZSTD_RAW_LEN, MIN_ZSTD_RAW_LEN, RECORD_HEADER_LEN, RecordHeader,
     RecordKind, ZSTD_FRAME_PREFIX_LEN, ZstdFragment, encode_record, zstd_frame_prefix,
@@ -43,6 +45,42 @@ const EXPAND_YIELD_BYTES: usize = 65_536;
 /// the service allows. Only code in the relay's own process can attach one.
 #[derive(Clone, Copy, Debug)]
 pub struct PlainBodies;
+
+/// What a body that could be compressed may send plain while the far end has
+/// yet to say whether it takes BODY_ZSTD records. More than this waits.
+const PLAIN_BEFORE_ANSWER: usize = 16_384;
+
+/// Request extension: the far end still has to say whether this stream uses
+/// BODY_ZSTD records. The head and a small body go out without waiting for
+/// that. The caller must tell the answer before it passes on the first
+/// response bytes: an untold one counts as no.
+/// [`BridgeConfig::with_body_zstd`](crate::BridgeConfig::with_body_zstd) must
+/// be on as well.
+#[derive(Clone, Debug, Default)]
+pub struct BodyZstdAnswer(Arc<SetOnce<bool>>);
+
+impl BodyZstdAnswer {
+    /// Only the first answer counts.
+    pub fn tell(&self, agreed: bool) {
+        let _ = self.0.set(agreed);
+    }
+
+    /// `None` until it is told.
+    #[must_use]
+    pub fn get(&self) -> Option<bool> {
+        self.0.get().copied()
+    }
+
+    #[must_use]
+    pub fn agreed(&self) -> bool {
+        self.get() == Some(true)
+    }
+
+    /// Wait for the answer, however long it takes.
+    async fn wait(&self) -> bool {
+        *self.0.wait().await
+    }
+}
 
 // ----- totals ----------------------------------------------------------------
 
@@ -414,6 +452,8 @@ enum AttemptEvent {
     Hit,
     /// The first piece of a chunk did not pay.
     Miss { small_body: bool },
+    /// The far end does not take compressed records.
+    Refused,
 }
 
 impl Attempt {
@@ -424,6 +464,7 @@ impl Attempt {
     /// The only place the attempt state changes. Other pairs change nothing.
     fn on_event(self, event: AttemptEvent) -> Self {
         match (self, event) {
+            (_, AttemptEvent::Refused) => Self::GivenUp,
             (Self::Try { .. }, AttemptEvent::Hit) => Self::START,
             (Self::Try { .. }, AttemptEvent::Miss { small_body: true }) => Self::GivenUp,
             (Self::Try { penalty }, AttemptEvent::Miss { small_body: false }) => Self::Skip {
@@ -447,6 +488,10 @@ pub(crate) struct Encoder {
     small_body: bool,
     /// Original bytes compressed since the last yield.
     since_yield: usize,
+    /// Set until the far end has said whether it takes compressed records.
+    unanswered: Option<BodyZstdAnswer>,
+    /// What this body may still send plain before that.
+    plain_left: usize,
 }
 
 impl Encoder {
@@ -479,7 +524,17 @@ impl Encoder {
             attempt: Attempt::START,
             small_body: declared.is_some_and(|length| length <= SMALL_BODY_BYTES),
             since_yield: 0,
+            unanswered: None,
+            plain_left: PLAIN_BEFORE_ANSWER,
         })
+    }
+
+    /// Compress only once `answer` says that the far end agrees.
+    pub(crate) fn after(self, answer: Option<BodyZstdAnswer>) -> Self {
+        Self {
+            unanswered: answer,
+            ..self
+        }
     }
 
     /// Encode one source chunk of at most one BODY payload as records in a
@@ -490,6 +545,24 @@ impl Encoder {
         exchange: &Exchange,
         chunk: &[u8],
     ) -> Result<Option<Bytes>, PumpError> {
+        if let Some(answer) = &self.unanswered {
+            let agreed = match (answer.get(), self.plain_left.checked_sub(chunk.len())) {
+                (Some(agreed), _) => agreed,
+                (None, Some(left)) => {
+                    self.plain_left = left;
+                    return Ok(None);
+                }
+                (None, None) => tokio::select! {
+                    biased;
+                    () = exchange.stopped() => return Err(PumpError::Stopped),
+                    agreed = answer.wait() => agreed,
+                },
+            };
+            self.unanswered = None;
+            if !agreed {
+                self.attempt = self.attempt.on_event(AttemptEvent::Refused);
+            }
+        }
         if !matches!(self.attempt, Attempt::Try { .. }) {
             self.attempt = self.attempt.on_event(AttemptEvent::Skipped);
             return Ok(None);

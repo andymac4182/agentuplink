@@ -42,6 +42,9 @@ for i = 3, #list, 14 do
      or (ARGV[19] ~= '' and list[i+11] ~= ARGV[19] and list[i+11] ~= ARGV[20]) then return result end
 end
 local base = ARGV[1]
+-- Without capabilities the caller judges the members, so one that cannot be
+-- read is only named. Otherwise every member counts, and the read fails.
+local any = ARGV[19] == ''
 local args = {ARGV[7], ARGV[13], ARGV[10], ARGV[11], ARGV[14], ARGV[15], ARGV[17]}
 for i = 3, #list, 14 do
   local device = list[i+1]
@@ -49,7 +52,9 @@ for i = 3, #list, 14 do
   local keys = {grant, KEYS[2], KEYS[1], base .. 'device:' .. tenant .. ':' .. device,
     base .. 'service:' .. tenant .. ':' .. device .. ':' .. service,
     ARGV[16] .. device, KEYS[3], KEYS[4]}
-  local checked = check(keys, args)
+  local ok, checked = true, nil
+  if any then ok, checked = pcall(check, keys, args) else checked = check(keys, args) end
+  if not ok then checked = {{'unreadable'}} end
   table.insert(checked, 1, {device})
   result[#result + 1] = checked
 end
@@ -350,6 +355,8 @@ fn parse_candidates(
     }
     let mut authorized = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let mut unreadable = BTreeSet::new();
+    let mut text = [0; uuid::fmt::Hyphenated::LENGTH];
     for (device, reply) in visible.iter().zip(checks) {
         let ([id], checked) = reply
             .split_first()
@@ -361,7 +368,7 @@ fn parse_candidates(
         let [service] = device.services.as_slice() else {
             return Err(invalid());
         };
-        if id != &device.device_id.to_string()
+        if id != device.device_id.hyphenated().encode_lower(&mut text)
             || !seen.insert(device.device_id)
             || !device.lists_service(principal.tenant_id, device.device_id, query.service_id)
             || service.service_type != query.service_type
@@ -370,7 +377,7 @@ fn parse_candidates(
         {
             return Err(invalid());
         }
-        if let Some(pair) = parse_authorized_owner(
+        let read = parse_authorized_owner(
             checked,
             principal,
             device.device_id,
@@ -378,16 +385,23 @@ fn parse_candidates(
             query.operation,
             started,
             incarnation,
-        )? {
-            if pair.0.revision != device.grant_revision {
-                return Err(invalid());
+        );
+        match read {
+            Ok(None) => {}
+            Ok(Some(pair)) if pair.0.revision == device.grant_revision => {
+                authorized.insert(device.device_id, pair);
             }
-            authorized.insert(device.device_id, pair);
+            _ if query.capabilities.is_empty() => {
+                unreadable.insert(device.device_id);
+            }
+            Ok(Some(_)) => return Err(invalid()),
+            Err(error) => return Err(error),
         }
     }
     Ok(ServiceCandidates {
         visible,
         authorized: Some(authorized),
+        unreadable,
     })
 }
 
@@ -497,6 +511,23 @@ mod tests {
             let mut invalid = reply.clone();
             invalid[row][col][field] = value;
             assert!(parse(&invalid).is_err());
+            // Without capabilities the caller judges the member. Then a grant
+            // or an owner that cannot be read only names it, but a row for
+            // another device or service still fails the read.
+            let any = ServiceOwnerQuery {
+                capabilities: &[],
+                ..query
+            };
+            let read = parse_candidates(&invalid, &principal, any, started, "test");
+            match (row, col, field) {
+                (1, 2, _) => {
+                    let read = read.unwrap();
+                    assert_eq!(read.unreadable, BTreeSet::from([id]));
+                    assert!(read.authorized.unwrap().is_empty());
+                }
+                (0, 0, 13) => assert!(read.unwrap().unreadable.is_empty()),
+                _ => assert!(read.is_err()),
+            }
         }
         assert!(parse(&[]).is_err());
         assert!(parse(&[vec![listed.clone()], vec![]]).is_err());

@@ -330,7 +330,7 @@ async fn misses_back_off_and_a_body_that_improves_recovers() {
 
 #[test]
 fn the_attempt_table() {
-    use AttemptEvent::{Hit, Miss, Skipped};
+    use AttemptEvent::{Hit, Miss, Refused, Skipped};
     let large = Miss { small_body: false };
     let small = Miss { small_body: true };
     let skip = |left, penalty| Attempt::Skip { left, penalty };
@@ -352,6 +352,8 @@ fn the_attempt_table() {
         (Attempt::GivenUp, large, Attempt::GivenUp),
         (Attempt::GivenUp, small, Attempt::GivenUp),
         (Attempt::GivenUp, Skipped, Attempt::GivenUp),
+        (ready(4), Refused, Attempt::GivenUp),
+        (skip(4, 8), Refused, Attempt::GivenUp),
     ] {
         assert_eq!(state.on_event(event), next, "{state:?} + {event:?}");
     }
@@ -409,6 +411,66 @@ async fn a_stop_is_seen_between_the_pieces_of_a_chunk() {
         exchange.abort(HttpErrorCode::Cancelled);
     });
     assert_eq!(result, Err(PumpError::Stopped));
+}
+
+/// Task row MPATH-05: a body starts plain while the far end has yet to agree,
+/// and waits before it sends more than a little that could be compressed.
+#[tokio::test]
+async fn a_body_waits_for_the_answer_after_its_first_16_kib() {
+    let (exchange, _rx) = exchange(1024 * 1024);
+    let chunk = json(0, 10_000);
+    for agreed in [true, false] {
+        let answer = BodyZstdAnswer::default();
+        let mut encoder = encoder(None).unwrap().after(Some(answer.clone()));
+        assert_eq!(encoder.encode(&exchange, &chunk).await, Ok(None));
+        let sent = {
+            let mut second = std::pin::pin!(encoder.encode(&exchange, &chunk));
+            tokio::select! {
+                biased;
+                early = &mut second => panic!("{early:?} did not wait"),
+                () = std::future::ready(()) => {}
+            }
+            answer.tell(agreed);
+            second.await.unwrap()
+        };
+        assert_eq!(sent.is_some(), agreed);
+        if let Some(records) = sent {
+            assert_eq!(decode(&records).0, chunk);
+        }
+        // The answer holds for the rest of the body.
+        let third = encoder.encode(&exchange, &chunk).await.unwrap();
+        assert_eq!(third.is_some(), agreed);
+    }
+    // An owner that refuses the call never answers. The call's end is seen.
+    let mut encoder = encoder(None)
+        .unwrap()
+        .after(Some(BodyZstdAnswer::default()));
+    let large = json(0, 20_000);
+    let (result, ()) = tokio::join!(biased; encoder.encode(&exchange, &large), async {
+        exchange.abort(HttpErrorCode::Cancelled);
+    });
+    assert_eq!(result, Err(PumpError::Stopped));
+}
+
+/// A far end that has not agreed must not send compressed records either.
+#[tokio::test]
+async fn a_response_is_held_to_the_answer() {
+    for (told, accepted) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let answer = BodyZstdAnswer::default();
+        if let Some(told) = told {
+            answer.tell(told);
+        }
+        let download = json(7, 40_000);
+        // Random bytes go plain, so only the response is compressed.
+        let mut upload = Request::new(Rng(6).bytes(8_000));
+        upload.extensions_mut().insert(answer);
+        let (response, handle, device) = round_trip(upload, download.clone()).await;
+        let body = response.into_body().collect().await;
+        assert_eq!(body.is_ok(), accepted, "{told:?}");
+        let error = (!accepted).then_some(HttpErrorCode::BadRecord);
+        assert_eq!(handle.report().await.error, error, "{told:?}");
+        device.await.unwrap();
+    }
 }
 
 // ----- expanding -------------------------------------------------------------
@@ -766,9 +828,10 @@ impl Drop for NoContexts {
     }
 }
 
-/// Send `upload`, answer with `download`, all on this test's thread.
+/// Send `upload` with its extensions, answer with `download`, all on this
+/// test's thread.
 async fn round_trip(
-    upload: Vec<u8>,
+    upload: Request<Vec<u8>>,
     download: Vec<u8>,
 ) -> (
     Response<ChannelBody>,
@@ -787,6 +850,7 @@ async fn round_trip(
     let config = BridgeConfig::default().with_body_zstd(true);
     let (to_device, device_rx, _) = channel(1 << 18);
     let (to_owner, owner_rx, _) = channel(1 << 18);
+    let sent = upload.body().len();
     let device = tokio::spawn(crate::serve(
         profile.clone(),
         config,
@@ -794,13 +858,13 @@ async fn round_trip(
         to_owner,
         move |request: Request<ChannelBody>| async move {
             let body = request.into_body().collect().await.map_err(|_| ())?;
-            assert_eq!(body.to_bytes().len() as u64, 40_000);
+            assert_eq!(body.to_bytes().len(), sent);
             Ok::<_, ()>(Response::new(ChannelBody::full(download.into())))
         },
     ));
-    let request = Request::post("/echo")
-        .body(ChannelBody::full(upload.into()))
-        .unwrap();
+    let mut request = upload.map(|upload| ChannelBody::full(upload.into()));
+    *request.method_mut() = http::Method::POST;
+    *request.uri_mut() = http::Uri::from_static("/echo");
     let (response, handle) = crate::forward(request, profile, config, to_device, owner_rx).await;
     (response, handle, device)
 }
@@ -812,7 +876,8 @@ async fn without_a_compressor_both_directions_go_plain() {
     let _no_expander = NoContexts::expander();
     let before = body_zstd_totals().misses_compressor_failed;
     let download = json(7, 40_000);
-    let (response, handle, device) = round_trip(json(0, 40_000), download.clone()).await;
+    let (response, handle, device) =
+        round_trip(Request::new(json(0, 40_000)), download.clone()).await;
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body, download);
     assert_eq!(handle.report().await.error, None);
@@ -825,7 +890,7 @@ async fn without_a_compressor_both_directions_go_plain() {
 async fn without_an_expander_the_exit_fails_the_request() {
     let _none = NoContexts::expander();
     let before = body_zstd_totals().local_failures;
-    let (response, handle, device) = round_trip(json(0, 40_000), Vec::new()).await;
+    let (response, handle, device) = round_trip(Request::new(json(0, 40_000)), Vec::new()).await;
     let code = HttpErrorCode::StreamInterrupted;
     let device = device.await.unwrap();
     assert_eq!(
@@ -847,7 +912,7 @@ async fn without_an_expander_the_relay_fails_the_response_body() {
     let _none = NoContexts::expander();
     // Random bytes go plain, so only the response needs a context.
     let upload = Rng(6).bytes(40_000);
-    let (response, handle, device) = round_trip(upload, json(0, 40_000)).await;
+    let (response, handle, device) = round_trip(Request::new(upload), json(0, 40_000)).await;
     let code = HttpErrorCode::StreamInterrupted;
     assert_eq!(response.status(), http::StatusCode::OK);
     let error = response.into_body().collect().await.unwrap_err();

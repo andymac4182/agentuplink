@@ -344,6 +344,10 @@ pub struct ServiceCandidates {
     pub visible: Vec<DeviceSummary>,
     pub authorized:
         Option<std::collections::BTreeMap<DeviceId, (GrantSnapshot, Option<OwnerClaim>)>>,
+    /// Devices in `visible` whose grant or owner could not be read. Only a
+    /// query without capabilities has any: its caller judges which devices
+    /// matter, and must fail if one of them is here.
+    pub unreadable: std::collections::BTreeSet<DeviceId>,
 }
 
 impl ServiceCandidates {
@@ -352,6 +356,7 @@ impl ServiceCandidates {
         Self {
             visible,
             authorized: None,
+            unreadable: std::collections::BTreeSet::new(),
         }
     }
 }
