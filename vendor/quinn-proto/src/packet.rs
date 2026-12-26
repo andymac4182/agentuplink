@@ -24,8 +24,36 @@ use crate::{
 #[cfg_attr(test, derive(Clone))]
 #[derive(Debug)]
 pub struct PartialDecode {
-    plain_header: ProtectedHeader,
+    plain_header: PlainHeader,
     buf: io::Cursor<BytesMut>,
+}
+
+/// A packet waits for its connection in a queue whose places are as large as
+/// the largest packet. All but the first few of a connection are short ones, so
+/// only the others pay for a place of their own.
+#[cfg_attr(test, derive(Clone))]
+#[derive(Debug)]
+enum PlainHeader {
+    Short { spin: bool, dst_cid: ConnectionId },
+    Long(Box<ProtectedHeader>),
+}
+
+impl From<ProtectedHeader> for PlainHeader {
+    fn from(header: ProtectedHeader) -> Self {
+        match header {
+            ProtectedHeader::Short { spin, dst_cid } => Self::Short { spin, dst_cid },
+            header => Self::Long(Box::new(header)),
+        }
+    }
+}
+
+impl From<PlainHeader> for ProtectedHeader {
+    fn from(header: PlainHeader) -> Self {
+        match header {
+            PlainHeader::Short { spin, dst_cid } => Self::Short { spin, dst_cid },
+            PlainHeader::Long(header) => *header,
+        }
+    }
 }
 
 #[allow(clippy::len_without_is_empty)]
@@ -45,6 +73,7 @@ impl PartialDecode {
             .payload_len()
             .map(|len| (buf.position() + len) as usize)
             .unwrap_or(dgram_len);
+        let plain_header = PlainHeader::from(plain_header);
         match dgram_len.cmp(&packet_len) {
             Ordering::Equal => Ok((Self { plain_header, buf }, None)),
             Ordering::Less => Err(PacketDecodeError::InvalidHeader(
@@ -63,11 +92,14 @@ impl PartialDecode {
     }
 
     pub(crate) fn initial_header(&self) -> Option<&ProtectedInitialHeader> {
-        self.plain_header.as_initial()
+        match &self.plain_header {
+            PlainHeader::Short { .. } => None,
+            PlainHeader::Long(header) => header.as_initial(),
+        }
     }
 
     pub(crate) fn has_long_header(&self) -> bool {
-        !matches!(self.plain_header, ProtectedHeader::Short { .. })
+        matches!(self.plain_header, PlainHeader::Long(_))
     }
 
     pub(crate) fn is_initial(&self) -> bool {
@@ -76,7 +108,10 @@ impl PartialDecode {
 
     pub(crate) fn space(&self) -> Option<SpaceId> {
         use ProtectedHeader::*;
-        match self.plain_header {
+        let PlainHeader::Long(header) = &self.plain_header else {
+            return Some(SpaceId::Data);
+        };
+        match **header {
             Initial { .. } => Some(SpaceId::Initial),
             Long {
                 ty: LongType::Handshake,
@@ -92,15 +127,24 @@ impl PartialDecode {
     }
 
     pub(crate) fn is_0rtt(&self) -> bool {
-        match self.plain_header {
-            ProtectedHeader::Long { ty, .. } => ty == LongType::ZeroRtt,
-            _ => false,
+        match &self.plain_header {
+            PlainHeader::Short { .. } => false,
+            PlainHeader::Long(header) => matches!(
+                **header,
+                ProtectedHeader::Long {
+                    ty: LongType::ZeroRtt,
+                    ..
+                }
+            ),
         }
     }
 
     /// The destination connection ID of the packet
     pub fn dst_cid(&self) -> &ConnectionId {
-        self.plain_header.dst_cid()
+        match &self.plain_header {
+            PlainHeader::Short { dst_cid, .. } => dst_cid,
+            PlainHeader::Long(header) => header.dst_cid(),
+        }
     }
 
     /// Length of QUIC packet being decoded
@@ -118,6 +162,7 @@ impl PartialDecode {
             plain_header,
             mut buf,
         } = self;
+        let plain_header = ProtectedHeader::from(plain_header);
 
         if let Initial(ProtectedInitialHeader {
             dst_cid,

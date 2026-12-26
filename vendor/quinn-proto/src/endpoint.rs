@@ -167,7 +167,7 @@ impl Endpoint {
                 remote,
                 ecn,
                 first_decode,
-                remaining,
+                remaining: remaining.map(Box::new),
             },
             Err(PacketDecodeError::UnsupportedVersion {
                 src_cid,
@@ -539,7 +539,7 @@ impl Endpoint {
                 header_data: packet.header_data,
                 payload: packet.payload,
             },
-            rest: event.remaining,
+            rest: event.remaining.map(|rest| *rest),
             crypto,
             token,
             incoming_idx,

@@ -23,7 +23,8 @@ pub(crate) struct DatagramConnectionEvent {
     pub(crate) remote: SocketAddr,
     pub(crate) ecn: Option<EcnCodepoint>,
     pub(crate) first_decode: PartialDecode,
-    pub(crate) remaining: Option<BytesMut>,
+    /// What follows the first packet in the same datagram, mostly in handshakes
+    pub(crate) remaining: Option<Box<BytesMut>>,
 }
 
 /// Events sent from a Connection to an Endpoint
@@ -177,4 +178,17 @@ pub(crate) struct IssuedCid {
     pub(crate) sequence: u64,
     pub(crate) id: ConnectionId,
     pub(crate) reset_token: ResetToken,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// quinn queues one of these for each datagram, in blocks of 32 that it
+    /// keeps for as long as the connection lives.
+    #[test]
+    fn a_queued_event_is_small() {
+        let size = size_of::<ConnectionEvent>();
+        assert!(size <= 128, "{size}");
+    }
 }

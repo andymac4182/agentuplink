@@ -156,3 +156,9 @@ overlap, a gap below the count, and retry after an invalid switch.
 `poll_transmit` frees the caller's send buffer when it finds nothing to send
 and nothing is in flight. quinn keeps that buffer for the life of a connection
 at ten datagrams, 13 KB, so an idle one held it for nothing.
+
+A received packet's header lies in a box unless it is a short one, and so does
+what follows the packet in its datagram. quinn queues each datagram as one
+`ConnectionEvent`, in blocks of 32 for each connection that it keeps while the
+connection lives, so an idle one paid for 32 of the largest events, 208 bytes
+each, in every block. Only a handshake's packets need the boxes.
