@@ -28,7 +28,29 @@ So the tunnel does three things:
 - It packs each piece of at most 16 KiB by itself. No piece remembers another one, another body or another call.
 - It lets you turn compression off for a service whose own bodies mix the two.
 
+### Padding does not fix it
+
+Rounding sizes up hides small differences, but whoever can repeat the call can average it away. We put one 32-character token and an outsider's echoed text into an 8 KB page of JSON, and guessed the token's next character from the compressed size alone. This is how many of 200 characters the guesses found:
+
+| Sizes rounded up to | Extra bytes | 1 page per guess | 16 pages | 64 pages | 256 pages |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| not rounded | none | 98 | 160 | 161 | 161 |
+| 64 bytes | 1.0% | 4 | 31 | 78 | 140 |
+| 256 bytes | 4.4% | 0 | 5 | 17 | 60 |
+| 1,024 bytes | 15.9% | 0 | 4 | 31 | 70 |
+
+So the tunnel does not pad. Padding would make the attack slower and every call larger. Turning compression off for such a service stops it.
+
+### What is left
+
 What is left is a body that holds both a secret and an outsider's text within the same 16 KiB. The tunnel cannot see that. The same service has the same problem if it compresses its replies itself, as most web servers do.
+
+## T3 Code
+
+T3 Code compresses most of its traffic itself: its WebSocket with `permessage-deflate`, which its web, desktop and iOS apps ask for, and its own HTTP replies from 512 bytes up. Two kinds are left: uploads, and the preview of a web server that runs on the machine. Development servers often send plain JavaScript.
+
+- **On byte streams**, as today, the tunnel leaves all of it alone, because the cookies and tokens are in the same stream.
+- **As a service of the HTTP proxy**, the rules above apply to it as to any other service. Uploads and previews are compressed body by body, without the headers. Replies that already have a coding are left alone. It needs no setting of its own.
 
 ## Agents and computer control
 

@@ -385,7 +385,7 @@ Keep `--mtu 1500`. The default loopback packet is so large that a new connection
 
 Each case runs for 10 seconds with no added delay and for 30 seconds with 200 ms on the caller leg and 200 ms on the exit leg. `json`, `json-1m` and `random` also run for 10 seconds with 2 ms on each leg. That is the shortest distance at which the relay compresses, on a link as fast as the computer, so it is where compression costs most. All use WebSocket.
 
-**The JSON** is synthetic. Each line has an ID, a time, a user, 8 to 35 words, a score and tags. It shrinks **3.05 times** with zstd level 1 in pieces of 16 KiB, which is how the tunnel compresses. That is a saving of 67%. A unit test checks the ratio. Your own content can shrink more or less. Each call takes a different part of a 4 MiB text, and the parts repeat after more than 10,000 calls. The tunnel compresses each piece alone, so this overlap saves nothing.
+**The JSON** is synthetic. Each line has an ID, a time, a user, 8 to 35 words, a score and tags. It shrinks **2.87 times** in pieces of 16 KiB with the settings that the tunnel uses. That is a saving of 65%. A unit test checks the ratio. Your own content can shrink more or less. Each call takes a different part of a 4 MiB text, and the parts repeat after more than 10,000 calls. The tunnel compresses each piece alone, so this overlap saves nothing.
 
 **What each trial records** in `summary.csv`:
 
