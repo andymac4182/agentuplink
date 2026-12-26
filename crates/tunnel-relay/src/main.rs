@@ -1279,8 +1279,8 @@ async fn start_with(
     let Some(oidc) = oidc else {
         return start_public_alone(config, redis_catalog, continuity).await;
     };
-    #[cfg_attr(not(feature = "public"), allow(unused_mut))]
     let mut options = RelayOptions::new(oidc);
+    options.session_runtime = Some(tunnel_relay::session_threads::handle()?);
     #[cfg(feature = "public")]
     if config.cluster.is_some() && config.public.is_some() {
         options.public_edge = Some(tunnel_relay::public::public_edge(config).map_err(boxed)?);

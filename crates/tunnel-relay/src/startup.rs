@@ -221,13 +221,18 @@ pub use jwks::{oidc_verifier, parse_jwks};
 /// # Errors
 /// [`RedisConnectionError`] for every connection and provisioning refusal.
 pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupError> {
-    let catalog = redis_connection::connect(
-        &config.redis_endpoint()?,
-        &config.redis_namespace,
-        &config.deployment_incarnation,
-        &tls_material(config),
-    )
-    .await?;
+    let (endpoint, namespace, incarnation, material) = (
+        config.redis_endpoint()?,
+        config.redis_namespace.clone(),
+        config.deployment_incarnation.clone(),
+        tls_material(config),
+    );
+    // Its connections live where they are opened.
+    let catalog = crate::session_threads::handle()?
+        .spawn(async move {
+            redis_connection::connect(&endpoint, &namespace, &incarnation, &material).await
+        })
+        .await??;
     if let Err(error) = catalog.ensure_provisioned().await {
         let failure = CatalogConnectionFailure::classify(&error);
         let stage = match failure {

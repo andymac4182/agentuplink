@@ -1312,9 +1312,12 @@ impl Drop for AbortUnlessExited<'_> {
 }
 
 impl SupervisedTask {
-    fn spawn(future: impl Future<Output = ()> + Send + 'static) -> Self {
+    fn spawn(
+        runtime: &tokio::runtime::Handle,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
         let exited = CancellationToken::new();
-        let task = tokio::spawn(SignalledOnExit {
+        let task = runtime.spawn(SignalledOnExit {
             future: Box::pin(future),
             _exit: ExitSignal(exited.clone()),
         });
@@ -5941,6 +5944,10 @@ impl RelayHandle {
             owner_backlog.clone(),
             owner_backlog_notify.clone(),
         );
+        let runtime = options
+            .session_runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
         let actor_cancel = options.shutdown.clone();
         let maintenance_cancel = options.shutdown.clone();
         let actor_completion = ActorCompletion::default();
@@ -6061,7 +6068,7 @@ impl RelayHandle {
             stranded_claims,
             completion: actor_completion_on_drop,
         };
-        handle.actor_task = Some(SupervisedTask::spawn(async move {
+        handle.actor_task = Some(SupervisedTask::spawn(&runtime, async move {
             // Bound so that, whenever this task is dropped, the actor goes
             // first (bequeathing its cleanup state), then the release that
             // inherits it, then the completion record: locals drop in
@@ -6090,7 +6097,7 @@ impl RelayHandle {
         let ticker_tx = handle.tx.clone();
         let ticker_tick_pending = maintenance_tick_pending;
         let maintenance_shared_cancel = maintenance_cancel.clone();
-        handle.maintenance_task = Some(SupervisedTask::spawn(async move {
+        handle.maintenance_task = Some(SupervisedTask::spawn(&runtime, async move {
             let completion = maintenance_completion_on_drop;
             let failed = AssertUnwindSafe(async move {
                 let mut interval = tokio::time::interval(MAINTENANCE_TICK);

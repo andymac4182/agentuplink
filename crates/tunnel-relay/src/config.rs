@@ -365,6 +365,10 @@ pub struct RelayOptions {
     pub owner_lease: Duration,
     pub rotation: RotationConfig,
     pub shutdown: CancellationToken,
+    /// Where the task that owns every session runs, and all that it starts.
+    /// `None` is where the relay is started; a relay that serves has
+    /// [`crate::session_threads`].
+    pub session_runtime: Option<tokio::runtime::Handle>,
 }
 
 /// The identity a relay's own public edge calls with, and what it may open.
@@ -392,6 +396,7 @@ impl RelayOptions {
             owner_lease: Duration::from_secs(30),
             rotation: RotationConfig::default(),
             shutdown: CancellationToken::new(),
+            session_runtime: None,
         }
     }
 
