@@ -11,7 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use redis_transport_measure::{Case, Client, Ours, Plain, Today, multiplexed};
+use redis_transport::{Dial, Error};
+use redis_transport_measure::{Alone, Case, Client, Ours, Plain, Today, Twin, multiplexed};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -21,7 +22,7 @@ const CONNECTIONS: usize = 4;
 const WINDOW: Duration = Duration::from_millis(250);
 const ROUNDS: usize = 9;
 
-trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 
 #[derive(Clone)]
@@ -110,32 +111,85 @@ fn row(name: &str, rounds: Vec<Vec<u64>>, processor: f64) -> String {
     )
 }
 
+impl Dial for Server {
+    type Stream = Box<dyn Io>;
+
+    async fn dial(&self, _: tokio::time::Instant) -> Result<Box<dyn Io>, Error> {
+        Ok(self.connect().await)
+    }
+}
+
+/// One caller, or as many as there are connections, each on its own.
+async fn leased(server: &Server, case: &Arc<Case>) {
+    let shared: Vec<_> = {
+        let mut all = Vec::new();
+        for _ in 0..CONNECTIONS {
+            all.push(Ours::new(server.connect().await));
+        }
+        all
+    };
+    let kept = [Alone::<_, true>::new(server.clone())];
+    let each = [Alone::<_, false>::new(server.clone())];
+    for callers in [1, CONNECTIONS] {
+        let mut found: [(Vec<Vec<u64>>, f64); 3] = Default::default();
+        for round in 0..=ROUNDS {
+            for (which, found) in found.iter_mut().enumerate() {
+                let (took, processor) = match which {
+                    0 => window(&shared, case, callers).await,
+                    1 => window(&kept, case, callers).await,
+                    _ => window(&each, case, callers).await,
+                };
+                // The first makes the connections.
+                if round > 0 {
+                    found.0.push(took);
+                    found.1 += processor;
+                }
+            }
+        }
+        for (name, (took, processor)) in ["shared", "leased once", "leased for each"]
+            .iter()
+            .zip(found)
+        {
+            println!(
+                "| {} | {callers} | {}",
+                case.name,
+                row(name, took, processor)
+            );
+        }
+    }
+}
+
 async fn compare(server: &Server, case: &Arc<Case>, callers: &[usize]) {
-    let (mut ours, mut today, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut ours, mut twin) = (Vec::new(), Vec::new());
+    let (mut today, mut plain) = (Vec::new(), Vec::new());
     for _ in 0..CONNECTIONS {
         ours.push(Ours::new(server.connect().await));
+        twin.push(Twin::new(server.connect().await));
         today.push(Today::over(multiplexed(server.connect().await).await));
         plain.push(Plain(multiplexed(server.connect().await).await));
     }
     for &callers in callers {
-        let mut found: [(Vec<Vec<u64>>, f64); 3] = Default::default();
+        let mut found: [(Vec<Vec<u64>>, f64); 4] = Default::default();
         window(&ours, case, callers).await;
+        window(&twin, case, callers).await;
         window(&today, case, callers).await;
         window(&plain, case, callers).await;
         for round in 0..ROUNDS {
             // Each goes first in turn.
-            for turn in 0..3 {
-                let which = (round + turn) % 3;
+            for turn in 0..4 {
+                let which = (round + turn) % 4;
                 let (took, processor) = match which {
                     0 => window(&ours, case, callers).await,
-                    1 => window(&today, case, callers).await,
+                    1 => window(&twin, case, callers).await,
+                    2 => window(&today, case, callers).await,
                     _ => window(&plain, case, callers).await,
                 };
                 found[which].0.push(took);
                 found[which].1 += processor;
             }
         }
-        for (name, (took, processor)) in [Ours::NAME, Today::NAME, Plain::NAME].iter().zip(found) {
+        let names = [Ours::NAME, Twin::NAME, Today::NAME, Plain::NAME];
+        for (name, (took, processor)) in names.iter().zip(found) {
             println!(
                 "| {} | {callers} | {}",
                 case.name,
@@ -248,7 +302,12 @@ async fn main() {
             if index == 1 {
                 case.words[1] = hash.clone().into_bytes();
             }
-            compare(&server, &Arc::new(case), &callers).await;
+            let case = Arc::new(case);
+            if callers == [0] {
+                leased(&server, &case).await;
+            } else {
+                compare(&server, &case, &callers).await;
+            }
         }
     }
 }

@@ -1,6 +1,6 @@
 //! A request whose target was decided in this process.
 
-use std::{any::Any, fmt, sync::Arc};
+use std::{any::Any, fmt, future::Future, pin::Pin, sync::Arc};
 
 use tokio_util::sync::CancellationToken;
 
@@ -8,6 +8,16 @@ use tokio_util::sync::CancellationToken;
 /// it cannot reach.  Only for services that pass answers through, whose own
 /// answers never have it.
 pub const PASSED_ERROR: &str = "agent-uplink-error";
+
+/// Which other relays take such a request.
+pub trait Relays: Send + Sync {
+    /// Whether the process `boot_id` of the relay `node_id` does.
+    fn take_it(
+        &self,
+        node_id: &str,
+        boot_id: &str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+}
 
 /// Request extension: which service the request is for, and in whose name.
 ///
@@ -28,6 +38,9 @@ pub struct Addressed {
     pub ended: CancellationToken,
     /// Dropped when such a WebSocket has ended.
     pub held: Option<Arc<dyn Any + Send + Sync>>,
+    /// Asked about the relay that the device is connected to, just before the
+    /// request is opened there.  `None` where there are no others.
+    pub relays: Option<Arc<dyn Relays>>,
 }
 
 impl fmt::Debug for Addressed {

@@ -12,11 +12,17 @@ T3's connectors look up the fleet's names, so the computer has to know them:
 
   echo '127.0.0.1 home.fleet.test relay.fleet.test' >> /etc/hosts
 
+To count what Redis saves, and to give the disk a speed:
+
+  cc -shared -fPIC -O2 -o /tmp/count-saves.so scripts/count-saves.c
+  scripts/relay-fleet.py --saves /tmp/count-saves.so --save-ms 3 ...
+
 Each step prints one line of JSON. docs/relay-capacity.md says what they mean.
 """
 
 import argparse
 import contextlib
+import datetime
 import json
 import os
 from pathlib import Path
@@ -55,9 +61,14 @@ def arguments():
     parser.add_argument("--drop", action="store_true",
                         help="end one process with all its exits at once, as when a network goes")
     parser.add_argument("--restart-seconds", type=int, default=600)
+    parser.add_argument("--faults", default="", help="after the calls, one after another, like "
+                        "redis-pause:2,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500")
+    parser.add_argument("--revoke-with", type=Path, help="another release's tunnel-relay to revoke with")
     parser.add_argument("--settings", default="", help="lines for the top of the relay's configuration")
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
     parser.add_argument("--program", type=Path, default=ROOT / "target/release/examples/relay_fleet")
+    parser.add_argument("--saves", type=Path, help="scripts/count-saves.c, built: counts Redis's disk saves")
+    parser.add_argument("--save-ms", type=float, default=0, help="with --saves: what a save takes at least")
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
     return parser.parse_args()
@@ -111,7 +122,12 @@ class Fleet:
     def prepare(self):
         self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n")
         self.plan = json.loads((self.directory / "plan.json").read_text())
-        self.redis = self.spawn("redis", ["redis-server", self.directory / "redis/redis.conf"])
+        environment = {**os.environ}
+        if self.options.saves:
+            environment |= {"LD_PRELOAD": str(self.options.saves), "SAVES_FILE": str(self.directory / "saves"),
+                            "SAVE_MS": str(self.options.save_ms)}
+        self.redis_env = environment
+        self.redis = self.spawn("redis", ["redis-server", self.directory / "redis/redis.conf"], env=environment)
         self.until(lambda: self.redis_command("PING") == "PONG", 10, "Redis")
         started = time.monotonic()
         counts = [word for kind in KINDS for word in (f"--{kind}", str(getattr(self.options, kind)))]
@@ -139,9 +155,28 @@ class Fleet:
             return ""
 
     def redis_counters(self):
-        info = self.redis_command("INFO")
+        info = self.redis_command("INFO", "everything")
         values = dict(line.split(":", 1) for line in info.splitlines() if ":" in line and line[0] != "#")
-        return {"commands": int(values["total_commands_processed"]), "mib": int(values["used_memory"]) / 2**20}
+        # Redis counts what a script runs beside the script itself.
+        ran = {name[8:]: int(value.split("calls=")[1].split(",")[0])
+               for name, value in values.items() if name.startswith("cmdstat_")}
+        return {
+            "commands": int(values["total_commands_processed"]),
+            "scripts": sum(ran.get(name, 0) for name in ("eval", "evalsha")),
+            "kib_in": int(values["total_net_input_bytes"]) / 1024,
+            "kib_out": int(values["total_net_output_bytes"]) / 1024,
+            # Everything since the start: Redis does not rewrite the file here.
+            "aof_kib": int(values.get("aof_current_size", 0)) / 1024,
+            "saves": self.saves(),
+            "mib": int(values["used_memory"]) / 2**20,
+            "ran": ran,
+        }
+
+    def saves(self):
+        """How often Redis waited for the disk, if a library counts it (--saves)."""
+        if not self.options.saves:
+            return 0
+        return int.from_bytes((self.directory / "saves").read_bytes()[:8], sys.byteorder)
 
     def until(self, ready, seconds, what):
         deadline = time.monotonic() + seconds
@@ -240,8 +275,12 @@ class Fleet:
             "relay_files": after["relay"]["files"],
             "redis_cores": rate("redis"),
             "redis_mib": round(after["counters"]["mib"]),
-            "redis_commands_per_second": round(
-                (after["counters"]["commands"] - before["counters"]["commands"]) / seconds),
+            **{f"redis_{name}_per_second": round(
+                (after["counters"][name] - before["counters"][name]) / seconds)
+               for name in ("commands", "scripts", "kib_in", "kib_out", "aof_kib", "saves")},
+            "redis_ran_per_second": {
+                name: each for name, count in sorted(after["counters"]["ran"].items())
+                if (each := round((count - before["counters"]["ran"].get(name, 0)) / seconds))},
             "exits_cores": rate("exits"),
             "exits_mib": round(after["exits"]["mib"]),
         }
@@ -281,6 +320,122 @@ class Fleet:
         after = self.counts()
         self.report("dropped", gone=gone, kind=kind, exits=after, lost=after["losses"] - counted["losses"],
                     **self.compare(before, self.snapshot()))
+
+    def fault(self, what):
+        """Something goes wrong. How many exits notice, and when are all back?"""
+        name, _, amount = what.partition(":")
+        amount = float(amount or 1)
+        before, counted, started = self.snapshot(), self.counts(), time.monotonic()
+        more = {}
+        if name in ("redis-pause", "relay-pause"):
+            child = self.redis if name == "redis-pause" else self.relay
+            child.send_signal(signal.SIGSTOP)
+            time.sleep(amount)
+            child.send_signal(signal.SIGCONT)
+        elif name == "redis-restart":
+            self.children.remove(self.redis)
+            self.redis.kill()
+            self.redis.wait()
+            time.sleep(amount if ":" in what else 0)
+            self.redis = self.spawn("redis", ["redis-server", self.directory / "redis/redis.conf"], env=self.redis_env)
+            self.until(lambda: self.redis_command("PING") == "PONG", 60, "Redis")
+            before = self.snapshot()
+        elif name == "redis-full":
+            self.redis_command("CONFIG", "SET", "maxmemory", "1")
+            time.sleep(amount)
+            self.redis_command("CONFIG", "SET", "maxmemory", "0")
+        elif name == "redis-cut":
+            for _ in range(int(amount)):
+                self.redis_command("CLIENT", "KILL", "TYPE", "normal")
+                time.sleep(0.2)
+        elif name == "revoke":
+            more = self.revoke(int(amount))
+        elif name == "revoke-many":
+            more = self.revoke_many(int(amount))
+        else:
+            raise SystemExit(f"no fault {name}")
+        target = counted["ready"] - more.get("revoked", 0)
+        time.sleep(1.5)
+        lowest = target
+        while time.monotonic() - started < 90:
+            ready = self.counts()["ready"]
+            lowest = min(lowest, ready)
+            # Exits notice a lost relay after some seconds only.
+            if ready >= target and time.monotonic() - started > amount * (":" in what) + 12:
+                break
+            time.sleep(0.25)
+        after = self.counts()
+        self.report("fault", what=what, lost=after["losses"] - counted["losses"], lowest=lowest, target=target,
+                    ready=after["ready"], seconds=round(time.monotonic() - started, 1), **more,
+                    **self.compare(before, self.snapshot()))
+
+    def devices(self, count):
+        """Connected devices that were not revoked yet."""
+        keys = self.redis_command("EVAL", """
+local names = {}
+for _, key in ipairs(redis.call('KEYS', ARGV[1])) do
+  if #names < tonumber(ARGV[2]) and redis.call('HGET', key, 'active') == '1'
+     and redis.call('HGET', key, 'last_seen_at_us') then names[#names + 1] = key end
+end
+return table.concat(names, ' ')
+""", "0", "tunnel-catalog:*:device:*", str(count))
+        return [key.rsplit(":", 2) for key in keys.split()]
+
+    def ended(self, since, wanted):
+        """When the relay logged the end of each revoked session."""
+        path, ends, deadline = self.logs / "relay.log", {}, time.monotonic() + 15
+        while len(ends) < len(wanted) and time.monotonic() < deadline:
+            with open(path, "rb") as text:
+                text.seek(since)
+                for line in text.read().decode(errors="replace").splitlines():
+                    if "AUTHORIZATION_REVOKED" not in line:
+                        continue
+                    entry = json.loads(line)
+                    device = entry["fields"]["device_id"]
+                    if device in wanted:
+                        at = datetime.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
+                        ends.setdefault(device, at.timestamp())
+            time.sleep(0.05)
+        return ends
+
+    def revoke(self, count):
+        """One after another with the operator's command: from its end to the end of the session."""
+        took, missing = [], 0
+        binary = self.options.revoke_with or self.options.relay
+        for _, tenant, device in self.devices(count):
+            since = (self.logs / "relay.log").stat().st_size
+            done = subprocess.run([str(binary), "revoke-device", "--config", str(self.directory / "relay.toml"),
+                                   "--tenant", tenant, "--device", device], capture_output=True, text=True)
+            at = time.time()
+            if done.returncode:
+                raise SystemExit(f"revoke-device: {done.stderr[-500:]}")
+            ends = self.ended(since, [device])
+            if device in ends:
+                took.append(round((ends[device] - at) * 1000))
+            else:
+                missing += 1
+        return {"revoked": count, "with": str(binary), "milliseconds": sorted(took), "not_ended": missing}
+
+    def revoke_many(self, count):
+        """All in one instant, written as the catalog's own script writes them."""
+        devices = self.devices(count)
+        prefix = devices[0][0].rsplit("device", 1)[0]
+        since = (self.logs / "relay.log").stat().st_size
+        self.redis_command("EVAL", """
+for i = 2, #ARGV do
+  redis.call('HSET', ARGV[1] .. 'device:' .. ARGV[i], 'active', '0')
+  local generation = redis.call('INCR', ARGV[1] .. 'meta:catalog_generation')
+  local number = generation - tonumber(redis.call('GET', ARGV[1] .. 'coord:device_changes:kept') or '0')
+  redis.call('ZADD', ARGV[1] .. 'coord:device_changes', number, number .. ':' .. ARGV[i])
+end
+redis.call('ZREMRANGEBYRANK', ARGV[1] .. 'coord:device_changes', 0, -4097)
+return 'done'
+""", "0", prefix, *(f"{tenant}:{device}" for _, tenant, device in devices))
+        at = time.time()
+        ends = self.ended(since, {device for _, _, device in devices})
+        times = sorted(round((end - at) * 1000) for end in ends.values())
+        return {"revoked": count, "not_ended": count - len(times),
+                "milliseconds": [times[int(share * (len(times) - 1))] for share in (0, 0.5, 0.99, 1)] if times else []}
 
     def restart(self, held):
         """End the relay, start it at once and wait for every exit."""
@@ -335,6 +490,8 @@ def main():
             fleet.call(held)
             if not whole:
                 break
+        for what in filter(None, options.faults.split(",")):
+            fleet.fault(what)
         if options.drop:
             fleet.drop()
         elif options.restart != "none":

@@ -58,6 +58,10 @@ pub struct TenantSettings {
     /// adapter serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_devices: Option<ManagedDeviceSettings>,
+    /// Let people start cloud machines, if this relay has a machine manager
+    /// (docs/cloud-machines.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machines: Option<MachineSettings>,
     /// Serves another program's contract at the tenant's address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<AdapterSettings>,
@@ -161,6 +165,16 @@ pub struct ProviderSettings {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasskeySettings {}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineSettings {
+    /// Who adds the provider account, decides sizes and limits, and sees
+    /// everyone's machines.  Each is a proven address, a subject of the
+    /// provider, or the name that someone with a passkey was invited under.
+    #[serde(default)]
+    pub admins: Vec<String>,
+}
 
 /// Devices enroll with a one-time token, which the operator's device
 /// management put on them.
@@ -328,6 +342,19 @@ impl TenantSettings {
             }
             if self.adapter.is_none() {
                 return Err("[managed_devices] does nothing without an [adapter], whose apps prove which device they are on".into());
+            }
+        }
+        if let Some(machines) = &mut self.machines {
+            for admin in &mut machines.admins {
+                *admin = admin.trim().to_owned();
+                if admin.is_empty() {
+                    return Err("machines.admins has an empty entry".into());
+                }
+            }
+            if self.adapter.is_none() {
+                return Err(
+                    "[machines] does nothing without an [adapter], whose apps show them".into(),
+                );
             }
         }
         let proxied = match &self.http_proxy {

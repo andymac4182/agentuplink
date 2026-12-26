@@ -245,11 +245,16 @@ pub(crate) fn record_udp_endpoint_sentinel(address: SocketAddr) -> Result<()> {
 
 /// Bind a loopback UDP socket whose TCP twin port is held in a C11 child.
 ///
-/// Outside a C11 child this is exactly one ordinary `bind(127.0.0.1:0)`.  A
+/// Outside a C11 child this is exactly one ordinary `bind(127.0.0.1:0)`,
+/// unless the relays use TCP between them: then the twin has to be free.  A
 /// port whose twin is taken is released and another is drawn, within a fixed
 /// bound.
 pub(crate) fn bind_twinned_loopback_udp() -> Result<std::net::UdpSocket> {
     if capture_dir().is_none() {
+        if crate::production_cluster::peers_use_tcp()? {
+            let mut free = |address| Ok(std::net::TcpListener::bind(address).is_ok());
+            return bind_twinned_loopback_udp_in(Some(&mut free));
+        }
         return bind_twinned_loopback_udp_in(None);
     }
     bind_twinned_loopback_udp_in(Some(&mut hold_twin_with_owner))

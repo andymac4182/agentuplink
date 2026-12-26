@@ -1,6 +1,12 @@
 //! The `[public]` table of a relay's configuration.
 
-use std::{fmt, net::SocketAddr, ops::RangeInclusive, path::PathBuf, time::Duration};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    ops::RangeInclusive,
+    path::PathBuf,
+    time::Duration,
+};
 
 use serde::Deserialize;
 
@@ -54,6 +60,8 @@ pub struct ServiceConfig {
     pub http_forward: HttpForward,
     /// Lets owners connect through their devices.  Off without the table.
     pub connect: Option<Connect>,
+    /// The machine manager beside this relay (docs/cloud-machines.md).
+    pub machines: Option<Machines>,
     /// How many streams all public addresses may have open at once.  A
     /// WebSocket is one for as long as it lasts.  Left out, one for each
     /// device the relay has room for, and never fewer than 512.
@@ -99,6 +107,34 @@ impl CloudFront {
             ));
         }
         Ok(())
+    }
+}
+
+/// `[public.machines]`: the machine manager of this relay's cluster.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Machines {
+    /// The secret that the manager and every relay have.
+    pub secret_file: PathBuf,
+    /// Where the manager listens: on this computer, or in its private
+    /// network, because the secret goes there in the clear.  Without it a
+    /// machine can join, and no app can ask for one.
+    pub manager: Option<SocketAddr>,
+}
+
+impl Machines {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let is_private = |address: &SocketAddr| match address.ip() {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+        };
+        if self.manager.as_ref().is_none_or(is_private) {
+            Ok(())
+        } else {
+            Err(ConfigError(
+                "public.machines.manager must be a loopback or private address",
+            ))
+        }
     }
 }
 
@@ -244,6 +280,9 @@ impl ServiceConfig {
             return Err(ConfigError(
                 "public.connect.bind needs public.tls_cert_chain: the device is named in TLS",
             ));
+        }
+        if let Some(machines) = &self.machines {
+            machines.validate()?;
         }
         if self
             .max_streams

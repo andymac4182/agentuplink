@@ -89,7 +89,10 @@ byte-stream service, so that has to move before the profile can go.
 5. In a cluster the device may be connected to another relay, and an older one
    refuses the proxy's requests. Each relay that knows it keeps a key in Redis
    under the name of its process, for a minute at a time. Without that key a
-   request goes as a byte stream.
+   request goes as a byte stream. A device can move after that choice, so the
+   relay it is at is asked about again just before the request is opened there,
+   and for each further try. If that one does not know the proxy, nothing is
+   sent to it, the client gets a 503, and its next request finds the byte stream.
 6. The edge calls the same routes as a relay that is only an HTTP proxy. It
    names the service in an attachment that exists only inside the process, so
    the client's own `Authorization` and headers stay as they are. The
@@ -168,7 +171,11 @@ T3_CONNECT_TEST_BYTE_STREAMS=1 node scripts/t3-connect/accept.mjs ../t3code
 `T3_CONNECT_TEST_PLAIN_BODIES=1` leaves the bodies plain, and
 `T3_CONNECT_TEST_RELAY_SETTINGS='http_body_zstd_min_rtt_ms = 0'` compresses them
 although the device is on the same machine. The part `hammer` kills the relay, the
-connector and Redis twelve times, sooner than they recover, under 12 apps.
+connector and Redis twelve times, sooner than they recover, under 12 apps, large
+uploads and previews. Then it kills each of them twice more, only when all of that
+is at work again. No byte of a preview may be wrong. The part `busy` sends more
+requests at once than one client has places for, and leaves Redis without an answer
+while apps are open and while machines come back.
 
 With directories of older relays in `T3_CONNECT_OLDER_BINARIES`, separated by
 `:`, the part `older` puts each in place of the new one on the same data and
