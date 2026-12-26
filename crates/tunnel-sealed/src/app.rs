@@ -41,6 +41,9 @@ use crate::{
 
 pub type Body = BoxBody<Bytes, io::Error>;
 
+/// A TLS record and its head fit twice.
+const COPY: usize = 34 * 1024;
+
 /// An app's own key.
 pub struct AppKey(EcdsaKeyPair);
 
@@ -298,7 +301,11 @@ pub async fn connect_websocket<S: Io + 'static>(
             socket.write_all(&first).await?;
             socket.flush().await?;
         }
-        tokio::spawn(async move { tokio::io::copy_bidirectional(&mut far, &mut socket).await });
+        // A whole record at a time, and more when there is more.
+        let copying = async move {
+            tokio::io::copy_bidirectional_with_sizes(&mut far, &mut socket, COPY, COPY).await
+        };
+        tokio::spawn(copying);
         Ok(())
     };
     let connecting = connect(near, machine, key, invite, None);
