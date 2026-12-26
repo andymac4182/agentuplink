@@ -79,3 +79,50 @@ pub async fn check_unread_streams(
     }
     Ok(())
 }
+
+/// The three wire outcomes for a partially sent HTTP/3 upload.
+#[derive(Clone, Copy, Debug)]
+pub enum UploadEnd {
+    /// Send all bytes, then FIN.
+    Clean,
+    /// An explicit stream-local abort.
+    Reset,
+    /// A legacy sender finishing a partial frame.
+    Truncated,
+}
+
+/// Send raw HTTP/3 bytes, then wait until the handler has observed
+/// part of the DATA payload before finishing or resetting the upload.
+/// Keep the returned receive half alive through the sibling check.
+/// A truncated FIN must close the link with H3_FRAME_ERROR (RFC 9114 §7.1).
+pub async fn partial_upload(
+    raw: &quinn::Connection,
+    end: UploadEnd,
+    received_prefix: impl std::future::Future<Output = ()>,
+) -> Result<quinn::RecvStream, Box<dyn std::error::Error + Send + Sync>> {
+    let (mut tx, rx) = raw.open_bi().await?;
+    // Static QPACK POST https://localhost/ followed by a 64 KiB DATA header.
+    tx.write_all(b"\x01\x10\x00\x00\xd4\xd7\xc1\x50\x09localhost\x00\x80\x01\x00\x00")
+        .await?;
+    tx.write_all(&[42; 8192]).await?;
+    received_prefix.await;
+    match end {
+        UploadEnd::Truncated => {
+            tx.finish()?;
+            let reason = raw.closed().await;
+            assert!(
+                matches!(&reason, quinn::ConnectionError::ApplicationClosed(code)
+                    if code.error_code.into_inner() == 0x106),
+                "{reason:?}"
+            );
+        }
+        UploadEnd::Reset => tx.reset(quinn::VarInt::from_u32(0x10c))?,
+        UploadEnd::Clean => {
+            for _ in 0..7 {
+                tx.write_all(&[42; 8192]).await?;
+            }
+            tx.finish()?;
+        }
+    }
+    Ok(rx)
+}

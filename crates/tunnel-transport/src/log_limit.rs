@@ -203,33 +203,37 @@ mod tests {
         assert_eq!(limiter.admit_at("token", later), Some(0));
     }
 
-    /// Concurrent callers share one window word per key: exactly `burst`
-    /// lines are admitted, and every other line is counted once and reported
-    /// by the next window's first line.
+    /// The admission CAS and the suppressed-count swap are separate. A
+    /// preempted winner can resume after another caller was suppressed, so
+    /// account for reports on all seven lines as well as the next window.
     #[test]
     fn concurrent_callers_admit_exactly_the_burst_and_lose_no_count() {
-        let limiter = RefusalLogLimiter::new(7, Duration::from_secs(3_600));
+        const WINDOW: Duration = Duration::from_secs(3_600);
+        let limiter = RefusalLogLimiter::new(7, WINDOW);
         let start = Instant::now();
-        let admitted: usize = std::thread::scope(|scope| {
+        let barrier = std::sync::Barrier::new(8);
+        let (admitted, reported) = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..8)
                 .map(|_| {
                     scope.spawn(|| {
+                        barrier.wait();
                         (0..500)
-                            .filter(|_| limiter.admit_at("flood", start).is_some())
-                            .count()
+                            .filter_map(|_| limiter.admit_at("flood", start))
+                            .fold((0, 0), |(lines, total), count| (lines + 1, total + count))
                     })
                 })
                 .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().expect("worker"))
-                .sum()
+            workers.into_iter().fold((0, 0), |(lines, total), worker| {
+                let (n, count) = worker.join().expect("worker");
+                (lines + n, total + count)
+            })
         });
         assert_eq!(admitted, 7);
-        assert_eq!(
-            limiter.admit_at("flood", start + Duration::from_secs(3_600)),
-            Some(8 * 500 - 7)
-        );
+        let later = limiter
+            .admit_at("flood", start + WINDOW)
+            .expect("new window");
+        assert_eq!(reported + later, 8 * 500 - 7);
+        assert_eq!(limiter.admit_at("flood", start + WINDOW), Some(0));
     }
 
     /// The key registry keeps one entry per key under concurrent first use.

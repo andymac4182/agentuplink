@@ -24,13 +24,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The source commit, in one of the three shapes the module describes.
 pub const COMMIT: &str = env!("AGENTUPLINK_BUILD_COMMIT");
 
-/// Whether `COMMIT` is a commit a build was told and checked, rather than a
-/// guess from a local checkout or nothing at all.
-#[must_use]
-pub fn commit_is_stated() -> bool {
-    commit_shape(COMMIT) == CommitShape::Stated
-}
-
 /// The shape of a reported commit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommitShape {

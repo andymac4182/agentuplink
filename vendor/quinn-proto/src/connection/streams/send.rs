@@ -13,8 +13,9 @@ pub(super) struct Send {
     pub(super) fin_pending: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
-    /// Waiting for this reader's next credit update while protecting siblings.
-    pub(super) reserve_blocked: bool,
+    /// Minimum connection surplus this writer needs. Zero means unblocked.
+    /// MAX waits for stream credit only, MAX - 1 also for a writer to close.
+    pub(super) reserve_wake_at: u64,
     /// Value of `max_data` for which a `STREAM_DATA_BLOCKED` frame was most recently queued
     ///
     /// A new frame is only queued once the peer has raised the limit.
@@ -32,7 +33,7 @@ impl Send {
             priority: 0,
             fin_pending: false,
             connection_blocked: false,
-            reserve_blocked: false,
+            reserve_wake_at: 0,
             data_blocked_limit: None,
             stop_reason: None,
         })
@@ -57,17 +58,23 @@ impl Send {
         }
     }
 
+    /// Whether the stream still takes data, apart from any limit
+    pub(super) fn writable(&self) -> Result<(), WriteError> {
+        if !self.is_writable() {
+            return Err(WriteError::ClosedStream);
+        }
+        match self.stop_reason {
+            Some(error_code) => Err(WriteError::Stopped(error_code)),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn write<S: BytesSource>(
         &mut self,
         source: &mut S,
         limit: u64,
     ) -> Result<Written, WriteError> {
-        if !self.is_writable() {
-            return Err(WriteError::ClosedStream);
-        }
-        if let Some(error_code) = self.stop_reason {
-            return Err(WriteError::Stopped(error_code));
-        }
+        self.writable()?;
         let budget = self.max_data - self.pending.offset();
         if budget == 0 {
             return Err(WriteError::Blocked);
@@ -135,8 +142,8 @@ impl Send {
         if offset <= self.max_data || self.state != SendState::Ready {
             return false;
         }
-        let was_blocked = self.reserve_blocked || self.pending.offset() == self.max_data;
-        self.reserve_blocked = false;
+        let was_blocked = self.reserve_wake_at != 0 || self.pending.offset() == self.max_data;
+        self.reserve_wake_at = 0;
         self.max_data = offset;
         was_blocked
     }

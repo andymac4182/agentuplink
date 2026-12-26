@@ -2,7 +2,7 @@
 //! `[http_proxy]` says no, so every other test runs that way too, and with
 //! `T3_CONNECT_TEST_BYTE_STREAMS=1` the other way.
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     Router,
@@ -203,13 +203,21 @@ async fn a_service_behind_the_proxy_gets_what_a_client_sent() {
 }
 
 /// Whether requests to `app` go through the HTTP proxy.  Only a byte stream
-/// carries an upgrade to a protocol that nobody here knows.
-async fn is_proxied(deployment: &Deployment) -> bool {
+/// carries an upgrade to a protocol that nobody here knows.  CloudFront takes
+/// it off the request, so this asks the relay itself.
+pub async fn is_proxied(deployment: &Deployment) -> bool {
+    !upgrade_arrives(deployment, deployment.origin()).await
+}
+
+/// Whether `app` sees that a client at `address` wants another protocol.
+async fn upgrade_arrives(deployment: &Deployment, address: SocketAddr) -> bool {
+    let name = format!("app--home.{DOMAIN}");
     let request = Request::get("/seen")
+        .header(header::HOST, &name)
         .header("connection", "upgrade")
         .header("upgrade", "a-protocol");
-    let seen = deployment.tenant("home").at("app", request).await.ok();
-    seen["headers"]["upgrade"].is_null()
+    let seen = deployment.send_to(address, &name, request, "").await.ok();
+    !seen["headers"]["upgrade"].is_null()
 }
 
 type Socket = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
@@ -234,7 +242,7 @@ async fn echoes(socket: &mut Socket, text: &str) -> bool {
 }
 
 /// The file of a tenant with T3 Connect that says nothing about the proxy.
-fn default_file(deployment: &Deployment) -> String {
+pub fn default_file(deployment: &Deployment) -> String {
     deployment.settings("home", "").replace(BYTE_STREAMS, "")
 }
 
@@ -265,6 +273,9 @@ async fn t3_connects_devices_are_behind_the_proxy_until_one_line_says_no() {
     // What is open goes on either way.
     deployment.update(&off).await;
     assert!(!is_proxied(&deployment).await);
+    // Not even now does CloudFront carry another protocol than WebSockets.
+    let arrives = upgrade_arrives(&deployment, deployment.address).await;
+    assert_eq!(arrives, deployment.edge.is_none());
     assert!(echoes(&mut before, "opened through the proxy").await);
     let mut between = open(&deployment).await;
     deployment.update(&file).await;

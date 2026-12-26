@@ -110,7 +110,14 @@ impl Assembler {
         let mut buffers = old.into_sorted_vec();
         self.buffered = 0;
         let mut fragmented_buffered = 0;
-        let mut offset = 0;
+        // A pending overlap can start behind a completed ordered read.
+        // Drop that prefix before converting to unordered delivery. Once
+        // unordered, bytes_read is a count, not a contiguous offset.
+        let mut offset = if self.state.is_ordered() {
+            self.bytes_read
+        } else {
+            0
+        };
         for chunk in buffers.iter_mut().rev() {
             chunk.try_mark_defragment(offset);
             let size = chunk.bytes.len();
@@ -670,6 +677,51 @@ mod test {
             x.data.peek(),
             Some(&Buffer::new(3, Bytes::from_static(b"d"), 2))
         );
+    }
+
+    #[test]
+    fn switching_to_unordered_discards_an_already_read_prefix() {
+        let mut x = Assembler::new();
+        x.insert(0, Bytes::from_static(b"abcdefgh"), 8).unwrap();
+        x.insert(2, Bytes::from_static(b"cdefghi"), 7).unwrap();
+        x.insert(4, Bytes::from_static(b"efg"), 3).unwrap();
+        assert_eq!(
+            x.read(8, true),
+            Some(Chunk::new(0, Bytes::from_static(b"abcdefgh")))
+        );
+        x.ensure_ordering(false).unwrap();
+        assert_eq!((x.buffered, x.allocated), (1, 1));
+        assert_eq!(
+            x.read(usize::MAX, false),
+            Some(Chunk::new(8, Bytes::from_static(b"i")))
+        );
+        assert_eq!(x.bytes_read(), 9);
+        x.insert(0, Bytes::from_static(b"abcdefghi"), 9).unwrap();
+        assert!(x.read(usize::MAX, false).is_none());
+        x.insert(9, Bytes::from_static(b"j"), 1).unwrap();
+        assert_eq!(
+            x.read(usize::MAX, false),
+            Some(Chunk::new(9, Bytes::from_static(b"j")))
+        );
+        assert_eq!(x.bytes_read(), 10);
+    }
+
+    #[test]
+    fn unordered_compaction_preserves_unread_gaps_below_the_byte_count() {
+        let mut x = Assembler::new();
+        x.ensure_ordering(false).unwrap();
+        x.insert(3, Bytes::from_static(b"defgh"), 5).unwrap();
+        assert_eq!(
+            x.read(usize::MAX, false),
+            Some(Chunk::new(3, Bytes::from_static(b"defgh")))
+        );
+        x.insert(0, Bytes::from_static(b"abc"), 3).unwrap();
+        x.defragment();
+        assert_eq!(
+            x.read(usize::MAX, false),
+            Some(Chunk::new(0, Bytes::from_static(b"abc")))
+        );
+        assert_eq!(x.bytes_read(), 8);
     }
 
     #[test]

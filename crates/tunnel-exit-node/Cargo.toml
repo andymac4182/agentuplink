@@ -42,6 +42,7 @@ tokio-rustls.workspace = true
 webpki-roots = "1.0.12"
 # The connector trusts the public CAs as PEM.
 webpki-root-certs = "1.0.12"
+tunnel-sealed = { path = "../tunnel-sealed" }
 tunnel-identity = { path = "../tunnel-identity" }
 tunnel-device-key = { path = "../tunnel-device-key" }
 # M6-C25: `credentials import` reads the certificate version itself, so a v1

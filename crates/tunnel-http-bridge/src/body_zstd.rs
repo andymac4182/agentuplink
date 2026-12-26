@@ -18,7 +18,7 @@ use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
 use zstd::zstd_safe::{CCtx, CParameter, DCtx, ErrorCode, ResetDirective};
 
 use crate::exchange::Exchange;
-use crate::private::private_head;
+use crate::private::{PrivateHead, private_head};
 use crate::pump::PumpError;
 
 /// Level 1 with a search table of 16 KiB instead of 128. It fits the first
@@ -444,6 +444,8 @@ impl Attempt {
 #[derive(Debug)]
 pub(crate) struct Encoder {
     attempt: Attempt,
+    /// Original bytes still to go out plain before the first try.
+    plain_first: u64,
     small_body: bool,
     /// Original bytes compressed since the last yield.
     since_yield: usize,
@@ -462,7 +464,8 @@ impl Encoder {
         if !enabled || declared == Some(0) {
             return None;
         }
-        let untried = if private || private_head(headers) {
+        let head = private_head(headers, declared);
+        let untried = if private || head == PrivateHead::Always {
             Some(Untried::Private)
         } else if declared.is_some_and(|length| length < MIN_ZSTD_RAW_LEN as u64) {
             Some(Untried::ShortBody)
@@ -477,6 +480,10 @@ impl Encoder {
         }
         Some(Self {
             attempt: Attempt::START,
+            plain_first: match head {
+                PrivateHead::Until(bytes) => bytes,
+                PrivateHead::Always | PrivateHead::No => 0,
+            },
             small_body: declared.is_some_and(|length| length <= SMALL_BODY_BYTES),
             since_yield: 0,
         })
@@ -490,6 +497,14 @@ impl Encoder {
         exchange: &Exchange,
         chunk: &[u8],
     ) -> Result<Option<Bytes>, PumpError> {
+        // The chunk that holds the end of the plain part goes out as a plain
+        // record and compressed ones.
+        let plain = usize::try_from(self.plain_first).map_or(chunk.len(), |at| at.min(chunk.len()));
+        self.plain_first -= plain as u64;
+        let (plain, chunk) = chunk.split_at(plain);
+        if !plain.is_empty() && chunk.len() < MIN_ZSTD_RAW_LEN {
+            return Ok(None);
+        }
         if !matches!(self.attempt, Attempt::Try { .. }) {
             self.attempt = self.attempt.on_event(AttemptEvent::Skipped);
             return Ok(None);
@@ -499,6 +514,10 @@ impl Encoder {
             return Ok(None);
         }
         let mut records = Vec::new();
+        if !plain.is_empty() {
+            encode_record(RecordKind::Body, plain, &mut records)
+                .map_err(|_| PumpError::Source(HttpErrorCode::BadRecord))?;
+        }
         for (index, piece) in chunk.chunks(MAX_ZSTD_RAW_LEN).enumerate() {
             if self.since_yield >= COMPRESS_YIELD_BYTES {
                 self.since_yield = 0;

@@ -1,7 +1,9 @@
-//! Reusable, bounded HTTP/3 transport for authenticated relay peers.
+//! Reusable, bounded HTTP transport for authenticated relay peers.
 //!
-//! This module owns the QUIC/HTTP/3 connection lifecycle and body chunk
-//! accounting.  It deliberately does not know about relay ownership,
+//! This module owns the connection lifecycle and body chunk accounting.
+//! Peers use HTTP/3 over QUIC unless a deployment chose one of the TCP
+//! carriers in [`tcp`], which share the pool, limits, identity rotation, pin
+//! revocation and drain here.  It deliberately does not know about relay ownership,
 //! tenants, Redis, or application routing.  A caller supplies a policy which
 //! is evaluated after the peer certificate has been verified and before a
 //! request body is admitted.
@@ -35,6 +37,13 @@ use crate::{
     tls::TlsIdentity,
 };
 
+mod choice;
+mod tcp;
+mod wire;
+
+pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
+use wire::{ClientRx, ClientTx, H2Response, ServerRx, ServerTx};
+
 /// The default maximum size of one body chunk exposed by this transport.
 pub const DEFAULT_PEER_BODY_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -43,6 +52,14 @@ pub const DEFAULT_PEER_STREAM_BODY_BYTES: usize = 256 * 1024;
 
 /// The default maximum body bytes counted across one HTTP/3 connection.
 pub const DEFAULT_PEER_CONNECTION_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// The default receive window of one stream over TCP: how much a peer may send
+/// on it before this side has read any. A forwarded request has at most
+/// 192 KiB on the way, and HTTP/2 may hold back credit for half of this one.
+/// HTTP/3 has credit of its own ([`mesh_transport::flow`]).
+pub const DEFAULT_PEER_STREAM_WINDOW_BYTES: usize = 384 * 1024;
+/// How long a client begins with the less preferred carrier that worked last.
+pub const DEFAULT_PREFERRED_CARRIER_RETRY: Duration = Duration::from_secs(30);
 
 /// The default number of simultaneously admitted peer connections.
 pub const DEFAULT_PEER_CONNECTIONS: usize = 16;
@@ -168,6 +185,29 @@ pub struct PeerTransportLimits {
     /// [`PEER_KEEP_ALIVE_INTERVAL`] by default.  The value in force is
     /// [`Self::effective_keep_alive_interval`].
     pub keep_alive_interval: Duration,
+    /// Receive window of one stream over TCP. Streams do not share a smaller
+    /// one: a few that nobody reads would then hold back all the others.
+    pub stream_window_bytes: usize,
+    /// How this side's sending reacts to loss.
+    pub congestion: PeerCongestion,
+    /// How long a client remembers that a carrier other than the first of its
+    /// list worked ([`PeerClient::with_carriers`]). A connection it makes in
+    /// that time begins there, and a later one begins with the first again.
+    pub preferred_carrier_retry: Duration,
+}
+
+/// How a relay decides how fast to send to a peer.
+///
+/// Only the sender's choice matters, so two relays need not agree.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PeerCongestion {
+    /// Slow down on every loss, as most of the internet does. Over a long
+    /// distance, a little random loss then costs most of the speed.
+    #[default]
+    Cubic,
+    /// Follow the measured bandwidth and delay instead. TCP carriers use the
+    /// operating system's, where it has one.
+    Bbr,
 }
 
 impl Default for PeerTransportLimits {
@@ -186,6 +226,9 @@ impl Default for PeerTransportLimits {
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
+            stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
+            congestion: PeerCongestion::default(),
+            preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
         }
     }
 }
@@ -200,10 +243,12 @@ impl PeerTransportLimits {
             || self.max_streams_per_connection == 0
             || self.max_destinations == 0
             || self.max_header_bytes == 0
+            || self.stream_window_bytes == 0
             || self.handshake_timeout.is_zero()
             || self.stream_timeout.is_zero()
             || self.idle_timeout.is_zero()
             || self.drain_timeout.is_zero()
+            || self.preferred_carrier_retry.is_zero()
             || self.effective_keep_alive_interval().is_zero()
             || self.max_chunk_bytes > self.max_stream_body_bytes
             || self.max_stream_body_bytes > self.max_connection_body_bytes
@@ -240,6 +285,9 @@ impl PeerTransportLimits {
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
+            stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
+            congestion: PeerCongestion::default(),
+            preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
         };
         limits.validate()?;
         Ok(limits)
@@ -354,6 +402,10 @@ impl PeerTransportLimits {
         // on a live connection cannot retract credit already advertised.
         let window = self.connection_window()?;
         let mut transport = quinn::TransportConfig::default();
+        if self.congestion == PeerCongestion::Bbr {
+            transport
+                .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
         let stream_window = mesh_transport::flow::peer_stream_window(
             self.max_stream_body_bytes,
             self.max_connection_body_bytes,
@@ -476,6 +528,8 @@ pub struct PeerPoolConnectionStats {
     pub max_stream_permits: usize,
     /// Whether QUIC has reported a terminal close reason.
     pub closed: bool,
+    /// What the connection runs over.
+    pub carrier: PeerCarrier,
 }
 
 /// A bounded, redacted snapshot of the client pool.
@@ -737,11 +791,11 @@ pub enum PeerTransportError {
         /// Maximum permitted bytes.
         maximum: usize,
     },
-    /// A QUIC operation failed.
-    #[error("peer QUIC operation failed: {0}")]
+    /// A connection failed: QUIC, or TCP and what runs on it.
+    #[error("peer connection failed: {0}")]
     Quic(String),
-    /// An HTTP/3 operation failed.
-    #[error("peer HTTP/3 operation failed: {0}")]
+    /// A request stream failed: HTTP/3, or HTTP/2 on a TCP carrier.
+    #[error("peer HTTP operation failed: {0}")]
     H3(String),
     /// The peer is gracefully closing and did not process this request.
     ///
@@ -752,7 +806,7 @@ pub enum PeerTransportError {
     /// it.  Both are safe to report as `not_dispatched`.  A stream the peer
     /// reset for any other reason after it may have been dispatched still
     /// reports [`Self::H3`] or [`Self::Quic`], preserving `unknown` certainty.
-    #[error("peer HTTP/3 connection is gracefully closing")]
+    #[error("peer connection is gracefully closing")]
     GoAway,
     /// A bounded operation exceeded its deadline.
     #[error("peer transport operation timed out")]
@@ -776,10 +830,8 @@ pub enum PeerTransportError {
 }
 
 type ClientSender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
-type ClientStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type ClientSendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type ClientRecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
-type ServerStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 type ServerSendStream = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type ServerRecvStream = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
 
@@ -820,11 +872,13 @@ fn planned_idle_result(
 }
 
 /// Classify an HTTP/3 client stream error raised after a request stream was
-/// created.  A peer that is gracefully closing refuses or resets the stream
-/// with `RemoteClosing` or a `H3_REQUEST_REJECTED` terminate code; per
-/// [RFC 9114 §8.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1)
-/// `H3_REQUEST_REJECTED` means the owner did not process the request, so both
-/// map to the typed pre-dispatch [`PeerTransportError::GoAway`]
+/// created.  A peer that is gracefully closing refuses the stream with
+/// `RemoteClosing`.  A `H3_REQUEST_REJECTED` terminate code means that the
+/// owner did not process the request
+/// ([RFC 9114 §8.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1)):
+/// it had no place for it, or it was closing.  It says nothing about the
+/// connection, so [`ClientConnection::observe_stream_result`] calls it a
+/// closing one only if the peer's GOAWAY is there already.  Both are typed pre-dispatch outcomes
 /// (`not_dispatched`).  An already admitted stream that the owner reset for any
 /// other reason keeps its generic HTTP/3 classification, preserving the
 /// `unknown`-certainty contract for work that may have been dispatched.
@@ -837,9 +891,51 @@ fn classify_client_stream_error(error: h3::error::StreamError) -> PeerTransportE
         h3::error::StreamError::RemoteTerminate { code, .. }
             if *code == h3::error::Code::H3_REQUEST_REJECTED =>
         {
-            PeerTransportError::GoAway
+            PeerTransportError::Capacity
         }
         _ => PeerTransportError::H3(error.to_string()),
+    }
+}
+
+/// One peer connection, whatever carries it: what closes it and says whether
+/// it has ended.
+#[derive(Clone)]
+enum PeerLink {
+    Quic(quinn::Connection),
+    Tcp(tcp::TcpLink),
+}
+
+impl PeerLink {
+    /// Close the connection. Only QUIC can tell the peer why.
+    fn close(&self, code: u32, reason: &[u8]) {
+        match self {
+            Self::Quic(connection) => connection.close(quinn::VarInt::from_u32(code), reason),
+            Self::Tcp(link) => link.close(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Quic(connection) => connection.close_reason().is_some(),
+            Self::Tcp(link) => link.is_closed(),
+        }
+    }
+
+    /// The QUIC connection itself, for tests that speak QUIC directly.
+    #[cfg(test)]
+    fn quic(&self) -> &quinn::Connection {
+        match self {
+            Self::Quic(connection) => connection,
+            Self::Tcp(_) => panic!("this peer connection is not QUIC"),
+        }
+    }
+
+    /// QUIC's own frame counters; a TCP carrier has none.
+    fn stats(&self) -> Option<quinn::ConnectionStats> {
+        match self {
+            Self::Quic(connection) => Some(connection.stats()),
+            Self::Tcp(_) => None,
+        }
     }
 }
 
@@ -1033,7 +1129,7 @@ impl ConnectionIdleEviction {
 fn spawn_pin_watcher(
     identity: &TlsIdentity,
     pins: &SharedPeerPins,
-    connection: &quinn::Connection,
+    connection: &PeerLink,
     cancel: CancellationToken,
     idle: Option<ConnectionIdleEviction>,
 ) -> JoinHandle<()> {
@@ -1048,7 +1144,7 @@ fn spawn_pin_watcher(
         loop {
             if !updates.borrow().contains(pin) {
                 cancel.cancel();
-                connection.close(quinn::VarInt::from_u32(0), b"peer pin revoked");
+                connection.close(0, b"peer pin revoked");
                 break;
             }
             tokio::select! {
@@ -1071,10 +1167,7 @@ fn spawn_pin_watcher(
                             ClientConnectionEvent::Shutdown,
                         );
                         cancel.cancel();
-                        connection.close(
-                            quinn::VarInt::from_u32(0),
-                            b"peer connection idle",
-                        );
+                        connection.close(0, b"peer connection idle");
                         tracing::debug!("closed an unused pooled peer connection");
                         break;
                     }
@@ -1111,49 +1204,41 @@ fn configure_quic_connection(
 }
 
 /// Server-side stream with a request body and response body on the same
-/// long-lived HTTP/3 request stream.
+/// long-lived request stream.
 pub struct PeerServerStream {
-    inner: Option<ServerStream>,
-    budget: Arc<BodyBudget>,
-    lease: Arc<StreamLease>,
-    idle_timeout: Duration,
+    send: PeerServerSend,
+    recv: PeerServerRecv,
 }
 
 impl PeerServerStream {
     fn new(
-        inner: ServerStream,
+        send: ServerTx,
+        recv: ServerRx,
         budget: Arc<BodyBudget>,
         lease: Arc<StreamLease>,
         idle_timeout: Duration,
     ) -> Self {
         Self {
-            inner: Some(inner),
-            budget,
-            lease,
-            idle_timeout,
+            send: PeerServerSend {
+                inner: send,
+                budget: budget.clone(),
+                _lease: lease.clone(),
+                idle_timeout,
+            },
+            recv: PeerServerRecv {
+                inner: recv,
+                budget,
+                _lease: lease,
+                idle_timeout,
+            },
         }
     }
 
     /// Split request receive and response send directions so they can make
     /// progress concurrently.  This is required for response headers/body to
     /// be sent before the request body reaches request-end.
-    pub fn split(mut self) -> (PeerServerSend, PeerServerRecv) {
-        let inner = self.inner.take().expect("peer server stream is present");
-        let (send, recv) = inner.split();
-        (
-            PeerServerSend {
-                inner: send,
-                budget: self.budget.clone(),
-                _lease: self.lease.clone(),
-                idle_timeout: self.idle_timeout,
-            },
-            PeerServerRecv {
-                inner: recv,
-                budget: self.budget,
-                _lease: self.lease,
-                idle_timeout: self.idle_timeout,
-            },
-        )
+    pub fn split(self) -> (PeerServerSend, PeerServerRecv) {
+        (self.send, self.recv)
     }
 
     /// Send response headers before reading or finishing the request body.
@@ -1161,41 +1246,22 @@ impl PeerServerStream {
         &mut self,
         response: Response<()>,
     ) -> Result<(), PeerTransportError> {
-        let inner = self.inner.as_mut().expect("peer server stream is present");
-        match timeout(self.idle_timeout, inner.send_response(response)).await {
-            Ok(result) => result.map_err(|error| PeerTransportError::H3(error.to_string())),
-            Err(_) => {
-                inner.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-                Err(PeerTransportError::Timeout)
-            }
-        }
+        self.send.send_response(response).await
     }
 
     /// Send one bounded response body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
-        send_server_chunk(
-            self.inner.as_mut().expect("peer server stream is present"),
-            &self.budget,
-            self.idle_timeout,
-            chunk,
-        )
-        .await
+        self.send.send_chunk(chunk).await
     }
 
-    /// Send one logical body as bounded HTTP/3 body chunks.
+    /// Send one logical body as bounded body chunks.
     ///
     /// This preserves the supplied byte sequence as one application payload
     /// while allowing the transport to fragment it at its configured body
     /// chunk limit.  The peer record decoder reassembles records across these
-    /// arbitrary HTTP/3 chunk boundaries.
+    /// arbitrary chunk boundaries.
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
-        send_server_chunks(
-            self.inner.as_mut().expect("peer server stream is present"),
-            &self.budget,
-            self.idle_timeout,
-            bytes,
-        )
-        .await
+        self.send.send_chunked(bytes).await
     }
 
     /// Send one already bounded response body chunk.
@@ -1203,43 +1269,36 @@ impl PeerServerStream {
         &mut self,
         chunk: PeerBodyChunk,
     ) -> Result<(), PeerTransportError> {
-        self.send_chunk(chunk.into_bytes()).await
+        self.send.send_body_chunk(chunk).await
     }
 
     /// Finish the response body.
     pub async fn finish(&mut self) -> Result<(), PeerTransportError> {
-        let inner = self.inner.as_mut().expect("peer server stream is present");
-        match timeout(self.idle_timeout, inner.finish()).await {
-            Ok(result) => result.map_err(|error| PeerTransportError::H3(error.to_string())),
-            Err(_) => {
-                inner.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-                Err(PeerTransportError::Timeout)
-            }
-        }
+        self.send.finish().await
     }
 
     /// Receive one bounded request body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        recv_server_chunk(
-            self.inner.as_mut().expect("peer server stream is present"),
-            &self.budget,
-            self.idle_timeout,
-        )
-        .await
+        self.recv.recv_chunk().await
     }
 
     /// Cancel both directions of this stream.
     pub fn cancel(&mut self) {
-        if let Some(inner) = self.inner.as_mut() {
-            inner.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-            inner.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-        }
+        self.recv.cancel();
+        self.send.cancel();
+    }
+
+    /// Refuse a request that was never dispatched, so the caller may safely
+    /// send it elsewhere.
+    fn refuse(&mut self) {
+        self.recv.inner.refuse();
+        self.send.inner.refuse();
     }
 }
 
 /// Server-side response sender returned by [`PeerServerStream::split`].
 pub struct PeerServerSend {
-    inner: ServerSendStream,
+    inner: ServerTx,
     budget: Arc<BodyBudget>,
     _lease: Arc<StreamLease>,
     idle_timeout: Duration,
@@ -1252,10 +1311,9 @@ impl PeerServerSend {
         response: Response<()>,
     ) -> Result<(), PeerTransportError> {
         match timeout(self.idle_timeout, self.inner.send_response(response)).await {
-            Ok(result) => result.map_err(|error| PeerTransportError::H3(error.to_string())),
+            Ok(result) => result,
             Err(_) => {
-                self.inner
-                    .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                self.inner.cancel();
                 Err(PeerTransportError::Timeout)
             }
         }
@@ -1311,10 +1369,9 @@ impl PeerServerSend {
     /// Finish the response body.
     pub async fn finish(&mut self) -> Result<(), PeerTransportError> {
         match timeout(self.idle_timeout, self.inner.finish()).await {
-            Ok(result) => result.map_err(|error| PeerTransportError::H3(error.to_string())),
+            Ok(result) => result,
             Err(_) => {
-                self.inner
-                    .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                self.inner.cancel();
                 Err(PeerTransportError::Timeout)
             }
         }
@@ -1322,14 +1379,13 @@ impl PeerServerSend {
 
     /// Cancel the response direction.
     pub fn cancel(&mut self) {
-        self.inner
-            .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.inner.cancel();
     }
 }
 
 /// Server-side request body receiver returned by [`PeerServerStream::split`].
 pub struct PeerServerRecv {
-    inner: ServerRecvStream,
+    inner: ServerRx,
     budget: Arc<BodyBudget>,
     _lease: Arc<StreamLease>,
     idle_timeout: Duration,
@@ -1363,44 +1419,41 @@ impl PeerServerRecv {
 
     /// Ask the peer to stop sending the request body.
     pub fn cancel(&mut self) {
-        self.inner
-            .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.inner.cancel();
     }
 }
 
-async fn send_server_chunk<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
+async fn send_server_chunk(
+    stream: &mut ServerTx,
     budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
     chunk: Bytes,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
+) -> Result<(), PeerTransportError> {
     send_server_chunk_until(stream, budget, Instant::now() + idle_timeout, chunk).await
 }
 
-/// The half of an H3 request that can reset its send direction.
+/// The half of a request that can reset its send direction.
 trait ResetSend {
     fn reset_send(&mut self);
 }
 
-impl<S: h3::quic::SendStream<Bytes>> ResetSend for h3::client::RequestStream<S, Bytes> {
+impl ResetSend for wire::ClientTx {
     fn reset_send(&mut self) {
-        self.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.cancel();
     }
 }
 
-impl<S: h3::quic::SendStream<Bytes>> ResetSend for h3::server::RequestStream<S, Bytes> {
+impl ResetSend for wire::ServerTx {
     fn reset_send(&mut self) {
-        self.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.cancel();
     }
 }
 
 /// Resets the stream when a write is dropped before it ends, as when the
 /// task that sends is aborted. Quinn finishes a dropped stream. After half a
 /// DATA frame the peer reads that as `H3_FRAME_ERROR` and closes the whole
-/// connection, with every other call on it.
+/// connection, with every other call on it. HTTP/2 would tell the peer
+/// nothing until the receive half goes as well.
 struct UnfinishedWrite<'a, T: ResetSend>(Option<&'a mut T>);
 
 impl<T: ResetSend> Drop for UnfinishedWrite<'_, T> {
@@ -1416,17 +1469,14 @@ impl<T: ResetSend> Drop for UnfinishedWrite<'_, T> {
 /// The deadline belongs to the caller's operation.  It is never recomputed
 /// here, so a multi-chunk body cannot renew its own bound one physical write
 /// at a time.  An elapsed deadline cancels the stream before returning.
-async fn send_server_chunk_until<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
+async fn send_server_chunk_until(
+    stream: &mut ServerTx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
     chunk: Bytes,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
+) -> Result<(), PeerTransportError> {
     if chunk.len() > budget.max_chunk_bytes() {
-        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        stream.cancel();
         return Err(PeerTransportError::ChunkTooLarge {
             observed: chunk.len(),
             maximum: budget.max_chunk_bytes(),
@@ -1442,9 +1492,9 @@ where
         unreachable!("only a dropped write disarms itself");
     };
     let result = match sent {
-        Ok(result) => result.map_err(|error| PeerTransportError::H3(error.to_string())),
+        Ok(result) => result,
         Err(_) => {
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            stream.cancel();
             Err(PeerTransportError::Timeout)
         }
     };
@@ -1452,66 +1502,39 @@ where
     result
 }
 
-async fn send_server_chunks<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-    bytes: &[u8],
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    send_server_chunks_until(
-        stream,
-        budget,
-        Instant::now() + idle_timeout,
-        Body::Borrowed(bytes),
-    )
-    .await
-}
-
 /// Write one logical body as bounded chunks that all share one absolute
 /// deadline.  The deadline is created once by the caller, so the total wall
 /// clock cost of the body cannot grow with its chunk count.
-async fn send_server_chunks_until<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
+async fn send_server_chunks_until(
+    stream: &mut ServerTx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
     bytes: Body<'_>,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
+) -> Result<(), PeerTransportError> {
     for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
         send_server_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
 }
 
-async fn recv_server_chunk<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
+async fn recv_server_chunk(
+    stream: &mut ServerRx,
     budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError>
-where
-    S: h3::quic::RecvStream,
-{
+) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
     recv_server_chunk_until(stream, budget, Instant::now() + idle_timeout).await
 }
 
 /// Read one bounded request body chunk against an absolute deadline.
-async fn recv_server_chunk_until<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
+async fn recv_server_chunk_until(
+    stream: &mut ServerRx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError>
-where
-    S: h3::quic::RecvStream,
-{
+) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
     let chunk = match timeout_at(deadline, stream.recv_data()).await {
-        Ok(result) => result.map_err(|error| PeerTransportError::H3(error.to_string()))?,
+        Ok(result) => result?,
         Err(_) => {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            stream.cancel();
             return Err(PeerTransportError::Timeout);
         }
     };
@@ -1520,7 +1543,7 @@ where
     };
     let received = budget.receive(chunk).inspect_err(|error| {
         if matches!(error, LimitExceeded::Chunk { .. }) {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            stream.cancel();
         }
     })?;
     Ok(Some(PeerBodyChunk(received)))
@@ -1528,64 +1551,56 @@ where
 
 /// Client-side request/response stream before splitting its directions.
 pub struct PeerClientStream {
-    inner: Option<ClientStream>,
-    budget: Arc<BodyBudget>,
-    lease: Arc<StreamLease>,
-    _connection: Arc<ClientConnection>,
-    idle_timeout: Duration,
+    send: PeerClientSend,
+    recv: PeerClientRecv,
 }
 
 impl PeerClientStream {
+    fn new(
+        send: ClientTx,
+        recv: ClientRx,
+        budget: Arc<BodyBudget>,
+        lease: Arc<StreamLease>,
+        connection: Arc<ClientConnection>,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            send: PeerClientSend {
+                inner: send,
+                budget: budget.clone(),
+                _lease: lease.clone(),
+                _connection: connection.clone(),
+                idle_timeout,
+            },
+            recv: PeerClientRecv {
+                inner: recv,
+                budget,
+                _lease: lease,
+                _connection: connection,
+                idle_timeout,
+            },
+        }
+    }
+
     /// Split request sending and response receiving so both directions can
     /// make progress concurrently.
-    pub fn split(mut self) -> (PeerClientSend, PeerClientRecv) {
-        let inner = self.inner.take().expect("peer client stream is present");
-        let (send, recv) = inner.split();
-        (
-            PeerClientSend {
-                inner: send,
-                budget: self.budget.clone(),
-                _lease: self.lease.clone(),
-                _connection: self._connection.clone(),
-                idle_timeout: self.idle_timeout,
-            },
-            PeerClientRecv {
-                inner: recv,
-                budget: self.budget,
-                _lease: self.lease,
-                _connection: self._connection,
-                idle_timeout: self.idle_timeout,
-            },
-        )
+    pub fn split(self) -> (PeerClientSend, PeerClientRecv) {
+        (self.send, self.recv)
     }
 
     /// Send one bounded request body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
-        let result = send_client_chunk(
-            self.inner.as_mut().expect("peer client stream is present"),
-            &self.budget,
-            self.idle_timeout,
-            chunk,
-        )
-        .await;
-        self._connection.observe_stream_result(result)
+        self.send.send_chunk(chunk).await
     }
 
-    /// Send one logical body as bounded HTTP/3 body chunks.
+    /// Send one logical body as bounded body chunks.
     ///
     /// This preserves the supplied byte sequence as one application payload
     /// while allowing the transport to fragment it at its configured body
     /// chunk limit.  The peer record decoder reassembles records across these
-    /// arbitrary HTTP/3 chunk boundaries.
+    /// arbitrary chunk boundaries.
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
-        let result = send_client_chunks(
-            self.inner.as_mut().expect("peer client stream is present"),
-            &self.budget,
-            self.idle_timeout,
-            bytes,
-        )
-        .await;
-        self._connection.observe_stream_result(result)
+        self.send.send_chunked(bytes).await
     }
 
     /// Send one already bounded request body chunk.
@@ -1593,58 +1608,38 @@ impl PeerClientStream {
         &mut self,
         chunk: PeerBodyChunk,
     ) -> Result<(), PeerTransportError> {
-        self.send_chunk(chunk.into_bytes()).await
+        self.send.send_body_chunk(chunk).await
     }
 
     /// Finish the request body.
     pub async fn finish(&mut self) -> Result<(), PeerTransportError> {
-        let inner = self.inner.as_mut().expect("peer client stream is present");
-        let result = match timeout(self.idle_timeout, inner.finish()).await {
-            Ok(result) => result.map_err(classify_client_stream_error),
-            Err(_) => {
-                inner.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-                Err(PeerTransportError::Timeout)
-            }
-        };
-        self._connection.observe_stream_result(result)
+        self.send.finish().await
     }
 
     /// Receive response headers.  This may complete before the request body
     /// has been finished.
     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
-        let inner = self.inner.as_mut().expect("peer client stream is present");
-        let result = match timeout(self.idle_timeout, inner.recv_response()).await {
-            Ok(result) => result.map_err(classify_client_stream_error),
-            Err(_) => {
-                inner.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-                Err(PeerTransportError::Timeout)
-            }
-        };
-        self._connection.observe_stream_result(result)
+        let result = self.recv.recv_response().await;
+        if matches!(result, Err(PeerTransportError::Timeout)) {
+            self.send.cancel();
+        }
+        result
     }
 
     /// Receive one bounded response body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        let result = recv_client_chunk(
-            self.inner.as_mut().expect("peer client stream is present"),
-            &self.budget,
-            self.idle_timeout,
-        )
-        .await;
-        self._connection.observe_stream_result(result)
+        self.recv.recv_chunk().await
     }
 
-    /// Cancel both directions of this stream.
+    /// Cancel this stream.
     pub fn cancel(&mut self) {
-        if let Some(inner) = self.inner.as_mut() {
-            inner.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-        }
+        self.send.cancel();
     }
 }
 
 /// Client-side request sender returned by [`PeerClientStream::split`].
 pub struct PeerClientSend {
-    inner: ClientSendStream,
+    inner: ClientTx,
     budget: Arc<BodyBudget>,
     _lease: Arc<StreamLease>,
     _connection: Arc<ClientConnection>,
@@ -1709,10 +1704,9 @@ impl PeerClientSend {
     /// Finish the request body.
     pub async fn finish(&mut self) -> Result<(), PeerTransportError> {
         let result = match timeout(self.idle_timeout, self.inner.finish()).await {
-            Ok(result) => result.map_err(classify_client_stream_error),
+            Ok(result) => result,
             Err(_) => {
-                self.inner
-                    .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                self.inner.cancel();
                 Err(PeerTransportError::Timeout)
             }
         };
@@ -1721,14 +1715,13 @@ impl PeerClientSend {
 
     /// Cancel the request direction.
     pub fn cancel(&mut self) {
-        self.inner
-            .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.inner.cancel();
     }
 }
 
 /// Client-side response receiver returned by [`PeerClientStream::split`].
 pub struct PeerClientRecv {
-    inner: ClientRecvStream,
+    inner: ClientRx,
     budget: Arc<BodyBudget>,
     _lease: Arc<StreamLease>,
     _connection: Arc<ClientConnection>,
@@ -1745,10 +1738,9 @@ impl PeerClientRecv {
     /// Receive response headers before request-end.
     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
         let result = match timeout(self.idle_timeout, self.inner.recv_response()).await {
-            Ok(result) => result.map_err(classify_client_stream_error),
+            Ok(result) => result,
             Err(_) => {
-                self.inner
-                    .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                self.inner.cancel();
                 Err(PeerTransportError::Timeout)
             }
         };
@@ -1782,36 +1774,29 @@ impl PeerClientRecv {
 
     /// Ask the peer to stop sending the response body.
     pub fn cancel(&mut self) {
-        self.inner
-            .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        self.inner.cancel();
     }
 }
 
-async fn send_client_chunk<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
+async fn send_client_chunk(
+    stream: &mut ClientTx,
     budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
     chunk: Bytes,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
+) -> Result<(), PeerTransportError> {
     send_client_chunk_until(stream, budget, Instant::now() + idle_timeout, chunk).await
 }
 
 /// Write one bounded request body chunk against an already-created absolute
 /// deadline.  See [`send_server_chunk_until`] for the shared contract.
-async fn send_client_chunk_until<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
+async fn send_client_chunk_until(
+    stream: &mut ClientTx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
     chunk: Bytes,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
+) -> Result<(), PeerTransportError> {
     if chunk.len() > budget.max_chunk_bytes() {
-        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        stream.cancel();
         return Err(PeerTransportError::ChunkTooLarge {
             observed: chunk.len(),
             maximum: budget.max_chunk_bytes(),
@@ -1827,9 +1812,9 @@ where
         unreachable!("only a dropped write disarms itself");
     };
     let result = match sent {
-        Ok(result) => result.map_err(classify_client_stream_error),
+        Ok(result) => result,
         Err(_) => {
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            stream.cancel();
             Err(PeerTransportError::Timeout)
         }
     };
@@ -1837,65 +1822,38 @@ where
     result
 }
 
-async fn send_client_chunks<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-    bytes: &[u8],
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    send_client_chunks_until(
-        stream,
-        budget,
-        Instant::now() + idle_timeout,
-        Body::Borrowed(bytes),
-    )
-    .await
-}
-
 /// Write one logical request body as bounded chunks that all share one
 /// absolute deadline created by the caller.
-async fn send_client_chunks_until<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
+async fn send_client_chunks_until(
+    stream: &mut ClientTx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
     bytes: Body<'_>,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
+) -> Result<(), PeerTransportError> {
     for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
         send_client_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
 }
 
-async fn recv_client_chunk<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
+async fn recv_client_chunk(
+    stream: &mut ClientRx,
     budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError>
-where
-    S: h3::quic::RecvStream,
-{
+) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
     recv_client_chunk_until(stream, budget, Instant::now() + idle_timeout).await
 }
 
 /// Read one bounded response body chunk against an absolute deadline.
-async fn recv_client_chunk_until<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
+async fn recv_client_chunk_until(
+    stream: &mut ClientRx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError>
-where
-    S: h3::quic::RecvStream,
-{
+) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
     let chunk = match timeout_at(deadline, stream.recv_data()).await {
-        Ok(result) => result.map_err(classify_client_stream_error)?,
+        Ok(result) => result?,
         Err(_) => {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            stream.cancel();
             return Err(PeerTransportError::Timeout);
         }
     };
@@ -1904,7 +1862,7 @@ where
     };
     let received = budget.receive(chunk).inspect_err(|error| {
         if matches!(error, LimitExceeded::Chunk { .. }) {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+            stream.cancel();
         }
     })?;
     Ok(Some(PeerBodyChunk(received)))
@@ -1914,22 +1872,8 @@ struct ClientConnection {
     destination: PeerDestination,
     identity: TlsIdentity,
     pin_provider: SharedPeerPins,
-    connection: quinn::Connection,
-    /// The connection's HTTP/3 request sender as it was built.  It is never
-    /// used in place: every open dispatches on its own clone, which is how
-    /// HTTP/3 shares one connection between concurrent requests.
-    ///
-    /// As built it still carries the connection's one GREASE frame, and so
-    /// does every clone of it: a clone's first dispatched request stream
-    /// writes that frame when it finishes.  Only opens that find
-    /// `dispatched_sender` empty clone this one.
-    sender: ClientSender,
-    /// A sender that has dispatched a request, set once by the first open
-    /// that succeeds.  Its GREASE frame is spent, so the clones every later
-    /// open dispatches on write none: the frame goes out once per
-    /// connection, as it did when all opens shared one sender.  Opens that
-    /// race the connection's very first dispatch each still carry one.
-    dispatched_sender: OnceLock<ClientSender>,
+    connection: PeerLink,
+    sender: RequestSender,
     /// Join requests to the one task that owns the handles of this
     /// connection's driver and pin watcher
     /// ([`supervise_client_connection`]).
@@ -1957,7 +1901,72 @@ struct ClientConnection {
     /// can only make a connection look older than it is -- which retires it
     /// early -- and never newer.
     local_generation: u64,
+    /// Which of the client's carriers it runs over, by its place in the list.
+    carrier: usize,
+    runs_over: PeerCarrier,
     _connection_permit: OwnedSemaphorePermit,
+}
+
+/// How a client connection opens a request stream.
+enum RequestSender {
+    Http3 {
+        /// The connection's HTTP/3 request sender as it was built.  It is
+        /// never used in place: every open dispatches on its own clone,
+        /// which is how HTTP/3 shares one connection between concurrent
+        /// requests.
+        ///
+        /// As built it still carries the connection's one GREASE frame, and
+        /// so does every clone of it: a clone's first dispatched request
+        /// stream writes that frame when it finishes.  Only opens that find
+        /// `dispatched` empty clone this one.
+        built: ClientSender,
+        /// A sender that has dispatched a request, set once by the first
+        /// open that succeeds.  Its GREASE frame is spent, so the clones
+        /// every later open dispatches on write none: the frame goes out
+        /// once per connection, as it did when all opens shared one sender.
+        /// Opens that race the connection's very first dispatch each still
+        /// carry one.
+        dispatched: OnceLock<ClientSender>,
+    },
+    Http2 {
+        sender: h2::client::SendRequest<Bytes>,
+        /// The largest body chunk to hand to a caller.
+        largest: usize,
+    },
+}
+
+impl RequestSender {
+    async fn open(&self, request: Request<()>) -> Result<(ClientTx, ClientRx), PeerTransportError> {
+        match self {
+            Self::Http3 { built, dispatched } => {
+                let (mut sender, first_dispatch) = match dispatched.get() {
+                    Some(sender) => (sender.clone(), false),
+                    None => (built.clone(), true),
+                };
+                let stream = sender
+                    .send_request(request)
+                    .await
+                    .map_err(classify_client_stream_error)?;
+                if first_dispatch {
+                    // This sender's GREASE frame went to the stream just
+                    // opened.  Losing the race to another first dispatch
+                    // drops it instead.
+                    let _ = dispatched.set(sender);
+                }
+                let (send, recv) = stream.split();
+                Ok((ClientTx::H3(send), ClientRx::H3(recv)))
+            }
+            Self::Http2 { sender, largest } => {
+                let classify = |error| wire::classify_h2_error(&error);
+                let mut sender = sender.clone().ready().await.map_err(classify)?;
+                let (response, send) = sender.send_request(request, false).map_err(classify)?;
+                Ok((
+                    ClientTx::H2(send),
+                    ClientRx::H2(H2Response::Head(response, *largest)),
+                ))
+            }
+        }
+    }
 }
 
 /// Why this side closed a pooled client connection.
@@ -2243,12 +2252,24 @@ impl ClientConnection {
     /// stream means the peer is closing this connection, so later opens are
     /// gated pre-dispatch here exactly as they are after a GOAWAY observed at
     /// request open; the existing driver still owns the bounded
-    /// acknowledgement and lease drain.  Every other result passes through.
+    /// acknowledgement and lease drain.  A refusal alone leaves the connection
+    /// as it is, and its caller, whose time may be short, is told at once: a
+    /// GOAWAY that follows ends the connection by itself.  Every other result
+    /// passes through.
     fn observe_stream_result<T>(
         &self,
         result: Result<T, PeerTransportError>,
     ) -> Result<T, PeerTransportError> {
-        if matches!(result, Err(PeerTransportError::GoAway)) {
+        let over_quic = matches!(self.connection, PeerLink::Quic(_));
+        let result = match result {
+            Err(PeerTransportError::Capacity) if over_quic && self.phase().remote_goaway() => {
+                Err(PeerTransportError::GoAway)
+            }
+            result => result,
+        };
+        // Over TCP one refused stream says nothing about the connection. A
+        // peer that closes says so with a GOAWAY, which `PeerPool::serve` sees.
+        if matches!(result, Err(PeerTransportError::GoAway)) && over_quic {
             self.on_event(ClientConnectionEvent::RemoteGoAway);
         }
         match result {
@@ -2260,15 +2281,31 @@ impl ClientConnection {
         }
     }
 
+    fn has_ended(&self) -> bool {
+        self.connection.is_closed() || self.cancel.is_cancelled()
+    }
+
+    /// Whether the peer has said over TCP that it takes no more requests on
+    /// this connection.  It can stay open for as long as an earlier request
+    /// lasts.  An HTTP/3 connection ends by itself then ([`Self::phase`]).
+    fn peer_closes_over_tcp(&self) -> bool {
+        match &self.sender {
+            RequestSender::Http3 { .. } => false,
+            RequestSender::Http2 { sender, .. } => {
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                let ready = sender.clone().poll_ready(&mut context);
+                self.phase().remote_goaway() || matches!(ready, std::task::Poll::Ready(Err(_)))
+            }
+        }
+    }
+
     /// Close this connection because its local identity was retired.
     async fn retire_local_identity(&self, deadline: Instant) {
         // Cancel before closing, as every local close does (M7-C105), so the
         // driver classifies the close as the one this side asked for.
         self.on_event(ClientConnectionEvent::IdentityRetired);
-        self.connection.close(
-            quinn::VarInt::from_u32(LOCAL_IDENTITY_RETIRED_CODE),
-            LOCAL_IDENTITY_RETIRED_REASON,
-        );
+        self.connection
+            .close(LOCAL_IDENTITY_RETIRED_CODE, LOCAL_IDENTITY_RETIRED_REASON);
         let _ = self.shutdown_until(deadline).await;
     }
 
@@ -2308,7 +2345,7 @@ impl ClientConnection {
         // Counted before anything else can wait: idle eviction claims the
         // connection only if no open has been counted since it was last
         // seen unused.
-        if !record_connection_use(&self.uses) || self.connection.close_reason().is_some() {
+        if !record_connection_use(&self.uses) || self.connection.is_closed() {
             return Err(PeerTransportError::Quic(
                 "peer connection is closed".to_owned(),
             ));
@@ -2328,54 +2365,42 @@ impl ClientConnection {
                 .await?;
         // `SenderLock` is never recorded: dispatch is no longer serialised
         // per connection, so no open waits for a sender.
-        let (mut sender, first_dispatch) = match self.dispatched_sender.get() {
-            Some(sender) => (sender.clone(), false),
-            None => (self.sender.clone(), true),
-        };
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::H3Dispatch);
         }
-        let stream = with_checkout_deadline(&self.cancel, deadline, sender.send_request(request))
-            .await?
-            .map_err(|error| {
-                let classified = classify_client_stream_error(error);
-                if matches!(classified, PeerTransportError::GoAway) {
-                    // Do not reuse the emergency token: a peer that is closing
-                    // has not dispatched this request (`RemoteClosing`, or an
-                    // `H3_REQUEST_REJECTED` reset of a raced stream), while
-                    // existing streams must remain alive until their leases are
-                    // returned.
-                    self.on_event(ClientConnectionEvent::RemoteGoAway);
-                }
-                classified
-            })?;
-        if first_dispatch {
-            // This sender's GREASE frame went to the stream just opened.
-            // Losing the race to another first dispatch drops it instead.
-            let _ = self.dispatched_sender.set(sender);
-        } else {
-            drop(sender);
-        }
+        let (send, recv) =
+            with_checkout_deadline(&self.cancel, deadline, self.sender.open(request))
+                .await?
+                .inspect_err(|error| {
+                    if matches!(error, PeerTransportError::GoAway) {
+                        // Do not reuse the emergency token: a peer that is
+                        // closing has not dispatched this request
+                        // (`RemoteClosing`, or an `H3_REQUEST_REJECTED` reset
+                        // of a raced stream), while existing streams must
+                        // remain alive until their leases are returned.
+                        self.on_event(ClientConnectionEvent::RemoteGoAway);
+                    }
+                })?;
 
         let budget = body_budget(&self.limits, self.connection_bytes.clone());
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::Complete);
         }
-        Ok(PeerClientStream {
-            inner: Some(stream),
+        Ok(PeerClientStream::new(
+            send,
+            recv,
             budget,
-            lease: Arc::new(StreamLease { _permit: permit }),
-            _connection: self.clone(),
-            idle_timeout: self.limits.idle_timeout,
-        })
+            Arc::new(StreamLease { _permit: permit }),
+            self.clone(),
+            self.limits.idle_timeout,
+        ))
     }
 
-    /// Cancel this connection's token and close QUIC, in that order and
+    /// Cancel this connection's token and close the connection, in that order and
     /// without yielding in between.
     fn close_for_shutdown(&self) {
         self.on_event(ClientConnectionEvent::Shutdown);
-        self.connection
-            .close(quinn::VarInt::from_u32(0), b"shutdown");
+        self.connection.close(0, b"shutdown");
     }
 
     async fn shutdown_until(&self, deadline: Instant) -> Result<(), PeerTransportError> {
@@ -2578,8 +2603,7 @@ async fn drain_peer_tasks_with_grace(
 impl Drop for ClientConnection {
     fn drop(&mut self) {
         self.on_event(ClientConnectionEvent::Shutdown);
-        self.connection
-            .close(quinn::VarInt::from_u32(0), b"connection dropped");
+        self.connection.close(0, b"connection dropped");
         // Dropping `joins` closes the supervisor's channel: if the driver
         // and the pin watcher were never joined, it aborts them.
     }
@@ -2835,6 +2859,8 @@ enum Checkout {
         /// The local identity generation the pool read when it granted the
         /// turn; the dialed connection records it.
         local_generation: u64,
+        /// The carrier to begin with: what worked last.
+        begin_with: usize,
         turn: DialTurn,
     },
 }
@@ -2852,7 +2878,8 @@ struct DialTurn {
 impl DialTurn {
     /// Hand the dialed connection to the pool.  The receiver resolves with
     /// whether the pool kept it: `false` once the client has begun shutting
-    /// down, in which case the pool closed it and the caller joins it.  It
+    /// down or the connection has ended, in which case the pool closed it and
+    /// the caller joins it.  It
     /// resolves with an error only when the pool task is gone.
     fn connected(self, connection: Arc<ClientConnection>) -> oneshot::Receiver<bool> {
         let (pooled, answer) = oneshot::channel();
@@ -2922,6 +2949,9 @@ struct PeerPool {
     draining: Vec<DrainingConnection>,
     /// Where `draining` is published for synchronous readers.
     draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+    /// Which carrier works for each destination. Empty for a client that has
+    /// only one.
+    choices: choice::Choices,
 }
 
 impl PeerPool {
@@ -2929,8 +2959,10 @@ impl PeerPool {
         limits: PeerTransportLimits,
         cancel: CancellationToken,
         draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+        choices: choice::Choices,
     ) -> Self {
         Self {
+            choices,
             limits,
             cancel,
             connections: HashMap::new(),
@@ -3035,7 +3067,8 @@ impl PeerPool {
     /// shutdown has already taken the connections it joins, so one pooled
     /// now would stay open, holding its connection permit, until the last
     /// clone of the client is dropped.  It is closed here instead and its
-    /// dialer, told so, joins it.
+    /// dialer, told so, joins it.  One that ended before it got here is not
+    /// pooled either, nor remembered as a carrier that works.
     fn finish_turn(&mut self, destination: PeerDestination, outcome: Option<DialOutcome>) {
         let waiters = match self.dials.remove(&destination) {
             Some(DialSlot::Dialing { waiters, .. }) => waiters,
@@ -3043,9 +3076,10 @@ impl PeerPool {
         };
         let mut connected = false;
         if let Some(DialOutcome { connection, pooled }) = outcome {
-            if self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() || connection.has_ended() {
                 connection.close_for_shutdown();
             } else {
+                self.choices.connected(&connection);
                 self.connections.insert(destination.clone(), connection);
                 connected = true;
             }
@@ -3108,27 +3142,38 @@ impl PeerPool {
             .connections
             .get(destination)
             .filter(|connection| {
-                connection.connection.close_reason().is_none()
+                !connection.connection.is_closed()
                     && !connection.cancel.is_cancelled()
                     && pins.verify(&connection.identity).is_ok()
             })
-            .and_then(|connection| {
+            // Read once: a peer that begins to close after this refuses the
+            // request itself, as one it did not process.
+            .map(|connection| (connection, connection.peer_closes_over_tcp()))
+            .and_then(|(connection, peer_closes)| {
                 ConnectionHandleLease::checkout(&connection.uses, &connection.handles)
-                    .map(|lease| (connection.clone(), lease))
+                    .map(|lease| (connection.clone(), lease, peer_closes))
             });
         let previous = match usable {
-            Some((connection, lease)) => {
-                // Same local identity: reuse.  A superseded local identity:
-                // drain the predecessor and dial with the current one -- unless
-                // the bounded drain set is full, in which case the predecessor
-                // (still approved during the overlap) keeps serving.
-                if connection.local_generation >= local_generation
-                    || !self.begin_rotation_drain(&connection)
-                {
-                    let _ = reply.send(Ok(Checkout::Reuse(PeerConnectionHandle {
+            Some((connection, lease, peer_closes)) => {
+                // Same local identity: reuse.  A superseded local identity, or
+                // a peer that takes no more requests here: drain the
+                // predecessor and dial a new one.  When the bounded drain set
+                // is full, a superseded predecessor (still approved during the
+                // overlap) keeps serving.
+                let current = connection.local_generation >= local_generation && !peer_closes;
+                let draining = !current && self.begin_rotation_drain(&connection);
+                if peer_closes && !draining {
+                    // It would refuse the request, and there is no room for
+                    // another connection beside it until one has drained.
+                    let _ = reply.send(Err(PeerTransportError::Capacity));
+                    return Served::Reused;
+                }
+                if !draining {
+                    let handle = PeerConnectionHandle {
                         inner: connection,
                         _lease: lease,
-                    })));
+                    };
+                    let _ = reply.send(Ok(Checkout::Reuse(handle)));
                     return Served::Reused;
                 }
                 self.connections.remove(destination);
@@ -3142,6 +3187,7 @@ impl PeerPool {
         match reply.send(Ok(Checkout::Dial {
             previous,
             local_generation,
+            begin_with: self.choices.begin_with(destination, Instant::now()),
             turn: DialTurn { outcome },
         })) {
             Ok(()) => Served::TurnGranted(turn_ended),
@@ -3153,8 +3199,11 @@ impl PeerPool {
     /// is full.  A drained connection closes when its last stream lease is
     /// returned, at the drain budget, or when its generation is retired.
     fn begin_rotation_drain(&mut self, connection: &Arc<ClientConnection>) -> bool {
-        self.draining
-            .retain(|entry| entry.connection.strong_count() > 0);
+        // A handle can outlive its connection.
+        self.draining.retain(|entry| {
+            let connection = entry.connection.upgrade();
+            connection.is_some_and(|connection| !connection.has_ended())
+        });
         if self
             .draining
             .iter()
@@ -3261,6 +3310,14 @@ async fn run_peer_pool(mut commands: mpsc::Receiver<PoolCommand>, mut pool: Peer
     }
 }
 
+/// An authenticated connection that is not in the pool yet.
+struct Dialed {
+    link: PeerLink,
+    identity: TlsIdentity,
+    sender: RequestSender,
+    driver_task: JoinHandle<Result<(), PeerTransportError>>,
+}
+
 /// An on-demand authenticated peer client with one pooled connection and one
 /// in-flight dial per destination.
 #[derive(Clone)]
@@ -3272,6 +3329,8 @@ pub struct PeerClient {
     state: Arc<PeerPoolShared>,
     cancel: CancellationToken,
     local_identity: Option<Arc<crate::RotatingPeerIdentity>>,
+    /// What this client dials over, the preferred one first.
+    dialers: Arc<[choice::Dialer]>,
 }
 
 impl PeerClient {
@@ -3303,6 +3362,7 @@ impl PeerClient {
             cancel: CancellationToken::new(),
             limits,
             local_identity: None,
+            dialers: Arc::new([choice::Dialer::Quic]),
         })
     }
 
@@ -3330,6 +3390,7 @@ impl PeerClient {
                     self.limits.clone(),
                     self.cancel.clone(),
                     self.state.draining.clone(),
+                    choice::Choices::new(&self.dialers, &self.limits),
                 ),
             ));
             commands
@@ -3407,19 +3468,27 @@ impl PeerClient {
         let checkout = with_checkout_deadline(&self.cancel, deadline, checkout)
             .await?
             .map_err(|_| PeerTransportError::Cancelled)??;
-        let (previous, local_generation, turn) = match checkout {
+        let (previous, local_generation, begin_with, turn) = match checkout {
             Checkout::Reuse(handle) => return Ok(handle),
             Checkout::Dial {
                 previous,
                 local_generation,
+                begin_with,
                 turn,
-            } => (previous, local_generation, turn),
+            } => (previous, local_generation, begin_with, turn),
         };
         // An error below drops `turn`, which ends it as a failed dial.
         if let Some(previous) = previous {
-            previous.shutdown_until(deadline).await?;
+            // How the predecessor ended says nothing about this dial: one
+            // whose peer went silent, for example, reports a timeout.
+            if let Err(error) = previous.shutdown_until(deadline).await {
+                tracing::debug!(%error, "a replaced relay peer connection had failed");
+            }
         }
-        let dialed = self.dial(destination, local_generation, deadline).await?;
+        let order = choice::order(self.dialers.len(), begin_with);
+        let dialed = self
+            .dial(destination, local_generation, deadline, &order)
+            .await?;
         self.finish_dial(turn, dialed).await
     }
 
@@ -3448,18 +3517,24 @@ impl PeerClient {
                 let _ = dialed
                     .shutdown_until(Instant::now() + self.limits.drain_timeout)
                     .await;
-                Err(PeerTransportError::Cancelled)
+                Err(if self.cancel.is_cancelled() {
+                    PeerTransportError::Cancelled
+                } else {
+                    PeerTransportError::Quic("peer connection is closed".to_owned())
+                })
             }
         }
     }
 
-    /// Dial `destination` and build its pooled connection.  Only the holder
-    /// of the destination's [`DialTurn`] calls this.
+    /// Dial `destination` over the first of the carriers in `order` that
+    /// connects, and build its pooled connection.  Only the holder of the
+    /// destination's [`DialTurn`] calls this.
     async fn dial(
         &self,
         destination: PeerDestination,
         local_generation: u64,
         deadline: Instant,
+        order: &[usize],
     ) -> Result<Arc<ClientConnection>, PeerTransportError> {
         // Connection-pool exhaustion is a typed capacity condition and must
         // be reported as one, promptly.  Waiting on the semaphore under the
@@ -3491,6 +3566,155 @@ impl PeerClient {
                 }
             }
         };
+        let choice::Reached {
+            carrier,
+            dialed:
+                Dialed {
+                    link: connection,
+                    identity,
+                    sender,
+                    driver_task,
+                },
+            cancel: connection_cancel,
+            phase,
+            stream_permits: driver_stream_permits,
+        } = choice::first_to_connect(&self.dialers, order, |carrier| {
+            self.reach(&destination, deadline, carrier)
+        })
+        .await?;
+        let uses = Arc::new(AtomicU64::new(0));
+        let handles = Arc::new(AtomicUsize::new(0));
+        let pin_watcher = spawn_pin_watcher(
+            &identity,
+            &self.pin_provider,
+            &connection,
+            connection_cancel.clone(),
+            Some(ConnectionIdleEviction {
+                uses: uses.clone(),
+                handles: handles.clone(),
+                stream_permits: driver_stream_permits.clone(),
+                max_streams: self.limits.max_streams_per_connection,
+                idle_timeout: self.limits.idle_timeout,
+                phase: phase.clone(),
+            }),
+        );
+
+        let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
+        tokio::spawn(supervise_client_connection(
+            join_requests,
+            driver_task,
+            pin_watcher,
+        ));
+
+        let pooled = Arc::new(ClientConnection {
+            destination,
+            identity,
+            pin_provider: self.pin_provider.clone(),
+            connection,
+            sender,
+            joins,
+            stream_permits: driver_stream_permits,
+            uses,
+            handles,
+            connection_bytes: Arc::new(AtomicUsize::new(0)),
+            limits: self.limits.clone(),
+            cancel: connection_cancel,
+            phase,
+            local_generation,
+            carrier,
+            runs_over: self.dialers[carrier].carrier(),
+            _connection_permit: connection_permit,
+        });
+        Ok(pooled)
+    }
+
+    /// Connect to `destination` over one carrier.
+    async fn reach(
+        &self,
+        destination: &PeerDestination,
+        deadline: Instant,
+        carrier: usize,
+    ) -> Result<choice::Reached, PeerTransportError> {
+        let cancel = self.cancel.child_token();
+        let phase = watch::Sender::new(ClientConnectionPhase::Live);
+        let stream_permits = Arc::new(Semaphore::new(self.limits.max_streams_per_connection));
+        let dialed = match &self.dialers[carrier] {
+            choice::Dialer::Tcp(dialer) => {
+                self.dial_tcp(dialer, destination, deadline, &cancel)
+                    .await?
+            }
+            choice::Dialer::Quic => {
+                self.dial_quic(destination, deadline, &cancel, &phase, &stream_permits)
+                    .await?
+            }
+        };
+        Ok(choice::Reached {
+            carrier,
+            dialed,
+            cancel,
+            phase,
+            stream_permits,
+        })
+    }
+
+    /// Connect over TCP: the same checks as [`Self::dial_quic`], on another
+    /// carrier.
+    async fn dial_tcp(
+        &self,
+        dialer: &tcp::TcpDialer,
+        destination: &PeerDestination,
+        deadline: Instant,
+        connection_cancel: &CancellationToken,
+    ) -> Result<Dialed, PeerTransportError> {
+        let (io, identity) = with_checkout_deadline(
+            &self.cancel,
+            deadline,
+            dialer.dial(destination, &self.limits),
+        )
+        .await??;
+        self.pin_provider
+            .snapshot()
+            .verify(&identity)
+            .map_err(map_probe_error)?;
+        let (sender, link, driver) = with_checkout_deadline(
+            &self.cancel,
+            deadline,
+            tcp::start_client(io, &self.limits, self.dialers.len() > 1),
+        )
+        .await??;
+        let cancel = connection_cancel.clone();
+        let driver_task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Ok(()),
+                result = driver => {
+                    if let Err(error) = &result {
+                        tracing::debug!(%error, "relay peer connection over TCP ended");
+                    }
+                    result
+                }
+            }
+        });
+        Ok(Dialed {
+            link: PeerLink::Tcp(link),
+            identity,
+            sender: RequestSender::Http2 {
+                sender,
+                largest: self.limits.max_chunk_bytes,
+            },
+            driver_task,
+        })
+    }
+
+    /// Connect over QUIC and start HTTP/3.
+    async fn dial_quic(
+        &self,
+        destination: &PeerDestination,
+        deadline: Instant,
+        connection_cancel: &CancellationToken,
+        phase: &watch::Sender<ClientConnectionPhase>,
+        stream_permits: &Arc<Semaphore>,
+    ) -> Result<Dialed, PeerTransportError> {
         let connecting = self
             .endpoint
             .connect(destination.address, &destination.server_name)
@@ -3519,18 +3743,21 @@ impl PeerClient {
         let quic = h3_quinn::Connection::new(connection.clone());
         let mut builder = h3::client::builder();
         builder.max_field_section_size(self.limits.max_header_bytes as u64);
-        let (driver, sender) =
+        let (mut driver, sender) =
             with_checkout_deadline(&self.cancel, deadline, builder.build::<_, _, Bytes>(quic))
                 .await?
                 .map_err(|error| PeerTransportError::H3(error.to_string()))?;
-        let connection_cancel = self.cancel.child_token();
+        if self.dialers.len() > 1 {
+            // QUIC alone proves the key. Another carrier may work where this
+            // peer never gets to HTTP/3 ([`tcp::start_client`]).
+            with_checkout_deadline(&self.cancel, deadline, driver.wait_for_peer_settings())
+                .await?
+                .map_err(|error| PeerTransportError::H3(error.to_string()))?;
+        }
         let driver_cancel = connection_cancel.clone();
-        let phase = watch::Sender::new(ClientConnectionPhase::Live);
         let driver_phase = phase.clone();
         let mut driver_phase_updates = phase.subscribe();
-        let driver_stream_permits =
-            Arc::new(Semaphore::new(self.limits.max_streams_per_connection));
-        let driver_wait_permits = driver_stream_permits.clone();
+        let driver_wait_permits = stream_permits.clone();
         let driver_max_streams = self.limits.max_streams_per_connection;
         let driver_drain_timeout = self.limits.drain_timeout;
         let driver_connection = connection.clone();
@@ -3705,49 +3932,15 @@ impl PeerClient {
                 }
             }
         });
-        let uses = Arc::new(AtomicU64::new(0));
-        let handles = Arc::new(AtomicUsize::new(0));
-        let pin_watcher = spawn_pin_watcher(
-            &identity,
-            &self.pin_provider,
-            &connection,
-            connection_cancel.clone(),
-            Some(ConnectionIdleEviction {
-                uses: uses.clone(),
-                handles: handles.clone(),
-                stream_permits: driver_stream_permits.clone(),
-                max_streams: self.limits.max_streams_per_connection,
-                idle_timeout: self.limits.idle_timeout,
-                phase: phase.clone(),
-            }),
-        );
-
-        let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
-        tokio::spawn(supervise_client_connection(
-            join_requests,
-            driver_task,
-            pin_watcher,
-        ));
-
-        let pooled = Arc::new(ClientConnection {
-            destination,
+        Ok(Dialed {
+            link: PeerLink::Quic(connection),
             identity,
-            pin_provider: self.pin_provider.clone(),
-            connection,
-            sender,
-            dispatched_sender: OnceLock::new(),
-            joins,
-            stream_permits: driver_stream_permits,
-            uses,
-            handles,
-            connection_bytes: Arc::new(AtomicUsize::new(0)),
-            limits: self.limits.clone(),
-            cancel: connection_cancel,
-            phase,
-            local_generation,
-            _connection_permit: connection_permit,
-        });
-        Ok(pooled)
+            sender: RequestSender::Http3 {
+                built: sender,
+                dispatched: OnceLock::new(),
+            },
+            driver_task,
+        })
     }
 
     /// Return the current dynamic peer pin snapshot used for admission.
@@ -3760,8 +3953,8 @@ impl PeerClient {
         PeerPoolConnectionStats {
             available_stream_permits: connection.stream_permits.available_permits(),
             max_stream_permits: self.limits.max_streams_per_connection,
-            closed: connection.connection.close_reason().is_some()
-                || connection.cancel.is_cancelled(),
+            closed: connection.connection.is_closed() || connection.cancel.is_cancelled(),
+            carrier: connection.runs_over,
         }
     }
 
@@ -4041,6 +4234,7 @@ where
     diagnostics: Arc<PeerServerDiagnostics>,
     /// The free list of diagnostics cells, owned by the listener supervisor.
     diagnostics_slots: mpsc::Receiver<usize>,
+    tcp: Option<PeerTcpListener>,
 }
 
 /// A bounded snapshot of one authenticated incoming peer connection.
@@ -4446,7 +4640,7 @@ struct PeerServerConnectionDiagnostics {
     peer_node_id: String,
     observed_server_name: Option<String>,
     connection_id: usize,
-    connection: quinn::Connection,
+    connection: PeerLink,
     stream_permits: Arc<Semaphore>,
     max_stream_permits: usize,
     requests: RequestCounters,
@@ -4518,7 +4712,7 @@ impl PeerServerDiagnostics {
             .filter_map(|cell| cell.borrow().clone())
             .filter(|connection| !connection.superseded.load(Ordering::Acquire))
             .map(|connection| {
-                let stats = connection.connection.stats();
+                let stats = connection.connection.stats().unwrap_or_default();
                 let drain = connection.drain.borrow().report();
                 let requests = connection.requests.snapshot();
                 PeerServerConnectionStats {
@@ -4556,7 +4750,8 @@ impl PeerServerDiagnostics {
         &self,
         slot: &DiagnosticsSlot,
         peer_node_id: &str,
-        connection: &quinn::Connection,
+        observed_server_name: Option<String>,
+        connection: &PeerLink,
         stream_permits: Arc<Semaphore>,
         max_stream_permits: usize,
     ) -> Option<Arc<PeerServerConnectionDiagnostics>> {
@@ -4565,14 +4760,14 @@ impl PeerServerDiagnostics {
         // replacement is registered.
         for other in &self.slots {
             if let Some(entry) = other.borrow().as_ref()
-                && entry.connection.close_reason().is_some()
+                && entry.connection.is_closed()
             {
                 entry.superseded.store(true, Ordering::Release);
             }
         }
         let observation = Arc::new(PeerServerConnectionDiagnostics {
             peer_node_id: peer_node_id.to_owned(),
-            observed_server_name: observed_server_name(connection),
+            observed_server_name,
             // Monotonic and non-zero: zero is the callers' "no connection"
             // sentinel, and a slab-indexed QUIC stable id could be reused by a
             // later connection while an earlier entry is still being drained.
@@ -4641,7 +4836,16 @@ where
             handler: Arc::new(handler),
             diagnostics,
             diagnostics_slots,
+            tcp: None,
         })
+    }
+
+    /// Also accept peers over TCP, under the same limits, pins, policy,
+    /// handler and shutdown as the QUIC endpoint.
+    #[must_use]
+    pub fn with_tcp(mut self, listener: PeerTcpListener) -> Self {
+        self.tcp = Some(listener);
+        self
     }
 
     /// Return the bounded in-process target-side diagnostics view.
@@ -4686,6 +4890,7 @@ where
             self.handler,
             self.diagnostics,
             self.diagnostics_slots,
+            self.tcp,
             emergency,
             PeerShutdownMode::PlannedDrain,
             Some(planned),
@@ -4706,6 +4911,7 @@ where
             self.handler,
             self.diagnostics,
             self.diagnostics_slots,
+            self.tcp,
             cancel,
             mode,
             None,
@@ -4732,6 +4938,55 @@ where
         .await
 }
 
+/// A peer connection that has not completed its handshake.
+enum Incoming {
+    Quic(Box<quinn::Incoming>),
+    Tcp(tcp::Incoming),
+}
+
+/// A peer connection whose certificate chain has been verified.
+enum Established {
+    Quic(quinn::Connection),
+    Tcp(Box<tcp::Established>),
+}
+
+impl Incoming {
+    async fn establish(
+        self,
+        limits: &PeerTransportLimits,
+    ) -> Result<Established, PeerTransportError> {
+        match self {
+            Self::Quic(incoming) => (*incoming)
+                .await
+                .map(Established::Quic)
+                .map_err(|error| PeerTransportError::Quic(error.to_string())),
+            Self::Tcp(incoming) => incoming
+                .establish(limits)
+                .await
+                .map(|connection| Established::Tcp(Box::new(connection))),
+        }
+    }
+}
+
+/// The next TCP peer connection; never, for a server without a TCP listener.
+async fn accept_tcp(listener: Option<&PeerTcpListener>) -> tcp::Incoming {
+    let Some(listener) = listener else {
+        return std::future::pending().await;
+    };
+    loop {
+        match listener.accept().await {
+            Ok(incoming) => return incoming,
+            // Out of descriptors, or a connection that ended while it
+            // waited: neither ends the listener.
+            Err(error) => {
+                tracing::debug!(%error, "could not accept a relay peer connection");
+                let class = crate::transient_accept_error(&error).unwrap_or("other");
+                tokio::time::sleep(crate::accept_error_backoff(class)).await;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_peer_inner<P, H>(
     endpoint: quinn::Endpoint,
@@ -4741,6 +4996,7 @@ async fn serve_peer_inner<P, H>(
     handler: Arc<H>,
     diagnostics: Arc<PeerServerDiagnostics>,
     mut diagnostics_slots: mpsc::Receiver<usize>,
+    tcp: Option<PeerTcpListener>,
     cancel: CancellationToken,
     mode: PeerShutdownMode,
     planned_cancel: Option<CancellationToken>,
@@ -4781,7 +5037,12 @@ where
                 requested_mode = PeerShutdownMode::PlannedDrain;
                 break;
             }
-            incoming = endpoint.accept() => {
+            incoming = async {
+                tokio::select! {
+                    incoming = endpoint.accept() => incoming.map(|incoming| Incoming::Quic(Box::new(incoming))),
+                    incoming = accept_tcp(tcp.as_ref()) => Some(Incoming::Tcp(incoming)),
+                }
+            } => {
                 let Some(incoming) = incoming else { break };
                 let permit = match permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
@@ -4821,6 +5082,7 @@ where
                     }
                 };
                 let planned = planned.clone();
+                let handshake_deadline = Instant::now() + limits.handshake_timeout;
                 tasks.spawn(async move {
                     let _permit = permit;
                     let diagnostics_slot = diagnostics_slot;
@@ -4834,30 +5096,47 @@ where
                         _ = handshake_planned.draining(), if mode == PeerShutdownMode::PlannedDrain => {
                             return Ok(())
                         }
-                        result = timeout(limits.handshake_timeout, incoming) => {
-                            result
-                                .map_err(|_| PeerTransportError::Timeout)?
-                                .map_err(|error| PeerTransportError::Quic(error.to_string()))?
+                        result = timeout_at(handshake_deadline, incoming.establish(&limits)) => {
+                            result.map_err(|_| PeerTransportError::Timeout)??
                         }
                     };
-                    serve_incoming_connection(
-                        connection,
-                        &pin_provider,
-                        &limits,
-                        policy,
-                        handler,
-                        diagnostics_slot,
-                        connection_cancel,
-                        mode,
-                        planned,
-                    )
-                    .await
+                    match connection {
+                        Established::Quic(connection) => {
+                            serve_incoming_connection(
+                                connection,
+                                &pin_provider,
+                                &limits,
+                                policy,
+                                handler,
+                                diagnostics_slot,
+                                connection_cancel,
+                                mode,
+                                planned,
+                            )
+                            .await
+                        }
+                        Established::Tcp(connection) => {
+                            tcp::serve_connection(
+                                *connection,
+                                &pin_provider,
+                                &limits,
+                                policy,
+                                handler,
+                                diagnostics_slot,
+                                connection_cancel,
+                                mode,
+                                planned,
+                                handshake_deadline,
+                            )
+                            .await
+                        }
+                    }
                 });
             }
             Some(result) = tasks.join_next() => {
                 match result {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer connection closed"),
+                    Ok(Err(error)) => tracing::debug!(?error, "peer connection closed"),
                     Err(error) => {
                         supervisor_error = Some(PeerTransportError::Task(error));
                         break;
@@ -4867,6 +5146,9 @@ where
         }
     }
 
+    // A peer that dials now is refused at once, as over QUIC, instead of
+    // waiting for an answer until this side has drained.
+    drop(tcp);
     let deadline = Instant::now() + limits.drain_timeout;
     match requested_mode {
         PeerShutdownMode::Emergency => {
@@ -4943,16 +5225,18 @@ where
     // No idle eviction on the accepting side: the dialling side owns the
     // pooled connection and closes it when unused, and a dialler that
     // vanished is detected by the QUIC liveness timeout.
-    let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &connection, cancel.clone(), None);
-    let stream_permits = Arc::new(Semaphore::new(limits.max_streams_per_connection));
+    let link = PeerLink::Quic(connection.clone());
+    let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &link, cancel.clone(), None);
+    let places = Places::new(limits);
     // The cell lease is held to the end of this connection: dropping it
     // removes the entry registered here.
     let connection_diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
         slot.diagnostics.register(
             slot,
             identity.role_id(),
-            &connection,
-            stream_permits.clone(),
+            observed_server_name(&connection),
+            &link,
+            places.free.clone(),
             limits.max_streams_per_connection,
         )
     });
@@ -4989,15 +5273,12 @@ where
                 if let Some(connection_diagnostics) = &connection_diagnostics {
                     connection_diagnostics.requests.record_accepted();
                 }
-                let permit = match stream_permits.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        if let Some(connection_diagnostics) = &connection_diagnostics {
-                            connection_diagnostics.requests.record_refused();
-                        }
-                        resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
-                        continue;
+                let Some(place) = places.find() else {
+                    if let Some(connection_diagnostics) = &connection_diagnostics {
+                        connection_diagnostics.requests.record_refused();
                     }
+                    resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
+                    continue;
                 };
                 let identity = identity.clone();
                 let policy = policy.clone();
@@ -5009,6 +5290,22 @@ where
                 let connection_diagnostics = connection_diagnostics.clone();
                 let planned = planned.clone();
                 stream_tasks.spawn(async move {
+                    let mut resolver = resolver;
+                    let waited = matches!(place, Place::Wait(..));
+                    let mut permit = place.take(&stream_cancel, std::future::pending()).await;
+                    // A caller that has sent its whole request can only give up
+                    // the answer. A reset request is found when it is resolved
+                    // below.
+                    if waited && permit.is_some() && resolver.transport_stream().is_stopped() {
+                        permit = None;
+                    }
+                    let Some(permit) = permit else {
+                        if let Some(connection_diagnostics) = &connection_diagnostics {
+                            connection_diagnostics.requests.record_refused();
+                        }
+                        resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
+                        return Ok(());
+                    };
                     handle_incoming_stream(
                         resolver,
                         identity,
@@ -5250,6 +5547,65 @@ where
     Ok(())
 }
 
+/// How long a request waits for the place of one that has just ended. The peer
+/// can know of that end, and send the next request, before this side has let go
+/// of the place.
+const PLACE_GRACE: Duration = Duration::from_millis(50);
+
+/// The places for requests on one connection the relay serves.
+#[derive(Clone)]
+struct Places {
+    free: Arc<Semaphore>,
+    /// How many requests may wait for one, so that a peer that sends and
+    /// resets them quickly cannot pile up work.
+    waiting: Arc<Semaphore>,
+}
+
+/// What a request finds when it arrives.
+enum Place {
+    Taken(OwnedSemaphorePermit),
+    Wait(Places, OwnedSemaphorePermit),
+}
+
+impl Places {
+    fn new(limits: &PeerTransportLimits) -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(limits.max_streams_per_connection)),
+            waiting: Arc::new(Semaphore::new(limits.max_streams_per_connection)),
+        }
+    }
+
+    /// `None` refuses the request at once.
+    fn find(&self) -> Option<Place> {
+        if let Ok(place) = self.free.clone().try_acquire_owned() {
+            return Some(Place::Taken(place));
+        }
+        let waiting = self.waiting.clone().try_acquire_owned().ok()?;
+        Some(Place::Wait(self.clone(), waiting))
+    }
+}
+
+impl Place {
+    /// Wait a moment for the place, unless the connection ends or the request
+    /// is `gone`.
+    async fn take(
+        self,
+        cancel: &CancellationToken,
+        gone: impl Future<Output = ()>,
+    ) -> Option<OwnedSemaphorePermit> {
+        let (places, _waiting) = match self {
+            Self::Taken(place) => return Some(place),
+            Self::Wait(places, waiting) => (places, waiting),
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            () = gone => None,
+            place = timeout(PLACE_GRACE, places.free.acquire_owned()) => place.ok()?.ok(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_incoming_stream<P, H>(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
@@ -5278,7 +5634,7 @@ where
                 "peer SPKI pin was revoked".to_owned(),
             ));
         }
-        let (request, stream) = tokio::select! {
+        let (request, mut stream) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
             _ = planned.draining() => return Ok(()),
@@ -5298,14 +5654,12 @@ where
             // dispatched.  Reset with H3_REQUEST_REJECTED ("not processed")
             // so the caller classifies it as a pre-dispatch GoAway rather than
             // an ambiguous cancellation.
-            let mut stream = stream;
             stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
             stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
             return Ok(());
         }
         diagnostics.mark_active();
         if !policy.authorize(&identity, &request) {
-            let mut stream = stream;
             stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
             stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
             return Err(PeerTransportError::PolicyRejected);
@@ -5313,14 +5667,15 @@ where
         if !planned.begin_admission() {
             // The planned-drain admission boundary closed while this stream was
             // resolving; it was never dispatched, so signal not-processed.
-            let mut stream = stream;
             stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
             stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
             return Ok(());
         }
         let budget = body_budget(&limits, connection_bytes);
+        let (send, recv) = stream.split();
         let stream = PeerServerStream::new(
-            stream,
+            ServerTx::H3(send),
+            ServerRx::H3(recv),
             budget,
             Arc::new(StreamLease { _permit: permit }),
             limits.idle_timeout,
@@ -5337,19 +5692,20 @@ where
         }
     }
     .await;
-    diagnostics.finish(
-        if cancel.is_cancelled()
-            || planned.is_draining()
-            || matches!(&result, Err(PeerTransportError::Cancelled))
-        {
-            RequestOutcome::Cancelled
-        } else if result.is_ok() {
-            RequestOutcome::Completed
-        } else {
-            RequestOutcome::Error
-        },
-    );
+    diagnostics.finish(request_outcome(
+        cancel.is_cancelled() || planned.is_draining(),
+        &result,
+    ));
     result
+}
+
+fn request_outcome(cancelled: bool, result: &Result<(), PeerTransportError>) -> RequestOutcome {
+    match result {
+        _ if cancelled => RequestOutcome::Cancelled,
+        Err(PeerTransportError::Cancelled) => RequestOutcome::Cancelled,
+        Ok(()) => RequestOutcome::Completed,
+        Err(_) => RequestOutcome::Error,
+    }
 }
 
 #[cfg(test)]
@@ -5550,6 +5906,7 @@ mod tests {
             },
             CancellationToken::new(),
             watch::Sender::new(Vec::new()),
+            choice::Choices::new(&[choice::Dialer::Quic], &PeerTransportLimits::default()),
         )
     }
 
@@ -5576,7 +5933,7 @@ mod tests {
                 assert!(previous.is_none());
                 Some(turn)
             }
-            Ok(Ok(Checkout::Reuse(_))) => panic!("nothing is pooled in this fixture"),
+            Ok(Ok(Checkout::Reuse { .. })) => panic!("nothing is pooled in this fixture"),
             Ok(Err(error)) => panic!("checkout refused: {error:?}"),
             Err(_) => None,
         }

@@ -11,9 +11,14 @@
 //! application effect automatically.
 
 use core::fmt;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    hash::{BuildHasher, RandomState},
+    sync::LazyLock,
+};
 
-use sha2::{Digest, Sha256};
+use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use crate::frame::{Frame, FrameError, FrameKind};
 
@@ -446,13 +451,6 @@ impl DirectionState {
     #[must_use]
     pub fn replay_floor(&self) -> Option<u64> {
         self.replay.keys().next().copied()
-    }
-
-    #[must_use]
-    pub fn replay_range(&self) -> Option<SequenceRange> {
-        let from = self.replay.keys().next().copied()?;
-        let through = self.replay.keys().next_back().copied()?;
-        Some(SequenceRange { from, through })
     }
 
     #[must_use]
@@ -1302,11 +1300,6 @@ impl StreamState {
         &self.directions[direction.index()]
     }
 
-    #[must_use]
-    pub fn direction_mut(&mut self, direction: Direction) -> &mut DirectionState {
-        &mut self.directions[direction.index()]
-    }
-
     /// Validate and account for a locally emitted frame.
     pub fn send_frame(&mut self, direction: Direction, frame: &Frame) -> Result<(), SequenceError> {
         self.send_frame_inner(direction, Cow::Borrowed(frame))
@@ -1499,35 +1492,6 @@ impl StreamState {
             .retained_replay_for_carrier(from, through, epoch, generation)
     }
 
-    /// Replay every frame after a reconciled peer receive cursor through the
-    /// local emitted cursor. A cursor ahead of the local sender is a recovery
-    /// conflict; missing retained bytes are reported explicitly.
-    pub fn replay_missing(
-        &self,
-        direction: Direction,
-        peer_receive_cursor: u64,
-        epoch: u64,
-        generation: u64,
-    ) -> Result<Vec<Frame>, SequenceError> {
-        let state = self.direction(direction);
-        if peer_receive_cursor > state.last_emitted {
-            return Err(SequenceError::RecoveryPeerAhead {
-                direction,
-                peer_cursor: peer_receive_cursor,
-                local_last_emitted: state.last_emitted,
-            });
-        }
-        if peer_receive_cursor == state.last_emitted {
-            return Ok(Vec::new());
-        }
-        let from = peer_receive_cursor
-            .checked_add(1)
-            .ok_or(SequenceError::CounterExhausted {
-                counter: "recovery_cursor",
-            })?;
-        state.retained_replay_for_carrier(from, state.last_emitted, epoch, generation)
-    }
-
     /// Produce a recovery snapshot with all per-direction cursors, terminal
     /// state, and absolute credit counters.
     #[must_use]
@@ -1575,19 +1539,6 @@ impl StreamState {
                 frame.generation = generation;
             }
         }
-        Ok(plan)
-    }
-
-    /// Reconcile and advance local peer ACK cursors from an authenticated
-    /// peer snapshot. This is the mutating form used once the control-plane
-    /// handshake has accepted the snapshot. Returned replay frames are still
-    /// available to the caller and are not charged a second time.
-    pub fn reconcile_and_apply(
-        &mut self,
-        peer: &StreamSnapshot,
-    ) -> Result<RecoveryPlan, SequenceError> {
-        let plan = self.reconcile(peer)?;
-        self.apply_reconciled_peer_acks(peer)?;
         Ok(plan)
     }
 
@@ -2193,6 +2144,10 @@ impl fmt::Display for SequenceError {
 
 impl std::error::Error for SequenceError {}
 
+/// Fingerprints never leave this process, so each process picks its own seed.
+/// A peer then can't prepare two payloads that this process takes for one.
+static FINGERPRINT_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0_u8));
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FrameFingerprint {
     kind: FrameKind,
@@ -2200,14 +2155,15 @@ struct FrameFingerprint {
     ack: u64,
     window: u64,
     payload_len: usize,
-    payload_hash: [u8; 32],
+    payload_hash: u128,
 }
 
 impl FrameFingerprint {
     fn of(frame: &Frame) -> Self {
-        // SHA-256 is used only to avoid retaining application bytes in
-        // bounded duplicate metadata; it is not an authentication primitive.
-        let payload_hash: [u8; 32] = Sha256::digest(&frame.payload).into();
+        // The hash only spares keeping application bytes to tell a repeated
+        // frame from a changed one.  It authenticates nothing: whichever
+        // way the comparison goes, a repeat is never delivered.
+        let payload_hash = xxh3_128_with_seed(&frame.payload, *FINGERPRINT_SEED);
         Self {
             kind: frame.kind,
             flags: frame.flags,

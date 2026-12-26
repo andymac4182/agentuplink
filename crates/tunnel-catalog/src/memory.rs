@@ -124,37 +124,6 @@ impl MemoryCatalog {
         .await
     }
 
-    /// Panics if the catalog's actor is gone (the catalog outlived the
-    /// runtime it was first used on): an empty fixture would read as an
-    /// empty catalog.
-    pub async fn snapshot_fixture(&self) -> CatalogFixture {
-        self.with_state(|state| Ok(Self::fixture_of(state)))
-            .await
-            .expect("in-memory catalog actor is running")
-    }
-
-    fn fixture_of(state: &State) -> CatalogFixture {
-        CatalogFixture {
-            tenants: state.tenants.values().cloned().collect(),
-            users: state.users.values().cloned().collect(),
-            identities: state.identities.values().cloned().collect(),
-            memberships: state.memberships.values().cloned().collect(),
-            devices: state.devices.values().cloned().collect(),
-            credentials: state.credentials.values().cloned().collect(),
-            services: state
-                .services
-                .values()
-                .cloned()
-                .map(ServiceRecord::into_spec)
-                .collect(),
-            grants: state
-                .grants
-                .values()
-                .map(|grant| grant.spec.clone())
-                .collect(),
-        }
-    }
-
     fn validate_and_apply(state: &mut State, fixture: &CatalogFixture) -> Result<(), CatalogError> {
         for tenant in &fixture.tenants {
             state.tenants.insert(tenant.tenant_id, tenant.clone());
@@ -1262,21 +1231,6 @@ impl Catalog for MemoryCatalog {
 impl ServiceSpec {
     fn into_record(self) -> ServiceRecord {
         ServiceRecord {
-            tenant_id: self.tenant_id,
-            device_id: self.device_id,
-            service_id: self.service_id,
-            service_type: self.service_type,
-            display_name: self.display_name,
-            capabilities: self.capabilities,
-            version: self.version,
-            active: self.active,
-        }
-    }
-}
-
-impl ServiceRecord {
-    fn into_spec(self) -> ServiceSpec {
-        ServiceSpec {
             tenant_id: self.tenant_id,
             device_id: self.device_id,
             service_id: self.service_id,
