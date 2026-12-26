@@ -24,6 +24,8 @@ pub(crate) enum HttpRoute {
 pub(crate) enum HttpOpening {
     Ordinary,
     Proxy,
+    /// Opens a WebSocket: open for hours, and mostly quiet.
+    WebSocket,
     BodylessRead,
     FixedPost(u64),
     /// A connection, which takes a grant of its own.
@@ -37,6 +39,7 @@ impl HttpOpening {
         match self {
             Self::BodylessRead => Some("read".to_owned()),
             Self::FixedPost(len) => Some(format!("post={len}")),
+            Self::WebSocket => Some("websocket".to_owned()),
             Self::Ordinary | Self::Proxy | Self::Connect => None,
         }
     }
@@ -44,8 +47,10 @@ impl HttpOpening {
     /// The opposite of [`Self::peer_value`]. Anything else is an ordinary
     /// opening, which is always correct and only slower.
     pub(crate) fn from_peer_value(value: &str) -> Self {
-        if value == "read" {
-            return Self::BodylessRead;
+        match value {
+            "read" => return Self::BodylessRead,
+            "websocket" => return Self::WebSocket,
+            _ => {}
         }
         let Some(len) = value.strip_prefix("post=") else {
             return Self::Ordinary;

@@ -129,6 +129,11 @@ own files](http-forwarding.md#long-distance-http-profiles) ask for more. Connect
 ask for the wide windows by themselves. One from before they did (T3C-58)
 keeps 128 KiB at any relay, so update both ends.
 
+All requests to one device share 32 MiB of such windows, and each keeps its
+part until it ends. A WebSocket can stay open for days, so it starts with 256 KiB
+and not 1 MiB. One that carries 2 MiB within four seconds gets 1 MiB for what
+the device sends, as long as new requests still find a whole window.
+
 Behind a TLS terminator, leave out both `tls_` settings, listen on an address
 only the terminator can reach, and set `client_ip_header` to the header it puts
 the client's address in. The terminator must pass WebSockets through and keep

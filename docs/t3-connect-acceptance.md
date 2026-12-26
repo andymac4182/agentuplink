@@ -220,9 +220,16 @@ never asked for them. Since T3C-58 it does:
   got that fast.
 - **The conversation is still over the five seconds of line 13.** T3 Code asks
   for its six pages one after the other, and each waits for a few round trips.
-- **An upload still pauses for one round trip about once a second**, while the
-  exit node [renews its permission](protocol.md#authorization-deadlines-during-transfer)
-  and takes no more bytes. That is about a fifth of the time that is left.
+- **An upload moves one window of 1 MiB for each round trip**, about 4 MB/s
+  here, after two seconds in which the connection picks up speed. The exit node
+  also stops reading while it
+  [renews its permission](protocol.md#authorization-deadlines-during-transfer),
+  but a trial that read on was no faster: 15.8 and 14.5 s for 50 MiB.
+- **Apps that were only open took room** until T3C-70. Each kept 1 MiB, so
+  with three of them every new request started with half a window. With
+  seven more apps open, 20 MiB took 13.0 s, and now 7.6 s, as with none. A
+  preview, which T3 Code sends over a WebSocket, pays for it with about 1.4 s
+  at its start: 9.4 to 10.1 s for 20 MiB, before 8.1 to 8.7 s.
 
 ## Only the deployed relay or a real device can show
 

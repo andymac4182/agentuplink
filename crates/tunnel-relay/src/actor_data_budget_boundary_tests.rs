@@ -401,9 +401,19 @@ impl HttpFixture {
     }
 
     async fn admit_http(&mut self, index: usize) -> HttpStreamRegistration {
+        self.admit_request(index, super::HttpOpening::Ordinary)
+            .await
+    }
+
+    async fn admit_request(
+        &mut self,
+        index: usize,
+        opening: super::HttpOpening,
+    ) -> HttpStreamRegistration {
         let now = Utc::now();
         let service_id = self.grant(now).service_id;
-        let admission = self.start_http(index).await.expect("HTTP stream admitted");
+        let admission = self.start_http_request(index, opening).await;
+        let admission = admission.expect("HTTP stream admitted");
         let super::HttpAdmission::Admitted(registration) = admission else {
             panic!("fixture stream should have an immediate admission");
         };
@@ -1949,7 +1959,7 @@ async fn a_large_reply_grows_once_inside_the_pool_only_when_negotiated() {
             for stream in session.streams.values() {
                 windows.reserve(stream.http.as_ref().unwrap());
             }
-            windows.for_open()
+            windows.for_open(false)
         };
         assert_eq!(next, 1024 * 1024);
     }
@@ -2658,4 +2668,70 @@ async fn frames_behind_a_revoked_session_or_a_retired_carrier_do_nothing() {
         Err(oneshot::error::TryRecvError::Empty)
     ));
     assert_eq!(f.session_budget().0, 0);
+}
+
+/// T3 Code's apps keep a WebSocket for as long as they are open.
+#[tokio::test]
+async fn open_websockets_leave_whole_windows_and_get_one_for_a_large_transfer() {
+    use super::HttpOpening;
+    use tunnel_protocol::HttpWindow;
+    let mut fixture = HttpFixture::with_extended_window(HttpWindow::MiB1).await;
+    let features = [
+        tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE,
+        HttpWindow::MiB1.feature().unwrap(),
+        tunnel_protocol::HTTP_WINDOW_LARGE_POOL_FEATURE,
+        tunnel_protocol::http_open::PROFILE_256_FEATURE,
+    ]
+    .map(str::to_owned);
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    session.http_windows = super::http_stream::HttpWindows::negotiate_configured_with_pool(
+        &session.queue_budget,
+        &features,
+        HttpWindow::MiB1,
+        true,
+        true,
+    );
+    session.http_response_growth = true;
+    let credit = |fixture: &HttpFixture, id: u64| {
+        let direction = Direction::ConnectorToRelay;
+        let state = fixture.stream(id).sequence.direction(direction);
+        state.receive_credit()
+    };
+    for index in 0..8 {
+        let registration = fixture.admit_request(index, HttpOpening::WebSocket).await;
+        let id = registration.base.stream_id;
+        fixture.registrations.push(registration);
+        assert_eq!(credit(&fixture, id), 256 * 1024);
+    }
+    let transfer = fixture.admit_request(8, HttpOpening::Proxy).await;
+    let transfer_id = transfer.base.stream_id;
+    fixture.registrations.push(transfer);
+    assert_eq!(credit(&fixture, transfer_id), 1024 * 1024);
+    fixture.drain_data();
+
+    // The first WebSocket carries a file. Its window grows once.
+    let id = fixture.registrations[0].base.stream_id;
+    fixture.send_request(id).await;
+    let payload = vec![7; 60 * 1024];
+    let mut grown = 0;
+    for sequence in 1..=80 {
+        fixture.send_response_chunk(id, sequence, &payload).await;
+        assert_eq!(fixture.take_chunk(id).await.len(), payload.len());
+        for frame in fixture.drain_data() {
+            fixture.connectors[id as usize - 1]
+                .receive_frame(Direction::RelayToConnector, &frame)
+                .expect("valid relay reply");
+        }
+        let window = credit(&fixture, id) - sequence * payload.len() as u64;
+        assert!(window == 256 * 1024 || window > 512 * 1024, "{window}");
+        grown += u64::from(window > 256 * 1024);
+        assert!(window <= HttpWindow::FRAMED_MIB1_BYTES as u64);
+    }
+    // 2 MiB are 35 of these pieces.
+    assert_eq!(grown, 80 - 34);
+    let sibling = fixture.registrations[1].base.stream_id;
+    assert_eq!(credit(&fixture, sibling), 256 * 1024);
+    let transfer = fixture.admit_request(9, HttpOpening::Proxy).await;
+    assert_eq!(credit(&fixture, transfer.base.stream_id), 1024 * 1024);
+    fixture.registrations.push(transfer);
 }

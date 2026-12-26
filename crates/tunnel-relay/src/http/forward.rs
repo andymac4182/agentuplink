@@ -2946,6 +2946,7 @@ struct PreparedForward {
     config: BridgeConfig,
     /// What the exit gets of `parts`, which stay as they are from here on.
     ingress: IngressRequest,
+    websocket: bool,
     exchange_deadline: tokio::time::Instant,
 }
 
@@ -2959,6 +2960,7 @@ impl PreparedForward {
         match (is_http_proxy, &self.parts.method, self.declared()) {
             (false, _, _) => HttpOpening::Ordinary,
             (true, &http::Method::CONNECT, _) => HttpOpening::Connect,
+            _ if self.websocket => HttpOpening::WebSocket,
             _ if self.parts.extensions.get::<WithoutOffer>().is_some() => HttpOpening::Proxy,
             (true, &http::Method::GET | &http::Method::HEAD, None | Some(0))
                 if http_body::Body::is_end_stream(body) =>
@@ -3134,6 +3136,7 @@ fn prepare_forward(
         export,
         config,
         ingress,
+        websocket: websocket == WebsocketAsk::Opens,
         exchange_deadline,
     };
     Ok((prepared, grant))
@@ -3813,6 +3816,7 @@ async fn forward_known_call(
         export,
         config,
         ingress,
+        websocket: _,
         exchange_deadline: _,
     } = prepared;
     let write_mode = ActorWriteMode::for_request(is_http_proxy, ingress.head.body_length);
@@ -4010,6 +4014,7 @@ async fn forward_remote(
         export,
         config,
         ingress,
+        websocket: _,
         exchange_deadline,
     } = prepared;
     // Whatever goes to an owner before its answer can be taken back until then.

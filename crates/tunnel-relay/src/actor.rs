@@ -5008,6 +5008,7 @@ impl StreamAdmissionReply {
             self,
             Self::Http {
                 opening: HttpOpening::Proxy
+                    | HttpOpening::WebSocket
                     | HttpOpening::BodylessRead
                     | HttpOpening::FixedPost(_)
                     | HttpOpening::Connect,
@@ -10972,7 +10973,14 @@ impl RelayActor {
         });
         let mut wide_credit = None;
         if operation == HTTP_FORWARD_STREAM_OPERATION {
-            let (mut request, mut reply) = windows.for_open();
+            let websocket = matches!(
+                &response,
+                StreamAdmissionReply::Http {
+                    opening: HttpOpening::WebSocket,
+                    ..
+                }
+            );
+            let (mut request, mut reply) = windows.for_open(websocket);
             if windows.is_extended() {
                 let promised = http_stream::WideCredit::above_standard(request)
                     + http_stream::WideCredit::above_standard(reply);
@@ -11131,6 +11139,14 @@ impl RelayActor {
                 operation,
             );
             state.reserved_open = reserved.as_ref().map(|(_, _, shape)| *shape);
+            state.bulk = matches!(
+                &response,
+                StreamAdmissionReply::Http {
+                    opening: HttpOpening::WebSocket,
+                    ..
+                }
+            )
+            .then(http_stream::BulkMark::new);
             state.undecided = reserved.as_ref().map(|_| UndecidedOpen::new(&open_refusal));
             state.wide_credit = wide_credit;
             (Some(state), Some(watchers))

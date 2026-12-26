@@ -4318,10 +4318,12 @@ mod tests {
 
     #[test]
     fn a_forwarded_opening_counts_only_once_and_only_in_its_one_spelling() {
-        use HttpOpening::{BodylessRead, FixedPost, Ordinary, Proxy};
+        use HttpOpening::{BodylessRead, FixedPost, Ordinary, Proxy, WebSocket};
         for (values, expected) in [
             (&[][..], Ordinary),
             (&["read"], BodylessRead),
+            (&["websocket"], WebSocket),
+            (&["websocket", "read"], Ordinary),
             (&["post=1"], FixedPost(1)),
             (&["post=65536"], FixedPost(65_536)),
             (&["read", "read"], Ordinary),
@@ -4344,6 +4346,7 @@ mod tests {
             (Ordinary, Ordinary),
             (Proxy, Ordinary),
             (BodylessRead, BodylessRead),
+            (WebSocket, WebSocket),
             (FixedPost(7), FixedPost(7)),
         ] {
             let mut headers = axum::http::HeaderMap::new();

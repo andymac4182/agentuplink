@@ -435,7 +435,9 @@ from the client.
 
 The ingress also says what a forwarded proxy request will be, with the private
 header `x-agent-tunnel-http-opening`: `read` for a GET or HEAD whose body has
-already ended, or `post=` and the declared length in bytes. The owner can then
+already ended, or `post=` and the declared length in bytes. With `websocket` the
+owner only starts it with the [smaller window](public-services.md) that a
+WebSocket gets. For the other two the owner can then
 open the request on the exit's [offer](protocol.md#reserved-http-openings), as
 it does for its own callers, and the permission check needs no second trip to
 the exit. The header grants nothing. The owner still checks the caller, the
