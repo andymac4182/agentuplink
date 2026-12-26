@@ -22,7 +22,7 @@ use std::{
 
 use bytes::Bytes;
 use http::{Request, Response};
-use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded};
+use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded, ReceivedChunk};
 use mesh_transport::requests::{RequestCounters, RequestGuard, RequestOutcome};
 use thiserror::Error;
 use tokio::{
@@ -42,17 +42,15 @@ mod choice;
 mod tcp;
 mod wire;
 
+pub use mesh_transport::flow::{
+    DEFAULT_PEER_CONNECTION_BODY_BYTES, DEFAULT_PEER_STREAM_BODY_BYTES,
+    DEFAULT_PEER_STREAMS_PER_CONNECTION,
+};
 pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
 use wire::{ClientRx, ClientTx, H2Response, H3Tx, ServerRx, ServerTx};
 
 /// The default maximum size of one body chunk exposed by this transport.
 pub const DEFAULT_PEER_BODY_CHUNK_BYTES: usize = 64 * 1024;
-
-/// The default maximum body bytes counted for one request direction.
-pub const DEFAULT_PEER_STREAM_BODY_BYTES: usize = 256 * 1024;
-
-/// The default maximum body bytes counted across one HTTP/3 connection.
-pub const DEFAULT_PEER_CONNECTION_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// The default receive window of one stream over TCP: how much a peer may send
 /// on it before this side has read any. A forwarded request has at most
@@ -65,10 +63,6 @@ pub const DEFAULT_PREFERRED_CARRIER_RETRY: Duration = Duration::from_secs(30);
 
 /// The default number of simultaneously admitted peer connections.
 pub const DEFAULT_PEER_CONNECTIONS: usize = 16;
-
-/// The default number of simultaneously admitted request streams per peer
-/// connection.
-pub const DEFAULT_PEER_STREAMS_PER_CONNECTION: usize = 128;
 
 /// The default number of distinct destinations retained by a client pool.
 pub const DEFAULT_PEER_DESTINATIONS: usize = 32;
@@ -435,9 +429,12 @@ impl PeerTransportLimits {
         )
     }
 
-    fn connection_window(&self) -> Result<quinn::VarInt, PeerTransportError> {
-        mesh_transport::flow::connection_window(self.max_connection_body_bytes)
-            .map_err(|_| PeerTransportError::InvalidLimits)
+    fn windows(&self) -> mesh_transport::flow::PeerWindows {
+        mesh_transport::flow::PeerWindows {
+            stream_bytes: self.max_stream_body_bytes,
+            connection_bytes: self.max_connection_body_bytes,
+            streams: self.max_streams_per_connection,
+        }
     }
 
     fn quic_transport_config(&self) -> Result<Arc<quinn::TransportConfig>, PeerTransportError> {
@@ -445,30 +442,18 @@ impl PeerTransportLimits {
         let idle_timeout = quinn::IdleTimeout::try_from(self.effective_liveness_timeout())
             .map_err(|_| PeerTransportError::InvalidLimits)?;
         let keep_alive = self.effective_keep_alive_interval();
-        let streams = quinn::VarInt::from_u64(self.max_streams_per_connection as u64)
-            .map_err(|_| PeerTransportError::InvalidLimits)?;
-        // `configure_quic_connection` already uses 16 for H3 control/QPACK
-        // unidirectional streams.  Advertise that same bounded value during
-        // the handshake instead of briefly exposing Quinn's default of 100.
-        let uni_streams = quinn::VarInt::from_u32(16);
-        // Set MAX_DATA before the handshake. Reducing the receive window
-        // on a live connection cannot retract credit already advertised.
-        let window = self.connection_window()?;
         let mut transport = quinn::TransportConfig::default();
         if self.congestion == PeerCongestion::Bbr {
             transport
                 .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         }
-        let stream_window = mesh_transport::flow::peer_stream_window(
-            self.max_stream_body_bytes,
-            self.max_connection_body_bytes,
-            self.max_streams_per_connection,
-        )
-        .map_err(|_| PeerTransportError::InvalidLimits)?;
+        // Advertise the same limits before and after the handshake.
+        // Credit already seen by a peer cannot be retracted.
+        let share = self
+            .windows()
+            .apply_initial(&mut transport)
+            .map_err(|_| PeerTransportError::InvalidLimits)?;
         transport
-            .stream_receive_window(stream_window)
-            .receive_window(window)
-            .send_window(window.into_inner())
             // Liveness, not stream quietness: with keep-alive on both ends a
             // healthy connection never reaches this, however quiet its
             // streams are.  An unused pooled connection is closed by the
@@ -477,16 +462,8 @@ impl PeerTransportLimits {
             .keep_alive_interval(Some(keep_alive))
             // A path that was cut answers within a second of its mend, instead
             // of after as long again as it was cut.
-            .max_probe_wait(self.silence.map(|silence| silence.notice))
-            .max_concurrent_bidi_streams(streams)
-            .max_concurrent_uni_streams(uni_streams);
-        // Match peer_stream_window's framing profile. Explicit stream
-        // limits and small connection budgets must keep their full initial
-        // allowance even if the peer cannot negotiate shared credit.
-        if self.max_streams_per_connection <= DEFAULT_PEER_STREAMS_PER_CONNECTION
-            && self.max_stream_body_bytes == DEFAULT_PEER_STREAM_BODY_BYTES
-            && self.max_connection_body_bytes >= DEFAULT_PEER_CONNECTION_BODY_BYTES
-        {
+            .max_probe_wait(self.silence.map(|silence| silence.notice));
+        if share {
             transport.share_stream_receive_window();
         }
         Ok(Arc::new(transport))
@@ -1284,17 +1261,10 @@ fn configure_quic_connection(
     connection: &quinn::Connection,
     limits: &PeerTransportLimits,
 ) -> Result<(), PeerTransportError> {
-    let window = limits.connection_window()?;
-    let streams = quinn::VarInt::from_u64(limits.max_streams_per_connection as u64)
-        .map_err(|_| PeerTransportError::InvalidLimits)?;
-    let uni_streams = quinn::VarInt::from_u64(16).map_err(|_| PeerTransportError::InvalidLimits)?;
-    // Keep live limits consistent with the initial transport configuration.
-    // Changing this after the handshake cannot reclaim advertised credit.
-    connection.set_receive_window(window);
-    connection.set_send_window(window.into_inner());
-    connection.set_max_concurrent_bi_streams(streams);
-    connection.set_max_concurrent_uni_streams(uni_streams);
-    Ok(())
+    limits
+        .windows()
+        .apply_live(connection)
+        .map_err(|_| PeerTransportError::InvalidLimits)
 }
 
 /// Server-side stream with a request body and response body on the same
@@ -1494,7 +1464,16 @@ impl PeerServerRecv {
 
     /// Receive one bounded request body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        recv_server_chunk(&mut self.inner, &self.budget, self.idle_timeout).await
+        self.recv_chunk_until(Instant::now() + self.idle_timeout)
+            .await
+    }
+
+    /// Receive one request body chunk without allocating a shared reservation.
+    /// The inline charge lasts until the chunk is dropped or handed off.
+    /// Use [`ReceivedChunk::into_shared`] to keep the charge across clones.
+    pub async fn recv_owned_chunk(&mut self) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+        self.recv_owned_chunk_until(Instant::now() + self.idle_timeout)
+            .await
     }
 
     /// Receive one bounded request body chunk under an absolute deadline
@@ -1508,6 +1487,16 @@ impl PeerServerRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
+        self.recv_owned_chunk_until(deadline)
+            .await
+            .map(|chunk| chunk.map(|owned| PeerBodyChunk(owned.into_shared())))
+    }
+
+    /// Like [`Self::recv_chunk_until`], with a single-owner charge.
+    pub async fn recv_owned_chunk_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         recv_server_chunk_until(&mut self.inner, &self.budget, deadline).await
     }
 
@@ -1611,20 +1600,12 @@ async fn send_server_chunks_until(
     Ok(())
 }
 
-async fn recv_server_chunk(
-    stream: &mut ServerRx,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-    recv_server_chunk_until(stream, budget, Instant::now() + idle_timeout).await
-}
-
 /// Read one bounded request body chunk against an absolute deadline.
 async fn recv_server_chunk_until(
     stream: &mut ServerRx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
+) -> Result<Option<ReceivedChunk>, PeerTransportError> {
     let chunk = match timeout_at(deadline, stream.recv_data()).await {
         Ok(result) => result?,
         Err(_) => {
@@ -1635,12 +1616,12 @@ async fn recv_server_chunk_until(
     let Some(chunk) = chunk else {
         return Ok(None);
     };
-    let received = budget.receive(chunk).inspect_err(|error| {
+    let received = budget.receive_owned(chunk).inspect_err(|error| {
         if matches!(error, LimitExceeded::Chunk { .. }) {
             stream.cancel();
         }
     })?;
-    Ok(Some(PeerBodyChunk(received)))
+    Ok(Some(received))
 }
 
 /// Client-side request/response stream before splitting its directions.
@@ -1847,8 +1828,16 @@ impl PeerClientRecv {
 
     /// Receive one bounded response body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        let result = recv_client_chunk(&mut self.inner, &self.budget, self.idle_timeout).await;
-        self._connection.observe_stream_result(result)
+        self.recv_chunk_until(Instant::now() + self.idle_timeout)
+            .await
+    }
+
+    /// Receive one response body chunk without allocating a shared reservation.
+    /// The inline charge lasts until the chunk is dropped or handed off.
+    /// Use [`ReceivedChunk::into_shared`] to keep the charge across clones.
+    pub async fn recv_owned_chunk(&mut self) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+        self.recv_owned_chunk_until(Instant::now() + self.idle_timeout)
+            .await
     }
 
     /// Receive one bounded response body chunk under an absolute deadline
@@ -1866,6 +1855,16 @@ impl PeerClientRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
+        self.recv_owned_chunk_until(deadline)
+            .await
+            .map(|chunk| chunk.map(|owned| PeerBodyChunk(owned.into_shared())))
+    }
+
+    /// Like [`Self::recv_chunk_until`], with a single-owner charge.
+    pub async fn recv_owned_chunk_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         let result = recv_client_chunk_until(&mut self.inner, &self.budget, deadline).await;
         self._connection.observe_stream_result(result)
     }
@@ -1934,20 +1933,12 @@ async fn send_client_chunks_until(
     Ok(())
 }
 
-async fn recv_client_chunk(
-    stream: &mut ClientRx,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-    recv_client_chunk_until(stream, budget, Instant::now() + idle_timeout).await
-}
-
 /// Read one bounded response body chunk against an absolute deadline.
 async fn recv_client_chunk_until(
     stream: &mut ClientRx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
+) -> Result<Option<ReceivedChunk>, PeerTransportError> {
     let chunk = match timeout_at(deadline, stream.recv_data()).await {
         Ok(result) => result?,
         Err(_) => {
@@ -1958,12 +1949,12 @@ async fn recv_client_chunk_until(
     let Some(chunk) = chunk else {
         return Ok(None);
     };
-    let received = budget.receive(chunk).inspect_err(|error| {
+    let received = budget.receive_owned(chunk).inspect_err(|error| {
         if matches!(error, LimitExceeded::Chunk { .. }) {
             stream.cancel();
         }
     })?;
-    Ok(Some(PeerBodyChunk(received)))
+    Ok(Some(received))
 }
 
 struct ClientConnection {
@@ -3311,6 +3302,8 @@ impl PeerPool {
         let room = self.limits.max_streams_per_connection
             - (self.limits.max_streams_per_connection / 16).max(1);
         let same = |other: &PeerDestination| {
+            #[cfg(test)]
+            steps::count(1, 0);
             other.address == destination.address && other.server_name == destination.server_name
         };
         let links = || self.dials.keys().filter(|it| same(it));
@@ -3354,6 +3347,8 @@ impl PeerPool {
     /// between its checkout and its stream, so a link may seem full early and
     /// never late.
     fn used(&self, link: &PeerDestination) -> usize {
+        #[cfg(test)]
+        steps::count(0, 1);
         let waiting = match self.dials.get(link) {
             Some(DialSlot::Dialing { waiters, .. }) => waiters.len() + 1,
             Some(DialSlot::Idle) | None => 0,
@@ -6239,9 +6234,75 @@ fn request_outcome(cancelled: bool, result: &Result<(), PeerTransportError>) -> 
 #[path = "peer_resolver_lifecycle_tests.rs"]
 mod resolver_lifecycle_tests;
 
+/// What [`PeerPool::link_with_room`] does, counted, because a time says little
+/// on a busy machine.
+#[cfg(test)]
+mod steps {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TAKEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Destinations compared, and links looked at closely.
+    pub(super) fn count(compared: usize, looked_at: usize) {
+        let (a, b) = TAKEN.get();
+        TAKEN.set((a + compared, b + looked_at));
+    }
+
+    pub(super) fn take() -> (usize, usize) {
+        TAKEN.replace((0, 0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Task row M7-C224. The way to a link with room is looked for on every
+    /// request, so it may grow with the number of links and no faster.
+    #[test]
+    fn finding_a_link_with_room_takes_a_few_steps_for_each_link() {
+        const STREAMS: usize = 8;
+        let limits = PeerTransportLimits {
+            max_connections: 512,
+            max_destinations: 512,
+            max_streams_per_connection: STREAMS,
+            ..PeerTransportLimits::default()
+        };
+        let choices = || choice::Choices::new(&[], &limits);
+        for links in [32_usize, 128, 448] {
+            let (view, _) = watch::channel(Vec::new());
+            let stop = CancellationToken::new();
+            let permits = Arc::new(Semaphore::new(links));
+            let mut pool = PeerPool::new(limits.clone(), stop, view, permits, choices());
+            let to = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
+            for link in 0..links {
+                // Its dial is out, and as many wait for it as it can carry.
+                let (_, outcome) = oneshot::channel();
+                let waiters = (0..STREAMS)
+                    .map(|_| CheckoutWaiter {
+                        pins: SharedPeerPins::empty().snapshot(),
+                        local_identity: None,
+                        reply: oneshot::channel().0,
+                    })
+                    .collect();
+                let full = DialSlot::Dialing { outcome, waiters };
+                let to = PeerDestination { link, ..to.clone() };
+                pool.dials.insert(to, full);
+            }
+            steps::take();
+            let found = pool.link_with_room(&to);
+            // The last eighth is not for a further link.
+            assert_eq!(found, (links < 448).then_some(links));
+            let (compared, looked_at) = steps::take();
+            assert!(looked_at <= links, "{looked_at} looks at {links} links");
+            assert!(
+                compared <= 4 * links,
+                "{compared} comparisons for {links} links"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn dialling_with_no_published_pins_is_its_own_typed_refusal() {
