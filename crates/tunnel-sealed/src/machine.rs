@@ -11,7 +11,7 @@ use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{OwnedSemaphorePermit, watch},
+    sync::watch,
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -24,10 +24,10 @@ use tunnel_connector::{Door, LoopbackOrigin};
 use crate::{
     ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, PATH, Refusal, Store,
     ask,
-    direct::{Bounds, Place},
+    direct::{Bounds, Handshake, Place},
     invite::MOST_DIRECT,
     link::{self, Io},
-    pass::{Expected, PASS, PassKey, Used, whose},
+    pass::{Expected, PASS, PassKey, whose},
     pass_on::Service,
     provider, read_frame,
     room::{Guest, Room},
@@ -39,6 +39,8 @@ use crate::{
 pub(crate) const ASK: Duration = Duration::from_secs(5);
 /// For each of TLS and the hello, from someone unknown.
 const STEP: Duration = Duration::from_secs(15);
+/// The same with no relay between, where it holds one of a few turns.
+const STEP_DIRECTLY: Duration = Duration::from_secs(5);
 /// For an app to read why it was refused.
 const LEAVE: Duration = Duration::from_secs(5);
 /// How soon a removed app is out.
@@ -61,7 +63,7 @@ fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
 }
 
 /// What a connection that came directly holds until its app is in.
-type Turn = (Place, Option<OwnedSemaphorePermit>);
+type Turn = (Place, Option<Handshake>);
 
 /// How a connection ended.
 #[derive(Debug)]
@@ -89,7 +91,6 @@ pub struct Machine {
     pub(crate) room: Room,
     direct: watch::Sender<Vec<String>>,
     expected: Expected,
-    used: Used,
     bounds: Bounds,
     let_in: Arc<dyn Fn(&Approved) + Send + Sync>,
 }
@@ -145,7 +146,6 @@ impl Machine {
             room: Room::default(),
             direct: watch::Sender::default(),
             expected: Expected::new(),
-            used: Used::default(),
             bounds: Bounds::new(),
             let_in: Arc::new(let_in),
         })
@@ -293,7 +293,7 @@ impl Machine {
         &self,
         io: &mut impl Io,
         guest: &Guest,
-    ) -> io::Result<(Vec<u8>, Option<OwnedSemaphorePermit>)> {
+    ) -> io::Result<(Vec<u8>, Option<Handshake>)> {
         let request = timeout(ASK, ask::read(io)).await??;
         guest.may_be_expected();
         let headers = request.headers();
@@ -311,7 +311,7 @@ impl Machine {
         let of_a_page = headers.contains_key(http::header::ORIGIN);
         let from = from.filter(|_| request.uri().path() == PATH && !of_a_page);
         let from = from
-            .filter(|_| self.used.first_time(&first))
+            .filter(|it| self.bounds.first_time(it.id, &first, &known))
             .ok_or(io::ErrorKind::PermissionDenied)?;
         let turn = if from.past {
             guest.is_past();
@@ -321,7 +321,13 @@ impl Machine {
             None
         } else {
             guest.came(Some(from.id));
-            self.bounds.handshake().await
+            // An app says nothing more before it has the answer, so whatever is
+            // read meanwhile, its end most of all, is nobody to wait for.
+            let turn = tokio::select! {
+                turn = self.bounds.handshake(from.id) => turn,
+                _ = io.read_u8() => None,
+            };
+            Some(turn.ok_or(io::ErrorKind::PermissionDenied)?)
         };
         timeout(ASK, ask::answer(io, &request)).await??;
         Ok((first, turn))
@@ -357,9 +363,14 @@ impl Machine {
         guest: &Guest,
         direct: Option<Turn>,
     ) -> Ended {
+        let step = if direct.is_some() {
+            STEP_DIRECTLY
+        } else {
+            STEP
+        };
         let let_in = tokio::select! {
             () = guest.has_to_leave() => return Ended::Crowded,
-            let_in = self.let_in(io) => let_in,
+            let_in = self.let_in(io, step) => let_in,
         };
         let (tls, app, unpacks) = match let_in {
             Ok(found) => found,
@@ -431,13 +442,14 @@ impl Machine {
     async fn let_in<S: Io + 'static>(
         &self,
         io: S,
+        step: Duration,
     ) -> Result<(TlsStream<S>, Fingerprint, bool), Ended> {
         let in_time = |_| Ended::Failed(io::ErrorKind::TimedOut.into());
-        let mut tls = timeout(STEP, self.tls.accept(io))
+        let mut tls = timeout(step, self.tls.accept(io))
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
-        let hello: Hello = timeout(STEP, read_frame(&mut tls))
+        let hello: Hello = timeout(step, read_frame(&mut tls))
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;
@@ -456,7 +468,7 @@ impl Machine {
             },
             Err(why) => Answer::Refused { why },
         };
-        timeout(STEP, write_frame(&mut tls, &answer))
+        timeout(step, write_frame(&mut tls, &answer))
             .await
             .map_err(in_time)?
             .map_err(Ended::Failed)?;

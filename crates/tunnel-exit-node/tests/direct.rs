@@ -4,7 +4,10 @@
 use std::{
     net::SocketAddr,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -27,6 +30,8 @@ use tunnel_sealed::{
 
 const SOON: Duration = Duration::from_secs(10);
 const SECRET: &str = "the service's own words";
+/// As many as the machine once remembered of all apps together.
+const PASSES_REMEMBERED: usize = 4096;
 
 struct Told(mpsc::UnboundedSender<Event>);
 
@@ -375,6 +380,124 @@ async fn strangers_on_the_network_keep_nobody_out() {
     );
     assert!(failed <= 1, "{failed} of 20 apps did not get in");
     crowd.iter().for_each(JoinHandle::abort);
+}
+
+/// How long until a new app with a link of its own is in, however often it has
+/// to ask.
+async fn another_gets_in(desk: &Desk) -> Duration {
+    let (invite, key) = (desk.invite(), AppKey::generate().unwrap());
+    let began = Instant::now();
+    let come = async {
+        loop {
+            if let Ok(mut app) = open(&desk.at, invite.machine, &key, Some(&invite)).await
+                && ask(&mut app).await.is_ok_and(|said| said == SECRET)
+            {
+                return began.elapsed();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(SOON, come)
+        .await
+        .expect("another app gets in, while one asks all the time")
+}
+
+/// One that the machine let in asks for far more than its share, and leaves
+/// before it is its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_app_that_asks_all_the_time_holds_up_no_other() {
+    let desk = Desk::new().await;
+    let (invite, key) = (desk.invite(), AppKey::generate().unwrap());
+    let machine = invite.machine;
+    let mut app = open(&desk.at, machine, &key, Some(&invite)).await.unwrap();
+    assert_eq!(ask(&mut app).await.unwrap(), SECRET);
+    let mut requests = Vec::new();
+    for _ in 0..1_000 {
+        requests.push(read_on_the_way(None, machine, &key).await);
+    }
+
+    let (at, asked) = (desk.at.clone(), Arc::new(AtomicUsize::new(0)));
+    let flood = tokio::spawn({
+        let asked = asked.clone();
+        async move {
+            for request in requests {
+                let mut one = TcpStream::connect(&at).await.unwrap();
+                let _ = one.write_all(request.as_bytes()).await;
+                asked.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+    while asked.load(Ordering::SeqCst) < 200 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let during = another_gets_in(&desk).await;
+    assert!(!flood.is_finished(), "the flood was over before");
+    timeout(SOON, flood).await.unwrap().unwrap();
+    let after = another_gets_in(&desk).await;
+    eprintln!("another app got in after {during:?}, and {after:?} once it was over");
+    assert!(
+        during.max(after) < Duration::from_secs(2),
+        "{during:?} {after:?}"
+    );
+    // The one that asked too much gets in too, once it does so no more.
+    let back = async {
+        while open(&desk.at, machine, &key, None).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(Duration::from_secs(3), back).await.unwrap();
+}
+
+/// One that the machine let in takes turns, and says nothing in them.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_app_that_says_nothing_holds_up_no_other() {
+    let desk = Desk::new().await;
+    let (invite, key) = (desk.invite(), AppKey::generate().unwrap());
+    let machine = invite.machine;
+    let mut app = open(&desk.at, machine, &key, Some(&invite)).await.unwrap();
+    assert_eq!(ask(&mut app).await.unwrap(), SECRET);
+    let mut silent = Vec::new();
+    for _ in 0..12 {
+        let request = read_on_the_way(None, machine, &key).await;
+        let mut one = TcpStream::connect(&desk.at).await.unwrap();
+        one.write_all(request.as_bytes()).await.unwrap();
+        silent.push(one);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let took = another_gets_in(&desk).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
+/// Somebody with an old link makes the machine forget nobody's requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crowd_with_an_old_link_makes_no_request_good_again() {
+    let desk = Desk::new().await;
+    let (invite, key, gone) = (
+        desk.invite(),
+        AppKey::generate().unwrap(),
+        AppKey::generate().unwrap(),
+    );
+    let machine = invite.machine;
+    let mut app = open(&desk.at, machine, &key, Some(&invite)).await.unwrap();
+    assert_eq!(ask(&mut app).await.unwrap(), SECRET);
+    let old = desk.invite();
+    let mut other = open(&desk.at, machine, &gone, Some(&old)).await.unwrap();
+    assert_eq!(ask(&mut other).await.unwrap(), SECRET);
+
+    let request = read_on_the_way(None, machine, &key).await;
+    let heard = hears(&desk.at, request.as_bytes()).await;
+    assert!(heard.starts_with(b"HTTP/1.1 101 "));
+    // Those of an app that is removed meanwhile are known too, and many.
+    assert!(desk.store().remove(gone.id()).unwrap());
+    for _ in 0..PASSES_REMEMBERED {
+        let request = read_on_the_way(None, machine, &gone).await;
+        let mut one = TcpStream::connect(&desk.at).await.unwrap();
+        let _ = one.write_all(request.as_bytes()).await;
+        // Until it was read.
+        let _ = one.read(&mut [0; 16]).await;
+    }
+    assert!(hears(&desk.at, request.as_bytes()).await.is_empty());
 }
 
 /// The program itself, with as few files as macOS gives it.

@@ -10,10 +10,9 @@
 //! A pass lets nobody in.  It is worth a place to finish the handshake in, no
 //! more, and one that somebody read and repeats is worth that too.  A machine
 //! that takes connections itself talks to nobody without one, and there each is
-//! good once ([`Used`]).
+//! good once ([`crate::direct`]).
 
 use std::{
-    collections::VecDeque,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -164,30 +163,6 @@ impl Expected {
     }
 }
 
-/// How the connections of the last known apps began, so that who read one on
-/// the network cannot use it again.  No app begins two alike.  Only those with
-/// a pass are kept, so strangers cannot make the machine forget any.
-#[derive(Debug, Default)]
-pub(crate) struct Used(watch::Sender<VecDeque<Fingerprint>>);
-
-/// Whoever repeats one from before these, or from before a restart, gets as far
-/// as TLS.  There they lack the secret that belongs to it.
-const REMEMBERED: usize = 4096;
-
-impl Used {
-    pub(crate) fn first_time(&self, first: &[u8]) -> bool {
-        let id = Fingerprint::of(first);
-        self.0.send_if_modified(|used| {
-            if used.contains(&id) {
-                return false;
-            }
-            used.truncate(REMEMBERED - 1);
-            used.push_front(id);
-            true
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,16 +201,5 @@ mod tests {
                 assert!(whose(&made, b"hello", &app).is_none());
             }
         }
-    }
-
-    #[test]
-    fn each_is_good_once() {
-        let used = Used::default();
-        assert!(used.first_time(b"0") && !used.first_time(b"0"));
-        for n in 1..REMEMBERED {
-            assert!(used.first_time(&n.to_be_bytes()));
-        }
-        assert!(!used.first_time(b"0"));
-        assert_eq!(used.0.borrow().len(), REMEMBERED);
     }
 }

@@ -3,11 +3,14 @@
 //! before they have shown who they are.
 
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+use crate::{Fingerprint, pass::Known};
 
 /// Connections that are open and not in yet.  Each is a file, of which macOS
 /// allows a program 256, and the way by the relay needs some of the same.
@@ -20,6 +23,19 @@ const AT_ONCE: usize = 8;
 /// One after another, a second, and as many that may come together.
 const EVERY: Duration = Duration::from_millis(50);
 const TOGETHER: u32 = 40;
+/// The same, of one app or invite.  An app comes with two connections, and with
+/// two more when its network changed.  Whoever takes more holds only
+/// themselves up.
+const AT_ONCE_OF_ONE: usize = 2;
+const EVERY_OF_ONE: Duration = Duration::from_millis(250);
+const TOGETHER_OF_ONE: u32 = 6;
+/// Longer than this nobody waits for a turn.  They are turned away, and an app
+/// goes by the relay or asks again.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// How many requests of one app or invite are known again.  A restart forgets
+/// them, and whoever repeats one then gets as far as TLS, where they lack the
+/// secret that belongs to it.
+const REMEMBERED: usize = 512;
 /// The same, of those who only hear why they come in no more.
 const PAST_EVERY: Duration = Duration::from_millis(500);
 const PAST_TOGETHER: u32 = 4;
@@ -38,13 +54,42 @@ pub(crate) struct Bounds {
     at_once: Arc<Semaphore>,
     pace: Pace,
     past: Pace,
+    each: watch::Sender<HashMap<Fingerprint, Share>>,
+}
+
+/// What one app or invite has for itself.
+#[derive(Clone, Debug)]
+struct Share {
+    at_once: Arc<Semaphore>,
+    pace: Pace,
+    /// How its last connections began, so that who read one on the network
+    /// cannot use it again.  No app begins two alike.  Nobody can make the
+    /// machine forget what another came with.
+    used: VecDeque<Fingerprint>,
+}
+
+impl Share {
+    fn new() -> Self {
+        Self {
+            at_once: Arc::new(Semaphore::new(AT_ONCE_OF_ONE)),
+            pace: Pace::new(EVERY_OF_ONE, TOGETHER_OF_ONE),
+            used: VecDeque::new(),
+        }
+    }
+}
+
+/// A handshake's turn, until this is dropped.
+#[derive(Debug)]
+pub(crate) struct Handshake {
+    _of_one: OwnedSemaphorePermit,
+    _of_all: OwnedSemaphorePermit,
 }
 
 /// So many a time, and some at once after a quiet while.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Pace {
     /// When the next would be due if all had come one after another.
-    due: watch::Sender<Instant>,
+    due: Arc<watch::Sender<Instant>>,
     every: Duration,
     together: u32,
 }
@@ -52,7 +97,7 @@ struct Pace {
 impl Pace {
     fn new(every: Duration, together: u32) -> Self {
         Self {
-            due: watch::Sender::new(Instant::now()),
+            due: Arc::new(watch::Sender::new(Instant::now())),
             every,
             together,
         }
@@ -74,6 +119,32 @@ impl Pace {
         });
         wait
     }
+
+    /// Wait for a turn, if that is not too long.  Whoever leaves meanwhile
+    /// gives it back.
+    async fn wait(&self) -> Option<()> {
+        let wait = self.turn(|wait| wait <= PATIENCE)?;
+        let mut taken = Taken {
+            pace: self,
+            came: false,
+        };
+        tokio::time::sleep(wait).await;
+        taken.came = true;
+        Some(())
+    }
+}
+
+struct Taken<'a> {
+    pace: &'a Pace,
+    came: bool,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if !self.came {
+            self.pace.due.send_modify(|due| *due -= self.pace.every);
+        }
+    }
 }
 
 impl Bounds {
@@ -85,6 +156,7 @@ impl Bounds {
             at_once: of(AT_ONCE),
             pace: Pace::new(EVERY, TOGETHER),
             past: Pace::new(PAST_EVERY, PAST_TOGETHER),
+            each: watch::Sender::default(),
         }
     }
 
@@ -102,12 +174,42 @@ impl Bounds {
         self.inside.clone().try_acquire_owned().ok()
     }
 
-    /// A handshake's turn, until what this gives is dropped.
-    pub(crate) async fn handshake(&self) -> Option<OwnedSemaphorePermit> {
-        let permit = self.at_once.clone().acquire_owned().await.ok();
-        let wait = self.pace.turn(|_| true).unwrap_or_default();
-        tokio::time::sleep(wait).await;
-        permit
+    /// Whether nobody came with this before.  `first` is how the TLS of `id`
+    /// begins, who is one of `known`.
+    pub(crate) fn first_time(&self, id: Fingerprint, first: &[u8], known: &[Known]) -> bool {
+        let first = Fingerprint::of(first);
+        self.each.send_if_modified(|each| {
+            // One of each app or link, and of none that is gone.
+            if each.len() >= known.len() {
+                let known: HashSet<_> = known.iter().map(|it| it.id).collect();
+                each.retain(|id, _| known.contains(id));
+            }
+            let used = &mut each.entry(id).or_insert_with(Share::new).used;
+            if used.contains(&first) {
+                return false;
+            }
+            used.truncate(REMEMBERED - 1);
+            used.push_front(first);
+            true
+        })
+    }
+
+    /// A handshake's turn for this app or invite.  `None` when it would have to
+    /// wait too long.  Its own share comes first, so whoever asks for more than
+    /// that takes nothing from the others.
+    pub(crate) async fn handshake(&self, id: Fingerprint) -> Option<Handshake> {
+        let share = self.each.borrow().get(&id).cloned()?;
+        let turn = async {
+            share.pace.wait().await?;
+            let of_one = share.at_once.acquire_owned().await.ok()?;
+            let of_all = self.at_once.clone().acquire_owned().await.ok()?;
+            self.pace.wait().await?;
+            Some(Handshake {
+                _of_one: of_one,
+                _of_all: of_all,
+            })
+        };
+        tokio::time::timeout(PATIENCE, turn).await.ok()?
     }
 
     /// Whether one of those who come in no more has a turn now.
@@ -132,5 +234,57 @@ mod tests {
         assert!(pace.turn(|wait| wait.is_zero()).is_none());
         let next = pace.turn(|_| true).unwrap();
         assert!((next.as_secs_f64() - 3.0).abs() < 0.1, "{next:?}");
+    }
+
+    fn known(ids: &[Fingerprint]) -> Vec<Known> {
+        let one = |id: &Fingerprint| Known::new(*id, false, &crate::pass::PassKey::of(&id.0));
+        ids.iter().map(one).collect()
+    }
+
+    #[test]
+    fn each_is_good_once_whatever_others_come_with() {
+        let (bounds, ids) = (
+            Bounds::new(),
+            [Fingerprint::of(b"a"), Fingerprint::of(b"b")],
+        );
+        let (both, [a, b]) = (known(&ids), ids);
+        assert!(bounds.first_time(a, b"0", &both) && !bounds.first_time(a, b"0", &both));
+        for n in 1..REMEMBERED * 10 {
+            assert!(bounds.first_time(b, &n.to_be_bytes(), &both));
+        }
+        assert!(!bounds.first_time(a, b"0", &both));
+        assert_eq!(bounds.each.borrow()[&b].used.len(), REMEMBERED);
+        // Of one that is gone nothing stays.
+        assert!(bounds.first_time(a, b"1", &both[..1]));
+        assert_eq!(bounds.each.borrow().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_asks_too_much_holds_up_only_themselves() {
+        let (bounds, ids) = (
+            Bounds::new(),
+            [Fingerprint::of(b"a"), Fingerprint::of(b"b")],
+        );
+        let (both, [a, b]) = (known(&ids), ids);
+        assert!(bounds.first_time(a, b"0", &both) && bounds.first_time(b, b"0", &both));
+        // Its own share of turns at once, and then it waits in vain.
+        let held = [bounds.handshake(a).await, bounds.handshake(a).await];
+        assert!(held.iter().all(Option::is_some));
+        let began = tokio::time::Instant::now();
+        assert!(bounds.handshake(a).await.is_none());
+        assert_eq!(began.elapsed(), PATIENCE);
+        assert!(bounds.handshake(b).await.is_some());
+        drop(held);
+
+        // Nobody who left or was turned away moves the next turn on.
+        let due = |id: Fingerprint| *bounds.each.borrow()[&id].pace.due.borrow();
+        let all = *bounds.pace.due.borrow();
+        for _ in 0..1_000 {
+            let _left = tokio::time::timeout(Duration::ZERO, bounds.handshake(a)).await;
+        }
+        let most = EVERY_OF_ONE * (TOGETHER_OF_ONE + 4);
+        assert!(due(a) <= Instant::now() + most, "of one");
+        assert!(*bounds.pace.due.borrow() <= all.max(Instant::now()) + EVERY * 8);
+        assert!(bounds.handshake(b).await.is_some());
     }
 }
