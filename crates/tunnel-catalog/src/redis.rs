@@ -4800,6 +4800,11 @@ return {'ok'}
 "#;
 
 const SCRIPT_RESOLVE_DEVICE: &str = r#"
+-- A stored date is whole microseconds. Anything else is no date: 'nan' is
+-- never over in a comparison, and 'inf' never ends.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
+end
 local credential_key = redis.call('GET', KEYS[1])
 if not credential_key then return {'none'} end
 local credential = redis.call('HMGET', credential_key,
@@ -4818,7 +4823,7 @@ local translation = math.max(0, now - caller_at)
 local device = redis.call('HMGET', device_key,
   'active', 'owner_user_id', 'device_version', 'owner_epoch', 'last_seen_at_us')
 local active, device_active = credential[4], device[1]
-local not_before, expires = tonumber(credential[5] or ''), tonumber(credential[6] or '')
+local not_before, expires = date(credential[5]), date(credential[6])
 local revoked_at = credential[7] or ''
 if active ~= '1' or device_active ~= '1' or revoked_at ~= '' then return {'none'} end
 if not not_before or not expires or expires <= at then return {'none'} end
@@ -4864,6 +4869,11 @@ return {'ok', matches[1], user}
 "#;
 
 const SCRIPT_AUTHORIZE: &str = r#"
+-- A stored date is whole microseconds. Anything else is no date: 'nan' is
+-- never over in a comparison, and 'inf' never ends.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
+end
 for i = 2, 5 do
   if redis.call('HGET', KEYS[i], 'active') ~= '1' then return {'none'} end
 end
@@ -4880,7 +4890,7 @@ local effective_at = math.max(at, now)
 local expiry_string = grant[2] or ''
 local expiry
 if expiry_string ~= '' then
-  expiry = tonumber(expiry_string)
+  expiry = date(expiry_string)
   if not expiry or expiry <= effective_at then return {'none'} end
 end
 local valid = start + 5000000
@@ -4895,6 +4905,11 @@ return {'ok', grant[3] or '', grant[4] or '', grant[5] or '', string.format('%.0
 "#;
 
 const SCRIPT_LIST_DEVICES: &str = r#"
+-- A stored date is whole microseconds. Anything else is no date: 'nan' is
+-- never over in a comparison, and 'inf' never ends.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
+end
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
 end
@@ -4958,7 +4973,7 @@ for _, device_id in ipairs(candidates) do
       local grant_key = prefix .. 'grant:' .. tenant .. ':' .. principal .. ':' .. device_id .. ':' .. service_id
       local grant = redis.call('HMGET', grant_key, 'active', 'expires_at_us', 'revision')
       local expiry = grant[2] or ''
-      if grant[1] == '1' and (expiry == '' or (tonumber(expiry) and tonumber(expiry) > at)) then
+      if grant[1] == '1' and (expiry == '' or (date(expiry) and date(expiry) > at)) then
         local service_key = prefix .. 'service:' .. tenant .. ':' .. device_id .. ':' .. service_id
         local service = redis.call('HMGET', service_key, 'active', 'service_type', 'display_name', 'capabilities', 'version')
         if include_inactive or service[1] == '1' then
@@ -5221,6 +5236,11 @@ return {'ok', epoch, ARGV[6]}
 "#;
 
 const SCRIPT_RELEASE_OWNER: &str = r#"
+-- A stored date is whole microseconds. Anything else is no date: 'nan' is
+-- never over in a comparison, and 'inf' never ends.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
+end
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
 end
@@ -5235,7 +5255,7 @@ if fence and fence ~= ARGV[5] then return {'fenced'} end
 -- Refuse a release there too, so an expired owner can never act (M7-C114).
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
-local expiry = tonumber(h(KEYS[1], 'lease_expires_at_us'))
+local expiry = date(h(KEYS[1], 'lease_expires_at_us'))
 if not expiry or expiry <= now then return {'stale'} end
 if h(KEYS[1], 'owner_epoch') ~= ARGV[3]
    or h(KEYS[1], 'deployment_incarnation') ~= ARGV[1]
@@ -5349,6 +5369,11 @@ return {'ok'}
 "#;
 
 const SCRIPT_CURRENT_OWNER: &str = r#"
+-- A stored date is whole microseconds. Anything else is no date: 'nan' is
+-- never over in a comparison, and 'inf' never ends.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
+end
 if redis.call('GET', KEYS[3]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[4]) ~= ARGV[2] then return {'authority'} end
 if redis.call('HGET', KEYS[2], 'active') ~= '1' then return {'none'} end
@@ -5356,12 +5381,17 @@ local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
 local owner = redis.call('HMGET', KEYS[1],
   'node_id', 'boot_id', 'session_id', 'owner_epoch', 'lease_expires_at_us')
-local expiry = tonumber(owner[5] or '')
+local expiry = date(owner[5])
 if not expiry or expiry <= now then return {'none'} end
 return {'ok', owner[1] or '', owner[2] or '', owner[3] or '', owner[4] or '', owner[5]}
 "#;
 
 const SCRIPT_ISSUE_ATTACHMENT_TICKET: &str = r#"
+-- A stored date is whole microseconds. Anything else is no date: 'nan' is
+-- never over in a comparison, and 'inf' never ends.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
+end
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
 end
@@ -5371,15 +5401,15 @@ if h(KEYS[4], 'active') ~= '1' then return {'stale'} end
 local clock = redis.call('TIME')
 local now_us = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
 local expiry = tonumber(ARGV[14])
-local lease = tonumber(h(KEYS[1], 'lease_expires_at_us'))
+local lease = date(h(KEYS[1], 'lease_expires_at_us'))
 if not expiry or expiry <= now_us or not lease or lease <= now_us then return {'stale'} end
 local credential_key = redis.call('GET', KEYS[5])
 if not credential_key or h(credential_key, 'active') ~= '1'
    or h(credential_key, 'tenant_id') ~= ARGV[12]
    or h(credential_key, 'device_id') ~= ARGV[13]
    or h(credential_key, 'revoked_at_us') ~= '' then return {'stale'} end
-local not_before = tonumber(h(credential_key, 'not_before_us'))
-local credential_expiry = tonumber(h(credential_key, 'expires_at_us'))
+local not_before = date(h(credential_key, 'not_before_us'))
+local credential_expiry = date(h(credential_key, 'expires_at_us'))
 if not not_before or not credential_expiry or not_before > now_us or credential_expiry <= now_us then return {'stale'} end
 if h(KEYS[1], 'owner_epoch') ~= ARGV[3]
    or h(KEYS[1], 'deployment_incarnation') ~= ARGV[1]
@@ -5403,6 +5433,11 @@ return {'ok'}
 "#;
 
 const SCRIPT_CONSUME_ATTACHMENT_TICKET: &str = r#"
+-- A stored date is whole microseconds. Anything else is no date: 'nan' is
+-- never over in a comparison, and 'inf' never ends.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
+end
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
 end
@@ -5412,18 +5447,18 @@ if redis.call('EXISTS', KEYS[1]) == 0 then return {'missing'} end
 if h(KEYS[1], 'spent') == '1' then return {'spent'} end
 local clock = redis.call('TIME')
 local now_us = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
-local expiry = tonumber(h(KEYS[1], 'expires_at_us'))
+local expiry = date(h(KEYS[1], 'expires_at_us'))
 if not expiry or expiry <= now_us then return {'expired'} end
 if h(KEYS[4], 'active') ~= '1' then return {'stale'} end
-local lease = tonumber(h(KEYS[3], 'lease_expires_at_us'))
+local lease = date(h(KEYS[3], 'lease_expires_at_us'))
 if not lease or lease <= now_us then return {'stale'} end
 local credential_key = redis.call('GET', KEYS[5])
 if not credential_key or h(credential_key, 'active') ~= '1'
    or h(credential_key, 'tenant_id') ~= ARGV[12]
    or h(credential_key, 'device_id') ~= ARGV[13]
    or h(credential_key, 'revoked_at_us') ~= '' then return {'stale'} end
-local not_before = tonumber(h(credential_key, 'not_before_us'))
-local credential_expiry = tonumber(h(credential_key, 'expires_at_us'))
+local not_before = date(h(credential_key, 'not_before_us'))
+local credential_expiry = date(h(credential_key, 'expires_at_us'))
 if not not_before or not credential_expiry or not_before > now_us or credential_expiry <= now_us then return {'stale'} end
 if h(KEYS[3], 'owner_epoch') ~= ARGV[3]
    or h(KEYS[3], 'deployment_incarnation') ~= ARGV[1]
@@ -5567,6 +5602,11 @@ return {'ok'}
 /// serial, [10] candidate not-before, [11] candidate expiry, [12] overlap
 /// deadline, [13] namespace prefix and [14] per-device index bound.
 const SCRIPT_ADD_CREDENTIAL_BODY: &str = r#"
+-- A stored date is whole microseconds. Anything else is no date: 'nan' is
+-- never over in a comparison, and 'inf' never ends.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
+end
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
 end
@@ -5603,12 +5643,12 @@ local function inspect_credential(key, tenant, device, credential_id)
     return 'scope'
   end
   local fingerprint = h(key, 'spki_fingerprint')
-  local not_before = tonumber(h(key, 'not_before_us'))
-  local expires = tonumber(h(key, 'expires_at_us'))
+  local not_before = date(h(key, 'not_before_us'))
+  local expires = date(h(key, 'expires_at_us'))
   local revoked = h(key, 'revoked_at_us')
   if not valid_fingerprint(fingerprint)
      or not not_before or not expires or expires <= not_before
-     or (revoked ~= '' and not tonumber(revoked))
+     or (revoked ~= '' and not date(revoked))
      or (h(key, 'active') ~= '0' and h(key, 'active') ~= '1') then
     return 'corrupt'
   end

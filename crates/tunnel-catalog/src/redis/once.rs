@@ -9,8 +9,7 @@
 //! atomic run.  So every refusal, and every damaged record, is still judged
 //! by the ordinary script.
 //!
-//! Each comparison asks for what must hold, so a number that is none (`nan`
-//! is not less, equal or greater) is never let through.  The keys are read in
+//! Each comparison asks for what must hold.  The keys are read in
 //! the order the ordinary script reads them: a key of the wrong type fails
 //! here only where it fails there.  No command is new, since a Redis user may
 //! be allowed only the commands it needs.
@@ -34,6 +33,10 @@ local function canonical(id)
   return #id == 36 and string.byte(id, 9) == 45 and string.byte(id, 14) == 45
     and string.byte(id, 19) == 45 and string.byte(id, 24) == 45
     and string.find(id, '^[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+$')
+end
+-- As in the ordinary script: a stored date is whole microseconds.
+local function date(v)
+  return v and #v <= 19 and string.find(v, '^%-?%d+$') and tonumber(v) or nil
 end
 local base, device, service = ARGV[1], ARGV[12], ARGV[17]
 local user = redis.call('HGET', KEYS[1], 'user_id')
@@ -71,7 +74,7 @@ local g = redis.call('HMGET', base .. 'grant:' .. tenant .. ':' .. user .. ':' .
 if g[1] ~= '1' or not g[3] or not string.find(g[3], '^%d+$') or not g[4] then return end
 local valid = tonumber(ARGV[14]) + 5000000
 if g[2] and g[2] ~= '' then
-  local expiry = tonumber(g[2])
+  local expiry = date(g[2])
   if not (expiry and expiry > math.max(at, now)) then return end
   valid = math.min(valid, expiry - math.max(0, now - at))
 end
@@ -92,7 +95,7 @@ if KEYS[3] then
       if redis.call('GET', KEYS[2]) ~= ARGV[19] or redis.call('GET', KEYS[3]) ~= ARGV[20] then return end
       local o = redis.call('HMGET', ARGV[18] .. route,
         'node_id', 'boot_id', 'session_id', 'owner_epoch', 'lease_expires_at_us')
-      local lease = tonumber(o[5] or '')
+      local lease = date(o[5])
       if not lease or lease <= now then
         found[3] = {'none'}
       else
