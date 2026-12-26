@@ -212,6 +212,7 @@ deployment_incarnation = "prod-1"                # required. Same on every insta
 
 # --- Optional limits (defaults shown) -----------------------------------------
 # max_devices_per_user = 16                      # 1..=64
+# identity_checks = "sweep"                      # or "on-change", for many devices on one Redis
 # max_pending_operations_per_owner = 64          # 1..=128; in-flight consumer operations per (tenant, device)
 # max_pending_operations = 128                   # 1..=8192; in-flight consumer operations on the whole relay
 # max_waiting_per_exit = 32                      # 0..=4096; HTTP proxy calls that wait for one full exit

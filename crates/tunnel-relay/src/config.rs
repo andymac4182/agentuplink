@@ -73,6 +73,19 @@ pub enum HttpOpenProfile {
     Small256,
 }
 
+/// How a relay learns that a connected device was revoked, between the lease
+/// renewals that check each device every ten seconds either way.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdentityChecks {
+    /// Ask about a quarter of the connected devices every half second.
+    #[default]
+    Sweep,
+    /// Read the log of revoked devices every half second, and ask about those.
+    /// For many devices on one Redis.
+    OnChange,
+}
+
 /// Runtime limits enforced before a request or WebSocket message allocates
 /// payload storage.  These are hard upper bounds for the M1 profile.
 #[derive(Clone, Debug)]
@@ -111,6 +124,7 @@ pub struct RelayLimits {
     pub new_call_reserve: Option<usize>,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
+    pub identity_checks: IdentityChecks,
     pub max_queue_messages: usize,
     pub max_queue_bytes: usize,
     /// Per-stream ceiling, negotiated independently with each exit.
@@ -148,6 +162,7 @@ impl Default for RelayLimits {
             new_call_reserve: None,
             max_devices: 1_024,
             max_devices_per_user: 16,
+            identity_checks: IdentityChecks::default(),
             max_queue_messages: 128,
             max_queue_bytes: 4 * 1024 * 1024,
             http_window_kib: HttpWindow::default(),
@@ -1040,6 +1055,10 @@ pub struct ServeConfig {
     pub max_devices: usize,
     #[serde(default = "default_max_devices_per_user")]
     pub max_devices_per_user: usize,
+    /// How a relay learns, between two lease renewals, that a connected
+    /// device was revoked.
+    #[serde(default)]
+    pub identity_checks: IdentityChecks,
     /// Maximum live streams for the ordinary profile, or exactly 256 for the
     /// explicit `small-256` owner-local HTTP profile.
     #[serde(default = "default_max_streams_per_device")]
@@ -1583,6 +1602,7 @@ impl ServeConfig {
     pub(crate) fn apply_limits(&self, limits: &mut RelayLimits) {
         limits.max_devices = self.max_devices;
         limits.max_devices_per_user = self.max_devices_per_user;
+        limits.identity_checks = self.identity_checks;
         // Older embedders set these caps directly in RelayOptions. A
         // defaulted TOML field must not silently raise a tighter process
         // limit. Only an unmodified option takes the full configured cap.

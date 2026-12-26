@@ -220,7 +220,10 @@ async fn until_seen(deployment: &Deployment, name: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_customer_moves_whole_to_another_shard_and_keeps_every_name_and_key() {
-    let (first, second, front) = sharing("").await;
+    let (mut first, second, front) = sharing("").await;
+    // As a relay with many machines is set.
+    first.config.identity_checks = tunnel_relay::IdentityChecks::OnChange;
+    first.restart().await;
     first.add_file("home", &passkeys::file("home")).await;
     let (before, after) = (first.tenant("home"), second.tenant("home"));
     assert_eq!(before.relay_url, after.relay_url);

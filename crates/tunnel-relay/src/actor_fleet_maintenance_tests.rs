@@ -932,3 +932,62 @@ fn twenty_five_thousand_synthetic_keys_remain_bounded_and_deduplicated() {
     assert_eq!(popped, SESSIONS);
     assert_eq!(backlog.len(), 0);
 }
+
+/// With `identity_checks = "on-change"` a tick asks about nobody while the
+/// catalog's log is read, and at once about whoever the log names.
+#[tokio::test]
+async fn a_log_of_changes_takes_the_place_of_the_sweep() {
+    let log = |devices| {
+        Ok(tunnel_catalog::IdentityChanges {
+            read_at: 1,
+            devices: Some(devices),
+        })
+    };
+    let mut actor = actor_with_sessions(5);
+    actor.tick().await;
+    assert_eq!(actor.maintenance_in_flight, 5, "the sweep asks about all");
+
+    let mut actor = actor_with_sessions(5);
+    actor.options.limits.identity_checks = crate::config::IdentityChecks::OnChange;
+    actor.finish_identity_log_read(Instant::now(), log(vec![]));
+    actor.tick().await;
+    assert_eq!(actor.maintenance_in_flight, 0);
+
+    // One of ours, and one that another relay has.
+    let (ours, theirs) = (key(3), key(9));
+    let changed = [&ours, &theirs].map(|key| (key.tenant_id, key.device_id));
+    actor.finish_identity_log_read(Instant::now(), log(changed.to_vec()));
+    assert_eq!(actor.maintenance_in_flight, 1);
+    let asked = |actor: &RelayActor| {
+        let sessions = actor.sessions.values();
+        let asked = sessions.filter(|session| session.lease_maintenance.is_in_flight());
+        asked.map(|session| session.key.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(asked(&actor), std::slice::from_ref(&ours));
+
+    // It may have asked too early for a change that is read meanwhile, so it
+    // asks again.
+    actor.finish_identity_log_read(Instant::now(), log(vec![changed[0]]));
+    actor.tick().await;
+    assert_eq!(actor.maintenance_in_flight, 1);
+    let current = actor.sessions[&ours.scope()].identity.clone();
+    actor
+        .finish_maintenance(ours.clone(), Some(Ok(true)), Ok(Some(current)))
+        .await;
+    assert_eq!(actor.maintenance_in_flight, 0);
+    actor.tick().await;
+    assert_eq!(asked(&actor), [ours]);
+
+    // A credential that ends does so without a change.
+    let ended = key(1);
+    let session = actor.sessions.get_mut(&ended.scope()).expect("a session");
+    session.identity.expires_at = Utc::now();
+    actor.tick().await;
+    assert_eq!(asked(&actor).len(), 2);
+
+    // Nobody reads the log any more.
+    let long_ago = Instant::now().checked_sub(std::time::Duration::from_secs(4));
+    actor.finish_identity_log_read(long_ago.expect("a clock"), log(vec![]));
+    actor.tick().await;
+    assert_eq!(actor.maintenance_in_flight, 5);
+}

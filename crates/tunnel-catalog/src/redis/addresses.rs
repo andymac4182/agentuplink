@@ -9,8 +9,8 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use super::{
-    LUA_DAY2_PRECONDITIONS, LUA_DECIMAL_HELPERS, RedisCatalog, bound_run_id, datetime_micros,
-    day2_reply,
+    LUA_DAY2_PRECONDITIONS, LUA_DECIMAL_HELPERS, LUA_IDENTITY_CHANGED, RedisCatalog, bound_run_id,
+    datetime_micros, day2_reply,
 };
 use crate::CatalogError;
 
@@ -162,14 +162,16 @@ commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
 "#;
 
-/// KEYS[5] device, [6] its owner epoch, [7] its owner.  The relay that has the
-/// session finds at its next renewal that it is not the owner any more.
+/// KEYS[5] device, [6] its owner epoch, [7] its owner, [8] the log of changed
+/// identities.  ARGV[3] tenant, [4] device.  The relay that has the session
+/// finds at its next renewal that it is not the owner any more.
 const SCRIPT_END_SESSION_BODY: &str = r#"
 if redis.call('EXISTS', KEYS[5]) == 0 then return {'ok'} end
 local owner_epoch = decimal_increment(redis.call('GET', KEYS[6]) or h(KEYS[5], 'owner_epoch'))
 if not owner_epoch then return {'overflow'} end
 redis.call('SET', KEYS[6], owner_epoch)
 redis.call('DEL', KEYS[7])
+identity_changed(KEYS[8], ARGV[3], ARGV[4])
 return {'ok'}
 "#;
 
@@ -416,7 +418,9 @@ impl RedisCatalog {
         let incarnation = self.configured_incarnation()?;
         let reply: Vec<String> = self
             .eval_durable_write(
-                &format!("{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_END_SESSION_BODY}"),
+                &format!(
+                    "{LUA_DECIMAL_HELPERS}{LUA_IDENTITY_CHANGED}{LUA_DAY2_PRECONDITIONS}{SCRIPT_END_SESSION_BODY}"
+                ),
                 &[
                     self.fixture_seed_guard_key(),
                     self.active_incarnation_key(),
@@ -425,8 +429,14 @@ impl RedisCatalog {
                     self.device_key(tenant, device),
                     self.owner_epoch_key(tenant, device),
                     self.owner_key(incarnation, tenant, device),
+                    self.identity_changes_key(incarnation),
                 ],
-                &[incarnation.to_owned(), bound_run_id().to_owned()],
+                &[
+                    incarnation.to_owned(),
+                    bound_run_id().to_owned(),
+                    tenant.to_string(),
+                    device.to_string(),
+                ],
             )
             .await?;
         day2_reply(&reply)

@@ -6395,6 +6395,7 @@ async fn start_relay(
         deployment_incarnation: fixture.deployment_incarnation.clone(),
         max_devices: 1024,
         max_devices_per_user: 16,
+        identity_checks: Default::default(),
         // The production fixture keeps the documented per-owner consumer
         // admission bound; scenarios that need a narrower relay-global bound
         // override `limits.max_pending_operations` below, and the effective

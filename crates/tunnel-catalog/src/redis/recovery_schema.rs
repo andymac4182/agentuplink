@@ -370,6 +370,8 @@ enum EphemeralZsetClass {
         tenant: String,
         device: String,
     },
+    /// Devices whose identity stopped counting in the last minute.
+    IdentityChanges { incarnation: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -583,7 +585,9 @@ pub(super) fn validate_observed_catalog_with_limits(
                     }
                 }
             }
-            ParsedClass::EphemeralHash(_) | ParsedClass::EphemeralString(_) => {}
+            ParsedClass::EphemeralHash(_)
+            | ParsedClass::EphemeralString(_)
+            | ParsedClass::EphemeralZset(EphemeralZsetClass::IdentityChanges { .. }) => {}
             ParsedClass::EphemeralZset(EphemeralZsetClass::Tickets { .. }) => {
                 let members = zset_value(parsed_key.observed)?;
                 let mut set = HashSet::with_capacity(members.len());
@@ -924,6 +928,14 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
             },
         ));
     }
+    if let Some(tail) = rest.strip_prefix("coord:changes:") {
+        let parts = exact_parts(tail, 1)?;
+        return Ok(ParsedClass::EphemeralZset(
+            EphemeralZsetClass::IdentityChanges {
+                incarnation: key_component(&parts[0])?,
+            },
+        ));
+    }
     if let Some(tail) = rest.strip_prefix("coord:ticket:") {
         let parts = exact_parts(tail, 4)?;
         if !is_lower_hex(&parts[3], 64) {
@@ -1154,7 +1166,20 @@ fn validate_class_value(
                 Ok(())
             }
         }
-        ParsedClass::EphemeralZset(_) => {
+        // A device may be gone by the time its entry is, so nothing here has
+        // to exist.
+        ParsedClass::EphemeralZset(EphemeralZsetClass::IdentityChanges { .. }) => {
+            for (member, score) in zset_value(observed)? {
+                let parts = exact_parts(member, 2)?;
+                uuid_component(&parts[0])?;
+                uuid_component(&parts[1])?;
+                if parse_i64(score)? < 0 {
+                    return Err(SnapshotSchemaError::InvalidValue);
+                }
+            }
+            Ok(())
+        }
+        ParsedClass::EphemeralZset(EphemeralZsetClass::Tickets { .. }) => {
             for (member, score) in zset_value(observed)? {
                 if !is_lower_hex(member, 64) || parse_i64(score)? < 0 {
                     return Err(SnapshotSchemaError::InvalidValue);
@@ -2425,6 +2450,30 @@ mod tests {
             validate_observed_catalog(PREFIX, &ttl),
             Err(SnapshotSchemaError::TtlMismatch)
         );
+    }
+
+    /// The log of changed identities is known, needs a TTL, and is outside the
+    /// durable catalog.  What it names may be gone.
+    #[test]
+    fn identity_changes_are_ephemeral_and_outside_the_durable_snapshot() {
+        let baseline = validate_observed_catalog(PREFIX, &base_catalog()).expect("baseline");
+        let gone = "00000000-0000-4000-8000-000000000099";
+        let with = |ttl_ms: i64, member: String| {
+            let mut catalog = base_catalog();
+            catalog.push(ObservedRedisKey {
+                key: format!("{PREFIX}coord:changes:incarnation-1"),
+                redis_type: ObservedRedisType::Zset,
+                ttl_ms,
+                value: ObservedRedisValue::Zset(vec![(member, "1700000000000000".to_owned())]),
+            });
+            validate_observed_catalog(PREFIX, &catalog)
+        };
+        let member = format!("{TENANT_A}:{gone}");
+        let snapshot = with(60_000, member.clone()).expect("the log is a known key");
+        assert_eq!(snapshot.durable_key_count(), baseline.durable_key_count());
+        assert_eq!(snapshot.canonical_bytes(), baseline.canonical_bytes());
+        assert_eq!(with(-1, member), Err(SnapshotSchemaError::TtlMismatch));
+        assert!(with(60_000, gone.to_owned()).is_err());
     }
 
     /// M6-C40: a node boot fence is a recognized ephemeral key with the

@@ -159,3 +159,43 @@ async fn an_address_has_one_device_and_ends_with_it() {
     assert_eq!(add(third, "laptop").await.unwrap(), AddressAddition::Added);
     catalog.cleanup_fixture_namespace().await.expect("clean up");
 }
+
+/// A relay reads the log of changed identities in place of asking about every
+/// device, so whatever ends one has to be in it.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn the_log_of_changes_names_a_device_that_was_put_out() {
+    let Fixture {
+        catalog,
+        tenant,
+        device,
+    } = fixture().await;
+    // At first anything may have changed, and later only what did.
+    let first = catalog.identity_changes(None).await.expect("read");
+    assert_eq!(first.devices, None);
+    let since = |after| catalog.identity_changes(Some(after));
+    let quiet = since(first.read_at).await.expect("read");
+    assert_eq!(quiet.devices, Some(Vec::new()));
+    assert!(quiet.read_at > first.read_at);
+
+    catalog.end_session(tenant, device).await.expect("end");
+    let ended = since(quiet.read_at).await.expect("read");
+    assert_eq!(ended.devices, Some(vec![(tenant, device)]));
+    assert_eq!(
+        since(ended.read_at).await.expect("read").devices,
+        Some(vec![])
+    );
+
+    let at = Utc::now();
+    catalog
+        .revoke_device(tenant, device, at)
+        .await
+        .expect("revoke");
+    let revoked = since(ended.read_at).await.expect("read");
+    assert_eq!(revoked.devices, Some(vec![(tenant, device)]));
+
+    // The log goes back a minute, and nobody can have read it in the future.
+    for unknown in [revoked.read_at - 61_000_000, revoked.read_at + 60_000_000] {
+        assert_eq!(since(unknown).await.expect("read").devices, None);
+    }
+}

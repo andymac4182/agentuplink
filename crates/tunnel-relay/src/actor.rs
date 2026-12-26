@@ -94,6 +94,8 @@ mod deadline_wake;
 mod fleet_rotation;
 #[path = "actor_freeze_hold.rs"]
 mod freeze_hold;
+#[path = "actor_identity_changes.rs"]
+mod identity_changes;
 #[path = "actor_idle_identity.rs"]
 mod idle_identity;
 #[path = "actor_late_resets.rs"]
@@ -4968,6 +4970,8 @@ struct DeviceSession {
     /// renewal has an unknown outcome (see [`UnknownOwnerWrite`]).  Changed
     /// only by [`LeaseMaintenance::on_event`].
     lease_maintenance: LeaseMaintenance,
+    /// The next round can't wait until the lease is due.
+    check_identity_now: bool,
     closed: bool,
     /// M3-16: the connector advertised `principal-sessions-end-v1` in HELLO.
     /// A connector that did not (the v0.1.0 tester release among them)
@@ -5193,6 +5197,11 @@ enum Command {
         deadline: Instant,
         read: Box<idle_identity::ReadResult>,
     },
+    /// One read of the catalog's log of revoked devices.
+    IdentityLogRead {
+        started: Instant,
+        changes: Result<tunnel_catalog::IdentityChanges, CatalogError>,
+    },
     /// The authoritative owner read issued for a session whose renewal has
     /// an unknown outcome.
     OwnerWriteReconciled {
@@ -5338,9 +5347,9 @@ impl Command {
             | Self::FinishHttpStream { key, .. }
             | Self::GrowHttpResponse { key, .. }
             | Self::ResetHttpStream { key, .. } => HttpMaintenanceScope::Session(key.scope()),
-            Self::WatchPrincipalSessions { .. } | Self::PrincipalWatchChecked { .. } => {
-                HttpMaintenanceScope::None
-            }
+            Self::WatchPrincipalSessions { .. }
+            | Self::PrincipalWatchChecked { .. }
+            | Self::IdentityLogRead { .. } => HttpMaintenanceScope::None,
             Self::InboundData { carrier, .. }
             | Self::PollWriterBarrier(carrier)
             | Self::WarmReady(carrier)
@@ -5899,6 +5908,7 @@ impl RelayHandle {
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
             maintenance_cursor: None,
+            identity_log: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
             session_terminal_events: VecDeque::new(),
@@ -7199,6 +7209,7 @@ struct RelayActor {
     /// bounded maintenance tick; the next tick resumes after it so identity
     /// re-checks rotate fairly when sessions exceed the per-tick bound.
     maintenance_cursor: Option<DeviceScope>,
+    identity_log: identity_changes::IdentityLog,
     /// Exact keys waiting for a maintenance round.  The entry set is bounded
     /// by the configured session ceiling and contains no payload or authority
     /// strings; those are cloned only at dispatch time.
@@ -7724,6 +7735,9 @@ impl RelayActor {
             } => {
                 self.finish_idle_identity_recheck(key, deadline, *read)
                     .await;
+            }
+            Command::IdentityLogRead { started, changes } => {
+                self.finish_identity_log_read(started, changes);
             }
             Command::OwnerWriteReconciled { key, read } => {
                 self.finish_owner_write_reconciliation(key, read).await;
@@ -8890,6 +8904,8 @@ impl RelayActor {
                 queue_budget: queue_budget.clone(),
                 last_lease_renewal: Instant::now(),
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
+                // Its identity was read before it was here to be found.
+                check_identity_now: self.reads_identity_log(),
                 closed: false,
                 principal_sessions_end: advertises_principal_sessions_end,
                 http_windows: http_stream::HttpWindows::negotiate_configured_with_pool(
@@ -21176,7 +21192,9 @@ impl RelayActor {
                 if !session.lease_maintenance.is_in_flight() {
                     maintenance_epoch.push(MaintenanceEpochKey {
                         scope: session.key.scope(),
-                        last_lease_renewal: session.last_lease_renewal,
+                        last_lease_renewal: self
+                            .identity_check_due(session, now)
+                            .unwrap_or(session.last_lease_renewal),
                         owner_write_unknown: false,
                     });
                 }
@@ -21380,7 +21398,9 @@ impl RelayActor {
             }
             maintenance_epoch.push(MaintenanceEpochKey {
                 scope: key.scope(),
-                last_lease_renewal: session.last_lease_renewal,
+                last_lease_renewal: self
+                    .identity_check_due(session, now)
+                    .unwrap_or(session.last_lease_renewal),
                 owner_write_unknown: session.lease_maintenance.is_outcome_unknown(),
             });
         }
@@ -21389,6 +21409,7 @@ impl RelayActor {
             self.close_session(&key, close_reason).await;
         }
         self.start_maintenance_epoch(maintenance_epoch);
+        self.read_identity_log();
         // Sessions omitted by only_authority_due have no streams, an
         // inactive freeze and no rotation work. Recheck every other exact
         // key after rotation and closure, including in-flight lease reads.
@@ -21448,7 +21469,10 @@ impl RelayActor {
         }
 
         let available = backlog_capacity.saturating_sub(self.maintenance_backlog.len());
-        let target = maintenance_recheck_target(eligible, rechecks.len()).min(available);
+        let mut target = maintenance_recheck_target(eligible, rechecks.len()).min(available);
+        if self.identity_log_covers_everyone() {
+            target = 0;
+        }
         if target > 0 {
             let cursor = self.maintenance_cursor.clone();
             if had_backlog {
@@ -21530,6 +21554,7 @@ impl RelayActor {
                     }
                     let owner_write_unknown = session.lease_maintenance.is_outcome_unknown();
                     let renew = owner_write_unknown
+                        || session.check_identity_now
                         || session.last_lease_renewal.elapsed() >= self.options.owner_lease / 3;
                     Some((
                         owner_write_unknown,
@@ -21553,6 +21578,8 @@ impl RelayActor {
             {
                 continue;
             }
+            // A readback asks nothing about the identity.
+            session.check_identity_now &= owner_write_unknown;
             self.maintenance_in_flight += 1;
             if owner_write_unknown || renew {
                 // Count the authority operation actually dispatched, rather
@@ -26308,6 +26335,7 @@ mod stream_identity_tests {
             queue_budget: queue_budget.clone(),
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
+            check_identity_now: false,
             closed: false,
             principal_sessions_end: false,
             http_windows: super::http_stream::HttpWindows::legacy(
@@ -26360,6 +26388,7 @@ mod stream_identity_tests {
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
             maintenance_cursor: None,
+            identity_log: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
             session_terminal_events: VecDeque::new(),
@@ -28447,6 +28476,7 @@ mod stream_identity_tests {
                     queue_budget: queue_budget.clone(),
                     last_lease_renewal: std::time::Instant::now(),
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
+                    check_identity_now: false,
                     closed: false,
                     principal_sessions_end: false,
                     http_windows: super::http_stream::HttpWindows::legacy(
@@ -32798,6 +32828,7 @@ mod stream_identity_tests {
             queue_budget,
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
+            check_identity_now: false,
             closed: false,
             principal_sessions_end: false,
             http_windows: super::http_stream::HttpWindows::legacy(

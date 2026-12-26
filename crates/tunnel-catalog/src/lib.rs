@@ -39,7 +39,7 @@ pub use types::{
     AttachmentTicketIssueRequest, AttachmentTicketLocator, AuthenticatedConsumer, CatalogFixture,
     ConsumedAttachmentTicket, CredentialId, CredentialRecord, DeviceChallengeSnapshot, DeviceId,
     DeviceIdentity, DeviceKeyReplacement, DeviceListFilter, DeviceService, DeviceSummary,
-    FixtureDevice, GrantConstraints, GrantRevision, GrantSnapshot, GrantSpec,
+    FixtureDevice, GrantConstraints, GrantRevision, GrantSnapshot, GrantSpec, IdentityChanges,
     MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_NODE_FENCE_TTL, MAX_RELAY_BEACON_TTL,
     MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_NODE_FENCE_TTL,
     MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState, OwnerClaim,
@@ -82,6 +82,17 @@ pub trait Catalog: Send + Sync {
         spki_fingerprint: &str,
         at: DateTime<Utc>,
     ) -> Result<Option<DeviceIdentity>, CatalogError>;
+
+    /// The devices whose [`Self::resolve_device`] answer may have changed since
+    /// an earlier call, whose [`IdentityChanges::read_at`] is `after`.
+    ///
+    /// Only a hint about what to look at: a caller still resolves each device,
+    /// and goes on checking all of them now and then.  The default knows
+    /// nothing, so a caller checks them all as if there were no hint.
+    async fn identity_changes(&self, after: Option<u64>) -> Result<IdentityChanges, CatalogError> {
+        let _ = after;
+        Ok(IdentityChanges::default())
+    }
 
     /// Compatibility spelling for TLS/device-listener call sites.  It is a
     /// default alias so the catalog has one authoritative implementation.
