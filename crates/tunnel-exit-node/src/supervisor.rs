@@ -1442,6 +1442,14 @@ struct ReconnectState {
 }
 
 impl ReconnectState {
+    /// A session that was ready ended because its relay stops in order.  That
+    /// says nothing about the next relay, and in an update of several relays a
+    /// device can be moved as often as there are relays, each time after a few
+    /// seconds (task row M7-C265).
+    fn relay_stopped(&mut self) {
+        self.failures = 0;
+    }
+
     /// An attempt sent its HELLO and then failed with `cause`, before a
     /// session was ready.  Unless the relay refused it, it may have taken the
     /// owner slot: a relay that a whole fleet returns to answers late.  Without
@@ -2046,6 +2054,9 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 (error, ready, retry_after)
             }
         };
+        if ready.is_some() && error.message.contains(crate::RELAY_STOPPING_SCOPE) {
+            state.relay_stopped();
+        }
         let decision = state.decide(
             &policy,
             error.cause,
@@ -3821,6 +3832,25 @@ mod tests {
 
     /// M6-C895: a violation ends `connect` only before its first session.
     /// 33 of 20,000 exits had stayed away for good after a relay's restart.
+    #[test]
+    fn a_relay_that_stops_in_order_holds_up_no_return() {
+        let policy = policy(1_000, 60_000, 0);
+        let now = tokio::time::Instant::now();
+        let ready = Some(std::time::Duration::from_secs(5));
+        let mut state = ReconnectState::default();
+        let mut attempts = |stopped: bool| {
+            if stopped {
+                state.relay_stopped();
+            }
+            match state.decide(&policy, Cause::TransportError, ready, now, 0) {
+                ReconnectDecision::Retry { attempt, .. } => attempt,
+                ReconnectDecision::Exit => panic!("a retry"),
+            }
+        };
+        assert_eq!([true, true, true].map(&mut attempts), [1, 1, 1]);
+        assert_eq!([false, false, true].map(&mut attempts), [2, 3, 1]);
+    }
+
     #[test]
     fn a_device_that_has_served_comes_back_after_a_violation() {
         let published = policy(1_000, 60_000, 0);

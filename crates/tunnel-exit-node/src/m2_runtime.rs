@@ -2402,6 +2402,9 @@ enum ActorEvent {
     Data(CarrierEvent),
 }
 
+/// The code of a relay's REJECTED for a whole session when it stops in order.
+const RELAY_STOPPING_CODE: &str = "SHUTDOWN";
+
 struct M2Actor {
     config: RuntimeConfig,
     /// Immutable HTTP window mode accepted from this session's WELCOME.
@@ -2573,6 +2576,8 @@ struct M2Actor {
     recoveries_completed: u64,
     /// Sockets this session declared dead by the receive deadline.
     socket_receive_timeouts: u64,
+    /// The relay said that it ends this session because it is stopping.
+    relay_stopping: bool,
     /// Late DATA_READY messages ignored because they named the rotation
     /// candidate this attempt had already closed
     /// (`is_closed_rotation_candidate_ready`; task row E1-63, item 5).
@@ -2859,6 +2864,7 @@ async fn run_m2_session(
         rotations_completed: 0,
         recoveries_completed: 0,
         socket_receive_timeouts: 0,
+        relay_stopping: false,
         late_candidate_readiness_ignored: 0,
         unneeded_resets: 0,
         fs_counters: crate::FsCounters::default(),
@@ -5019,6 +5025,10 @@ impl M2Actor {
     }
 
     fn control_lost_error(&self, detail: String) -> ClientError {
+        if self.relay_stopping {
+            let scope = crate::RELAY_STOPPING_SCOPE;
+            return ClientError::Transport { scope, detail };
+        }
         let Some(recovery) = self.recovery.as_ref() else {
             return ClientError::Transport {
                 scope: "control read",
@@ -5084,9 +5094,18 @@ impl M2Actor {
                 }
                 Ok(())
             }
+            // The relay's last words on a session, before it closes it.  What
+            // it still has queued for this device may follow on the data
+            // socket, so the session goes on until then.
+            ControlMessage::Rejected(rejected) => {
+                self.relay_stopping |= rejected.operation_id == "session"
+                    && rejected.code == RELAY_STOPPING_CODE
+                    && rejected.session_id == self.session.session_id
+                    && rejected.epoch == self.session.epoch;
+                Ok(())
+            }
             ControlMessage::Welcome(_)
             | ControlMessage::Opened(_)
-            | ControlMessage::Rejected(_)
             | ControlMessage::Hello(_)
             | ControlMessage::Pong(_)
             | ControlMessage::AuthorizationChallenge(_) => Ok(()),
@@ -12425,6 +12444,7 @@ mod tests {
             rotations_completed: 0,
             recoveries_completed: 0,
             socket_receive_timeouts: 0,
+            relay_stopping: false,
             late_candidate_readiness_ignored: 0,
             unneeded_resets: 0,
             fs_counters: crate::FsCounters::default(),
@@ -18622,6 +18642,38 @@ mod tests {
             retained_deadline,
             "the retained absolute episode deadline is never extended"
         );
+    }
+
+    /// M7-C265: the relay's last words tell a stop in order from any other
+    /// end of this session.
+    #[tokio::test]
+    async fn a_relay_that_stops_in_order_is_told_from_a_lost_one() {
+        for (code, epochs_on, scope) in [
+            (RELAY_STOPPING_CODE, 0, crate::RELAY_STOPPING_SCOPE),
+            (RELAY_STOPPING_CODE, 1, "control read"),
+            ("AUTHORITY_UNAVAILABLE", 0, "control read"),
+        ] {
+            let (mut actor, _, _carrier, _control) =
+                test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            let ends = ControlMessage::Rejected(Rejected::new(
+                "last".to_owned(),
+                "words".to_owned(),
+                actor.session.session_id.clone(),
+                actor.session.epoch + epochs_on,
+                1,
+                "session".to_owned(),
+                code.to_owned(),
+                "device session closed".to_owned(),
+            ));
+            let ends = serde_json::to_string(&ends).expect("a message");
+            let taken = actor.handle_control_message(Message::Text(ends.into()));
+            taken.await.expect("it goes on until its socket closes");
+            let lost = actor.control_lost_error("control socket closed".to_owned());
+            let ClientError::Transport { scope: found, .. } = lost else {
+                panic!("a transport error");
+            };
+            assert_eq!(found, scope, "{code} {epochs_on}");
+        }
     }
 
     /// EC-057/IN-09: the coordinator ends an exhausted episode by closing

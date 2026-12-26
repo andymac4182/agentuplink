@@ -2175,6 +2175,12 @@ pub const DEVICE_KEY_PROOF_UNEXPECTED_SCOPE: &str = "device key proof exchange";
 /// started on it.  Retryable: the path is dead, not the device.
 pub const DEVICE_SOCKET_SILENT_SCOPE: &str = "device socket receive deadline";
 
+/// The `scope` of the transport error of a session whose relay said that it is
+/// stopping before it ended the session (task row M7-C265).  The next relay is
+/// as good as ever, so this is no reason to wait longer than after a session
+/// that lasted.
+pub const RELAY_STOPPING_SCOPE: &str = "the relay is stopping; control read";
+
 /// `Transport` scope of a `STREAM_FORGET` whose terminal proof was still
 /// waiting for the relay's final data-channel ACK when its bounded
 /// revalidation window ended (task row M6-C105). Everything but that ACK
