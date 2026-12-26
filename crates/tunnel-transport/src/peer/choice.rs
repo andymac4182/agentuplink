@@ -12,7 +12,12 @@
 //! carrier proves both relays' keys the same way ([`super::tcp`]), so what
 //! someone in between can bring about is a slower one of the list, or none.
 
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    sync::Arc,
+    time::Duration,
+};
 
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use tokio::{
@@ -68,7 +73,9 @@ pub(super) fn order(carriers: usize, begin_with: usize) -> Vec<usize> {
 }
 
 /// Try the carriers in `order` until one connects: each gets a head start on
-/// the next, and a failure starts the next one at once.
+/// the next, and a failure starts the next one at once. While one of them is
+/// still waiting for an answer, those that failed are tried again: a relay
+/// that is starting refuses TCP at first, and says nothing over UDP.
 pub(super) async fn first_to_connect<T, F>(
     dialers: &[Dialer],
     order: &[usize],
@@ -79,14 +86,18 @@ where
 {
     let mut waiting = order.iter().copied();
     let mut trying = FuturesUnordered::new();
-    let mut failed = Vec::new();
-    let mut try_next = true;
+    let mut failed: VecDeque<(usize, PeerTransportError)> = VecDeque::new();
+    let mut again = false;
     loop {
-        if try_next && let Some(carrier) = waiting.next() {
+        let next = match waiting.next() {
+            None if again => failed.pop_front().map(|(carrier, _)| carrier),
+            next => next,
+        };
+        if let Some(carrier) = next {
             let reached = reach(carrier);
             trying.push(async move { (carrier, reached.await) });
         }
-        try_next = true;
+        again = false;
         tokio::select! {
             biased;
             reached = trying.next() => match reached {
@@ -95,14 +106,15 @@ where
                 Some((_, Err(error @ (PeerTransportError::Cancelled
                     | PeerTransportError::PinsUnavailable)))) => return Err(error),
                 Some((carrier, Err(error))) => {
-                    failed.push((dialers[carrier].carrier(), error));
+                    failed.push_back((carrier, error));
                     if trying.is_empty() && waiting.len() == 0 {
-                        return Err(all_failed(failed));
+                        let named = |(carrier, error): (usize, _)| (dialers[carrier].carrier(), error);
+                        return Err(all_failed(failed.into_iter().map(named).collect()));
                     }
                 }
                 None => return Err(PeerTransportError::InvalidLimits),
             },
-            () = sleep(HEAD_START), if waiting.len() > 0 => {}
+            () = sleep(HEAD_START), if waiting.len() > 0 || !failed.is_empty() => again = true,
         }
     }
 }

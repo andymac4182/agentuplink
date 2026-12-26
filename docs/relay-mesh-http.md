@@ -31,7 +31,8 @@ your own server reads the same settings: see the
 
 - **Each pair of relays uses the first one of the list that works.** The next
   one is tried when a transport is refused, or has not connected after a
-  second. What worked is remembered and tried first the next time.
+  second. What worked is remembered and tried first the next time. A transport
+  that connects and then keeps failing is not left for another one.
 - **It returns to a preferred one by itself.** While a relay uses another one,
   it tries those before it again beside it: after 30 seconds, then after twice
   as long each time, up to 10 minutes. One that keeps failing soon after such a

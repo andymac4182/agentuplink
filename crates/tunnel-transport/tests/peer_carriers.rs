@@ -929,6 +929,29 @@ async fn a_list_reaches_each_relay_over_the_first_transport_that_works() -> Test
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_is_starting_is_reached_as_soon_as_it_is_there() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    // Its TCP port refuses at first, and nothing answers over UDP at all.
+    let free = TcpListener::bind("127.0.0.1:0").await?;
+    let address = free.local_addr()?;
+    let _silent = UdpSocket::bind(address).await?;
+    drop(free);
+    let list = [PeerCarrier::Http2, PeerCarrier::Http3];
+    let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits.clone(), &list)?;
+    let calling = client.clone();
+    let call = tokio::spawn(async move { exchange(&calling, address, "/echo", b"x").await });
+    sleep(Duration::from_millis(300)).await;
+    let any = "127.0.0.1:0".parse()?;
+    let server =
+        Server::start_on([any, address], &pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    assert_eq!(timeout(Duration::from_secs(2), call).await???, b"x");
+    assert_eq!(in_use(&client).await, PeerCarrier::Http2);
+    server.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> TestResult {
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
