@@ -5978,13 +5978,16 @@ async fn handle_data(start: Box<DataSocket>) {
 /// An exit is quiet nearly all the time. The task then only waits, in the few
 /// bytes of [`DataSocketTask::quiet`]; the state of the writes and reads is on
 /// the heap from the first message until nothing has moved for a while.
-async fn serve_data(
+///
+/// Not an `async fn`: that would hold its arguments beside the state it makes
+/// from them.
+fn serve_data(
     socket: masque::DeviceSocket,
     mut registration: DataRegistration,
     handle: Arc<RelayHandle>,
-) {
+) -> impl Future<Output = ()> + Send {
     let place = registration.place.take();
-    let mut cleanup = handle.data_cleanup_guard(registration.carrier.clone(), place);
+    let cleanup = handle.data_cleanup_guard(registration.carrier.clone(), place);
     let warm = registration
         .warm
         .take()
@@ -5998,36 +6001,22 @@ async fn serve_data(
         pings: data_keepalive_ticker(),
         write_abandoned: false,
         after_batch: None,
+        cleanup,
     };
-    // EC-061: see `handle_control`.  The loop ends with a cause only.
-    let closure_cause = loop {
-        let woken = if warm_rests(task.warm.as_deref()) && task.after_batch.is_none() {
-            Some(task.quiet().await)
-        } else {
-            None
+    async move {
+        // EC-061: see `handle_control`.  The loop ends with a cause only.
+        let closure_cause = loop {
+            let woken = if warm_rests(task.warm.as_deref()) && task.after_batch.is_none() {
+                Some(task.quiet().await)
+            } else {
+                None
+            };
+            if let Some(cause) = Box::pin(task.busy(woken)).await {
+                break cause;
+            }
         };
-        if let Some(cause) = Box::pin(task.busy(woken)).await {
-            break cause;
-        }
-    };
-    let DataSocketTask {
-        socket,
-        mut registration,
-        handle,
-        write_abandoned,
-        ..
-    } = task;
-    if write_abandoned {
-        // No Close and no flush: either could wait on the same full buffer.
-        drop(socket);
+        Box::pin(task.finish(closure_cause)).await;
     }
-    Box::pin(finish_data_task(
-        &handle,
-        &mut registration,
-        closure_cause,
-        &mut cleanup,
-    ))
-    .await;
 }
 
 /// How long nothing has to move on a data socket before its task is quiet.
@@ -6044,6 +6033,7 @@ struct DataSocketTask {
     write_abandoned: bool,
     /// What followed the last batch in the queue. It goes before the queue.
     after_batch: Option<crate::actor::DataOutbound>,
+    cleanup: TerminalCleanupGuard,
 }
 
 /// Whether a data socket has no filler to write, and none of its writes needs
@@ -6069,6 +6059,22 @@ enum DataEvent {
 }
 
 impl DataSocketTask {
+    async fn finish(self, closure_cause: TaskClosureCause) {
+        let Self {
+            socket,
+            mut registration,
+            handle,
+            write_abandoned,
+            mut cleanup,
+            ..
+        } = self;
+        if write_abandoned {
+            // No Close and no flush: either could wait on the same full buffer.
+            drop(socket);
+        }
+        finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
+    }
+
     /// Wait for the next event, and hold nothing but the wait.
     async fn quiet(&mut self) -> DataEvent {
         let registration = &mut self.registration;
@@ -6093,6 +6099,7 @@ impl DataSocketTask {
             pings,
             write_abandoned,
             after_batch,
+            cleanup: _,
         } = self;
         let handle = &**handle;
         let carrier = &registration.carrier;
