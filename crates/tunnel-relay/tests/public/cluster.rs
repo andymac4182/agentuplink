@@ -4,7 +4,7 @@
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::{Arc, RwLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -174,7 +174,7 @@ fn bindings(nodes: &[String], peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBi
 pub struct Relays {
     relays: Vec<(Service, RunningRelay)>,
     peers: Vec<Peer>,
-    bindings: Arc<RwLock<BTreeMap<String, VerifiedPeerBinding>>>,
+    bindings: watch::Sender<BTreeMap<String, VerifiedPeerBinding>>,
     /// Where each serves T3 Connect.
     pub addresses: Vec<SocketAddr>,
 }
@@ -192,7 +192,7 @@ impl Relays {
         deployment.stop_relay().await;
         let nodes = nodes(count);
         let (peers, ca) = peers(&nodes);
-        let bindings = Arc::new(RwLock::new(bindings(&nodes, &peers)));
+        let bindings = watch::Sender::new(bindings(&nodes, &peers));
         let mut all = Self {
             relays: Vec::new(),
             peers: Vec::new(),
@@ -223,7 +223,7 @@ impl Relays {
             let pins = others.map(|other| spki_sha256_from_der(&other.der).expect("a key"));
             let pins = ApprovedPeerPins::new(pins).expect("pins");
             let limits = PeerTransportLimits::default();
-            let known = bindings.clone();
+            let known = bindings.subscribe();
             let runtime = PeerRuntime::new(
                 PeerClient::new(client, pins.clone(), limits.clone()).expect("a client"),
                 Arc::new(
@@ -234,7 +234,7 @@ impl Relays {
                     .expect("a router"),
                 ),
                 Arc::new(move |node: &str, _boot: &str, _now| {
-                    let binding = known.read().expect("bindings").get(node).cloned();
+                    let binding = known.borrow().get(node).cloned();
                     async move {
                         binding.ok_or_else(|| PeerRuntimeError::Membership("unknown".to_owned()))
                     }
@@ -283,7 +283,7 @@ impl Relays {
     /// Sign the membership again, for relays that run longer than it lasts.
     fn renew(&self) {
         let nodes = nodes(u8::try_from(self.peers.len()).expect("a few"));
-        *self.bindings.write().expect("bindings") = bindings(&nodes, &self.peers);
+        self.bindings.send_replace(bindings(&nodes, &self.peers));
     }
 
     /// Stop the first as an update does; the others go on.
