@@ -90,6 +90,44 @@ before counting new connections and caller traffic. Measure actual
 dispatches, queue depth and lease age. A backlog can reduce throughput
 even when a single HTTP call is fast.
 
+### Ask only about exits that changed
+
+Most of those lookups find nothing new. With this setting, at the top of every
+relay's file, a relay reads one short log each half second in place of asking
+about a quarter of its exits:
+
+```toml
+identity_checks = "on-change"    # the default is "sweep"
+```
+
+Whatever ends an exit's identity (revoking the device or its credential,
+replacing its key, ending its session) writes the exit into the log in the same
+Redis script. A relay asks at once about each exit in the log that it holds, so a
+revoked one is closed sooner than by the sweep.
+
+With 1,500 idle exits on three relays on one 4-core Linux machine, over 15 seconds, with
+`appendfsync always`:
+
+| `identity_checks` | Read-only scripts a second | Redis CPU, cores |
+| --- | ---: | ---: |
+| `sweep` | 907 | 0.028 |
+| `on-change` | 148 | 0.011 |
+
+20,000 idle exits on one relay took 0.36 of a core
+([measured](relay-capacity.md)). In proportion, 60,000 on one Redis, 20,000 on each of
+three relays, take 1.1 cores with the sweep, more than the one that Redis runs
+commands on, and about 0.4 with the log. Nobody has run that many.
+
+* **Nothing else rests on the log.** Every lease renewal, each ten seconds, still
+  reads the exit's identity and compares its complete owner token.
+* **The sweep is back within three seconds** when the log can't be read, and for the
+  first 13 seconds of a relay, after a gap of a minute, and after more than 256 changes
+  between two reads.
+* **A tool of an older release** revokes without writing to the log. Relays notice
+  within ten seconds then, in place of two.
+* **`recover` of an older release** refuses a namespace with a log in it. The log is
+  gone a minute after the last change.
+
 Those are planning figures. The catalog can group up to 32 simultaneous
 renewals in one Redis command, with a 1 ms collection window. The group
 shares a round trip. Every session keeps its own authorization checks,
