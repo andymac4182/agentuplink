@@ -2084,6 +2084,9 @@ dependencies = [
 name = "mesh-transport"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "h3",
+ "mesh-http",
  "quinn",
  "rustix",
  "thiserror 2.0.21",
