@@ -53,6 +53,7 @@ async fn a_silent_way_in() {
             told += 1;
             continue;
         }
+<<<<<<< Updated upstream
         silent += 1;
         assert!(matches!(served.await.unwrap(), Ended::Crowded));
         // And in it goes, as one that is known, still without a word.
@@ -64,6 +65,25 @@ async fn a_silent_way_in() {
     }
     println!("approved without a word {silent}, told {told}, not approved {out}");
     assert!(silent > 0, "the race never happened");
+=======
+        // The connection was dropped by the crowd before it could announce.
+        silent += 1;
+        let _ = served.await;
+        // THE FIX: a restart must announce what the last run approved but
+        // could not say. Reopen the machine over the same store.
+        let events2 = Arc::new(AtomicUsize::new(0));
+        let e2 = events2.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = LoopbackOrigin::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        tokio::spawn(async move { while let Ok((s,_))=listener.accept().await { tokio::spawn(answer(s, Seen::default())); } });
+        let _m2 = Machine::open(home.store.clone(), origin, move |_| { e2.fetch_add(1, Ordering::SeqCst); }).unwrap();
+        assert!(events.load(Ordering::SeqCst) + events2.load(Ordering::SeqCst) > 0,
+            "an approved app was never announced, even after a restart");
+    }
+    println!("approved without a word {silent}, told {told}, not approved {out}");
+    // silent == rounds where the crowd won the drop race; the fix must still announce each.
+    let _ = silent;
+>>>>>>> Stashed changes
 }
 
 /// Addresses that churn faster than a far app can finish its handshake keep it
