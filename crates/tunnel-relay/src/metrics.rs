@@ -384,6 +384,8 @@ pub(crate) struct PeerRouteMetrics {
     pub(crate) excused_by_departure: usize,
     /// `None` on a cluster relay without relay liveness installed.
     pub(crate) liveness: Option<crate::RelayLivenessDiagnostics>,
+    /// Open connections to other relays over each listed transport (M7-C239).
+    pub(crate) connections: Vec<(&'static str, usize)>,
 }
 
 /// The fixed `listener` label for a named public listener, or `None` for a
@@ -1037,6 +1039,18 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     }
 
     if let Some(routes) = &input.peer_routes {
+        out.family(
+            "tunnel_relay_peer_connections",
+            "gauge",
+            "Connections to other relays that take new requests, by what they run over.",
+        );
+        for (transport, connections) in &routes.connections {
+            out.sample(
+                "tunnel_relay_peer_connections",
+                &[("transport", transport)],
+                *connections as u64,
+            );
+        }
         gauge(
             &mut out,
             "tunnel_relay_peer_routes_required",
@@ -1583,9 +1597,14 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         .peer
         .as_ref()
         .and_then(|peer| peer.membership_readiness());
+    let connections = match &state.peer {
+        Some(peer) => peer.connections_by_transport().await,
+        None => Vec::new(),
+    };
     let peer_routes = state.peer.as_ref().and_then(|peer| {
         let readiness = peer.peer_readiness()?.snapshot();
         Some(PeerRouteMetrics {
+            connections,
             required: readiness.required_routes,
             reachable: readiness.reachable_routes,
             excused: readiness.excused_routes,

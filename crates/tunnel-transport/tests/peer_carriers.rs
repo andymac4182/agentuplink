@@ -139,13 +139,25 @@ impl Server {
         limits: PeerTransportLimits,
         accepts: &[PeerCarrier],
     ) -> TestResult<Self> {
+        let any = "127.0.0.1:0".parse()?;
+        Self::start_on([any, any], pki, leaf, approved, limits, accepts).await
+    }
+
+    async fn start_on(
+        [udp, tcp]: [SocketAddr; 2],
+        pki: &Pki,
+        leaf: &Leaf,
+        approved: SharedPeerPins,
+        limits: PeerTransportLimits,
+        accepts: &[PeerCarrier],
+    ) -> TestResult<Self> {
         let identity = pki.identity(leaf);
         let mut quic = identity.quinn_server_config(pki.ca.pem().as_bytes())?;
         limits.apply_to_server_config(&mut quic)?;
-        let endpoint = quinn::Endpoint::server(quic, "127.0.0.1:0".parse()?)?;
+        let endpoint = quinn::Endpoint::server(quic, udp)?;
         let udp = endpoint.local_addr()?;
         let listener = PeerTcpListener::new(
-            TcpListener::bind("127.0.0.1:0").await?,
+            TcpListener::bind(tcp).await?,
             identity.tcp_server_config(pki.ca.pem().as_bytes())?,
             accepts,
         );
@@ -160,7 +172,7 @@ impl Server {
                 let mut released = released.clone();
                 let read = read.clone();
                 async move {
-                    assert_eq!(identity.role_id(), "relay-a");
+                    assert!(identity.role_id().starts_with("relay-"));
                     let mut stream = stream;
                     match request.uri().path() {
                         "/hold" => {
@@ -977,6 +989,173 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
     echoes(&mut first, b"still over HTTP/2").await?;
     server.stop().await
+}
+
+/// One of a group of relays that call each other all the time.
+struct Member {
+    server: Server,
+    client: PeerClient,
+    stop: CancellationToken,
+    /// How many calls succeeded.
+    calls: JoinHandle<TestResult<usize>>,
+}
+
+/// Every relay's address, and how often it started or stopped: it is away
+/// while that is odd.
+type Group = Arc<Vec<(SocketAddr, AtomicUsize)>>;
+
+impl Member {
+    async fn start(
+        index: usize,
+        group: &Group,
+        pki: &Pki,
+        leaves: &[Leaf],
+        carriers: &[PeerCarrier],
+        accepts: &[PeerCarrier],
+    ) -> TestResult<Self> {
+        let limits = PeerTransportLimits {
+            preferred_carrier_retry: Duration::from_millis(100),
+            ..PeerTransportLimits::default()
+        };
+        let approved = || pins(&leaves.iter().collect::<Vec<_>>());
+        let leaf = &leaves[index];
+        let address = group[index].0;
+        // The one before lets go of its sockets a moment after it ended.
+        timeout(PATIENCE, async {
+            while UdpSocket::bind(address).await.is_err()
+                || TcpListener::bind(address).await.is_err()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let server = Server::start_on(
+            [address, address],
+            pki,
+            leaf,
+            approved(),
+            limits.clone(),
+            accepts,
+        )
+        .await?;
+        group[index].1.fetch_add(1, Ordering::SeqCst);
+        let (client, _) = client_of_list(pki, leaf, approved(), limits, carriers)?;
+        let stop = CancellationToken::new();
+        let calls = tokio::spawn(Self::call_the_others(
+            index,
+            group.clone(),
+            client.clone(),
+            stop.clone(),
+        ));
+        Ok(Self {
+            server,
+            client,
+            stop,
+            calls,
+        })
+    }
+
+    async fn call_the_others(
+        index: usize,
+        group: Group,
+        client: PeerClient,
+        stop: CancellationToken,
+    ) -> TestResult<usize> {
+        let mut succeeded = 0;
+        while !stop.is_cancelled() {
+            for (other, (address, changes)) in group.iter().enumerate() {
+                let before = changes.load(Ordering::SeqCst);
+                if other == index || before % 2 == 1 {
+                    continue;
+                }
+                let call = exchange(&client, *address, "/echo", b"call");
+                let answer = timeout(PATIENCE, call).await?;
+                let stayed = changes.load(Ordering::SeqCst) == before;
+                match answer {
+                    Ok(answer) => {
+                        assert_eq!(answer, b"call");
+                        succeeded += 1;
+                    }
+                    Err(error) if stayed => {
+                        return Err(format!("relay {index} to relay {other}: {error}").into());
+                    }
+                    Err(_) => {}
+                }
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        Ok(succeeded)
+    }
+
+    async fn stop(self, changes: &AtomicUsize) -> TestResult<usize> {
+        self.stop.cancel();
+        let succeeded = self.calls.await??;
+        self.client.shutdown().await?;
+        changes.fetch_add(1, Ordering::SeqCst);
+        self.server.planned.cancel();
+        timeout(PATIENCE, self.server.task).await???;
+        Ok(succeeded)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_changes_its_transport_one_relay_at_a_time() -> TestResult {
+    use PeerCarrier::{Http1Plain, Http2, Http3};
+    let pki = Pki::new();
+    let leaves: Vec<Leaf> = (0..3).map(|n| pki.relay(&format!("relay-{n}"))).collect();
+    let mut addresses = Vec::new();
+    for _ in &leaves {
+        // A port that is free for both.
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let udp = UdpSocket::bind(tcp.local_addr()?).await?;
+        addresses.push((udp.local_addr()?, AtomicUsize::new(1)));
+    }
+    let group: Group = Arc::new(addresses);
+    let mut members = Vec::new();
+    for index in 0..leaves.len() {
+        members.push(Member::start(index, &group, &pki, &leaves, &[Http3], &[Http3]).await?);
+    }
+    let both = [Http2, Http3];
+    let steps: [(&[PeerCarrier], &[PeerCarrier]); 5] = [
+        // First every relay accepts the new one, then each uses it.
+        (&[Http3], &both),
+        (&[Http2], &both),
+        // With a list, the order of the changes does not matter.
+        (&[Http2, Http3], &both),
+        (&[Http1Plain, Http2], &[Http1Plain, Http2]),
+        (&[Http1Plain], &[Http1Plain]),
+    ];
+    for (carriers, accepts) in steps {
+        for index in 0..leaves.len() {
+            let old = members.remove(index);
+            let succeeded = old.stop(&group[index].1).await?;
+            assert!(succeeded > 0, "{carriers:?}: relay {index} never called");
+            let new = Member::start(index, &group, &pki, &leaves, carriers, accepts).await?;
+            members.insert(index, new);
+            sleep(Duration::from_millis(100)).await;
+        }
+        // Those that changed before the others got there move on by themselves.
+        for (index, member) in members.iter().enumerate() {
+            let moved = async {
+                loop {
+                    let stats = member.client.pool_stats().await;
+                    let mut used = stats.pooled_connections.iter();
+                    if used.len() == 2 && used.all(|used| used.carrier == carriers[0]) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            };
+            assert!(
+                timeout(PATIENCE, moved).await.is_ok(),
+                "relay {index} never got to {carriers:?}"
+            );
+        }
+    }
+    for (member, (_, changes)) in members.into_iter().zip(group.iter()) {
+        member.stop(changes).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

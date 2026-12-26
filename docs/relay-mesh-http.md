@@ -1,8 +1,8 @@
 # HTTP/1.1, HTTP/2 and HTTP/3 between relays
 
 Relays of one cluster forward work to each other. They use HTTP/3 unless you
-configure another version. This page says which to choose, what each costs and
-how it was measured.
+configure another version, or a list of them. This page says which to choose,
+what each costs and how it was measured.
 
 ## Choose one
 
@@ -20,19 +20,51 @@ On a link of 20 ms or more that can lose packets, also set
 
 ```toml
 [cluster]
-peer_transport = "http2"             # what this relay reaches the others over
-peer_accept = ["http3", "http2"]     # what it takes from them; absent = only peer_transport
+peer_transport = ["http2", "http3"]  # what this relay reaches the others over, the preferred one first
+peer_accept = ["http3", "http2"]     # what it takes from them; absent = what peer_transport names
 peer_congestion = "bbr"              # or "cubic", the default
 ```
 
-- **There is no fallback.** A relay uses only its `peer_transport`. If another
-  relay does not accept it, `/readyz` fails and the log says which transport
-  could not reach the peer and why.
+One name, such as `peer_transport = "http2"`, is a list of one. A relay inside
+your own server reads the same settings: see the
+[embedding guide](embedding-guide.md#4-cluster-mode).
+
+- **Each pair of relays uses the first one of the list that works.** The next
+  one is tried when a transport is refused, or has not connected after a
+  second. What worked is remembered and tried first the next time.
+- **It returns to a preferred one by itself.** While a relay uses another one,
+  it tries those before it again beside it: after 30 seconds, then after twice
+  as long each time, up to 10 minutes. One that keeps failing soon after such a
+  return is tried less and less often, so calls do not swing back and forth.
+- **New calls move and open ones stay.** A call is never sent again on another
+  transport. When a connection dies, the calls on it fail, as they do with one
+  transport.
+- **Nothing outside the list is used.** Someone between two relays can block a
+  transport and so choose among those listed, but nothing else. List a plain
+  one only if you would also use it alone.
+- **If none of the list works**, `/readyz` fails and the log says what happened
+  to each.
 - **Ports.** HTTP/3 uses the UDP port in `peer_bind`. The others share the TCP
   port with the same number.
 - **To change a running cluster**, first add the new transport to
   `peer_accept` on every relay, restarting one at a time. Then change
-  `peer_transport` on each.
+  `peer_transport` on each. Relays from before December 26, 2026 take only
+  HTTP/3, so keep it in the list until they are gone.
+
+The list is in your order. A relay does not measure which one is faster.
+
+### See what is in use
+
+The log line `chose how to reach a relay peer` names the peer, the transport,
+the one before it and the preferred one, each time that changes. The metric
+`tunnel_relay_peer_connections{transport="http2"}` counts the connections over
+each listed transport.
+
+### How many calls
+
+A pair of relays keeps one connection each way, and it takes 128 calls at a
+time, on every transport. The next call waits for a place. A long-lived socket,
+such as an open terminal, holds its place as long as it is open.
 
 ## What "plain" leaves open
 
@@ -63,6 +95,9 @@ HTTP/1.1 alone carries one exchange at a time, so a relay would need a
 connection for each open device socket, and there can be thousands. One
 WebSocket with HTTP/2 inside it avoids that.
 
+Each stream may have 384 KiB under way over TCP, and 258 KiB over HTTP/3. A
+stream that nobody reads holds no more than that, and never holds up another.
+
 A relay reads the first byte of a TCP connection to tell them apart. It closes
 a connection for one that it does not accept. A TCP peer that stops answering
 is noticed in the same 15 seconds as an HTTP/3 one.
@@ -71,6 +106,10 @@ is noticed in the same 15 seconds as an HTTP/3 one.
 
 On a clean link the version hardly matters. On a far link that loses packets,
 how the sender reacts to loss decides nearly everything.
+
+These numbers are from commit `67972212`, before HTTP/3 between relays got a
+smaller window for each stream, which slows one large HTTP/3 transfer. The
+others had 1.25 MB then and have 384 KiB now.
 
 ### Far links
 

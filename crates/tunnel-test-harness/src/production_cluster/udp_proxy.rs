@@ -29,9 +29,8 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
-use tunnel_transport::PeerCarrier;
 
-use super::peer_transport_from_env;
+use super::peers_use_tcp;
 use crate::{HarnessError, Result};
 
 const MAX_CLIENT_FLOWS: usize = 32;
@@ -103,7 +102,7 @@ impl UdpFaultProxy {
         crate::c11_capture::record_udp_endpoint_sentinel(address)?;
         let drop_packets = Arc::new(AtomicBool::new(false));
         let (drop_clients, drop_clients_rx) = watch::channel(HashSet::new());
-        let tcp = if peer_transport_from_env()? == PeerCarrier::Http3 {
+        let tcp = if !peers_use_tcp()? {
             None
         } else {
             let listener = TcpListener::bind(address).await?;

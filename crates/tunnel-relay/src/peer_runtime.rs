@@ -1458,6 +1458,19 @@ impl PeerRuntime {
         }
     }
 
+    /// How many connections take new requests over each listed transport.
+    pub(crate) async fn connections_by_transport(&self) -> Vec<(&'static str, usize)> {
+        let open = self.client.pool_stats().await.pooled_connections;
+        let over = |carrier| {
+            let mut count = 0;
+            for connection in &open {
+                count += usize::from(connection.carrier == carrier && !connection.closed);
+            }
+            (carrier.as_str(), count)
+        };
+        self.client.carriers().into_iter().map(over).collect()
+    }
+
     /// What this relay may reach the others over, the preferred one first.
     #[must_use]
     pub fn peer_transports(&self) -> String {

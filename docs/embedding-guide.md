@@ -253,8 +253,8 @@ allowed_ports = [8443]                           # default [8443]; must contain 
 # require_private_ip = true                      # default; must stay true when allowed_hosts is empty
 
 # What the instances use between them (relay-mesh-http.md). Every instance must accept what the others use.
-# peer_transport = "http3"                       # or http2, http1, http2-plain, http1-plain
-# peer_accept = ["http3"]                        # absent = only peer_transport
+# peer_transport = "http3"                       # or http2, http1, http2-plain, http1-plain, or a list, the preferred one first
+# peer_accept = ["http3"]                        # absent = what peer_transport names
 # peer_congestion = "cubic"                      # or bbr, for long links that lose packets
 
 # Optional [cluster] timings; each defaults to its maximum.
@@ -529,7 +529,7 @@ Every embedded relay is a cluster member, including when you run one instance. [
 ### 4.1 The peer listener
 
 - Each instance binds `[cluster].peer_bind`, a **UDP** socket, and speaks HTTP/3 over QUIC (TLS 1.3, mutual certificate authentication) to the other instances on it. It also opens a second UDP socket on the same IP address with an ephemeral port for its outbound peer connections.
-- **Every instance must reach every other instance's `peer_endpoint` over UDP**, in both directions. There is no automatic fallback: a blocked peer path makes instances unready. Where UDP is not possible, set `cluster.peer_transport` to one of the TCP ones on every instance ([relay-mesh-http.md](relay-mesh-http.md)); the rest of this section then applies to the TCP port of the same number.
+- **Every instance must reach every other instance's `peer_endpoint` over UDP**, in both directions. A blocked peer path makes instances unready, unless `cluster.peer_transport` lists another transport that works. For example, `peer_transport = ["http3", "http2"]` on every instance uses HTTP/2 over TCP where UDP does not pass, and `peer_transport = "http2"` needs no UDP at all. `http1`, `http2-plain` and `http1-plain` are the others ([relay-mesh-http.md](relay-mesh-http.md)). What this section says of the UDP port then applies to the TCP port of the same number too.
 - Firewall: allow UDP to the peer port from the other instances' addresses, and replies to their ephemeral source ports (a stateful rule on the peer port is enough). Do not expose the peer port to the internet or route it through the public load balancer.
 - **Choose a peer port below the operating system's ephemeral range** (Linux 32768 to 60999 by default, macOS and Windows 49152 to 65535). The port is bound without address reuse, and UDP has no `TIME_WAIT`, so it is free the moment the previous process is gone; but while the relay is down the system may hand a port inside that range to any outgoing UDP socket on the host, and the restart then fails with `the cluster peer listener could not bind its UDP socket ([cluster].peer_bind): Address already in use`. The repository's local gate takes its peer ports from that range and once lost a restart this way (task row E1-49, still open: the cause is derived, the occurrence was not reproduced).
 - The default accepted peer port is `8443` (`endpoint_policy.allowed_ports`). By default a peer endpoint must be a **private IP literal**; to use DNS names list them in `endpoint_policy.allowed_hosts`.

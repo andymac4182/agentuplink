@@ -2901,6 +2901,18 @@ consumer_tls_private_key = "consumer-key.pem"
         );
         assert_eq!(list.accepted_peer_transports(), list.peer_transport);
 
+        // A relay inside a host's own server is configured the same way.
+        let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]").replacen(
+            "[cluster]",
+            "[cluster]\npeer_transport = [\"http2-plain\", \"http2\"]",
+            1,
+        );
+        let embedded = ServeConfig::parse(&embedded).unwrap();
+        assert_eq!(
+            embedded.cluster.expect("the table").peer_transport,
+            [PeerCarrier::Http2Plain, PeerCarrier::Http2]
+        );
+
         for refused in [
             "peer_transport = \"http\"",
             "peer_transport = []",
