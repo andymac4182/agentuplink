@@ -40,7 +40,7 @@ use super::{
 const OWNER_LEASE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OwnerReadMode {
+pub(super) enum OwnerReadMode {
     /// Answer from the real memory catalog.
     Authoritative,
     /// The read itself fails (authority unreachable).
@@ -71,14 +71,14 @@ impl OwnerReadMode {
 /// A memory catalog whose owner renewal can lose its reply after committing
 /// and whose owner read can be steered, with every owner-affecting call
 /// counted so replay is observable.
-struct LostReplyCatalog {
+pub(super) struct LostReplyCatalog {
     inner: MemoryCatalog,
     lose_renew_reply: AtomicBool,
     /// The next claims commit and report an unknown outcome.
     lose_claim_replies: AtomicUsize,
     claim_calls: AtomicUsize,
     renew_calls: AtomicUsize,
-    current_owner_calls: AtomicUsize,
+    pub(super) current_owner_calls: AtomicUsize,
     /// An [`OwnerReadMode`] discriminant.
     owner_read: AtomicU8,
     /// The authority is away for owner releases: each one fails.
@@ -102,8 +102,12 @@ struct LostReplyCatalog {
 
 impl LostReplyCatalog {
     fn new() -> Self {
+        Self::over(MemoryCatalog::new())
+    }
+
+    pub(super) fn over(inner: MemoryCatalog) -> Self {
         Self {
-            inner: MemoryCatalog::new(),
+            inner,
             lose_renew_reply: AtomicBool::new(false),
             lose_claim_replies: AtomicUsize::new(0),
             claim_calls: AtomicUsize::new(0),
@@ -123,7 +127,7 @@ impl LostReplyCatalog {
         }
     }
 
-    fn set_owner_read(&self, mode: OwnerReadMode) {
+    pub(super) fn set_owner_read(&self, mode: OwnerReadMode) {
         self.owner_read.store(mode as u8, Ordering::Release);
     }
 }

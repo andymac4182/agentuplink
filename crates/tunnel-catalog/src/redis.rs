@@ -3468,6 +3468,14 @@ impl Catalog for RedisCatalog {
         self.read_device_standings(devices, at).await
     }
 
+    async fn device_standing(
+        &self,
+        device: &DeviceQuery,
+        at: DateTime<Utc>,
+    ) -> Result<DeviceStanding, CatalogError> {
+        self.read_device_standing(device, at).await
+    }
+
     async fn issue_attachment_ticket(
         &self,
         request: &AttachmentTicketIssueRequest,

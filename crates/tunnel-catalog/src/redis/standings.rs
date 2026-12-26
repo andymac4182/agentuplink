@@ -7,7 +7,7 @@
 //! answer to the first says that the way is open for the others too.
 
 use super::{
-    CachedReadOnlyScript, CatalogError, LazyLock, MAX_AUTHORITY_CALLER_LAG_US,
+    AuthorityLane, CachedReadOnlyScript, CatalogError, LazyLock, MAX_AUTHORITY_CALLER_LAG_US,
     MAX_AUTHORITY_CLOCK_SKEW_US, RedisCatalog, SCRIPT_CURRENT_OWNER, SCRIPT_RESOLVE_DEVICE,
     bound_run_id, datetime_micros, parse_identity_reply, parse_owner_reply, valid_fingerprint,
 };
@@ -40,8 +40,31 @@ pub(super) static SCRIPT: LazyLock<CachedReadOnlyScript> =
     LazyLock::new(|| CachedReadOnlyScript::new(&SOURCE));
 
 impl RedisCatalog {
+    /// One device, as [`Self::read_device_standings`] reads many.
+    pub(super) async fn read_device_standing(
+        &self,
+        device: &DeviceQuery,
+        at: DateTime<Utc>,
+    ) -> Result<DeviceStanding, CatalogError> {
+        let lane = self.maintenance_lane();
+        let read = self.read_standings_on(lane, std::slice::from_ref(device), at);
+        read.await?
+            .pop()
+            .ok_or_else(|| CatalogError::Serialization("invalid Redis standings reply".into()))?
+    }
+
     pub(super) async fn read_device_standings(
         &self,
+        devices: &[DeviceQuery],
+        at: DateTime<Utc>,
+    ) -> Result<Vec<Result<DeviceStanding, CatalogError>>, CatalogError> {
+        self.read_standings_on(&self.maintenance_connections[0], devices, at)
+            .await
+    }
+
+    async fn read_standings_on(
+        &self,
+        lane: &AuthorityLane,
         devices: &[DeviceQuery],
         at: DateTime<Utc>,
     ) -> Result<Vec<Result<DeviceStanding, CatalogError>>, CatalogError> {
@@ -74,9 +97,8 @@ impl RedisCatalog {
             MAX_AUTHORITY_CLOCK_SKEW_US.to_string(),
             MAX_AUTHORITY_CALLER_LAG_US.to_string(),
         ];
-        let rows: Vec<(Vec<String>, Vec<String>)> = self.maintenance_connections[0]
-            .query_evalsha(&SCRIPT, &keys, &args)
-            .await?;
+        let rows: Vec<(Vec<String>, Vec<String>)> =
+            lane.query_evalsha(&SCRIPT, &keys, &args).await?;
         if rows.len() != devices.len() {
             return Err(CatalogError::Serialization(
                 "invalid Redis standings reply".into(),

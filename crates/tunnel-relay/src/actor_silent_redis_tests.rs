@@ -437,7 +437,6 @@ async fn a_device_revoked_in_the_middle_of_a_rotation_gets_nothing_new() {
         rotation.attempt = Some(fixture.next_attempt());
         let session = fixture.actor.session_mut(&fixture.key).unwrap();
         session.rotation = Some(rotation);
-        let owner = session.owner.clone();
         let spki_fingerprint = session.identity.spki_fingerprint.clone();
         let (tenant_id, device_id) = (fixture.key.tenant_id, fixture.key.device_id);
         let catalog = fixture.actor.catalog.clone();
@@ -475,19 +474,14 @@ async fn a_device_revoked_in_the_middle_of_a_rotation_gets_nothing_new() {
             let told = fixture.permission(stream).await;
             assert_eq!(confirmed(&told), !revoked, "stream {stream}: {told:?}");
         }
-        let ticket = tunnel_catalog::AttachmentTicketIssueRequest {
+        // The word that a new data connection waits for.
+        let device = tunnel_catalog::DeviceQuery {
             tenant_id,
             device_id,
             spki_fingerprint,
-            owner,
-            generation: GENERATION + 1,
-            connection_id: "next".into(),
-            purpose: "rotation-candidate".into(),
-            binding_digest: "a".repeat(64),
-            expires_at: Utc::now() + Duration::seconds(5),
         };
-        let ticket = catalog.issue_attachment_ticket(&ticket).await;
-        assert_eq!(ticket.is_err_and(|error| !error.is_no_answer()), revoked);
+        let standing = catalog.device_standing(&device, Utc::now()).await.unwrap();
+        assert_eq!(standing.identity.is_none(), revoked);
 
         if revoked {
             let lease = fixture.actor.options.owner_lease;

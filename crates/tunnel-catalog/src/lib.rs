@@ -388,6 +388,20 @@ pub trait Catalog: Send + Sync {
         Ok(())
     }
 
+    /// The credential and the owner of this device, both of one moment where
+    /// the catalog can. A data connection is let in on this answer.
+    async fn device_standing(
+        &self,
+        device: &DeviceQuery,
+        at: DateTime<Utc>,
+    ) -> Result<DeviceStanding, CatalogError> {
+        let identity = self.resolve_device(&device.spki_fingerprint, at).await?;
+        let owner = self
+            .current_owner(device.tenant_id, device.device_id, at)
+            .await?;
+        Ok(DeviceStanding { identity, owner })
+    }
+
     /// The credential and the owner of each of these devices, at most
     /// [`MAX_DEVICE_STANDINGS`], in their order. An error of one device is its
     /// own; without an answer there is one error for all.
@@ -398,13 +412,7 @@ pub trait Catalog: Send + Sync {
     ) -> Result<Vec<Result<DeviceStanding, CatalogError>>, CatalogError> {
         let mut standings = Vec::with_capacity(devices.len());
         for device in devices {
-            let read = async {
-                let identity = self.resolve_device(&device.spki_fingerprint, at).await?;
-                let owner = self.current_owner(device.tenant_id, device.device_id, at);
-                let owner = owner.await?;
-                Ok(DeviceStanding { identity, owner })
-            };
-            match read.await {
+            match self.device_standing(device, at).await {
                 Err(error) if CatalogError::is_no_answer(&error) => return Err(error),
                 read => standings.push(read),
             }

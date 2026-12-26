@@ -534,7 +534,7 @@ mod tests {
             HttpGroupAvailability::Offline
         );
         assert!(matches!(
-            actor.start_rotation(&key, None, "policy_timer", None),
+            actor.start_rotation(&key, None, "policy_timer"),
             RotationStart::Failed(AUTHORITY_UNAVAILABLE)
         ));
         actor.tick().await;

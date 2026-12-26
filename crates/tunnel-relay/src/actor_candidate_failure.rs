@@ -45,10 +45,6 @@ pub(super) struct AttemptView<'a> {
     pub(super) candidate_attached: bool,
     /// `ROTATE_ABORT` for this attempt was already queued.
     pub(super) abort_sent: bool,
-    /// The attempt's `ROTATE_PREPARE` was queued.  Before that (its ticket
-    /// is still being issued) the connector has never heard of the attempt
-    /// (task row M6-C275).
-    pub(super) prepare_published: bool,
 }
 
 /// Why a report changed nothing.
@@ -67,9 +63,6 @@ pub(super) enum Ignored {
     /// The abort was already sent: a duplicate report, or one that crossed
     /// the owner's own decision.
     AbortSent,
-    /// The attempt's `ROTATE_PREPARE` has not been queued: the connector
-    /// cannot have dialled a candidate for an attempt it was never sent.
-    Unpublished,
     /// The pure machine refused the abort (its deadline had passed).
     Refused,
 }
@@ -82,7 +75,6 @@ impl Ignored {
             Self::Recovering => "recovering",
             Self::NotPreparing => "not_preparing",
             Self::AbortSent => "abort_sent",
-            Self::Unpublished => "unpublished",
             Self::Refused => "refused",
         }
     }
@@ -122,9 +114,6 @@ pub(super) fn decide(view: AttemptView<'_>, reported: &RotationAttemptIdentity) 
     }
     if view.phase != RotationPhase::Preparing {
         return Decision::Ignore(Ignored::NotPreparing);
-    }
-    if !view.prepare_published {
-        return Decision::Ignore(Ignored::Unpublished);
     }
     Decision::Abort
 }
@@ -174,7 +163,6 @@ mod tests {
             recovering: false,
             candidate_attached: false,
             abort_sent: false,
-            prepare_published: true,
         }
     }
 
@@ -182,21 +170,6 @@ mod tests {
     fn only_the_current_unattached_preparing_attempt_is_aborted() {
         let current = attempt("rotation-2", "session");
         assert_eq!(decide(preparing(&current), &current), Decision::Abort);
-    }
-
-    /// M6-C275: the owner reserves an attempt before it can publish it.  A
-    /// report naming it cannot come from a connector that dialled for it.
-    #[test]
-    fn a_report_for_an_attempt_whose_prepare_was_never_queued_is_ignored() {
-        let current = attempt("rotation-2", "session");
-        let view = AttemptView {
-            prepare_published: false,
-            ..preparing(&current)
-        };
-        assert_eq!(
-            decide(view, &current),
-            Decision::Ignore(Ignored::Unpublished)
-        );
     }
 
     #[test]
@@ -208,7 +181,6 @@ mod tests {
             recovering: false,
             candidate_attached: false,
             abort_sent: false,
-            prepare_published: true,
         };
         assert_eq!(
             decide(view, &reported),
@@ -236,7 +208,6 @@ mod tests {
         let view = AttemptView {
             phase: RotationPhase::Aborting,
             abort_sent: true,
-            prepare_published: true,
             ..preparing(&current)
         };
         assert_eq!(decide(view, &current), Decision::Ignore(Ignored::AbortSent));

@@ -6,7 +6,6 @@
 //! no public HTTP endpoint and never stores payloads or credentials.
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::{sync::OnceLock, time::Instant};
 use tunnel_protocol::rotation::{RecoveryReason, RotationPhase};
 use tunnel_protocol::rotation_control::RotationAttemptIdentity;
@@ -788,39 +787,4 @@ pub(crate) fn monotonic_millis_at(instant: Instant) -> u64 {
 /// an attempt identity to the exact owner token.
 pub(crate) fn owner_id(owner: &tunnel_catalog::OwnerToken) -> String {
     wire::owner_id(owner)
-}
-
-/// Build the bounded digest carried in the catalog's attachment-ticket
-/// binding.  The opaque ticket itself never enters diagnostics or Redis
-/// routing metadata; this digest commits the complete physical attachment
-/// context that the owner will present again at consume time.
-pub(crate) fn attachment_binding_digest(
-    owner: &tunnel_catalog::OwnerToken,
-    generation: u64,
-    connection_id: &str,
-    purpose: &str,
-) -> String {
-    let mut digest = Sha256::new();
-    digest.update(serde_json::to_vec(owner).expect("OwnerToken is serializable"));
-    digest.update(generation.to_be_bytes());
-    digest.update(connection_id.as_bytes());
-    digest.update([0]);
-    digest.update(purpose.as_bytes());
-    tunnel_protocol::encode_hex_32(digest.finalize().as_ref())
-}
-
-/// Compute the catalog locator digest for an opaque attachment ticket.  Only
-/// the digest is retained for routing/diagnostics; callers must still present
-/// the opaque value to the catalog's atomic consume operation.
-pub(crate) fn attachment_ticket_digest(ticket: &str) -> String {
-    tunnel_protocol::encode_hex_32(Sha256::digest(ticket.as_bytes()).as_ref())
-}
-
-pub(crate) fn attachment_locator_matches(ticket: &str, locator_digest: &str) -> bool {
-    locator_digest.len() == 64
-        && locator_digest
-            .as_bytes()
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        && locator_digest == attachment_ticket_digest(ticket)
 }

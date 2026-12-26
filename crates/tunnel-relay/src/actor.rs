@@ -20,10 +20,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
-    AttachmentTicket, AttachmentTicketBinding, AttachmentTicketConsumeRequest,
-    AttachmentTicketIssueRequest, AuthenticatedConsumer, CatalogError, ConsumedAttachmentTicket,
-    DeviceIdentity, GrantSnapshot, OwnerClaim, OwnerClaimRequest, OwnerToken, SharedCatalog,
-    UnknownWriteCause,
+    AuthenticatedConsumer, CatalogError, DeviceIdentity, GrantSnapshot, OwnerClaim,
+    OwnerClaimRequest, OwnerToken, SharedCatalog, UnknownWriteCause,
 };
 use tunnel_protocol::control_journal::{
     ControlJournal, JournalError, Observation as JournalObservation,
@@ -306,7 +304,6 @@ const _: () = assert!(
         == tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS + 4
 );
 const MAX_ECHO_RESPONSE_EXTRA_BYTES: usize = 256;
-const INITIAL_ATTACHMENT_PURPOSE: &str = "initial";
 const CLEANUP_QUEUE_CAPACITY: usize = 64;
 const CLEANUP_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 const CLEANUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1056,8 +1053,7 @@ mod owner_fencing_tests {
             Err(OwnerFenceRefusal::Unexpected)
         );
         assert_eq!(state, OwnerFencing::NotRequired);
-        assert!(!state.is_cluster() && state.is_settled());
-        assert!(!state.is_acknowledged() && !state.is_awaiting_ack());
+        assert!(state.is_settled() && !state.is_awaiting_ack());
         assert!(!state.handshake_expired(Instant::now()));
         assert_eq!(
             OwnerFenceRefusal::Unexpected.code(),
@@ -1070,8 +1066,7 @@ mod owner_fencing_tests {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
         let (mut state, ack) = awaiting(deadline);
-        assert!(state.is_cluster() && state.is_awaiting_ack());
-        assert!(!state.is_settled() && !state.is_acknowledged());
+        assert!(state.is_awaiting_ack() && !state.is_settled());
         assert!(!state.handshake_expired(now));
         assert!(state.handshake_expired(deadline));
 
@@ -1080,8 +1075,7 @@ mod owner_fencing_tests {
             Ok(OwnerFenceAccepted::Committed)
         );
         assert!(matches!(&state, OwnerFencing::Fenced { ack: kept, .. } if *kept == ack));
-        assert!(state.is_cluster() && state.is_settled() && state.is_acknowledged());
-        assert!(!state.is_awaiting_ack());
+        assert!(state.is_settled() && !state.is_awaiting_ack());
         // A fenced session has no handshake deadline left to pass.
         assert!(!state.handshake_expired(deadline + Duration::from_secs(60)));
     }
@@ -4041,14 +4035,8 @@ type ChallengeAuthority = (
 );
 type ChallengeAuthorizationResult = Result<ChallengeAuthority, String>;
 
-type RegisterResolvedResult = Result<
-    (
-        DeviceIdentity,
-        tunnel_catalog::OwnerClaim,
-        Option<AttachmentTicket>,
-    ),
-    RegisterControlFailure,
->;
+type RegisterResolvedResult =
+    Result<(DeviceIdentity, tunnel_catalog::OwnerClaim), RegisterControlFailure>;
 
 enum RegisterControlFailure {
     OwnerBusy,
@@ -4061,15 +4049,11 @@ impl From<RelayError> for RegisterControlFailure {
         Self::Relay(error)
     }
 }
-type AttachResolvedResult = Result<
-    (
-        Option<DeviceIdentity>,
-        Option<tunnel_catalog::OwnerClaim>,
-        Option<ConsumedAttachmentTicket>,
-    ),
-    String,
->;
+type AttachResolvedResult = Result<tunnel_catalog::DeviceStanding, String>;
 
+/// One data connection's way in, given to the exit over its control
+/// connection. It lives in the relay that made it and nowhere else, works
+/// once, and is worthless when that relay restarts, as its session is.
 #[derive(Clone)]
 struct Ticket {
     value: String,
@@ -4088,16 +4072,8 @@ struct Ticket {
     phase: TicketPhase,
     owner: OwnerToken,
     /// Which data socket the ticket admits and, for a candidate, the
-    /// protocol purpose it was issued for.  Relay memory only: neither the
-    /// catalog record nor any wire message is built from it.
+    /// protocol purpose it was issued for.
     kind: TicketKind,
-    /// The catalog purpose is kept separately from the protocol enum because
-    /// initial attachment is not a rotation purpose.  It is part of the
-    /// authoritative consume binding and never appears in diagnostics.
-    catalog_purpose: String,
-    binding_digest: String,
-    locator_digest: String,
-    authority: TicketAuthority,
 }
 
 /// Where a data-attachment ticket is between being issued and leaving the
@@ -4163,16 +4139,6 @@ impl TicketKind {
     }
 }
 
-/// Who holds the authoritative copy of a ticket.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TicketAuthority {
-    /// This relay alone: the ticket exists only in the actor's table.
-    Relay,
-    /// The catalog: the ticket is also consumed there, atomically, against
-    /// its full binding.
-    Catalog,
-}
-
 impl Ticket {
     /// The only place a ticket's phase changes.
     fn transition(&mut self, event: TicketEvent) -> Result<(), IllegalTicketTransition> {
@@ -4188,33 +4154,19 @@ impl Ticket {
         self.kind.candidate_purpose().is_some()
     }
 
-    fn is_catalog_backed(&self) -> bool {
-        self.authority == TicketAuthority::Catalog
-    }
-
     fn scope(&self) -> DeviceScope {
         DeviceScope::new(self.tenant_id, self.device_id)
     }
-
-    fn catalog_binding(&self) -> AttachmentTicketBinding {
-        AttachmentTicketBinding {
-            tenant_id: self.tenant_id,
-            device_id: self.device_id,
-            spki_fingerprint: self.spki.clone(),
-            owner: self.owner.clone(),
-            generation: self.generation,
-            connection_id: self.connection_id.clone(),
-            purpose: self.catalog_purpose.clone(),
-            binding_digest: self.binding_digest.clone(),
-        }
-    }
 }
+
+/// Before the first repeat of a ticket's check that got no answer; each one
+/// after it waits twice as long.
+const TICKET_CHECK_PAUSE: Duration = Duration::from_millis(100);
 
 /// The owner-fence handshake of one device session.
 ///
 /// M7 cluster profile is selected by the optional cluster configuration;
-/// M1/M2 development sessions retain their existing local ticket path and
-/// need no fence.  Owner fencing is a persistent session latch.  Its bounded
+/// M1/M2 development sessions need no fence.  Owner fencing is a persistent session latch.  Its bounded
 /// deadline exists only while waiting for the initial OWNER_FENCED
 /// acknowledgement; ongoing dispatch freshness remains challenge-bound
 /// authorization.
@@ -4266,20 +4218,10 @@ enum OwnerFenceAccepted {
 }
 
 impl OwnerFencing {
-    /// Whether this is a cluster-profile session.
-    fn is_cluster(&self) -> bool {
-        !matches!(self, Self::NotRequired)
-    }
-
     /// The fence is not outstanding: none is required, or it was
     /// acknowledged.
     fn is_settled(&self) -> bool {
         !matches!(self, Self::AwaitingAck { .. })
-    }
-
-    /// A cluster-profile session whose fence the connector acknowledged.
-    fn is_acknowledged(&self) -> bool {
-        matches!(self, Self::Fenced { .. })
     }
 
     /// A cluster-profile session still waiting for OWNER_FENCED: nothing may
@@ -4447,7 +4389,6 @@ impl DeviceSession {
             && self.rotation.as_ref().is_none_or(|rotation| {
                 rotation.state.phase() == RotationPhase::Active
                     && rotation.attempt.is_none()
-                    && rotation.pending_ticket.is_none()
                     && rotation.barrier_rx.is_none()
                     && rotation.recovery.is_none()
                     && rotation.candidate.is_none()
@@ -4998,15 +4939,6 @@ type PendingConsumerRecord = (Vec<u8>, StreamWriteReply);
 /// * `attempt_deadline_ms` follows the control journal, which a recovery
 ///   begin or retry replaces only when a journal for the episode deadline
 ///   can be built.
-/// * `pending_ticket` is the catalog issue in flight.  While it names the
-///   current `Preparing` attempt, that attempt is unpublished: its
-///   `ROTATE_PREPARE` has not been queued and the connector has never heard
-///   of it.  Its result, a recovery begin or the local retirement of the
-///   unpublished attempt at its handshake deadline clears it
-///   (`retire_unpublished_attempt`: no `ROTATE_ABORT`, no wait for
-///   `ROTATE_ABORTED`).  A result that returns for an attempt that is no
-///   longer waiting for a candidate is discarded by `finish_catalog_ticket`
-///   (M6-C275).
 /// * `candidate`, the bounded temporary third socket, attaches in
 ///   `Preparing` (rotation) or `Recovering` (recovery), is held through
 ///   `Quiescing`, `Draining`, `Committing` and `Aborting`, and leaves by
@@ -5059,9 +4991,6 @@ struct RotationRuntime {
     /// The size of the phase message that the control queue refused last, so
     /// that it is built again only when it fits. Every inbound frame asks.
     refused_control_bytes: Option<usize>,
-    /// Boxed, like `recovery`: every session has this struct, and nearly
-    /// all of them have neither.
-    pending_ticket: Option<Box<PendingCatalogTicket>>,
     journal: ControlJournal,
     /// The carrier has closed and writes are frozen. No recovery roster
     /// exists until all earlier OPENs have an outcome on the control FIFO.
@@ -5103,19 +5032,6 @@ struct PendingRecovery {
     owed_end: Option<Box<ControlMessage>>,
 }
 
-/// A catalog issue is asynchronous so the actor never waits on Redis while
-/// holding rotation state.  The pure attempt is reserved first; this bounded
-/// record retains the exact purpose/context until the catalog result returns.
-#[derive(Clone)]
-struct PendingCatalogTicket {
-    attempt: RotationAttemptIdentity,
-    purpose: DataAttachmentPurpose,
-    catalog_purpose: String,
-    binding_digest: String,
-    reply_to: String,
-    request: Option<ControlMessage>,
-}
-
 struct RotationTombstone {
     attempt: RotationAttemptIdentity,
     deadline_ms: u64,
@@ -5140,7 +5056,6 @@ enum RotationJournalDecision {
 #[derive(Debug)]
 enum RotationStart {
     Started(String),
-    Pending,
     Rejected,
     /// The pure machine consumed an attempt that can never be published to
     /// the connector, or closed itself.  The caller must end the session with
@@ -5584,11 +5499,6 @@ enum Command {
         ticket: String,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
     },
-    CatalogTicketResolved {
-        key: SessionKey,
-        attempt: RotationAttemptIdentity,
-        result: Result<AttachmentTicket, CatalogError>,
-    },
     ChallengeAuthorized {
         key: SessionKey,
         challenge: DeviceChallenge,
@@ -5752,7 +5662,6 @@ impl Command {
             Self::InboundControl { key, .. }
             | Self::DisconnectControl(key)
             | Self::RetryRecovery { key }
-            | Self::CatalogTicketResolved { key, .. }
             | Self::ChallengeAuthorized { key, .. }
             | Self::MaintenanceResult { key, .. }
             | Self::OwnerWriteReconciled { key, .. }
@@ -5811,7 +5720,7 @@ impl Command {
             Self::RegisterResolved {
                 result, device_id, ..
             } => match result.as_ref() {
-                Ok((device, _, _)) => {
+                Ok((device, _)) => {
                     HttpMaintenanceScope::Session(DeviceScope::new(device.tenant_id, *device_id))
                 }
                 Err(_) => HttpMaintenanceScope::None,
@@ -8396,13 +8305,6 @@ impl RelayActor {
                 let refused = self.begin_attach_forwarded_data(device, spki, ticket, response);
                 self.end_session_left_without_data(refused).await;
             }
-            Command::CatalogTicketResolved {
-                key,
-                attempt,
-                result,
-            } => {
-                self.finish_catalog_ticket(&key, &attempt, result).await;
-            }
             Command::InboundControl { key, message } => self.inbound_control(key, message).await,
             Command::InboundData { carrier, prepared } => {
                 self.inbound_prepared_data(carrier, prepared).await
@@ -8838,7 +8740,6 @@ impl RelayActor {
         let command_tx = self.command_tx.clone();
         let options = self.options.clone();
         let data_connection_id = wire::random_token();
-        let cluster_profile = options.cluster.is_some();
         let cancel = self.options.shutdown.clone();
         let node_fence = Arc::clone(&self.node_fence);
         // Parked before the task exists, so a task aborted mid-claim with the
@@ -8915,42 +8816,7 @@ impl RelayActor {
                         ));
                     }
                 };
-                let ticket = if cluster_profile {
-                    let expires_at = at
-                        + ChronoDuration::from_std(wire::TICKET_TTL)
-                            .map_err(|_| RelayError::Config("ticket TTL is invalid".into()))?;
-                    let purpose = INITIAL_ATTACHMENT_PURPOSE.to_owned();
-                    let binding_digest = runtime::attachment_binding_digest(
-                        &claim.token,
-                        1,
-                        &data_connection_id,
-                        &purpose,
-                    );
-                    match catalog
-                        .issue_attachment_ticket(&AttachmentTicketIssueRequest {
-                            tenant_id: device_identity.tenant_id,
-                            device_id,
-                            spki_fingerprint: spki.clone(),
-                            owner: claim.token.clone(),
-                            generation: 1,
-                            connection_id: data_connection_id.clone(),
-                            purpose,
-                            binding_digest,
-                            expires_at,
-                        })
-                        .await
-                    {
-                        Ok(ticket) => Some(ticket),
-                        Err(error) => {
-                            return Err(RegisterControlFailure::RelayAfterOwnerClaim(
-                                RelayError::Catalog(error.to_string()),
-                            ));
-                        }
-                    }
-                } else {
-                    None
-                };
-                Ok((device_identity, claim, ticket))
+                Ok((device_identity, claim))
             }
             .await;
             send_background_command(
@@ -9028,7 +8894,6 @@ impl RelayActor {
         let device_id = device.device_id;
         let tenant_id = device.tenant_id;
         let data_connection_id = wire::random_token();
-        let cluster_profile = options.cluster.is_some();
         let cancel = self.options.shutdown.clone();
         let node_fence = Arc::clone(&self.node_fence);
         // Parked before the task exists, so a task aborted mid-claim with the
@@ -9092,42 +8957,7 @@ impl RelayActor {
                         ));
                     }
                 };
-                let ticket = if cluster_profile {
-                    let expires_at = at
-                        + ChronoDuration::from_std(wire::TICKET_TTL)
-                            .map_err(|_| RelayError::Config("ticket TTL is invalid".into()))?;
-                    let purpose = INITIAL_ATTACHMENT_PURPOSE.to_owned();
-                    let binding_digest = runtime::attachment_binding_digest(
-                        &claim.token,
-                        1,
-                        &data_connection_id,
-                        &purpose,
-                    );
-                    match catalog
-                        .issue_attachment_ticket(&AttachmentTicketIssueRequest {
-                            tenant_id: device.tenant_id,
-                            device_id,
-                            spki_fingerprint: spki.clone(),
-                            owner: claim.token.clone(),
-                            generation: 1,
-                            connection_id: data_connection_id.clone(),
-                            purpose,
-                            binding_digest,
-                            expires_at,
-                        })
-                        .await
-                    {
-                        Ok(ticket) => Some(ticket),
-                        Err(error) => {
-                            return Err(RegisterControlFailure::RelayAfterOwnerClaim(
-                                RelayError::Catalog(error.to_string()),
-                            ));
-                        }
-                    }
-                } else {
-                    None
-                };
-                Ok((device, claim, ticket))
+                Ok((device, claim))
             }
             .await;
             send_background_command(
@@ -9203,7 +9033,7 @@ impl RelayActor {
             self.registering
                 .remove(&DeviceScope::new(tenant_id, device_id));
         }
-        let (device_identity, claim, catalog_ticket) = match result {
+        let (device_identity, claim) = match result {
             Ok(value) => value,
             Err(RegisterControlFailure::OwnerBusy) => {
                 if let Some(cleanup) = owner_cleanup.as_mut() {
@@ -9261,32 +9091,7 @@ impl RelayActor {
         };
         let welcome_message_id = wire::random_token();
         let cluster_profile = self.options.cluster.is_some();
-        if cluster_profile && catalog_ticket.is_none() {
-            let token = claim.token;
-            if let Some(cleanup) = owner_cleanup.as_mut() {
-                cleanup.disarm();
-            }
-            self.enqueue_cleanup(token).await;
-            let _ = response.send(Err(RelayError::Catalog(
-                "cluster attachment ticket was not issued".into(),
-            )));
-            return;
-        }
-        if !cluster_profile && catalog_ticket.is_some() {
-            let token = claim.token;
-            if let Some(cleanup) = owner_cleanup.as_mut() {
-                cleanup.disarm();
-            }
-            self.enqueue_cleanup(token).await;
-            let _ = response.send(Err(RelayError::Config(
-                "unexpected cluster attachment ticket".into(),
-            )));
-            return;
-        }
-        let ticket = catalog_ticket
-            .as_ref()
-            .map(|ticket| ticket.ticket.clone())
-            .unwrap_or_else(wire::random_token);
+        let ticket = wire::random_token();
         let advertises_principal_sessions_end = hello
             .features
             .iter()
@@ -9344,28 +9149,9 @@ impl RelayActor {
                 (relay_interval_ms, relay_handshake_ms, relay_overlap_ms)
             };
         let ticket_issued_at_wall = Utc::now();
-        let ticket_expires_at_wall = catalog_ticket
-            .as_ref()
-            .map(|ticket| ticket.expires_at)
-            .unwrap_or_else(|| {
-                ticket_issued_at_wall
-                    + ChronoDuration::from_std(wire::TICKET_TTL)
-                        .unwrap_or_else(|_| ChronoDuration::seconds(10))
-            });
-        let ticket_locator_digest = catalog_ticket
-            .as_ref()
-            .map(|ticket| ticket.locator.digest.clone())
-            .unwrap_or_default();
-        let ticket_binding_digest = if catalog_ticket.is_some() {
-            runtime::attachment_binding_digest(
-                &claim.token,
-                1,
-                &data_connection_id,
-                INITIAL_ATTACHMENT_PURPOSE,
-            )
-        } else {
-            String::new()
-        };
+        let ticket_expires_at_wall = ticket_issued_at_wall
+            + ChronoDuration::from_std(wire::TICKET_TTL)
+                .unwrap_or_else(|_| ChronoDuration::seconds(10));
         self.tickets.insert(
             ticket.clone(),
             Ticket {
@@ -9384,17 +9170,6 @@ impl RelayActor {
                 phase: TicketPhase::Issued,
                 owner: claim.token.clone(),
                 kind: TicketKind::Initial,
-                catalog_purpose: catalog_ticket
-                    .as_ref()
-                    .map(|_| INITIAL_ATTACHMENT_PURPOSE.to_owned())
-                    .unwrap_or_default(),
-                binding_digest: ticket_binding_digest,
-                locator_digest: ticket_locator_digest,
-                authority: if cluster_profile {
-                    TicketAuthority::Catalog
-                } else {
-                    TicketAuthority::Relay
-                },
             },
         );
         let http_open_reservations = profile.supports_rotation()
@@ -9614,7 +9389,6 @@ impl RelayActor {
                     fences: crate::actor::RotationFences::default(),
                     replayed_frames: 0,
                     refused_control_bytes: None,
-                    pending_ticket: None,
                     journal: ControlJournal::new(
                         tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
                         self.options.limits.max_queue_bytes.min(4 * 1024 * 1024),
@@ -9759,8 +9533,7 @@ impl RelayActor {
         }) {
             return false;
         }
-        !ticket.is_catalog_backed()
-            || session.is_some_and(|session| session.owner_fencing.is_settled())
+        session.is_none_or(|session| session.owner_fencing.is_settled())
     }
 
     fn begin_attach_data(
@@ -9786,11 +9559,6 @@ impl RelayActor {
             || now_wall >= existing_ticket.expires_at_wall
             || existing_ticket.spki != spki
             || existing_ticket.is_consuming()
-            || (existing_ticket.is_catalog_backed()
-                && !runtime::attachment_locator_matches(
-                    &existing_ticket.value,
-                    &existing_ticket.locator_digest,
-                ))
         {
             let _ = response.send(Err(RelayError::Unauthorized));
             return None;
@@ -9808,57 +9576,7 @@ impl RelayActor {
             return None;
         }
         let ticket = ticket.clone();
-        let catalog = self.catalog.clone();
-        let command_tx = self.command_tx.clone();
-        let cancel = self.options.shutdown.clone();
-        self.spawn_background(async move {
-            let result = async {
-                let device = catalog
-                    .resolve_device(&spki, Utc::now())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let Some(device) = device else {
-                    return Ok((None, None, None));
-                };
-                let owner = catalog
-                    .current_owner(device.tenant_id, ticket.device_id, Utc::now())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let consumed = if ticket.is_catalog_backed() {
-                    let consumed = catalog
-                        .consume_attachment_ticket(&AttachmentTicketConsumeRequest {
-                            ticket: ticket.value.clone(),
-                            tenant_id: ticket.tenant_id,
-                            device_id: ticket.device_id,
-                            spki_fingerprint: ticket.spki.clone(),
-                            owner: ticket.owner.clone(),
-                            generation: ticket.generation,
-                            connection_id: ticket.connection_id.clone(),
-                            purpose: ticket.catalog_purpose.clone(),
-                            binding_digest: ticket.binding_digest.clone(),
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    Some(consumed)
-                } else {
-                    None
-                };
-                Ok((Some(device), owner, consumed))
-            }
-            .await;
-            send_background_command(
-                &cancel,
-                &command_tx,
-                Command::AttachResolved {
-                    spki,
-                    ticket,
-                    path,
-                    response,
-                    result: Box::new(result),
-                },
-            )
-            .await;
-        });
+        self.check_ticket(ticket, path, response);
         None
     }
 
@@ -9891,11 +9609,6 @@ impl RelayActor {
             || now_wall >= existing_ticket.expires_at_wall
             || existing_ticket.spki != spki
             || existing_ticket.is_consuming()
-            || (existing_ticket.is_catalog_backed()
-                && !runtime::attachment_locator_matches(
-                    &existing_ticket.value,
-                    &existing_ticket.locator_digest,
-                ))
         {
             let _ = response.send(Err(RelayError::Unauthorized));
             return None;
@@ -9913,51 +9626,59 @@ impl RelayActor {
             return None;
         }
         let ticket = ticket.clone();
+        self.check_ticket(ticket, DataPath::Forwarded, response);
+        None
+    }
+
+    /// Ask Redis, in one read of one moment, whether the ticket's credential
+    /// and its session's owner lease still stand. That read is all of the
+    /// authority's part: the ticket itself is spent here, where it was made.
+    ///
+    /// Nothing was changed if no answer comes, so the read goes again, for as
+    /// long as the ticket lasts and the exit waits.
+    fn check_ticket(
+        &mut self,
+        ticket: Ticket,
+        path: DataPath,
+        response: oneshot::Sender<Result<DataRegistration, RelayError>>,
+    ) {
         let catalog = self.catalog.clone();
         let command_tx = self.command_tx.clone();
         let cancel = self.options.shutdown.clone();
         self.spawn_background(async move {
-            let result = async {
-                let owner = catalog
-                    .current_owner(device.tenant_id, ticket.device_id, Utc::now())
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let consumed = if ticket.is_catalog_backed() {
-                    let consumed = catalog
-                        .consume_attachment_ticket(&AttachmentTicketConsumeRequest {
-                            ticket: ticket.value.clone(),
-                            tenant_id: ticket.tenant_id,
-                            device_id: ticket.device_id,
-                            spki_fingerprint: ticket.spki.clone(),
-                            owner: ticket.owner.clone(),
-                            generation: ticket.generation,
-                            connection_id: ticket.connection_id.clone(),
-                            purpose: ticket.catalog_purpose.clone(),
-                            binding_digest: ticket.binding_digest.clone(),
-                        })
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    Some(consumed)
-                } else {
-                    None
-                };
-                Ok((Some(device), owner, consumed))
-            }
-            .await;
+            let device = tunnel_catalog::DeviceQuery {
+                tenant_id: ticket.tenant_id,
+                device_id: ticket.device_id,
+                spki_fingerprint: ticket.spki.clone(),
+            };
+            let mut pause = TICKET_CHECK_PAUSE;
+            let result = loop {
+                match catalog.device_standing(&device, Utc::now()).await {
+                    Err(error)
+                        if error.is_no_answer()
+                            && Instant::now() + pause < ticket.expires_at
+                            && !response.is_closed()
+                            && !cancel.is_cancelled() =>
+                    {
+                        tokio::time::sleep(pause).await;
+                        pause *= 2;
+                    }
+                    result => break result.map_err(|error| error.to_string()),
+                }
+            };
             send_background_command(
                 &cancel,
                 &command_tx,
                 Command::AttachResolved {
-                    spki,
+                    spki: ticket.spki.clone(),
                     ticket,
-                    path: DataPath::Forwarded,
+                    path,
                     response,
                     result: Box::new(result),
                 },
             )
             .await;
         });
-        None
     }
 
     /// End a session whose first data socket was refused. The exit has done
@@ -10010,15 +9731,15 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Unauthorized));
             return false;
         }
-        let (identity_result, owner_result, consumed) = match result {
-            Ok(value) => value,
+        let standing = match result {
+            Ok(standing) => standing,
             Err(_) => {
                 self.remove_ticket_if_matches(&ticket);
                 let _ = response.send(Err(RelayError::Unauthorized));
                 return false;
             }
         };
-        let valid_identity = identity_result.filter(|record| {
+        let valid_identity = standing.identity.filter(|record| {
             record.tenant_id == ticket.tenant_id
                 && record.device_id == ticket.device_id
                 && record.spki_fingerprint == ticket.spki
@@ -10032,17 +9753,8 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Unauthorized));
             return false;
         };
-        if ticket.is_catalog_backed()
-            && consumed
-                .as_ref()
-                .is_none_or(|consumed| consumed.binding != ticket.catalog_binding())
-        {
-            self.remove_ticket_if_matches(&ticket);
-            let _ = response.send(Err(RelayError::Unauthorized));
-            return false;
-        }
         let mut result =
-            self.attach_data_verified(spki, ticket.clone(), device_identity, owner_result);
+            self.attach_data_verified(spki, ticket.clone(), device_identity, standing.owner);
         let should_start_recovery = result.is_ok()
             && matches!(
                 ticket.kind.candidate_purpose(),
@@ -10137,7 +9849,7 @@ impl RelayActor {
         {
             return Err(RelayError::Unauthorized);
         }
-        if ticket.is_catalog_backed() && !session.owner_fencing.is_acknowledged() {
+        if !session.owner_fencing.is_settled() {
             return Err(RelayError::Unauthorized);
         }
         if !ticket.is_candidate() && session.data_tx().is_some() {
@@ -13644,10 +13356,10 @@ impl RelayActor {
                 session.rotation_deferred_since = None;
                 session.rotation_unready_since = None;
             }
-            match self.start_rotation(&key, None, "policy_timer", None) {
+            match self.start_rotation(&key, None, "policy_timer") {
                 // A started rotation occupies a slot for the rest of this
                 // tick whether or not it is still `Preparing` at its end.
-                RotationStart::Started(_) | RotationStart::Pending => preparing += 1,
+                RotationStart::Started(_) => preparing += 1,
                 RotationStart::Failed(close_reason) => failed.push((key, close_reason)),
                 RotationStart::Rejected => {}
             }
@@ -13728,8 +13440,8 @@ impl RelayActor {
                 session.rotation_deferred_since = None;
                 session.rotation_unready_since = None;
             }
-            match self.start_rotation(&entry.key, None, "policy_timer", None) {
-                RotationStart::Started(_) | RotationStart::Pending => {}
+            match self.start_rotation(&entry.key, None, "policy_timer") {
+                RotationStart::Started(_) => {}
                 RotationStart::Failed(close_reason) => failed.push((entry.key, close_reason)),
                 RotationStart::Rejected => {}
             }
@@ -13763,7 +13475,6 @@ impl RelayActor {
         key: &SessionKey,
         reply_to: Option<String>,
         reason: &str,
-        request: Option<ControlMessage>,
     ) -> RotationStart {
         // An idle identity recheck cannot issue an attachment ticket or
         // turn into a rotation attempt while fresh authority is pending.
@@ -13775,15 +13486,8 @@ impl RelayActor {
         }) {
             return RotationStart::Failed(AUTHORITY_UNAVAILABLE);
         }
-        let started = if self
-            .session_for(key)
-            .is_some_and(|session| session.owner_fencing.is_cluster())
-        {
-            self.start_catalog_rotation(key, reply_to, reason, request)
-        } else {
-            self.start_rotation_local(key, reply_to, reason)
-        };
-        if matches!(started, RotationStart::Started(_) | RotationStart::Pending) {
+        let started = self.start_rotation_local(key, reply_to, reason);
+        if matches!(started, RotationStart::Started(_)) {
             if reason == "policy_timer" {
                 self.scheduled_rotation_refill
                     .record_scheduled_start(key, self.rotation_slots());
@@ -13898,153 +13602,6 @@ impl RelayActor {
             }
             _ => RotationStart::Rejected,
         }
-    }
-
-    fn start_catalog_rotation(
-        &mut self,
-        key: &SessionKey,
-        reply_to: Option<String>,
-        reason: &str,
-        request: Option<ControlMessage>,
-    ) -> RotationStart {
-        let now_ms = monotonic_millis();
-        let journal_bytes = self.options.limits.max_queue_bytes.min(4 * 1024 * 1024);
-        let prepared = {
-            let Some(session) = self.session_mut(key) else {
-                return RotationStart::Rejected;
-            };
-            if !session.profile.supports_rotation()
-                || session.data_tx().is_none()
-                || session.rotation.as_ref().is_some_and(|rotation| {
-                    !matches!(rotation.state.phase(), RotationPhase::Active)
-                        || rotation.owes_end_message()
-                        || rotation.pending_ticket.is_some()
-                })
-            {
-                return RotationStart::Rejected;
-            }
-            let Some(rotation) = session.rotation.as_mut() else {
-                return RotationStart::Rejected;
-            };
-            if !Self::rotation_tombstone_capacity_available(rotation, now_ms) {
-                return RotationStart::Rejected;
-            }
-            let overlap_ms = rotation.state.config().overlap_timeout_ms;
-            let Some(new_generation) = rotation.state.generation_high_watermark().checked_add(1)
-            else {
-                return RotationStart::Rejected;
-            };
-            let attempt = RotationAttemptIdentity::new(
-                session.key.session_id.clone(),
-                session.key.epoch,
-                runtime::owner_id(&session.owner),
-                wire::random_token(),
-                session.generation,
-                new_generation,
-                session.connection_id.clone(),
-                wire::random_token(),
-            );
-            if let Err(error) = rotation.state.prepare(attempt.clone(), now_ms) {
-                return Self::rotation_prepare_failure(error);
-            }
-            let journal_deadline = rotation.state.status().deadline_ms.unwrap_or(now_ms);
-            let Ok(journal) = ControlJournal::new(
-                tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
-                journal_bytes,
-                now_ms,
-                journal_deadline,
-            ) else {
-                // The pure machine has already consumed this attempt; an
-                // unjournaled attempt cannot be left `Preparing`.
-                return RotationStart::Failed("ROTATION_PREPARE_INVALID");
-            };
-            rotation.journal = journal;
-            rotation.attempt_deadline_ms = Some(journal_deadline);
-            let catalog_purpose = "rotation-candidate".to_owned();
-            let binding_digest = runtime::attachment_binding_digest(
-                &session.owner,
-                attempt.new_generation,
-                &attempt.new_connection_id,
-                &catalog_purpose,
-            );
-            rotation.pending_ticket = Some(Box::new(PendingCatalogTicket {
-                attempt: attempt.clone(),
-                purpose: DataAttachmentPurpose::RotationCandidate,
-                catalog_purpose,
-                binding_digest,
-                reply_to: reply_to.clone().unwrap_or_default(),
-                request,
-            }));
-            rotation.attempt = Some(attempt.clone());
-            rotation.completed_rotation_diagnostics = None;
-            rotation.snapshot_id.clear();
-            rotation.old_connection_id = session.connection_id.clone();
-            rotation.prepare_message_id.clear();
-            rotation.last_message_id.clear();
-            rotation.abort.reset();
-            rotation.peer_message_id = reply_to.unwrap_or_default();
-            Self::clear_phase_message_ids(rotation);
-            rotation.fences.clear();
-            (
-                attempt,
-                session.owner.clone(),
-                session.identity.tenant_id,
-                session.identity.spki_fingerprint.clone(),
-                overlap_ms,
-                session.control_tx.clone(),
-                session.queue_budget.clone(),
-            )
-        };
-        let (attempt, owner, tenant_id, spki, _overlap_ms, _control_tx, _budget) = prepared;
-        let expires_at = Utc::now()
-            + ChronoDuration::from_std(wire::TICKET_TTL)
-                .unwrap_or_else(|_| ChronoDuration::seconds(10));
-        let catalog = self.catalog.clone();
-        let command_tx = self.command_tx.clone();
-        let key_for_task = key.clone();
-        let binding_digest = runtime::attachment_binding_digest(
-            &owner,
-            attempt.new_generation,
-            &attempt.new_connection_id,
-            "rotation-candidate",
-        );
-        let connection_id = attempt.new_connection_id.clone();
-        let attempt_for_task = attempt.clone();
-        let cancel = self.options.shutdown.clone();
-        self.spawn_background(async move {
-            let result = catalog
-                .issue_attachment_ticket(&AttachmentTicketIssueRequest {
-                    tenant_id,
-                    device_id: key_for_task.device_id,
-                    spki_fingerprint: spki,
-                    owner,
-                    generation: attempt_for_task.new_generation,
-                    connection_id,
-                    purpose: "rotation-candidate".to_owned(),
-                    binding_digest,
-                    expires_at,
-                })
-                .await;
-            send_background_command(
-                &cancel,
-                &command_tx,
-                Command::CatalogTicketResolved {
-                    key: key_for_task,
-                    attempt: attempt_for_task,
-                    result,
-                },
-            )
-            .await;
-        });
-        tracing::info!(
-            device_id = %key.device_id,
-            session_id = %key.session_id,
-            epoch = key.epoch,
-            generation = attempt.new_generation,
-            reason = %reason,
-            phase = "rotation_ticket_pending",
-        );
-        RotationStart::Pending
     }
 
     fn start_rotation_local(
@@ -14185,10 +13742,6 @@ impl RelayActor {
                 phase: TicketPhase::Issued,
                 owner,
                 kind: TicketKind::Candidate(DataAttachmentPurpose::RotationCandidate),
-                catalog_purpose: String::new(),
-                binding_digest: String::new(),
-                locator_digest: String::new(),
-                authority: TicketAuthority::Relay,
             },
         );
         let journal_response = encoded.clone();
@@ -14224,223 +13777,6 @@ impl RelayActor {
             phase = "rotation_prepare",
         );
         RotationStart::Started(journal_response)
-    }
-
-    /// Finish one asynchronous catalog ticket issue without holding the actor
-    /// across the Redis await.  The prepare message and local expected
-    /// binding are published together, so no candidate can be admitted with a
-    /// ticket whose authoritative record has not been created.
-    /// Redis gave no answer about the ticket of a scheduled rotation, which
-    /// the exit has not heard of (M6-C906). The data connection it would have
-    /// replaced still works, so only the attempt ends, and the next one starts
-    /// after an interval. A ticket that Redis did write is never published.
-    fn retire_rotation_without_ticket(&mut self, key: &SessionKey) -> bool {
-        let mut retired = false;
-        let _ = self.with_rotation_mut(key, |session, rotation| {
-            retired = Self::retire_unpublished_attempt(session, rotation, monotonic_millis());
-            Ok::<(), tunnel_protocol::rotation::RotationError>(())
-        });
-        if retired {
-            self.scheduled_rotation_refill
-                .reconcile_preparing(key, false, self.rotation_slots());
-            tracing::info!(
-                device_id = %key.device_id,
-                session_id = %key.session_id,
-                epoch = key.epoch,
-                phase = "rotation_without_ticket_retired",
-            );
-        }
-        retired
-    }
-
-    async fn finish_catalog_ticket(
-        &mut self,
-        key: &SessionKey,
-        attempt: &RotationAttemptIdentity,
-        result: Result<AttachmentTicket, CatalogError>,
-    ) {
-        let Some(pending) = self
-            .session_for(key)
-            .and_then(|session| session.rotation.as_ref())
-            .and_then(|rotation| rotation.pending_ticket.as_ref())
-            .filter(|pending| &pending.attempt == attempt)
-            .cloned()
-        else {
-            // A recovery transition or a completed abort clears the pending
-            // catalog operation. A late result belongs to that canceled
-            // attempt and must not close or mutate the fresh recovery
-            // episode or the session that returned to `Active`.
-            tracing::debug!(
-                device_id = %key.device_id,
-                session_id = %key.session_id,
-                epoch = key.epoch,
-                stage = "rotation_ticket_result_ignored",
-                cause = "attempt_ended",
-            );
-            return;
-        };
-        // M6-C275: the attempt can be aborted (handshake deadline, connector
-        // report) while its ticket is still being issued.  The reservation is
-        // then for an attempt that no longer admits a candidate: publishing
-        // its PREPARE after the ROTATE_ABORT, or closing the session over a
-        // ticket nobody will redeem, would both be wrong.  The issued catalog
-        // record is never published and lapses at its own expiry.
-        let awaited_phase = match pending.purpose {
-            DataAttachmentPurpose::Recovery { .. } => RotationPhase::Recovering,
-            _ => RotationPhase::Preparing,
-        };
-        let awaited = self
-            .session_for(key)
-            .and_then(|session| session.rotation.as_ref())
-            .is_some_and(|rotation| {
-                rotation.attempt.as_ref() == Some(attempt)
-                    && rotation.state.phase() == awaited_phase
-            });
-        if !awaited {
-            if let Some(rotation) = self
-                .session_mut(key)
-                .and_then(|session| session.rotation.as_mut())
-            {
-                rotation.pending_ticket = None;
-            }
-            tracing::debug!(
-                device_id = %key.device_id,
-                session_id = %key.session_id,
-                epoch = key.epoch,
-                stage = "rotation_ticket_result_ignored",
-                cause = "attempt_not_preparing",
-            );
-            return;
-        }
-        let ticket = match result {
-            Ok(ticket) => ticket,
-            Err(error)
-                if (error.is_no_answer()
-                    || matches!(error, CatalogError::WriteOutcomeUnknown(_)))
-                    && pending.reply_to.is_empty()
-                    && self.retire_rotation_without_ticket(key) =>
-            {
-                return;
-            }
-            Err(_) => {
-                self.close_session(key, "ATTACHMENT_TICKET_UNAVAILABLE")
-                    .await;
-                return;
-            }
-        };
-        let Some((owner, spki, tenant_id, control_tx, budget, max_roster_entries)) =
-            self.session_for(key).map(|session| {
-                (
-                    session.owner.clone(),
-                    session.identity.spki_fingerprint.clone(),
-                    session.identity.tenant_id,
-                    session.control_tx.clone(),
-                    session.queue_budget.clone(),
-                    session.max_roster_entries,
-                )
-            })
-        else {
-            return;
-        };
-        let now = Utc::now();
-        let remaining_ms = self
-            .session_for(key)
-            .and_then(|session| session.rotation.as_ref())
-            .map(|rotation| {
-                rotation
-                    .state
-                    .status()
-                    .deadline_ms
-                    .unwrap_or(monotonic_millis())
-                    .saturating_sub(monotonic_millis())
-            })
-            .unwrap_or_default();
-        if remaining_ms == 0 || ticket.expires_at <= now {
-            self.close_session(key, "ATTACHMENT_TICKET_EXPIRED").await;
-            return;
-        }
-        let prepare = wire::rotate_prepare(
-            &pending.reply_to,
-            attempt.clone(),
-            pending.purpose.clone(),
-            &ticket.ticket,
-            remaining_ms,
-        );
-        let Ok(encoded) =
-            wire::encode_control_message_with_roster_limit(&prepare, max_roster_entries)
-        else {
-            self.close_session(key, "ROTATION_PREPARE_INVALID").await;
-            return;
-        };
-        let prepare_id = prepare.message_id().to_owned();
-        let expires_at = ticket.expires_at;
-        let expires_in = (expires_at - now)
-            .to_std()
-            .unwrap_or(wire::TICKET_TTL)
-            .min(wire::TICKET_TTL);
-        let expected = Ticket {
-            value: ticket.ticket.clone(),
-            tenant_id,
-            device_id: key.device_id,
-            spki,
-            session_id: key.session_id.clone(),
-            epoch: key.epoch,
-            generation: attempt.new_generation,
-            welcome_message_id: prepare_id.clone(),
-            connection_id: attempt.new_connection_id.clone(),
-            issued_at_wall: now,
-            expires_at_wall: expires_at,
-            expires_at: Instant::now() + expires_in,
-            phase: TicketPhase::Issued,
-            owner,
-            kind: TicketKind::Candidate(pending.purpose.clone()),
-            catalog_purpose: pending.catalog_purpose.clone(),
-            binding_digest: pending.binding_digest.clone(),
-            locator_digest: ticket.locator.digest,
-            authority: TicketAuthority::Catalog,
-        };
-        self.tickets.insert(expected.value.clone(), expected);
-        if queue_control(&control_tx, &budget, encoded.clone()).is_err() {
-            self.tickets.remove(&ticket.ticket);
-            self.close_session(key, "ROTATION_PREPARE_QUEUE").await;
-            return;
-        }
-        let mut journal_error = None;
-        let mut recovery_prepare_sent = false;
-        if let Some(session) = self.session_mut(key)
-            && let Some(rotation) = session.rotation.as_mut()
-        {
-            rotation.pending_ticket = None;
-            if let Some(recovery) = rotation.recovery.as_mut() {
-                recovery.prepare_sent_at_ms = Some(monotonic_millis());
-                recovery_prepare_sent = true;
-            }
-            rotation.prepare_message_id = prepare_id.clone();
-            rotation.last_message_id = prepare_id;
-            if pending.request.is_none()
-                && Self::complete_rotation_reply(rotation, &prepare, &encoded).is_err()
-            {
-                journal_error = Some("ROTATION_JOURNAL_PREPARE");
-            }
-        }
-        if journal_error.is_none()
-            && let Some(request) = pending.request
-            && let Err(error) = self.record_rotation_request_response(key, &request, &encoded)
-        {
-            tracing::warn!(
-                device_id = %key.device_id,
-                session_id = %key.session_id,
-                epoch = key.epoch,
-                stage = "rotation_journal_complete_request",
-                error = %error,
-            );
-            journal_error = Some("ROTATION_JOURNAL_REQUEST");
-        }
-        if let Some(reason) = journal_error {
-            self.protocol_failure(key, reason).await;
-        } else if recovery_prepare_sent {
-            self.arm_recovery_candidate_wake(key);
-        }
     }
 
     /// Freeze immediately on carrier loss. A control OPEN can still be in
@@ -14611,7 +13947,6 @@ impl RelayActor {
             rotation.fences.clear();
             rotation.barrier_rx = None;
             rotation.candidate = None;
-            rotation.pending_ticket = None;
             rotation.pending_recovery = Some(Box::new(PendingRecovery {
                 attempt,
                 episode_deadline_ms,
@@ -15005,7 +14340,6 @@ impl RelayActor {
                 CandidateLoss::NeverAttached => {
                     previous_recovery.progress.peer_closure_accepted()
                         && !previous_recovery.progress.candidate_attached()
-                        && rotation.pending_ticket.is_none()
                         && rotation.candidate.is_none()
                 }
             };
@@ -15226,11 +14560,11 @@ impl RelayActor {
         else {
             return not_applicable;
         };
-        // Not sent yet, a ticket still being issued, or a candidate this
-        // owner already holds: not this decision's case.
+        // Not sent yet, or a candidate this owner already holds: not this
+        // decision's case.
         let Some(prepare_sent_at_ms) = recovery
             .prepare_sent_at_ms
-            .filter(|_| rotation.pending_ticket.is_none() && rotation.candidate.is_none())
+            .filter(|_| rotation.candidate.is_none())
         else {
             return not_applicable;
         };
@@ -17147,90 +16481,12 @@ impl RelayActor {
     /// the production caller, the maintenance tick through
     /// [`Self::poll_recovery_and_rotation_deadline_at`], always passes the
     /// real sample.
-    /// Whether `rotation`'s current attempt is one the connector has never
-    /// been told about: a scheduled attempt still `Preparing` whose catalog
-    /// ticket is being issued, so its `ROTATE_PREPARE` has not been queued.
-    /// (A local-profile attempt queues its PREPARE when it starts, and the
-    /// catalog result clears the reservation in the turn it queues one.)
-    fn rotation_attempt_is_unpublished(rotation: &RotationRuntime) -> bool {
-        rotation.state.phase() == RotationPhase::Preparing
-            && rotation.recovery.is_none()
-            && rotation.candidate.is_none()
-            && rotation.prepare_message_id.is_empty()
-            && rotation.attempt.as_ref().is_some_and(|attempt| {
-                rotation
-                    .pending_ticket
-                    .as_ref()
-                    .is_some_and(|pending| &pending.attempt == attempt)
-            })
-    }
-
-    /// Retire an unpublished attempt locally (M6-C275).
-    ///
-    /// The connector has never heard of the attempt, so it is not aborted:
-    /// no `ROTATE_ABORT` is sent (a connector treats one for an attempt it
-    /// was never sent as a protocol error and ends the session) and no
-    /// `ROTATE_ABORTED` is awaited.  The reservation and the pending ticket
-    /// are released and the session is `Active` again.  The ticket result
-    /// that returns later names an attempt that has ended and is ignored by
-    /// `finish_catalog_ticket`.  No tombstone is kept: no control message
-    /// can name an attempt that was never on the wire.
-    ///
-    /// The next rotation follows the rule of every ended attempt
-    /// (`finish_rotation_abort_if_ready`, COMPLETE): the rotation interval
-    /// starts afresh now.
-    ///
-    /// Returns whether an attempt was retired.  An attempt whose PREPARE was
-    /// queued or sent is left alone and keeps the bilateral exchange.
-    fn retire_unpublished_attempt(
-        session: &mut DeviceSession,
-        rotation: &mut RotationRuntime,
-        now_ms: u64,
-    ) -> bool {
-        if !Self::rotation_attempt_is_unpublished(rotation) {
-            return false;
-        }
-        let Some(attempt) = rotation.attempt.clone() else {
-            return false;
-        };
-        if rotation.state.retire_unpublished(&attempt, now_ms).is_err() {
-            return false;
-        }
-        rotation.pending_ticket = None;
-        rotation.attempt = None;
-        rotation.attempt_deadline_ms = None;
-        rotation.snapshot_id.clear();
-        rotation.prepare_message_id.clear();
-        rotation.last_message_id.clear();
-        rotation.abort.reset();
-        rotation.peer_message_id.clear();
-        Self::clear_phase_message_ids(rotation);
-        rotation.fences.clear();
-        rotation.barrier_rx = None;
-        session.last_rotation = Instant::now();
-        true
-    }
-
     fn poll_rotation_deadline_at(&mut self, key: &SessionKey, now_ms: u64) -> bool {
         let mut send_abort = false;
         let mut expired = false;
         let mut force_retirement = false;
         let mut deadline_event = None;
-        let mut retired_unpublished = false;
-        let result = self.with_rotation_mut(key, |session, rotation| {
-            // M6-C275: an attempt whose ticket is still being issued has
-            // never been published.  At its handshake deadline (or any later
-            // one) it is retired here, before the deadline rules for an
-            // attempt the connector knows about are consulted.
-            if rotation
-                .state
-                .handshake_deadline_ms()
-                .is_some_and(|handshake_deadline_ms| now_ms >= handshake_deadline_ms)
-                && Self::retire_unpublished_attempt(session, rotation, now_ms)
-            {
-                retired_unpublished = true;
-                return Ok::<(), tunnel_protocol::rotation::RotationError>(());
-            }
+        let result = self.with_rotation_mut(key, |_, rotation| {
             let Some(deadline_ms) = rotation.state.status().deadline_ms else {
                 // An abort must end before the attempt's deadline. The
                 // connector ends its session there without the owner's
@@ -17285,15 +16541,6 @@ impl RelayActor {
             still_preparing,
             self.rotation_slots(),
         );
-        if retired_unpublished {
-            tracing::info!(
-                device_id = %key.device_id,
-                session_id = %key.session_id,
-                epoch = key.epoch,
-                phase = "rotation_unpublished_attempt_retired",
-            );
-            return false;
-        }
         if force_retirement {
             self.force_rotation_retirement(key, now_ms);
             return false;
@@ -17440,7 +16687,6 @@ impl RelayActor {
                     recovering: rotation.recovery.is_some(),
                     candidate_attached: rotation.candidate.is_some(),
                     abort_sent: rotation.abort.is_sent(),
-                    prepare_published: !Self::rotation_attempt_is_unpublished(rotation),
                 },
                 &report.attempt,
             );
@@ -17634,10 +16880,6 @@ impl RelayActor {
             rotation.candidate = None;
             rotation.attempt = None;
             rotation.attempt_deadline_ms = None;
-            // A catalog ticket still being issued for the aborted attempt
-            // must not outlive it: no rotation starts while one is pending,
-            // and its late result is ignored (M6-C275).
-            rotation.pending_ticket = None;
             rotation.snapshot_id.clear();
             rotation.prepare_message_id.clear();
             rotation.last_message_id = response.message_id().to_owned();
@@ -17773,78 +17015,6 @@ impl RelayActor {
         if remaining_ms == 0 {
             return;
         }
-        if session.owner_fencing.is_cluster() {
-            let purpose = DataAttachmentPurpose::Recovery {
-                episode_id: episode_id.clone(),
-                attempt_no,
-                closure_digest: combined_digest.clone(),
-            };
-            let catalog_purpose = "recovery".to_owned();
-            let binding_digest = runtime::attachment_binding_digest(
-                &session.owner,
-                attempt.new_generation,
-                &attempt.new_connection_id,
-                &catalog_purpose,
-            );
-            let owner = session.owner.clone();
-            let tenant_id = session.identity.tenant_id;
-            let spki = session.identity.spki_fingerprint.clone();
-            let command_tx = self.command_tx.clone();
-            let catalog = self.catalog.clone();
-            let key_for_task = key.clone();
-            let attempt_for_task = attempt.clone();
-            if let Some(session) = self.session_mut(key)
-                && let Some(rotation) = session.rotation.as_mut()
-                && let Some(recovery) = rotation.recovery.as_mut()
-                && recovery
-                    .progress
-                    .on_event(RecoveryEvent::PeerClosureAccepted {
-                        digest: combined_digest.clone(),
-                    })
-                    .is_ok()
-            {
-                rotation.pending_ticket = Some(Box::new(PendingCatalogTicket {
-                    attempt: attempt.clone(),
-                    purpose,
-                    catalog_purpose,
-                    binding_digest: binding_digest.clone(),
-                    reply_to: closed.message_id.clone(),
-                    request: None,
-                }));
-            } else {
-                return;
-            }
-            let expires_at = Utc::now()
-                + ChronoDuration::from_std(wire::TICKET_TTL)
-                    .unwrap_or_else(|_| ChronoDuration::seconds(10));
-            let cancel = self.options.shutdown.clone();
-            self.spawn_background(async move {
-                let result = catalog
-                    .issue_attachment_ticket(&AttachmentTicketIssueRequest {
-                        tenant_id,
-                        device_id: key_for_task.device_id,
-                        spki_fingerprint: spki,
-                        owner,
-                        generation: attempt_for_task.new_generation,
-                        connection_id: attempt_for_task.new_connection_id.clone(),
-                        purpose: "recovery".to_owned(),
-                        binding_digest,
-                        expires_at,
-                    })
-                    .await;
-                send_background_command(
-                    &cancel,
-                    &command_tx,
-                    Command::CatalogTicketResolved {
-                        key: key_for_task,
-                        attempt: attempt_for_task,
-                        result,
-                    },
-                )
-                .await;
-            });
-            return;
-        }
         let ticket = wire::random_token();
         let prepare = wire::rotate_prepare(
             &closed.message_id,
@@ -17918,10 +17088,6 @@ impl RelayActor {
                     attempt_no,
                     closure_digest: combined_digest.clone(),
                 }),
-                catalog_purpose: String::new(),
-                binding_digest: String::new(),
-                locator_digest: String::new(),
-                authority: TicketAuthority::Relay,
             },
         );
         if let Some(session) = self.session_mut(key)
@@ -18829,17 +17995,6 @@ impl RelayActor {
             // idle; observing it first would incorrectly reject a valid new
             // request and then reset the journal underneath the transition.
             if !starts_new_rotation {
-                if let ControlMessage::RotateRequest(request) = &message
-                    && self.pending_catalog_rotation_request_matches(&key, request)
-                {
-                    // The first catalog-backed request owns the pending
-                    // ticket and will complete its journal entry when the
-                    // authority callback arrives. An identical retry before
-                    // that callback must not create a second pending journal
-                    // entry, or the original completion would be treated as
-                    // a conflicting duplicate.
-                    return;
-                }
                 match self.observe_rotation_message(&key, &message) {
                     RotationJournalDecision::New => {}
                     RotationJournalDecision::PendingDuplicate => return,
@@ -19237,7 +18392,6 @@ impl RelayActor {
                         &key,
                         Some(request.message_id.clone()),
                         "client_request",
-                        Some(request_message.clone()),
                     );
                     if starts_new_rotation {
                         match response {
@@ -19262,7 +18416,6 @@ impl RelayActor {
                                         .await;
                                 }
                             }
-                            RotationStart::Pending => {}
                             RotationStart::Rejected => {
                                 self.protocol_failure(&key, "ROTATION_START_FAILED").await;
                             }
@@ -19452,25 +18605,6 @@ impl RelayActor {
             return Err(JournalError::MissingMessage);
         };
         Self::complete_rotation_entry(rotation, &request.message_id, &[]).map(|()| true)
-    }
-
-    fn pending_catalog_rotation_request_matches(
-        &self,
-        key: &SessionKey,
-        request: &tunnel_protocol::rotation_control::RotateRequest,
-    ) -> bool {
-        self.session_for(key)
-            .and_then(|session| session.rotation.as_ref())
-            .and_then(|rotation| rotation.pending_ticket.as_ref())
-            .is_some_and(|pending| {
-                pending.attempt.old_generation == request.generation
-                    && pending.attempt.old_connection_id == request.connection_id
-                    && matches!(
-                        pending.request.as_ref(),
-                        Some(ControlMessage::RotateRequest(pending_request))
-                            if pending_request == request
-                    )
-            })
     }
 
     fn rotation_context_is_valid(&self, key: &SessionKey, message: &ControlMessage) -> bool {
@@ -26627,17 +25761,17 @@ mod stream_identity_tests {
     use chrono::{Duration, Utc};
     use tokio::sync::{mpsc, oneshot};
     use tunnel_catalog::{
-        ApprovedJwk, AttachmentTicket, AttachmentTicketLocator, AuthenticatedConsumer, Catalog,
-        CatalogError, CatalogFixture, CredentialRecord, DeviceIdentity, FixtureDevice,
-        GrantSnapshot, GrantSpec, MembershipRecord, MembershipRole, MemoryCatalog, OidcConfig,
-        OidcVerifier, OwnerClaim, OwnerClaimRequest, OwnerToken, PermissionSet, ServiceSpec,
-        SharedCatalog, TenantRecord, UserRecord,
+        ApprovedJwk, AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture,
+        CredentialRecord, DeviceIdentity, FixtureDevice, GrantSnapshot, GrantSpec,
+        MembershipRecord, MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, OwnerClaim,
+        OwnerClaimRequest, OwnerToken, PermissionSet, ServiceSpec, SharedCatalog, TenantRecord,
+        UserRecord,
     };
     use tunnel_protocol::control_journal::ControlJournal;
     use tunnel_protocol::rotation::{RotationConfig, RotationPhase, RotationState};
     use tunnel_protocol::rotation_control::{
-        DataAttachmentPurpose, DrainProof, FenceSnapshot, RotateAborted, RotateRequest,
-        RotationAttemptIdentity, StreamRoster,
+        DrainProof, FenceSnapshot, RotateAborted, RotateRequest, RotationAttemptIdentity,
+        StreamRoster,
     };
     use tunnel_protocol::{ControlMessage, Direction, Frame, FrameKind, StreamState};
     use uuid::Uuid;
@@ -34425,7 +33559,6 @@ mod stream_identity_tests {
             fences: crate::actor::RotationFences::default(),
             replayed_frames: 0,
             refused_control_bytes: None,
-            pending_ticket: None,
             journal: ControlJournal::new(128, 4 * 1024 * 1024, now, deadline)
                 .expect("test journal"),
             pending_recovery: None,
@@ -34583,58 +33716,22 @@ mod stream_identity_tests {
             reason: Some("client_request".to_owned()),
         };
 
-        // The first request reserves the exact attempt and leaves its catalog
-        // callback outstanding. The duplicate follows through the actual
-        // inbound path before that callback is delivered.
+        // The first request starts the attempt and is answered with its
+        // PREPARE at once. Repeats get that same answer again.
         actor
             .inbound_control(key.clone(), ControlMessage::RotateRequest(request.clone()))
             .await;
-        let attempt = actor
-            .sessions
-            .get(&key.scope())
-            .and_then(|session| session.rotation.as_ref())
-            .and_then(|rotation| rotation.pending_ticket.as_ref())
-            .map(|pending| pending.attempt.clone())
-            .expect("catalog rotation callback still pending");
+        assert_eq!(actor.tickets.len(), 1, "one ticket for the attempt");
+        let ticket = actor.tickets.keys().next().cloned();
         actor
             .inbound_control(key.clone(), ControlMessage::RotateRequest(request.clone()))
             .await;
-        assert!(
-            actor
-                .sessions
-                .get(&key.scope())
-                .and_then(|session| session.rotation.as_ref())
-                .and_then(|rotation| rotation.pending_ticket.as_ref())
-                .is_some(),
-            "duplicate must leave the original callback pending"
-        );
-
-        let ticket = AttachmentTicket {
-            ticket: "duplicate-catalog-ticket".to_owned(),
-            locator: AttachmentTicketLocator {
-                tenant_id,
-                device_id,
-                digest: "duplicate-catalog-digest".to_owned(),
-            },
-            expires_at: Utc::now() + chrono::Duration::seconds(5),
-        };
-        actor
-            .finish_catalog_ticket(&key, &attempt, Ok(ticket))
-            .await;
-        assert!(actor.sessions.contains_key(&key.scope()));
-        assert!(
-            actor
-                .sessions
-                .get(&key.scope())
-                .and_then(|session| session.rotation.as_ref())
-                .and_then(|rotation| rotation.pending_ticket.as_ref())
-                .is_none(),
-            "one callback must clear the original pending ticket"
-        );
+        assert_eq!(actor.tickets.keys().next().cloned(), ticket);
+        assert_eq!(actor.tickets.len(), 1, "a repeat makes no other ticket");
 
         // Completion must have recorded the first request exactly once; a
-        // later retry replays the cached PREPARE rather than conflicting with
-        // the callback or starting another catalog operation.
+        // later retry replays the cached PREPARE rather than starting another
+        // attempt.
         actor
             .inbound_control(key, ControlMessage::RotateRequest(request))
             .await;
@@ -34697,14 +33794,6 @@ mod stream_identity_tests {
             desired_interval_ms: None,
             reason: Some("data_loss".to_owned()),
         };
-        rotation.pending_ticket = Some(Box::new(super::PendingCatalogTicket {
-            attempt: attempt.clone(),
-            purpose: DataAttachmentPurpose::RotationCandidate,
-            catalog_purpose: "rotation-candidate".to_owned(),
-            binding_digest: "bounded-test-binding".to_owned(),
-            reply_to: "client-request-loss-race".to_owned(),
-            request: Some(ControlMessage::RotateRequest(request.clone())),
-        }));
         let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
@@ -34741,7 +33830,6 @@ mod stream_identity_tests {
         assert!(session.data_tx().is_none());
         assert!(session.active_carrier.is_none());
         let rotation = session.rotation.as_ref().expect("recovery state retained");
-        assert!(rotation.pending_ticket.is_none());
         assert!(rotation.candidate.is_none());
         assert!(rotation.recovery.is_some());
         let status = rotation.state.status();
@@ -34771,30 +33859,6 @@ mod stream_identity_tests {
         assert!(
             actor.sessions.contains_key(&key.scope()),
             "late loss request must not close the recovering session"
-        );
-
-        let stale_ticket = AttachmentTicket {
-            ticket: "late-canceled-ticket".to_owned(),
-            locator: AttachmentTicketLocator {
-                tenant_id,
-                device_id,
-                digest: "late-canceled-digest".to_owned(),
-            },
-            expires_at: Utc::now() + chrono::Duration::seconds(5),
-        };
-        actor
-            .finish_catalog_ticket(
-                &key,
-                &attempt,
-                Err(CatalogError::Conflict("late canceled error")),
-            )
-            .await;
-        actor
-            .finish_catalog_ticket(&key, &attempt, Ok(stale_ticket))
-            .await;
-        assert!(
-            actor.sessions.contains_key(&key.scope()),
-            "late catalog results must not close the recovering session"
         );
     }
 
@@ -34834,10 +33898,8 @@ mod stream_identity_tests {
         rotation.attempt_deadline_ms = rotation.state.status().deadline_ms;
         rotation.old_connection_id = old_connection_id.clone();
         rotation.prepare_message_id = "queued-prepare-message".to_owned();
-        // The catalog result has already issued and queued PREPARE. There is
-        // no pending ticket left to resolve, but the reserved candidate must
-        // still be included in the recovery closure proof.
-        assert!(rotation.pending_ticket.is_none());
+        // PREPARE has been queued: the reserved candidate must be included in
+        // the recovery closure proof.
         let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
@@ -34907,30 +33969,6 @@ mod stream_identity_tests {
             .inbound_control(key.clone(), ControlMessage::RotateRequest(request))
             .await;
         assert!(actor.sessions.contains_key(&key.scope()));
-
-        let stale_ticket = AttachmentTicket {
-            ticket: "late-queued-prepare-ticket".to_owned(),
-            locator: AttachmentTicketLocator {
-                tenant_id,
-                device_id,
-                digest: "late-queued-prepare-digest".to_owned(),
-            },
-            expires_at: Utc::now() + chrono::Duration::seconds(5),
-        };
-        actor
-            .finish_catalog_ticket(
-                &key,
-                &attempt,
-                Err(CatalogError::Conflict("late queued-prepare error")),
-            )
-            .await;
-        actor
-            .finish_catalog_ticket(&key, &attempt, Ok(stale_ticket))
-            .await;
-        assert!(
-            actor.sessions.contains_key(&key.scope()),
-            "late queued-prepare results must not close the recovering session"
-        );
     }
 
     #[tokio::test]
@@ -35113,7 +34151,7 @@ mod stream_identity_tests {
             .expect("a connector loss report must retain the session");
         let rotation = session.rotation.as_ref().expect("rotation state retained");
         assert!(
-            rotation.pending_ticket.is_none(),
+            actor.tickets.is_empty(),
             "a data_loss report must not start a scheduled rotation-candidate ticket (M7-C178)"
         );
         assert_eq!(
@@ -35262,7 +34300,7 @@ mod stream_identity_tests {
                 session
                     .rotation
                     .as_ref()
-                    .is_some_and(|rotation| rotation.pending_ticket.is_some()),
+                    .is_some_and(|rotation| rotation.attempt.is_some()),
                 "{name}: a scheduled request still starts an ordinary rotation"
             );
         }
@@ -35293,157 +34331,6 @@ mod stream_identity_tests {
             .closure_digest_for(super::RecoverySide::Connector)
             .expect("connector closure digest");
         closed
-    }
-
-    /// The recovery PREPARE that waits for a catalog ticket arms the
-    /// candidate window's wake when it is finally sent (task row E1-62,
-    /// item 2).
-    ///
-    /// A cluster owner cannot answer the connector's closure record at once:
-    /// `handle_recovery_closed` asks the catalog for the attachment ticket
-    /// and returns, and `finish_catalog_ticket` queues the PREPARE when the
-    /// ticket arrives.  That is the second place the candidate's window
-    /// starts, and the one every cluster recovery takes; the relay-issued
-    /// path is asserted in the test below.  Without the wake the window's
-    /// end is polled only on the maintenance tick, up to half a second late.
-    #[tokio::test]
-    async fn a_recovery_prepare_sent_with_a_catalog_ticket_arms_the_candidate_wake() {
-        let now_ms = super::monotonic_millis();
-        let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
-        let catalog = MemoryCatalog::new();
-        catalog
-            .seed_fixture(&fixture)
-            .await
-            .expect("seed catalog-recovery fixture");
-        let identity = catalog
-            .resolve_device(&spki, Utc::now())
-            .await
-            .expect("resolve catalog-recovery identity")
-            .expect("catalog-recovery identity present");
-        let key = SessionKey {
-            tenant_id,
-            device_id,
-            session_id: "catalog-recovery-wake".to_owned(),
-            epoch: 1,
-        };
-        let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
-        let owner_id = actor
-            .sessions
-            .get(&key.scope())
-            .map(|session| super::runtime::owner_id(&session.owner))
-            .expect("catalog-recovery owner identity");
-        let initial_attempt = session_attempt(&key, &owner_id, "catalog-recovery-wake", 1);
-        let old_connection_id = initial_attempt.old_connection_id.clone();
-        let config = RotationConfig::new(300_000, 1_000, 2_000).expect("fixture rotation policy");
-        let window_ms =
-            tunnel_protocol::rotation::unattached_recovery_window_ms(config.recovery_timeout_ms);
-        let mut rotation = test_rotation_runtime_with_config(
-            now_ms,
-            initial_attempt,
-            now_ms.saturating_add(30_000),
-            config,
-        );
-        rotation.attempt = None;
-        rotation.old_connection_id = old_connection_id.clone();
-        let (active_tx, _active_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
-        if let Some(session) = actor.sessions.get_mut(&key.scope()) {
-            session.profile = super::RuntimeProfile::M2;
-            session.connection_id = old_connection_id.clone();
-            session.active_carrier = Some(DataCarrier {
-                disconnecting: Default::default(),
-                context: CarrierContext::new(
-                    key.session_id.clone(),
-                    key.epoch,
-                    1,
-                    old_connection_id.clone(),
-                ),
-                tx: active_tx,
-            });
-            session.rotation = Some(rotation);
-        } else {
-            panic!("catalog-recovery session missing");
-        }
-        actor
-            .disconnect_data(CarrierKey {
-                session: key.clone(),
-                generation: 1,
-                connection_id: old_connection_id,
-            })
-            .await;
-
-        // From here the session is a cluster owner's: the closure record is
-        // answered through the catalog, not with a relay-issued ticket.
-        if let Some(session) = actor.sessions.get_mut(&key.scope()) {
-            session.owner_fencing =
-                super::OwnerFencing::fenced_for_test(&session.key, &session.owner);
-        }
-        let closed = connector_recovery_closed(&actor, &key);
-        actor.handle_recovery_closed(&key, closed).await;
-        let recovery_state = |actor: &RelayActor| {
-            let rotation = actor
-                .sessions
-                .get(&key.scope())
-                .and_then(|session| session.rotation.as_ref())
-                .expect("the recovery session is retained");
-            (
-                rotation
-                    .pending_ticket
-                    .as_ref()
-                    .map(|pending| pending.attempt.clone()),
-                rotation
-                    .recovery
-                    .as_ref()
-                    .and_then(|recovery| recovery.prepare_sent_at_ms),
-            )
-        };
-        let (pending_attempt, prepare_sent_at_ms) = recovery_state(&actor);
-        let attempt = pending_attempt.expect("the closure record left a catalog ticket pending");
-        assert_eq!(
-            prepare_sent_at_ms, None,
-            "no PREPARE has been sent while the ticket is pending"
-        );
-        assert!(
-            actor.tickets.is_empty(),
-            "no relay-issued ticket stands in for the catalog's"
-        );
-        // Nothing armed earlier may satisfy the assertion below.
-        actor.deadline_wakes.remove(&key);
-
-        let ticket = AttachmentTicket {
-            ticket: "catalog-recovery-ticket".to_owned(),
-            locator: AttachmentTicketLocator {
-                tenant_id,
-                device_id,
-                digest: "catalog-recovery-digest".to_owned(),
-            },
-            expires_at: Utc::now() + chrono::Duration::seconds(5),
-        };
-        actor
-            .finish_catalog_ticket(&key, &attempt, Ok(ticket))
-            .await;
-
-        let (pending_attempt, prepare_sent_at_ms) = recovery_state(&actor);
-        assert_eq!(pending_attempt, None, "the pending ticket was consumed");
-        assert!(
-            prepare_sent_at_ms.is_some(),
-            "queuing the PREPARE starts the candidate's window"
-        );
-        assert!(
-            actor.tickets.contains_key("catalog-recovery-ticket"),
-            "the catalog ticket is the candidate's"
-        );
-        let armed = actor
-            .deadline_wakes
-            .armed_for(&key)
-            .expect("the catalog-ticket PREPARE arms the candidate window's wake");
-        let until_wake = armed.saturating_duration_since(tokio::time::Instant::now());
-        assert!(
-            until_wake
-                <= std::time::Duration::from_millis(window_ms) + super::deadline_wake::WAKE_MARGIN
-                && until_wake + std::time::Duration::from_secs(2)
-                    > std::time::Duration::from_millis(window_ms),
-            "the wake is {until_wake:?} away, not the {window_ms} ms window"
-        );
     }
 
     /// E1-33.  A recovery candidate that never reaches the owner produces no
@@ -36739,7 +35626,7 @@ mod stream_identity_tests {
         // Thousands of streams over a session never imply hundreds of
         // control messages in one rotation attempt.
         assert!(matches!(
-            actor.start_rotation(&key, None, "policy_timer", None),
+            actor.start_rotation(&key, None, "policy_timer"),
             super::RotationStart::Started(_)
         ));
         let rotation = actor.sessions[&key.scope()].rotation.as_ref().unwrap();
@@ -36837,7 +35724,7 @@ mod stream_identity_tests {
         // maintenance tick (whose identity recheck has no catalog here).
         let started = std::time::Instant::now();
         assert!(matches!(
-            actor.start_rotation(&key, None, "policy_timer", None),
+            actor.start_rotation(&key, None, "policy_timer"),
             super::RotationStart::Started(_)
         ));
         assert_eq!(
@@ -37498,8 +36385,8 @@ mod stream_identity_tests {
                 add_rotation_due_session(&mut actor, &identity, tenant_id, index);
             assert!(
                 matches!(
-                    actor.start_rotation(&key, None, "client_request", None),
-                    super::RotationStart::Started(_) | super::RotationStart::Pending
+                    actor.start_rotation(&key, None, "client_request"),
+                    super::RotationStart::Started(_)
                 ),
                 "a connector-requested rotation starts while the relay is unready and the cap is full"
             );
@@ -37708,8 +36595,8 @@ mod stream_identity_tests {
             let (key, registration, data_rx) =
                 add_rotation_due_session(&mut actor, &identity, tenant_id, index);
             assert!(matches!(
-                actor.start_rotation(&key, None, "client_request", None),
-                super::RotationStart::Started(_) | super::RotationStart::Pending
+                actor.start_rotation(&key, None, "client_request"),
+                super::RotationStart::Started(_)
             ));
             held.push((key, registration, data_rx));
         }
@@ -37773,8 +36660,8 @@ mod stream_identity_tests {
             let (key, registration, data_rx) =
                 add_rotation_due_session(&mut actor, &identity, tenant_id, 100 + index);
             assert!(matches!(
-                actor.start_rotation(&key, None, "client_request", None),
-                super::RotationStart::Started(_) | super::RotationStart::Pending
+                actor.start_rotation(&key, None, "client_request"),
+                super::RotationStart::Started(_)
             ));
             refill.push((key, registration, data_rx));
         }
