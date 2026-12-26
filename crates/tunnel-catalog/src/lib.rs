@@ -40,12 +40,13 @@ pub use types::{
     ConsumedAttachmentTicket, CredentialId, CredentialRecord, DeviceChallengeSnapshot, DeviceId,
     DeviceIdentity, DeviceKeyReplacement, DeviceListFilter, DeviceService, DeviceSummary,
     FixtureDevice, GrantConstraints, GrantRevision, GrantSnapshot, GrantSpec,
-    MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_NODE_FENCE_TTL, MAX_RELAY_BEACON_TTL,
-    MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_NODE_FENCE_TTL,
-    MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState, OwnerClaim,
-    OwnerClaimRequest, OwnerRead, OwnerToken, PermissionSet, PrincipalIdentity, RelayBeacon,
-    RelayPresence, ServiceCandidates, ServiceId, ServiceOwnerQuery, ServiceQuery, ServiceRead,
-    ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
+    MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_CHECKED_CANDIDATES, MAX_NODE_FENCE_TTL,
+    MAX_RELAY_BEACON_TTL, MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS,
+    MIN_NODE_FENCE_TTL, MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState,
+    OwnerClaim, OwnerClaimRequest, OwnerRead, OwnerToken, PermissionSet, PrincipalIdentity,
+    RelayBeacon, RelayPresence, ServiceCandidates, ServiceId, ServiceOwnerQuery, ServiceQuery,
+    ServiceRead, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord,
+    UserId, UserRecord,
 };
 
 use async_trait::async_trait;

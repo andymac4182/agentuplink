@@ -10,7 +10,10 @@ use std::collections::{HashMap, VecDeque};
 use axum::{http::StatusCode, response::Response};
 use chrono::Utc;
 use tokio::sync::oneshot;
-use tunnel_catalog::{AuthenticatedConsumer, DeviceSummary, ServiceCandidates, ServiceOwnerQuery};
+use tunnel_catalog::{
+    AuthenticatedConsumer, DeviceService, DeviceSummary, OwnerRead, ServiceCandidates,
+    ServiceOwnerQuery,
+};
 use uuid::Uuid;
 
 use super::{
@@ -20,11 +23,11 @@ use super::{
     is_no_live_owner, peer_failure_response,
 };
 use crate::actor::HttpGroupAvailability;
-use crate::peer_runtime::peer_readiness::PeerRouteTarget;
+use crate::{peer_runtime::peer_readiness::PeerRouteTarget, routing::AuthorityReadStart};
 
 /// Limit the authority work any one admitted request can cause. Never choose
 /// from a truncated group. The catalog also bounds its filtered list.
-const MAX_MEMBERS: usize = 32;
+const MAX_MEMBERS: usize = tunnel_catalog::MAX_CHECKED_CANDIDATES;
 const MAX_CURSORS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -41,6 +44,10 @@ pub(super) struct Scope {
 pub(super) struct Selection {
     pub(super) device: Uuid,
     pub(super) permit: ScopedAdmissionPermit,
+    /// The exit's service, grant and owner as the choice read them. `None`
+    /// after a wait, or when they were not read together: the caller then
+    /// reads them.
+    pub(super) read: Option<Box<DeviceService>>,
 }
 
 pub(super) struct Turn {
@@ -96,7 +103,11 @@ impl Turns {
             let (before, after) = members.split_at(next);
             after.iter().chain(before).find_map(|&device| {
                 let permit = acquire(OwnerScope::new(scope.tenant, device))?;
-                Some(Selection { device, permit })
+                Some(Selection {
+                    device,
+                    permit,
+                    read: None,
+                })
             })
         });
         let Some(selected) = selection else {
@@ -151,21 +162,19 @@ impl ScopedAdmission {
     }
 }
 
-pub(super) fn group_query(
-    service_id: Uuid,
-    group_id: Uuid,
-    workload: bool,
-    caps: &[serde_json::Value; 2],
-) -> ServiceOwnerQuery<'_> {
+pub(super) fn group_query(service_id: Uuid, group_id: Uuid) -> ServiceOwnerQuery<'static> {
     ServiceOwnerQuery {
         service_id,
         group_id: Some(group_id),
         service_type: crate::HTTP_FORWARD_SERVICE_TYPE,
         operation: crate::HTTP_FORWARD_OPERATION,
-        capabilities: &caps[usize::from(workload)..],
+        // `is_member` judges them, so that a group whose service has more
+        // options than a group needs is read together too.
+        capabilities: &[],
     }
 }
 
+#[cfg(test)]
 pub(super) fn group_capabilities(group: Uuid) -> [serde_json::Value; 2] {
     let plain = serde_json::json!({
         "operations": [crate::HTTP_FORWARD_OPERATION],
@@ -199,15 +208,17 @@ async fn availability(
     state: &HttpState,
     scope: Scope,
     device: Uuid,
-    local_owner: Option<tunnel_catalog::OwnerClaim>,
+    read: Option<(Option<tunnel_catalog::OwnerClaim>, AuthorityReadStart)>,
 ) -> Result<HttpGroupAvailability, Response> {
     let owner = if let Some(peer) = &state.peer {
         // A cached route can survive a handover. A group request always
         // starts from a fresh owner read and the signed peer binding.
-        match peer
-            .resolve_fresh(OwnerScope::new(scope.tenant, device), Utc::now())
-            .await
-        {
+        let exit = OwnerScope::new(scope.tenant, device);
+        let route = match read {
+            Some((owner, since)) => peer.resolve_read(exit, OwnerRead(owner), since).await,
+            None => peer.resolve_fresh(exit, Utc::now()).await,
+        };
+        match route {
             Err(error) if is_no_live_owner(&error) => return Ok(HttpGroupAvailability::Offline),
             Err(error) => return Err(peer_failure_response(error)),
             Ok(OwnerRoute::Remote {
@@ -215,24 +226,23 @@ async fn availability(
                 ..
             }) => {
                 let target = PeerRouteTarget::from_verified_binding(&binding);
-                return Ok(
-                    if peer
-                        .peer_readiness()
-                        .is_some_and(|r| r.route_excused(&target))
-                    {
-                        HttpGroupAvailability::Offline
-                    } else {
-                        // A remote lease gives no visibility into a short local
-                        // freeze. Admission still goes to the exact owner.
-                        HttpGroupAvailability::Ready
-                    },
-                );
+                let state = if peer
+                    .peer_readiness()
+                    .is_some_and(|r| r.route_excused(&target))
+                {
+                    HttpGroupAvailability::Offline
+                } else {
+                    // A remote lease gives no visibility into a short local
+                    // freeze. Admission still goes to the exact owner.
+                    HttpGroupAvailability::Ready
+                };
+                return Ok(state);
             }
             Ok(OwnerRoute::Remote { peer: None, .. }) => return Err(unavailable()),
             Ok(OwnerRoute::Local { owner }) => owner,
         }
     } else {
-        let Some(owner) = local_owner else {
+        let Some(owner) = read.and_then(|(owner, _)| owner) else {
             return Ok(HttpGroupAvailability::Offline);
         };
         owner
@@ -296,6 +306,26 @@ impl Candidates {
         Ok(authorized)
     }
 
+    /// As [`Self::inspect`] for members that were read together, which leaves
+    /// nothing to ask Redis.
+    async fn inspect_read<F>(
+        members: &[Uuid],
+        check: impl Fn(Uuid) -> F,
+    ) -> Result<Option<Self>, Response>
+    where
+        F: Future<Output = Result<Option<HttpGroupAvailability>, Response>>,
+    {
+        let checks = members.iter().map(|&device| check(device));
+        let found = futures_util::future::join_all(checks).await;
+        let mut authorized = None::<Self>;
+        for (&device, status) in members.iter().zip(found) {
+            if let Some(status) = status? {
+                authorized.get_or_insert_default().observe(device, status);
+            }
+        }
+        Ok(authorized)
+    }
+
     fn observe(&mut self, device: Uuid, state: HttpGroupAvailability) {
         match state {
             HttpGroupAvailability::Ready => self.ready.push(device),
@@ -328,21 +358,22 @@ async fn select(
     consumer: &AuthenticatedConsumer,
     scope: Scope,
     without: Option<Uuid>,
-    prefetched: Option<ServiceCandidates>,
+    prefetched: Option<(ServiceCandidates, AuthorityReadStart)>,
 ) -> Result<Choice, Response> {
     let catalog = state.catalog.as_ref().ok_or_else(unavailable)?;
-    // Peer routes and catalogs without a combined lookup retain their
-    // fresh candidate lookup. Every record still passes is_member in Rust.
+    // Catalogs without a combined lookup retain their fresh candidate
+    // lookup. Every record still passes is_member in Rust.
     let started = Utc::now();
-    let candidates = if let Some(snapshot) = prefetched {
-        snapshot
+    let (mut candidates, since) = if let Some((snapshot, since)) = prefetched {
+        (snapshot, since)
     } else {
-        ServiceCandidates::listed(
+        let listed = ServiceCandidates::listed(
             catalog
                 .exit_group_candidates(consumer, scope.service, scope.group, started)
                 .await
                 .map_err(catalog_error)?,
-        )
+        );
+        (listed, AuthorityReadStart::here())
     };
     let checked = candidates.authorized.as_ref();
     let mut members: Vec<_> = candidates
@@ -358,8 +389,21 @@ async fn select(
     }
     members.retain(|&device| Some(device) != without);
 
-    let inspect = |device| inspect_member(state, consumer, scope, device, checked);
-    let Some(candidates) = Candidates::inspect(&members, inspect).await? else {
+    let inspect = |device| {
+        inspect_member(
+            state,
+            consumer,
+            scope,
+            device,
+            checked.map(|it| (it, since)),
+        )
+    };
+    let found = if checked.is_some() {
+        Candidates::inspect_read(&members, inspect).await?
+    } else {
+        Candidates::inspect(&members, inspect).await?
+    };
+    let Some(found) = found else {
         return Err(error_response(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -367,10 +411,37 @@ async fn select(
             "not_dispatched",
         ));
     };
-    state
+    let mut choice = state
         .scoped_admission
-        .reserve_member(scope, candidates.tiers())
-        .await
+        .reserve_member(scope, found.tiers())
+        .await?;
+    if let Choice::Selected(selection) = &mut choice {
+        selection.read = take_read(&mut candidates, scope, selection.device);
+    }
+    Ok(choice)
+}
+
+/// What the common read holds of the chosen member, in the form of a read of
+/// that exit alone. The service and the grant are then judged as for a call
+/// that names the exit, and need no second read: they are as old as such a
+/// call's would be, since nothing but this choice came in between.
+fn take_read(
+    candidates: &mut ServiceCandidates,
+    scope: Scope,
+    device: Uuid,
+) -> Option<Box<DeviceService>> {
+    let (grant, owner) = candidates.authorized.as_mut()?.remove(&device)?;
+    let place = candidates
+        .visible
+        .iter()
+        .position(|it| it.device_id == device)?;
+    Some(Box::new(DeviceService {
+        device_id: device,
+        service_id: scope.service,
+        device: Some(candidates.visible.swap_remove(place)),
+        grant: Some(grant),
+        owner: Some(OwnerRead(owner)),
+    }))
 }
 
 /// The member's availability, or `None` when this caller has no grant for it.
@@ -380,22 +451,23 @@ async fn inspect_member(
     consumer: &AuthenticatedConsumer,
     scope: Scope,
     device: Uuid,
-    checked: Option<&AuthorizedMembers>,
+    checked: Option<(&AuthorizedMembers, AuthorityReadStart)>,
 ) -> Result<Option<HttpGroupAvailability>, Response> {
     let catalog = state.catalog.as_ref().ok_or_else(unavailable)?;
     // List visibility alone is not a grant to invoke HTTP. Check before
     // consulting presence, then repeat the ordinary exact service check
     // on the selected device before any stream can be opened.
+    let since = AuthorityReadStart::here();
     let started = Utc::now();
     let permission = crate::HTTP_FORWARD_OPERATION;
-    if let Some(authorized) = checked {
+    if let Some((authorized, since)) = checked {
         let Some((grant, owner)) = authorized.get(&device) else {
             return Ok(None);
         };
         if !grant.permits(consumer, device, scope.service, permission, started) {
             return Ok(None);
         }
-        return availability(state, scope, device, owner.clone())
+        return availability(state, scope, device, Some((owner.clone(), since)))
             .await
             .map(Some);
     }
@@ -423,7 +495,8 @@ async fn inspect_member(
     if !grant.permits(consumer, device, scope.service, permission, Utc::now()) {
         return Ok(None);
     }
-    availability(state, scope, device, owner).await.map(Some)
+    let read = state.peer.is_none().then_some((owner, since));
+    availability(state, scope, device, read).await.map(Some)
 }
 
 /// Whether the exit that freed a slot for a waiting call can still take it.
@@ -473,10 +546,10 @@ pub(super) async fn select_device(
     service: Uuid,
     workload: bool,
     without: Option<Uuid>,
-    prefetched: Option<(SelectionBudget, ServiceCandidates)>,
+    prefetched: Option<(SelectionBudget, ServiceCandidates, AuthorityReadStart)>,
 ) -> Result<Choice, Response> {
     let (budget, candidates) = match prefetched {
-        Some((budget, snapshot)) => (budget, Some(snapshot)),
+        Some((budget, snapshot, since)) => (budget, Some((snapshot, since))),
         None => (SelectionBudget::new(state.limits.operation_timeout), None),
     };
     let scope = Scope {

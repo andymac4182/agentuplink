@@ -3041,7 +3041,7 @@ async fn http_forward_route_inner(
     };
     // Parse the selector once. Keep malformed-target errors behind the
     // bearer challenge. Only a scoped and verified request can combine the
-    // identity and selection reads, and a group's only on a local-only relay.
+    // identity and selection reads.
     let proxy = if let Some(addressed) = &addressed {
         addressed_target(addressed, request.version(), request.uri())
             .ok()
@@ -3075,52 +3075,51 @@ async fn http_forward_route_inner(
     };
     let mut group_budget = None;
     let read_start = crate::routing::AuthorityReadStart::here();
-    let authentication =
-        match (&proxy, pinned_target) {
-            (_, Some((device_id, service_id))) => {
-                let query = tunnel_catalog::ServiceQuery::Device {
-                    device_id,
-                    service_id,
-                    operation: crate::HTTP_FORWARD_OPERATION,
-                    owner: state.peer.is_some(),
-                };
-                oidc.authenticate_for_service(&**catalog, &authorization, None, query)
-                    .await
-            }
-            (
-                Some((
-                    HttpProxyTarget {
-                        selector: HttpProxySelector::Group(group),
-                        service_id,
-                        ..
-                    },
-                    workload,
-                )),
-                None,
-            ) if state.peer.is_none() => {
-                let budget =
-                    super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
-                group_budget = Some(budget);
-                let caps = super::exit_node_group::group_capabilities(*group);
-                let query = tunnel_catalog::ServiceQuery::Group(
-                    super::exit_node_group::group_query(*service_id, *group, *workload, &caps),
-                );
-                let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
-                match budget.run(verify).await {
-                    Ok(auth) => auth,
-                    Err(response) => return response,
-                }
-            }
-            _ => oidc
-                .authenticate_for_scope(
-                    &**catalog,
-                    &authorization,
-                    None,
-                    crate::HTTP_FORWARD_OPERATION,
-                )
+    let authentication = match (&proxy, pinned_target) {
+        (_, Some((device_id, service_id))) => {
+            let query = tunnel_catalog::ServiceQuery::Device {
+                device_id,
+                service_id,
+                operation: crate::HTTP_FORWARD_OPERATION,
+                owner: state.peer.is_some(),
+            };
+            oidc.authenticate_for_service(&**catalog, &authorization, None, query)
                 .await
-                .map(|v| (v, None)),
-        };
+        }
+        (
+            Some((
+                HttpProxyTarget {
+                    selector: HttpProxySelector::Group(group),
+                    service_id,
+                    ..
+                },
+                _,
+            )),
+            None,
+        ) => {
+            let budget =
+                super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
+            group_budget = Some(budget);
+            let query = tunnel_catalog::ServiceQuery::Group(super::exit_node_group::group_query(
+                *service_id,
+                *group,
+            ));
+            let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
+            match budget.run(verify).await {
+                Ok(auth) => auth,
+                Err(response) => return response,
+            }
+        }
+        _ => oidc
+            .authenticate_for_scope(
+                &**catalog,
+                &authorization,
+                None,
+                crate::HTTP_FORWARD_OPERATION,
+            )
+            .await
+            .map(|v| (v, None)),
+    };
     let (validated, read) = match authentication {
         Ok(value) => value,
         Err(error) => {
@@ -3142,25 +3141,21 @@ async fn http_forward_route_inner(
             return response;
         }
     };
-    let (pinned, candidates) = match (proxy.as_ref().map(|(t, _)| t.selector), group_budget, read) {
-        (_, _, None) => (None, None),
-        (
-            Some(HttpProxySelector::Group(_)),
-            Some(budget),
-            Some(tunnel_catalog::ServiceRead::Group(snapshot)),
-        ) => (None, Some((budget, snapshot))),
-        (_, None, Some(tunnel_catalog::ServiceRead::Device(snapshot)))
-            if pinned_target.is_some() =>
-        {
-            (Some(snapshot), None)
-        }
-        _ => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
-    };
-    // Read with the grant and used only once that grant is judged below.
-    let mut owner_read = pinned
-        .as_ref()
-        .and_then(|read| read.owner.clone())
-        .map(|owner| (owner, read_start));
+    let (mut pinned, candidates) =
+        match (proxy.as_ref().map(|(t, _)| t.selector), group_budget, read) {
+            (_, _, None) => (None, None),
+            (
+                Some(HttpProxySelector::Group(_)),
+                Some(budget),
+                Some(tunnel_catalog::ServiceRead::Group(snapshot)),
+            ) => (None, Some((budget, snapshot, read_start))),
+            (_, None, Some(tunnel_catalog::ServiceRead::Device(snapshot)))
+                if pinned_target.is_some() =>
+            {
+                (Some(snapshot), None)
+            }
+            _ => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
+        };
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = match &addressed {
         Some(addressed) => addressed.bearer.to_string(),
@@ -3197,7 +3192,7 @@ async fn http_forward_route_inner(
                         candidates,
                     )
                     .await;
-                    let selection = match choice {
+                    let mut selection = match choice {
                         Ok(Choice::Selected(selection)) => selection,
                         // The exact service and grant are read after this wait.
                         Ok(Choice::Full { scope, exits }) => {
@@ -3214,6 +3209,7 @@ async fn http_forward_route_inner(
                         }
                         Err(response) => return response,
                     };
+                    pinned = selection.read.take();
                     (selection.device, Some((group_id, selection.permit)))
                 }
             };
@@ -3246,6 +3242,11 @@ async fn http_forward_route_inner(
         websocket,
         addressed: addressed.is_some(),
     };
+    // Read with the grant and used only once that grant is judged.
+    let mut owner_read = pinned
+        .as_ref()
+        .and_then(|read| read.owner.clone())
+        .map(|owner| (owner, read_start));
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,
         Err(response) => {

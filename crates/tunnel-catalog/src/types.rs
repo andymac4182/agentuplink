@@ -318,9 +318,13 @@ pub struct DeviceService {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnerRead(pub Option<crate::OwnerClaim>);
 
-/// A hint for combining a service listing with checks on a small group.
-/// The registered capabilities must match an entire entry. A different
-/// representation always leaves selection to the ordinary per-device path.
+/// How many devices one group read checks; the relay takes no larger group.
+pub const MAX_CHECKED_CANDIDATES: usize = 32;
+
+/// A hint for combining a service listing with checks on a group.
+/// Registered capabilities must match an entire entry of a list that has
+/// any. A different representation then always leaves selection to the
+/// ordinary per-device path. The caller judges every capability itself.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceOwnerQuery<'a> {
     pub service_id: ServiceId,
