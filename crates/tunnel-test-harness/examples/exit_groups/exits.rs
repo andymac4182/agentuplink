@@ -264,6 +264,7 @@ fn relay_url(port: u16) -> String {
 
 /// What an exit's own configuration file would say.  Its certificate and key
 /// are in `directory`.
+#[allow(clippy::too_many_arguments)]
 pub fn config(
     device: Uuid,
     service: Uuid,

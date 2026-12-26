@@ -3,7 +3,7 @@
 //! has whole milliseconds.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     io::{Read, Write},
     net::{SocketAddr, UdpSocket},
     sync::mpsc::Sender,
@@ -31,24 +31,27 @@ pub fn datagrams(at: SocketAddr, to: SocketAddr, delay: Duration) -> Outcome {
             let Ok((length, client)) = front.recv_from(&mut buffer) else {
                 continue;
             };
-            if !flows.contains_key(&client) {
-                let sockets = UdpSocket::bind("127.0.0.1:0")
-                    .and_then(|back| Ok((back.try_clone()?, back, front.try_clone()?)));
-                let Ok((send_back, back, front)) = sockets else {
-                    continue;
-                };
-                flows.insert(client, later(send_back, to, delay));
-                let answers = later(front, client, delay);
-                std::thread::spawn(move || {
-                    let mut buffer = vec![0; 65_536];
-                    loop {
-                        if let Ok(length) = back.recv(&mut buffer) {
-                            let _ = answers.send((Instant::now(), buffer[..length].to_vec()));
+            let flow = match flows.entry(client) {
+                Entry::Occupied(flow) => flow.into_mut(),
+                Entry::Vacant(empty) => {
+                    let sockets = UdpSocket::bind("127.0.0.1:0")
+                        .and_then(|back| Ok((back.try_clone()?, back, front.try_clone()?)));
+                    let Ok((send_back, back, front)) = sockets else {
+                        continue;
+                    };
+                    let answers = later(front, client, delay);
+                    std::thread::spawn(move || {
+                        let mut buffer = vec![0; 65_536];
+                        loop {
+                            if let Ok(length) = back.recv(&mut buffer) {
+                                let _ = answers.send((Instant::now(), buffer[..length].to_vec()));
+                            }
                         }
-                    }
-                });
-            }
-            let _ = flows[&client].send((Instant::now(), buffer[..length].to_vec()));
+                    });
+                    empty.insert(later(send_back, to, delay))
+                }
+            };
+            let _ = flow.send((Instant::now(), buffer[..length].to_vec()));
         }
     });
     Ok(())

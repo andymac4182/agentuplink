@@ -55,7 +55,7 @@ to 25 ms before and 16 to 27 ms after, with no order between the two.
 ## Measure it
 
 ```sh
-cargo build --release --locked -p tunnel-relay --bins
+cargo build --release --locked --bins -p tunnel-relay -p tunnel-authority
 cargo run --release --locked -p tunnel-test-harness --features masque \
   --example exit_groups -- --relays 3 --exits 8 --peer-delay-us 250 \
   --cases "to=group,rate=100;to=local,rate=100;to=remote,rate=100;to=group,rate=100,renew=500"
