@@ -1232,6 +1232,10 @@ const LOST_ROUTE_RETRY: Duration = Duration::from_secs(1);
 /// fourth probe gets the whole [`PEER_PROBE_TIMEOUT`].
 const LOST_ROUTE_PATIENCE: Duration = Duration::from_millis(1500);
 const LOST_ROUTE_PATIENT_EVERY: u32 = 4;
+/// How long a relay that starts asks each peer before it may serve without
+/// it, where unreachable peers are tolerated (task row M7-C264).  It goes on
+/// asking as for any lost route.
+const FIRST_PROBE_PATIENCE: Duration = LOST_ROUTE_PATIENCE;
 
 /// Say that a peer whose route was in `state` answers.
 fn log_answer_again(state: Option<PeerProbeState>, target: &PeerRouteTarget) {
@@ -1760,7 +1764,15 @@ impl PeerRuntime {
         let tolerant = readiness.tolerates_unreachable();
         let heard = &readiness;
         let mut probes = stream::iter(targets.into_iter().map(|target| async move {
-            let expires_at = TokioInstant::now() + PEER_PROBE_TIMEOUT;
+            let first = heard
+                .route_readiness(target.node_id())
+                .is_some_and(|route| route.state == PeerProbeState::Pending);
+            let patience = if tolerant && first {
+                FIRST_PROBE_PATIENCE
+            } else {
+                PEER_PROBE_TIMEOUT
+            };
+            let expires_at = TokioInstant::now() + patience;
             let mut opening = false;
             let mut result = self
                 .probe_route_until(&target, expires_at, &mut opening)

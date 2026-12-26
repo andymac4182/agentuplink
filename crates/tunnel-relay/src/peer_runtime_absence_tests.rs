@@ -305,6 +305,39 @@ async fn m7_c262_a_peer_that_came_back_during_a_pass_is_asked_again() {
     fixture.shutdown().await;
 }
 
+/// **M7-C264.** A relay that starts beside one that does not answer waits for
+/// it for a moment only, where it may serve without it.  Every later pass asks
+/// for as long as before.
+#[tokio::test]
+async fn a_starting_relay_does_not_wait_long_for_a_silent_one() {
+    let after = async |tolerated: usize| {
+        let long = Duration::from_secs(20);
+        // The peer's port is bound, and nobody answers there.
+        let parts = peer_route_parts(4, long, long).await;
+        let readiness = PeerReadiness::new(1)
+            .expect("readiness")
+            .tolerating(tolerated);
+        let readiness = Arc::new(readiness);
+        let runtime = PeerRuntime::clone(&parts.client_runtime)
+            .with_readiness_for_test(Arc::clone(&readiness));
+        let mut took = Vec::new();
+        for _ in 0..2 {
+            let started = Instant::now();
+            let targets = vec![parts.target.clone()];
+            runtime
+                .refresh_required_routes(targets)
+                .await
+                .expect_err("nobody answers");
+            took.push(started.elapsed().as_secs_f64().round());
+            let route = readiness.route_readiness(DESTINATION_NODE);
+            assert_eq!(route.expect("a route").state, PeerProbeState::Unreachable);
+        }
+        took
+    };
+    let (before, now) = tokio::join!(after(0), after(1));
+    assert_eq!((before, now), (vec![5.0, 5.0], vec![2.0, 5.0]));
+}
+
 /// A failed or hung beacon read is never absence.  It is counted, bounded,
 /// and contributes no confirmation.
 #[tokio::test]
