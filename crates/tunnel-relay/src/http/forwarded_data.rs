@@ -10,16 +10,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::ws::Message;
 use futures_util::{SinkExt as _, StreamExt as _};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout},
+};
+use tokio_util::sync::CancellationToken;
 use tunnel_cluster::peer_frame::PeerRecordKind;
 use uuid::Uuid;
 
 use super::{
     PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole, data_keepalive_ticker, masque,
-    peer_keepalive_ticker, peer_transport_diagnostic_outcome,
+    peer_keepalive_ticker, peer_transport_diagnostic_outcome, warm,
 };
 use crate::{
-    actor::{CarrierKey, DataOutbound, RelayHandle},
+    actor::{DataOutbound, DataRegistration, RelayHandle},
     peer_runtime::{
         InboundPeerRecv, InboundPeerSend, PeerExchangeRecv, PeerExchangeSend, PeerRuntimeError,
     },
@@ -30,7 +34,7 @@ use crate::{
 const ANSWERS: usize = 8;
 
 /// Forward a device's data socket to the owner's peer stream until either
-/// ends. An `Err` leaves both peer halves to their drop.
+/// ends.
 pub(super) async fn pump_ingress(
     socket: masque::DeviceSocket,
     send: &mut PeerExchangeSend,
@@ -45,6 +49,11 @@ pub(super) async fn pump_ingress(
     // is the owner's.  The bound itself is unchanged: a side that hears
     // nothing at all for `peer_idle_timeout` still resets the stream.
     let peer_idle_timeout = recv.idle_timeout();
+    // What ends the direction to the owner: the device, or the peer stream.
+    enum End {
+        Device(Result<(), PeerRuntimeError>),
+        Peer(PeerRuntimeError),
+    }
     let to_owner = async {
         let mut keepalives = peer_keepalive_ticker(peer_idle_timeout);
         loop {
@@ -52,24 +61,36 @@ pub(super) async fn pump_ingress(
             // owner ends this carrier instead of parking the pump.
             tokio::select! {
                 _ = keepalives.tick() => {
-                    send.send_message(PeerRecordKind::Keepalive, &[]).await?;
+                    if let Err(error) = send.send_message(PeerRecordKind::Keepalive, &[]).await {
+                        return End::Peer(error);
+                    }
                 }
                 inbound = from_device.next() => {
-                    let Some(inbound) = inbound else { return Ok(()); };
-                    match inbound.map_err(|()| PeerRuntimeError::Closed)? {
-                        Message::Binary(bytes)
+                    match inbound {
+                        Some(Ok(Message::Binary(bytes)))
                             if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN =>
                         {
-                            send.send_message(PeerRecordKind::CompleteDeviceData, &bytes).await?;
+                            const KIND: PeerRecordKind = PeerRecordKind::CompleteDeviceData;
+                            if let Err(error) = send.send_message(KIND, &bytes).await {
+                                return End::Peer(error);
+                            }
                         }
-                        Message::Ping(payload) => { let _ = pong.try_send(payload); }
-                        Message::Pong(_) => {}
-                        _ => return Ok(()),
+                        Some(Ok(Message::Ping(payload))) => { let _ = pong.try_send(payload); }
+                        Some(Ok(Message::Pong(_))) => {}
+                        Some(Err(())) => return End::Device(Err(PeerRuntimeError::Closed)),
+                        Some(Ok(_)) | None => return End::Device(Ok(())),
                     }
                 }
             }
         }
     };
+    // The owner gives up on this stream when nothing of it is taken for that
+    // long, so a device that takes nothing is not worth waiting for either.
+    let write_limit = peer_idle_timeout;
+    // The device's side is over, so its writer stops between two messages.
+    let device_ended = CancellationToken::new();
+    // `false` beside the result: a message to the device was given up,
+    // perhaps half way, so nothing may follow it.
     let to_device_pump = async {
         // E1-10: keep an idle data socket alive through a proxy's idle timeout.
         let mut pings = data_keepalive_ticker();
@@ -79,10 +100,15 @@ pub(super) async fn pump_ingress(
             // device frame must not restart the owner's idle bound.
             let peer_deadline = last_peer_inbound + peer_idle_timeout;
             let message = tokio::select! {
+                () = device_ended.cancelled() => return (Ok(()), true),
                 _ = pings.tick() => Message::Ping(Default::default()),
                 Some(payload) = pongs.recv() => Message::Pong(payload),
                 remote = recv.recv_message_until(peer_deadline) => {
-                    let Some(record) = remote? else { return Ok(()); };
+                    let record = match remote {
+                        Ok(Some(record)) => record,
+                        Ok(None) => return (Ok(()), true),
+                        Err(error) => return (Err(error), true),
+                    };
                     last_peer_inbound = Instant::now();
                     match record.kind() {
                         PeerRecordKind::CompleteDeviceData => {
@@ -91,36 +117,63 @@ pub(super) async fn pump_ingress(
                         // The owner's answer: it refreshed the deadline above and
                         // is never answered, so keepalives cannot echo.
                         PeerRecordKind::Keepalive => continue,
-                        _ => return Ok(()),
+                        _ => return (Ok(()), true),
                     }
                 }
             };
-            if to_device.send(message).await.is_err() {
-                return Ok(());
+            match timeout(write_limit, to_device.send(message)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(())) | Err(_) => return (Ok(()), false),
             }
         }
     };
-    let ended: Result<(), PeerRuntimeError> = tokio::select! {
-        ended = to_owner => ended,
-        ended = to_device_pump => ended,
+    let (result, whole) = {
+        tokio::pin!(to_device_pump);
+        let first = tokio::select! {
+            ended = &mut to_device_pump => Err(ended),
+            ended = to_owner => Ok(ended),
+        };
+        send.cancel();
+        match first {
+            Err(ended) => ended,
+            Ok(End::Device(result)) => {
+                device_ended.cancel();
+                (result, to_device_pump.await.1)
+            }
+            // Only the way to the owner is known to be shut. An owner that
+            // stops has already sent what is still on its way to the device;
+            // one that ended the session has reset that way too, and this
+            // read finds it.
+            Ok(End::Peer(error)) => {
+                let (result, whole) = to_device_pump.await;
+                (result.and(Err(error)), whole)
+            }
+        }
     };
-    ended?;
-    send.cancel();
     recv.cancel();
-    let _ = to_device.send(Message::Close(None)).await;
-    Ok(())
+    // A reset is also how the owner ends a session that is revoked, and this
+    // relay may notice it in a write first. Either way the device gets a
+    // close and not a cut, unless a message was given up.
+    if whole {
+        let close = async { to_device.send(Message::Close(None)).await.is_ok() };
+        let _ = warm::within_limit(close).await;
+    }
+    result
 }
 
 /// Move the owner's queue and the ingress's records for one carrier until
-/// either ends. After an `Ok` the response stream is at a record boundary.
+/// either ends or the session does. After an `Ok` the response stream is at a
+/// record boundary, unless the session has ended.
 pub(super) async fn pump_owner(
     handle: &RelayHandle,
     device_id: Uuid,
-    carrier: &CarrierKey,
-    outbound: &mut mpsc::Receiver<DataOutbound>,
+    registration: &mut DataRegistration,
     send: &mut InboundPeerSend,
     recv: &mut InboundPeerRecv,
 ) -> Result<(), PeerRuntimeError> {
+    let carrier = &registration.carrier;
+    let outbound = &mut registration.rx;
+    let (session_ended, draining) = (&registration.ended, &registration.draining);
     let observe = |role, outcome| {
         handle.record_peer_transport_diagnostic(device_id, carrier, role, outcome);
     };
@@ -132,10 +185,19 @@ pub(super) async fn pump_owner(
         loop {
             // One absolute deadline until an ingress record arrives: owner
             // output must not restart the ingress's idle bound.
-            let record = match recv
-                .recv_message_until(last_peer_inbound + peer_idle_timeout)
-                .await
-            {
+            let read = recv.recv_message_until(last_peer_inbound + peer_idle_timeout);
+            let read = tokio::select! {
+                biased;
+                // A planned stop: what is queued still goes, and nothing that
+                // the ingress says or does not say may cut it short.
+                () = draining.cancelled() => std::future::pending().await,
+                read = read => read,
+            };
+            // Both can be ready at once.
+            if draining.is_cancelled() {
+                continue;
+            }
+            let record = match read {
                 Ok(Some(record)) => record,
                 Ok(None) => {
                     observe(ROLE, PeerTransportDiagnosticOutcome::Closed);
@@ -148,10 +210,11 @@ pub(super) async fn pump_owner(
             };
             last_peer_inbound = Instant::now();
             match record.kind() {
-                PeerRecordKind::CompleteDeviceData => handle
-                    .inbound_data(carrier.clone(), record.body())
-                    .await
-                    .map_err(|_| PeerRuntimeError::Closed)?,
+                // Refused only by a relay that is stopping. The end of the
+                // queue or of the session ends the pump, not a late ACK.
+                PeerRecordKind::CompleteDeviceData => {
+                    let _ = handle.inbound_data(carrier.clone(), record.body()).await;
+                }
                 // The ingress's proof of life while its device is idle.  It is
                 // not device data: it never reaches the actor.  Answer one for
                 // one, so the ingress's own idle bound on this stream is
@@ -178,7 +241,10 @@ pub(super) async fn pump_owner(
                     sending.store(true, Ordering::Relaxed);
                     send.send_message(PeerRecordKind::Keepalive, &[]).await
                 }
+                // Nothing that was queued counts once the session has ended, a
+                // barrier included. Both can be ready at once.
                 item = outbound.recv() => match item {
+                    _ if session_ended.is_cancelled() => return Ok(()),
                     Some(DataOutbound::Binary(mut bytes)) => {
                         sending.store(true, Ordering::Relaxed);
                         let sent = send
@@ -205,6 +271,10 @@ pub(super) async fn pump_owner(
         }
     };
     let ended: Result<(), PeerRuntimeError> = tokio::select! {
+        biased;
+        // A write that is blocked, perhaps half way, is dropped. That resets
+        // this stream and no other of the link.
+        () = session_ended.cancelled() => return Ok(()),
         ended = from_ingress => ended,
         ended = to_ingress => ended,
     };
