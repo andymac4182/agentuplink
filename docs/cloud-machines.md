@@ -11,8 +11,8 @@ The manager holds the provider keys, so the program that faces the internet has
 none.
 
 **This is the first step of several.** It works with containers of the Docker on
-one computer, and T3 Code runs in them. The relay does not pass requests to it yet, a
-person has to say yes to each machine that joins, and no app shows it. See [what is missing](#what-is-missing).
+one computer, and T3 Code runs in them and joins its person's account by itself. The
+relay does not pass requests to it yet, and no app shows it. See [what is missing](#what-is-missing).
 
 ## Try it
 
@@ -32,7 +32,7 @@ To run the program itself, make two secrets and start it:
 ```sh
 openssl rand -base64 32 > relay-secret
 openssl rand -base64 32 > vault-key
-MACHINES_NAMESPACE=try MACHINES_SERVER_URL=https://home.example.com \
+MACHINES_NAMESPACE=try MACHINES_SERVER_URL=https://{tenant}.example.com \
 MACHINES_RELAY_SECRET_FILE=relay-secret MACHINES_VAULT_KEY_FILE=vault-key \
 MACHINES_REDIS_URL=redis://127.0.0.1:6379 MACHINES_DOCKER=1 \
   node src/main.ts
@@ -41,7 +41,7 @@ MACHINES_REDIS_URL=redis://127.0.0.1:6379 MACHINES_DOCKER=1 \
 | Setting | Meaning |
 | --- | --- |
 | `MACHINES_NAMESPACE` | Tells this server's keys and machines from another's |
-| `MACHINES_SERVER_URL` | The relay that machines join |
+| `MACHINES_SERVER_URL` | The address of a tenant, with `{tenant}` in place of its label. Machines join there |
 | `MACHINES_LISTEN` | `127.0.0.1:7460`. Never a public address |
 | `MACHINES_RELAY_SECRET_FILE` | What the relay proves itself with |
 | `MACHINES_VAULT_KEY_FILE` | Seals the customers' provider keys. Without it they are lost |
@@ -62,10 +62,29 @@ TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379 \
   node scripts/t3-connect/machine.mjs agentuplink-t3-machine
 ```
 
-That starts a relay and the manager, has the manager start a machine, lets T3 Code link
-itself, reaches it through its tunnel, pauses and resumes it, and checks that it is not
-deleted with work on it. The check plays the person who says yes to the link, because
-there is no one-time pass yet.
+That starts a relay and the manager, has the manager start a machine, waits until T3 Code
+has joined the person's account, reaches it through its tunnel, pauses and resumes it, and
+checks that it is not deleted with work on it.
+
+## How a machine joins
+
+T3 Code can ask an email address to be let in: `t3 connect --for ann@example.com`. Someone
+who has that address says yes on another device, and the machine never gets the account's
+sign-in. A cloud machine does the same, with a pass in place of the address, and the relay
+says yes itself:
+
+```toml
+[public.machines]
+secret_file = "/etc/agentuplink/machines-secret"   # what MACHINES_RELAY_SECRET_FILE names
+```
+
+The manager signs a pass with that secret for one machine, one account and one tenant,
+for an hour. The first machine key to show it is let in, and nobody after it. So a stolen
+machine can act as itself and cannot reach the person's other machines. T3 Code needs no
+change for this. Without the table, a pass is an address that nobody has.
+
+Whoever has the secret can add a machine to any account of the relay. Keep it as you keep
+the relay's own keys.
 
 ## The calls
 
@@ -187,7 +206,7 @@ with three. So an app has to read the list and connect only to what someone open
 ## What is missing
 
 - The relay passing requests on, and an admin role in a tenant
-- A one-time pass, so that a machine joins by itself
+- Taking a deleted machine off the person's list in T3 Code
 - A published machine image. Its parts are here, and T3 Code's Linux build is private
 - The list and its buttons in the apps, connecting only to opened machines
 - Saving unpushed work before a pause

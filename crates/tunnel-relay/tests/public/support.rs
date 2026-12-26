@@ -169,6 +169,14 @@ impl Deployment {
         Self::build(settings, "[public.connect]\n", false).await
     }
 
+    /// With a machine manager's secret, and the tenant `home`.
+    pub async fn with_machines(secret: &std::path::Path) -> Self {
+        let table = format!("[public.machines]\nsecret_file = \"{}\"", secret.display());
+        let deployment = Self::build("", &table, false).await;
+        deployment.add("home", "").await;
+        deployment
+    }
+
     async fn build(settings: &str, tables: &str, edge: bool) -> Self {
         let _ = tunnel_identity::install_process_crypto_provider();
         let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL")

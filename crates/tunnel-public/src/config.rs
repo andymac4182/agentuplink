@@ -51,6 +51,8 @@ pub struct ServiceConfig {
     pub http_forward: HttpForward,
     /// Lets owners connect through their devices.  Off without the table.
     pub connect: Option<Connect>,
+    /// The machine manager beside this relay (docs/cloud-machines.md).
+    pub machines: Option<Machines>,
     /// Holds the root secret and the device authority.
     pub state_dir: PathBuf,
     /// Holds the files that tenants name.  Defaults to `secrets` in
@@ -92,6 +94,14 @@ impl CloudFront {
         }
         Ok(())
     }
+}
+
+/// `[public.machines]`: a manager whose passes let a machine join.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Machines {
+    /// The secret that the manager and every relay have.
+    pub secret_file: PathBuf,
 }
 
 /// `[public.http_forward]`: how a request reaches the service behind a public
