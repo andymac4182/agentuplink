@@ -603,11 +603,13 @@ enum ScopedAdmissionRequest {
     Wait(waiting::Wait),
     /// Count a call that another relay forwarded to an exit of this one.
     Watch {
-        exit: OwnerScope,
+        call: exit_load::Behind,
         reply: oneshot::Sender<Arc<exit_load::CallWatch>>,
     },
     Acquire {
         scope: OwnerScope,
+        /// For a call of the HTTP proxy, from whose answer groups learn.
+        service: Option<Uuid>,
         reply: oneshot::Sender<Option<ScopedAdmissionPermit>>,
     },
     #[cfg(test)]
@@ -675,11 +677,11 @@ impl ScopedAdmission {
 
     /// Count a call that another relay forwarded to `exit`, with this relay's
     /// own, for the choice in a group. `None` when calls take turns.
-    pub(crate) async fn watch(&self, exit: OwnerScope) -> Option<Arc<exit_load::CallWatch>> {
+    pub(crate) async fn watch(&self, call: exit_load::Behind) -> Option<Arc<exit_load::CallWatch>> {
         self.local_first?;
         let (reply, answer) = oneshot::channel();
         self.requests()
-            .send(ScopedAdmissionRequest::Watch { exit, reply })
+            .send(ScopedAdmissionRequest::Watch { call, reply })
             .await
             .ok()?;
         answer.await.ok()
@@ -711,9 +713,27 @@ impl ScopedAdmission {
     /// `None` is also the answer if the registry task is gone, which only
     /// happens while its runtime shuts down.
     pub(crate) async fn try_acquire(&self, scope: OwnerScope) -> Option<ScopedAdmissionPermit> {
+        self.acquire(scope, None).await
+    }
+
+    /// As [`Self::try_acquire`], for a call of the HTTP proxy. How such calls
+    /// go counts for the choice in a group.
+    pub(crate) async fn try_call(&self, call: exit_load::Behind) -> Option<ScopedAdmissionPermit> {
+        self.acquire(call.exit, Some(call.service)).await
+    }
+
+    async fn acquire(
+        &self,
+        scope: OwnerScope,
+        service: Option<Uuid>,
+    ) -> Option<ScopedAdmissionPermit> {
         let (reply, answer) = oneshot::channel();
         self.requests()
-            .send(ScopedAdmissionRequest::Acquire { scope, reply })
+            .send(ScopedAdmissionRequest::Acquire {
+                scope,
+                service,
+                reply,
+            })
             .await
             .ok()?;
         answer.await.ok().flatten()
@@ -793,9 +813,9 @@ async fn run_scoped_admission(
         }
         // Before the borrow of the loads below, which every permit needs.
         let request = match request {
-            Some(ScopedAdmissionRequest::Watch { exit, reply }) => {
+            Some(ScopedAdmissionRequest::Watch { call, reply }) => {
                 if let Some(loads) = &mut loads {
-                    let _ = reply.send(loads.begin_any(exit));
+                    let _ = reply.send(loads.begin_any(call));
                 }
                 continue;
             }
@@ -807,35 +827,49 @@ async fn run_scoped_admission(
             }
             request => request,
         };
-        let mut acquire = |scope| {
+        // A place for a call to this service, or for a session.
+        let mut place = |scope, service: Option<Uuid>| {
             let semaphore = scopes
                 .entry(scope)
                 .or_insert_with(|| Arc::new(Semaphore::new(permits)));
             let permit = Arc::clone(semaphore).try_acquire_owned().ok()?;
+            let loads = loads.as_ref();
             Some(ScopedAdmissionPermit {
                 signal: Arc::clone(&signal),
                 permit: Some(permit),
                 after_wait: None,
-                watch: loads.as_ref().and_then(|loads| loads.begin(scope)),
+                watch: loads.zip(service).and_then(|(loads, service)| {
+                    loads.begin(exit_load::Behind {
+                        exit: scope,
+                        service,
+                    })
+                }),
+                _session: loads
+                    .filter(|_| service.is_none())
+                    .and_then(|loads| loads.begin_session(scope)),
             })
         };
         // Serve waiting calls first. A slot that none of them needs is then
         // free for the request below.
-        waiters.serve(&mut turns, &mut acquire);
+        waiters.serve(&mut turns, |call| place(call.exit, Some(call.service)));
         match request {
             None | Some(ScopedAdmissionRequest::Watch { .. }) => continue,
             // A new call never takes a slot ahead of one that is waiting.
             Some(ScopedAdmissionRequest::Group(turn)) => {
-                turns.reserve(turn, local_first, |scope| {
-                    (!waiters.waits_for(scope))
-                        .then(|| acquire(scope))
+                turns.reserve(turn, local_first, |call| {
+                    (!waiters.waits_for(call.exit))
+                        .then(|| place(call.exit, Some(call.service)))
                         .flatten()
                 });
             }
             Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits),
-            Some(ScopedAdmissionRequest::Acquire { scope, reply }) => {
+            Some(ScopedAdmissionRequest::Acquire {
+                scope,
+                service,
+                reply,
+            }) => {
                 let permit = (!waiters.waits_for(scope))
-                    .then(|| acquire(scope))
+                    .then(|| place(scope, service))
                     .flatten();
                 // A caller that left drops the permit with the reply, which
                 // releases it and marks its entry for reclaim.
@@ -859,7 +893,7 @@ async fn run_scoped_admission(
                 continue;
             }
         }
-        waiters.serve(&mut turns, acquire);
+        waiters.serve(&mut turns, |call| place(call.exit, Some(call.service)));
     }
 }
 
@@ -874,6 +908,8 @@ pub(crate) struct ScopedAdmissionPermit {
     after_wait: Option<OwnedSemaphorePermit>,
     /// Counts the call for the choice in a group, with `local-first`.
     watch: Option<Arc<exit_load::CallWatch>>,
+    /// Counts what is no such call, for as long as it runs.
+    _session: Option<exit_load::Place>,
 }
 
 impl Drop for ScopedAdmissionPermit {
@@ -4391,7 +4427,12 @@ async fn handle_peer_ingress_inner(
                 match handle.exit_counts().get() {
                     Some(counts) => {
                         let exit = OwnerScope::new(destination.tenant_id, destination.device_id);
-                        counts.watch(exit).await
+                        counts
+                            .watch(crate::http::exit_load::Behind {
+                                exit,
+                                service: destination.service_id,
+                            })
+                            .await
                     }
                     None => None,
                 },

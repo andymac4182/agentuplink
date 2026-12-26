@@ -61,7 +61,7 @@ use tunnel_protocol::{ResultDetail, reset_reason};
 
 use tunnel_http_forward::proxy;
 
-use super::exit_load::CallWatch;
+use super::exit_load::{Behind, CallWatch};
 use super::exit_node_group::{Choice, Prefetched, Selection};
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
@@ -2541,15 +2541,15 @@ async fn http_forward_route_inner(
     let mut watch = None;
     let response = forward_call(state, request, target, &mut watch).await;
     if let Some(watch) = watch {
-        watch.answered(failed(response.status()));
+        watch.answered(failed(response.status().as_u16()));
     }
     response
 }
 
 /// Whether an answer says that its exit, or the service behind it, had better
 /// not get the next call.
-fn failed(status: StatusCode) -> bool {
-    status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+fn failed(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
 }
 
 /// One authenticated call and the exact device and service it names.
@@ -2690,6 +2690,7 @@ async fn wait_for_exit(
     relay_permit: OwnedSemaphorePermit,
     tenant: Uuid,
     device: Uuid,
+    service: Uuid,
 ) -> Result<Waited, Response> {
     drop(relay_permit);
     let mut wait = ExitWait::begin(
@@ -2703,7 +2704,7 @@ async fn wait_for_exit(
     );
     let selection = state
         .scoped_admission
-        .wait(tenant, vec![device], None, wait.deadline())
+        .wait(tenant, vec![device], service, None, wait.deadline())
         .await
         .map_err(|refusal| wait_refused(&mut wait, refusal))?;
     wait.slot();
@@ -2734,7 +2735,13 @@ async fn wait_for_group(
     loop {
         let selection = state
             .scoped_admission
-            .wait(scope.tenant, exits, Some(scope), wait.deadline())
+            .wait(
+                scope.tenant,
+                exits,
+                scope.service,
+                Some(scope),
+                wait.deadline(),
+            )
             .await
             .map_err(|refusal| wait_refused(&mut wait, refusal))?;
         wait.slot();
@@ -3286,12 +3293,17 @@ async fn forward_call(
             let tenant = authorized.grant.tenant_id;
             match state
                 .scoped_admission
-                .try_acquire(OwnerScope::new(tenant, device_id))
+                .try_call(Behind {
+                    exit: OwnerScope::new(tenant, device_id),
+                    service: authorized.service_id,
+                })
                 .await
             {
                 Some(permit) => permit,
                 None if proxy_path.is_some() => {
-                    let waited = wait_for_exit(&state, permit, tenant, device_id).await;
+                    let waited =
+                        wait_for_exit(&state, permit, tenant, device_id, authorized.service_id)
+                            .await;
                     let Waited {
                         permit: relay,
                         selection,

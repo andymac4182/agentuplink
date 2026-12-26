@@ -6,7 +6,15 @@ const ALSO_HERE: Uuid = Uuid::from_u128(2);
 const THERE: Uuid = Uuid::from_u128(11);
 const ELSEWHERE: Uuid = Uuid::from_u128(12);
 const TENANT: Uuid = Uuid::from_u128(99);
+const SERVICE: Uuid = Uuid::from_u128(98);
 const MS: Duration = Duration::from_millis(1);
+
+fn behind(exit: Uuid) -> Behind {
+    Behind {
+        exit: OwnerScope::new(TENANT, exit),
+        service: SERVICE,
+    }
+}
 
 struct Relay {
     loads: Loads,
@@ -28,7 +36,7 @@ impl Relay {
     }
 
     fn order(&mut self) -> Vec<(Uuid, bool)> {
-        self.loads.order(TENANT, &self.members)
+        self.loads.order(TENANT, SERVICE, &self.members)
     }
 
     fn first(&mut self) -> Uuid {
@@ -52,7 +60,7 @@ impl Relay {
     }
 
     fn to(&mut self, exit: Uuid) -> Arc<CallWatch> {
-        self.loads.begin_any(OwnerScope::new(TENANT, exit))
+        self.loads.begin_any(behind(exit))
     }
 
     fn many(&mut self, exit: Uuid, calls: usize) -> Vec<Arc<CallWatch>> {
@@ -450,11 +458,110 @@ async fn exits_without_calls_are_forgotten() {
         }
     }
     assert!(relay.loads.exits.len() < 900);
-    assert!(
-        relay
-            .loads
-            .exits
-            .contains_key(&OwnerScope::new(TENANT, HERE))
-    );
+    assert!(relay.loads.exits.contains_key(&behind(HERE)));
     drop(kept);
+}
+
+/// Codex's case: no exit here, two full ones elsewhere and one that is free.
+#[tokio::test(start_paused = true)]
+async fn a_full_exit_elsewhere_is_never_chosen_beside_a_free_one() {
+    const LAST: Uuid = Uuid::from_u128(13);
+    let mut relay = Relay::new(4, &[THERE, ELSEWHERE, LAST]);
+    let _ = relay.order();
+    for (exit, others) in [(THERE, 4), (ELSEWHERE, 4), (LAST, 0)] {
+        relay.told(exit, others);
+    }
+    for _ in 0..200 {
+        assert_eq!(relay.first(), LAST);
+    }
+}
+
+/// Ten calls fail. A minute later one goes well, and another is under way.
+#[tokio::test(start_paused = true)]
+async fn failures_of_long_ago_do_not_come_back_with_the_next_call() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    for _ in 0..10 {
+        relay.answered(HERE, MS, true).await;
+    }
+    relay.told(THERE, 0);
+    let (_, _try) = relay.call();
+    assert_eq!(relay.first(), THERE, "but for one call that tries it");
+    drop(_try);
+    advance(61 * 1_000 * MS).await;
+    relay.answered(HERE, MS, false).await;
+    let _under_way = relay.to(HERE);
+    relay.told(THERE, 0);
+    assert_eq!(relay.first(), HERE);
+}
+
+/// Four sessions outlast every patience and end as they should.
+#[tokio::test(start_paused = true)]
+async fn a_session_takes_a_place_and_is_no_sign_of_trouble() {
+    let mut relay = Relay::new(8, &[HERE, THERE]);
+    relay.answered(HERE, 5 * MS, false).await;
+    let session = |relay: &Relay| {
+        let place = relay.loads.begin_session(behind(HERE).exit);
+        place.expect("a group uses it")
+    };
+    let four: Vec<_> = (0..4).map(|_| session(&relay)).collect();
+    advance(9_000 * MS).await;
+    relay.told(THERE, 0);
+    assert_eq!(relay.first(), HERE);
+    let more: Vec<_> = (0..4).map(|_| session(&relay)).collect();
+    assert_eq!(relay.first(), THERE, "no place is left");
+    drop((four, more));
+    assert_eq!(relay.first(), HERE);
+}
+
+/// Each call to one service fails. The same exits' other service stays here.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_fails_does_not_move_the_calls_to_another() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    let other = Behind {
+        service: Uuid::from_u128(97),
+        ..behind(HERE)
+    };
+    let members = relay.members.clone();
+    let _ = relay.loads.order(TENANT, other.service, &members);
+    for _ in 0..10 {
+        relay.loads.begin_any(other).answered(true);
+        advance(MS).await;
+    }
+    relay.told(THERE, 0);
+    assert_eq!(relay.first(), HERE);
+    assert_eq!(relay.order(), [(HERE, false), (THERE, false)]);
+    let failing = relay.loads.order(TENANT, other.service, &members);
+    assert_eq!(failing[0], (HERE, true), "one call finds out");
+    finds_out(Some(&relay.loads.begin_any(other)));
+    let failing = relay.loads.order(TENANT, other.service, &members);
+    assert_eq!(failing[0].0, THERE);
+    // Yet both take the exit's places.
+    let _calls: Vec<_> = (0..64).map(|_| relay.loads.begin_any(other)).collect();
+    assert_eq!(relay.first(), THERE);
+}
+
+/// 32 bits of the number are not enough: its lowest are then what decides.
+#[test]
+fn a_throw_reaches_every_number_below_its_bound() {
+    let mut loads = Loads::new(1);
+    for under in [1, 2, 3, 7, 31] {
+        let thrown: std::collections::HashSet<_> = (0..2_000).map(|_| loads.throw(under)).collect();
+        assert_eq!(thrown.len(), under);
+        assert!(thrown.iter().all(|&it| it < under));
+    }
+}
+
+#[tokio::test]
+async fn only_calls_of_the_proxy_are_watched() {
+    let admission = super::super::ScopedAdmission::for_limits(&crate::RelayLimits {
+        exit_groups: crate::config::ExitGroups::LocalFirst,
+        ..crate::RelayLimits::default()
+    });
+    let _known = admission.watch(behind(HERE)).await.expect("it counts");
+    let session = admission.try_acquire(behind(HERE).exit).await.unwrap();
+    assert!(session.watch.is_none() && session._session.is_some());
+    let call = admission.try_call(behind(HERE)).await.unwrap();
+    assert!(call.watch.is_some() && call._session.is_none());
 }

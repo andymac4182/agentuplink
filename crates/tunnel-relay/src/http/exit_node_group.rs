@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::{
     HttpState, OwnerRoute, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
     ScopedAdmissionRequest, catalog_error, error_response,
-    exit_load::{self, Loads, Member},
+    exit_load::{self, Behind, Loads, Member},
     failure_outcome,
     forward::{forwards_workload, proxy_group_capability_matches},
     is_no_live_owner, peer_failure_response,
@@ -96,7 +96,7 @@ impl Turns {
                 .filter_map(|device| places.iter().find(|it| it.device == device).copied())
                 .collect();
             tier.clear();
-            for (device, tries) in loads.order(scope.tenant, &members) {
+            for (device, tries) in loads.order(scope.tenant, scope.service, &members) {
                 tier.push(device);
                 if tries {
                     finds_out.push(device);
@@ -133,7 +133,7 @@ impl Turns {
             finds_out,
         }: Turn,
         arranged: bool,
-        mut acquire: impl FnMut(OwnerScope) -> Option<ScopedAdmissionPermit>,
+        mut acquire: impl FnMut(Behind) -> Option<ScopedAdmissionPermit>,
     ) {
         if reply.is_closed() {
             return;
@@ -142,7 +142,10 @@ impl Turns {
         // over one waiting for capacity or handover. Selection finishes before
         // any OPEN or request body, so this cannot retry a dispatched call.
         let mut take = |device| {
-            let permit = acquire(OwnerScope::new(scope.tenant, device))?;
+            let permit = acquire(Behind {
+                exit: OwnerScope::new(scope.tenant, device),
+                service: scope.service,
+            })?;
             if finds_out.contains(&device) {
                 exit_load::finds_out(permit.watch.as_ref());
             }
@@ -256,18 +259,17 @@ fn unavailable() -> Response {
     failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched")
 }
 
-/// Whether a member can take a call, and whether it is connected here.
+/// Whether a member can take a call. With `local-first`, also whether it is
+/// connected here, and its owner's epoch.
 #[derive(Clone, Copy)]
 struct Found {
     state: HttpGroupAvailability,
-    here: bool,
-    epoch: u64,
+    place: Option<(bool, u64)>,
 }
 
 const OFFLINE: Found = Found {
     state: HttpGroupAvailability::Offline,
-    here: false,
-    epoch: 0,
+    place: None,
 };
 
 async fn availability(
@@ -276,6 +278,7 @@ async fn availability(
     device: Uuid,
     read: Option<(Option<tunnel_catalog::OwnerClaim>, AuthorityReadStart)>,
 ) -> Result<Found, Response> {
+    let counts = state.scoped_admission.local_first.is_some();
     let owner = if let Some(peer) = &state.peer {
         // A cached route can survive a handover. A group request always
         // starts from a fresh owner read and the signed peer binding.
@@ -304,8 +307,7 @@ async fn availability(
                 };
                 return Ok(Found {
                     state,
-                    here: false,
-                    epoch: owner.token.epoch,
+                    place: counts.then_some((false, owner.token.epoch)),
                 });
             }
             Ok(OwnerRoute::Remote { peer: None, .. }) => return Err(unavailable()),
@@ -331,8 +333,7 @@ async fn availability(
         .map_err(|_| unavailable())?;
     Ok(Found {
         state,
-        here: true,
-        epoch,
+        place: counts.then_some((true, epoch)),
     })
 }
 
@@ -404,8 +405,10 @@ impl Candidates {
         Ok(authorized)
     }
 
-    fn observe(&mut self, device: Uuid, Found { state, here, epoch }: Found) {
-        if state != HttpGroupAvailability::Offline {
+    fn observe(&mut self, device: Uuid, Found { state, place }: Found) {
+        if let Some((here, epoch)) = place
+            && state != HttpGroupAvailability::Offline
+        {
             self.places.push(Member {
                 device,
                 here,

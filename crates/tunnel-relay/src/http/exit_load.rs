@@ -73,14 +73,23 @@ impl std::fmt::Display for Told {
     }
 }
 
-/// One exit's calls and how they went lately.
+/// One service at one exit. A service that is slow or fails says nothing of
+/// the exit's others.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Behind {
+    pub(crate) exit: OwnerScope,
+    pub(crate) service: Uuid,
+}
+
+/// One service's calls at one exit and how they went lately.
 pub(crate) struct ExitLoad {
     base: Instant,
     /// The owner epoch that all but the two counts below is about. An exit
     /// that connected again may be another process on another relay.
     epoch: AtomicU64,
-    /// Calls that run, and those of them without a first byte.
-    open: AtomicU32,
+    /// What runs at the exit, for any service.
+    open: Arc<AtomicU32>,
+    /// This service's calls without a first byte.
     unanswered: AtomicU32,
     /// When an answer came last, or the first call since there were none
     /// unanswered: the exit has been silent since then, if any wait now.
@@ -145,11 +154,11 @@ enum Standing {
 }
 
 impl ExitLoad {
-    fn new(base: Instant) -> Self {
+    fn new(base: Instant, open: Arc<AtomicU32>) -> Self {
         Self {
             base,
+            open,
             epoch: AtomicU64::new(0),
-            open: AtomicU32::new(0),
             unanswered: AtomicU32::new(0),
             silent_from: AtomicU64::new(0),
             first_byte: AtomicU32::new(0),
@@ -174,6 +183,9 @@ impl ExitLoad {
 
     fn begin(self: &Arc<Self>) -> Arc<CallWatch> {
         let now = self.now();
+        if Self::since(&self.used_at, now).is_some_and(|age| age >= micros(MEMORY)) {
+            self.forget();
+        }
         self.open.fetch_add(1, Relaxed);
         let before = self.unanswered.fetch_add(1, Relaxed);
         if before == 0 {
@@ -188,6 +200,15 @@ impl ExitLoad {
             answered: AtomicBool::new(false),
             tries: AtomicBool::new(false),
         })
+    }
+
+    /// Forget how calls went.
+    fn forget(&self) {
+        self.first_byte.store(0, Relaxed);
+        self.quickest.store(0, Relaxed);
+        self.alone.store(0, Relaxed);
+        self.fits.store(0, Relaxed);
+        self.failing.store(0, Relaxed);
     }
 
     /// Learn from a call that began as the `depth`th how many fit side by
@@ -232,11 +253,7 @@ impl ExitLoad {
     /// Forget what was known when the exit has a new owner.
     fn belongs_to(&self, epoch: u64) {
         if self.epoch.swap(epoch, Relaxed) != epoch {
-            self.first_byte.store(0, Relaxed);
-            self.quickest.store(0, Relaxed);
-            self.alone.store(0, Relaxed);
-            self.fits.store(0, Relaxed);
-            self.failing.store(0, Relaxed);
+            self.forget();
             self.told_at.store(0, Relaxed);
             self.told_began.store(0, Relaxed);
             self.silent_from.store(self.now(), Relaxed);
@@ -340,6 +357,19 @@ impl CallWatch {
         })
     }
 
+    /// A call of its own, at an exit that has no other.
+    #[cfg(test)]
+    pub(super) fn alone() -> Arc<Self> {
+        Arc::new(ExitLoad::new(Instant::now(), Arc::default())).begin()
+    }
+
+    /// How this call counted, once it has.
+    #[cfg(test)]
+    pub(super) fn counted_as_failed(&self) -> Option<bool> {
+        let answered = self.answered.load(Relaxed);
+        answered.then(|| self.exit.failing.load(Relaxed) > 0)
+    }
+
     /// What to say of an exit of this relay, this call included.
     pub(crate) fn tell(&self) -> Told {
         Told {
@@ -421,6 +451,16 @@ impl Drop for CallWatch {
     }
 }
 
+/// A session's place at an exit, for as long as it lives. How long it runs and
+/// how it ends says nothing about any calls.
+pub(crate) struct Place(Arc<AtomicU32>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 /// One member that may take the call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Member {
@@ -435,7 +475,9 @@ pub(super) struct Member {
 /// out places owns this.
 pub(super) struct Loads {
     base: Instant,
-    exits: HashMap<OwnerScope, Arc<ExitLoad>>,
+    exits: HashMap<Behind, Arc<ExitLoad>>,
+    /// What runs at each of these exits.
+    open: HashMap<OwnerScope, Arc<AtomicU32>>,
     sweep_at: usize,
     /// Calls that one exit may run.
     places: u32,
@@ -447,34 +489,44 @@ impl Loads {
         Self {
             base: Instant::now(),
             exits: HashMap::new(),
+            open: HashMap::new(),
             sweep_at: SWEEP,
             places: u32::try_from(places).unwrap_or(u32::MAX),
             dice: Uuid::new_v4().as_u64_pair().0 | 1,
         }
     }
 
-    /// Count a call to an exit that groups use.
-    pub(super) fn begin(&self, exit: OwnerScope) -> Option<Arc<CallWatch>> {
-        self.exits.get(&exit).map(ExitLoad::begin)
+    /// Count a call to an exit that groups use for this service.
+    pub(super) fn begin(&self, call: Behind) -> Option<Arc<CallWatch>> {
+        self.exits.get(&call).map(ExitLoad::begin)
     }
 
-    /// Count a call to an exit, whether or not a group has used it here.
-    pub(super) fn begin_any(&mut self, exit: OwnerScope) -> Arc<CallWatch> {
-        self.exit(exit).begin()
+    /// Count a call, whether or not a group has used its exit here.
+    pub(super) fn begin_any(&mut self, call: Behind) -> Arc<CallWatch> {
+        self.behind(call).begin()
     }
 
-    fn exit(&mut self, exit: OwnerScope) -> &Arc<ExitLoad> {
-        if self.exits.len() >= self.sweep_at && !self.exits.contains_key(&exit) {
+    /// Count a session at an exit that groups use.
+    pub(super) fn begin_session(&self, exit: OwnerScope) -> Option<Place> {
+        let open = Arc::clone(self.open.get(&exit)?);
+        open.fetch_add(1, Relaxed);
+        Some(Place(open))
+    }
+
+    fn behind(&mut self, call: Behind) -> &Arc<ExitLoad> {
+        if self.exits.len() >= self.sweep_at && !self.exits.contains_key(&call) {
             self.exits.retain(|_, load| {
                 let now = load.now();
                 Arc::strong_count(load) > 1
                     || ExitLoad::since(&load.used_at, now).is_some_and(|age| age < micros(FORGET))
             });
+            self.open.retain(|_, open| Arc::strong_count(open) > 1);
             self.sweep_at = (self.exits.len() * 2).max(SWEEP);
         }
         let base = self.base;
-        self.exits.entry(exit).or_insert_with(|| {
-            let load = ExitLoad::new(base);
+        let open = &mut self.open;
+        self.exits.entry(call).or_insert_with(|| {
+            let load = ExitLoad::new(base, Arc::clone(open.entry(call.exit).or_default()));
             load.used_at.store(load.now(), Relaxed);
             Arc::new(load)
         })
@@ -485,7 +537,9 @@ impl Loads {
         self.dice ^= self.dice << 13;
         self.dice ^= self.dice >> 7;
         self.dice ^= self.dice << 17;
-        usize::try_from(self.dice >> 11).unwrap_or(0) % under.max(1)
+        // Divided before it is narrowed, which 32 bits would not hold.
+        let under = u64::try_from(under).unwrap_or(u64::MAX).max(1);
+        usize::try_from((self.dice >> 11) % under).unwrap_or(0)
     }
 
     /// The members in the order in which the call should ask for a place, and
@@ -496,8 +550,15 @@ impl Loads {
     ///    place, unless it is overloaded beside the better one of two others
     ///    at random.
     /// 3. The other members of this relay, then those elsewhere.
-    /// 4. Members that fail or are silent.
-    pub(super) fn order(&mut self, tenant: Uuid, members: &[Member]) -> Vec<(Uuid, bool)> {
+    /// 4. Members that fail or are silent. The relay of such an exit tries it
+    ///    again each second. Another relay does not: it comes back to the
+    ///    exit once what it knows is old, after [`MEMORY`].
+    pub(super) fn order(
+        &mut self,
+        tenant: Uuid,
+        service: Uuid,
+        members: &[Member],
+    ) -> Vec<(Uuid, bool)> {
         let mut good_here = Vec::new();
         let mut good_there = Vec::new();
         let mut unknown = Vec::new();
@@ -510,7 +571,8 @@ impl Loads {
             epoch,
         } in members
         {
-            let exit = self.exit(OwnerScope::new(tenant, device));
+            let exit = OwnerScope::new(tenant, device);
+            let exit = self.behind(Behind { exit, service });
             exit.belongs_to(epoch);
             let view = exit.view(here, places);
             match view.standing {
@@ -529,19 +591,20 @@ impl Loads {
         let busy = |(_, view): &(Uuid, View)| (view.full, view.unanswered);
         let fewest = |of: &mut Vec<(Uuid, View)>| of.sort_by_key(busy);
         fewest(&mut good_here);
-        let other = match good_there.len() {
-            0 => None,
-            count => {
-                let one = self.throw(count);
-                let two = (one + 1 + self.throw(count - 1)) % count;
-                let better = if busy(&good_there[two]) < busy(&good_there[one]) {
-                    two
-                } else {
-                    one
-                };
-                Some(good_there.remove(better))
-            }
-        };
+        // Those without a free place come last, and are no choice.
+        good_there.sort_by_key(|(_, view)| view.full);
+        let free = good_there.partition_point(|(_, view)| !view.full);
+        let count = if free == 0 { good_there.len() } else { free };
+        let other = (count > 0).then(|| {
+            let one = self.throw(count);
+            let two = (one + 1 + self.throw(count - 1)) % count;
+            let better = if busy(&good_there[two]) < busy(&good_there[one]) {
+                two
+            } else {
+                one
+            };
+            good_there.remove(better)
+        });
         fewest(&mut good_there);
         fewest(&mut unknown);
         fewest(&mut bad);
@@ -581,7 +644,8 @@ impl Loads {
 /// must have no place left, or have at least two unanswered calls more than
 /// the other and be likely to let this call wait: it has more than have been
 /// seen to fit side by side, or they fill half of its places. And that wait
-/// must cost more than the other exit takes when nothing waits there. `more`
+/// must cost more than the other exit takes when nothing waits there. No wait
+/// is needed for one that lately answers in less than half the time. `more`
 /// lets the call find out whether a few more fit.
 fn overloaded(here: &View, there: &View, places: u32, more: bool) -> bool {
     if here.full || there.full {
@@ -591,7 +655,10 @@ fn overloaded(here: &View, there: &View, places: u32, more: bool) -> bool {
     if here.unanswered < deep || here.unanswered <= there.unanswered.saturating_add(1) {
         return false;
     }
-    if here.open >= places / 2 || here.first_byte.is_none() || there.first_byte.is_none() {
+    let (Some(_), Some(other)) = (here.first_byte, there.first_byte) else {
+        return true;
+    };
+    if here.open >= places / 2 || other.saturating_mul(2) < here.quickest {
         return true;
     }
     let (fits, all) = (here.fits.max(PART), here.unanswered.saturating_mul(PART));
