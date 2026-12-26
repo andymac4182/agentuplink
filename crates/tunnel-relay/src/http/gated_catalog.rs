@@ -1,7 +1,14 @@
 //! A catalog whose grant reads can be held, so a test can keep calls in the
 //! middle of their checks while they hold their permits.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -22,6 +29,10 @@ pub(super) struct GatedCatalog {
     /// Each held tenant with the number of reads that may still pass.
     held: watch::Sender<BTreeMap<Uuid, usize>>,
     reads: watch::Sender<usize>,
+    /// Reads of an owner by itself.
+    owner_reads: AtomicUsize,
+    /// Every read of a consumer fails.
+    fails_consumers: bool,
 }
 
 impl GatedCatalog {
@@ -30,7 +41,21 @@ impl GatedCatalog {
             inner,
             held: watch::Sender::new(BTreeMap::new()),
             reads: watch::Sender::new(0),
+            owner_reads: AtomicUsize::new(0),
+            fails_consumers: false,
         }
+    }
+
+    /// A catalog that cannot read any consumer.
+    pub(super) fn failing_consumers(inner: Arc<MemoryCatalog>) -> Self {
+        Self {
+            fails_consumers: true,
+            ..Self::new(inner)
+        }
+    }
+
+    pub(super) fn owner_reads(&self) -> usize {
+        self.owner_reads.load(Ordering::Acquire)
     }
 
     /// Hold this tenant's grant reads until [`Self::release`].
@@ -120,6 +145,11 @@ impl Catalog for GatedCatalog {
         subject: &str,
         tenant: Option<Uuid>,
     ) -> Result<Option<AuthenticatedConsumer>> {
+        if self.fails_consumers {
+            return Err(CatalogError::Database(
+                std::io::Error::other("consumer reads fail").into(),
+            ));
+        }
         self.inner.resolve_consumer(issuer, subject, tenant).await
     }
 
@@ -189,6 +219,7 @@ impl Catalog for GatedCatalog {
         device: Uuid,
         at: DateTime<Utc>,
     ) -> Result<Option<OwnerClaim>> {
+        self.owner_reads.fetch_add(1, Ordering::AcqRel);
         self.inner.current_owner(tenant, device, at).await
     }
 

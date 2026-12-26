@@ -382,8 +382,38 @@ struct Bench {
 /// response whose body fails at once.
 type Answer = Option<(StatusCode, Option<Vec<u8>>)>;
 
+/// An owner that keeps its first `silent` requests and never answers them.
+struct SilentAtFirst<H> {
+    inner: H,
+    silent: AtomicUsize,
+    kept: Arc<AtomicUsize>,
+}
+
+impl<H: PeerIngressHandler> PeerIngressHandler for SilentAtFirst<H> {
+    fn handle(&self, request: InboundPeerRequest) -> PeerIngressHandlerFuture {
+        let silent = self
+            .silent
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            });
+        if silent.is_err() {
+            return self.inner.handle(request);
+        }
+        let kept = Arc::clone(&self.kept);
+        Box::pin(async move {
+            kept.fetch_add(1, Ordering::AcqRel);
+            let _unanswered = request;
+            std::future::pending().await
+        })
+    }
+}
+
 impl Bench {
     async fn start(switches: Switches) -> Self {
+        Self::start_with_silent(switches, 0, Arc::default()).await
+    }
+
+    async fn start_with_silent(switches: Switches, silent: usize, kept: Arc<AtomicUsize>) -> Self {
         let limits = |http_body_zstd| crate::RelayLimits {
             http_body_zstd,
             ..crate::RelayLimits::default()
@@ -391,20 +421,29 @@ impl Bench {
         // Set once, by the one handler factory call the fixture makes.
         let oidc_slot: Arc<OnceLock<Arc<OidcVerifier>>> = Arc::default();
         let slot = Arc::clone(&oidc_slot);
+        let transport = if silent == 0 {
+            test_limits()
+        } else {
+            PeerTransportLimits::default()
+        };
         let fixture = H3PeerFixture::new_with_relay_limits(
-            test_limits(),
+            transport,
             limits(switches.owner),
             move |runtime, handle, catalog, oidc, _device, returned_errors| {
                 assert!(slot.set(Arc::clone(&oidc)).is_ok());
                 runtime.server_handler(RecordingHandler {
-                    inner: super::super::super::peer_ingress_handler_with_http_forward(
-                        handle,
-                        catalog,
-                        oidc,
-                        DESTINATION_NODE.to_owned(),
-                        DESTINATION_BOOT.to_owned(),
-                        Some(exports(&[Service::Opted, Service::Mcp])),
-                    ),
+                    inner: SilentAtFirst {
+                        inner: super::super::super::peer_ingress_handler_with_http_forward(
+                            handle,
+                            catalog,
+                            oidc,
+                            DESTINATION_NODE.to_owned(),
+                            DESTINATION_BOOT.to_owned(),
+                            Some(exports(&[Service::Opted, Service::Mcp])),
+                        ),
+                        silent: AtomicUsize::new(silent),
+                        kept,
+                    },
                     returned_errors,
                 })
             },
@@ -755,6 +794,44 @@ async fn bodies_are_compressed_only_for_a_service_that_opted_in() {
             OwnerNotAsked,
         ]
     );
+    bench.shutdown().await;
+}
+
+/// Task row MPATH-02: large uploads whose owner has yet to answer hold little
+/// of the connection that they share, so another upload still goes through.
+/// With a full window each, these would hold all that the two relays allow.
+#[tokio::test]
+async fn mpath02_unanswered_uploads_leave_an_admitted_one_its_room() {
+    const SILENT: usize = 40;
+    let kept = Arc::new(AtomicUsize::new(0));
+    let mut bench = Bench::start_with_silent(ALL_ON, SILENT, Arc::clone(&kept)).await;
+    let (_, _, address) = *bench
+        .addresses
+        .iter()
+        .find(|(route, service, _)| (*route, *service) == (Route::Forwarded, Service::Mcp))
+        .unwrap();
+    let uploads: Vec<_> = (0..SILENT)
+        .map(|_| {
+            let token = bench.token.clone();
+            tokio::spawn(async move {
+                Bench::post(address, &token, Service::Mcp, body(7, 400_000)).await
+            })
+        })
+        .collect();
+    timeout(BUDGET, async {
+        while kept.load(Ordering::Acquire) < SILENT {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Long enough for each to send all that it may.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    exchange(&mut bench, Route::Forwarded, Service::Mcp, false).await;
+    for upload in uploads {
+        assert!(!upload.is_finished(), "its owner never answered");
+        upload.abort();
+    }
     bench.shutdown().await;
 }
 

@@ -106,8 +106,9 @@ pub(super) static GROUP_SCRIPT: LazyLock<CachedReadOnlyScript> =
 
 // Preserve the full indexed device read used by visible_device_and_grant.
 // Keep its reply intact so both paths share the same Rust decoder.
-// With KEYS[2..3] (active incarnation, run binding) and ARGV[18..20] (owner
-// key prefix, incarnation, run) a granted request also reads the owner.
+// With KEYS[2..3] (active incarnation, run binding) and ARGV[18..21] (owner
+// key prefix, incarnation, run, operation) it also reads the owner, once the
+// grant permits that operation.  Rust decodes and checks the grant again.
 pub(super) static DEVICE_SOURCE: LazyLock<String> = LazyLock::new(|| {
     with_identity(
         &[
@@ -126,7 +127,15 @@ local keys = {
 }
 local found = lookup(keys, args)
 if KEYS[3] and found[2][1] == 'ok' then
-  found[3] = owner({args[18] .. route, base .. 'device:' .. route, KEYS[2], KEYS[3]}, {args[19], args[20]})
+  local ok, permissions = pcall(cjson.decode, found[2][3])
+  if ok and type(permissions) == 'table' and type(permissions.operations) == 'table' then
+    for _, operation in ipairs(permissions.operations) do
+      if operation == args[21] then
+        found[3] = owner({args[18] .. route, base .. 'device:' .. route, KEYS[2], KEYS[3]}, {args[19], args[20]})
+        break
+      end
+    end
+  end
 end
 return {{identity}, found}
 "#,
@@ -144,11 +153,11 @@ impl RedisCatalog {
         tenant_id: Option<Uuid>,
         device_id: Uuid,
         service_id: Uuid,
-        with_owner: bool,
+        owner_for: Option<&str>,
         read_started_at: DateTime<Utc>,
     ) -> Result<Option<(AuthenticatedConsumer, Option<crate::ServiceRead>)>, CatalogError> {
         let at = Utc::now();
-        let mut args = Vec::with_capacity(20);
+        let mut args = Vec::with_capacity(21);
         args.extend(self.visibility_filter_args(
             &DeviceListFilter::default(),
             at,
@@ -158,13 +167,14 @@ impl RedisCatalog {
         args.extend(super::grant_args(read_started_at, at)?);
         args.push(service_id.to_string());
         let mut keys = vec![self.identity_key(issuer, subject)];
-        let incarnation = if with_owner {
+        let incarnation = if let Some(operation) = owner_for {
             let incarnation = self.configured_incarnation()?;
             keys.extend([self.active_incarnation_key(), self.redis_run_id_key()]);
             args.extend([
                 self.owner_key_prefix(incarnation),
                 incarnation.to_owned(),
                 bound_run_id().to_owned(),
+                operation.to_owned(),
             ]);
             Some(incarnation)
         } else {
@@ -185,11 +195,16 @@ impl RedisCatalog {
         let (fields, owner) = fields.split_at(fields.len().min(2));
         let (device, grant) =
             super::parse_visible_grant(fields, &consumer, device_id, service_id, read_started_at)?;
+        let permitted = grant.as_ref().is_some_and(|grant| {
+            owner_for.is_some_and(|operation| grant.permissions.allows(operation))
+        });
         let owner = match (incarnation, owner) {
-            (Some(incarnation), [owner]) if grant.is_some() => Some(crate::OwnerRead(
+            (Some(incarnation), [owner]) if permitted => Some(crate::OwnerRead(
                 super::parse_owner_reply(owner, incarnation, consumer.tenant_id, device_id)?,
             )),
-            (Some(_), [_]) | (_, []) if grant.is_none() || incarnation.is_none() => None,
+            // The listing left out the device or the service of this grant.
+            (Some(_), [_]) if grant.is_none() => None,
+            (_, []) if !permitted => None,
             _ => {
                 return Err(CatalogError::Serialization(
                     "invalid Redis consumer service reply".into(),

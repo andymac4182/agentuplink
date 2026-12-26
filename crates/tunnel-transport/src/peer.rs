@@ -1414,11 +1414,8 @@ impl PeerServerSend {
     /// The bytes remain one application payload; only the HTTP/3 body
     /// representation is fragmented at the configured transport limit.
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
-        self.send_chunked_until(
-            Bytes::copy_from_slice(bytes),
-            Instant::now() + self.idle_timeout,
-        )
-        .await
+        self.send_chunked_until(bytes, Instant::now() + self.idle_timeout)
+            .await
     }
 
     /// Send one logical response body under an absolute deadline supplied by
@@ -1426,10 +1423,20 @@ impl PeerServerSend {
     /// [`PeerClientSend::send_chunked_until`] for the shared contract.
     pub async fn send_chunked_until(
         &mut self,
-        bytes: Bytes,
+        bytes: &[u8],
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        send_server_chunks_until(&mut self.inner, &self.budget, deadline, Body::Owned(bytes)).await
+        self.send_body_until(Body::Borrowed(bytes), deadline).await
+    }
+
+    /// As [`Self::send_chunked_until`].  An owned body is sent without a copy;
+    /// a borrowed one is copied a chunk at a time, as the peer takes it.
+    pub async fn send_body_until(
+        &mut self,
+        body: Body<'_>,
+        deadline: Instant,
+    ) -> Result<(), PeerTransportError> {
+        send_server_chunks_until(&mut self.inner, &self.budget, deadline, body).await
     }
 
     /// Send one already bounded response body chunk.
@@ -1759,11 +1766,8 @@ impl PeerClientSend {
     /// The bytes remain one application payload; only the HTTP/3 body
     /// representation is fragmented at the configured transport limit.
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
-        self.send_chunked_until(
-            Bytes::copy_from_slice(bytes),
-            Instant::now() + self.idle_timeout,
-        )
-        .await
+        self.send_chunked_until(bytes, Instant::now() + self.idle_timeout)
+            .await
     }
 
     /// Send one logical body under an absolute deadline supplied by the
@@ -1775,12 +1779,20 @@ impl PeerClientSend {
     /// stream and returns [`PeerTransportError::Timeout`].
     pub async fn send_chunked_until(
         &mut self,
-        bytes: Bytes,
+        bytes: &[u8],
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        let result =
-            send_client_chunks_until(&mut self.inner, &self.budget, deadline, Body::Owned(bytes))
-                .await;
+        self.send_body_until(Body::Borrowed(bytes), deadline).await
+    }
+
+    /// As [`Self::send_chunked_until`].  An owned body is sent without a copy;
+    /// a borrowed one is copied a chunk at a time, as the peer takes it.
+    pub async fn send_body_until(
+        &mut self,
+        body: Body<'_>,
+        deadline: Instant,
+    ) -> Result<(), PeerTransportError> {
+        let result = send_client_chunks_until(&mut self.inner, &self.budget, deadline, body).await;
         self._connection.observe_stream_result(result)
     }
 

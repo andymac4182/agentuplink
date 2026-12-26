@@ -4142,6 +4142,16 @@ async fn handle_peer_ingress_inner(
     // below either way: a request for another owner is refused as that
     // whatever its credential is.
     let owner_access = authenticate_forwarded_consumer(&oidc, &catalog, &envelope).await;
+    // A catalog that failed that read is not read again for the owner: the
+    // two waits would add up, and the ingress would give up on this refusal.
+    // It never evaluated the credential: retryable, as for the public
+    // boundary (2aefebca).  Only a rejected credential is a 401.
+    if let Some(Err(tunnel_catalog::OidcError::Catalog(_))) = &owner_access {
+        let _ = request.reject_owner_not_ready().await;
+        return Err(PeerRuntimeError::Membership(
+            OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
+        ));
+    }
     let owner = match &owner_access {
         Some(Ok((_, Some(tunnel_catalog::ServiceRead::Device(read))))) => read.owner.clone(),
         _ => None,
@@ -4205,16 +4215,7 @@ async fn handle_peer_ingress_inner(
     let (owner_access, service_read) = match owner_access {
         None => (None, None),
         Some(Ok((access, read))) => (Some(access), read),
-        Some(Err(error)) => {
-            // A catalog the owner could not read never evaluated the
-            // credential: retryable, as for the public boundary
-            // (2aefebca).  Only a rejected credential is a 401.
-            if matches!(error, tunnel_catalog::OidcError::Catalog(_)) {
-                let _ = request.reject_owner_not_ready().await;
-                return Err(PeerRuntimeError::Membership(
-                    OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
-                ));
-            }
+        Some(Err(_)) => {
             let _ = request.reject_refused(StatusCode::UNAUTHORIZED).await;
             return Err(PeerRuntimeError::Membership(
                 "consumer authentication failed".to_owned(),

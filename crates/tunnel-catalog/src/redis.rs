@@ -2905,8 +2905,8 @@ impl Catalog for RedisCatalog {
             crate::ServiceQuery::Device {
                 device_id,
                 service_id,
+                operation,
                 owner,
-                ..
             } => {
                 self.read_consumer_device(
                     issuer,
@@ -2914,7 +2914,7 @@ impl Catalog for RedisCatalog {
                     tenant_id,
                     device_id,
                     service_id,
-                    owner,
+                    owner.then_some(operation),
                     read_started_at,
                 )
                 .await

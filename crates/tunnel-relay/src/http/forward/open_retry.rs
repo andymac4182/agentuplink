@@ -173,8 +173,8 @@ pub(super) async fn open_exchange(
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {
         Ok(Ok(exchange)) => exchange,
-        Ok(Err(error)) => return Err(Unanswered::Refused(error).refusal(state, &fault)),
-        Err(_) => return Err(Unanswered::Late.refusal(state, &fault)),
+        Ok(Err(error)) => return Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
+        Err(_) => return Err(Unanswered::Late.refusal(&state.handle, &fault)),
     };
     // Whether the bodies may be compressed is part of the owner's answer.
     if start == RequestStart::AtOnce && !ask_body_zstd {
@@ -210,8 +210,8 @@ pub(super) async fn open_exchange(
                 body_zstd: ask_body_zstd && body_zstd == PeerBodyZstd::V1,
             })
         }
-        Ok(Err(error)) => Err(Unanswered::Refused(error).refusal(state, &fault)),
-        Err(_) => Err(Unanswered::Late.refusal(state, &fault)),
+        Ok(Err(error)) => Err(Unanswered::Refused(error).refusal(&state.handle, &fault)),
+        Err(_) => Err(Unanswered::Late.refusal(&state.handle, &fault)),
     }
 }
 

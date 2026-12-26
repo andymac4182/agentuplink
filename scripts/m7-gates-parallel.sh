@@ -74,7 +74,8 @@ python3 - "$REPO/scripts/m7-harness-verify.sh" <<'PY' > "$out/gates.list"
 import re, sys
 src = open(sys.argv[1]).read()
 for m in re.finditer(r'gate "([^"]+)" \\\n\s+(.+?)\n(?=\n|gate |echo )', src, re.S):
-    print(f"{m.group(1)}\t{' '.join(m.group(2).split())}")
+    command = m.group(2).replace("\\\n", " ")
+    print(f"{m.group(1)}\t{' '.join(command.split())}")
 PY
 
 grep -Ev "$SERIAL" "$out/gates.list" > "$out/parallel.list"

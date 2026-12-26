@@ -51,7 +51,7 @@ use tunnel_cluster::{
     },
 };
 use tunnel_transport::{
-    PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
+    PeerBody, PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
     PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerServerRecv,
     PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage, TlsIdentity,
 };
@@ -3190,14 +3190,14 @@ async fn send_client_chunks(
             _ = admission_cancellation.cancelled() => {
                 Err(admission_cancellation_error(Some(admission_cancellation)))
             },
-            result = send.send_chunked_until(bytes, deadline) => {
+            result = send.send_body_until(PeerBody::Owned(bytes), deadline) => {
                 attribute_admission_failure(result.map_err(Into::into), admission_cancellation)
             }
         }
     } else {
         // The absolute deadline is the only bound on this branch, so it must
         // not be omitted: there is no admission token to cancel the write.
-        send.send_chunked_until(bytes, deadline)
+        send.send_body_until(PeerBody::Owned(bytes), deadline)
             .await
             .map_err(Into::into)
     };
@@ -3223,14 +3223,14 @@ async fn send_server_chunks(
             _ = admission_cancellation.cancelled() => {
                 Err(admission_cancellation_error(Some(admission_cancellation)))
             },
-            result = send.send_chunked_until(bytes, deadline) => {
+            result = send.send_body_until(PeerBody::Owned(bytes), deadline) => {
                 attribute_admission_failure(result.map_err(Into::into), admission_cancellation)
             }
         }
     } else {
         // See `send_client_chunks`: the absolute deadline is the only bound
         // when no admission context exists for this stream.
-        send.send_chunked_until(bytes, deadline)
+        send.send_body_until(PeerBody::Owned(bytes), deadline)
             .await
             .map_err(Into::into)
     };

@@ -308,8 +308,9 @@ pub struct DeviceService {
     pub device: Option<DeviceSummary>,
     pub grant: Option<GrantSnapshot>,
     /// The device's live owner, read in the same operation when the query
-    /// asked for it.  `None` without that request and without a live grant:
-    /// a caller that is not permitted learns nothing about presence.
+    /// asked for it.  `None` without that request, and without a live grant
+    /// for the query's operation: a caller that is not permitted learns
+    /// nothing about presence.
     pub owner: Option<OwnerRead>,
 }
 

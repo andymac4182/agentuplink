@@ -641,8 +641,8 @@ impl StreamBudget {
     /// Encode one record whose body is `parts` in order, straight into the
     /// buffer a transport sends.
     ///
-    /// The body is copied once and charged once, as the encoded record, for
-    /// as long as the returned value lives.  [`Self::record_from_slice`] and
+    /// The body is copied once and charged once, as the encoded record, until
+    /// the record and every handle to its bytes are gone.  [`Self::record_from_slice`] and
     /// [`PeerRecord::encode_charged`] make and charge two copies of it.
     pub fn encode_parts(
         &self,
@@ -667,8 +667,10 @@ impl StreamBudget {
         }
         validate_body(kind, &encoded[PREFIX_LEN..])?;
         Ok(EncodedRecord {
-            bytes: encoded.freeze(),
-            _reservation: reservation,
+            wire: Bytes::from_owner(ChargedWire {
+                bytes: encoded,
+                _reservation: reservation,
+            }),
         })
     }
 
@@ -960,27 +962,38 @@ impl Deref for ChargedBytes {
     }
 }
 
-/// One encoded record and the charge for it.
+/// One encoded record.  Its charge belongs to the buffer, so it ends when the
+/// last handle does: a transport that keeps a cancelled send's bytes keeps
+/// them charged.
 pub struct EncodedRecord {
-    bytes: Bytes,
+    wire: Bytes,
+}
+
+struct ChargedWire {
+    bytes: BytesMut,
     _reservation: Reservation,
+}
+
+impl AsRef<[u8]> for ChargedWire {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl fmt::Debug for EncodedRecord {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("EncodedRecord")
-            .field("len", &self.bytes.len())
+            .field("len", &self.wire.len())
             .finish()
     }
 }
 
 impl EncodedRecord {
-    /// The encoded bytes, for a send that ends before this record is dropped:
-    /// the charge ends with the record, not with the returned handle.
+    /// A handle to the encoded bytes, which carries their charge.
     #[must_use]
     pub fn wire(&self) -> Bytes {
-        self.bytes.clone()
+        self.wire.clone()
     }
 }
 
@@ -2011,7 +2024,11 @@ mod tests {
             encoded_vec_bytes(PeerRecordKind::ConsumerChunk, b"abcd")
         );
         assert_eq!(stream.reserved_bytes(), PREFIX_LEN + 4);
+        // A transport can keep a part of a cancelled send past its record.
+        let kept = encoded.wire().slice(..1);
         drop(encoded);
+        assert_eq!(stream.reserved_bytes(), PREFIX_LEN + 4);
+        drop(kept);
         assert_eq!(stream.reserved_bytes(), 0);
 
         let maximum = PeerRecordKind::ConsumerChunk.max_body();

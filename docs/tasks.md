@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T16:51:58+10:00
+Last updated: 2026-12-26T17:41:57+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1672,8 +1672,13 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 
 | ID | Task | Status | Owner | Acceptance scope and evidence | Completed at |
 | --- | --- | --- | --- | --- | --- |
-| PERF-01 | Share bounded transport primitives and test fixtures with mount-rs. Reduce copying, owner lookups and Redis round trips. | in progress | Codex | [Scope and reruns](shared-mesh.md). Test all shared packages, both consumers, real Redis and delayed and impaired peer streams. Rerun the full workspace and hosted M7, rotation and adapter gates before carrying forward any affected historical verification. | — |
+| PERF-01 | Share bounded transport primitives and test fixtures with mount-rs. Reduce copying, owner lookups and Redis round trips. | in progress | Codex | [Scope and reruns](shared-mesh.md). The relay's owner lookups, Redis reads and body copying are MPATH-01 to MPATH-04 (Claude); this row keeps the shared crates and their consumers. Test all shared packages, both consumers, real Redis and delayed and impaired peer streams. Rerun the full workspace and hosted M7, rotation and adapter gates before carrying forward any affected historical verification. | — |
 | PERF-02 | Share raw 9P fields without changing either filesystem profile. | implemented awaiting verification | Codex | [Scope](shared-mesh.md). Re-encode the shared fixtures in both codecs at every split and run both package suites. Keep the profile-specific UTF-8 and qid checks. Rerun filesystem acceptance before renewing its historical verification. | — |
+| MPATH-01 | [x] Read the caller, the grant and the owner of a forwarded HTTP request in one Redis operation at each relay. | implemented awaiting verification | Claude | [What a forwarded request reads](cluster.md). Redis calls for each request: 8 to 3. `redis_pinned_service_lookup_preserves_indices_grant_and_tenant` checks that the owner comes only with a live grant and equals a separate read. Hosted M7 is still to run. | — |
+| MPATH-02 | [x] Send a forwarded HTTP request with its envelope instead of a round trip after it. | implemented awaiting verification | Claude | The `mpath02_` tests. At most 16 KiB goes before the owner answers, and an unanswered request is `unknown`, recorded and not sent again. Measured with real relays, Redis and exits on one 4-core Linux host, main `5ed7cb5c` against this change, with 1 ms added each way between relays and 0.25 ms each way to Redis. With MPATH-01, MPATH-03 and MPATH-04 the median went from 12.6 ms to 6.8 ms and the 99th percentile from 14.2 ms to 7.6 ms; the same call straight to the owner went from 3.7 ms to 2.8 ms. Old and new relays answered every call at either end. Hosted M7 is still to run. | — |
+| MPATH-03 | [x] Copy a forwarded body once on its way out and once on its way in. | implemented awaiting verification | Claude | Uses `mesh-http` to slice bodies. Forwarded uploads went from 135 to 154 MiB/s and downloads from 236 to 245 MiB/s, limited by the one host. Hosted M7 is still to run. | — |
+| MPATH-04 | [x] Admit another stream of a known peer without copying the whole membership or waking the peer refresh loop. | implemented awaiting verification | Claude | `mpath04_only_a_new_peer_admission_is_published`. With MPATH-01 to MPATH-03, processor time for each forwarded request fell by 17% with 3 relays and by 20% with 16. Hosted M7 is still to run. | — |
+| MPATH-05 | [ ] Send a forwarded request at once also when it asks for compressed bodies. | planned | Claude | MPATH-02 waits for the owner's answer there. A request without a body needs no answer to start. | — |
 
 ## Updating rules
 
@@ -5243,3 +5248,7 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T16:31:25+10:00 | CONN-02, CONN-03, CONN-04 | new scope | What CONN-01 leaves out: HTTP/3, the relay's HTTP proxy, and credentials for servers. |
 | 2026-12-26T16:45:18+10:00 | PERF-01 | new scope | Share tested mesh primitives, reduce redundant work and verify behavior across delayed peer paths. |
 | 2026-12-26T16:51:58+10:00 | PERF-02 | new scope | Factor out the common 9P byte layout and test the two adapters independently. |
+| 2026-12-26T17:13:04+10:00 | MPATH-01 to MPATH-04 | new scope | Make the way between relays cheaper above the transport: fewer Redis reads, one round trip fewer, fewer copies and no membership copies. |
+| 2026-12-26T17:13:04+10:00 | MPATH-05 | new scope | What MPATH-02 leaves out. |
+| 2026-12-26T17:41:57+10:00 | MPATH-01 to MPATH-03 | defect | Codex's review of 9c2bc302, all fixed: a failed consumer read was followed by an owner read, a grant for another operation showed the owner, a broken call waited for a silent owner, and a cancelled send could outlive its charge. The borrowed sends of `tunnel-transport` keep their signatures. Also found: unanswered uploads could hold the whole peer aggregate and stop admitted ones. |
+| 2026-12-26T17:41:57+10:00 | M7 | defect | `scripts/m7-gates-parallel.sh` kept the backslashes of gates with three or more lines, so three gates did not run. |

@@ -48,12 +48,12 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
-    BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, ExchangeReport,
-    Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin, OutboundEnd,
-    Outcome, PauseController, PauseSignal, Profile, QueueStats, ResetDetail, ResetNotifier,
-    ResetSignal, SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status,
-    gateway_status, pump_inbound, pump_outbound, rejection_response, reset_reason_for,
-    reset_signal_pair,
+    BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, ChannelBody,
+    ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin,
+    OutboundEnd, Outcome, PauseController, PauseSignal, PendingHead, Profile, QueueStats,
+    ResetDetail, ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel,
+    detail_from_reason, detail_from_status, gateway_status, pump_inbound, pump_outbound,
+    rejection_response, reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -89,6 +89,15 @@ use owner_relay::{OwnerRequestWriter, OwnerResponseWriter, OwnerVerdict};
 /// The peer hop's per-direction window, in encoded record bytes: three
 /// maximum records, inside the 256 KiB per-stream peer budget.
 pub const PEER_HOP_WINDOW_BYTES: usize = 196_608;
+/// Encoded DATA that may go to an owner that has not admitted the stream yet
+/// (task row MPATH-02).  Nothing reads it there until then, so a full peer
+/// connection of such streams must leave its admitted streams room: 128 of
+/// them hold half of [`aggregate::HOP_AGGREGATE_BYTES`].
+const EARLY_HOP_BYTES: usize = 16 * 1024;
+const _: () = assert!(
+    EARLY_HOP_BYTES * tunnel_cluster::peer_frame::MAX_CONCURRENT_STREAMS
+        <= aggregate::HOP_AGGREGATE_BYTES / 2
+);
 /// The peer hop's per-direction window, in records.
 pub const PEER_HOP_WINDOW_RECORDS: usize = 64;
 /// How long a reader waits for the device's `RESULT_STATUS` after its RESET
@@ -859,6 +868,20 @@ pub(crate) trait PeerRecvHalf: Send + 'static {
         deadline: tokio::time::Instant,
     ) -> impl Future<Output = Result<Option<PeerRecord>, PeerRuntimeError>> + Send + '_;
     fn cancel(&mut self);
+
+    /// Whether the peer has admitted this stream.
+    fn is_admitted(&self) -> bool {
+        true
+    }
+
+    /// Resolves once the peer has answered, or has failed to.  No record can
+    /// be read before that.
+    fn answered(
+        &mut self,
+        _deadline: tokio::time::Instant,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        std::future::ready(())
+    }
 }
 
 impl PeerSendHalf for PeerExchangeSend {
@@ -935,10 +958,20 @@ struct CreditState {
     peer_consumed_bytes: AtomicU64,
     peer_consumed_records: AtomicU64,
     in_flight_high_water: AtomicUsize,
+    /// The peer has yet to admit the stream: only [`EARLY_HOP_BYTES`] may go.
+    unanswered: AtomicBool,
     closed: AtomicBool,
 }
 
 impl CreditState {
+    fn window_bytes(&self) -> u64 {
+        if self.unanswered.load(Ordering::Acquire) {
+            EARLY_HOP_BYTES as u64
+        } else {
+            PEER_HOP_WINDOW_BYTES as u64
+        }
+    }
+
     /// Encoded bytes sent and not yet reported consumed.
     fn in_flight_bytes(&self) -> u64 {
         self.sent_bytes
@@ -1157,7 +1190,7 @@ impl CarrierWriter for PeerHopWriter {
                     return Err(CarrierClosed);
                 }
                 if shared.credit.in_flight_bytes().saturating_add(cost)
-                    <= PEER_HOP_WINDOW_BYTES as u64
+                    <= shared.credit.window_bytes()
                     && shared.credit.in_flight_records().saturating_add(records)
                         <= PEER_HOP_WINDOW_RECORDS as u64
                 {
@@ -1633,7 +1666,10 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
 ) -> (PeerHopWriter, PeerHopReader, PeerHop) {
     let (consumed_tx, mut consumed_rx) = watch::channel((0u64, 0u64));
     let shared = Arc::new(HopShared {
-        credit: CreditState::default(),
+        credit: CreditState {
+            unanswered: AtomicBool::new(!recv.is_admitted()),
+            ..CreditState::default()
+        },
         credit_changed: Notify::new(),
         queue: QueueState::default(),
         consumed_tx,
@@ -1735,6 +1771,17 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             events,
         };
         let mut state = HopReaderState::Open;
+        if !recv.is_admitted() {
+            tokio::select! {
+                biased;
+                () = shared.stop.cancelled() => {}
+                () = recv.answered(deadline) => {}
+            }
+            if recv.is_admitted() {
+                shared.credit.unanswered.store(false, Ordering::Release);
+                shared.credit_changed.notify_waiters();
+            }
+        }
         loop {
             let received = tokio::select! {
                 biased;
@@ -3278,13 +3325,13 @@ async fn http_forward_route_inner(
             let (send, recv, answer) = match opened_hop {
                 RemoteHop::Admitted(admission) => {
                     let (_, send, recv) = admission.into_parts();
-                    (send, AwaitingOwner::admitted(recv), None)
+                    let answer = OwnerAnswer::Admitted;
+                    (send, OwnerRecv { recv, answer }, None)
                 }
                 // The request follows the envelope at once instead of waiting
                 // a round trip for the owner's answer: the hop's receive half
-                // reads that answer first and reports it here.  What the
-                // owner has not admitted it does not read, and the hop's
-                // window bounds it.
+                // reads that answer first and reports it here.  The owner
+                // reads nothing before it admits, so little goes before that.
                 RemoteHop::Unanswered(unanswered) => {
                     let UnansweredHop {
                         exchange,
@@ -3292,8 +3339,18 @@ async fn http_forward_route_inner(
                         fault,
                     } = *unanswered;
                     let (send, recv) = exchange.split();
-                    let (recv, answer) = AwaitingOwner::new(recv, answer_by);
-                    (send, recv, Some((answer, fault)))
+                    let (tell, answer) = tokio::sync::oneshot::channel();
+                    let pending = OwnerAnswer::Unanswered(Box::new(PendingAnswer {
+                        answer_by,
+                        handle: state.handle.clone(),
+                        fault,
+                        tell,
+                    }));
+                    let recv = OwnerRecv {
+                        recv,
+                        answer: pending,
+                    };
+                    (send, recv, Some(answer))
                 }
             };
             let (hop_writer, hop_reader, hop) =
@@ -3312,7 +3369,7 @@ async fn http_forward_route_inner(
             let owner_refusal = hop.open_refusal_handle();
             let outbound = tokio::spawn(pump_outbound(to_device_rx, hop_writer));
             let inbound = tokio::spawn(pump_inbound(hop_reader, from_device_tx));
-            let (exchange, head) = begin_paused(
+            let (exchange, mut head) = begin_paused(
                 request,
                 export.profile,
                 config.with_body_zstd(body_zstd),
@@ -3330,8 +3387,8 @@ async fn http_forward_route_inner(
                 let (report, _, _) = tokio::join!(exchange.report(), outbound, inbound);
                 let body_stats: std::sync::Arc<QueueStats> = match body_stats_rx.await {
                     Ok(Some(stats)) => stats,
-                    // The owner never admitted this request, so there was no
-                    // exchange to record; its refusal is recorded as a fault.
+                    // The owner refused this request before it ran, so there
+                    // was no exchange; the refusal is recorded as a fault.
                     Ok(None) => {
                         hop.finish(RELAY_TERMINAL_GRACE).await;
                         return;
@@ -3364,16 +3421,20 @@ async fn http_forward_route_inner(
                 )
                 .await;
             });
-            if let Some((answer, fault)) = answer {
-                // An `Err` here is a hop that was stopped before the owner
-                // answered; the exchange's own head says how that ended.
-                if let Ok(Err(unanswered)) = answer.await {
+            let (refusal, response) = match answer {
+                Some(answer) => first_answer(answer, &mut head).await,
+                None => (None, None),
+            };
+            if let Some(refusal) = refusal {
+                if refusal.not_dispatched {
                     let _ = body_stats_tx.send(None);
-                    return unanswered.refusal(&state, &fault).into_response();
                 }
-                fault.mark(PeerOpenDiagnosticStage::Body);
+                return refusal.answer.into_response();
             }
-            let response = head.await;
+            let response = match response {
+                Some(response) => response,
+                None => head.await,
+            };
             let _ = body_stats_tx.send(Some(response.body().stats()));
             // The owner's connector refused the OPEN and the owner said so
             // before its RESET (task row M6-C213): the consumer gets the
@@ -3757,69 +3818,112 @@ enum Unanswered {
 }
 
 impl Unanswered {
+    /// Whether the owner's own answer says that nothing ran.
+    fn not_dispatched(&self) -> bool {
+        match self {
+            Self::Refused(PeerRuntimeError::RemoteStatus(status)) => {
+                matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            }
+            Self::Refused(error) => matches!(
+                error,
+                PeerRuntimeError::OwnerNotReady { .. }
+                    | PeerRuntimeError::RotationFreeze { .. }
+                    | PeerRuntimeError::Capacity { .. }
+                    | PeerRuntimeError::OwnerChanged { .. }
+            ),
+            Self::Late => false,
+        }
+    }
+
     /// Record the fault, and what the call is told.
-    fn refusal(self, state: &HttpState, fault: &PeerFaultObserver) -> OpenRefusal {
+    fn refusal(self, handle: &RelayHandle, fault: &PeerFaultObserver) -> OpenRefusal {
         match self {
             Self::Refused(error) => {
-                state.handle.record_peer_fault(fault, &error);
+                handle.record_peer_fault(fault, &error);
                 OpenRefusal::Peer(error)
             }
             Self::Late => {
-                state.handle.record_peer_fault_tuple(
-                    fault,
-                    fault.stage(),
-                    PeerFaultCause::Deadline,
-                );
+                handle.record_peer_fault_tuple(fault, fault.stage(), PeerFaultCause::Deadline);
                 OpenRefusal::Peer(PeerRuntimeError::Closed)
             }
         }
     }
 }
 
-/// The receive half of an ingress hop whose owner may have yet to admit it.
+/// An owner's answer to a request that followed its envelope at once, when
+/// it is not an admission.  The request is never sent again: unless
+/// `not_dispatched`, it may have run.
+struct EarlyRefusal {
+    answer: OpenRefusal,
+    not_dispatched: bool,
+}
+
+/// What the wait for an owner's answer needs.
+struct PendingAnswer {
+    answer_by: tokio::time::Instant,
+    handle: RelayHandle,
+    fault: PeerFaultObserver,
+    tell: tokio::sync::oneshot::Sender<Option<EarlyRefusal>>,
+}
+
+/// Whether an ingress hop's owner has admitted the request.
 ///
-/// The first read then takes the owner's response head and reports it, once.
-/// No record is read before an admission, and none after a refusal.
-struct AwaitingOwner {
+/// | state        | event                          | next       |
+/// |--------------|--------------------------------|------------|
+/// | `Unanswered` | the owner admits               | `Admitted` |
+/// | `Unanswered` | refusal, failure or deadline   | `Refused`  |
+///
+/// Leaving `Unanswered` records any fault and tells the call, once.  Only
+/// `Admitted` reads records.
+enum OwnerAnswer {
+    Unanswered(Box<PendingAnswer>),
+    Admitted,
+    Refused,
+}
+
+/// The receive half of an ingress hop.
+struct OwnerRecv {
     recv: PeerExchangeRecv,
-    answer: Option<(
-        tokio::sync::oneshot::Sender<Result<(), Unanswered>>,
-        tokio::time::Instant,
-    )>,
+    answer: OwnerAnswer,
 }
 
-impl AwaitingOwner {
-    fn new(
-        recv: PeerExchangeRecv,
-        answer_by: tokio::time::Instant,
-    ) -> (Self, tokio::sync::oneshot::Receiver<Result<(), Unanswered>>) {
-        let (answer, answered) = tokio::sync::oneshot::channel();
-        let answer = Some((answer, answer_by));
-        (Self { recv, answer }, answered)
+impl PeerRecvHalf for OwnerRecv {
+    fn is_admitted(&self) -> bool {
+        matches!(self.answer, OwnerAnswer::Admitted)
     }
 
-    fn admitted(recv: PeerExchangeRecv) -> Self {
-        Self { recv, answer: None }
+    async fn answered(&mut self, deadline: tokio::time::Instant) {
+        let OwnerAnswer::Unanswered(pending) = &self.answer else {
+            return;
+        };
+        let answer_by = pending.answer_by.min(deadline);
+        let head = tokio::time::timeout_at(answer_by, self.recv.accept_response()).await;
+        let (next, unanswered) = match head {
+            Ok(Ok(_)) => (OwnerAnswer::Admitted, None),
+            Ok(Err(error)) => (OwnerAnswer::Refused, Some(Unanswered::Refused(error))),
+            Err(_) => (OwnerAnswer::Refused, Some(Unanswered::Late)),
+        };
+        let OwnerAnswer::Unanswered(pending) = std::mem::replace(&mut self.answer, next) else {
+            return;
+        };
+        let refusal = unanswered.map(|unanswered| EarlyRefusal {
+            not_dispatched: unanswered.not_dispatched(),
+            answer: unanswered.refusal(&pending.handle, &pending.fault),
+        });
+        if refusal.is_some() {
+            self.recv.cancel();
+        } else {
+            pending.fault.mark(PeerOpenDiagnosticStage::Body);
+        }
+        let _ = pending.tell.send(refusal);
     }
-}
 
-impl PeerRecvHalf for AwaitingOwner {
     async fn recv_record(
         &mut self,
         deadline: tokio::time::Instant,
     ) -> Result<Option<PeerRecord>, PeerRuntimeError> {
-        if let Some((answer, answer_by)) = self.answer.take() {
-            let head = tokio::time::timeout_at(answer_by, self.recv.accept_response()).await;
-            let head = match head {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(error)) => Err(Unanswered::Refused(error)),
-                Err(_) => Err(Unanswered::Late),
-            };
-            let refused = head.is_err();
-            let _ = answer.send(head);
-            if refused {
-                return Err(PeerRuntimeError::Closed);
-            }
+        if !self.is_admitted() {
+            return Err(PeerRuntimeError::Closed);
         }
         self.recv.recv_record(deadline).await
     }
@@ -3827,6 +3931,38 @@ impl PeerRecvHalf for AwaitingOwner {
     fn cancel(&mut self) {
         PeerRecvHalf::cancel(&mut self.recv);
     }
+}
+
+/// Wait for the owner's answer, but not past a call that has already ended
+/// here, as one with a broken body has: that call's own head is returned.
+///
+/// An owner that refuses also stops the request's stream, and that end can be
+/// seen first.  So an interrupted call gives the refusal a moment to arrive,
+/// since it says more.
+async fn first_answer(
+    mut answer: tokio::sync::oneshot::Receiver<Option<EarlyRefusal>>,
+    head: &mut PendingHead,
+) -> (Option<EarlyRefusal>, Option<http::Response<ChannelBody>>) {
+    let response = tokio::select! {
+        biased;
+        // An `Err` is a hop stopped before the owner answered; the call's own
+        // head says how that ended.
+        told = &mut answer => return (told.ok().flatten(), None),
+        response = head => response,
+    };
+    // A body that the consumer broke off has the same code, and is a 400.
+    let hop_ended = response.status().is_server_error()
+        && response
+            .extensions()
+            .get::<GatewayError>()
+            .is_some_and(|error| error.code == HttpErrorCode::StreamInterrupted);
+    let refusal = if hop_ended {
+        let told = tokio::time::timeout(RELAY_TERMINAL_GRACE, answer).await;
+        told.ok().and_then(Result::ok).flatten()
+    } else {
+        None
+    };
+    (refusal, Some(response))
 }
 
 // ---------------------------------------------------------------------------

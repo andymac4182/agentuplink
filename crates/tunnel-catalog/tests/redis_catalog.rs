@@ -2098,7 +2098,7 @@ async fn redis_pinned_service_lookup_preserves_indices_grant_and_tenant() {
         ..records.grants[0].clone()
     });
     catalog.seed_fixture(&records).await.unwrap();
-    let lookup = async |requested, device_id, service_id, started| {
+    let lookup_for = async |operation, requested, device_id, service_id, started| {
         catalog
             .resolve_consumer_for_service(
                 &id.issuer,
@@ -2107,12 +2107,15 @@ async fn redis_pinned_service_lookup_preserves_indices_grant_and_tenant() {
                 ServiceQuery::Device {
                     device_id,
                     service_id,
-                    operation: "echo:invoke",
+                    operation,
                     owner: true,
                 },
                 started,
             )
             .await
+    };
+    let lookup = async |requested, device_id, service_id, started| {
+        lookup_for("echo:invoke", requested, device_id, service_id, started).await
     };
     let read = async |device_id, service_id, started| {
         let (who, Some(ServiceRead::Device(exact))) = lookup(None, device_id, service_id, started)
@@ -2167,6 +2170,17 @@ async fn redis_pinned_service_lookup_preserves_indices_grant_and_tenant() {
     let separate = catalog.current_owner(tenant, device, Utc::now()).await;
     assert_eq!(separate.unwrap().as_ref(), Some(&claim));
     assert_eq!(owned.owner, Some(tunnel_catalog::OwnerRead(Some(claim))));
+    // A live grant for another operation does not show who owns the device.
+    let (_, Some(ServiceRead::Device(other))) =
+        lookup_for("fs:read", None, device, service, Utc::now())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("missing pinned snapshot")
+    };
+    assert!(other.grant.is_some());
+    assert_eq!(other.owner, None, "presence needs the operation");
     let stale = read(device, service, Utc::now() - Duration::seconds(6)).await;
     assert!(stale.device.is_some() && stale.grant.is_none());
     assert_eq!(stale.owner, None, "presence is not read without a grant");
