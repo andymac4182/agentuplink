@@ -101,6 +101,30 @@ refused either way. The relay has to be
 able to write a file for this. See [what an existing server
 needs](operator.md#an-existing-server).
 
+A machine far from the relay needs wide windows, or one upload or download
+moves only 128 KiB for each round trip between the two: about 0.4 MB/s from
+Australia to the US East coast. A relay that serves nothing else has them by
+itself, unless its file sets one of these keys. A relay with listeners of its
+own needs all of them at the top of its file:
+
+```toml
+http_open_profile = "small-256"
+http_open_reservations = true
+http_window_kib = 1024
+http_window_large_pool = true
+max_streams_per_device = 256
+max_pending_operations = 512
+max_pending_operations_per_owner = 256
+max_queue_messages = 512
+max_queue_bytes = 67108864
+```
+
+They let the relay hold up to 64 MiB for one device while someone reads
+slowly. Its other exit nodes keep the standard limits unless [their
+own files](http-forwarding.md#long-distance-http-profiles) ask for more. Connectors
+ask for the wide windows by themselves. One from before they did (T3C-58)
+keeps 128 KiB at any relay, so update both ends.
+
 Behind a TLS terminator, leave out both `tls_` settings, listen on an address
 only the terminator can reach, and set `client_ip_header` to the header it puts
 the client's address in. The terminator must pass WebSockets through and keep

@@ -999,6 +999,21 @@ impl Default for LimitsConfig {
 }
 
 impl LimitsConfig {
+    /// The complete `small-256` profile: the widest windows a relay can
+    /// select.  They are offers, so a relay that keeps the standard ones, or
+    /// is from before them, gets the session it always had.
+    pub(crate) fn distant() -> Self {
+        Self {
+            max_streams: HTTP_OPEN_SMALL_256_STREAMS,
+            max_queue_frames: HTTP_OPEN_SMALL_256_QUEUE_FRAMES,
+            max_queue_bytes: HttpWindow::EXIT_QUEUE_BYTES,
+            http_window_kib: HttpWindow::MiB1,
+            http_window_large_pool: true,
+            http_open_profile: HttpOpenProfile::Small256,
+            ..Self::default()
+        }
+    }
+
     fn validate(&self) -> Result<(), RuntimeConfigError> {
         match self.http_open_profile {
             HttpOpenProfile::Standard => {
@@ -1892,6 +1907,14 @@ ca = "ca.pem"
         )
         .expect("large pool profile");
         assert!(config.limits.http_window_large_pool);
+    }
+
+    #[test]
+    fn the_connectors_limits_are_the_complete_wide_profile() {
+        let limits = LimitsConfig::distant();
+        limits.validate().expect("valid");
+        assert_eq!(limits.http_open_profile, HttpOpenProfile::Small256);
+        assert_eq!(limits.http_window_kib, HttpWindow::MiB1);
     }
 
     #[test]
