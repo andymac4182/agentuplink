@@ -38,7 +38,7 @@ use tunnel_catalog::{
 use tunnel_connector::{
     CONNECT_PATH, ConnectorConfiguration, DeviceRequest, HTTP_PROXY, HttpProxyService,
     LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TARGET_HEADER, Target, TunnelIo,
-    bridge_config, certificate_pem, profile, write_channel,
+    WriteBody, bridge_config, certificate_pem, profile, write_channel,
 };
 use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies, Relays};
 use tunnel_http_forward::{Profile, proxy};
@@ -559,16 +559,30 @@ impl Tunnels {
     /// Open one byte stream to the service on a device.
     pub async fn open(&self, tunnel_id: Uuid) -> Result<TunnelIo, TunnelError> {
         let (sender, body) = write_channel();
+        let answer = self.answer_to_open(tunnel_id, body).await?;
+        Ok(TunnelIo::new(answer, sender))
+    }
+
+    /// As [`Self::open`], for a caller that has something to write already.
+    ///
+    /// What is written goes along instead of waiting for the device's answer.
+    /// The device passes none of it on before it has checked the request and
+    /// reached its service.  A [`TunnelError`] comes out of the first read or write that sees it.
+    pub(crate) fn open_ahead(self: &Arc<Self>, tunnel_id: Uuid) -> TunnelIo {
+        let (sender, body) = write_channel();
+        let tunnels = Arc::clone(self);
+        let answer = async move { Ok(tunnels.answer_to_open(tunnel_id, body).await?) };
+        TunnelIo::opening(answer, sender)
+    }
+
+    async fn answer_to_open(&self, tunnel_id: Uuid, body: WriteBody) -> Result<Body, TunnelError> {
         let request = Request::post(STREAM_PATH);
         let response = self.call(tunnel_id, request, Body::new(body)).await?;
-        if response.status() == StatusCode::OK {
-            return Ok(TunnelIo::new(response.into_body(), sender));
+        let status = response.status();
+        if status == StatusCode::OK {
+            return Ok(response.into_body());
         }
-        Err(refusal(
-            tunnel_id,
-            response.status(),
-            code_of(response).await,
-        ))
+        Err(refusal(tunnel_id, status, code_of(response).await))
     }
 
     /// Tell a connected device where its service listens now.  One that is not

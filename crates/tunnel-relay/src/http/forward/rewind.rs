@@ -19,8 +19,8 @@ use http_body::{Body as _, Frame, SizeHint};
 use tokio::sync::oneshot;
 
 /// How much is kept. Once this much has been taken, the rest waits for the
-/// owner's answer. Only 16 KiB may go to the owner before it.
-const KEEP_BYTES: usize = 64 * 1024;
+/// owner's answer. No more than a hop's window can go to the owner before it.
+const KEEP_BYTES: usize = super::PEER_HOP_WINDOW_BYTES;
 
 /// Frames taken before, then the rest.
 struct Rewound {
@@ -279,8 +279,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_reader_waits_at_the_limit_until_the_owner_has_answered() {
-        let whole = bytes(chunks(100)).await;
-        let (mut lent, rewind) = lend(chunks(100));
+        let whole = bytes(chunks(300)).await;
+        let (mut lent, rewind) = lend(chunks(300));
         let mut read = Vec::new();
         while let Some(frame) = lent.frame().now_or_never() {
             let frame = frame.expect("a frame").expect("no error");
