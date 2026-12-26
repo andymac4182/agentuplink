@@ -8,8 +8,10 @@ share one ordered stream.
 
 **The congestion control matters more than the version.** With 1% loss at 20
 ms, BBR made four downloads together 42 to 59 times as fast between relays and 8
-to 14 times from an exit. It stays off by default, because it can take
-bandwidth from others on the same link. How to turn it on:
+to 14 times from an exit. **It stays off by default, because it takes nearly
+all of a shared link:** over HTTP/3 it left [other connections beside
+it](#bbr-beside-other-traffic) about 1%, also on a link that loses nothing itself.
+How to turn it on:
 [relays](relay-mesh-http.md#choose-one) and
 [exits](device-transports.md#choose-the-http3-congestion-controller).
 
@@ -159,6 +161,65 @@ One download alone, MB/s:
   (`503`, some `429`), because the calls before them had not ended. At 3% it was
   157 to 213. HTTP/3 had the fewest. With BBR none was.
 
+## BBR beside other traffic
+
+Two connections between the same two relays, each with 50 small calls a second
+and four downloads, through one bottleneck of 200 Mbit/s (25 MB/s). No packet
+was lost on the way: only those that found the queue full. Every connection
+here uses CUBIC unless it says BBR.
+
+**Over HTTP/3, BBR leaves the other connection almost nothing,** with a short
+queue and with a long one. Over HTTP/2 it is Linux's own BBR, which does the
+same with a queue of 5 ms, but shares about evenly with one of 50 ms. The four
+downloads of the one / of the other, MB/s:
+
+| Round trip, queue | HTTP/3 beside HTTP/3 | beside HTTP/3, BBR | beside HTTP/2, BBR | HTTP/2 beside HTTP/2 | beside HTTP/3, BBR | beside HTTP/2, BBR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 ms, 5 ms | 9.7 / 9.0 | 0.1 / 21 | 1.1 / 22 | 8.4 / 9.1 | 0.1 / 21 | 0.8 / 22 |
+| 80 ms, 5 ms | 8.2 / 8.7 | 0.1 / 10 | 0.1 / 9.2 | 6.7 / 7.2 | 0.1 / 11 | 0.1 / 9.3 |
+| 20 ms, 50 ms | 11 / 13 | 0.2 / 23 | 15 / 9.0 | 12 / 12 | 0.2 / 23 | 14 / 9.7 |
+| 80 ms, 50 ms | 12 / 12 | 0.2 / 23 | 10 / 13 | 12 / 12 | 0.3 / 23 | 11 / 12 |
+
+The small calls of the first one, middle / slowest 1%:
+
+| Round trip, queue | HTTP/3 beside HTTP/3 | beside HTTP/3, BBR | beside HTTP/2, BBR | HTTP/2 beside HTTP/2 | beside HTTP/3, BBR | beside HTTP/2, BBR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 ms, 5 ms | 48 ms / 55 ms | 185 ms / 758 ms | 61 ms / 96 ms | 194 ms / 276 ms | 11.1 s / 20.5 s | 1.7 s / 3.0 s |
+| 80 ms, 5 ms | 166 ms / 172 ms | 357 ms / 1.1 s | 275 ms / 628 ms | 361 ms / 457 ms | 12.8 s / 21.1 s | 12.2 s / 19.1 s |
+| 20 ms, 50 ms | 127 ms / 143 ms | 187 ms / 529 ms | 108 ms / 141 ms | 227 ms / 263 ms | 10.1 s / 16.2 s | 193 ms / 314 ms |
+| 80 ms, 50 ms | 225 ms / 261 ms | 314 ms / 569 ms | 223 ms / 246 ms | 250 ms / 334 ms | 7.8 s / 11.1 s | 273 ms / 369 ms |
+
+- **Three neighbours fare no better than one.** Three HTTP/3 connections beside
+  one with BBR got 0.1 to 0.3 MB/s each, and BBR took the rest.
+- **Small calls alone, with no download of their own, suffer less.** With a
+  round trip of 20 ms and a queue of 5 ms the middle one went from 45 to 66 ms,
+  and the slowest 1% from 52 ms to 282 ms.
+
+**HTTP/3's BBR also floods the queue.** It sends far more than the link can
+carry, and repeats what is dropped. On other networks that is traffic you may
+pay for, and loss for everyone who shares the queue. One connection alone, its
+downloads in MB/s and the share of its packets that the full queue dropped:
+
+| Round trip, queue | HTTP/3 | HTTP/2 | HTTP/3, BBR | HTTP/2, BBR | Two of HTTP/3, BBR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 20 ms, 5 ms | 18, 0.2% | 20, 0.0% | 21, 58.7% | 23, 3.1% | 12 / 12, 58% |
+| 80 ms, 5 ms | 19, 0.3% | 6.9, 0.5% | 12, 37.9% | 9.2, 21.3% | 7.0 / 6.8, 47% |
+| 20 ms, 50 ms | 24, 0.3% | 24, 0.0% | 23, 25.7% | 23, 0.0% | 12 / 12, 45% |
+| 80 ms, 50 ms | 24, 0.0% | 18, 0.0% | 24, 0.0% | 18, 0.0% | 11 / 11, 32% |
+
+The cause is in the QUIC library, `quinn-proto`. Its BBR takes the speed of the
+link from two acknowledgements that follow each other. These come in bursts, so
+it measures far too much, and it never forgets a value that was too high. It
+also paces by its window, about 2.5 times the speed it means to send at. A trial
+fix of both kept one connection alone at 22 to 24 MB/s and brought the drops
+from 59% to 2%. It isn't merged, because it doesn't make BBR fair: the
+neighbour still got 0.5 MB/s with a short queue, and with a long one it took
+nearly everything from BBR instead. With 1% loss at 80 ms the trial was also slower
+than the BBR we have. The trial had one round of each.
+
+So use BBR only between relays that have the path to themselves, such as a
+leased line or a private network with room to spare.
+
 ## How it was measured
 
 On December 26 and 27, 2026, on main at `c9ae02af`, on one Linux machine with 4
@@ -174,8 +235,11 @@ middle round. Exits with BBR had one round.
   link differences under 20% mean nothing.
 - **BBR on an exit:** HTTP/3 used its settings. There is none on main yet for the
   TCP ones, so Linux's own default was set to BBR.
-- **Not tried:** real networks, loss in bursts, and BBR beside other traffic on
-  the same link.
+- **BBR beside other traffic** is the transport between two relays alone, with
+  `scripts/mesh-share.py`: 20 seconds after 5 to settle, middle of three rounds.
+  Three such runs shared the machine.
+- **Not tried:** real networks, loss in bursts, and an exit's BBR beside other
+  traffic. It is the same code over HTTP/3.
 
 ```sh
 cargo build --release --locked -p tunnel-transport --example mesh_bench
@@ -184,4 +248,7 @@ sudo python3 scripts/mesh-bench.py --link 20:1 --rate 400 --buffer-ms 50 --round
   --variant "HTTP/3 BBR:http3 udp-buffer=4194304 cc=bbr" --variant "HTTP/2 BBR:http2 cc=bbr" \
   --phase "bulk,dir=down,k=1,dur=5,warm=2000" \
   --phase "call,rate=100,dur=8,warm=3000+bulk,dir=down,k=4,dur=8,warm=3000" --out results.jsonl
+sudo python3 scripts/mesh-share.py --link 20:5 --link 80:5 --link 20:50 --link 80:50 \
+  --case "h3 h3" --case "h3 h3-bbr" --case "h3 h2-bbr" --case "h2 h2" --case "h2 h3-bbr" \
+  --case "h2 h2-bbr" --case "h3-bbr h3-bbr" --case "h3 h3 h3 h3-bbr" --case "h3/small h3-bbr"
 ```

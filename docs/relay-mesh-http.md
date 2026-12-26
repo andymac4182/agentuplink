@@ -14,9 +14,11 @@ what each costs and how it was measured.
 | It passes only unencrypted HTTP/1.1, with WebSockets | `http1-plain` |
 | A firewall lets through only TLS that announces HTTP/1.1 | `http1` |
 
-On a link of 20 ms or more that can lose packets, also set
-`peer_congestion = "bbr"`. It matters far more than the HTTP version: see
-[the results](#results).
+On a link of 20 ms or more that can lose packets, `peer_congestion = "bbr"`
+matters far more than the HTTP version: see [the results](#results). **Set it
+only where the relays have the whole path to themselves.** On a shared link it
+leaves almost nothing to other traffic, your own exits included: see
+[BBR beside other traffic](http-versions-with-loss.md#bbr-beside-other-traffic).
 
 ```toml
 [cluster]
@@ -169,7 +171,9 @@ Those two transfers together, MB/s:
   for 4 MiB. Linux gives at most `net.core.rmem_max`, so
   [raise it](#tune-the-hosts).
 - **BBR** was 9 to 40 times faster at 80 ms with loss, on every version.
-  CUBIC takes each lost packet for a full network.
+  CUBIC takes each lost packet for a full network. It takes that
+  speed [from others on the same link](http-versions-with-loss.md#bbr-beside-other-traffic)
+  too.
 - **With BBR and loss, HTTP/3 has the lower delays.** On TCP one lost packet
   holds back every call behind it. HTTP/3 delays only the call that lost it.
 - **At 200 ms HTTP/3's small calls wait for a free stream.** A connection
@@ -285,7 +289,9 @@ TCP with a tuned host and 4 MiB for UDP.
 What this does not show:
 
 - **Real networks.** Loss came at random, not in bursts, and the rate never
-  changed. BBR was not run beside other traffic on the same link.
+  changed.
+- **BBR beside other traffic,** which is
+  [a run of its own](http-versions-with-loss.md#bbr-beside-other-traffic).
 - **Network cards** that do part of the work, and hosts with many cores.
 - **Whole relays at these loads.** The harness runs three real relays on each
   version and checks that they work, not how fast.

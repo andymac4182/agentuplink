@@ -223,8 +223,11 @@ and `device_masque_congestion` without `device_masque = true`. With `auto`,
 it takes effect if HTTP/3 is selected.
 
 In [paired tests at 200 ms](http-distance.md#http3-with-bbr), BBR carried three
-times the 64 KiB calls of CUBIC on a clean link. We have not tested how it
-shares a link with other traffic.
+times the 64 KiB calls of CUBIC on a clean link. **It does not share a link
+fairly.** Between two relays, the same HTTP/3 with BBR left other connections 1
+to 2% of the link: see
+[BBR beside other traffic](http-versions-with-loss.md#bbr-beside-other-traffic).
+An exit's uploads usually share a home or office line, so leave it off there.
 
 ### When auto can switch
 
