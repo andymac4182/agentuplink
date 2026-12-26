@@ -877,8 +877,8 @@ fn planned_idle_result(
 /// owner did not process the request
 /// ([RFC 9114 §8.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1)):
 /// it had no place for it, or it was closing.  It says nothing about the
-/// connection, so [`ClientConnection::observe_stream_result`] tells the two
-/// apart by the peer's GOAWAY.  Both are typed pre-dispatch outcomes
+/// connection, so [`ClientConnection::observe_stream_result`] calls it a
+/// closing one only if the peer's GOAWAY is there already.  Both are typed pre-dispatch outcomes
 /// (`not_dispatched`).  An already admitted stream that the owner reset for any
 /// other reason keeps its generic HTTP/3 classification, preserving the
 /// `unknown`-certainty contract for work that may have been dispatched.
@@ -1651,7 +1651,7 @@ impl PeerClientSend {
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
         let result =
             send_client_chunk(&mut self.inner, &self.budget, self.idle_timeout, chunk).await;
-        self._connection.observe_stream_result(result).await
+        self._connection.observe_stream_result(result)
     }
 
     /// Send one logical body as bounded HTTP/3 body chunks.
@@ -1690,7 +1690,7 @@ impl PeerClientSend {
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
         let result = send_client_chunks_until(&mut self.inner, &self.budget, deadline, body).await;
-        self._connection.observe_stream_result(result).await
+        self._connection.observe_stream_result(result)
     }
 
     /// Send one already bounded request body chunk.
@@ -1710,7 +1710,7 @@ impl PeerClientSend {
                 Err(PeerTransportError::Timeout)
             }
         };
-        self._connection.observe_stream_result(result).await
+        self._connection.observe_stream_result(result)
     }
 
     /// Cancel the request direction.
@@ -1744,13 +1744,13 @@ impl PeerClientRecv {
                 Err(PeerTransportError::Timeout)
             }
         };
-        self._connection.observe_stream_result(result).await
+        self._connection.observe_stream_result(result)
     }
 
     /// Receive one bounded response body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         let result = recv_client_chunk(&mut self.inner, &self.budget, self.idle_timeout).await;
-        self._connection.observe_stream_result(result).await
+        self._connection.observe_stream_result(result)
     }
 
     /// Receive one bounded response body chunk under an absolute deadline
@@ -1769,7 +1769,7 @@ impl PeerClientRecv {
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         let result = recv_client_chunk_until(&mut self.inner, &self.budget, deadline).await;
-        self._connection.observe_stream_result(result).await
+        self._connection.observe_stream_result(result)
     }
 
     /// Ask the peer to stop sending the response body.
@@ -2253,14 +2253,18 @@ impl ClientConnection {
     /// gated pre-dispatch here exactly as they are after a GOAWAY observed at
     /// request open; the existing driver still owns the bounded
     /// acknowledgement and lease drain.  A refusal alone leaves the connection
-    /// as it is.  Every other result passes through.
-    async fn observe_stream_result<T>(
+    /// as it is, and its caller, whose time may be short, is told at once: a
+    /// GOAWAY that follows ends the connection by itself.  Every other result
+    /// passes through.
+    fn observe_stream_result<T>(
         &self,
         result: Result<T, PeerTransportError>,
     ) -> Result<T, PeerTransportError> {
         let over_quic = matches!(self.connection, PeerLink::Quic(_));
         let result = match result {
-            Err(PeerTransportError::Capacity) if over_quic => Err(self.why_refused().await),
+            Err(PeerTransportError::Capacity) if over_quic && self.phase().remote_goaway() => {
+                Err(PeerTransportError::GoAway)
+            }
             result => result,
         };
         // Over TCP one refused stream says nothing about the connection. A
@@ -2292,17 +2296,6 @@ impl ClientConnection {
                 let ready = sender.clone().poll_ready(&mut context);
                 self.phase().remote_goaway() || matches!(ready, std::task::Poll::Ready(Err(_)))
             }
-        }
-    }
-
-    /// Why the peer refused a request over HTTP/3.  One that is closing says so
-    /// with a GOAWAY, which can arrive just after the refusal.
-    async fn why_refused(&self) -> PeerTransportError {
-        let mut phase = self.phase.subscribe();
-        let closing = phase.wait_for(|phase| phase.remote_goaway());
-        match timeout(GOAWAY_FOLLOWS, closing).await {
-            Ok(Ok(_)) => PeerTransportError::GoAway,
-            _ => PeerTransportError::Capacity,
         }
     }
 
@@ -5296,11 +5289,11 @@ where
                 let connection_bytes = connection_bytes.clone();
                 let connection_diagnostics = connection_diagnostics.clone();
                 let planned = planned.clone();
+                // A caller that has sent its whole request can only give up the
+                // answer. A reset request is found when it is resolved below.
+                let gone = resolver.transport_stream().stopped();
                 stream_tasks.spawn(async move {
-                    // A request that is reset while it waits is not dispatched:
-                    // resolving it below reports the reset.
-                    let never = std::future::pending::<()>();
-                    let Some(permit) = place.take(&stream_cancel, never).await else {
+                    let Some(permit) = place.take(&stream_cancel, gone).await else {
                         if let Some(connection_diagnostics) = &connection_diagnostics {
                             connection_diagnostics.requests.record_refused();
                         }
@@ -5552,9 +5545,6 @@ where
 /// can know of that end, and send the next request, before this side has let go
 /// of the place.
 const PLACE_GRACE: Duration = Duration::from_millis(50);
-
-/// How long a client waits for the GOAWAY that may follow a refusal.
-const GOAWAY_FOLLOWS: Duration = Duration::from_millis(50);
 
 /// The places for requests on one connection the relay serves.
 #[derive(Clone)]

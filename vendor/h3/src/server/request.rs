@@ -109,6 +109,11 @@ where
     C: quic::Connection<B>,
     B: Buf,
 {
+    /// The transport's stream, for what only the transport can tell about it.
+    pub fn transport_stream(&self) -> &C::BidiStream {
+        self.frame_stream.stream.get_ref()
+    }
+
     /// Reject this request without resolving its headers or dispatching it.
     /// Resets both stream directions and releases its ongoing-request entry.
     pub fn reject(mut self, error_code: Code) {

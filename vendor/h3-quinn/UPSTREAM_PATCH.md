@@ -12,6 +12,9 @@ data. Retain the stream directly and poll a cancellation-safe borrowed
 Keep the upstream 0-RTT indicator. Recheck idle cancellation, repeated
 cancel and independent-stream progress before dropping this patch.
 
+`BidiStream::stopped` resolves when the peer sends STOP_SENDING, so that a
+request whose caller has given up its answer is not begun.
+
 A bidirectional send half dropped with a pending frame now resets its own
 direction with H3_REQUEST_CANCELLED. Quinn's normal finish on drop would
 send FIN after a partial HEADERS or DATA frame, forcing a connection error
