@@ -92,25 +92,43 @@ async fn calls_of_every_size_come_back_whole_side_by_side() {
     server.await.expect("task").expect("ended in order");
 }
 
+/// Every place but one is taken by a call that nobody reads, and the last one
+/// still does its work. What they hold is their windows, and no more.
 #[tokio::test]
-async fn a_call_that_nobody_reads_holds_up_no_other() {
+async fn calls_that_nobody_reads_hold_up_no_other() {
     let (near, far) = tokio::io::duplex(1 << 16);
     let _server = echo(far);
     let (opener, _client) = dial(near);
     let mut stuck = Vec::new();
-    for turn in 0..20 {
+    for turn in 0..127 {
         let (mut tx, rx) = opener.open(&request()).expect("opened");
         stuck.push(rx);
         // Its echo is never read, so this never ends.
         tokio::spawn(async move { while tx.send(body(60_000, turn)).await.is_ok() {} });
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let sent = body(300_000, 1);
-    let received = tokio::time::timeout(Duration::from_secs(5), call(&opener, sent.clone()))
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let work = async {
+        for turn in 0..16 {
+            let sent = body(1_000, turn);
+            assert!(call(&opener, sent.clone()).await.expect("answered") == sent);
+        }
+        let sent = body(4 << 20, 1);
+        assert!(call(&opener, sent.clone()).await.expect("answered") == sent);
+    };
+    tokio::time::timeout(Duration::from_secs(20), work)
         .await
-        .expect("in time")
-        .expect("answered");
-    assert!(received == sent);
+        .expect("in time");
+    let mut held = 0;
+    for rx in &stuck {
+        while let Some(what) = rx.call.arrived.pop() {
+            held += match what {
+                In::Data(bytes) => bytes.len(),
+                _ => 0,
+            };
+        }
+    }
+    assert!(held > 0 && held <= 127 * BOUNDS.window, "{held}");
+    println!("127 unread calls held {held} bytes");
 }
 
 #[tokio::test]
