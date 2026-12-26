@@ -278,7 +278,7 @@ pub async fn start_with_store(
 }
 
 /// What `tunnel-relay public` does.
-pub const USAGE: &str = "public init|list --config PATH | public check|add|update --config PATH --tenant PATH | public suspend|resume|take-back|remove|addresses|people --config PATH --label NAME | public export --config PATH --label NAME --out PATH | public import --config PATH --in PATH | public remove-address --config PATH --label NAME --name ADDRESS | public invite --config PATH --label NAME --person NAME [--email ADDRESS] | public remove-person --config PATH --label NAME --person NAME | public remove-passkey --config PATH --label NAME --person NAME --passkey ID | public device-tokens --config PATH --label NAME (--device NAME | --devices PATH) | public devices --config PATH --label NAME | public remove-device --config PATH --label NAME --device NAME";
+pub const USAGE: &str = "public init|list --config PATH | public check --config PATH [--tenant PATH] | public add|update --config PATH --tenant PATH | public suspend|resume|take-back|remove|addresses|people --config PATH --label NAME | public export --config PATH --label NAME --out PATH | public import --config PATH --in PATH | public remove-address --config PATH --label NAME --name ADDRESS | public invite --config PATH --label NAME --person NAME [--email ADDRESS] | public remove-person --config PATH --label NAME --person NAME | public remove-passkey --config PATH --label NAME --person NAME --passkey ID | public device-tokens --config PATH --label NAME (--device NAME | --devices PATH) | public devices --config PATH --label NAME | public remove-device --config PATH --label NAME --device NAME";
 
 /// What follows a command, each flag at most once.
 #[derive(Default)]
@@ -325,7 +325,8 @@ pub async fn command(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     let command = command.to_str().ok_or_else(usage)?;
     let (needs, may): (&[&str], &[&str]) = match command {
         "init" | "list" => (&["--config"], &[]),
-        "check" | "add" | "update" => (&["--config", "--tenant"], &[]),
+        "check" => (&["--config"], &["--tenant"]),
+        "add" | "update" => (&["--config", "--tenant"], &[]),
         "suspend" | "resume" | "take-back" | "remove" | "addresses" | "people" | "devices" => {
             (&["--config", "--label"], &[])
         }
@@ -352,7 +353,7 @@ pub async fn command(args: &[OsString]) -> Result<String, Box<dyn Error>> {
         Vec::new()
     };
     let mut tenant = String::new();
-    if needs.contains(&"--tenant") {
+    if arguments.given.contains_key("--tenant") {
         let path = arguments.path("--tenant");
         tenant = fs::read_to_string(path)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
@@ -438,7 +439,7 @@ async fn change(
     let store = open_store(config).await?;
     let operator = Operator::new(public.clone(), store, catalog, adapters());
     let _changing = match command {
-        "list" | "addresses" | "people" | "devices" => None,
+        "list" | "check" | "addresses" | "people" | "devices" => None,
         _ => Some(startup::forget_restart_witness(config)?),
     };
     let (label, person) = (arguments.text("--label"), arguments.text("--person"));
@@ -486,7 +487,14 @@ async fn change(
             let passkey = arguments.text("--passkey");
             operator.remove_passkey(&label, &person, &passkey).await
         }
-        _ => operator.list().await,
+        "check" => operator.check_stored().await,
+        _ => operator.list().await.map(|(lines, left_out)| {
+            // Beside the table, which scripts read.
+            for line in left_out {
+                eprintln!("tunnel-relay: {line}");
+            }
+            lines
+        }),
     };
     Ok(done?)
 }

@@ -40,6 +40,10 @@ class Shards(unittest.TestCase):
             code, said = self.run_it("show", name)
             self.assertEqual(code, 0, name)
             self.assertTrue(said.startswith("andy\tsyd1\tactive\t"), said)
+        # One that its relay cannot open still lives there.
+        self.save("syd1", line("andy", "not-open", 3))
+        code, said = self.run_it("show", "mac--andy")
+        self.assertTrue(said.startswith("andy\tsyd1\tnot-open\t"), said)
         # A machine may be called what a customer is called.
         code, said = self.run_it("show", "bea.andy.t3.example.com")
         self.assertTrue(said.startswith("andy\t"), said)

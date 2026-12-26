@@ -38,6 +38,10 @@ pub struct Operator {
     adapters: Vec<Arc<dyn Adapter>>,
 }
 
+fn not_open(label: &str, reason: &str) -> String {
+    format!("{label} cannot be opened: {reason}")
+}
+
 fn missing(label: &str) -> String {
     format!("there is no tenant {label}")
 }
@@ -404,21 +408,27 @@ impl Operator {
 
     /// # Errors
     /// Redis.
-    pub async fn list(&self) -> Result<String, String> {
+    ///
+    /// The other half are the tenants that this version cannot open, each with
+    /// the reason.
+    pub async fn list(&self) -> Result<(String, Vec<String>), String> {
         let directory = self
             .store
             .directory()
             .await
             .map_err(|error| error.to_string())?;
         if directory.tenants.is_empty() {
-            return Ok("There are no tenants yet.".to_owned());
+            return Ok(("There are no tenants yet.".to_owned(), Vec::new()));
         }
         let mut lines = String::new();
+        let mut left_out = Vec::new();
         for (label, entry) in &directory.tenants {
             let addresses = self.catalog.public_addresses(entry.id).await;
             let addresses = addresses.map_err(|error| format!("relay catalog: {error}"))?;
+            let reason = self.cannot_open(entry);
             let state = match entry.state {
                 _ if entry.exported_at.is_some() => "exported",
+                TenantState::Active if reason.is_some() => "not-open",
                 TenantState::Active => "active",
                 TenantState::Suspended => "suspended",
                 TenantState::Removing => "removing",
@@ -430,8 +440,48 @@ impl Operator {
                 entry.id,
                 addresses.len()
             );
+            left_out.extend(reason.map(|reason| not_open(label, &reason)));
         }
-        Ok(lines.trim_end().to_owned())
+        Ok((lines.trim_end().to_owned(), left_out))
+    }
+
+    /// Why a relay of this version would not open a tenant.  One that is
+    /// leaving is never opened again.
+    fn cannot_open(&self, entry: &TenantEntry) -> Option<String> {
+        if entry.state == TenantState::Removing || entry.exported_at.is_some() {
+            return None;
+        }
+        let secrets = self.config.secrets_dir();
+        Parts::stored(&entry.settings, &self.adapters, &secrets).err()
+    }
+
+    /// Whether a relay of this version can open every tenant that Redis holds.
+    /// Changes nothing, so it can run beside the relay that is to be replaced.
+    ///
+    /// # Errors
+    /// The tenants it cannot open, each with the reason, or Redis.
+    pub async fn check_stored(&self) -> Result<String, String> {
+        let directory = self
+            .store
+            .directory()
+            .await
+            .map_err(|error| error.to_string())?;
+        let left_out: Vec<_> = directory
+            .tenants
+            .iter()
+            .filter_map(|(label, entry)| Some(not_open(label, &self.cannot_open(entry)?)))
+            .collect();
+        let count = directory.tenants.len();
+        if left_out.is_empty() {
+            return Ok(format!(
+                "This version can open every tenant. There are {count}."
+            ));
+        }
+        Err(format!(
+            "this version cannot open {} of {count} tenants, and does not serve them:\n{}",
+            left_out.len(),
+            left_out.join("\n")
+        ))
     }
 
     async fn entry(&self, label: &str) -> Result<TenantEntry, String> {

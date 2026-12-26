@@ -126,6 +126,7 @@ pub struct Shared {
 /// The public listener while it runs.
 pub struct Service {
     address: SocketAddr,
+    left_out: Vec<String>,
     stop: CancellationToken,
     tasks: TaskTracker,
 }
@@ -215,13 +216,13 @@ impl Service {
             cluster.say().await.map_err(StartError::Redis)?;
             tasks.spawn(until(&stop, cluster.keep_saying()));
         }
-        let (revision, complete) = registry.refresh().await.map_err(|error| match error {
+        let (revision, left_out) = registry.refresh().await.map_err(|error| match error {
             error @ StoreError::Redis(_) => StartError::Redis(error),
             error => failed("Redis", error),
         })?;
         tasks.spawn(until(
             &stop,
-            registry.clone().follow(Some(revision), complete),
+            registry.clone().follow(Some(revision), left_out.is_empty()),
         ));
         let tls = certificates.map(|(config, reload)| {
             tasks.spawn(until(&stop, reload));
@@ -267,6 +268,7 @@ impl Service {
         guard.disarm();
         Ok(Self {
             address,
+            left_out,
             stop,
             tasks,
         })
@@ -275,6 +277,12 @@ impl Service {
     #[must_use]
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// The tenants that this version could not open when the service started.
+    #[must_use]
+    pub fn left_out(&self) -> &[String] {
+        &self.left_out
     }
 
     /// Stop accepting and let requests end.  The relay closes the tunnels'

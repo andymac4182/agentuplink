@@ -389,7 +389,7 @@ async fn a_move_that_fails_is_taken_back() {
     assert!(refused.contains("was not exported"), "{refused}");
     first.operator.suspend("home").await.expect("suspend");
     let file = first.operator.export("home").await.expect("export");
-    let listed = first.operator.list().await.expect("list");
+    let (listed, _) = first.operator.list().await.expect("list");
     assert!(listed.starts_with("home\texported\t"), "{listed}");
     assert!(listed.ends_with("\t1"), "{listed}");
 

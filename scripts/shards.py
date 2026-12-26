@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 # A customer in one of these has gone, or is going, elsewhere.
 LEFT = {"exported", "removing"}
-STATES = LEFT | {"active", "suspended"}
+STATES = LEFT | {"active", "not-open", "suspended"}
 
 
 class Entry(NamedTuple):
