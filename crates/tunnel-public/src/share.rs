@@ -6,6 +6,11 @@
 //!
 //! Tenants share one pool, and each has a few places in it that no other
 //! tenant can take.
+//!
+//! A request that finds no place waits for one for a moment.  Calls come in
+//! bursts, and a pause of the network or the host makes them pile up: at 2,000
+//! calls a second to 20 hosts, 936 of 60,000 were refused though the places
+//! were free again a moment later (M6-C896).
 
 use std::{
     collections::HashMap,
@@ -34,6 +39,13 @@ const CONNECTIONS_PER_CLIENT: usize = 256;
 /// host's service needs streams too.
 const CONNECTS_PER_ACCOUNT: usize = 64;
 const CONNECTS_PER_TUNNEL: usize = 24;
+
+/// How long a request may wait for a place, which is less than a client
+/// notices, and how many may at once.  They hold no more than their head.
+const WAIT: Duration = Duration::from_secs(1);
+const WAITING: usize = 256;
+const WAITING_PER_ACCOUNT: usize = 64;
+const WAITING_PER_CLIENT: usize = 32;
 
 /// Sockets that have not proved a key yet, of the relay's 32 or more: a
 /// network a connector enrolled from, and every other network together.
@@ -89,10 +101,14 @@ enum Share {
     Sockets(Option<Network>),
     /// A connector's socket for as long as it lasts.
     Connectors,
+    Waiting,
+    WaitingOfAccount(Uuid, Arc<str>),
+    WaitingOfClient(Network),
 }
 
+/// The counts, and a signal for every place that is given back.
 #[derive(Debug)]
-struct Counts(watch::Sender<HashMap<Share, usize>>);
+struct Counts(watch::Sender<HashMap<Share, usize>>, watch::Sender<()>);
 
 /// Given back when dropped.
 #[derive(Debug)]
@@ -125,6 +141,7 @@ impl Drop for Held {
                 }
             }
         });
+        self.counts.1.send_replace(());
     }
 }
 
@@ -155,7 +172,10 @@ impl Shares {
         Self {
             public: streams - streams / 4,
             connectors: connectors * SOCKETS_PER_CONNECTOR + spare,
-            counts: Arc::new(Counts(watch::Sender::new(HashMap::new()))),
+            counts: Arc::new(Counts(
+                watch::Sender::new(HashMap::new()),
+                watch::Sender::new(()),
+            )),
             tenants: watch::Sender::new(1),
             known: watch::Sender::new(HashMap::new()),
         }
@@ -194,6 +214,43 @@ impl Shares {
         tunnel: Uuid,
     ) -> Option<Held> {
         self.stream_and(client, tenant, account, tunnel, &[])
+    }
+
+    /// As [`Self::stream`], after a wait for a place if there is none.
+    pub async fn stream_soon(
+        &self,
+        client: IpAddr,
+        tenant: Uuid,
+        account: &str,
+        tunnel: Uuid,
+    ) -> Option<Held> {
+        if let Some(held) = self.stream(client, tenant, account, tunnel) {
+            return Some(held);
+        }
+        let _waiting = self.take(vec![
+            (Share::Waiting, WAITING),
+            (
+                Share::WaitingOfAccount(tenant, account.into()),
+                WAITING_PER_ACCOUNT,
+            ),
+            (
+                Share::WaitingOfClient(Network::of(client)),
+                WAITING_PER_CLIENT,
+            ),
+        ])?;
+        let until = Instant::now() + WAIT;
+        let mut freed = self.counts.1.subscribe();
+        loop {
+            // Before the look, so that no place given back in between is missed.
+            freed.mark_unchanged();
+            if let Some(held) = self.stream(client, tenant, account, tunnel) {
+                return Some(held);
+            }
+            tokio::time::timeout_at(until, freed.changed())
+                .await
+                .ok()?
+                .ok()?;
+        }
     }
 
     /// One connection that an account makes through a host of its own.
@@ -314,6 +371,41 @@ mod tests {
         drop(held);
         assert!(shares.counts.0.borrow().is_empty());
         assert!(take("203.0.113.9", "ann", one).is_some());
+    }
+
+    /// A burst waits, in time takes the places that come back, and is refused
+    /// when none does.  Those that wait are few, and leave nothing behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_a_moment_for_a_place() {
+        let shares = Arc::new(Shares::new(100, DEFAULT_STREAMS));
+        let (tenant, tunnel) = (Uuid::new_v4(), Uuid::new_v4());
+        let client = ip("203.0.113.9");
+        let soon = |shares: &Arc<Shares>| {
+            let shares = shares.clone();
+            tokio::spawn(async move { shares.stream_soon(client, tenant, "ann", tunnel).await })
+        };
+        let mut held = Vec::new();
+        for _ in 0..PER_CLIENT_AND_TUNNEL {
+            held.push(shares.stream_soon(client, tenant, "ann", tunnel).await);
+        }
+        assert!(held.iter().all(Option::is_some));
+        let started = Instant::now();
+        let waiting: Vec<_> = (0..=WAITING_PER_CLIENT).map(|_| soon(&shares)).collect();
+        tokio::time::sleep(WAIT / 2).await;
+        held.truncate(PER_CLIENT_AND_TUNNEL - 10);
+        let mut got = Vec::new();
+        for waiting in waiting {
+            got.extend(waiting.await.unwrap());
+        }
+        assert_eq!(got.len(), 10, "each place that came back was taken");
+        assert_eq!(started.elapsed(), WAIT, "the rest hear of it in time");
+        // One that gives up while it waits leaves its place in the line.
+        let gone = soon(&shares);
+        tokio::time::sleep(WAIT / 2).await;
+        gone.abort();
+        assert!(gone.await.unwrap_err().is_cancelled());
+        drop((held, got));
+        assert!(shares.counts.0.borrow().is_empty());
     }
 
     #[test]
