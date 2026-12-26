@@ -19,6 +19,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    hash::Hash,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
@@ -30,25 +31,17 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::Instant,
 };
+use tunnel_catalog::CallerKey;
 
 /// Longer than a disk or a failover holds Redis up in most cases, and short
 /// beside what a caller waits for an answer.
 pub(super) const WAIT: Duration = Duration::from_secs(2);
 
-/// Who waits: a caller whose signature was checked.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum Caller {
-    /// Not known yet. All of these are one caller.
-    Unknown,
-    #[allow(dead_code)] // Until the signature is checked before the reads.
-    Known([u8; 16]),
-}
-
 type Grant = oneshot::Sender<OwnedSemaphorePermit>;
 
-struct Waiting {
+struct Waiting<K> {
     /// `None` for a call that waited for a full exit before.
-    caller: Option<Caller>,
+    caller: Option<K>,
     grant: Grant,
 }
 
@@ -78,15 +71,16 @@ impl Drop for Stay<'_> {
     }
 }
 
-pub(crate) struct CallLine {
+/// `K` is who calls: whoever signed in, known before anything is asked of Redis.
+pub(crate) struct CallLine<K = CallerKey> {
     relay: Arc<Semaphore>,
     /// Zero: no line, a call without a place is refused at once.
     length: usize,
     counts: Arc<Counts>,
-    joining: OnceLock<mpsc::Sender<Waiting>>,
+    joining: OnceLock<mpsc::Sender<Waiting<K>>>,
 }
 
-impl CallLine {
+impl<K: Copy + Eq + Hash + Send + 'static> CallLine<K> {
     pub(super) fn new(relay: Arc<Semaphore>, length: usize) -> Self {
         Self {
             relay,
@@ -97,7 +91,7 @@ impl CallLine {
     }
 
     /// One of the relay's places, now or within [`WAIT`].
-    pub(crate) async fn place(&self, caller: Caller) -> Option<OwnedSemaphorePermit> {
+    pub(crate) async fn place(&self, caller: K) -> Option<OwnedSemaphorePermit> {
         // No call goes past one that waits.
         if self.counts.waiting.load(Ordering::Acquire) == 0
             && let Ok(place) = Arc::clone(&self.relay).try_acquire_owned()
@@ -138,7 +132,7 @@ impl CallLine {
     }
 
     /// Started by the first call that waits, on its runtime.
-    fn joining(&self) -> &mpsc::Sender<Waiting> {
+    fn joining(&self) -> &mpsc::Sender<Waiting<K>> {
         self.joining.get_or_init(|| {
             let (joining, joined) = mpsc::channel(self.length);
             tokio::spawn(hand_out(
@@ -157,7 +151,11 @@ impl CallLine {
 }
 
 /// The only owner of the line. It asks for a place only while a call waits.
-async fn hand_out(relay: Arc<Semaphore>, mut line: Line, mut joined: mpsc::Receiver<Waiting>) {
+async fn hand_out<K: Copy + Eq + Hash>(
+    relay: Arc<Semaphore>,
+    mut line: Line<K>,
+    mut joined: mpsc::Receiver<Waiting<K>>,
+) {
     loop {
         if line.is_empty() {
             let Some(waiting) = joined.recv().await else {
@@ -184,20 +182,20 @@ async fn hand_out(relay: Arc<Semaphore>, mut line: Line, mut joined: mpsc::Recei
     }
 }
 
-struct Line {
+struct Line<K> {
     length: usize,
     counts: Arc<Counts>,
     held: usize,
     /// Whose turn it is. Each caller with a waiting call is here once.
-    turns: VecDeque<Caller>,
-    calls: HashMap<Caller, VecDeque<Grant>>,
+    turns: VecDeque<K>,
+    calls: HashMap<K, VecDeque<Grant>>,
     /// Calls that waited for a full exit before.  `held` leaves them out.
     again: VecDeque<Grant>,
     /// Whether the next place is for one of those.
     again_next: bool,
 }
 
-impl Line {
+impl<K: Copy + Eq + Hash> Line<K> {
     fn new(length: usize, counts: Arc<Counts>) -> Self {
         Self {
             length,
@@ -215,7 +213,7 @@ impl Line {
     }
 
     /// Without room the grant is dropped, and that is the caller's answer.
-    fn join(&mut self, Waiting { caller, grant }: Waiting) {
+    fn join(&mut self, Waiting { caller, grant }: Waiting<K>) {
         let Some(caller) = caller else {
             self.again.push_back(grant);
             return;
@@ -239,7 +237,7 @@ impl Line {
 
     /// Turns away the newest call of whoever has the most, unless `caller`
     /// would have as many then.
-    fn make_room(&mut self, caller: Caller) -> bool {
+    fn make_room(&mut self, caller: K) -> bool {
         let own = self.calls.get(&caller).map_or(0, VecDeque::len);
         let Some(most) = self.calls.values_mut().max_by_key(|calls| calls.len()) else {
             return false;
@@ -328,14 +326,11 @@ mod tests {
     use super::*;
     use tokio::task::JoinSet;
 
-    fn caller(name: &str) -> Caller {
-        let mut key = [0; 16];
-        key[..name.len()].copy_from_slice(name.as_bytes());
-        Caller::Known(key)
-    }
-
     /// A relay with `places`, all taken, and a line of `length`.
-    fn full(places: usize, length: usize) -> (Arc<CallLine>, Vec<OwnedSemaphorePermit>) {
+    fn full(
+        places: usize,
+        length: usize,
+    ) -> (Arc<CallLine<&'static str>>, Vec<OwnedSemaphorePermit>) {
         let relay = Arc::new(Semaphore::new(places));
         let taken = (0..places)
             .map(|_| Arc::clone(&relay).try_acquire_owned().unwrap())
@@ -352,16 +347,16 @@ mod tests {
 
     /// `count` calls of one caller, each with its name and number as answer.
     async fn wait(
-        line: &Arc<CallLine>,
+        line: &Arc<CallLine<&'static str>>,
         calls: &mut JoinSet<(String, usize, Option<OwnedSemaphorePermit>)>,
-        name: &str,
+        name: &'static str,
         count: usize,
     ) {
         for number in 0..count {
-            let (line, name) = (Arc::clone(line), name.to_owned());
+            let line = Arc::clone(line);
             calls.spawn(async move {
-                let place = line.place(caller(&name)).await;
-                (name, number, place)
+                let place = line.place(name).await;
+                (name.to_owned(), number, place)
             });
             settle().await;
         }
@@ -371,10 +366,10 @@ mod tests {
     async fn without_a_line_a_full_relay_refuses_at_once() {
         let (line, mut taken) = full(2, 0);
         let began = Instant::now();
-        assert!(line.place(Caller::Unknown).await.is_none());
+        assert!(line.place("ann").await.is_none());
         assert_eq!(began.elapsed(), Duration::ZERO);
         taken.pop();
-        assert!(line.place(Caller::Unknown).await.is_some());
+        assert!(line.place("ann").await.is_some());
     }
 
     /// A stall as Redis has them: nobody is refused, and nothing stays behind.
@@ -398,13 +393,13 @@ mod tests {
     async fn a_call_waits_no_longer_than_it_may() {
         let (line, taken) = full(1, 4);
         let began = Instant::now();
-        assert!(line.place(Caller::Unknown).await.is_none());
+        assert!(line.place("ann").await.is_none());
         assert_eq!(began.elapsed(), WAIT);
         // The place that comes back now is nobody's.
         drop(taken);
         settle().await;
         assert_eq!(line.relay.available_permits(), 1);
-        assert!(line.place(Caller::Unknown).await.is_some());
+        assert!(line.place("ann").await.is_some());
     }
 
     /// A single call goes ahead of a caller's long row, and no new call goes

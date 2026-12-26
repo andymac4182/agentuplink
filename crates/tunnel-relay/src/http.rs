@@ -28,7 +28,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{timeout, timeout_at},
 };
-use tunnel_catalog::{DeviceListFilter, OidcError, OidcVerifier, SharedCatalog};
+use tunnel_catalog::{CallerKey, DeviceListFilter, OidcError, OidcVerifier, SharedCatalog};
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProofRole,
 };
@@ -709,10 +709,7 @@ impl ScopedAdmission {
     }
 
     /// One of the relay's own places, after a short wait if it is full.
-    pub(crate) async fn relay_place(
-        &self,
-        caller: call_line::Caller,
-    ) -> Option<OwnedSemaphorePermit> {
+    pub(crate) async fn relay_place(&self, caller: CallerKey) -> Option<OwnedSemaphorePermit> {
         self.line.place(caller).await
     }
 
@@ -1319,14 +1316,14 @@ fn device_routes_and_state(
 }
 
 async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Response {
-    let Some(_permit) = state
-        .scoped_admission
-        .relay_place(call_line::Caller::Unknown)
-        .await
-    else {
+    let claims = match identify(&state, &headers, "devices").await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let Some(_permit) = state.scoped_admission.relay_place(claims.caller()).await else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
-    let principal = match authenticate(&state, &headers, None, "devices").await {
+    let principal = match resolve(&state, claims, "devices").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -1352,14 +1349,14 @@ async fn list_services(
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Response {
-    let Some(_permit) = state
-        .scoped_admission
-        .relay_place(call_line::Caller::Unknown)
-        .await
-    else {
+    let claims = match identify(&state, &headers, "services").await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
+    let Some(_permit) = state.scoped_admission.relay_place(claims.caller()).await else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
-    let principal = match authenticate(&state, &headers, None, "services").await {
+    let principal = match resolve(&state, claims, "services").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -1416,13 +1413,6 @@ async fn echo(
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    let Some(_permit) = state
-        .scoped_admission
-        .relay_place(call_line::Caller::Unknown)
-        .await
-    else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
-    };
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1431,8 +1421,15 @@ async fn echo(
             "not_dispatched",
         );
     };
+    let claims = match oidc.identify(bearer(&headers)).await {
+        Ok(claims) => claims,
+        Err(error) => return consumer_authentication_response(&error, "echo"),
+    };
+    let Some(_permit) = state.scoped_admission.relay_place(claims.caller()).await else {
+        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    };
     let validated = match oidc
-        .authenticate_for_scope(&**catalog, bearer(&headers), None, crate::ECHO_OPERATION)
+        .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
         .await
     {
         Ok(value) => value,
@@ -1795,13 +1792,6 @@ async fn echo_stream(
             "not_dispatched",
         );
     }
-    let Some(permit) = state
-        .scoped_admission
-        .relay_place(call_line::Caller::Unknown)
-        .await
-    else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
-    };
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1810,8 +1800,15 @@ async fn echo_stream(
             "not_dispatched",
         );
     };
+    let claims = match oidc.identify(bearer(&headers)).await {
+        Ok(claims) => claims,
+        Err(error) => return consumer_authentication_response(&error, "stream"),
+    };
+    let Some(permit) = state.scoped_admission.relay_place(claims.caller()).await else {
+        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
+    };
     let validated = match oidc
-        .authenticate_for_scope(&**catalog, bearer(&headers), None, crate::ECHO_OPERATION)
+        .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
         .await
     {
         Ok(value) => value,
@@ -3102,29 +3099,41 @@ async fn service_and_grant_from_read(
     Ok((service_id, grant, capabilities))
 }
 
-async fn authenticate(
+/// Who sent the request, before it takes a place on the relay.
+async fn identify(
     state: &HttpState,
     headers: &HeaderMap,
-    scope: Option<&str>,
+    route: &'static str,
+) -> Result<tunnel_catalog::ValidatedClaims, Response> {
+    let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
+        return Err(catalog_missing_response());
+    };
+    oidc.identify(bearer(headers))
+        .await
+        .map_err(|error| consumer_authentication_response(&error, route))
+}
+
+/// The catalog's identity for the claims [`identify`] proved.
+async fn resolve(
+    state: &HttpState,
+    claims: tunnel_catalog::ValidatedClaims,
     route: &'static str,
 ) -> Result<tunnel_catalog::AuthenticatedConsumer, Response> {
-    let authorization = bearer(headers);
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
-        return Err(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "AUTHORIZATION_UNAVAILABLE",
-            "catalog unavailable",
-            "not_dispatched",
-        ));
+        return Err(catalog_missing_response());
     };
-    match scope {
-        Some(scope) => oidc
-            .authenticate_for_scope(&**catalog, authorization, None, scope)
-            .await
-            .map(|value| value.consumer),
-        None => oidc.authenticate(&**catalog, authorization, None).await,
-    }
-    .map_err(|error| consumer_authentication_response(&error, route))
+    oidc.resolve(&**catalog, claims, None)
+        .await
+        .map_err(|error| consumer_authentication_response(&error, route))
+}
+
+fn catalog_missing_response() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "AUTHORIZATION_UNAVAILABLE",
+        "catalog unavailable",
+        "not_dispatched",
+    )
 }
 
 /// One consumer credential refusal, classified once for every route (task
@@ -3212,6 +3221,13 @@ pub(crate) fn classify_consumer_refusal(error: &OidcError) -> ConsumerRefusal {
             stage: "verifier_configuration",
             challenge: None,
         },
+        // It says nothing about the token, so the consumer may come again.
+        OidcError::Busy => ConsumerRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "too many new access tokens wait for their check",
+            stage: "verifier_busy",
+            challenge: None,
+        },
         OidcError::InsufficientScope => ConsumerRefusal {
             status: StatusCode::FORBIDDEN,
             message: "the consumer access token does not grant this route's scope",
@@ -3288,6 +3304,9 @@ pub(crate) fn log_consumer_grant_refusal(
 fn consumer_authentication_response(error: &OidcError, route: &'static str) -> Response {
     let refusal = classify_consumer_refusal(error);
     log_consumer_refusal(route, &refusal);
+    if refusal.status == StatusCode::TOO_MANY_REQUESTS {
+        return admission_limit_message(ADMISSION_LIMIT_RETRY_AFTER_MS, refusal.message);
+    }
     let code = match refusal.status {
         StatusCode::SERVICE_UNAVAILABLE => "AUTHORIZATION_UNAVAILABLE",
         StatusCode::FORBIDDEN => "FORBIDDEN",
