@@ -57,6 +57,8 @@ impl ProxyIngress {
     async fn build(label: &str, wait: Duration, slots: usize, http_body_zstd: bool) -> Self {
         let owner_limits = crate::config::RelayLimits {
             http_body_zstd,
+            // A busy test machine must change nothing.
+            http_body_zstd_max_busy_percent: 100,
             ..crate::config::RelayLimits::default()
         };
         let relays = TwoRelays::start_with(label, owner_limits).await;
@@ -90,6 +92,8 @@ impl ProxyIngress {
             max_waiting_per_exit: Some(4),
             max_exit_wait: Some(wait),
             http_body_zstd,
+            // A busy test machine must change nothing.
+            http_body_zstd_max_busy_percent: 100,
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));

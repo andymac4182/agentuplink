@@ -5990,6 +5990,11 @@ impl RelayHandle {
             owner_backlog: owner_backlog.clone(),
         };
         let wide_credit = http_stream::WideCredit::new(options.limits.http_wide_credit_mib);
+        if options.limits.http_body_zstd {
+            let switch = handle.http_forward_diagnostics.body_zstd().busy();
+            let max_percent = options.limits.http_body_zstd_max_busy_percent;
+            switch.watch(max_percent, options.shutdown.clone());
+        }
         let actor = RelayActor {
             #[cfg(test)]
             dispatch_race_delay: None,
@@ -10232,6 +10237,9 @@ impl RelayActor {
                 session
                     .round_trip
                     .is_below(self.options.limits.http_body_zstd_min_rtt),
+                // The relay in front of this one does the work of a call
+                // that it forwards, and has asked its own switch.
+                request_id.is_none() && self.http_forward_diagnostics.body_zstd().busy().is_busy(),
             )),
             StreamAdmissionReply::Echo(_) | StreamAdmissionReply::Fs { .. } => None,
         };

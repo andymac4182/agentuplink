@@ -688,7 +688,7 @@ test('compression counters are read as differences with every label', async () =
       family('misses', 'reason', ['little_saving', 'over_ratio', 'compressor_failed', 'unexpected_frame'], 4 * n) +
       family('untried', 'reason', ['short_body', 'compressed_type', 'short_chunk', 'private'], 5 * n) +
       family('failures', 'reason', ['corrupt', 'local', 'header', 'not_negotiated'], 0) +
-      family('streams', 'outcome', ['selected', 'not_allowed', 'session_off', 'near_exit'], 6 * n));
+      family('streams', 'outcome', ['selected', 'not_allowed', 'session_off', 'near_exit', 'busy_relay'], 6 * n));
   });
   try {
     const {port} = server.address();

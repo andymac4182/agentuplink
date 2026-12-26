@@ -16,6 +16,7 @@ use tunnel_transport::log_limit::RefusalLogLimiter;
 use uuid::Uuid;
 
 use crate::actor::SessionKey;
+use crate::busy::BusySwitch;
 use crate::peer_runtime::PeerBodyZstd;
 
 /// Decided from HELLO, once for each device session.
@@ -83,22 +84,26 @@ pub(crate) enum StreamOutcome {
     SessionOff,
     /// The exit is closer than `http_body_zstd_min_rtt_ms`.
     NearExit,
+    /// This relay was busier than `http_body_zstd_max_busy_percent`.
+    BusyRelay,
 }
 
 impl StreamOutcome {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Selected,
         Self::NotAllowed,
         Self::SessionOff,
         Self::NearExit,
+        Self::BusyRelay,
     ];
 
-    pub(crate) const fn decide(allowed: bool, session: bool, near: bool) -> Self {
-        match (allowed, session, near) {
-            (false, _, _) => Self::NotAllowed,
-            (true, false, _) => Self::SessionOff,
-            (true, true, true) => Self::NearExit,
-            (true, true, false) => Self::Selected,
+    pub(crate) const fn decide(allowed: bool, session: bool, near: bool, busy: bool) -> Self {
+        match (allowed, session, near, busy) {
+            (false, _, _, _) => Self::NotAllowed,
+            (true, false, _, _) => Self::SessionOff,
+            (true, true, true, _) => Self::NearExit,
+            (true, true, false, true) => Self::BusyRelay,
+            (true, true, false, false) => Self::Selected,
         }
     }
 
@@ -112,6 +117,7 @@ impl StreamOutcome {
             Self::NotAllowed => "not_allowed",
             Self::SessionOff => "session_off",
             Self::NearExit => "near_exit",
+            Self::BusyRelay => "busy_relay",
         }
     }
 }
@@ -122,6 +128,8 @@ pub(crate) enum HopOutcome {
     IngressSelected,
     /// The service did not opt in here, or this relay's switch is off.
     IngressNotAsked,
+    /// This relay did not ask, because it was too busy.
+    IngressBusy,
     /// The owner answered without the header, or is too old to know it.
     IngressDeclined,
     IngressBadHeader,
@@ -136,9 +144,10 @@ pub(crate) enum HopOutcome {
 }
 
 impl HopOutcome {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::IngressSelected,
         Self::IngressNotAsked,
+        Self::IngressBusy,
         Self::IngressDeclined,
         Self::IngressBadHeader,
         Self::OwnerSelected,
@@ -148,12 +157,14 @@ impl HopOutcome {
         Self::OwnerBadHeader,
     ];
 
-    pub(crate) const fn at_ingress(asked: bool, answer: PeerBodyZstd) -> Self {
-        match (asked, answer) {
-            (false, _) => Self::IngressNotAsked,
-            (true, PeerBodyZstd::V1) => Self::IngressSelected,
-            (true, PeerBodyZstd::Absent) => Self::IngressDeclined,
-            (true, PeerBodyZstd::Unexpected) => Self::IngressBadHeader,
+    /// `busy` only counts for a call that would have asked.
+    pub(crate) const fn at_ingress(allowed: bool, busy: bool, answer: PeerBodyZstd) -> Self {
+        match (allowed, busy, answer) {
+            (false, _, _) => Self::IngressNotAsked,
+            (true, true, _) => Self::IngressBusy,
+            (true, false, PeerBodyZstd::V1) => Self::IngressSelected,
+            (true, false, PeerBodyZstd::Absent) => Self::IngressDeclined,
+            (true, false, PeerBodyZstd::Unexpected) => Self::IngressBadHeader,
         }
     }
 
@@ -172,6 +183,7 @@ impl HopOutcome {
         match self {
             Self::IngressSelected => ("ingress", "selected"),
             Self::IngressNotAsked => ("ingress", "not_asked"),
+            Self::IngressBusy => ("ingress", "busy_relay"),
             Self::IngressDeclined => ("ingress", "declined"),
             Self::IngressBadHeader => ("ingress", "bad_header"),
             Self::OwnerSelected => ("owner", "selected"),
@@ -263,9 +275,15 @@ pub(crate) struct Outcomes {
     sessions: [AtomicU64; SessionOutcome::ALL.len()],
     streams: [AtomicU64; StreamOutcome::ALL.len()],
     hops: [AtomicU64; HopOutcome::ALL.len()],
+    busy: BusySwitch,
 }
 
 impl Outcomes {
+    /// Asked before each decision.
+    pub(crate) const fn busy(&self) -> &BusySwitch {
+        &self.busy
+    }
+
     pub(crate) fn session(&self, outcome: SessionOutcome, key: &SessionKey) {
         self.sessions[outcome as usize].fetch_add(1, Ordering::Relaxed);
         if outcome == SessionOutcome::OfferedTwice {
@@ -368,8 +386,8 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_needs_its_service_its_session_and_a_distant_exit() {
-        for (allowed, session, near, expected) in [
+    fn a_stream_needs_its_service_its_session_a_distant_exit_and_a_relay_with_time() {
+        for (allowed, session, near, idle) in [
             (true, true, false, StreamOutcome::Selected),
             (true, true, true, StreamOutcome::NearExit),
             (true, false, false, StreamOutcome::SessionOff),
@@ -379,7 +397,16 @@ mod tests {
             (false, false, false, StreamOutcome::NotAllowed),
             (false, false, true, StreamOutcome::NotAllowed),
         ] {
-            assert_eq!(StreamOutcome::decide(allowed, session, near), expected);
+            let decide = |busy| StreamOutcome::decide(allowed, session, near, busy);
+            assert_eq!(decide(false), idle);
+            // Counted as busy only where nothing else was in the way.
+            let busy = if idle.selected() {
+                StreamOutcome::BusyRelay
+            } else {
+                idle
+            };
+            assert_eq!(decide(true), busy);
+            assert!(!busy.selected());
         }
     }
 
@@ -395,7 +422,13 @@ mod tests {
             (false, Absent, HopOutcome::IngressNotAsked),
             (false, Unexpected, HopOutcome::IngressNotAsked),
         ] {
-            assert_eq!(HopOutcome::at_ingress(asked, answer), expected);
+            assert_eq!(HopOutcome::at_ingress(asked, false, answer), expected);
+            let busy = if asked {
+                HopOutcome::IngressBusy
+            } else {
+                HopOutcome::IngressNotAsked
+            };
+            assert_eq!(HopOutcome::at_ingress(asked, true, answer), busy);
         }
         for (asked, service, stream, expected) in [
             (V1, true, true, HopOutcome::OwnerSelected),
@@ -481,8 +514,8 @@ mod tests {
             outcomes.totals(),
             OutcomeTotals {
                 sessions: [1, 2, 3, 4, 5],
-                streams: [1, 2, 3, 4],
-                hops: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+                streams: [1, 2, 3, 4, 5],
+                hops: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             }
         );
         let labels: std::collections::BTreeSet<_> = HopOutcome::ALL

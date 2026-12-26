@@ -136,7 +136,11 @@ pub(super) async fn open_exchange(
         state.handle.record_peer_fault(&fault, &error);
         return Err(OpenRefusal::Peer(error));
     };
-    let ask_body_zstd = prepared.export.body_zstd && state.limits.http_body_zstd;
+    // This relay packs what the caller sends and unpacks the answer.
+    let outcomes = state.handle.http_forward_diagnostics().body_zstd();
+    let allow_body_zstd = prepared.export.body_zstd && state.limits.http_body_zstd;
+    let busy = outcomes.busy().is_busy();
+    let ask_body_zstd = allow_body_zstd && !busy;
     let open = open_remote_http_admission(
         &peer,
         &route,
@@ -149,8 +153,8 @@ pub(super) async fn open_exchange(
     match timeout(state.limits.operation_timeout, open).await {
         Ok(Ok((admission, body_zstd))) => {
             fault.mark(PeerOpenDiagnosticStage::Body);
-            state.handle.http_forward_diagnostics().body_zstd().hop(
-                HopOutcome::at_ingress(ask_body_zstd, body_zstd),
+            outcomes.hop(
+                HopOutcome::at_ingress(allow_body_zstd, busy, body_zstd),
                 &request_id,
             );
             Ok(Opened::Remote {

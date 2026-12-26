@@ -384,6 +384,8 @@ impl Bench {
     async fn start(switches: Switches) -> Self {
         let limits = |http_body_zstd| crate::RelayLimits {
             http_body_zstd,
+            // A busy test machine must change nothing.
+            http_body_zstd_max_busy_percent: 100,
             ..crate::RelayLimits::default()
         };
         // Set once, by the one handler factory call the fixture makes.
@@ -802,6 +804,47 @@ async fn any_switch_that_is_off_leaves_bodies_plain() {
         assert_eq!(bench.hops(), forwarded, "{switches:?}");
         bench.shutdown().await;
     }
+}
+
+/// A relay without processor time leaves the calls plain that it would pack
+/// itself. One that only passes a call on packs nothing, so its load is no
+/// reason, and a switch that has gone back lets the next call be compressed.
+#[tokio::test]
+async fn a_busy_relay_opens_plain_calls_where_it_would_do_the_work() {
+    let mut bench = Bench::start(ALL_ON).await;
+    let (ingress, owner) = (bench.ingress.clone(), bench.fixture.handle.clone());
+    let set = |relay: &RelayHandle, busy| {
+        let outcomes = relay.http_forward_diagnostics().body_zstd();
+        outcomes.busy().set(busy);
+    };
+    for (busy_ingress, busy_owner, local, forwarded) in [
+        (true, false, true, false),
+        (false, true, false, true),
+        (true, true, false, false),
+        (false, false, true, true),
+    ] {
+        set(&ingress, busy_ingress);
+        set(&owner, busy_owner);
+        exchange(&mut bench, Route::Local, Service::Opted, local).await;
+        exchange(&mut bench, Route::Forwarded, Service::Opted, forwarded).await;
+    }
+    assert_eq!(
+        bench.hops(),
+        [
+            IngressSelected,
+            IngressSelected,
+            IngressBusy,
+            IngressBusy,
+            OwnerSelected,
+            OwnerSelected,
+            OwnerNotAsked,
+            OwnerNotAsked,
+        ]
+    );
+    let totals = owner.http_forward_diagnostics().body_zstd().totals();
+    let busy = crate::body_zstd::StreamOutcome::BusyRelay as usize;
+    assert_eq!(totals.streams[busy], 2);
+    bench.shutdown().await;
 }
 
 /// A response head, `record`, and a clean end.

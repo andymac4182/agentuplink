@@ -1373,11 +1373,15 @@ def check_body_zstd(args, step):
             require(not selected and not any(used.values()), "Compression was in use.")
             return
         near = families["Streams"]["near_exit"]
-        require(selected + near >= step["ok"] > 0 and not used["Failures"], "Compression was not agreed.")
+        busy = families["Streams"].get("busy_relay", 0)
+        require(selected + near + busy >= step["ok"] > 0 and not used["Failures"], "Compression was not agreed.")
         if args.body_zstd == "default" and near:
             require(not selected and not any(used.values()), "Compression was in use for a near exit.")
             return
         require(not near, "Compression skipped a near exit.")
+        if args.body_zstd == "default" and busy:
+            return  # How much was compressed depends on when the relay was busy.
+        require(not busy, "Compression stopped at a busy relay.")
         kind = BODY_KINDS.get(step["profile"])
         # Small tail pieces go plain, so ask for half the bytes, not all.
         raw = families["RawBytes"]
@@ -1794,9 +1798,11 @@ def _configure_http_windows(layout, ceiling, large_pool=False, profile=None):
 
 def configure_body_zstd(layout, enabled):
     """Set the relay and both service records. The exits keep their default, which is on."""
-    # Here "on" has to measure what compression costs, also with a near exit.
+    # Here "on" has to measure what compression costs, also with a near exit
+    # and a busy relay.
     _apply_http_window_config(layout.root / "relay/relay.toml",
-                              {"http_body_zstd": enabled, "http_body_zstd_min_rtt_ms": 0},
+                              {"http_body_zstd": enabled, "http_body_zstd_min_rtt_ms": 0,
+                               "http_body_zstd_max_busy_percent": 100},
                               section=None, label="relay")
     marker = 'http_forward_profile = "http-proxy-v1"\n'
     for path in (layout.records, layout.add_service):

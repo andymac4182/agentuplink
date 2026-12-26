@@ -6414,6 +6414,8 @@ async fn start_relay(
         http_body_zstd: tunnel_relay::RelayLimits::default().http_body_zstd,
         // Except that every exit here is near.
         http_body_zstd_min_rtt_ms: 0,
+        // And that a test machine is often busy.
+        http_body_zstd_max_busy_percent: 100,
         rotation: harness.rotation_config(),
         cluster: Some(cluster_config),
         recovery: None,

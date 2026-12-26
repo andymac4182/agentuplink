@@ -51,6 +51,10 @@ const STANDARD_RECORDS_PER_STREAM: usize = 128;
 /// trip within one data centre, less than one across a city or over Wi-Fi.
 pub const DEFAULT_HTTP_BODY_ZSTD_MIN_RTT: Duration = Duration::from_millis(2);
 
+/// The default of [`RelayLimits::http_body_zstd_max_busy_percent`]: near
+/// enough to full that calls would soon wait for a processor.
+pub const DEFAULT_HTTP_BODY_ZSTD_MAX_BUSY_PERCENT: u8 = 85;
+
 /// The default of [`RelayLimits::http_wide_credit_mib`]: more than the streams
 /// a relay admits by default can be granted.
 pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
@@ -134,6 +138,10 @@ pub struct RelayLimits {
     /// On a link that short, compressing costs more time than it saves. Zero
     /// compresses at any distance.
     pub http_body_zstd_min_rtt: Duration,
+    /// Leave the bodies of new calls plain from this much load of the
+    /// runtime's threads, until it has fallen to about half of it. 100 never
+    /// stops.
+    pub http_body_zstd_max_busy_percent: u8,
     /// How much the whole relay may promise its HTTP streams above the
     /// ordinary 128 KiB each way, in MiB.  What is promised can end up in this
     /// process, when a reader stops, so this and not the number of streams
@@ -164,6 +172,7 @@ impl Default for RelayLimits {
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: true,
             http_body_zstd_min_rtt: DEFAULT_HTTP_BODY_ZSTD_MIN_RTT,
+            http_body_zstd_max_busy_percent: DEFAULT_HTTP_BODY_ZSTD_MAX_BUSY_PERCENT,
             http_wide_credit_mib: DEFAULT_HTTP_WIDE_CREDIT_MIB,
             operation_timeout: Duration::from_secs(30),
         }
@@ -325,6 +334,11 @@ impl RelayLimits {
         if self.http_body_zstd_min_rtt > Duration::from_secs(1) {
             return Err(ConfigError::Invalid(
                 "http_body_zstd_min_rtt_ms must be 0..=1000",
+            ));
+        }
+        if !(1..=100).contains(&self.http_body_zstd_max_busy_percent) {
+            return Err(ConfigError::Invalid(
+                "http_body_zstd_max_busy_percent must be 1..=100",
             ));
         }
         if !(1..=1_048_576).contains(&self.http_wide_credit_mib) {
@@ -1102,6 +1116,10 @@ pub struct ServeConfig {
     /// milliseconds, `0..=1000`. Absent, 2. Zero compresses at any distance.
     #[serde(default = "default_http_body_zstd_min_rtt_ms")]
     pub http_body_zstd_min_rtt_ms: u64,
+    /// Leave the bodies of new calls plain while this relay's threads are at
+    /// least this busy, in percent, `1..=100`. Absent, 85. 100 never stops.
+    #[serde(default = "default_http_body_zstd_max_busy_percent")]
+    pub http_body_zstd_max_busy_percent: u8,
     #[serde(default)]
     pub rotation: RotationConfig,
     /// M7 is opt-in.  Absence preserves the existing M1/M2 configuration
@@ -1638,6 +1656,7 @@ impl ServeConfig {
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;
         limits.http_body_zstd_min_rtt = Duration::from_millis(self.http_body_zstd_min_rtt_ms);
+        limits.http_body_zstd_max_busy_percent = self.http_body_zstd_max_busy_percent;
     }
 
     /// Resolve the authoritative endpoint only when opening a connection.
@@ -2313,6 +2332,10 @@ fn default_device_bind() -> SocketAddr {
 
 const fn default_http_body_zstd_min_rtt_ms() -> u64 {
     DEFAULT_HTTP_BODY_ZSTD_MIN_RTT.as_millis() as u64
+}
+
+const fn default_http_body_zstd_max_busy_percent() -> u8 {
+    DEFAULT_HTTP_BODY_ZSTD_MAX_BUSY_PERCENT
 }
 
 const fn default_http_body_zstd() -> bool {
@@ -3580,6 +3603,28 @@ profiles = ["http-proxy-v1"]
         }
         for value in ["1001", "-1", "2.0", "true"] {
             let input = format!("http_body_zstd_min_rtt_ms = {value}\n{}", valid_toml());
+            assert!(ServeConfig::parse(&input).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn body_compression_stops_at_the_load_the_operator_says() {
+        for (line, percent) in [
+            ("", 85),
+            ("http_body_zstd_max_busy_percent = 1\n", 1),
+            ("http_body_zstd_max_busy_percent = 100\n", 100),
+        ] {
+            let config = ServeConfig::parse(&format!("{line}{}", valid_toml())).expect(line);
+            let mut limits = RelayLimits::default();
+            config.apply_limits(&mut limits);
+            limits.validate().expect(line);
+            assert_eq!(limits.http_body_zstd_max_busy_percent, percent);
+        }
+        for value in ["0", "101", "256", "-1", "85.0", "true"] {
+            let input = format!(
+                "http_body_zstd_max_busy_percent = {value}\n{}",
+                valid_toml()
+            );
             assert!(ServeConfig::parse(&input).is_err(), "{value}");
         }
     }

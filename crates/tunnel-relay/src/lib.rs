@@ -13,6 +13,7 @@ mod actor;
 mod authority_readiness;
 mod body_zstd;
 pub mod build_identity;
+mod busy;
 pub mod catalog_changes;
 pub mod certificate_expiry;
 mod clock_offset;

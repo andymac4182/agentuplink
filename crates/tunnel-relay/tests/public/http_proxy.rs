@@ -451,8 +451,8 @@ async fn chats_and_uploads_go_on_while_the_path_changes_under_them() {
 }
 
 /// Streams of HTTP proxy services that this deployment's relay opened, by
-/// whether their service allows compressed bodies.  The device here is so near
-/// that a body can stay plain even so.
+/// whether their service allows compressed bodies.  The device here is so near,
+/// and the test machine can be so busy, that a body can stay plain even so.
 async fn proxy_streams(deployment: &Deployment) -> (u64, u64) {
     let request = Request::get("/metrics").body(Body::empty()).unwrap();
     let answer = tower::ServiceExt::oneshot(deployment.relay().metrics_router(), request)
@@ -465,7 +465,8 @@ async fn proxy_streams(deployment: &Deployment) -> (u64, u64) {
         let line = text.lines().find_map(|line| line.strip_prefix(&name));
         line.expect("the series").parse().expect("a count")
     };
-    (count("selected") + count("near_exit"), count("not_allowed"))
+    let allowed = ["selected", "near_exit", "busy_relay"].map(count);
+    (allowed.iter().sum(), count("not_allowed"))
 }
 
 /// An upload and a coded answer arrive as they were sent, compressed on the
