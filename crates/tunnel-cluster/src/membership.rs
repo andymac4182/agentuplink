@@ -1070,6 +1070,13 @@ impl MembershipVerifier {
         Ok(())
     }
 
+    /// One node's retained verified record, whether or not a checkpoint still
+    /// authorizes the node; see [`Self::retained_memberships`].
+    #[must_use]
+    pub fn retained_membership(&self, node_id: &str) -> Option<&VerifiedMembership> {
+        self.highest_memberships.get(node_id)?.verified.as_ref()
+    }
+
     /// Return all retained verified records.  No record is evicted when a
     /// checkpoint removes a node; callers must use checkpoint authorization
     /// before routing and can inspect this bounded set for diagnostics.

@@ -1290,6 +1290,14 @@ impl PeerAdmission {
     }
 }
 
+/// Whether admitting a peer changed the set of active peers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Admitted {
+    Newly,
+    /// The peer was active under the same record and binding.
+    Again,
+}
+
 struct ActivePeer {
     admission: PeerAdmission,
     record_version: u64,
@@ -2142,6 +2150,19 @@ impl MembershipRuntime {
         )
     }
 
+    /// One node of [`Self::snapshot`], without copying the others.
+    #[must_use]
+    pub(crate) fn membership_snapshot_of(
+        &self,
+        node_id: &str,
+    ) -> Option<RedactedMembershipSnapshot> {
+        let published = self.published();
+        // As for a whole snapshot: tell the owner of an expiry seen here.
+        let _ = self.expiry_view(&published, Utc::now(), Instant::now());
+        let membership = published.verifier.retained_membership(node_id)?;
+        redacted_membership(&published.verifier, membership.clone())
+    }
+
     /// Whether the task that owns this runtime's state is still able to
     /// change it.  `Stopped` and `Failed` are latched: the runtime then reads
     /// `Unready(Cancelled)`, holds no admission, and answers every later
@@ -2396,11 +2417,8 @@ fn local_key_approval_at(
         return LocalKeyApproval::Absent;
     };
     let Some(membership) = verifier
-        .retained_memberships()
-        .into_iter()
-        .find(|membership| {
-            membership.node_id() == node_id && membership.record().record_version >= minimum
-        })
+        .retained_membership(node_id)
+        .filter(|membership| membership.record().record_version >= minimum)
     else {
         return LocalKeyApproval::Absent;
     };
@@ -2697,11 +2715,9 @@ impl Shared {
                 if signed.node_id != self.config.node_id
                     && signed.expires_at < freshness_floor
                     && !candidate_verifier
-                        .retained_memberships()
-                        .iter()
-                        .any(|retained| {
-                            retained.node_id() == signed.node_id.as_str()
-                                && retained.record().record_version < signed.record_version
+                        .retained_membership(&signed.node_id)
+                        .is_some_and(|retained| {
+                            retained.record().record_version < signed.record_version
                                 && retained.record().expires_at >= freshness_floor
                         })
                 {
@@ -2764,14 +2780,10 @@ impl Shared {
                 MembershipRuntimeError::NotReady,
             ));
         };
-        let local_membership =
-            candidate_verifier
-                .retained_memberships()
-                .into_iter()
-                .find(|membership| {
-                    membership.node_id() == self.config.node_id.as_str()
-                        && membership.record().record_version >= local_minimum_version
-                });
+        let local_membership = candidate_verifier
+            .retained_membership(&self.config.node_id)
+            .filter(|membership| membership.record().record_version >= local_minimum_version)
+            .cloned();
         let Some(local_membership) = local_membership else {
             // Every record in the candidate verified; what is missing is a
             // usable record for *this* node at or above the checkpoint's
@@ -3174,7 +3186,13 @@ impl MembershipOwner {
             Command::AdmitPeer { identity, reply } => {
                 let (result, invalidations) =
                     self.state.admit_peer(identity, Utc::now(), Instant::now());
-                self.publish();
+                // A stream of a peer that is already admitted changes nothing
+                // that is published.  Publishing it anyway copied every node's
+                // fence and woke the peer refresh loop for each request.
+                if !invalidations.is_empty() || !matches!(result, Ok((_, Admitted::Again))) {
+                    self.publish();
+                }
+                let result = result.map(|(admission, _)| admission);
                 dispatch_invalidations(invalidations);
                 let _ = reply.send(result);
             }
@@ -3539,7 +3557,7 @@ impl RuntimeState {
         now_wall: DateTime<Utc>,
         now_mono: Instant,
     ) -> (
-        Result<PeerAdmission, MembershipRuntimeError>,
+        Result<(PeerAdmission, Admitted), MembershipRuntimeError>,
         Vec<Invalidation>,
     ) {
         let state = self;
@@ -3570,9 +3588,7 @@ impl RuntimeState {
             }
             let record_version = state
                 .verifier
-                .retained_memberships()
-                .into_iter()
-                .find(|membership| membership.node_id() == identity.node_id.as_str())
+                .retained_membership(&identity.node_id)
                 .map(|membership| membership.record().record_version)
                 .ok_or(MembershipRuntimeError::PeerRejected)?;
             let peer_deadline = monotonic_deadline(now_wall, now_mono, binding.valid_until());
@@ -3601,7 +3617,7 @@ impl RuntimeState {
                 && !previous.admission.deadline.is_expired()
                 && admission_trust_expires_at >= previous.admission.deadline.trust_expires_at()
             {
-                return Ok(previous.admission.clone());
+                return Ok((previous.admission.clone(), Admitted::Again));
             }
             if !state.active_peers.contains_key(&identity)
                 && state.active_peers.len() >= MAX_MEMBERSHIP_RECORDS
@@ -3641,7 +3657,7 @@ impl RuntimeState {
                     reason: PeerInvalidationReason::MembershipChanged,
                 });
             }
-            Ok(admission)
+            Ok((admission, Admitted::Newly))
         })();
         (result, invalidations)
     }
@@ -3902,9 +3918,7 @@ impl RuntimeState {
             );
             let current_version = self
                 .verifier
-                .retained_memberships()
-                .into_iter()
-                .find(|membership| membership.node_id() == identity.node_id.as_str())
+                .retained_membership(&identity.node_id)
                 .map(|membership| membership.record().record_version);
             let binding_changed = match current.as_ref() {
                 Ok(binding) => !same_peer_binding(binding, peer.admission.binding()),
@@ -5047,7 +5061,7 @@ mod tests {
             Utc::now(),
             Instant::now(),
         );
-        let admission = admitted.expect("the ready runtime admits the approved peer key");
+        let (admission, _) = admitted.expect("the ready runtime admits the approved peer key");
         owner.conclude_pass(PassOutput {
             conclusion: PassConclusion::Failed(MembershipRuntimeError::Source(
                 MembershipSourceError::Catalog,
@@ -5072,6 +5086,41 @@ mod tests {
         dispatch_invalidations(invalidations);
         assert_eq!(latched(&runtime), expired);
         assert!(admission.is_invalidated());
+    }
+
+    /// Task row MPATH-04: the first stream of a peer is a change that readers
+    /// see.  A later one is not, so it neither copies the state for them nor
+    /// wakes the refresh loop.
+    #[tokio::test]
+    async fn mpath04_only_a_new_peer_admission_is_published() {
+        let (runtime, verifier) = evidence_runtime();
+        let mut owner = MembershipOwner::new(&runtime.shared);
+        let window_end = Instant::now() + Duration::from_secs(20);
+        owner.conclude_pass(ready_over(&verifier, window_end));
+        let mut admit = |spki: &str| {
+            let (reply, mut answer) = oneshot::channel();
+            owner.on_command(Command::AdmitPeer {
+                identity: PeerIdentity::new(EVIDENCE_NODE, "boot-b", spki),
+                reply,
+            });
+            answer.try_recv().expect("answered")
+        };
+        let mut changes = runtime.changes();
+        let published = |changes: &mut MembershipChanges| {
+            let changed = changes.0.has_changed().expect("the runtime is held");
+            changes.0.mark_unchanged();
+            changed
+        };
+        changes.0.mark_unchanged();
+        let first = admit(SUCCESSOR_SPKI).expect("admitted");
+        assert!(published(&mut changes));
+        assert_eq!(runtime.published().active_peer_deadlines.len(), 1);
+        let second = admit(SUCCESSOR_SPKI).expect("admitted again");
+        assert!(!published(&mut changes));
+        assert!(!first.is_invalidated() && !second.is_invalidated());
+        // A refusal is published as before.
+        assert!(admit("another-key").is_err());
+        assert!(published(&mut changes));
     }
 
     /// A callback that panics on the first admission of a batch must not

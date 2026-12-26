@@ -77,10 +77,7 @@ impl PeerBindingProvider for crate::MembershipRuntime {
     ) -> PeerBindingFuture<'a> {
         Box::pin(async move {
             let membership = self
-                .snapshot()
-                .memberships
-                .into_iter()
-                .find(|membership| membership.node_id == node_id)
+                .membership_snapshot_of(node_id)
                 .ok_or_else(|| PeerRuntimeError::Membership("peer is not trusted".to_owned()))?;
             for spki in membership.spki_sha256 {
                 let identity = crate::membership_runtime::PeerIdentity::new(node_id, boot_id, spki);
