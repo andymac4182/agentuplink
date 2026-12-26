@@ -1117,8 +1117,8 @@ impl FakeRedisTls {
 
     /// A fake whose every TLS handshake is held for `handshake_delay` first,
     /// standing in for a slower host. The relay opens its primary connection,
-    /// then six more lanes one at a time, so the primary sits idle for about
-    /// six of these delays before its next command.
+    /// then its lanes one at a time, so the primary sits idle for about one of
+    /// these delays for each before its next command.
     fn start_with_handshake_delay(fixture: &StartupFixture, handshake_delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake Redis TLS listener");
         listener
@@ -1152,9 +1152,9 @@ impl FakeRedisTls {
                         _ = sleep(Duration::from_millis(10)) => {}
                         accepted = listener.accept() => {
                             let Ok((stream, _)) = accepted else { break };
-                            // One base connection plus four authorization lanes;
-                            // retain a small fixed fixture allowance for teardown.
-                            if connections.len() >= 8 {
+                            // The relay's primary connection and its lanes, and a
+                            // small fixed allowance for teardown.
+                            if connections.len() >= 1 + tunnel_catalog::LANE_CONNECTIONS + 3 {
                                 drop(stream);
                                 continue;
                             }
@@ -1229,7 +1229,7 @@ where
 ///
 /// The wait used to be bounded too, at 250 ms, which closed the relay's
 /// **primary** connection while it legitimately sat idle: after its
-/// `PING`/`INFO` the relay opens six more lanes before its next command on
+/// `PING`/`INFO` the relay opens its lanes before its next command on
 /// the primary. On a fast host that took about 20 ms; on the GitHub Linux
 /// runner it took longer than 250 ms, and every test that reaches the
 /// incarnation `EVAL` failed with `stage=authority_identity class=io` instead
