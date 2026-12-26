@@ -33,3 +33,7 @@ Re-run the M7 GOAWAY and request-cancellation tests whenever this changes.
 
 `WriteBuf::copy_to_bytes` hands over the payload without a copy once the header
 has gone, for the single write of our `h3-quinn`.
+
+A header block is written from borrowed fields (`Header::iter`, `encode_fields`)
+into a buffer with room for a usual message. Upstream copies the name and the
+value of every field into buffers of their own first.
