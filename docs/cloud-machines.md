@@ -300,7 +300,7 @@ only with `resume`; `extend` answers `changed`, since an open app sends it by it
 
 [Every state of a cloud machine](cloud-machine-states.md) lists what comes of everything that
 can happen, in every state. `test/states.test.ts` holds the manager to each line of it, and
-`test/between.test.ts` does the same things between any two steps of a worker, with and
+`test/between.ts` does the same things between any two steps of a worker, with and
 without another worker taking over meanwhile.
 
 `test/disposal.test.ts` puts starts, pauses, deletes, late answers, a manager that dies before
