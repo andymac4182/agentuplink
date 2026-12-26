@@ -11,7 +11,7 @@ This lists every kind of traffic between an app, the relays and an exit, and say
 | Bodies for an exit less than 2 ms away | No | Compressing costs more time than it saves |
 | Pieces under 512 bytes, such as chat tokens | No | There is nothing to gain |
 | Headers, cookies, tokens | Never | They are secrets, and they are short |
-| Sign-in, token and key calls, answers that set a cookie or say `no-store` | Never | See [below](#why-each-piece-stands-alone) |
+| Sign-in, token and key calls, answers that set a cookie, short answers that say `no-store` | Never | See [below](#why-each-piece-stands-alone) |
 | WebSocket messages through the proxy | By the app itself | The proxy passes `permessage-deflate` on, so an app and a service that agree on it compress from end to end. Compressing again in the tunnel gains nothing |
 | MCP, ACP and computer control | No | See [below](#agents-and-computer-control) |
 | Files (`9P2000.L`) | No | See [below](#files) |
@@ -26,7 +26,7 @@ The length of compressed data depends on everything that was packed together. If
 So the tunnel does four things:
 
 - It never compresses headers, where cookies and tokens are.
-- It never compresses a body that is likely to hold a password, a session or a token. Those are all bodies of a call whose path is about signing in, tokens or keys, such as `/login`, `/oauth/token` or `/api/auth/session`, and every answer with `Set-Cookie` or `Cache-Control: no-store`. The relay decides it for what the caller sends, and the exit for the answer. An exit without this rule gets no compressed bodies.
+- It never compresses a body that is likely to hold a password, a session or a token. Those are all bodies of a call whose path is about signing in, tokens or keys, such as `/login`, `/oauth/token` or `/api/auth/session`, and every answer with `Set-Cookie`. An answer that only says `Cache-Control: no-store` stays plain up to 64 KiB. Answers with tokens have to say it and are short, but many services say it of every page and list. If it does not declare its length, its first 64 KiB go plain and only the rest is compressed. An event stream that says `no-store` stays plain however long it runs. The price is that a secret inside a large `no-store` page is treated like one in any other page. The relay decides it for what the caller sends, and the exit for the answer. An exit without this rule gets no compressed bodies.
 - It packs each piece of at most 16 KiB by itself. No piece remembers another one, another body or another call.
 - It lets you turn compression off for a service whose own bodies mix the two.
 

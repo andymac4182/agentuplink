@@ -57,16 +57,56 @@ fn decoded(path: &str) -> String {
     String::from_utf8_lossy(&out).to_ascii_lowercase()
 }
 
-/// Whether the head sets a cookie, or says that nobody may keep the body.
-/// Answers with tokens have to say that (RFC 6749, section 5.1).
-pub(crate) fn private_head(headers: &HeaderMap) -> bool {
-    headers.contains_key(header::SET_COOKIE)
-        || headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
-            value
-                .as_bytes()
-                .split(|byte| *byte == b',')
-                .any(|directive| directive.trim_ascii().eq_ignore_ascii_case(b"no-store"))
-        })
+/// Whether the head says that nobody may keep the body. An answer with a token
+/// has to (RFC 6749, section 5.1), but many services say it of every answer.
+pub(crate) fn no_store(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|byte| *byte == b',')
+            .any(|directive| directive.trim_ascii().eq_ignore_ascii_case(b"no-store"))
+    })
+}
+
+/// What the head of a body says about packing it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PrivateHead {
+    /// Never: it sets a cookie, or is `no-store` and may be as short as an
+    /// answer with a token.
+    Always,
+    /// A `no-store` body of unknown length: only what follows this many bytes.
+    Until(u64),
+    No,
+}
+
+/// A `no-store` body this long is a page or a list, not a token.
+const LARGE_BODY_BYTES: u64 = 65_536;
+
+pub(crate) fn private_head(headers: &HeaderMap, declared: Option<u64>) -> PrivateHead {
+    if headers.contains_key(header::SET_COOKIE) {
+        return PrivateHead::Always;
+    }
+    if !no_store(headers) {
+        return PrivateHead::No;
+    }
+    match declared {
+        Some(length) if length >= LARGE_BODY_BYTES => PrivateHead::No,
+        Some(_) => PrivateHead::Always,
+        // However long it runs, each event is a short answer of its own.
+        None if is_event_stream(headers) => PrivateHead::Always,
+        None => PrivateHead::Until(LARGE_BODY_BYTES),
+    }
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    const KIND: &[u8] = b"text/event-stream";
+    headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+        value
+            .as_bytes()
+            .split(|byte| *byte == b';')
+            .next()
+            .is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(KIND))
+    })
 }
 
 #[cfg(test)]
@@ -160,15 +200,16 @@ mod tests {
         }
     }
 
+    fn head(lines: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in lines {
+            headers.append(*name, HeaderValue::from_static(value));
+        }
+        headers
+    }
+
     #[test]
-    fn a_cookie_or_no_store_makes_a_body_private() {
-        let head = |name: http::HeaderName, value: &'static str| {
-            let mut headers = HeaderMap::new();
-            headers.append(name.clone(), HeaderValue::from_static("max-age=1"));
-            headers.append(name, HeaderValue::from_static(value));
-            private_head(&headers)
-        };
-        assert!(head(header::SET_COOKIE, "a=1"));
+    fn no_store_is_found_among_other_directives() {
         for (value, expected) in [
             ("no-store", true),
             ("private, No-Store", true),
@@ -177,8 +218,36 @@ mod tests {
             ("private, max-age=60", false),
             ("x-no-store", false),
         ] {
-            assert_eq!(head(header::CACHE_CONTROL, value), expected, "{value}");
+            let headers = head(&[("cache-control", "max-age=1"), ("cache-control", value)]);
+            assert_eq!(no_store(&headers), expected, "{value}");
         }
-        assert!(!private_head(&HeaderMap::new()));
+        assert!(!no_store(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn a_no_store_body_is_private_unless_it_is_large() {
+        use PrivateHead::{Always, No, Until};
+        let store = ("cache-control", "no-store");
+        for (lines, declared, expected) in [
+            (&[][..], None, No),
+            (&[], Some(100), No),
+            (&[store], Some(100), Always),
+            (&[store], Some(65_535), Always),
+            (&[store], Some(65_536), No),
+            (&[store], Some(u64::MAX), No),
+            (&[store], None, Until(65_536)),
+            (
+                &[store, ("content-type", "Text/Event-Stream ; charset=utf-8")],
+                None,
+                Always,
+            ),
+            (&[("content-type", "text/event-stream")], None, No),
+            (&[("set-cookie", "a=1")], None, Always),
+            (&[("set-cookie", "a=1")], Some(1 << 30), Always),
+            (&[("set-cookie", "a=1"), store], Some(1 << 30), Always),
+        ] {
+            let found = private_head(&head(lines), declared);
+            assert_eq!(found, expected, "{lines:?} {declared:?}");
+        }
     }
 }

@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T17:32:50+10:00
+Last updated: 2026-12-26T23:37:39+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5306,3 +5306,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T22:12:41+10:00 | T3C-56 | evidence | `accept.mjs limits` replaces the day: 10 of 10 on each path on one Mac, with a build of shorter limits on `80a5318c`. |
 | 2026-12-26T22:12:41+10:00 | T3C-60 | new scope | Decide whether a second without Redis should end every machine's session. |
 | 2026-12-26T22:50:25+10:00 | T3C-56 | re-verification | On top of `4a0c50c4`, as byte streams: `accept.mjs limits` passed 10 of 10, the slowest return took 8.3 s, and 2 of 5 restarts of Redis cut an app off. T3 Code's own host used between 53 and 194 MiB, falling back between two peaks; the relay ended at 41 MiB and the connector at 20. The workspace tests (4,906) ran on `80a5318c`, before the rebase. |
+| 2026-12-26T23:37:39+10:00 | M6-C867 | progress note (row stays open) | An answer that only says `no-store` is compressed from 64 KiB, or after its first 64 KiB if it does not declare a length. Cookies, `no-store` event streams, and sign-in, token and key calls stay plain at any size: `only_large_answers_that_say_no_store_are_compressed` and `a_no_store_body_of_unknown_length_starts_plain`. Real relay and exit programs compressed 100 of 100 such answers of 64 KiB and of 1 MiB. Before the merge with main: 4,951 workspace tests passed, two permission tests failed as root and passed as another user. Measured where compression stops paying, in [compression.md](compression.md#fast-links-and-busy-relays). |

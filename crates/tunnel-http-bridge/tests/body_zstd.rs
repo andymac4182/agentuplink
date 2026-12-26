@@ -246,7 +246,7 @@ async fn images_and_random_data_stay_plain() {
     }
 }
 
-/// Sign-in and token calls, and answers with a cookie or `no-store`, keep
+/// Sign-in and token calls, and short answers with a cookie or `no-store`, keep
 /// their size, in both directions and beside others that are compressed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sign_in_and_token_bodies_stay_plain() {
@@ -298,6 +298,86 @@ async fn sign_in_and_token_bodies_stay_plain() {
             let kinds = log.borrow().record_kinds();
             let compressed = kinds.contains(&RecordKind::BodyZstd);
             assert_eq!(compressed, expected, "{path} {header:?}");
+        }
+    }
+}
+
+/// From 64 KiB an answer that only says `no-store` is compressed. No size
+/// makes a cookie, or T3 Code's or another service's sign-in, token or key
+/// call, large enough, and nothing is compressed for a service that is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_large_answers_that_say_no_store_are_compressed() {
+    const STORE: (&str, &str) = ("cache-control", "no-store");
+    const COOKIE: (&str, &str) = ("set-cookie", "session=1");
+    const EVENTS: (&str, &str) = ("content-type", "text/event-stream");
+    let mut open = tunnel_http_forward::proxy::policies(1 << 20, 1 << 20).unwrap();
+    let options = tunnel_http_forward::proxy::Options {
+        pass_through: true,
+        ..Default::default()
+    };
+    options.widen(&mut open).unwrap();
+    let open = Arc::new(open);
+    for (path, headers, known, large) in [
+        ("/api/orchestration/threads/7f", &[STORE][..], true, true),
+        ("/reports/2026", &[STORE], true, true),
+        ("/reports/2026", &[STORE], false, true),
+        ("/reports/2026", &[STORE, EVENTS], false, false),
+        ("/reports/2026", &[STORE, COOKIE], true, false),
+        ("/reports/2026", &[STORE, COOKIE], false, false),
+        ("/reports/2026", &[COOKIE], true, false),
+        ("/api/auth/session", &[STORE], true, false),
+        ("/api/auth/session", &[STORE], false, false),
+        ("/oauth/token", &[STORE], true, false),
+        ("/oauth/token", &[], true, false),
+        ("/api/voice/cloud/openai/key", &[STORE], false, false),
+        ("/login", &[STORE], true, false),
+        ("/v1/api-keys", &[STORE], false, false),
+    ] {
+        for (size, config) in [
+            (65_535, on()),
+            (65_536, on()),
+            (300_000, on()),
+            (300_000, BridgeConfig::default()),
+        ] {
+            let mut body = json(0, size);
+            body.truncate(size);
+            // A body of unknown length is counted before it is compressed.
+            let expected =
+                config.body_zstd() && large && size >= if known { 65_536 } else { 80_000 };
+            let (link, _, responses) = tapped(STREAM_CREDIT, vec![]);
+            let answer = body.clone();
+            let device = tokio::spawn(serve(
+                open.clone(),
+                config,
+                link.device_rx,
+                link.to_owner,
+                move |request: Request<ChannelBody>| async move {
+                    collect(request.into_body()).await.map_err(|_| TestError)?;
+                    let pieces: Vec<_> = answer.chunks(16_000).map(<[u8]>::to_vec).collect();
+                    let body = if known {
+                        full(&answer)
+                    } else {
+                        frames(&pieces)
+                    };
+                    let mut response = Response::new(body);
+                    for (name, value) in headers {
+                        let value = http::HeaderValue::from_static(value);
+                        response.headers_mut().append(*name, value);
+                    }
+                    Ok::<_, TestError>(response)
+                },
+            ));
+            let call = request("GET", path, &[], empty_body());
+            let call = forward(call, open.clone(), config, link.to_device, link.owner_rx);
+            let (response, _handle) = within(call).await;
+            let case = format!("{path} {headers:?} {known} {size}");
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            let got = within(collect(response.into_body())).await;
+            assert!(got.unwrap() == body, "{case}");
+            within(device).await.unwrap();
+            let kinds = responses.borrow().record_kinds();
+            let compressed = kinds.contains(&RecordKind::BodyZstd);
+            assert_eq!(compressed, expected, "{case}");
         }
     }
 }

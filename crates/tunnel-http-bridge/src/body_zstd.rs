@@ -18,7 +18,7 @@ use zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode;
 use zstd::zstd_safe::{CCtx, CParameter, DCtx, ErrorCode, ResetDirective};
 
 use crate::exchange::Exchange;
-use crate::private::private_head;
+use crate::private::{PrivateHead, private_head};
 use crate::pump::PumpError;
 
 /// Level 1 with a search table of 16 KiB instead of 128. It fits the first
@@ -444,6 +444,8 @@ impl Attempt {
 #[derive(Debug)]
 pub(crate) struct Encoder {
     attempt: Attempt,
+    /// Original bytes still to go out plain before the first try.
+    plain_first: u64,
     small_body: bool,
     /// Original bytes compressed since the last yield.
     since_yield: usize,
@@ -462,7 +464,8 @@ impl Encoder {
         if !enabled || declared == Some(0) {
             return None;
         }
-        let untried = if private || private_head(headers) {
+        let head = private_head(headers, declared);
+        let untried = if private || head == PrivateHead::Always {
             Some(Untried::Private)
         } else if declared.is_some_and(|length| length < MIN_ZSTD_RAW_LEN as u64) {
             Some(Untried::ShortBody)
@@ -477,6 +480,10 @@ impl Encoder {
         }
         Some(Self {
             attempt: Attempt::START,
+            plain_first: match head {
+                PrivateHead::Until(bytes) => bytes,
+                PrivateHead::Always | PrivateHead::No => 0,
+            },
             small_body: declared.is_some_and(|length| length <= SMALL_BODY_BYTES),
             since_yield: 0,
         })
@@ -490,6 +497,10 @@ impl Encoder {
         exchange: &Exchange,
         chunk: &[u8],
     ) -> Result<Option<Bytes>, PumpError> {
+        if self.plain_first > 0 {
+            self.plain_first = self.plain_first.saturating_sub(chunk.len() as u64);
+            return Ok(None);
+        }
         if !matches!(self.attempt, Attempt::Try { .. }) {
             self.attempt = self.attempt.on_event(AttemptEvent::Skipped);
             return Ok(None);

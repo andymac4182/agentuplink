@@ -392,12 +392,35 @@ fn only_some_bodies_are_tried() {
     assert!(tried(header::CONTENT_ENCODING, "Identity"));
     assert!(!tried(header::CONTENT_ENCODING, "gzip"));
     assert!(!tried(header::SET_COOKIE, "a=1"));
-    assert!(!tried(header::CACHE_CONTROL, "private, no-store"));
     let none = HeaderMap::new();
     assert!(Encoder::for_body(false, false, &none, None).is_none());
     assert!(Encoder::for_body(true, false, &none, Some(511)).is_none());
     assert!(Encoder::for_body(true, false, &none, Some(512)).is_some());
     assert!(Encoder::for_body(true, true, &none, None).is_none());
+    assert!(Encoder::for_body(true, true, &none, Some(1 << 30)).is_none());
+}
+
+/// A `no-store` body that does not say its length is counted first, however
+/// it is cut. What was compressed never holds its first 64 KiB.
+#[tokio::test]
+async fn a_no_store_body_of_unknown_length_starts_plain() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    for size in [600, 1000, 4096, 16_384] {
+        for total in [30_000, 65_535, 65_536, 200_000_usize] {
+            let encoder = Encoder::for_body(true, false, &headers, None);
+            let chunks: Vec<_> = (0..total.div_ceil(size))
+                .map(|at| json(at, size.min(total - at * size)))
+                .collect();
+            let mut sent = 0;
+            for (chunk, write) in chunks.iter().zip(writes(&chunks, encoder).await) {
+                let compressed = write[0] == RecordKind::BodyZstd as u8;
+                let expected = sent >= 65_536 && chunk.len() >= MIN_ZSTD_RAW_LEN;
+                assert_eq!(compressed, expected, "{size} of {total} at {sent}");
+                sent += chunk.len();
+            }
+        }
+    }
 }
 
 #[tokio::test]
