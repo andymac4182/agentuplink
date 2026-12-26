@@ -1145,12 +1145,6 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
         result = send_control_direct(&mut control, &hello) => result?,
     }
     let welcome = receive_welcome(&mut control, hello.message_id(), &options.cancellation).await?;
-    if welcome.protocol_major != PROTOCOL_MAJOR {
-        return Err(ClientError::Protocol(format!(
-            "relay selected unsupported protocol major {}",
-            welcome.protocol_major
-        )));
-    }
     let session = SessionInfo {
         session_id: welcome.session_id.clone(),
         epoch: welcome.epoch,
@@ -1648,6 +1642,14 @@ async fn receive_welcome(
                                 "WELCOME reply_to does not match HELLO".to_owned(),
                             ));
                         }
+                        // As final as the close that refuses this client's
+                        // version: the next attempt meets the same relay.
+                        if welcome.protocol_major != PROTOCOL_MAJOR {
+                            return Err(ClientError::ProtocolUnsupported(format!(
+                                "relay selected unsupported protocol major {}",
+                                welcome.protocol_major
+                            )));
+                        }
                         return Ok(welcome);
                     }
                     ControlMessage::Ping(ping) => {
@@ -1719,7 +1721,7 @@ fn classify_initial_control_close(frame: &CloseFrame) -> Option<ClientError> {
     if frame.code == CloseCode::from(CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE)
         && &*frame.reason == CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON
     {
-        return Some(ClientError::Protocol(format!(
+        return Some(ClientError::ProtocolUnsupported(format!(
             "the relay refused this client's protocol major {PROTOCOL_MAJOR} \
              ({CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON}); upgrade tunnel-exit-node or the \
              relay so they share a protocol major; retrying will not help"
@@ -1761,6 +1763,17 @@ async fn receive_data_ready(
                             ping.nonce,
                         ));
                         send_control_direct(socket, &pong).await?;
+                    }
+                    // The relay ends the session it has just admitted: its
+                    // Redis was away for a moment, or another relay took the
+                    // device.  A session that is ready hears of that by its
+                    // socket closing, and joins again; so does this one
+                    // (M6-C895).
+                    ControlMessage::Rejected(_) => {
+                        return Err(ClientError::Transport {
+                            scope: "data attachment",
+                            detail: "relay ended the session before DATA_READY".to_owned(),
+                        });
                     }
                     other => {
                         return Err(ClientError::Protocol(format!(
@@ -3720,7 +3733,11 @@ pub enum ClientError {
     Config(RuntimeConfigError),
     Credential(CredentialError),
     Invalid(&'static str),
+    /// The peer sent what the protocol does not allow.
     Protocol(String),
+    /// The relay stated that it does not speak this client's protocol major.
+    /// `PROTOCOL_ERROR`, terminal: only an upgrade of either side helps.
+    ProtocolUnsupported(String),
     Transport {
         scope: &'static str,
         detail: String,
@@ -3794,7 +3811,7 @@ impl ClientError {
             Self::Config(_) => "INVALID_CONFIG",
             Self::Credential(_) => "CREDENTIAL_ERROR",
             Self::Invalid(_) => "INVALID_INVOCATION",
-            Self::Protocol(_) => "PROTOCOL_ERROR",
+            Self::Protocol(_) | Self::ProtocolUnsupported(_) => "PROTOCOL_ERROR",
             Self::Transport { .. } | Self::ConnectionLimit { .. } | Self::RetryAfter { .. } => {
                 "TRANSPORT_ERROR"
             }
@@ -3847,7 +3864,9 @@ impl ClientError {
             // A decode error's text can quote what the peer sent (serde names
             // an unknown variant or field verbatim), so it is bounded and
             // reduced to printable ASCII before a host sees it.
-            Self::Protocol(message) => bounded_peer_text(message),
+            Self::Protocol(message) | Self::ProtocolUnsupported(message) => {
+                bounded_peer_text(message)
+            }
             Self::Transport { scope, detail }
                 if *scope == "data rotation" || *scope == "retained recovery" =>
             {
@@ -4936,7 +4955,10 @@ mod tests {
             reason: CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON.into(),
         };
         let error = classify_initial_control_close(&refused).expect("classified");
-        assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
+        assert!(
+            matches!(error, ClientError::ProtocolUnsupported(_)),
+            "{error:?}"
+        );
         assert_eq!(error.code(), "PROTOCOL_ERROR");
         assert!(!error.retryable());
         let message = error.to_string();
