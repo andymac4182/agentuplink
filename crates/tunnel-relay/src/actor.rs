@@ -21652,7 +21652,9 @@ impl RelayActor {
             self.pump_maintenance();
             return;
         }
-        let eligible = epoch.len();
+        // Of all sessions: those with a round under way now are due as well
+        // before the fourth round.
+        let eligible = epoch.len().max(self.sessions.len());
         let owner_lease = self.options.owner_lease;
         let backlog_capacity = self.maintenance_backlog_capacity();
         let now = Instant::now();

@@ -701,9 +701,14 @@ async fn a_change_without_a_name_is_read_in_quarters_that_start_with_the_answer(
     }
     actor.tick().await;
     answer(&mut actor).await;
-    // All are settled: a round takes nothing, so the answer does.
+    // All are settled but two, whose turn it is anyway. That round's quarter
+    // is a whole one all the same, or two would be left for a fifth round.
+    for index in [7, 250] {
+        let session = actor.sessions.get_mut(&key(index).scope()).unwrap();
+        session.settled = Default::default();
+    }
     actor.tick().await;
-    assert_eq!(answer(&mut actor).await.len(), 0);
+    assert_eq!(answer(&mut actor).await.len(), 2);
     actor.finish_device_changes(Instant::now(), any(2));
     for round in 0..4 {
         if round > 0 {

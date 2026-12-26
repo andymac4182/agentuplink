@@ -195,8 +195,9 @@ impl RelayActor {
         self.pump_maintenance();
     }
 
-    /// Any device may have changed: this round's quarter starts now and not
-    /// with the next round, less what the round has taken already.
+    /// Any device may have changed: a quarter starts now and not with the next
+    /// round, so that this and three more rounds read all. If the round took a
+    /// whole quarter already, that was asked for after the change, and counts.
     fn recheck_from_now(&mut self) {
         let rechecks: Vec<_> = self
             .sessions
@@ -215,8 +216,9 @@ impl RelayActor {
             })
             .collect();
         let quarter = maintenance_recheck_target(self.sessions.len(), rechecks.len());
-        let target = quarter.saturating_sub(self.device_watch.taken);
-        self.start_rechecks(rechecks, target, true);
+        if self.device_watch.taken < quarter {
+            self.start_rechecks(rechecks, quarter, true);
+        }
         self.pump_maintenance();
     }
 }
