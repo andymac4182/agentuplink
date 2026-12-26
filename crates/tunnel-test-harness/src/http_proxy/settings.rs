@@ -203,7 +203,7 @@ impl Consumer<'_> {
         .await
     }
 
-    /// Open a WebSocket, or return the status and body of the refusal.
+    /// Open a WebSocket, or return the status of the refusal.
     async fn open(
         &self,
         service_id: Uuid,
@@ -211,7 +211,7 @@ impl Consumer<'_> {
     ) -> Result<
         std::result::Result<
             WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
-            (StatusCode, Vec<u8>),
+            StatusCode,
         >,
     > {
         let token = self.token()?;
@@ -249,10 +249,7 @@ impl Consumer<'_> {
                 )?;
                 Ok(Ok(socket))
             }
-            Err(tungstenite::Error::Http(response)) => {
-                let body = response.body().clone().unwrap_or_default();
-                Ok(Err((response.status(), body)))
-            }
+            Err(tungstenite::Error::Http(response)) => Ok(Err(response.status())),
             Err(error) => Err(HarnessError::Http(format!("opening a WebSocket: {error}"))),
         }
     }
@@ -301,16 +298,22 @@ impl Consumer<'_> {
             "the service's own time limit did not end a late answer",
         )?;
 
-        let refused = self.open(service_id, "/refused").await?;
+        // Not with `open`: tungstenite keeps only what came with the head.
+        let upgrade = "connection: upgrade\r\nupgrade: websocket\r\n\
+                       sec-websocket-version: 13\r\n\
+                       sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let refused = self
+            .answer(service_id, "GET /refused", upgrade, REFUSAL)
+            .await?;
         expect(
-            refused.is_err_and(|refusal| refusal == (StatusCode::FORBIDDEN, REFUSAL.to_vec())),
+            refused.starts_with(b"HTTP/1.1 403 "),
             "the origin's refusal of a WebSocket did not reach the consumer",
         )?;
 
         let mut socket = self
             .open(service_id, "/socket")
             .await?
-            .map_err(|(status, _)| HarnessError::Http(format!("WebSocket refused: {status}")))?;
+            .map_err(|status| HarnessError::Http(format!("WebSocket refused: {status}")))?;
         let exchange = async {
             for message in [
                 Message::text("first"),
@@ -338,27 +341,44 @@ impl Consumer<'_> {
     /// once ended the device's session a few seconds later, which the checks
     /// that follow would notice.
     async fn leaves_an_upload_unfinished(&self, service_id: Uuid) -> Result<()> {
+        self.answer(
+            service_id,
+            "POST /seen",
+            "transfer-encoding: chunked\r\n\r\n5\r\nfirst\r\n",
+            b"credentials=false",
+        )
+        .await
+        .map(drop)
+    }
+
+    /// What comes back on a connection up to `end`, which has to arrive.
+    async fn answer(
+        &self,
+        service_id: Uuid,
+        request: &str,
+        rest: &str,
+        end: &[u8],
+    ) -> Result<Vec<u8>> {
         let token = self.token()?;
         let ca = &self.harness.pki.server_ca.certificate_der;
         let mut tls = connect_consumer_tls(self.address, ca).await?;
         let head = format!(
-            "POST /seen HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
-             {EXIT_NODE_ID}: {}\r\n{SERVICE_ID}: {service_id}\r\n\
-             transfer-encoding: chunked\r\n\r\n5\r\nfirst\r\n",
+            "{request} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\
+             {EXIT_NODE_ID}: {}\r\n{SERVICE_ID}: {service_id}\r\n{rest}",
             self.device_id
         );
         tls.write_all(head.as_bytes())
             .await
             .map_err(HarnessError::Io)?;
         let mut answer = Vec::new();
-        while !answer.ends_with(b"credentials=false") {
+        while !answer.ends_with(end) {
             let read = timeout(IO_TIMEOUT, tls.read_buf(&mut answer))
                 .await
-                .map_err(|_| HarnessError::Timeout("an answer before the upload ends".into()))?
+                .map_err(|_| HarnessError::Timeout(format!("the answer to {request}")))?
                 .map_err(HarnessError::Io)?;
-            expect(read > 0, "an early answer was cut short")?;
+            expect(read > 0, "an answer was cut short")?;
         }
-        Ok(())
+        Ok(answer)
     }
 
     fn token(&self) -> Result<String> {
@@ -398,7 +418,7 @@ impl Consumer<'_> {
         expect_status(large.status, StatusCode::PAYLOAD_TOO_LARGE, "a larger body")?;
         let opened = self.open(service_id, "/socket").await?;
         expect(
-            opened.is_err_and(|(status, _)| status == StatusCode::BAD_REQUEST),
+            opened.is_err_and(|status| status == StatusCode::BAD_REQUEST),
             "a service without settings did not refuse a WebSocket",
         )
     }
