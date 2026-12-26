@@ -611,6 +611,22 @@ where
             .current_owner(scope.tenant_id, scope.device_id, now)
             .await?;
         let lookup_now = wall_after(now, lookup_started.elapsed());
+        let route = self
+            .route_read(scope, owner, lookup_now, destination)
+            .await?;
+        Ok((route, lookup_now))
+    }
+
+    /// Route to the owner a directory read returned, and cache it through the
+    /// same epoch fence whichever read it was.  `lookup_now` is the caller's
+    /// wall time before the read plus the monotonic time since.
+    pub(crate) async fn route_read(
+        &self,
+        scope: OwnerScope,
+        owner: Option<OwnerClaim>,
+        lookup_now: DateTime<Utc>,
+        destination: Option<&VerifiedPeerBinding>,
+    ) -> Result<OwnerRoute, OwnerRoutingError> {
         let owner = owner.ok_or(OwnerRoutingError::NoLiveOwner(scope))?;
         let route = self.classify(scope, owner, lookup_now, destination)?;
 
@@ -633,7 +649,7 @@ where
             self.cache_owner(scope, route.owner().clone(), lookup_now, None)
                 .await;
         }
-        Ok((route, lookup_now))
+        Ok(route)
     }
 
     /// Attach a verified peer binding to a remote owner the caller has just
@@ -836,6 +852,29 @@ fn validate_owner(
 
 fn binding_matches(owner: &OwnerToken, binding: &VerifiedPeerBinding) -> bool {
     owner.node_id == binding.node_id() && owner.boot_id == binding.boot_id()
+}
+
+/// When an authority read was started, by the wall clock and by one that
+/// never steps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AuthorityReadStart {
+    wall: DateTime<Utc>,
+    monotonic: Instant,
+}
+
+impl AuthorityReadStart {
+    pub(crate) fn here() -> Self {
+        Self {
+            wall: Utc::now(),
+            monotonic: Instant::now(),
+        }
+    }
+
+    /// The start plus the time since, so a read that waited is judged as old
+    /// as it is.
+    pub(crate) fn now(self) -> DateTime<Utc> {
+        wall_after(self.wall, self.monotonic.elapsed())
+    }
 }
 
 fn wall_after(now: DateTime<Utc>, elapsed: Duration) -> DateTime<Utc> {

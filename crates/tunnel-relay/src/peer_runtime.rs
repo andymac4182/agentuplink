@@ -1847,6 +1847,23 @@ impl PeerRuntime {
         self.bind_observed_route(scope, route, observed_at).await
     }
 
+    /// Route to the owner that the caller's own authority read returned,
+    /// `since` the wall time it was started at.  The same checks and epoch
+    /// fence apply as to a read made here.
+    pub(crate) async fn resolve_read(
+        &self,
+        scope: OwnerScope,
+        owner: tunnel_catalog::OwnerRead,
+        since: crate::routing::AuthorityReadStart,
+    ) -> Result<OwnerRoute, PeerRuntimeError> {
+        let observed_at = since.now();
+        let route = self
+            .router
+            .route_read(scope, owner.0, observed_at, None)
+            .await?;
+        self.bind_observed_route(scope, route, observed_at).await
+    }
+
     /// Recheck the directory before a device attachment or a new filesystem
     /// session. A handover can supersede the ingress's cached local or remote
     /// epoch even if the cached claim has time left.

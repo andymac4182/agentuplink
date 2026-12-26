@@ -2844,11 +2844,26 @@ fn prepare_forward(
 /// Which relay owns the exit. `None` on a relay without peers.
 type ForwardRoute = Option<(Arc<PeerRuntime>, OwnerRoute)>;
 
-async fn owner_route(state: &HttpState, scope: OwnerScope) -> Result<ForwardRoute, Response> {
+/// An owner read by the caller, and when that read was started.
+type OwnerReadAt = (
+    tunnel_catalog::OwnerRead,
+    crate::routing::AuthorityReadStart,
+);
+
+/// `read` is the owner that came with the caller's grant, where it did.
+async fn owner_route(
+    state: &HttpState,
+    scope: OwnerScope,
+    read: Option<OwnerReadAt>,
+) -> Result<ForwardRoute, Response> {
     let Some(peer) = state.peer.clone() else {
         return Ok(None);
     };
-    match peer.resolve(scope, Utc::now()).await {
+    let resolved = match read {
+        Some((owner, since)) => peer.resolve_read(scope, owner, since).await,
+        None => peer.resolve(scope, Utc::now()).await,
+    };
+    match resolved {
         Ok(route) => Ok(Some((peer, route))),
         Err(error) => Err(peer_failure_response(error)),
     }
@@ -2892,8 +2907,8 @@ async fn http_forward_route_inner(
     };
     let headers = request.headers();
     // Parse the selector once. Keep malformed-target errors behind the
-    // bearer challenge. Only a scoped and verified proxy request on a
-    // local-only relay can combine the identity and selection reads.
+    // bearer challenge. Only a scoped and verified request can combine the
+    // identity and selection reads, and a group's only on a local-only relay.
     let proxy = if proxy_only {
         validate_proxy_credentials(headers)
             .ok()
@@ -2905,49 +2920,71 @@ async fn http_forward_route_inner(
     } else {
         None
     };
+    // A request that names one device and one service by identifier reads both
+    // with the consumer's identity.  That read says nothing about the owner,
+    // so it is the same read on a relay with peers.
+    let pinned_target = match (&proxy, &target) {
+        (Some((target, _)), _) => match target.selector {
+            HttpProxySelector::ExitNode(device_id) => Some((device_id, target.service_id)),
+            HttpProxySelector::Group(_) => None,
+        },
+        (None, PublicForwardTarget::ServicePath { device, service }) => {
+            match (parse_uuid(device), ServiceTarget::parse(service)) {
+                (Ok(device_id), ServiceTarget::Id(service_id)) => Some((device_id, service_id)),
+                _ => None,
+            }
+        }
+        (None, PublicForwardTarget::HttpProxy) => None,
+    };
     let mut group_budget = None;
-    let authentication = match &proxy {
-        Some((target, workload)) if state.peer.is_none() => {
-            let caps;
-            let query = match target.selector {
-                HttpProxySelector::ExitNode(device_id) => tunnel_catalog::ServiceQuery::Device {
+    let read_start = crate::routing::AuthorityReadStart::here();
+    let authentication =
+        match (&proxy, pinned_target) {
+            (_, Some((device_id, service_id))) => {
+                let query = tunnel_catalog::ServiceQuery::Device {
                     device_id,
-                    service_id: target.service_id,
+                    service_id,
                     operation: crate::HTTP_FORWARD_OPERATION,
-                },
-                HttpProxySelector::Group(group) => {
-                    group_budget = Some(super::exit_node_group::SelectionBudget::new(
-                        state.limits.operation_timeout,
-                    ));
-                    caps = super::exit_node_group::group_capabilities(group);
-                    tunnel_catalog::ServiceQuery::Group(super::exit_node_group::group_query(
-                        target.service_id,
-                        group,
-                        *workload,
-                        &caps,
-                    ))
-                }
-            };
-            let verify = oidc.authenticate_for_service(&**catalog, bearer(headers), None, query);
-            if let Some(budget) = group_budget {
+                    owner: state.peer.is_some(),
+                };
+                oidc.authenticate_for_service(&**catalog, bearer(headers), None, query)
+                    .await
+            }
+            (
+                Some((
+                    HttpProxyTarget {
+                        selector: HttpProxySelector::Group(group),
+                        service_id,
+                        ..
+                    },
+                    workload,
+                )),
+                None,
+            ) if state.peer.is_none() => {
+                let budget =
+                    super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
+                group_budget = Some(budget);
+                let caps = super::exit_node_group::group_capabilities(*group);
+                let query = tunnel_catalog::ServiceQuery::Group(
+                    super::exit_node_group::group_query(*service_id, *group, *workload, &caps),
+                );
+                let verify =
+                    oidc.authenticate_for_service(&**catalog, bearer(headers), None, query);
                 match budget.run(verify).await {
                     Ok(auth) => auth,
                     Err(response) => return response,
                 }
-            } else {
-                verify.await
             }
-        }
-        _ => oidc
-            .authenticate_for_scope(
-                &**catalog,
-                bearer(headers),
-                None,
-                crate::HTTP_FORWARD_OPERATION,
-            )
-            .await
-            .map(|v| (v, None)),
-    };
+            _ => oidc
+                .authenticate_for_scope(
+                    &**catalog,
+                    bearer(headers),
+                    None,
+                    crate::HTTP_FORWARD_OPERATION,
+                )
+                .await
+                .map(|v| (v, None)),
+        };
     let (validated, read) = match authentication {
         Ok(value) => value,
         Err(error) => {
@@ -2976,13 +3013,18 @@ async fn http_forward_route_inner(
             Some(budget),
             Some(tunnel_catalog::ServiceRead::Group(snapshot)),
         ) => (None, Some((budget, snapshot))),
-        (
-            Some(HttpProxySelector::ExitNode(_)),
-            None,
-            Some(tunnel_catalog::ServiceRead::Device(snapshot)),
-        ) => (Some(snapshot), None),
+        (_, None, Some(tunnel_catalog::ServiceRead::Device(snapshot)))
+            if pinned_target.is_some() =>
+        {
+            (Some(snapshot), None)
+        }
         _ => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
     };
+    // Read with the grant and used only once that grant is judged below.
+    let mut owner_read = pinned
+        .as_ref()
+        .and_then(|read| read.owner.clone())
+        .map(|owner| (owner, read_start));
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = forwarded_bearer_token(headers).to_owned();
     // Set for a call that waited. It ends once the owner answers the OPEN.
@@ -3104,6 +3146,8 @@ async fn http_forward_route_inner(
                         }
                     };
                     wait = Some(waited);
+                    // The owner above is as old as the wait, too.
+                    owner_read = None;
                     selection.permit
                 }
                 None => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
@@ -3131,7 +3175,7 @@ async fn http_forward_route_inner(
             };
         let route = match known_route.take() {
             Some(route) => route,
-            None => match owner_route(&state, prepared.scope).await {
+            None => match owner_route(&state, prepared.scope, owner_read.take()).await {
                 Ok(route) => route,
                 Err(response) => {
                     if let Some(wait) = &mut wait {

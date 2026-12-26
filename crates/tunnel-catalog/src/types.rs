@@ -278,6 +278,8 @@ pub enum ServiceQuery<'a> {
         device_id: DeviceId,
         service_id: ServiceId,
         operation: &'a str,
+        /// Also read which relay owns the device, for a permitted request.
+        owner: bool,
     },
     Group(ServiceOwnerQuery<'a>),
 }
@@ -305,7 +307,15 @@ pub struct DeviceService {
     pub service_id: ServiceId,
     pub device: Option<DeviceSummary>,
     pub grant: Option<GrantSnapshot>,
+    /// The device's live owner, read in the same operation when the query
+    /// asked for it.  `None` without that request and without a live grant:
+    /// a caller that is not permitted learns nothing about presence.
+    pub owner: Option<OwnerRead>,
 }
+
+/// The answer to a read of a device's owner: its live claim, or none.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnerRead(pub Option<crate::OwnerClaim>);
 
 /// A hint for combining a service listing with checks on a small group.
 /// The registered capabilities must match an entire entry. A different

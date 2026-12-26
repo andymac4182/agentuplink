@@ -4,7 +4,7 @@
 use super::{
     AUTHORIZED_OWNER_SOURCE, AuthenticatedConsumer, CachedReadOnlyScript, CatalogError, DateTime,
     DeviceListFilter, LazyLock, RedisCatalog, SCRIPT_LIST_DEVICES, Utc, bound_run_id,
-    key_component, parse_authorized_owner, parse_visibility_reply,
+    parse_authorized_owner, parse_visibility_reply,
 };
 use crate::{Catalog, ServiceCandidates, ServiceOwnerQuery};
 use std::collections::BTreeMap;
@@ -106,9 +106,16 @@ pub(super) static GROUP_SCRIPT: LazyLock<CachedReadOnlyScript> =
 
 // Preserve the full indexed device read used by visible_device_and_grant.
 // Keep its reply intact so both paths share the same Rust decoder.
+// With KEYS[2..3] (active incarnation, run binding) and ARGV[18..20] (owner
+// key prefix, incarnation, run) a granted request also reads the owner.
 pub(super) static DEVICE_SOURCE: LazyLock<String> = LazyLock::new(|| {
     with_identity(
-        &super::VISIBLE_GRANT_SOURCE,
+        &[
+            super::VISIBLE_GRANT_SOURCE.as_str(),
+            "end\nlocal function owner(KEYS, ARGV)\n",
+            super::SCRIPT_CURRENT_OWNER,
+        ]
+        .concat(),
         r#"
 local device, service = args[12], args[17]
 local route = tenant .. ':' .. device
@@ -117,7 +124,11 @@ local keys = {
   member, tenant_key, base .. 'device:' .. route,
   base .. 'service:' .. route .. ':' .. service, base .. 'idx:services:' .. route,
 }
-return {{identity}, lookup(keys, args)}
+local found = lookup(keys, args)
+if KEYS[3] and found[2][1] == 'ok' then
+  found[3] = owner({args[18] .. route, base .. 'device:' .. route, KEYS[2], KEYS[3]}, {args[19], args[20]})
+end
+return {{identity}, found}
 "#,
     )
 });
@@ -125,6 +136,7 @@ pub(super) static DEVICE_SCRIPT: LazyLock<CachedReadOnlyScript> =
     LazyLock::new(|| CachedReadOnlyScript::new(&DEVICE_SOURCE));
 
 impl RedisCatalog {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn read_consumer_device(
         &self,
         issuer: &str,
@@ -132,10 +144,11 @@ impl RedisCatalog {
         tenant_id: Option<Uuid>,
         device_id: Uuid,
         service_id: Uuid,
+        with_owner: bool,
         read_started_at: DateTime<Utc>,
     ) -> Result<Option<(AuthenticatedConsumer, Option<crate::ServiceRead>)>, CatalogError> {
         let at = Utc::now();
-        let mut args = Vec::with_capacity(17);
+        let mut args = Vec::with_capacity(20);
         args.extend(self.visibility_filter_args(
             &DeviceListFilter::default(),
             at,
@@ -144,9 +157,22 @@ impl RedisCatalog {
         args[1] = tenant_id.map_or_else(String::new, |id| id.to_string());
         args.extend(super::grant_args(read_started_at, at)?);
         args.push(service_id.to_string());
+        let mut keys = vec![self.identity_key(issuer, subject)];
+        let incarnation = if with_owner {
+            let incarnation = self.configured_incarnation()?;
+            keys.extend([self.active_incarnation_key(), self.redis_run_id_key()]);
+            args.extend([
+                self.owner_key_prefix(incarnation),
+                incarnation.to_owned(),
+                bound_run_id().to_owned(),
+            ]);
+            Some(incarnation)
+        } else {
+            None
+        };
         let reply: Vec<Vec<Vec<String>>> = self
             .authorization_lane()
-            .query_evalsha(&DEVICE_SCRIPT, &[self.identity_key(issuer, subject)], &args)
+            .query_evalsha(&DEVICE_SCRIPT, &keys, &args)
             .await?;
         let Some((consumer, rows)) = split_identity(&reply, tenant_id)? else {
             return Ok(None);
@@ -156,13 +182,26 @@ impl RedisCatalog {
                 "invalid Redis consumer service reply".into(),
             ));
         };
+        let (fields, owner) = fields.split_at(fields.len().min(2));
         let (device, grant) =
             super::parse_visible_grant(fields, &consumer, device_id, service_id, read_started_at)?;
+        let owner = match (incarnation, owner) {
+            (Some(incarnation), [owner]) if grant.is_some() => Some(crate::OwnerRead(
+                super::parse_owner_reply(owner, incarnation, consumer.tenant_id, device_id)?,
+            )),
+            (Some(_), [_]) | (_, []) if grant.is_none() || incarnation.is_none() => None,
+            _ => {
+                return Err(CatalogError::Serialization(
+                    "invalid Redis consumer service reply".into(),
+                ));
+            }
+        };
         let result = crate::DeviceService {
             device_id,
             service_id,
             device,
             grant,
+            owner,
         };
         Ok(Some((
             consumer,
@@ -210,7 +249,7 @@ impl RedisCatalog {
             super::datetime_micros(read_started_at)?.to_string(),
             incarnation.to_owned(),
             bound_run_id().to_owned(),
-            format!("{}coord:owner:{}:", self.prefix, key_component(incarnation)),
+            self.owner_key_prefix(incarnation),
             query.operation.to_owned(),
             query.service_type.to_owned(),
         ]);

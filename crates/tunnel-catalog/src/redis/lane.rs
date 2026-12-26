@@ -1909,6 +1909,7 @@ mod tests {
             device_id: Uuid::from_u128(3),
             service_id,
             operation,
+            owner: false,
         };
         let read = async |authorization: &str, query| {
             oidc.authenticate_for_service(&catalog, authorization, None, query)
@@ -1981,6 +1982,7 @@ mod tests {
             device_id,
             service_id,
             operation,
+            owner: false,
         };
         let started = chrono::Utc::now();
         let read = |tenant, query| {

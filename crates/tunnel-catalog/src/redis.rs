@@ -2251,13 +2251,11 @@ impl RedisCatalog {
     /// Ephemeral owner leases are incarnation-scoped and carry a Redis TTL.
     /// The key is deliberately separate from the durable device hash.
     fn owner_key(&self, incarnation: &str, tenant: Uuid, device: Uuid) -> String {
-        format!(
-            "{}coord:owner:{}:{}:{}",
-            self.prefix,
-            key_component(incarnation),
-            tenant,
-            device
-        )
+        format!("{}{tenant}:{device}", self.owner_key_prefix(incarnation))
+    }
+
+    fn owner_key_prefix(&self, incarnation: &str) -> String {
+        format!("{}coord:owner:{}:", self.prefix, key_component(incarnation))
     }
 
     /// A relay process's liveness beacon (task row E1-14): ephemeral,
@@ -2907,6 +2905,7 @@ impl Catalog for RedisCatalog {
             crate::ServiceQuery::Device {
                 device_id,
                 service_id,
+                owner,
                 ..
             } => {
                 self.read_consumer_device(
@@ -2915,6 +2914,7 @@ impl Catalog for RedisCatalog {
                     tenant_id,
                     device_id,
                     service_id,
+                    owner,
                     read_started_at,
                 )
                 .await
