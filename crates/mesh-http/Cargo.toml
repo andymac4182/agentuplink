@@ -1,0 +1,15 @@
+[package]
+name = "mesh-http"
+description = "Bounded body buffers shared by the Agent Uplink and mount-rs peer transports"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[dependencies]
+http = "1"
+bytes = "1.10.1"
+
+[lints.rust]
+unsafe_code = "forbid"

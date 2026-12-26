@@ -94,7 +94,7 @@ impl Tenant<'_> {
         self.deployment.send(&host_of(name), request, "").await
     }
 
-    fn own_origin(&self, name: &str) -> String {
+    pub fn own_origin(&self, name: &str) -> String {
         let port = self.deployment.address.port();
         format!("https://{}:{port}", host_of(name))
     }
@@ -116,6 +116,13 @@ impl Tenant<'_> {
             .strip_prefix(&self.own_origin(name))
             .expect("the address again");
         (cookie_of(&sent), callback.to_owned())
+    }
+
+    /// The cookie of a browser that is signed in at an address.
+    pub async fn cookie(&self, name: &str, person: &str) -> String {
+        let (cookie, callback) = self.signed_in(name, "/seen", person).await;
+        let request = Request::get(callback).header(header::COOKIE, cookie);
+        cookie_of(&self.at(name, request).await)
     }
 
     /// Open an address, sign in, and come back to it.

@@ -49,6 +49,8 @@ pub struct ServiceConfig {
     /// How requests reach the services behind public addresses.
     #[serde(default)]
     pub http_forward: HttpForward,
+    /// Lets owners connect through their devices.  Off without the table.
+    pub connect: Option<Connect>,
     /// Holds the root secret and the device authority.
     pub state_dir: PathBuf,
     /// Holds the files that tenants name.  Defaults to `secrets` in
@@ -152,6 +154,18 @@ impl HttpForward {
     }
 }
 
+/// `[public.connect]`: HTTP CONNECT to a device (docs/connect.md).  With the
+/// table, a WebSocket and an upgrade at a device's own address can carry a
+/// connection, and the listener takes CONNECT if it ends TLS itself.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Connect {
+    /// A listener for CONNECT alone, over HTTP/1.1 and HTTP/2, with the
+    /// certificate of the public one.  For a relay behind something that does
+    /// not pass CONNECT on, such as CloudFront.
+    pub bind: Option<SocketAddr>,
+}
+
 fn default_bind() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], HTTPS))
 }
@@ -218,6 +232,11 @@ impl ServiceConfig {
             cloudfront.validate()?;
         }
         self.http_forward.validate()?;
+        if self.connect.is_some_and(|it| it.bind.is_some()) && self.tls_cert_chain.is_none() {
+            return Err(ConfigError(
+                "public.connect.bind needs public.tls_cert_chain: the device is named in TLS",
+            ));
+        }
         if let Some(header) = &self.client_ip_header {
             if self.tls_cert_chain.is_some() {
                 return Err(ConfigError(
@@ -365,7 +384,9 @@ mod tests {
 
     #[test]
     fn half_a_setting_is_refused() {
+        assert!(config("[connect]").validate().is_ok());
         for extra in [
+            "[connect]\nbind = \"0.0.0.0:8445\"",
             "tls_cert_chain = \"/c\"",
             "tls_cert_chain = \"/c\"\ntls_private_key = \"/k\"\nclient_ip_header = \"x-ip\"",
             "client_ip_header = \"X-Ip\"",

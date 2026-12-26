@@ -161,6 +161,17 @@ impl Deployment {
         Self::build("", &table, false).await
     }
 
+    /// Where people may connect through their devices, and no tenant yet.
+    pub async fn connecting(table: &str) -> Self {
+        let edge = std::env::var_os("T3_CONNECT_TEST_CLOUDFRONT").is_some();
+        Self::build("", table, edge).await
+    }
+
+    /// The same, for a cluster.
+    pub async fn connecting_directly(settings: &str) -> Self {
+        Self::build(settings, "[public.connect]\n", false).await
+    }
+
     async fn build(settings: &str, tables: &str, edge: bool) -> Self {
         let _ = tunnel_identity::install_process_crypto_provider();
         let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL")
@@ -395,6 +406,13 @@ web_origins = ["https://app.example.test"]
         }
     }
 
+    /// A client that trusts the server and speaks these protocols.
+    pub fn client_tls(&self, protocols: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+        let ca = std::fs::read(self.directory.join("ca.pem")).expect("CA");
+        tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&ca, protocols)
+            .expect("client TLS")
+    }
+
     /// TLS to the server under any of its names.
     pub async fn dial(&self, name: &str) -> tokio_rustls::client::TlsStream<TcpStream> {
         self.dial_at(self.address, name).await
@@ -463,6 +481,7 @@ web_origins = ["https://app.example.test"]
             state_dir: self.directory.join(machine),
             extra_ca_file: Some(self.directory.join("ca.pem")),
             proxy: Some(self.proxy.clone()),
+            allow_file: Some(self.directory.join(format!("{machine}.toml"))),
         };
         let observer = Arc::new(Events {
             sender,

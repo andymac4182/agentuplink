@@ -3,6 +3,7 @@
 use std::{net::IpAddr, sync::Arc};
 
 use http::HeaderMap;
+use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{AddressAccess, AddressAddition, PublicAddress};
 use tunnel_connector::{ConnectorToken, LoopbackOrigin};
 use uuid::Uuid;
@@ -44,6 +45,8 @@ pub struct Tenant {
     pub tunnels: Arc<Tunnels>,
     pub edge: Edge,
     pub adapter: Option<Arc<dyn Opened>>,
+    /// Cancelled when open connections must not go on.
+    pub(crate) streams: CancellationToken,
 }
 
 /// An address someone wants.

@@ -128,7 +128,9 @@ Every logical stream has its own ordered sequence space per direction; identity 
 
 A relay whose configuration has a `[public]` table also serves names below one
 wildcard domain. This is apart from the consumer API above: other host names,
-other credentials, and off by default.
+other credentials, and off by default. With `[public.connect]` their owners can also
+[connect to other services](connect.md) through a device, as far as its own rules
+allow.
 
 ```text
 app or browser ── https://<tenant>.<domain> ────────> tunnel-public: sign-in, joining

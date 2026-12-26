@@ -1,0 +1,337 @@
+//! HTTP forwarding headers, bounded body collection and peer byte accounting.
+//!
+//! A transport chooses the limits, owns the connection counter and sets one
+//! deadline for the whole send. This crate has no socket or routing policy.
+
+mod collector;
+mod headers;
+pub use collector::BoundedBody;
+pub use headers::strip_connection_headers;
+
+use bytes::{Buf, Bytes};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// A logical body. Owned buffers may carry a reservation via `Bytes::from_owner`.
+pub enum Body<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Bytes),
+}
+
+impl Body<'_> {
+    /// Yield one bounded frame at a time. An owned frame shares its backing
+    /// allocation, so send it before advancing and do not queue slices of it.
+    /// Borrowed input is copied one frame at a time, never all at once.
+    ///
+    /// # Panics
+    /// Panics if the configured maximum is zero.
+    pub fn chunks(mut self, maximum: usize) -> impl Iterator<Item = Bytes> {
+        assert!(maximum != 0);
+        std::iter::from_fn(move || match &mut self {
+            Self::Owned(bytes) if !bytes.is_empty() => {
+                Some(bytes.split_to(maximum.min(bytes.len())))
+            }
+            Self::Borrowed(bytes) if !bytes.is_empty() => {
+                let (chunk, rest) = bytes.split_at(maximum.min(bytes.len()));
+                *bytes = rest;
+                Some(Bytes::copy_from_slice(chunk))
+            }
+            _ => None,
+        })
+    }
+}
+
+/// An attempted reservation exceeded one of the configured byte limits.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LimitExceeded {
+    Chunk { observed: usize, maximum: usize },
+    Body { observed: usize, maximum: usize },
+}
+
+/// In-flight bytes on one stream and its shared connection.
+#[derive(Debug)]
+pub struct BodyBudget {
+    stream: AtomicUsize,
+    connection: Arc<AtomicUsize>,
+    max_stream: usize,
+    max_connection: usize,
+    max_chunk: usize,
+}
+
+impl BodyBudget {
+    /// Use the same counter for every stream on a connection.
+    pub fn new(
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stream: AtomicUsize::new(0),
+            connection,
+            max_stream,
+            max_connection,
+            max_chunk,
+        })
+    }
+
+    pub fn max_chunk_bytes(&self) -> usize {
+        self.max_chunk
+    }
+
+    pub fn stream_bytes(&self) -> usize {
+        self.stream.load(Ordering::Acquire)
+    }
+
+    pub fn connection_bytes(&self) -> usize {
+        self.connection.load(Ordering::Acquire)
+    }
+
+    /// Reserve the full input before copying any segmented data. Clones
+    /// share one reservation. Empty frames need no accounting metadata.
+    pub fn receive(self: &Arc<Self>, mut input: impl Buf) -> Result<Chunk, LimitExceeded> {
+        let length = input.remaining();
+        let charge = self.reserve(length)?;
+        Ok(Chunk {
+            bytes: input.copy_to_bytes(length),
+            _charge: (length != 0).then(|| Arc::new(charge)),
+        })
+    }
+
+    /// Reserve before handing a frame to the transport. If connection
+    /// capacity runs out, release the stream reservation before returning.
+    pub fn reserve(self: &Arc<Self>, length: usize) -> Result<BodyCharge, LimitExceeded> {
+        if length > self.max_chunk {
+            return Err(LimitExceeded::Chunk {
+                observed: length,
+                maximum: self.max_chunk,
+            });
+        }
+        reserve_counter(&self.stream, length, self.max_stream)?;
+        if let Err(error) = reserve_counter(&self.connection, length, self.max_connection) {
+            self.stream.fetch_sub(length, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(BodyCharge {
+            budget: self.clone(),
+            length,
+        })
+    }
+}
+
+/// A bounded frame, with a shared reservation when received from a peer.
+/// Debug output intentionally excludes the payload.
+#[derive(Clone)]
+pub struct Chunk {
+    bytes: Bytes,
+    _charge: Option<Arc<BodyCharge>>,
+}
+
+impl Chunk {
+    /// Wrap application output. A send reserves it against the actual stream.
+    pub fn outbound(bytes: Bytes, maximum: usize) -> Result<Self, LimitExceeded> {
+        if bytes.len() > maximum {
+            return Err(LimitExceeded::Chunk {
+                observed: bytes.len(),
+                maximum,
+            });
+        }
+        Ok(Self {
+            bytes,
+            _charge: None,
+        })
+    }
+
+    /// The caller assumes accounting responsibility for the returned bytes.
+    pub fn into_bytes(self) -> Bytes {
+        self.bytes
+    }
+}
+
+impl AsRef<[u8]> for Chunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::fmt::Debug for Chunk {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PeerBodyChunk")
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl PartialEq for Chunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for Chunk {}
+
+/// Releases both byte counters when a write ends or its last received
+/// chunk is dropped. Retaining one budget keeps both counters alive.
+#[must_use]
+#[derive(Debug)]
+pub struct BodyCharge {
+    budget: Arc<BodyBudget>,
+    length: usize,
+}
+
+impl Drop for BodyCharge {
+    fn drop(&mut self) {
+        self.budget.stream.fetch_sub(self.length, Ordering::AcqRel);
+        self.budget
+            .connection
+            .fetch_sub(self.length, Ordering::AcqRel);
+    }
+}
+
+fn reserve_counter(
+    counter: &AtomicUsize,
+    length: usize,
+    maximum: usize,
+) -> Result<(), LimitExceeded> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            used.checked_add(length).filter(|&next| next <= maximum)
+        })
+        .map(|_| ())
+        .map_err(|used| LimitExceeded::Body {
+            observed: used.saturating_add(length),
+            maximum,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_length_receive_chunks_do_not_retain_budget_metadata() {
+        let budget = BodyBudget::new(Arc::default(), 4, 4, 4);
+        let zero = budget.receive(Bytes::new()).unwrap();
+        assert!(zero._charge.is_none());
+        assert_eq!(budget.stream_bytes(), 0);
+        assert_eq!(budget.connection_bytes(), 0);
+    }
+
+    #[test]
+    fn segmented_input_reserves_before_copying_and_shares_the_charge() {
+        let budget = BodyBudget::new(Arc::default(), 4, 4, 4);
+        let mut input = Bytes::from_static(b"ab").chain(Bytes::from_static(b"cd"));
+        let held = budget.reserve(1).unwrap();
+        assert!(budget.receive(&mut input).is_err());
+        assert_eq!(input.remaining(), 4);
+        drop(held);
+        let frame = budget.receive(input).unwrap();
+        assert_eq!(frame.as_ref(), b"abcd");
+        let other = frame.clone();
+        assert_eq!(frame.into_bytes(), &b"abcd"[..]);
+        assert_eq!(budget.connection_bytes(), 4);
+        drop(other);
+        assert_eq!(budget.connection_bytes(), 0);
+    }
+
+    #[test]
+    fn owned_and_borrowed_frames_agree_and_slices_keep_the_original_allocation() {
+        let bytes = Bytes::from((0..=255).cycle().take(65536 + 72).collect::<Vec<_>>());
+        for (length, maximum) in [(0, 7), (23, 7), (65536, 65536), (bytes.len(), 65536)] {
+            let input = bytes.slice(..length);
+            let expected: Vec<_> = input.chunks(maximum).collect();
+            let borrowed: Vec<_> = Body::Borrowed(&input).chunks(maximum).collect();
+            let owned: Vec<_> = Body::Owned(input.clone()).chunks(maximum).collect();
+            assert_eq!(borrowed, expected);
+            assert_eq!(owned, expected);
+            for (chunk, source) in owned.iter().zip(expected) {
+                assert_eq!(chunk.as_ptr(), source.as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn abandoning_a_partially_sent_body_retains_the_owner_until_the_last_slice() {
+        struct Owner {
+            bytes: Bytes,
+            _charge: BodyCharge,
+        }
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        let budget = BodyBudget::new(Arc::default(), 8, 8, 8);
+        let owner = Owner {
+            bytes: Bytes::from_static(b"12345678"),
+            _charge: budget.reserve(8).unwrap(),
+        };
+        let mut chunks = Body::Owned(Bytes::from_owner(owner)).chunks(3);
+        let first = chunks.next().unwrap();
+        drop(chunks);
+        assert_eq!(budget.stream_bytes(), 8);
+        assert_eq!(budget.connection_bytes(), 8);
+        drop(first);
+        assert_eq!(budget.stream_bytes(), 0);
+        assert_eq!(budget.connection_bytes(), 0);
+    }
+
+    #[test]
+    fn one_blocked_stream_does_not_consume_another_streams_budget_on_refusal() {
+        let connection = Arc::default();
+        let a = BodyBudget::new(Arc::clone(&connection), 8, 10, 8);
+        let b = BodyBudget::new(connection, 8, 10, 8);
+        let held = a.reserve(8).unwrap();
+        assert_eq!(
+            b.reserve(3).unwrap_err(),
+            LimitExceeded::Body {
+                observed: 11,
+                maximum: 10
+            }
+        );
+        assert_eq!(b.stream_bytes(), 0);
+        let smaller = b.reserve(2).unwrap();
+        assert_eq!(a.connection_bytes(), 10);
+        drop(held);
+        assert_eq!(b.connection_bytes(), 2);
+        drop(smaller);
+        assert_eq!(a.connection_bytes(), 0);
+    }
+
+    #[test]
+    fn chunk_and_stream_failures_leave_the_existing_charge_intact() {
+        let budget = BodyBudget::new(Arc::default(), 7, 16, 4);
+        let held = budget.reserve(4).unwrap();
+        assert_eq!(
+            budget.reserve(5).unwrap_err(),
+            LimitExceeded::Chunk {
+                observed: 5,
+                maximum: 4
+            }
+        );
+        assert_eq!(
+            budget.reserve(4).unwrap_err(),
+            LimitExceeded::Body {
+                observed: 8,
+                maximum: 7
+            }
+        );
+        assert_eq!(budget.stream_bytes(), 4);
+        assert_eq!(budget.connection_bytes(), 4);
+        drop(held);
+        assert_eq!(budget.connection_bytes(), 0);
+    }
+
+    #[test]
+    fn an_overflowing_reservation_cannot_wrap_or_release_someone_elses_bytes() {
+        let budget = BodyBudget::new(Arc::default(), usize::MAX, usize::MAX, usize::MAX);
+        let held = budget.reserve(usize::MAX).unwrap();
+        assert!(budget.reserve(1).is_err());
+        assert_eq!(budget.stream_bytes(), usize::MAX);
+        drop(held);
+        assert_eq!(budget.connection_bytes(), 0);
+    }
+}

@@ -14,6 +14,8 @@ mod cloudfront;
 mod cluster;
 #[path = "public/config.rs"]
 mod config;
+#[path = "public/connect.rs"]
+mod connect;
 #[path = "public/failures.rs"]
 mod failures;
 #[path = "public/forwarding.rs"]

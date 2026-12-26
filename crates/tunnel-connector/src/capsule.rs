@@ -1,0 +1,414 @@
+//! Capsules (RFC 9297) of CONNECT-UDP (RFC 9298) and connect-tcp
+//! (draft-ietf-httpbis-connect-tcp).
+
+use std::{
+    fmt, io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+const DATAGRAM: u64 = 0x00;
+const DATA: u64 = 0x08;
+const FINAL_DATA: u64 = 0x09;
+
+/// The most one UDP datagram carries.
+pub const MAX_DATAGRAM: usize = 65_527;
+/// With its context, which is one byte for the only one there is.
+const MAX_HELD: u64 = MAX_DATAGRAM as u64 + 8;
+/// The largest DATA capsule written.
+const MAX_WRITE: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapsuleError(&'static str);
+
+impl fmt::Display for CapsuleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CapsuleError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Piece {
+    /// Bytes of a connection.  Where capsules end means nothing.
+    Data(Bytes),
+    /// The sender closed its side.
+    End,
+    /// One UDP payload.
+    Datagram(Bytes),
+}
+
+/// The next QUIC variable-length integer, if it is all there.
+fn varint(input: &mut BytesMut) -> Option<u64> {
+    let length = 1 << (*input.first()? >> 6);
+    if input.len() < length {
+        return None;
+    }
+    let first = u64::from(input.get_u8() & 0x3f);
+    Some((1..length).fold(first, |value, _| value << 8 | u64::from(input.get_u8())))
+}
+
+fn put_varint(output: &mut BytesMut, value: u64) {
+    match value {
+        0..=0x3f => output.put_u8(value as u8),
+        0x40..=0x3fff => output.put_u16(value as u16 | 0x4000),
+        0x4000..=0x3fff_ffff => output.put_u32(value as u32 | 0x8000_0000),
+        _ => output.put_u64(value | 0xc000_0000_0000_0000),
+    }
+}
+
+/// One UDP payload as a capsule.
+#[must_use]
+pub fn datagram(payload: &[u8]) -> Bytes {
+    let mut capsule = BytesMut::with_capacity(payload.len() + 8);
+    put_varint(&mut capsule, DATAGRAM);
+    put_varint(&mut capsule, payload.len() as u64 + 1);
+    // The context of UDP payloads.
+    put_varint(&mut capsule, 0);
+    capsule.put_slice(payload);
+    capsule.freeze()
+}
+
+fn data(kind: u64, payload: &[u8]) -> Bytes {
+    let mut capsule = BytesMut::with_capacity(payload.len() + 8);
+    put_varint(&mut capsule, kind);
+    put_varint(&mut capsule, payload.len() as u64);
+    capsule.put_slice(payload);
+    capsule.freeze()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum State {
+    Type,
+    Length(u64),
+    /// In a DATA capsule, or in FINAL_DATA.
+    Data {
+        left: u64,
+        last: bool,
+    },
+    Datagram {
+        length: u64,
+    },
+    Skip {
+        left: u64,
+    },
+    Ended,
+}
+
+/// Reads capsules as their bytes arrive.  Unknown ones are skipped, and only
+/// a datagram is held until it is whole.
+#[derive(Debug)]
+pub struct Capsules {
+    state: State,
+    input: BytesMut,
+}
+
+impl Default for Capsules {
+    fn default() -> Self {
+        Self {
+            state: State::Type,
+            input: BytesMut::new(),
+        }
+    }
+}
+
+impl Capsules {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.input.extend_from_slice(bytes);
+    }
+
+    /// Whether the bytes so far end where a capsule does.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.input.is_empty() && matches!(self.state, State::Type | State::Ended)
+    }
+
+    /// The next piece of what was pushed, or `None` until more is.
+    ///
+    /// # Errors
+    /// What cannot be a stream of capsules.
+    pub fn piece(&mut self) -> Result<Option<Piece>, CapsuleError> {
+        loop {
+            match self.state {
+                State::Type => {
+                    let Some(kind) = varint(&mut self.input) else {
+                        return Ok(None);
+                    };
+                    self.state = State::Length(kind);
+                }
+                State::Length(kind) => {
+                    let Some(length) = varint(&mut self.input) else {
+                        return Ok(None);
+                    };
+                    self.state = match kind {
+                        DATAGRAM if length <= MAX_HELD => State::Datagram { length },
+                        DATAGRAM => return Err(CapsuleError("a datagram is too long")),
+                        DATA | FINAL_DATA => State::Data {
+                            left: length,
+                            last: kind == FINAL_DATA,
+                        },
+                        _ => State::Skip { left: length },
+                    };
+                }
+                State::Data { left: 0, last } => {
+                    self.state = if last { State::Ended } else { State::Type };
+                    if last {
+                        return Ok(Some(Piece::End));
+                    }
+                }
+                State::Data { left, last } => {
+                    let Some(bytes) = self.take(left) else {
+                        return Ok(None);
+                    };
+                    self.state = State::Data {
+                        left: left - bytes.len() as u64,
+                        last,
+                    };
+                    return Ok(Some(Piece::Data(bytes)));
+                }
+                State::Skip { left: 0 } => self.state = State::Type,
+                State::Skip { left } => {
+                    let Some(bytes) = self.take(left) else {
+                        return Ok(None);
+                    };
+                    self.state = State::Skip {
+                        left: left - bytes.len() as u64,
+                    };
+                }
+                State::Datagram { length } => {
+                    if (self.input.len() as u64) < length {
+                        return Ok(None);
+                    }
+                    let mut value = self.input.split_to(length as usize);
+                    self.state = State::Type;
+                    let context =
+                        varint(&mut value).ok_or(CapsuleError("a datagram without its context"))?;
+                    if value.len() > MAX_DATAGRAM {
+                        return Err(CapsuleError("a datagram is too long"));
+                    }
+                    // Others are extensions that nobody agreed on.
+                    if context == 0 {
+                        return Ok(Some(Piece::Datagram(value.freeze())));
+                    }
+                }
+                State::Ended if self.input.is_empty() => return Ok(None),
+                State::Ended => return Err(CapsuleError("bytes after the last capsule")),
+            }
+        }
+    }
+
+    fn take(&mut self, most: u64) -> Option<Bytes> {
+        let length = usize::try_from(most)
+            .unwrap_or(usize::MAX)
+            .min(self.input.len());
+        (length > 0).then(|| self.input.split_to(length).freeze())
+    }
+}
+
+/// A connection inside connect-tcp's capsules, as its plain bytes.
+#[derive(Debug)]
+pub struct CapsuleIo<S> {
+    inner: S,
+    capsules: Capsules,
+    unread: Bytes,
+    ended: bool,
+    unwritten: Bytes,
+    closing: bool,
+}
+
+impl<S> CapsuleIo<S> {
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            capsules: Capsules::default(),
+            unread: Bytes::new(),
+            ended: false,
+            unwritten: Bytes::new(),
+            closing: false,
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> CapsuleIo<S> {
+    fn poll_unwritten(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while !self.unwritten.is_empty() {
+            let wrote = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.unwritten))?;
+            if wrote == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.unwritten.advance(wrote);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CapsuleIo<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let invalid = |error: CapsuleError| io::Error::new(io::ErrorKind::InvalidData, error);
+        loop {
+            if !this.unread.is_empty() {
+                let length = this.unread.len().min(buffer.remaining());
+                buffer.put_slice(&this.unread.split_to(length));
+                return Poll::Ready(Ok(()));
+            }
+            if this.ended {
+                return Poll::Ready(Ok(()));
+            }
+            match this.capsules.piece().map_err(invalid)? {
+                Some(Piece::Data(bytes)) => this.unread = bytes,
+                Some(Piece::End) => this.ended = true,
+                Some(Piece::Datagram(_)) => {}
+                None => {
+                    let mut bytes = [0; MAX_WRITE];
+                    let mut more = ReadBuf::new(&mut bytes);
+                    ready!(Pin::new(&mut this.inner).poll_read(cx, &mut more))?;
+                    if more.filled().is_empty() {
+                        // Only FINAL_DATA is an orderly end.
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    this.capsules.push(more.filled());
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CapsuleIo<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        ready!(this.poll_unwritten(cx))?;
+        let length = bytes.len().min(MAX_WRITE);
+        if length > 0 {
+            this.unwritten = data(DATA, &bytes[..length]);
+            // It is this one's to send from here on.
+            if let Poll::Ready(Err(error)) = this.poll_unwritten(cx) {
+                return Poll::Ready(Err(error));
+            }
+        }
+        Poll::Ready(Ok(length))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_unwritten(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(this.poll_unwritten(cx))?;
+        if !std::mem::replace(&mut this.closing, true) {
+            this.unwritten = data(FINAL_DATA, &[]);
+            ready!(this.poll_unwritten(cx))?;
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// Everything in `bytes`, pushed `step` at a time.
+    fn read(bytes: &[u8], step: usize) -> Result<Vec<Piece>, CapsuleError> {
+        let mut capsules = Capsules::default();
+        let mut pieces: Vec<Piece> = Vec::new();
+        for chunk in bytes.chunks(step) {
+            capsules.push(chunk);
+            while let Some(piece) = capsules.piece()? {
+                match (pieces.last_mut(), piece) {
+                    (Some(Piece::Data(all)), Piece::Data(more)) => {
+                        *all = [&all[..], &more[..]].concat().into();
+                    }
+                    (_, piece) => pieces.push(piece),
+                }
+            }
+        }
+        assert!(capsules.is_whole());
+        Ok(pieces)
+    }
+
+    #[test]
+    fn capsules_arrive_in_any_pieces() {
+        let mut bytes = Vec::new();
+        bytes.extend(data(DATA, b"hello "));
+        // An unknown one, and a datagram of an unknown context.
+        bytes.extend(data(0x1234, &[7; 100]));
+        bytes.extend([0, 3, 2, b'x', b'x']);
+        bytes.extend(datagram(b"ping"));
+        bytes.extend(datagram(&[9; 20_000]));
+        bytes.extend(data(FINAL_DATA, b"bye"));
+        let expected = [
+            Piece::Data(Bytes::from_static(b"hello ")),
+            Piece::Datagram(Bytes::from_static(b"ping")),
+            Piece::Datagram(vec![9; 20_000].into()),
+            Piece::Data(Bytes::from_static(b"bye")),
+            Piece::End,
+        ];
+        for step in [1, 2, 7, 1000, bytes.len()] {
+            assert_eq!(read(&bytes, step).unwrap(), expected, "{step}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_is_an_error() {
+        let mut after = data(FINAL_DATA, b"").to_vec();
+        after.push(8);
+        assert!(read(&after, 100).is_err());
+        let mut long = BytesMut::new();
+        put_varint(&mut long, DATAGRAM);
+        put_varint(&mut long, MAX_HELD + 1);
+        assert!(read(&long, 100).is_err());
+        assert!(read(&[0, 0], 100).is_err());
+        assert_eq!(datagram(&[0; MAX_DATAGRAM]).len(), MAX_DATAGRAM + 6);
+        assert!(read(&datagram(&[0; MAX_DATAGRAM]), 1000).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_connection_ends_one_way_at_a_time() {
+        let (one, other) = tokio::io::duplex(100);
+        let (mut one, mut other) = (CapsuleIo::new(one), CapsuleIo::new(other));
+        let sent = vec![5; 100_000];
+        let ask = async {
+            one.write_all(&sent).await.unwrap();
+            one.shutdown().await.unwrap();
+            let mut answer = String::new();
+            one.read_to_string(&mut answer).await.unwrap();
+            answer
+        };
+        let answer = async {
+            let mut asked = Vec::new();
+            other.read_to_end(&mut asked).await.unwrap();
+            assert_eq!(asked, sent);
+            other.write_all(b"got it").await.unwrap();
+            other.shutdown().await.unwrap();
+        };
+        assert_eq!(tokio::join!(ask, answer).0, "got it");
+    }
+
+    #[tokio::test]
+    async fn a_cut_connection_is_no_end() {
+        let (mut raw, other) = tokio::io::duplex(100);
+        raw.write_all(&data(DATA, b"half")).await.unwrap();
+        drop(raw);
+        let mut read = Vec::new();
+        let ended = CapsuleIo::new(other).read_to_end(&mut read).await;
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read, b"half");
+    }
+}

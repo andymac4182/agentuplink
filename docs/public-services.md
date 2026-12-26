@@ -46,6 +46,9 @@ frees its name. The key and the token are in `~/.agent-uplink`, or in
 `AGENT_UPLINK_HOME`. `NODE_EXTRA_CA_CERTS` names a private CA to trust and
 `RELAY_CONNECTOR_PROXY` an HTTP proxy.
 
+To reach something else on the machine as its owner, such as its screen, see
+[Connect to other services on a device](connect.md).
+
 ## Set up a relay
 
 You need:
@@ -369,7 +372,8 @@ proxy](#as-a-service-of-the-http-proxy), requests are HTTP/1.1 over one tunnel
 stream for each connection, so
 WebSockets, streaming and large bodies pass through unchanged. The stream
 service dials one fixed loopback address on the device. The caller cannot
-choose it.
+choose it. Only [connecting through a device](connect.md) names a target, and
+that is off by default, for the owner alone, and closed by rules on the device.
 
 The edge calls the relay's own consumer routes with a short-lived credential
 that it signs itself. Its key is derived from the shared `state_dir`, so every

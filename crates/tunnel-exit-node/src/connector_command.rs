@@ -10,7 +10,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tunnel_exit_node::connector::{ConnectorOptions, Event, Observer, PROTOCOL, run};
 
-use crate::{Cause, CliError};
+use crate::{Cause, CliError, allow_command};
 
 /// Events a reader may leave unread, besides what its pipe holds.
 const EVENT_QUEUE: usize = 64;
@@ -111,6 +111,8 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
             .into(),
         extra_ca_file: variable("NODE_EXTRA_CA_CERTS").map(Into::into),
         proxy: text("RELAY_CONNECTOR_PROXY")?,
+        // Whoever starts this may give it no home, and then nobody has rules.
+        allow_file: allow_command::file().ok(),
     };
     let stop = CancellationToken::new();
     tokio::spawn(stop_on_signal(stop.clone()));
