@@ -367,9 +367,10 @@ struct RequiredRoute {
     /// marker read before the latest of these is older than it.  Follows the
     /// route key across route-set replacements.
     answers: u64,
-    /// Whether a look for this peer's departure marker is under way outside
-    /// the refresh passes.  Follows the route key as `marks` does.
-    looking: Arc<AtomicBool>,
+    /// The look for this peer's departure marker that is under way outside
+    /// the refresh passes: one more than the `answers` it began at, or 0.
+    /// Follows the route key as `marks` does.
+    looking: Arc<AtomicU64>,
 }
 
 impl RequiredRoute {
@@ -409,15 +410,22 @@ impl RequiredRoute {
 }
 
 /// The one look for a withdrawn route's departure marker that is under way
-/// outside the refresh passes.  Another can begin once this is dropped.
+/// outside the refresh passes.  Another can begin once this is dropped, or
+/// once the peer has answered since: this one can then find nothing any more,
+/// although a read of it may still wait.
 #[derive(Debug)]
 pub(super) struct DepartureLook {
     target: PeerRouteTarget,
     answers: u64,
-    looking: Arc<AtomicBool>,
+    looking: Arc<AtomicU64>,
 }
 
 impl DepartureLook {
+    /// What `looking` holds while a look that began at `answers` is under way.
+    const fn ticket(answers: u64) -> u64 {
+        answers.saturating_add(1)
+    }
+
     pub(super) fn node_id(&self) -> &str {
         self.target.node_id()
     }
@@ -425,7 +433,10 @@ impl DepartureLook {
 
 impl Drop for DepartureLook {
     fn drop(&mut self) {
-        self.looking.store(false, SeqCst);
+        // A later look may have taken over.
+        let _ = self
+            .looking
+            .compare_exchange(Self::ticket(self.answers), 0, SeqCst, SeqCst);
     }
 }
 
@@ -861,7 +872,7 @@ impl RouteTable {
                 |installed| (Arc::clone(&installed.marks), installed.marks_folded),
             );
             let (looking, answers) = installed.map_or_else(
-                || (Arc::new(AtomicBool::new(false)), 0),
+                || (Arc::new(AtomicU64::new(0)), 0),
                 |installed| (Arc::clone(&installed.looking), installed.answers),
             );
             // Keep a route's probe evidence when the new signed target still
@@ -1628,10 +1639,10 @@ impl PeerReadiness {
             .routes
             .get(&observation.key())
             .filter(|required| required.target.matches_route_observation(observation))?;
-        required
-            .looking
-            .compare_exchange(false, true, SeqCst, SeqCst)
-            .ok()?;
+        let ticket = DepartureLook::ticket(required.answers);
+        if required.looking.fetch_max(ticket, SeqCst) >= ticket {
+            return None;
+        }
         Some(DepartureLook {
             // The signed target.  The request's own names only the one key
             // that its binding was chosen by.
@@ -3161,7 +3172,7 @@ mod tests {
 
     /// MPATH-07: many requests that fail together at two peers start one look
     /// for each, also when their callers have left, and a look that finds
-    /// nothing reads a fixed number of times.
+    /// nothing reads six times.
     #[tokio::test(start_paused = true)]
     async fn mpath07_each_peer_has_one_look_at_a_time_and_few_reads() {
         use crate::{
@@ -3215,7 +3226,7 @@ mod tests {
         assert_eq!(beacons.reads_now_peak_and_all(), (0, 2, 2));
 
         // They come back, and then one of them fails without a word, for a
-        // minute, under a steady stream of requests that still dial it.
+        // minute in which a request dials it every 0.6 s.
         for route in [&one, &two] {
             readiness
                 .record_probe_at(revision, route, PeerProbeState::Reachable)
@@ -3231,16 +3242,68 @@ mod tests {
             // The last look has ended, with the pause after it.
             tokio::time::sleep(Duration::from_secs(5)).await;
             let (_, _, before) = beacons.reads_now_peak_and_all();
-            fail(one.clone()).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
             for _ in 0..100 {
                 fail(one.clone()).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
             let (now, peak, after) = beacons.reads_now_peak_and_all();
-            assert_eq!((now, peak, after - before), (0, 2, 6), "{fault:?}");
+            // A look and the pause after it take 1.75 s, so every third
+            // request begins one.
+            assert_eq!((now, peak, after - before), (0, 2, 34 * 6), "{fault:?}");
             assert!(!readiness.is_ready());
         }
+    }
+
+    /// MPATH-07: a look whose read is slow does not stand in the way of the
+    /// next one, once the peer has answered with a new boot and fails again.
+    #[tokio::test(start_paused = true)]
+    async fn mpath07_a_slow_look_does_not_hide_the_stop_of_the_next_boot() {
+        use crate::{
+            peer_runtime::{PeerRuntimeError, withdraw_failed_route},
+            relay_beacon::tests::{SwitchableBeacons, liveness_for},
+        };
+
+        let (readiness, _one, peer) = ready_with_two_routes(DEFAULT_PEER_PROBE_TTL).await;
+        let readiness = Arc::new(readiness);
+        let revision = readiness.current_revision();
+        let beacons = SwitchableBeacons::new();
+        let liveness = liveness_for(&beacons, "survivor");
+        let error = PeerRuntimeError::Transport(tunnel_transport::PeerTransportError::Timeout);
+        let ttl = Duration::from_secs(60);
+        let boot = |boot| readiness.record_beacon_boot_at(revision, &peer, boot);
+        boot("boot-1").await.expect("boot");
+
+        beacons.gate_reads(true);
+        let fail = || withdraw_failed_route(&readiness, Some(&liveness), &peer, &error);
+        fail().await;
+        fail().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(beacons.reads_now_peak_and_all(), (1, 1, 1));
+
+        // The next boot answers, and stops while that read still waits.
+        boot("boot-2").await.expect("boot");
+        readiness
+            .record_probe_proven_at(revision, &peer, "b")
+            .await
+            .expect("back");
+        assert!(readiness.is_ready());
+        beacons.publish(peer.node_id(), "boot-2", ttl).await;
+        beacons.depart(peer.node_id(), "boot-2", ttl).await;
+        for _ in 0..3 {
+            fail().await;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(beacons.reads_now_peak_and_all(), (2, 2, 2), "one new look");
+        assert!(!readiness.is_ready());
+
+        beacons.gate_reads(false);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(readiness.route_excused_by_departure(&peer));
+        assert!(readiness.is_ready());
+        // The slow look ended with that read.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(beacons.reads_now_peak_and_all(), (0, 2, 2));
     }
 
     #[tokio::test]

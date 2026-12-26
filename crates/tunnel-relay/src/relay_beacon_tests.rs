@@ -162,6 +162,26 @@ impl SwitchableBeacons {
     }
 }
 
+/// Counts a presence read as open until it ends or its reader gives up.
+struct OpenRead<'a>(&'a tokio::sync::watch::Sender<(usize, usize, usize)>);
+
+impl<'a> OpenRead<'a> {
+    fn begin(reads: &'a tokio::sync::watch::Sender<(usize, usize, usize)>) -> Self {
+        reads.send_modify(|(now, peak, all)| {
+            *now += 1;
+            *all += 1;
+            *peak = (*peak).max(*now);
+        });
+        Self(reads)
+    }
+}
+
+impl Drop for OpenRead<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|(now, _, _)| *now -= 1);
+    }
+}
+
 fn beacon(node_id: &str, boot_id: &str) -> RelayBeacon {
     RelayBeacon {
         deployment_incarnation: TEST_INCARNATION.to_owned(),
@@ -261,21 +281,12 @@ impl Catalog for SwitchableBeacons {
         deployment_incarnation: &str,
         node_id: &str,
     ) -> Result<tunnel_catalog::RelayPresence, CatalogError> {
-        self.presence_reads.send_modify(|(now, peak, all)| {
-            *now += 1;
-            *all += 1;
-            *peak = (*peak).max(*now);
-        });
-        let read = async {
-            let _ = self.reads_gated.subscribe().wait_for(|gated| !gated).await;
-            Self::fault(&self.reads).await?;
-            self.inner
-                .read_relay_presence(deployment_incarnation, node_id)
-                .await
-        };
-        let presence = read.await;
-        self.presence_reads.send_modify(|(now, _, _)| *now -= 1);
-        presence
+        let _open = OpenRead::begin(&self.presence_reads);
+        let _ = self.reads_gated.subscribe().wait_for(|gated| !gated).await;
+        Self::fault(&self.reads).await?;
+        self.inner
+            .read_relay_presence(deployment_incarnation, node_id)
+            .await
     }
 
     async fn resolve_device(
