@@ -10,7 +10,7 @@
  * This client reads it the same way.
  *
  * The body below is byte for byte the relay listener's `CONNECTION_LIMIT_BODY`
- * (`crates/tunnel-transport/src/server.rs`), sent with the listener's
+ * (`crates/mesh-transport/src/lib.rs`), sent with the listener's
  * `Retry-After: 1`. A loopback endpoint cannot prove a real listener answers
  * that; the harness gate `verify-m6-ts-connection-limit` drives this client
  * against a real over-limit listener for that.

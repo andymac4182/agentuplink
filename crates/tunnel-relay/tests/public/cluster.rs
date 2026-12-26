@@ -1,7 +1,9 @@
 //! T3 Connect on several relays of one cluster: a host is connected to one of
 //! them, and requests for it arrive at any.
 
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc,
+    time::{Duration, Instant},
+};
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -384,4 +386,87 @@ async fn hosts_on_eight_relays_are_reached_through_each_and_survive_a_stop() {
     }
     relays.stop().await;
     deployment.stop().await;
+}
+
+/// A host goes from relay to relay while requests for it arrive at each.  Once
+/// it is connected again, no relay goes by where it was before.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_host_that_moves_between_relays_is_reached_at_once() {
+    const RELAYS: usize = 3;
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    deployment.add("home", "").await;
+    let relays = Relays::start(&mut deployment, RELAYS as u8).await;
+    deployment.until_status("home", StatusCode::OK).await;
+
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let name = hostname(&linked);
+    let mut running = connector(&home, &linked);
+    running.ready().await;
+
+    let began = Instant::now();
+    let stop = tokio_util::sync::CancellationToken::new();
+    // What every relay answers, all the time.
+    let asked = futures_util::future::join_all(relays.addresses.iter().map(|address| {
+        let (deployment, name, stop) = (&deployment, &name, &stop);
+        async move {
+            let mut answers = Vec::new();
+            while !stop.is_cancelled() {
+                let at = began.elapsed();
+                let request = Request::get("/seen").header(header::HOST, name);
+                let answer = deployment.send_to(*address, name, request, "").await;
+                let why = if answer.status == StatusCode::OK {
+                    String::new()
+                } else {
+                    answer.text()
+                };
+                answers.push((at, began.elapsed(), answer.status, why));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            answers
+        }
+    }));
+    let moves = async {
+        let mut back = Vec::new();
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let left = began.elapsed();
+            running.stop().await;
+            running = connector(&home, &linked);
+            running.ready().await;
+            back.push((left, began.elapsed()));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop.cancel();
+        back
+    };
+    let (answers, moves) = tokio::join!(asked, moves);
+    let mut late = Vec::new();
+    for (relay, answers) in answers.iter().enumerate() {
+        for (n, (left, back)) in moves.iter().enumerate() {
+            let until = moves.get(n + 1).map_or(Duration::MAX, |next| next.0);
+            let failed = answers.iter().filter(|(asked, _, status, _)| {
+                *status != StatusCode::OK && asked >= left && *asked < until
+            });
+            let (during, after): (Vec<_>, Vec<_>) = failed.partition(|it| it.0 < *back);
+            eprintln!(
+                "move {n} seen at relay {relay}: away {:?}, {} failed then, {} after{}",
+                *back - *left,
+                during.len(),
+                after.len(),
+                after.last().map_or(String::new(), |(asked, _, status, why)| {
+                    format!(", the last {:?} after it was back: {status} {why:.90}", *asked - *back)
+                })
+            );
+            late.extend(after);
+        }
+    }
+    running.stop().await;
+    host.stop();
+    relays.stop().await;
+    deployment.stop().await;
+    assert!(late.is_empty(), "{} requests failed although it was back", late.len());
 }

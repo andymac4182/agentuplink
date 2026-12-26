@@ -21,6 +21,7 @@ use std::{
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
+use mesh_test_support::peer_delay;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
@@ -285,8 +286,14 @@ impl Server {
                 // the receive half unread, which QUIC reports to the dialler
                 // as STOP_SENDING(0): its `finish` then fails with "Remote
                 // reset: 0x0" whenever the answer wins that race.
-                while stream.recv_chunk().await?.is_some() {}
-                if request.uri().path() == QUIET_PATH {
+                let mut echo = Vec::new();
+                while let Some(chunk) = stream.recv_chunk().await? {
+                    if request.uri().path() == DELAY_PATH {
+                        echo.extend_from_slice(chunk.as_bytes());
+                        assert!(echo.len() <= PAYLOAD);
+                    }
+                }
+                if matches!(request.uri().path(), QUIET_PATH | "/probe") {
                     admitted.notify_one();
                     // Silent: no response head, no body, until released.
                     while !*release.borrow() {
@@ -306,8 +313,18 @@ impl Server {
                         stream.send_chunked(&[0; 16 * 1024]).await?;
                     }
                 }
-                stream.send_chunk(Bytes::from_static(RESPONSE)).await?;
-                stream.finish().await?;
+                if request.uri().path() == DELAY_PATH {
+                    let (mut send, _recv) = stream.split();
+                    send.send_body_until(
+                        mesh_http::Body::Owned(Bytes::from(echo)),
+                        Instant::now() + SETUP_TIMEOUT,
+                    )
+                    .await?;
+                    send.finish().await?;
+                } else {
+                    stream.send_chunk(Bytes::from_static(RESPONSE)).await?;
+                    stream.finish().await?;
+                }
                 guard.completed_normally = true;
                 Ok(())
             }
@@ -371,6 +388,15 @@ fn client_of(
     server_pins: &[tunnel_transport::SpkiSha256],
     limits: &PeerTransportLimits,
 ) -> PeerClient {
+    client_with_address(pki, client_leaf, server_pins, limits).0
+}
+
+fn client_with_address(
+    pki: &FixturePki,
+    client_leaf: &Leaf,
+    server_pins: &[tunnel_transport::SpkiSha256],
+    limits: &PeerTransportLimits,
+) -> (PeerClient, SocketAddr) {
     let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
         .expect("liveness client endpoint");
     let mut client_config = load_peer_client_config_from_pem(
@@ -384,7 +410,199 @@ fn client_of(
         .expect("liveness client transport config");
     endpoint.set_default_client_config(client_config);
     let pins = ApprovedPeerPins::new(server_pins.iter().copied()).expect("liveness server pin set");
-    PeerClient::new(endpoint, pins, limits.clone()).expect("liveness peer client")
+    let address = endpoint.local_addr().unwrap();
+    let client = PeerClient::new(endpoint, pins, limits.clone()).expect("liveness peer client");
+    (client, address)
+}
+
+const DELAY_PATH: &str = "/e1/delay";
+const PAYLOAD: usize = 131_123;
+
+#[tokio::test]
+async fn bounded_probe_exchanges_a_fragmented_body_and_releases_its_driver() -> TestResult {
+    use tunnel_transport::{PeerProbeError, PeerProbeLimits, peer_probe, serve_peer_probe};
+    let pki = FixturePki::new();
+    let client = pki.issue_peer("probe-client");
+    let server = pki.issue_peer("probe-server");
+    let server_config = load_peer_server_config_from_pem(
+        pki.chain(&server).as_bytes(),
+        server.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )?;
+    let remote = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse()?)?;
+    let address = remote.local_addr()?;
+    let limits = PeerProbeLimits::new(PAYLOAD, SETUP_TIMEOUT, 2)?;
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(serve_peer_probe(
+        remote,
+        ApprovedPeerPins::new([spki_sha256_from_der(&client.der)?])?,
+        limits.clone(),
+        cancel.clone(),
+    ));
+    let mut local = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    local.set_default_client_config(load_peer_client_config_from_pem(
+        pki.chain(&client).as_bytes(),
+        client.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )?);
+    let approved = ApprovedPeerPins::new([spki_sha256_from_der(&server.der)?])?;
+    let input = Bytes::from(vec![0x56; PAYLOAD]);
+    let reply = peer_probe(
+        &local,
+        address,
+        SERVER_NAME,
+        input.clone(),
+        limits.clone(),
+        &approved,
+    )
+    .await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, input);
+    let large = Bytes::from(vec![0; PAYLOAD + 1]);
+    assert!(matches!(
+        peer_probe(&local, address, SERVER_NAME, large, limits, &approved).await,
+        Err(PeerProbeError::BodyTooLarge { .. })
+    ));
+    timeout(SETUP_TIMEOUT, local.wait_idle()).await?;
+    cancel.cancel();
+    timeout(SETUP_TIMEOUT, task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn probe_times_out_waiting_for_a_silent_response_and_releases_its_driver() -> TestResult {
+    use tunnel_transport::{PeerProbeError, PeerProbeLimits, peer_probe};
+
+    let pki = FixturePki::new();
+    let client = pki.issue_peer("probe-client");
+    let owner = pki.issue_peer("probe-server");
+    let mut server = Server::start(&pki, &owner, &client, &PeerTransportLimits::default());
+    let mut local = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    local.set_default_client_config(load_peer_client_config_from_pem(
+        pki.chain(&client).as_bytes(),
+        client.private_key_pem.as_bytes(),
+        pki.ca_pem.as_bytes(),
+    )?);
+    let approved = ApprovedPeerPins::new([spki_sha256_from_der(&owner.der)?])?;
+    let body = Bytes::from_static(b"silent response probe");
+    let deadline = Duration::from_secs(3);
+    let limits = PeerProbeLimits::new(body.len(), deadline, 1)?;
+    let probe = peer_probe(&local, server.address, SERVER_NAME, body, limits, &approved);
+    tokio::pin!(probe);
+
+    // The handler signals only after consuming the entire request. A timeout
+    // during the handshake or upload must fail this test.
+    let started = Instant::now();
+    tokio::select! {
+        biased;
+        _ = server.admitted.notified() => {}
+        result = &mut probe => return Err(format!("probe ended before admission: {result:?}").into()),
+        _ = sleep(SETUP_TIMEOUT) => return Err("probe was never admitted".into()),
+    }
+    let result = timeout(SETUP_TIMEOUT, probe).await?;
+    assert!(matches!(result, Err(PeerProbeError::Timeout)), "{result:?}");
+    assert!(started.elapsed() >= deadline);
+
+    // Leave the listener running and the handler parked until the client
+    // releases the connection on its own.
+    timeout(SETUP_TIMEOUT, local.wait_idle()).await?;
+    wait_until("release of the silent probe", SETUP_TIMEOUT, || {
+        server.connections() == 0 && server.handlers_dropped.load(Ordering::Acquire) == 1
+    })
+    .await?;
+    assert_eq!(server.handlers_completed.load(Ordering::Acquire), 0);
+    server.cancel.cancel();
+    timeout(SETUP_TIMEOUT, &mut server.task).await???;
+    Ok(())
+}
+
+/// Loopback mTLS transport only. Every stream carries a distinct body.
+#[tokio::test]
+#[ignore = "opt-in simulated peer latency"]
+async fn delayed_mesh_bursts_preserve_each_stream() -> TestResult {
+    for rtt_ms in [0, 1, 3, 10] {
+        timeout(
+            Duration::from_secs(15),
+            delayed_bursts(peer_delay::Profile::Delay(rtt_ms)),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "opt-in simulated peer loss, packet size limit and reordering"]
+async fn impaired_mesh_bursts_preserve_each_stream() -> TestResult {
+    for profile in peer_delay::Profile::IMPAIRED {
+        timeout(Duration::from_secs(15), delayed_bursts(profile)).await??;
+    }
+    Ok(())
+}
+
+async fn delayed_bursts(profile: peer_delay::Profile) -> TestResult {
+    let rtt_ms = profile.rtt_ms();
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("liveness-client");
+    let server_leaf = pki.issue_peer("liveness-server");
+    let limits = liveness_limits();
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let pin = spki_sha256_from_der(&server_leaf.der)?;
+    let (client, ingress) = client_with_address(&pki, &client_leaf, &[pin], &limits);
+    let proxy = peer_delay::start_profile(ingress, server.address, profile);
+    let address = proxy.address;
+    let mut connection_id = None;
+    for wave in 0..4 {
+        let bodies = (0..8)
+            .map(|id| {
+                Bytes::from(
+                    (0..PAYLOAD)
+                        .map(|i| ((i + wave * 8 + id) % 251) as u8)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        let client = &client;
+        let requests = bodies.iter().map(|body| async move {
+            let (mut send, mut recv) = client
+                .open(
+                    PeerDestination::new(address, SERVER_NAME),
+                    request(DELAY_PATH),
+                )
+                .await
+                .unwrap()
+                .split();
+            send.send_body_until(
+                mesh_http::Body::Owned(body.clone()),
+                Instant::now() + SETUP_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            send.finish().await.unwrap();
+            assert_eq!(recv.recv_response().await.unwrap().status(), StatusCode::OK);
+            let mut echoed = Vec::with_capacity(PAYLOAD);
+            while let Some(chunk) = recv.recv_chunk().await.unwrap() {
+                echoed.extend_from_slice(chunk.as_bytes());
+            }
+            assert_eq!(echoed.as_slice(), body.as_ref());
+        });
+        futures_util::future::join_all(requests).await;
+        let snapshot = server.diagnostics.snapshot();
+        let [connection] = snapshot.connections.as_slice() else {
+            panic!("expected one peer connection after wave {wave}");
+        };
+        let original = connection_id.get_or_insert(connection.connection_id);
+        assert_eq!(connection.connection_id, *original, "redial in wave {wave}");
+        assert_eq!(connection.accepted_streams, ((wave + 1) * 8) as u64);
+        println!(
+            "UPLINK_BURST target_rtt_ms={rtt_ms} wave={wave} streams=8 bytes_each_way={PAYLOAD} elapsed_ms={:.2} connections={} profile={profile:?}",
+            start.elapsed().as_secs_f64() * 1e3,
+            snapshot.connections.len()
+        );
+    }
+    client.shutdown().await?;
+    proxy.stop();
+    Ok(())
 }
 
 fn request(path: &str) -> Request<()> {
