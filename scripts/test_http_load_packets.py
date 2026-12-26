@@ -246,10 +246,25 @@ class ZstdResults(unittest.TestCase):
                 row["p99Ms"] = 100
         self.assertIn("Overall: **unclear**", zstd.comparison(noisy))
 
+    def test_more_bytes_either_way_fail_the_cases_that_cannot_shrink(self):
+        # The marker that opting in adds to OPEN goes toward the exit.
+        for metric in ("wireToExit", "wireToRelay"):
+            rows = self.rows()
+            for row in rows:
+                if row["arm"] == "on" and not row["profile"].startswith("json"):
+                    row[metric + "Bytes"] = 1030
+            view = zstd.comparison(rows)
+            self.assertIn("Overall: **fail**", view)
+            for case in ("small", "random", "events"):
+                for link in zstd.LINKS.values():
+                    section = view.split(f"## {zstd.CASES[case]} · {link}\n")[1].split("\n## ")[0]
+                    line = next(l for l in section.splitlines() if l.startswith(f"| {zstd.NAMES[metric]} |"))
+                    self.assertTrue(line.endswith("| 1.030 | ≤ 1.02 | 0/5 | fail |"), line)
+
     def test_columns_are_the_same_when_a_measurement_is_missing(self):
         args = ["--body-zstd", "on"]
         full = dict(ok=2, uploadBytes=65536, downloadBytes=65536, failures=[], latencyMs={"p50": 3},
-                    errors={"STREAM_LIMIT": 1, "TIMEOUT": 4}, wireBytes=dict(toExit=9, toRelay=8, other=1),
+                    errors={"STREAM_LIMIT": 1, "TIMEOUT": 4}, wireBytes=dict(toExit=9, toRelay=8),
                     metrics={"bodyZstdRecords": {"compress": 8, "expand": 8}})
         row = zstd.columns("zstd-far-json-1m-4-on", args, full)
         self.assertEqual((row["arm"], row["pair"], row["refused"], row["uploadBodyBytes"], row["wireToExitBytes"],
@@ -259,12 +274,14 @@ class ZstdResults(unittest.TestCase):
         self.assertEqual(list(row), list(empty))
         self.assertEqual((empty["wireToExitBytes"], empty["proven"]), ("", False))
 
-    def test_wire_bytes_come_from_the_busiest_connection(self):
+    def test_wire_bytes_count_every_device_connection(self):
         def flows(a, b):
             return {(31001, "toExit"): {"bytes_sent": a}, (31001, "toRelay"): {"bytes_sent": 2 * a},
                     (31002, "toExit"): {"bytes_sent": b}, (31002, "toRelay"): {}}
 
-        self.assertEqual(tcp.wire_bytes(flows(100, 5), flows(600, 9)), dict(toExit=500, toRelay=1000, other=4))
+        self.assertEqual(tcp.wire_bytes(flows(100, 5), flows(600, 9)), dict(toExit=504, toRelay=1000))
+        # With small bodies the control connection can be the busier one.
+        self.assertEqual(tcp.wire_bytes(flows(100, 5), flows(101, 905)), dict(toExit=901, toRelay=2))
         self.assertEqual(tcp.snapshot(TcpObservations.rows(1).replace(b" mss:", b" bytes_sent:77 mss:"))
                          [31001, "toExit"]["bytes_sent"], 77)
         changed = {key: value for key, value in flows(600, 9).items() if key[0] == 31001}
@@ -672,7 +689,7 @@ class PacketResults(unittest.TestCase):
         report = deepcopy(self.report)
         row = deepcopy(self.row)
         row.update(profile="json", concurrency=32, generatorWorkers=4, uploadBytes=65536, downloadBytes=65536,
-                   wireBytes=dict(toExit=500, toRelay=600, other=7))
+                   wireBytes=dict(toExit=500, toRelay=600))
         report.update(bodyZstd="on", generatorWorkers=4, steps=[row],
                       plan=[dict(profile="json", concurrency=32, seconds=3, warmup=16, rate=10000)])
         report["packetDelay"].update(mode=mode, oneWayMs=0, tcpDefaults=TCP_DEFAULTS_BY_MODE["wide"])

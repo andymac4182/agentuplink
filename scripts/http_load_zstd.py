@@ -5,16 +5,17 @@ from statistics import median
 # Each limit is on one pair: the value with compression on, divided by the
 # value with it off. "min" is the least allowed ratio and "max" the greatest.
 SAVES = {"wireToExit": ("max", .50), "wireToRelay": ("max", .50)}
+# Opting in adds a marker of about 22 bytes to every OPEN, toward the exit.
 SAME_BYTES = {"wireToExit": ("max", 1.02), "wireToRelay": ("max", 1.02)}
 SAME_SPEED = {"callsPerSecond": ("min", .95), "p50Ms": ("max", 1.05), "p99Ms": ("max", 1.20)}
 SAME_CPU = {"relayCpuUs": ("max", 1.10), "exitCpuUs": ("max", 1.10)}
 # On a fast link there is little to win, so some cost is acceptable.
 FAST_LINK_COST = {"callsPerSecond": ("min", .80), "p50Ms": ("max", 1.25), "p99Ms": ("max", 1.50),
                   "relayCpuUs": ("max", 1.50), "exitCpuUs": ("max", 1.50)}
-EVENTS = {"wireToRelay": ("max", 1.02), "eventP50Ms": ("max", 1.10), "eventP99Ms": ("max", 1.25)}
+EVENTS = {**SAME_BYTES, "eventP50Ms": ("max", 1.10), "eventP99Ms": ("max", 1.25)}
 LIMITS = {
-    "small": {"direct": {"wireToRelay": ("max", 1.02), **SAME_SPEED, **SAME_CPU},
-              "far": {"wireToRelay": ("max", 1.02), **SAME_SPEED}},
+    "small": {"direct": {**SAME_BYTES, **SAME_SPEED, **SAME_CPU},
+              "far": {**SAME_BYTES, **SAME_SPEED}},
     "json": {"direct": {**SAVES, **FAST_LINK_COST}, "far": {**SAVES, **SAME_SPEED}},
     "json-1m": {"direct": {**SAVES, **FAST_LINK_COST}, "far": {**SAVES, **SAME_SPEED}},
     "random": {"direct": {**SAME_BYTES, **SAME_SPEED, **SAME_CPU}, "far": {**SAME_BYTES, **SAME_SPEED}},
@@ -57,7 +58,6 @@ def columns(name, args, step):
                refused=sum(errors.get(code, 0) for code in REFUSED),
                uploadBodyBytes=step["ok"] * step["uploadBytes"], replyBodyBytes=step["ok"] * step["downloadBytes"],
                wireToExitBytes=number(wire.get("toExit")), wireToRelayBytes=number(wire.get("toRelay")),
-               wireOtherBytes=number(wire.get("other")),
                p50Ms=number(step["latencyMs"].get("p50")), eventP50Ms=number(events.get("p50")),
                eventP99Ms=number(events.get("p99")), hostBusyPercent=number(step.get("hostBusyPercent")))
     for family, keys in COUNTERS.items():
@@ -133,5 +133,5 @@ def comparison(rows):
         "Off and on ran one after the other, as a pair. Each figure is the median of its trials.",
         "On / off is the median of the ratios in each pair. The limits were fixed before the run.",
         f"A limit passes if {PASS_AT} of {PAIRS} pairs are within it, fails if {FAIL_AT} or fewer are, "
-        "and is unclear between.", "Wire bytes are what the kernel sent on exit A's data connection: "
+        "and is unclear between.", "Wire bytes are what the kernel sent on all device connections, control and data: "
         "TLS records and anything sent again, without TCP and IP headers.", "", *lines])

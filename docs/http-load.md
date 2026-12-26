@@ -389,7 +389,7 @@ Each case runs for 10 seconds with no added delay and for 30 seconds with 200 ms
 
 **What each trial records** in `summary.csv`:
 
-- `wireToExitBytes`, `wireToRelayBytes`: bytes the kernel sent on exit A's data connection, from `ss`. They include TLS records and anything sent again, but no TCP or IP headers. `wireOtherBytes` is the other three device connections.
+- `wireToExitBytes`, `wireToRelayBytes`: bytes the kernel sent on all four device connections, control and data, from `ss`. They include TLS records and anything sent again, but no TCP or IP headers. Control counts because it can carry more than data when bodies are small.
 - `uploadBodyBytes`, `replyBodyBytes`: original bytes of the verified calls. Both ends check every byte.
 - `verifiedRps`, `p50Ms`, `p99Ms`, `failed`, `refused`, and CPU time per call of the relay and exit A.
 - `eventP50Ms`, `eventP99Ms`: how long after its due time each event reached the caller.
@@ -403,9 +403,11 @@ Each case runs for 10 seconds with no added delay and for 30 seconds with 200 ms
 | --- | --- | --- | --- | --- | --- | --- |
 | `json`, `json-1m` | no delay | ≤ 0.50 each way | ≥ 0.80 | ≤ 1.25 | ≤ 1.50 | ≤ 1.50 |
 | `json`, `json-1m` | 200 ms twice | ≤ 0.50 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | recorded only |
-| `small` | both | ≤ 1.02 to the relay | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay |
+| `small` | both | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay |
 | `random` | both | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay |
-| `events` | both | ≤ 1.02 to the relay | recorded only | event delay ≤ 1.10 | event delay ≤ 1.25 | ≤ 1.10 with no delay |
+| `events` | both | ≤ 1.02 each way | recorded only | event delay ≤ 1.10 | event delay ≤ 1.25 | ≤ 1.10 with no delay |
+
+Opting in is not free. It adds a marker of about 22 bytes to the message that opens each call, toward the exit. `small` and `events` get nothing back, because their bodies are too short to compress. Their limit toward the exit keeps that cost to 2% of the bytes.
 
 A limit passes if at least four of the five pairs are within it. It fails if at most one is. Anything between is unclear. A case also fails if "on" has more failed calls than "off". `comparison.md` starts with the overall verdict: pass only if every limit passes.
 
