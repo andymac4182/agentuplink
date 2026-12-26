@@ -56,7 +56,7 @@ use super::{
     PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, StreamLease, body_budget,
     drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
     map_probe_error, spawn_pin_watcher,
-    wire::{H2Reply, ServerRx, ServerTx},
+    wire::{H2Body, H2Reply, ServerRx, ServerTx},
 };
 use crate::tls::{TlsIdentity, parse_leaf_identity};
 
@@ -450,11 +450,36 @@ enum Ending {
     Done,
 }
 
-/// A connection that counts what it reads, so a peer that went silent is
+/// When anything last arrived, in milliseconds since the connection began.
+#[derive(Clone)]
+struct Heard {
+    began: Instant,
+    last: Arc<AtomicU64>,
+}
+
+impl Heard {
+    fn new() -> Self {
+        Self {
+            began: Instant::now(),
+            last: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn note(&self) {
+        let now = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last.store(now, Ordering::Relaxed);
+    }
+
+    fn last(&self) -> Instant {
+        self.began + Duration::from_millis(self.last.load(Ordering::Relaxed))
+    }
+}
+
+/// A connection that notes when it reads, so a peer that went silent is
 /// told apart from one whose answer to a ping waits behind its data.
 pub(super) struct Watched {
     io: BoxIo,
-    reads: Arc<AtomicU64>,
+    heard: Heard,
     ending: Ending,
 }
 
@@ -462,7 +487,7 @@ impl Watched {
     fn new(io: BoxIo) -> Self {
         Self {
             io,
-            reads: Arc::new(AtomicU64::new(0)),
+            heard: Heard::new(),
             ending: Ending::Open,
         }
     }
@@ -477,7 +502,7 @@ impl AsyncRead for Watched {
         let before = buffer.filled().len();
         let result = Pin::new(&mut self.io).poll_read(context, buffer);
         if buffer.filled().len() > before {
-            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.heard.note();
         }
         result
     }
@@ -879,23 +904,17 @@ impl TcpLink {
 /// the peer for a sign of life in every quiet interval before that.
 async fn peer_vanished(
     pings: Option<h2::PingPong>,
-    reads: Arc<AtomicU64>,
+    heard: Heard,
     interval: Duration,
     limit: Duration,
 ) {
     let Some(mut pings) = pings else {
         return std::future::pending().await;
     };
-    let mut seen = reads.load(Ordering::Relaxed);
-    let mut heard = Instant::now();
     let mut asked = false;
     loop {
-        sleep_until((Instant::now() + interval).min(heard + limit)).await;
-        let now = reads.load(Ordering::Relaxed);
-        if now != seen {
-            seen = now;
-            heard = Instant::now();
-        } else if heard.elapsed() >= limit {
+        sleep_until((Instant::now() + interval).min(heard.last() + limit)).await;
+        if heard.last().elapsed() >= limit {
             return;
         }
         if asked {
@@ -917,7 +936,7 @@ pub(super) async fn start_client(
     io: Watched,
     limits: &PeerTransportLimits,
 ) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
-    let reads = io.reads.clone();
+    let heard = io.heard.clone();
     let mut builder = h2::client::Builder::new();
     builder
         .enable_push(false)
@@ -933,7 +952,7 @@ pub(super) async fn start_client(
         .map_err(connection_error)?;
     let vanished = peer_vanished(
         connection.ping_pong(),
-        reads,
+        heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
     );
@@ -988,6 +1007,7 @@ pub(super) async fn serve_connection<P, H>(
     cancel: CancellationToken,
     mode: PeerShutdownMode,
     planned: PlannedDrainSignal,
+    deadline: Instant,
 ) -> Result<(), PeerTransportError>
 where
     P: PeerRequestPolicy,
@@ -1003,7 +1023,7 @@ where
         .snapshot()
         .verify(&identity)
         .map_err(map_probe_error)?;
-    let reads = io.reads.clone();
+    let heard = io.heard.clone();
     let mut builder = h2::server::Builder::new();
     builder
         .initial_window_size(window(limits.stream_window_bytes))
@@ -1014,11 +1034,16 @@ where
         .max_concurrent_streams(
             u32::try_from(limits.max_streams_per_connection).unwrap_or(u32::MAX),
         );
-    let deadline = Instant::now() + limits.handshake_timeout;
-    let mut connection = timeout_at(deadline, builder.handshake::<_, Bytes>(io))
-        .await
-        .map_err(|_| PeerTransportError::Timeout)?
-        .map_err(connection_error)?;
+    // The same deadline as for everything before it, and a relay that stops
+    // does not wait for a peer that says nothing.
+    let mut connection = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        () = planned.draining(), if mode == PeerShutdownMode::PlannedDrain => return Ok(()),
+        result = timeout_at(deadline, builder.handshake::<_, Bytes>(io)) => result
+            .map_err(|_| PeerTransportError::Timeout)?
+            .map_err(connection_error)?,
+    };
     let link = TcpLink::new();
     let _ended = link.ended.clone().drop_guard();
     let shared = super::PeerLink::Tcp(link.clone());
@@ -1039,7 +1064,7 @@ where
     tracing::debug!(%carrier, "accepted a relay peer connection over TCP");
     let vanished = peer_vanished(
         connection.ping_pong(),
-        reads,
+        heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
     );
@@ -1078,13 +1103,13 @@ where
                     if let Some(diagnostics) = &diagnostics {
                         diagnostics.cancelled_streams.fetch_add(1, Ordering::AcqRel);
                     }
-                    reply.send_reset(h2::Reason::REFUSED_STREAM);
+                    reply.send_reset(super::wire::BUSY);
                     continue;
                 };
                 let (head, body) = request.into_parts();
                 let stream = PeerServerStream::new(
                     ServerTx::H2(H2Reply::Head(reply)),
-                    ServerRx::H2(Some(body)),
+                    ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
                     body_budget(limits, connection_bytes.clone()),
                     Arc::new(StreamLease { _permit: permit }),
                     limits.idle_timeout,

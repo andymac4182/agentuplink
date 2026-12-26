@@ -9,7 +9,9 @@
 //!   buffered. HTTP/2 cannot ask only the sender to stop, so the sender waits
 //!   on its window until this side ends the stream;
 //! * refusing a request that was never dispatched resets it with
-//!   `REFUSED_STREAM`, which has the meaning of `H3_REQUEST_REJECTED`.
+//!   `REFUSED_STREAM`, which has the meaning of `H3_REQUEST_REJECTED`;
+//! * refusing one because every stream place is taken resets it with
+//!   [`BUSY`]. It was not dispatched either, and the connection stays good.
 
 use bytes::{Buf, Bytes};
 use http::Response;
@@ -19,6 +21,9 @@ use super::{
     classify_client_stream_error,
 };
 
+/// The reset for a request that found every stream place taken.
+pub(super) const BUSY: h2::Reason = h2::Reason::ENHANCE_YOUR_CALM;
+
 /// Whether a stream error says the peer did not process the request: it was
 /// closing and refused it, or the connection was already going away.
 pub(super) fn classify_h2_error(error: &h2::Error) -> PeerTransportError {
@@ -27,6 +32,8 @@ pub(super) fn classify_h2_error(error: &h2::Error) -> PeerTransportError {
         error.is_go_away() && error.is_remote() && error.reason() == Some(h2::Reason::NO_ERROR);
     if refused || closing {
         PeerTransportError::GoAway
+    } else if error.is_reset() && error.is_remote() && error.reason() == Some(BUSY) {
+        PeerTransportError::Capacity
     } else {
         PeerTransportError::H3(error.to_string())
     }
@@ -58,6 +65,7 @@ async fn send_h2(
                 return Err(
                     match std::future::poll_fn(|context| stream.poll_reset(context)).await {
                         Ok(h2::Reason::REFUSED_STREAM) => PeerTransportError::GoAway,
+                        Ok(BUSY) => PeerTransportError::Capacity,
                         Ok(reason) => PeerTransportError::H3(format!("stream reset: {reason}")),
                         Err(error) => classify_h2_error(&error),
                     },
@@ -66,6 +74,34 @@ async fn send_h2(
         }
     }
     Ok(())
+}
+
+/// The body of an HTTP/2 message, in pieces a caller accepts. A peer may send
+/// frames of 16 KiB whatever this side's largest chunk is.
+pub(super) struct H2Body {
+    stream: h2::RecvStream,
+    rest: Bytes,
+    largest: usize,
+}
+
+impl H2Body {
+    pub(super) const fn new(stream: h2::RecvStream, largest: usize) -> Self {
+        Self {
+            stream,
+            rest: Bytes::new(),
+            largest,
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<Bytes>, PeerTransportError> {
+        if self.rest.is_empty() {
+            let Some(part) = receive_h2(&mut self.stream).await? else {
+                return Ok(None);
+            };
+            self.rest = part;
+        }
+        Ok(Some(self.rest.split_to(self.rest.len().min(self.largest))))
+    }
 }
 
 async fn receive_h2(body: &mut h2::RecvStream) -> Result<Option<Bytes>, PeerTransportError> {
@@ -120,8 +156,9 @@ impl ClientTx {
 
 /// The receive half of an HTTP/2 request: its head, then its body.
 pub(super) enum H2Response {
-    Head(h2::client::ResponseFuture),
-    Body(h2::RecvStream),
+    /// The answer to come, and the largest chunk of its body to hand on.
+    Head(h2::client::ResponseFuture, usize),
+    Body(H2Body),
     Ended,
 }
 
@@ -138,14 +175,14 @@ impl ClientRx {
                 .await
                 .map_err(classify_client_stream_error),
             Self::H2(response) => {
-                let H2Response::Head(head) = response else {
+                let H2Response::Head(head, largest) = response else {
                     return Err(ended());
                 };
                 let (head, body) = head
                     .await
                     .map_err(|error| classify_h2_error(&error))?
                     .into_parts();
-                *response = H2Response::Body(body);
+                *response = H2Response::Body(H2Body::new(body, *largest));
                 Ok(Response::from_parts(head, ()))
             }
         }
@@ -158,7 +195,7 @@ impl ClientRx {
                 .await
                 .map_err(classify_client_stream_error)?
                 .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
-            Self::H2(H2Response::Body(body)) => receive_h2(body).await,
+            Self::H2(H2Response::Body(body)) => body.next().await,
             Self::H2(_) => Err(ended()),
         }
     }
@@ -261,7 +298,7 @@ impl ServerTx {
 pub(super) enum ServerRx {
     H3(ServerRecvStream),
     /// `None` once this side stopped reading.
-    H2(Option<h2::RecvStream>),
+    H2(Option<H2Body>),
 }
 
 impl ServerRx {
@@ -272,7 +309,7 @@ impl ServerRx {
                 .await
                 .map_err(server_error)?
                 .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
-            Self::H2(Some(body)) => receive_h2(body).await.map_err(server_h2_error),
+            Self::H2(Some(body)) => body.next().await.map_err(server_h2_error),
             Self::H2(None) => Err(ended()),
         }
     }
