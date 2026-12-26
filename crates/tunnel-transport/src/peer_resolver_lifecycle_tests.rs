@@ -426,7 +426,7 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
         }
         let (target_rejected, target_responded, target_protocol_error, target_error) =
             if matches!(case, ResolverCase::PendingHeaders | ResolverCase::Malformed) {
-                let (mut send, mut recv) = timeout(BOUND, connection.inner.connection.open_bi()).await??;
+                let (mut send, mut recv) = timeout(BOUND, connection.inner.connection.quic().open_bi()).await??;
                 let bytes: &[u8] = if matches!(case, ResolverCase::Malformed) {
                     &[0, 0] // DATA before HEADERS is a genuine H3_FRAME_UNEXPECTED.
                 } else {
@@ -441,7 +441,7 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
                 let mut target = connection.open(request("unresolved")).await?;
                 target.finish().await?;
                 let result = timeout(BOUND, target.recv_response()).await?;
-                (matches!(&result, Err(PeerTransportError::GoAway)), result.is_ok(), false, result.err().map(|error| error.to_string()))
+                (matches!(&result, Err(PeerTransportError::Capacity)), result.is_ok(), false, result.err().map(|error| error.to_string()))
             };
         release.notify_one();
         let sibling_result = sibling_body(&mut sibling).await;
@@ -455,6 +455,7 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
             connection_close_before_cleanup: connection
                 .inner
                 .connection
+                .quic()
                 .close_reason()
                 .map(|error| error.to_string()),
             policy_calls: policy_calls.load(Ordering::Acquire),
@@ -633,7 +634,7 @@ async fn capacity_resolver_case(hold_finished_permit: bool) -> TestResult<Observ
         release_sibling.notify_one();
         let sibling_result = sibling_body(&mut sibling).await;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Observation {
-            target_rejected: matches!(&target_result, Err(PeerTransportError::GoAway)),
+            target_rejected: matches!(&target_result, Err(PeerTransportError::Capacity)),
             target_responded,
             target_protocol_error: false,
             target_error: target_result.err().map(|error| error.to_string()),
@@ -642,6 +643,7 @@ async fn capacity_resolver_case(hold_finished_permit: bool) -> TestResult<Observ
             connection_close_before_cleanup: connection
                 .inner
                 .connection
+                .quic()
                 .close_reason()
                 .map(|error| error.to_string()),
             policy_calls: handler_calls.load(Ordering::Acquire),
@@ -761,6 +763,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
     let Checkout::Dial {
         previous: None,
         local_generation,
+        begin_with: 0,
         turn,
     } = timeout(BOUND, checkout).await???
     else {
@@ -771,18 +774,19 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
             destination.clone(),
             local_generation,
             Instant::now() + BOUND,
+            &[0],
         )
         .await?;
     let max_connections = limits().max_connections;
     assert_eq!(client.connections.available_permits(), max_connections - 1);
-    assert!(dialed.connection.close_reason().is_none());
+    assert!(dialed.connection.quic().close_reason().is_none());
 
     // Shutdown begins and completes with the dial still out: it has nothing
     // to join and forgets nothing.
     timeout(BOUND, client.shutdown()).await??;
-    assert!(dialed.connection.close_reason().is_none());
+    assert!(dialed.connection.quic().close_reason().is_none());
 
-    let quic = dialed.connection.clone();
+    let quic = dialed.connection.quic().clone();
     let retained = Arc::downgrade(&dialed);
     let result = timeout(BOUND, client.finish_dial(turn, dialed)).await?;
     assert!(
@@ -939,7 +943,7 @@ async fn partial_data_end(end: UploadEnd) -> TestResult {
         let mut sibling = connection.open(request("sibling")).await?;
         sibling.finish().await?;
         assert!(sibling.recv_response().await?.status().is_success());
-        let raw = &connection.inner.connection;
+        let raw = connection.inner.connection.quic();
         let _rx = partial_upload(raw, end, prefix.notified()).await?;
         if matches!(end, UploadEnd::Truncated) {
             return Ok(());
