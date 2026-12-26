@@ -20,7 +20,7 @@ use crate::body::{BodySender, ChannelBody};
 use crate::body_zstd::{BodyZstdAnswer, Collector, Encoder};
 use crate::exchange::{Dir, Exchange};
 use crate::normalize;
-use crate::private::private_path;
+use crate::private::{no_store, private_path};
 use crate::progress::{
     self, BudgetClock, PauseSignal, ProgressKind, WaitMark, track_partial_record,
 };
@@ -334,7 +334,9 @@ where
     // A WebSocket is not compressed: what a caller sends on one is masked, so
     // it does not shrink.
     let body_zstd = config.body_zstd() && !profile.request.opens_websocket(&ingress.head);
-    let private = private_path(&ingress.head.path);
+    // Large `no-store` bodies are compressed only as answers. Few callers say
+    // it of what they send, and those stay plain.
+    let private = private_path(&ingress.head.path) || no_store(&parts.headers);
     let answer = parts.extensions.get::<BodyZstdAnswer>().cloned();
     let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared)
         .map(|encoder| encoder.after(answer.clone(), ingress.record.len()));

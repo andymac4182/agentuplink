@@ -685,12 +685,6 @@ impl ResetNotifier {
             true
         });
     }
-
-    /// Whether a RESET was already notified.
-    #[must_use]
-    pub fn is_notified(&self) -> bool {
-        self.tx.borrow().is_some()
-    }
 }
 
 /// A standalone out-of-band RESET signal pair.

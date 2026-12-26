@@ -44,6 +44,7 @@ use std::{
     env, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
+    process::ExitStatus,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -61,6 +62,7 @@ use serde_json::{Value, json};
 use tokio::{
     net::TcpStream,
     process::Command,
+    sync::watch,
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsConnector;
@@ -1295,114 +1297,141 @@ impl Deployment {
     /// Stop host `index` the way a deploy does: SIGINT/SIGTERM path, relay
     /// shutdown in order, exit 0.
     async fn stop_host(&mut self, index: usize) -> Gate {
-        self.stop_host_beside(index, false).await
+        let mut process = self.hosts[index].process.take().ok_or("host not running")?;
+        let ended = end_in_order(&mut process).await;
+        self.settle_stop(index, process, ended, Ok(())).await
     }
 
-    /// [`Self::stop_host`], with `calls` to the device through the others
-    /// meanwhile. The first device must be there for those.
-    async fn stop_host_beside(&mut self, index: usize, calls: bool) -> Gate {
+    /// [`Self::stop_host`], with calls to the device through the others
+    /// before, during and after it.  The first device must be there for
+    /// those.  Returns what the host left at the authority, read as soon as
+    /// it had exited: its departure marker does not last.
+    async fn stop_host_beside_calls(
+        &mut self,
+        index: usize,
+        catalog: &RedisCatalog,
+    ) -> Gate<tunnel_catalog::RelayPresence> {
+        let others: Vec<usize> = (0..self.hosts.len())
+            .filter(|other| *other != index && self.hosts[*other].process.is_some())
+            .collect();
         let mut process = self.hosts[index].process.take().ok_or("host not running")?;
-        if let Err(error) = process.request_stop().await {
-            self.keep(format!("host-{index}-stop-failed"), &process);
-            return fail(error.to_string());
-        }
+        let served = watch::channel(0_usize).0;
         let exited = CancellationToken::new();
-        let (status, survivors) = tokio::join!(
-            async {
-                let status = wait_for_exit(&mut process, Duration::from_secs(30)).await;
-                exited.cancel();
-                status
-            },
-            async {
-                if calls {
-                    self.survivors_keep_serving(index, &exited).await
-                } else {
-                    Ok(())
-                }
-            },
-        );
-        // The process is kept and ended before any failure is passed on.
-        let status = match status {
-            Ok(status) => status,
-            Err(error) => {
-                self.keep(format!("host-{index}-did-not-exit"), &process);
-                let _ = process.shutdown(Duration::from_millis(100)).await;
-                survivors?;
-                return fail(format!("host {index} did not exit: {error}"));
-            }
+        let stop = async {
+            // Every other host has served a call, or none will any more.
+            let mut calls = served.subscribe();
+            let _ = timeout(STEP, calls.wait_for(|served| *served >= others.len())).await;
+            let ended = end_in_order(&mut process).await;
+            let left = relay_presence(catalog, index).await;
+            exited.cancel();
+            (ended, left)
         };
+        let ((ended, left), survivors) = tokio::join!(
+            stop,
+            self.survivors_keep_serving(index, &others, &served, &exited)
+        );
+        self.settle_stop(index, process, ended, survivors).await?;
+        left
+    }
+
+    /// End `process`, keep what it wrote, and only then pass on a failure:
+    /// first one of its own stop, then `beside`.
+    async fn settle_stop(
+        &mut self,
+        index: usize,
+        process: ManagedProcess,
+        ended: Gate<ExitStatus>,
+        beside: Gate,
+    ) -> Gate {
         let stdout = String::from_utf8_lossy(&process.stdout()).into_owned();
         let stderr = String::from_utf8_lossy(&process.stderr()).into_owned();
-        self.keep(format!("host-{index}-stopped"), &process);
+        let label = if ended.is_ok() {
+            "stopped"
+        } else {
+            "did-not-exit"
+        };
+        self.keep(format!("host-{index}-{label}"), &process);
         let _ = process.shutdown(Duration::from_millis(100)).await;
-        survivors?;
+        let status = ended.map_err(|error| format!("host {index} did not exit: {error}"))?;
+        beside?;
         require(
             status.success() && stdout.contains("\"event\":\"stopped\""),
             format!("host {index} did not stop in order: {status} {stdout}{stderr}"),
         )
     }
 
-    /// Call the device through the other hosts while host `index` stops in
+    /// Call the device through the `others` while host `index` stops in
     /// order, until each has served it again without that host (task row
-    /// MPATH-07).
+    /// MPATH-07).  `served` counts those that have served their first call.
     ///
     /// Calls may be refused while the device moves, but no host may go on
     /// answering that its cluster is unready because the stopped one is away.
     /// Each did, for five to ten seconds, when a call was on its way to the
     /// stopping relay at the wrong moment.  And every call ends, those that
     /// were open when the host stopped too: served whole, or refused.
-    async fn survivors_keep_serving(&self, index: usize, exited: &CancellationToken) -> Gate {
+    async fn survivors_keep_serving(
+        &self,
+        index: usize,
+        others: &[usize],
+        served: &watch::Sender<usize>,
+        exited: &CancellationToken,
+    ) -> Gate {
         const PATIENCE: Duration = Duration::from_secs(1);
         let ask = |instance: usize| async move {
             let label = format!("host {instance}, while host {index} stopped");
             let body = format!("beside-{index}-{}", Uuid::new_v4().simple());
-            let served = format!("{CANARY}{body}");
-            let deadline = Instant::now() + STEP;
-            let mut unready_since: Option<Instant> = None;
+            let expected = format!("{CANARY}{body}");
+            let give_up = Instant::now() + STEP;
+            let mut ready_by: Option<Instant> = None;
+            let mut first = true;
             loop {
                 let after_exit = exited.is_cancelled();
-                let call = self.echo(0, instance, body.as_bytes());
-                let (status, answer) = timeout(Duration::from_secs(10), call)
-                    .await
-                    .map_err(|_| format!("{label}: a call never ended"))?
-                    .map_err(|error| format!("{label}: a call ended without an answer: {error}"))?;
-                // Whatever this call says, it comes too late.
-                require(
-                    unready_since.is_none_or(|since| since.elapsed() <= PATIENCE),
-                    format!("{label}: unready for {PATIENCE:?}"),
-                )?;
-                require(
-                    Instant::now() < deadline,
-                    format!("{label}: the device was not served again: {status}"),
-                )?;
+                // A late answer is a failure whatever it says.
+                let deadline = (Instant::now() + Duration::from_secs(10))
+                    .min(give_up)
+                    .min(ready_by.unwrap_or(give_up));
+                let (status, answer) = timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    self.echo(0, instance, body.as_bytes()),
+                )
+                .await
+                .map_err(|_| match ready_by {
+                    Some(_) => format!("{label}: unready for {PATIENCE:?}"),
+                    None => format!("{label}: a call never ended, or none was served"),
+                })?
+                .map_err(|error| format!("{label}: a call ended without an answer: {error}"))?;
                 if status == 200 {
                     require(
-                        answer == served.as_bytes(),
+                        answer == expected.as_bytes(),
                         format!("{label}: an echo returned other bytes"),
                     )?;
                     if after_exit {
                         return Ok(());
                     }
-                    unready_since = None;
+                    if std::mem::take(&mut first) {
+                        served.send_modify(|served| *served += 1);
+                    }
+                    ready_by = None;
                 } else {
                     let refusal: Value = serde_json::from_slice(&answer).unwrap_or_default();
                     let code = refusal["code"].as_str().unwrap_or_default().to_owned();
                     // Without a code it is Envoy that found no ready host.
                     if !code.is_empty() && code != "CLUSTER_UNREADY" {
                         // A ready relay said this about the device or its owner.
-                        unready_since = None;
+                        ready_by = None;
                     } else {
-                        unready_since.get_or_insert_with(Instant::now);
+                        ready_by.get_or_insert_with(|| Instant::now() + PATIENCE);
                     }
                 }
                 sleep(Duration::from_millis(2)).await;
             }
         };
-        let others = (0..self.hosts.len())
-            .filter(|other| *other != index && self.hosts[*other].process.is_some());
-        futures_util::future::try_join_all(others.map(ask))
+        let ended = futures_util::future::try_join_all(others.iter().copied().map(ask))
             .await
-            .map(drop)
+            .map(drop);
+        // After a failure the host must not wait for calls that never come.
+        served.send_modify(|served| *served = usize::MAX);
+        ended
     }
 
     /// Kill host `index` with no chance to release anything.
@@ -2228,6 +2257,17 @@ async fn direct_echo(port: u16, path: String) -> Gate<(u16, String, Duration)> {
     Ok((status, body, started.elapsed()))
 }
 
+/// Ask a host to stop, and wait until it has exited.
+async fn end_in_order(process: &mut ManagedProcess) -> Gate<ExitStatus> {
+    process
+        .request_stop()
+        .await
+        .map_err(|error| error.to_string())?;
+    wait_for_exit(process, Duration::from_secs(30))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// The liveness beacon and graceful-departure marker of host `index`'s relay
 /// node, read from the authority (task row E1-33).
 async fn relay_presence(
@@ -2650,12 +2690,11 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
                 "control: host {index} is not live and unmarked before its stop: {before_stop:?}"
             ),
         )?;
-        deployment.stop_host_beside(index, true).await?;
+        let stopped = deployment.stop_host_beside_calls(index, catalog).await?;
         // E1-33, through the production path: the host's `relay.shutdown()`
         // is the addon's ordered stop, which runs `ClusterRelay::shutdown`.
         // It leaves the departure marker of the boot that was live, and no
         // beacon.
-        let stopped = relay_presence(catalog, index).await?;
         require(
             stopped.departed.is_some()
                 && stopped.departed == before_stop.beacon

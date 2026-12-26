@@ -112,8 +112,8 @@ impl Records {
         let mailbox_key = self.mailbox_key(&new.address_digest);
         for _ in 0..ATTEMPTS {
             let active = self.load::<Pointer>(&active_key, "host key").await?;
-            let loaded = self.mailbox(&new.address_digest).await?;
-            let mut mailbox = loaded.value.clone().unwrap_or_default();
+            let mut loaded = self.mailbox(&new.address_digest).await?;
+            let mut mailbox = loaded.value.take().unwrap_or_default();
             let mut batch = Batch::default();
             batch.unchanged(&active_key, &active);
             batch.unchanged(&mailbox_key, &loaded);
@@ -229,16 +229,13 @@ impl Records {
         address_digests: &[String],
         now: DateTime<Utc>,
     ) -> Result<Vec<HostRequest>, StoreError> {
-        let mut requests = Vec::new();
-        for address in address_digests {
-            let mailbox = self.mailbox(address).await?.value.unwrap_or_default();
-            requests.extend(
-                mailbox
-                    .requests
-                    .into_iter()
-                    .filter(|request| request.status_at(now).is_active()),
-            );
-        }
+        let keys = address_digests.iter().map(|it| self.mailbox_key(it));
+        let keys: Vec<_> = keys.collect();
+        let mailboxes: Vec<Option<Mailbox>> = self.load_all(&keys, "host request").await?;
+        let requests = mailboxes.into_iter().flatten().flat_map(|it| it.requests);
+        let mut requests: Vec<_> = requests
+            .filter(|request| request.status_at(now).is_active())
+            .collect();
         requests.sort_by_key(|request| std::cmp::Reverse(request.created_at));
         requests.truncate(100);
         Ok(requests)
@@ -261,8 +258,8 @@ impl Records {
         };
         let key = self.mailbox_key(&pointer.address_digest);
         for _ in 0..ATTEMPTS {
-            let loaded = self.mailbox(&pointer.address_digest).await?;
-            let mut mailbox = loaded.value.clone().unwrap_or_default();
+            let mut loaded = self.mailbox(&pointer.address_digest).await?;
+            let mut mailbox = loaded.value.take().unwrap_or_default();
             let Some(request) = mailbox
                 .requests
                 .iter_mut()

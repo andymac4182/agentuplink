@@ -367,6 +367,27 @@ pub struct RelayBeacon {
     pub boot_id: String,
 }
 
+/// How far a reader of [`crate::Catalog::device_changes`] has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceChangeMark {
+    /// The Redis run that answered. Numbers of two runs say nothing of each
+    /// other.
+    pub redis_run: String,
+    pub number: u64,
+}
+
+/// What changed since a [`DeviceChangeMark`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceChanges {
+    /// How far this answer goes.
+    pub mark: DeviceChangeMark,
+    /// The tenant and id of each device whose record or credential changed,
+    /// oldest first. `None` if it may be any.
+    pub devices: Option<Vec<(Uuid, Uuid)>>,
+    /// There is more after `mark` already.
+    pub more: bool,
+}
+
 /// What the authority holds about one relay node's liveness, read in one
 /// step (task row E1-33).
 ///

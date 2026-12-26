@@ -51,10 +51,11 @@ listener_max_connections = 256
 * `max_devices` limits simultaneous sessions on this relay, across all
   tenants. It defaults to 1,024. Allow headroom for reconnects and for
   sessions arriving from another relay during failover.
-* `max_devices_per_user` defaults to 16 and accepts 1 through 64. It applies
+* `max_devices_per_user` defaults to 16 and accepts 1 through 1,000,000. It applies
   to the owning user within the tenant. For example, 20,000 online exits
   with 16 per owner need at least 1,250 owners. Caller grant counts are
-  independent. Running 20,000 sessions under one device owner cannot work.
+  independent. Raise it when one person has a machine for every task, as with
+  [cloud machines](cloud-machines.md).
 * `listener_max_connections` controls handshakes and HTTP connections
   before upgrade. Size it for the connection ramp and ingress traffic.
   A successful upgrade transfers the WebSocket to the device pool.
@@ -75,16 +76,22 @@ acknowledgement cannot prove that an origin completed an HTTP operation.
 | Upgraded socket budget including replacement slots | 40,157 | 50,196 |
 | Data replacements needed per second for a 300 s interval | 66.7 | 83.3 |
 | Approximate owner renewals per second with 30 s leases renewed at one third | 2,000 | 2,500 |
+| Additional identity checks a second while no device changes (M6-C900) | 330 | 420 |
 | Maximum additional identity checks selected per 500 ms tick | 5,000 | 6,250 |
 
-The relay checks an exit's identity during a normal lease renewal. It
+Each tick the relay asks Redis which devices changed since the last one and
+checks those ([the device change number](cluster.md#the-device-change-number-m6-c900)).
+It checks each exit again after 45 to 75 seconds. While it can't know what
+changed, it checks an exit's identity with each lease renewal and
 also selects up to one quarter of eligible sessions each tick, rounded
 up with a minimum target of 64 and capped by the remaining candidates.
 The cursor advances on dispatch. Renewals and uncertain writes take
 priority. The relay runs up to 64 maintenance rounds at once and refills
 free slots as replies arrive. Missed ticks coalesce.
 
-For 20,000 eligible sessions, budget for about 10,000 background identity
+That happens after a change by a relay or tool of a release before M6-C900, and
+in a mixed group with every join through such a relay. For 20,000 eligible
+sessions, budget for it: about 10,000 background identity
 lookups per second plus the 2,000 renewals and their identity lookups,
 before counting new connections and caller traffic. Measure actual
 dispatches, queue depth and lease age. A backlog can reduce throughput

@@ -159,6 +159,10 @@ impl Error {
         Self::new(Kind::Server(line.into()), Stage::Reply, Sent::Answered)
     }
 
+    pub(crate) fn at(self, stage: Stage) -> Self {
+        Self { stage, ..self }
+    }
+
     /// For a caller's check of a new connection that says no.
     #[must_use]
     pub fn refused(why: &'static str) -> Self {
