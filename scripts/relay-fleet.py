@@ -460,7 +460,8 @@ return table.concat(names, ' ')
             with open(path, "rb") as text:
                 text.seek(since)
                 for line in text.read().decode(errors="replace").splitlines():
-                    if "AUTHORIZATION_REVOKED" not in line:
+                    # A renewal under way finds out first that the owner is fenced.
+                    if "AUTHORIZATION_REVOKED" not in line and "OWNER_FENCED" not in line:
                         continue
                     entry = json.loads(line)
                     device = entry["fields"]["device_id"]

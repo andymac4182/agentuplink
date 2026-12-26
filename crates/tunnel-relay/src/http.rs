@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -4695,7 +4695,7 @@ async fn handle_peer_device_control(
     //
     // As for a device of this relay, one that gives up while it waits is not
     // admitted: the ingress resets the request then.
-    let mut early = None;
+    let mut early = VecDeque::new();
     let registration = tokio::select! {
         biased;
         registration = Box::pin(handle.register_forwarded_control(device, spki, hello)) => registration,
@@ -4732,7 +4732,7 @@ async fn handle_peer_device_control(
             // timeout. Keep one absolute deadline until a peer frame arrives.
             let deadline = last_peer_inbound + peer_idle_timeout;
             let next = async {
-                match early.take() {
+                match early.pop_front() {
                     Some(record) => Ok(Some(record)),
                     None => recv.recv_message_until(deadline).await,
                 }
@@ -4813,14 +4813,17 @@ async fn handle_peer_device_control(
 
 /// As [`device_leaves`], for a device whose socket ends at another relay. The
 /// ingress is silent until it is answered, so its silence ends nothing here.
-async fn peer_device_leaves(
+pub(crate) async fn peer_device_leaves(
     recv: &mut crate::peer_runtime::InboundPeerRecv,
-    early: &mut Option<tunnel_cluster::peer_frame::PeerRecord>,
+    early: &mut VecDeque<tunnel_cluster::peer_frame::PeerRecord>,
 ) {
     let far = tokio::time::Instant::now() + Duration::from_secs(3_600);
-    if let Ok(Some(record)) = recv.recv_message_until(far).await {
-        *early = Some(record);
-        std::future::pending::<()>().await;
+    while let Ok(Some(record)) = recv.recv_message_until(far).await {
+        if early.len() == MOST_EARLY {
+            tracing::debug!(phase = "too_many_early_messages", route = "forwarded");
+            return;
+        }
+        early.push_back(record);
     }
 }
 
@@ -5471,7 +5474,7 @@ async fn handle_control(
     let device = identity.role_id().to_owned();
     // A device that gives up while it waits must not be admitted: it would
     // find its own abandoned session in its way when it comes back (M6-C893).
-    let mut early = None;
+    let mut early = VecDeque::new();
     let registration = tokio::select! {
         biased;
         registration = Box::pin(handle.register_control(identity, hello)) => registration,
@@ -6029,9 +6032,15 @@ async fn send_socket(socket: &mut WebSocket, message: Message) -> bool {
     send_socket_outcome(socket, message).await.is_sent()
 }
 
-/// Wait until the device closes its socket. The first message it sends before
-/// it is admitted is kept in `early`, and nothing after that is read.
-async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut Option<Message>) {
+/// How many messages of a device that is not admitted yet are kept. None is
+/// due before its welcome, and no released exit sends one, so a device that
+/// sends more is taken to have left. Pings don't count.
+pub(crate) const MOST_EARLY: usize = 4;
+
+/// Wait until the device closes its socket, or sends more than [`MOST_EARLY`]
+/// messages. What it sends before it is admitted is kept in `early`. The
+/// socket is read all the time, so that its close is always seen.
+async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut VecDeque<Message>) {
     loop {
         match socket.next().await {
             None | Some(Err(_) | Ok(Message::Close(_))) => return,
@@ -6042,19 +6051,22 @@ async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut Option<Mes
             }
             Some(Ok(Message::Pong(_))) => {}
             Some(Ok(message)) => {
-                *early = Some(message);
-                return std::future::pending().await;
+                if early.len() == MOST_EARLY {
+                    tracing::debug!(phase = "too_many_early_messages", route = "local");
+                    return;
+                }
+                early.push_back(message);
             }
         }
     }
 }
 
-/// The message kept by [`device_leaves`], then those of the socket.
+/// The messages kept by [`device_leaves`], then those of the socket.
 async fn next_after(
-    early: &mut Option<Message>,
+    early: &mut VecDeque<Message>,
     socket: &mut masque::DeviceSocket,
 ) -> Option<Result<Message, ()>> {
-    match early.take() {
+    match early.pop_front() {
         Some(message) => Some(Ok(message)),
         None => socket.next().await,
     }
