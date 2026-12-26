@@ -265,7 +265,9 @@ HEADERS
 ```
 
 Each ingress relay rotates through authorized, eligible devices in UUID order
-for this tenant, caller, group and service. The relay checks fresh ownership,
+for this tenant, caller, group and service. With `exit_groups = "local-first"`
+in its file it prefers its own exits and
+[leaves them only when they are overloaded](exit-groups.md#which-exit-a-call-goes-to). The relay checks fresh ownership,
 uses its local session state or a verified peer route, and rechecks the
 selected service and grant before opening a stream. During a scheduled
 handover, the relay first tries every eligible ready sibling. When
@@ -286,11 +288,13 @@ in-flight response.
   online member, an authorized caller receives HTTP 503 before dispatch.
 - With no visible authorized member, the relay returns HTTP 404. Mixed or
   duplicate selectors are rejected. Direct calls never fall over to a sibling.
-- The relay checks up to 32 visible members per request, two at a time.
-  It checks the service grant before looking up each member's availability.
-  The order in which replies arrive cannot change the round-robin order.
+- One Redis script reads the caller, up to 32 visible members, and each
+  member's grant and owner, on a single relay and with peers alike. The chosen
+  member's grant is then judged as for a call that names the exit. A call that
+  [waited](#when-an-exit-is-full) reads its exit again.
   A failed lookup or timeout stops dispatch, even if a sibling is ready.
   The relay also refuses larger groups before dispatch.
+  See [what a group costs](exit-groups.md#what-a-call-costs).
 - Before reading the body, the ingress relay reserves one request slot on
   the next eligible exit in turn. If A has reached its per-owner limit on
   this relay, a new group request can go to B. When no permitted
@@ -513,12 +517,13 @@ Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control and fi
 - A service record without the setting now means **on**.
 - No earlier release had this setting, so none can have lost an `http_body_zstd = false`. Only builds of the main branch from December 26, 2026, did: they accepted `false` and did not store it, and the catalog does not show it. If you wrote `false` with such a build, run `set-body-zstd --state off` for that service again, with the new program, before you start a new relay. From this version on, `false` is stored and stays.
 - Relays and exits from before this version keep working beside new ones. Their calls stay plain. Even an exit that could compress gets plain bodies until you upgrade it, because it does not know which bodies hold a token.
-- **Upgrade all relays first. Then use the new settings.** An older relay refuses to start with `http_body_zstd` or `http_body_zstd_min_rtt_ms` in its configuration, and does not take a tenant's file with `http_body_zstd`.
+- **Upgrade all relays first. Then use the new settings.** An older relay refuses to start with `http_body_zstd`, `http_body_zstd_min_rtt_ms` or `http_body_zstd_max_busy_percent` in its configuration, and does not take a tenant's file with `http_body_zstd`.
 - **To go back to an older version, take those lines out first.** Records with `http_body_zstd = false` can stay: older relays read them as off.
 
 What to expect:
 
 - **An exit less than 2 ms away gets plain bodies.** That is an exit in the relay's own data centre or on the same machine, where compressing costs more time than it saves. The relay takes the shortest round trip of its Pings to that exit, one every 10 seconds, so the first calls after an exit connects are compressed wherever it is. Set `http_body_zstd_min_rtt_ms` at the top level of the relay configuration to another distance, up to 1000. With `0` it compresses at any distance, for example to pay for less traffic between two zones.
+- **A relay that is at least 85% busy opens new calls without compression**, until its load has fallen to about half of that. Set `http_body_zstd_max_busy_percent` at the top level of the relay configuration to another limit, from 1 to 100. `100` never stops. [What it does, measured](compression.md#a-busy-relay).
 - Only the leg between relay and exit gets smaller. Calls from the client to the relay, and from the exit to the origin, do not change.
 - It helps most when the connection cannot yet carry a whole body in one round trip: a new connection, a long distance or a large body.
 - Pieces under 512 bytes, such as single chat tokens, go plain. So do images, archives and other content that is compressed already.

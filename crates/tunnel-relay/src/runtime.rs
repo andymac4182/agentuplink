@@ -392,6 +392,9 @@ pub enum StreamTerminalCause {
     /// is closed.  It is read from the drain path itself, never from a
     /// session that merely happens to be shutting down.
     PlannedDrain,
+    /// Redis gave this relay no answer, and the permission that the stream had
+    /// from its last answer ran out (M6-C906).
+    PermissionRanOut,
 }
 
 /// A bounded, payload-free latch for one logical consumer stream's terminal

@@ -70,7 +70,7 @@ mod terminal_ack;
 pub(crate) use m2_http::HttpPoolScope;
 mod stream_state;
 use crate::http_forward::{HttpActorRequest, HttpHandlers};
-pub(crate) use candidate_redial::UpgradeRefusal;
+pub(crate) use candidate_redial::{NotOpened, UpgradeRefusal};
 use candidate_warm::{
     CandidateWarm, FillerWrite, WARM_CLOSE_LIMIT, WarmEvent, WarmReading, WarmTotals, WarmWriting,
 };
@@ -150,6 +150,15 @@ const M2_CRITICAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const M2_STREAM_FORGET_REVALIDATION_TIMEOUT: Duration = M2_CRITICAL_CONTROL_TIMEOUT;
 const M2_WRITER_TIMEOUT: Duration = Duration::from_secs(5);
 const M2_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// One part in this many of the window pool and its places may be held by calls
+/// that are answered and wait for the end of their request, on top of what the
+/// open calls hold.
+///
+/// The relay lets go of such a call when it reads the answer's FIN. Its OPEN
+/// for the next one comes on the control socket and can overtake the last
+/// request frame on the data socket. Without this the exit then refuses a call
+/// that the relay had a place for.
+const ENDING_CALLS_PART: usize = 4;
 const M2_DEADLINE_POLL: Duration = Duration::from_millis(100);
 /// A negotiated HTTP reclaim notice is advisory and noncritical, but its
 /// stream IDs must remain bounded while the control writer is full.  The
@@ -2552,6 +2561,14 @@ struct M2Actor {
     /// by the noncritical control writer. Kept sorted for deterministic
     /// bounded batches and retried on the ordinary deadline tick.
     pending_http_reclaims: BTreeSet<u64>,
+    /// Streams whose waiting reader may have something to read. Emptied at
+    /// the end of every turn; see `serve_due_readers`.
+    due_readers: Vec<u64>,
+    /// Ended streams that owe their carrier nothing any more; see
+    /// `refresh_forget_proofs_of`.
+    due_proofs: Vec<u64>,
+    /// A frame of this turn changed the status; see `publish_frame_status`.
+    status_due: bool,
     /// When this session first refused an OPEN because its retention (the
     /// OPEN journal, or the retained stream table full of terminal streams)
     /// was exhausted, reset by the next reclamation (task row M7-C95).
@@ -2601,6 +2618,14 @@ struct PendingCriticalControl {
     deadline: DualDeadline,
     bytes: usize,
 }
+
+/// How many more queued messages one turn of the session's loop handles, and
+/// for how long after its begin it starts another. Control (a revocation is
+/// one) and the deadlines wait for the message in hand, as they always did,
+/// and for no more than this time besides. A stop is looked for before each
+/// message.
+const READY_BATCH: usize = 16;
+const READY_TIME: Duration = Duration::from_micros(250);
 
 mod admission;
 mod authorization_refresh;
@@ -2855,6 +2880,9 @@ async fn run_m2_session(
         pending_retire: None,
         pending_forgets: BTreeMap::new(),
         pending_http_reclaims: BTreeSet::new(),
+        due_readers: Vec::new(),
+        due_proofs: Vec::new(),
+        status_due: false,
         open_retention_exhausted_since: None,
         open_retention_paused_at: None,
         #[cfg(test)]
@@ -2999,13 +3027,21 @@ async fn run_m2_session(
                 }
             }
             Some(request) = http_requests_rx.recv() => {
+                let turn = Instant::now();
                 if let Err(error) = actor.handle_http_request(request).await {
+                    break Err(error);
+                }
+                if let Err(error) = actor.drain_ready(turn, &mut http_requests_rx, &mut events_rx).await {
                     break Err(error);
                 }
             }
             event = events_rx.recv() => {
                 let Some(event) = event else { break Err(ClientError::Transport { scope: "data actor", detail: "event channel closed".to_owned() }); };
+                let turn = Instant::now();
                 if let Err(error) = actor.handle_event(event).await {
+                    break Err(error);
+                }
+                if let Err(error) = actor.drain_ready(turn, &mut http_requests_rx, &mut events_rx).await {
                     break Err(error);
                 }
             }
@@ -3013,13 +3049,11 @@ async fn run_m2_session(
             // retries the queue below and cancels this capacity reservation.
             () = writer_wait.changed(&actor.active, &actor.data_budget), if writer_wait != WriterWait::Idle => {}
         }
-        if let Err(error) = actor.progress_http_openings().await {
+        if let Err(error) = actor.finish_step().await {
             break Err(error);
         }
-        if actor.openings.retire_failed {
-            break Err(ClientError::Protocol(
-                "HTTP opening escrow could not be reset during admission freeze".to_owned(),
-            ));
+        if let Err(error) = actor.serve_due_readers().await {
+            break Err(error);
         }
         writer_wait =
             if actor.pending_outputs.is_empty() && actor.active.pending_controls.is_empty() {
@@ -3030,6 +3064,7 @@ async fn run_m2_session(
                     Err(error) => break Err(error),
                 }
             };
+        actor.publish_due_status();
         #[cfg(test)]
         tests::c240_actor_loop::observe(&actor, None);
     };
@@ -3744,23 +3779,34 @@ impl M2Actor {
     /// Ordinary HTTP counters are sampled on the maintenance tick by
     /// flush_maintenance_outputs, even if no new frames arrive. Keep control,
     /// terminals, and the entire handover immediately visible.
-    fn publish_frame_status(&self, id: u64, kind: FrameKind) {
+    ///
+    /// Outside a handover the frames of one turn share the snapshot at its
+    /// end: a small call has several, and nobody can act on the ones between.
+    fn publish_frame_status(&mut self, id: u64, kind: FrameKind) {
+        if self.rotation.phase() != RotationPhase::Active || self.recovery.is_some() {
+            self.publish_status();
+            return;
+        }
         if matches!(
             kind,
             FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate
-        ) && self.rotation.phase() == RotationPhase::Active
-            && self.recovery.is_none()
-            && self.streams.get(&id).is_some_and(|s| {
-                s.operation == HTTP_FORWARD_OPERATION
-                    && s.is_http()
-                    && !s.terminal()
-                    && s.auth.is_current()
-                    && !s.input.reset()
-            })
-        {
+        ) && self.streams.get(&id).is_some_and(|s| {
+            s.operation == HTTP_FORWARD_OPERATION
+                && s.is_http()
+                && !s.terminal()
+                && s.auth.is_current()
+                && !s.input.reset()
+        }) {
             return;
         }
-        self.publish_status();
+        self.status_due = true;
+    }
+
+    /// Publish what the frames of this turn changed.
+    fn publish_due_status(&mut self) {
+        if std::mem::take(&mut self.status_due) {
+            self.publish_status();
+        }
     }
 
     fn connection_status(&self) -> ConnectionStatus {
@@ -3940,6 +3986,7 @@ impl M2Actor {
             candidate_warm: self.warm_totals.snapshot(),
             control_queue: self.control_queue_counts,
             http_body_zstd: self.http_body_zstd.snapshot(),
+            tcp_start: self.config.connection.tcp_start_counts(),
             fs: self.fs_counters,
             open_refusals_sent: self.open_refusals_sent,
             recovery_attempt,
@@ -5020,6 +5067,49 @@ impl M2Actor {
         Ok(())
     }
 
+    /// What every handled message is followed by.
+    async fn finish_step(&mut self) -> Result<(), ClientError> {
+        self.progress_http_openings().await?;
+        if self.openings.retire_failed {
+            return Err(ClientError::Protocol(
+                "HTTP opening escrow could not be reset during admission freeze".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Handle what is queued already behind the message that began `turn`, up
+    /// to [`READY_BATCH`] more and within [`READY_TIME`], before the loop
+    /// looks at its other sources again. Looking costs more than most
+    /// messages do. Requests go first, as in the loop.
+    async fn drain_ready(
+        &mut self,
+        turn: Instant,
+        requests: &mut mpsc::Receiver<HttpActorRequest>,
+        events: &mut mpsc::Receiver<ActorEvent>,
+    ) -> Result<(), ClientError> {
+        for _ in 0..READY_BATCH {
+            if self.cancellation.is_cancelled() || turn.elapsed() >= READY_TIME {
+                break;
+            }
+            let request = requests.try_recv();
+            let event = match &request {
+                Ok(_) => None,
+                Err(_) => events.try_recv().ok(),
+            };
+            if request.is_err() && event.is_none() {
+                break;
+            }
+            self.finish_step().await?;
+            if let Ok(request) = request {
+                self.handle_http_request(request).await?;
+            } else if let Some(event) = event {
+                self.handle_event(event).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_event(&mut self, event: ActorEvent) -> Result<(), ClientError> {
         match event {
             ActorEvent::Data(event) => self.handle_carrier_event(event).await,
@@ -5777,12 +5867,19 @@ impl M2Actor {
         } else {
             tunnel_http_bridge::stream::ResponseBudget::extended()
         };
-        for window in self
+        let mut ending_places = budget.slots() / ENDING_CALLS_PART;
+        let mut ending_bytes = budget.pool() / ENDING_CALLS_PART;
+        for (stream, window) in self
             .streams
             .values()
-            .filter_map(M2Stream::active_http_receive_window)
+            .filter_map(|stream| Some((stream, stream.active_http_receive_window()?)))
         {
-            budget.reserve(window);
+            if stream.is_ending_http() && ending_places > 0 && window <= ending_bytes {
+                ending_places -= 1;
+                ending_bytes -= window;
+            } else {
+                budget.reserve(window);
+            }
         }
         budget.can_reserve(usize::try_from(open.initial_receive_window).unwrap_or(usize::MAX))
     }
@@ -6815,6 +6912,8 @@ impl M2Actor {
                         }
                         if let Some(http) = stream.http.as_mut() {
                             http.note_confirmation(deadline.min(stream.auth.operation_deadline));
+                            // It can hold input from before the challenge.
+                            self.due_readers.push(stream_id);
                         }
                         (std::mem::take(&mut stream.pending), stream.pending_bytes)
                     }
@@ -7382,7 +7481,7 @@ impl M2Actor {
         // itself on barriers.  A reset barrier is re-queued when its proof
         // completes (`refresh_pending_forget_proofs`) or by the deadline tick
         // (task row M6-C159).
-        self.refresh_pending_forget_proofs()?;
+        self.refresh_forget_proofs_of(&[])?;
         self.queue_pending_forget_barriers(vec![stream_id])?;
         self.publish_status();
         Ok(())
@@ -7855,9 +7954,24 @@ impl M2Actor {
     /// 110 -- 126 of 128 journal entries held by FORGETs with no barrier
     /// queued (measured locally and on hosted Linux).
     fn refresh_pending_forget_proofs(&mut self) -> Result<(), ClientError> {
+        let stream_ids = self.pending_forgets.keys().copied().collect::<Vec<_>>();
+        self.refresh_forget_proofs_of(&stream_ids)
+    }
+
+    /// [`Self::refresh_pending_forget_proofs`] for the streams named, and for
+    /// those whose own deferred ACK or window has gone out since.
+    ///
+    /// A data frame changes the proof of its own stream alone. Looking at
+    /// every ended call for every frame cost more the busier an exit was. The
+    /// tick still looks at all of them, and it alone gives one up.
+    fn refresh_forget_proofs_of(&mut self, stream_ids: &[u64]) -> Result<(), ClientError> {
         let mut converged = Vec::new();
         let now = Instant::now();
-        for (&stream_id, pending) in &self.pending_forgets {
+        let due = std::mem::take(&mut self.due_proofs);
+        for stream_id in stream_ids.iter().chain(&due).copied() {
+            let Some(pending) = self.pending_forgets.get(&stream_id) else {
+                continue;
+            };
             let Some(deadline) = pending.proof.deadline() else {
                 continue;
             };
@@ -8065,7 +8179,8 @@ impl M2Actor {
         key: Option<&CarrierKey>,
     ) -> Result<(), ClientError> {
         self.retarget_pending_forgets_to_live_carriers();
-        self.refresh_pending_forget_proofs()?;
+        // The proofs of the streams found ready are checked in full below.
+        self.refresh_forget_proofs_of(&[])?;
         let phase = self.rotation.phase();
         let ready = self
             .pending_forgets
@@ -8670,7 +8785,22 @@ impl M2Actor {
                             .get(&stream_id)
                             .is_some_and(|peer| peer.last_emitted == received_cursor)
                 });
-            if (replay_fence || matches!(frame_kind, FrameKind::Fin | FrameKind::Reset))
+            // While the answer to an HTTP request is still to come, its first
+            // frame can carry that ACK as well: the owner's proof also waits
+            // for this connector's own terminal, and that frame acknowledges
+            // all that was received. An answer that takes longer than a tick
+            // leaves the ACK to the tick.
+            let rides_with_the_answer = frame_kind == FrameKind::Fin
+                && self.rotation.phase() == RotationPhase::Active
+                && self.recovery.is_none()
+                && self.streams.get(&stream_id).is_some_and(|stream| {
+                    stream.operation == HTTP_FORWARD_OPERATION
+                        && !stream.output.fin()
+                        && !stream.output.reset()
+                });
+            if (replay_fence
+                || matches!(frame_kind, FrameKind::Fin | FrameKind::Reset)
+                    && !rides_with_the_answer)
                 && !has_pending_output_for_stream(&self.pending_outputs, stream_id)
             {
                 self.flush_pending_carrier_controls_matching(&key, Some(stream_id))?;
@@ -8693,7 +8823,7 @@ impl M2Actor {
         // the next 100 ms deadline tick, which otherwise holds every such
         // FORGET's journal entry that long and caps one device near 128
         // entries per tick (task row M6-C159, measured on hosted Linux).
-        self.refresh_pending_forget_proofs()?;
+        self.refresh_forget_proofs_of(&[stream_id])?;
         self.publish_frame_status(stream_id, status_kind);
         Ok(())
     }
@@ -8771,10 +8901,12 @@ impl M2Actor {
                 "window update for unknown stream".to_owned(),
             ));
         };
-        let mut current = stream
-            .sequence
-            .direction(Direction::RelayToConnector)
-            .receive_credit();
+        let incoming = stream.sequence.direction(Direction::RelayToConnector);
+        if incoming.receive_terminal_sequence() == Some(incoming.recv_contiguous()) {
+            // Everything has arrived. The relay has no use for more credit.
+            return Ok(());
+        }
+        let mut current = incoming.receive_credit();
         // A replacement can still owe the previous limit. Add each fresh
         // release once to the largest outstanding limit, never to a stale
         // copy of the last advertised credit (M6-C561).
@@ -9050,6 +9182,9 @@ impl M2Actor {
                     .is_some_and(|control| control.is_empty())
             {
                 carrier.pending_controls.remove(&stream_id);
+                if self.pending_forgets.contains_key(&stream_id) {
+                    self.due_proofs.push(stream_id);
+                }
             }
         }
         Ok(())
@@ -9347,7 +9482,7 @@ impl M2Actor {
             && self
                 .streams
                 .get(&stream_id)
-                .is_some_and(M2Stream::is_streaming)
+                .is_some_and(|stream| stream.is_streaming())
         {
             return Err(ClientError::Protocol(
                 "echo record output exceeded bound".to_owned(),
@@ -9518,6 +9653,29 @@ impl M2Actor {
         Ok(())
     }
 
+    /// Every frame acknowledges what was received before it, so an ACK that
+    /// waited on the same carrier has nothing left to say.
+    fn settle_carried_ack(&mut self, stream_id: u64, ack: u64) {
+        let std::collections::btree_map::Entry::Occupied(mut control) =
+            self.active.pending_controls.entry(stream_id)
+        else {
+            return;
+        };
+        if control
+            .get()
+            .acknowledged
+            .is_some_and(|waiting| waiting <= ack)
+        {
+            control.get_mut().acknowledged = None;
+        }
+        if control.get().is_empty() {
+            control.remove();
+            if self.pending_forgets.contains_key(&stream_id) {
+                self.due_proofs.push(stream_id);
+            }
+        }
+    }
+
     fn emit_output_now(&mut self, output: &mut PendingOutput) -> Result<(), ClientError> {
         let critical = matches!(
             output.kind,
@@ -9662,6 +9820,7 @@ impl M2Actor {
             bytes_len: encoded_len,
             budget,
         }));
+        self.settle_carried_ack(output.stream_id, ack);
         self.publish_frame_status(output.stream_id, output.kind);
         Ok(())
     }
@@ -9835,20 +9994,35 @@ impl M2Actor {
             // inside the sooner of this attempt's deadline and the ticket's
             // lifetime; see `candidate_redial`.  Every path that supersedes
             // the attempt aborts and joins this task first.
+            // M7-C260: a recovery candidate that did not reach a relay is
+            // redialled too.  A scheduled one is not: its old carrier still
+            // works, and the owner is told at once (E1-41).
+            let mut reach_within = candidate_redial::REACH;
+            let (data_url, tls, ticket, stop) = (&data_url, &tls, &ticket, &cancellation);
             let socket = candidate_redial::dial_outcome(
-                || async {
-                    let mut refusal = None;
-                    super::open_socket_noting_refusal(
-                        &data_url,
-                        tls.clone(),
-                        Some(&ticket),
-                        super::DATA_SUBPROTOCOL,
-                        MAX_FRAME_LEN,
-                        &cancellation,
-                        &mut refusal,
-                    )
-                    .await
-                    .map_err(|_| refusal)
+                || {
+                    let mut dial = super::reach::Dial {
+                        reach_within: recovery.then_some(reach_within),
+                        not_opened: None,
+                    };
+                    reach_within = reach_within.saturating_mul(2);
+                    async move {
+                        super::open_socket_noting_refusal(
+                            data_url,
+                            tls.clone(),
+                            Some(ticket),
+                            super::DATA_SUBPROTOCOL,
+                            MAX_FRAME_LEN,
+                            stop,
+                            &mut dial,
+                        )
+                        .await
+                        .map_err(|_| {
+                            dial.not_opened.filter(|reason| {
+                                recovery || *reason != candidate_redial::NotOpened::Unreached
+                            })
+                        })
+                    }
                 },
                 dial_timeout,
                 &cancellation,
@@ -11385,7 +11559,7 @@ impl M2Actor {
             && self
                 .streams
                 .get(&stream_id)
-                .is_some_and(M2Stream::awaiting_initial_http_grant);
+                .is_some_and(|stream| stream.awaiting_initial_http_grant());
         // A stream may be invalidated while its bounded first-flight frames
         // still await the actor's escrow-drain turn.  The terminal RESET
         // below is the visible refusal; clear private escrow without emitting
@@ -12262,7 +12436,7 @@ mod tests {
         sync::{Notify, watch},
         time::timeout,
     };
-    use tokio_tungstenite::{WebSocketStream, accept_async, connect_async};
+    use tokio_tungstenite::{WebSocketStream, accept_async};
 
     const TEST_OWNER_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -12468,6 +12642,9 @@ mod tests {
             pending_retire: None,
             pending_forgets: BTreeMap::new(),
             pending_http_reclaims: BTreeSet::new(),
+            due_readers: Vec::new(),
+            due_proofs: Vec::new(),
+            status_due: false,
             open_retention_exhausted_since: None,
             open_retention_paused_at: None,
             #[cfg(test)]
@@ -14848,12 +15025,13 @@ mod tests {
         );
         let mut frames = Vec::new();
         while let Ok(CarrierCommand::Frame(frame)) = rx.try_recv() {
-            frames.push(Frame::decode(&frame.bytes).unwrap().kind);
+            let frame = Frame::decode(&frame.bytes).unwrap();
+            frames.push((frame.kind, frame.ack));
         }
-        assert_eq!(
-            frames,
-            [FrameKind::Data, FrameKind::Ack, FrameKind::WindowUpdate]
-        );
+        // The retained DATA goes first and brings the ACK with it.
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], (FrameKind::Data, 1));
+        assert_eq!(frames[1].0, FrameKind::WindowUpdate);
         assert!(actor.active.pending_controls.is_empty());
     }
 
@@ -14930,7 +15108,8 @@ mod tests {
                 frames.push(Frame::decode(&frame.bytes).expect("deferred frame should decode"));
             }
         }
-        assert_eq!(frames.len(), 5);
+        // No ACK of its own: the first retained DATA acknowledges all three.
+        assert_eq!(frames.len(), 4);
         assert_eq!(frames[0].kind, FrameKind::Data);
         assert_eq!(frames[1].kind, FrameKind::Data);
         assert_eq!(frames[2].kind, FrameKind::Fin);
@@ -14939,11 +15118,10 @@ mod tests {
         assert_eq!(frames[2].sequence, 3);
         assert_eq!(frames[0].payload, first);
         assert_eq!(frames[1].payload, second);
-        assert_eq!(frames[3].kind, FrameKind::Ack);
-        assert_eq!(frames[3].ack, 3);
-        assert_eq!(frames[4].kind, FrameKind::WindowUpdate);
+        assert!(frames[..3].iter().all(|frame| frame.ack == 3));
+        assert_eq!(frames[3].kind, FrameKind::WindowUpdate);
         assert_eq!(
-            frames[4].window,
+            frames[3].window,
             1_024 + first.len() as u64 + second.len() as u64
         );
     }
@@ -15424,16 +15602,22 @@ mod tests {
         );
 
         // A FIN on the response direction does not free the initial
-        // receive window if request DATA can still arrive.
-        let mut early = http_stream_awaiting_response(33, 512 * 1024);
-        early.sequence = StreamState::new(33, 512 * 1024).expect("upload open");
-        early
-            .output
-            .transition(OutputEvent::FinSequenced)
-            .expect("early reply");
-        actor.streams.insert(33, early);
+        // receive window if request DATA can still arrive. A quarter of the
+        // pool lets a few such calls off, here ten of 512 KiB.
+        for stream_id in 33..=43 {
+            assert!(actor.http_open_within_window_policy(&elevated));
+            let mut early = http_stream_awaiting_response(stream_id, 512 * 1024);
+            early.sequence = StreamState::new(stream_id, 512 * 1024).expect("upload open");
+            early
+                .output
+                .transition(OutputEvent::FinSequenced)
+                .expect("early reply");
+            actor.streams.insert(stream_id, early);
+        }
         assert!(!actor.http_open_within_window_policy(&elevated));
-        actor.streams.remove(&33);
+        for stream_id in 33..=43 {
+            actor.streams.remove(&stream_id);
+        }
 
         let mut filesystem = http_stream_awaiting_response(200, 1024 * 1024);
         filesystem.operation = FS_STREAM_OPERATION.to_owned();
@@ -15494,6 +15678,50 @@ mod tests {
         }
     }
 
+    /// The relay had the last place and the last window for the next call. The
+    /// exit had not read the end of the ones before.
+    #[test]
+    fn calls_that_only_wait_for_the_end_of_their_request_keep_no_place_from_the_next() {
+        let (mut actor, ..) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        actor.http_window = tunnel_protocol::HttpWindow::MiB1;
+        actor.http_window_large_pool = true;
+        actor.http_open_256_enabled = true;
+        let window = 84 * 1024;
+        let answer = |actor: &mut M2Actor, stream_id| {
+            let stream = actor.streams.get_mut(&stream_id).expect("stream");
+            stream
+                .output
+                .transition(OutputEvent::FinSequenced)
+                .expect("answered");
+        };
+        for stream_id in 1..=256 {
+            let mut stream = http_stream_awaiting_response(stream_id, window);
+            stream.sequence = StreamState::new(stream_id, window).expect("request open");
+            actor.streams.insert(stream_id, stream);
+        }
+        let next = http_open(1_000, window);
+        assert!(!actor.http_open_within_window_policy(&next));
+        // Each answered call makes room for one more, up to a quarter.
+        for stream_id in 1..=64 {
+            answer(&mut actor, stream_id);
+            assert!(actor.http_open_within_window_policy(&next), "{stream_id}");
+            let sibling = 1_000 + stream_id;
+            actor
+                .streams
+                .insert(sibling, http_stream_awaiting_response(sibling, window));
+        }
+        answer(&mut actor, 65);
+        assert!(!actor.http_open_within_window_policy(&next));
+        // The end of one request frees its share.
+        let end = Frame::reset(1, 1, 1, 1, 0, tunnel_protocol::reset_reason::CANCELLED);
+        let stream = actor.streams.get_mut(&1).expect("stream");
+        stream
+            .sequence
+            .receive_frame(Direction::RelayToConnector, &end)
+            .expect("the end of the request");
+        assert!(actor.http_open_within_window_policy(&next));
+    }
+
     #[test]
     fn asymmetric_http_fallback_counts_early_reply_until_the_request_reset_is_ordered() {
         let (mut actor, ..) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
@@ -15523,10 +15751,27 @@ mod tests {
                 .expect("buffer reset");
             assert_eq!(early.active_http_receive_window(), Some(receive as usize));
             actor.streams.insert(64, early);
+            // One call in this state is let off, but not one for each place.
             let mut sibling = test_open(65);
             sibling.initial_send_window = 128 * 1024;
             sibling.initial_receive_window = 128 * 1024;
+            assert!(actor.http_open_within_window_policy(&sibling));
+            let mut more = Vec::new();
+            for stream_id in 100..140 {
+                let mut early = http_stream_awaiting_response(stream_id, receive);
+                early.sequence =
+                    StreamState::with_credits(stream_id, send, receive).expect("request open");
+                early
+                    .output
+                    .transition(OutputEvent::FinSequenced)
+                    .expect("early reply");
+                actor.streams.insert(stream_id, early);
+                more.push(stream_id);
+            }
             assert!(!actor.http_open_within_window_policy(&sibling));
+            for stream_id in more {
+                actor.streams.remove(&stream_id);
+            }
             let stream = actor.streams.get_mut(&64).expect("early reply");
             stream
                 .sequence
@@ -23037,7 +23282,7 @@ mod tests {
             .map_err(|error| format!("test websocket listener should have an address: {error}"))?;
         let result = timeout(TEST_SETUP_TIMEOUT, async {
             let client = async {
-                connect_async(format!("ws://{address}"))
+                super::super::plain_test_socket(address)
                     .await
                     .map_err(|error| format!("test websocket client handshake failed: {error}"))
             };
@@ -23054,10 +23299,7 @@ mod tests {
         })
         .await
         .map_err(|_| "test websocket setup exceeded its bounded deadline".to_owned())??;
-        #[cfg(feature = "masque")]
-        return Ok((result.0.0.into(), result.1));
-        #[cfg(not(feature = "masque"))]
-        Ok((result.0.0, result.1))
+        Ok(result)
     }
 
     fn runtime_welcome() -> tunnel_protocol::Welcome {
@@ -24596,6 +24838,7 @@ mod tests {
                             .handle_http_request(HttpActorRequest::Write {
                                 stream_id: 1,
                                 data: vec![3; len],
+                                fin: false,
                                 reply: write,
                             })
                             .await

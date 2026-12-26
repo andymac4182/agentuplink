@@ -141,18 +141,68 @@ async fn receive_h2(body: &mut h2::RecvStream) -> Result<Option<Bytes>, PeerTran
     Ok(None)
 }
 
+/// The send half of an HTTP/3 request or answer.
+///
+/// QUIC ends a send half that is dropped as if it were complete. So when
+/// whoever writes gives up, or is stopped with its connection, the other relay
+/// would take the part it got for the whole. HTTP/2 resets the stream then,
+/// and so does this.
+pub(super) struct H3Tx<S: H3Send> {
+    stream: S,
+    ended: bool,
+}
+
+pub(super) trait H3Send {
+    fn reset(&mut self, code: h3::error::Code);
+}
+
+impl H3Send for ClientSendStream {
+    fn reset(&mut self, code: h3::error::Code) {
+        self.stop_stream(code);
+    }
+}
+
+impl H3Send for ServerSendStream {
+    fn reset(&mut self, code: h3::error::Code) {
+        self.stop_stream(code);
+    }
+}
+
+impl<S: H3Send> H3Tx<S> {
+    pub(super) const fn new(stream: S) -> Self {
+        Self {
+            stream,
+            ended: false,
+        }
+    }
+
+    fn stop(&mut self, code: h3::error::Code) {
+        self.ended = true;
+        self.stream.reset(code);
+    }
+}
+
+impl<S: H3Send> Drop for H3Tx<S> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.stop(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
+    }
+}
+
 // The large variant is the default transport's, so boxing it would only add an
 // allocation to every request.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum ClientTx {
-    H3(ClientSendStream),
+    H3(H3Tx<ClientSendStream>),
     H2(h2::SendStream<Bytes>),
 }
 
 impl ClientTx {
     pub(super) async fn send_data(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
         match self {
-            Self::H3(stream) => stream
+            Self::H3(tx) => tx
+                .stream
                 .send_data(chunk)
                 .await
                 .map_err(classify_client_stream_error),
@@ -162,7 +212,11 @@ impl ClientTx {
 
     pub(super) async fn finish(&mut self) -> Result<(), PeerTransportError> {
         match self {
-            Self::H3(stream) => stream.finish().await.map_err(classify_client_stream_error),
+            Self::H3(tx) => {
+                let finished = tx.stream.finish().await;
+                tx.ended |= finished.is_ok();
+                finished.map_err(classify_client_stream_error)
+            }
             Self::H2(stream) => stream
                 .send_data(Bytes::new(), true)
                 .map_err(|error| classify_h2_error(&error)),
@@ -171,7 +225,7 @@ impl ClientTx {
 
     pub(super) fn cancel(&mut self) {
         match self {
-            Self::H3(stream) => stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED),
+            Self::H3(tx) => tx.stop(h3::error::Code::H3_REQUEST_CANCELLED),
             Self::H2(stream) => stream.send_reset(h2::Reason::CANCEL),
         }
     }
@@ -240,7 +294,7 @@ pub(super) enum H2Reply {
 // As for `ClientTx`.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum ServerTx {
-    H3(ServerSendStream),
+    H3(H3Tx<ServerSendStream>),
     H2(H2Reply),
 }
 
@@ -262,7 +316,10 @@ impl ServerTx {
         response: Response<()>,
     ) -> Result<(), PeerTransportError> {
         match self {
-            Self::H3(stream) => stream.send_response(response).await.map_err(server_error),
+            Self::H3(tx) => {
+                let sent = tx.stream.send_response(response).await;
+                sent.map_err(server_error)
+            }
             Self::H2(reply) => {
                 let H2Reply::Head(head) = reply else {
                     return Err(ended());
@@ -276,7 +333,7 @@ impl ServerTx {
 
     pub(super) async fn send_data(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
         match self {
-            Self::H3(stream) => stream.send_data(chunk).await.map_err(server_error),
+            Self::H3(tx) => tx.stream.send_data(chunk).await.map_err(server_error),
             Self::H2(H2Reply::Body(body)) => send_h2(body, chunk).await.map_err(server_h2_error),
             Self::H2(H2Reply::Head(_)) => Err(ended()),
         }
@@ -284,7 +341,11 @@ impl ServerTx {
 
     pub(super) async fn finish(&mut self) -> Result<(), PeerTransportError> {
         match self {
-            Self::H3(stream) => stream.finish().await.map_err(server_error),
+            Self::H3(tx) => {
+                let finished = tx.stream.finish().await;
+                tx.ended |= finished.is_ok();
+                finished.map_err(server_error)
+            }
             Self::H2(H2Reply::Body(body)) => {
                 body.send_data(Bytes::new(), true).map_err(server_error)
             }
@@ -311,7 +372,7 @@ impl ServerTx {
 
     fn stop(&mut self, h3: h3::error::Code, h2: h2::Reason) {
         match self {
-            Self::H3(stream) => stream.stop_stream(h3),
+            Self::H3(tx) => tx.stop(h3),
             Self::H2(H2Reply::Head(head)) => head.send_reset(h2),
             Self::H2(H2Reply::Body(body)) => body.send_reset(h2),
         }

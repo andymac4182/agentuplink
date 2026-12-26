@@ -36,6 +36,8 @@ use tunnel_transport::{
 
 const SERVER_NAME: &str = "relay.test";
 const CANARY: &[u8] = b"synthetic-canary-that-must-not-show";
+/// How a `/fail` request ends.
+const ONE_OF_MANY: &str = "one of many";
 const PATIENCE: Duration = Duration::from_secs(10);
 
 const TCP: [PeerCarrier; 4] = [
@@ -107,6 +109,28 @@ fn pins(leaves: &[&Leaf]) -> SharedPeerPins {
         .expect("shared pins")
 }
 
+/// Both sockets at one port, held from here on.  Another test can have the
+/// port that one of them was given for the other.
+async fn at_one_port() -> TestResult<(UdpSocket, TcpListener)> {
+    loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        match UdpSocket::bind(tcp.local_addr()?).await {
+            Ok(udp) => return Ok((udp, tcp)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn quic_endpoint(config: quinn::ServerConfig, socket: UdpSocket) -> TestResult<quinn::Endpoint> {
+    Ok(quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(config),
+        socket.into_std()?,
+        Arc::new(quinn::TokioRuntime),
+    )?)
+}
+
 struct Server {
     tcp: SocketAddr,
     udp: SocketAddr,
@@ -153,13 +177,25 @@ impl Server {
         limits: PeerTransportLimits,
         accepts: &[PeerCarrier],
     ) -> TestResult<Self> {
+        let sockets = (UdpSocket::bind(udp).await?, TcpListener::bind(tcp).await?);
+        Self::start_with(sockets, pki, leaf, approved, limits, accepts)
+    }
+
+    fn start_with(
+        (udp, tcp): (UdpSocket, TcpListener),
+        pki: &Pki,
+        leaf: &Leaf,
+        approved: SharedPeerPins,
+        limits: PeerTransportLimits,
+        accepts: &[PeerCarrier],
+    ) -> TestResult<Self> {
         let identity = pki.identity(leaf);
         let mut quic = identity.quinn_server_config(pki.ca.pem().as_bytes())?;
         limits.apply_to_server_config(&mut quic)?;
-        let endpoint = quinn::Endpoint::server(quic, udp)?;
+        let endpoint = quic_endpoint(quic, udp)?;
         let udp = endpoint.local_addr()?;
         let listener = PeerTcpListener::new(
-            TcpListener::bind(tcp).await?,
+            tcp,
             identity.tcp_server_config(pki.ca.pem().as_bytes())?,
             accepts,
         );
@@ -201,6 +237,12 @@ impl Server {
                             count.fetch_add(1, Ordering::SeqCst);
                             echo(stream).await
                         }
+                        "/fail" => {
+                            // Answered in full, and then it says so.
+                            count.fetch_add(1, Ordering::SeqCst);
+                            echo(stream).await?;
+                            Err(PeerTransportError::H3(ONE_OF_MANY.to_owned()))
+                        }
                         "/keep" => {
                             // Done with the request, but not with its place.
                             stream.cancel();
@@ -214,6 +256,15 @@ impl Server {
                             held.notify_one();
                             let _ = released.wait_for(|released| *released).await;
                             result
+                        }
+                        "/break" => {
+                            // An owner that gives up in the middle of its
+                            // answer, without a word.
+                            let (mut send, _recv) = stream.split();
+                            send.send_response(Response::new(())).await?;
+                            send.send_chunk(Bytes::from_static(b"a part")).await?;
+                            let _ = released.wait_for(|released| *released).await;
+                            Ok(())
                         }
                         "/cancel" => {
                             stream.cancel();
@@ -657,6 +708,39 @@ async fn other_traffic_on_the_port_gets_nowhere() -> TestResult {
     let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http2)?;
     assert_eq!(exchange(&client, server.tcp, "/echo", b"x").await?, b"x");
     server.stop().await
+}
+
+/// Whoever stops in the middle of a request or an answer has not finished it,
+/// and the other side does not take the part for the whole.
+#[tokio::test]
+async fn what_breaks_off_does_not_look_complete() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    for carrier in PeerCarrier::ALL {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+
+        let mut request = client.open(destination.clone(), post("/hold")).await?;
+        request.send_chunk(Bytes::from_static(b"a part")).await?;
+        timeout(PATIENCE, server.held.notified()).await?;
+        let mut answer = client.open(destination, post("/break")).await?;
+        timeout(PATIENCE, answer.recv_response()).await??;
+        let part = timeout(PATIENCE, answer.recv_chunk()).await??;
+        assert_eq!(part.expect("a part").len(), 6, "{carrier}");
+
+        drop(request);
+        let mut whole = server.whole.clone();
+        server.release.send_replace(true);
+        let ended = timeout(PATIENCE, answer.recv_chunk()).await?;
+        assert!(ended.is_err(), "{carrier}: {ended:?}");
+        let whole = timeout(PATIENCE, whole.wait_for(Option::is_some)).await??;
+        assert_eq!(*whole, Some(false), "{carrier}");
+        drop(whole);
+        server.stop().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1240,19 +1324,23 @@ async fn a_relay_that_is_starting_is_reached_as_soon_as_it_is_there() -> TestRes
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
     let limits = PeerTransportLimits::default();
-    // Its TCP port refuses at first, and nothing answers over UDP at all.
-    let free = TcpListener::bind("127.0.0.1:0").await?;
-    let address = free.local_addr()?;
-    let _silent = UdpSocket::bind(address).await?;
-    drop(free);
+    // Its TCP port refuses at first, for nothing listens at it yet, and nothing
+    // answers over UDP at all.
+    let (tcp, address, _silent) = loop {
+        let tcp = TcpSocket::new_v4()?;
+        tcp.bind("127.0.0.1:0".parse()?)?;
+        let address = tcp.local_addr()?;
+        if let Ok(udp) = UdpSocket::bind(address).await {
+            break (tcp, address, udp);
+        }
+    };
     let list = [PeerCarrier::Http2, PeerCarrier::Http3];
     let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits.clone(), &list)?;
     let calling = client.clone();
     let call = tokio::spawn(async move { exchange(&calling, address, "/echo", b"x").await });
     sleep(Duration::from_millis(300)).await;
-    let any = "127.0.0.1:0".parse()?;
-    let server =
-        Server::start_on([any, address], &pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let sockets = (UdpSocket::bind("127.0.0.1:0").await?, tcp.listen(16)?);
+    let server = Server::start_with(sockets, &pki, &b, pins(&[&a]), limits.clone(), &TCP)?;
     assert_eq!(timeout(Duration::from_secs(2), call).await???, b"x");
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
     server.stop().await
@@ -1265,11 +1353,10 @@ async fn a_transport_that_stops_after_its_handshake_is_not_chosen() -> TestResul
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
     let limits = PeerTransportLimits::default();
-    let any = "127.0.0.1:0".parse()?;
     for ends in [false, true] {
-        let server = Server::start_on([any, any], &pki, &b, pins(&[&a]), limits.clone(), &[]);
-        let server = server.await?;
-        let stalled = TcpListener::bind(server.udp).await?;
+        let (udp, stalled) = at_one_port().await?;
+        let sockets = (udp, TcpListener::bind("127.0.0.1:0").await?);
+        let server = Server::start_with(sockets, &pki, &b, pins(&[&a]), limits.clone(), &[])?;
         let mut tls = pki
             .identity(&b)
             .tcp_server_config(pki.ca.pem().as_bytes())?;
@@ -1307,11 +1394,13 @@ async fn quic_that_never_gets_to_http3_is_not_chosen() -> TestResult {
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
     let limits = PeerTransportLimits::default();
-    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let (stalled, tcp) = at_one_port().await?;
+    let sockets = (UdpSocket::bind("127.0.0.1:0").await?, tcp);
+    let server = Server::start_with(sockets, &pki, &b, pins(&[&a]), limits.clone(), &TCP)?;
     let quic = pki
         .identity(&b)
         .quinn_server_config(pki.ca.pem().as_bytes())?;
-    let stalled = quinn::Endpoint::server(quic, server.tcp)?;
+    let stalled = quic_endpoint(quic, stalled)?;
     let (count, stalls) = watch::channel(0);
     tokio::spawn(async move {
         let mut kept = Vec::new();
@@ -1470,23 +1559,18 @@ impl Member {
         let leaf = &leaves[index];
         let address = group[index].0;
         // The one before lets go of its sockets a moment after it ended.
-        timeout(PATIENCE, async {
-            while UdpSocket::bind(address).await.is_err()
-                || TcpListener::bind(address).await.is_err()
-            {
+        let sockets = timeout(PATIENCE, async {
+            loop {
+                if let Ok(udp) = UdpSocket::bind(address).await
+                    && let Ok(tcp) = TcpListener::bind(address).await
+                {
+                    break (udp, tcp);
+                }
                 sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
-        let server = Server::start_on(
-            [address, address],
-            pki,
-            leaf,
-            approved(),
-            limits.clone(),
-            accepts,
-        )
-        .await?;
+        let server = Server::start_with(sockets, pki, leaf, approved(), limits.clone(), accepts)?;
         group[index].1.fetch_add(1, Ordering::SeqCst);
         let (client, _) = client_of_list(pki, leaf, approved(), limits, carriers)?;
         let stop = CancellationToken::new();
@@ -1554,9 +1638,7 @@ async fn a_group_changes_its_transport_one_relay_at_a_time() -> TestResult {
     let leaves: Vec<Leaf> = (0..3).map(|n| pki.relay(&format!("relay-{n}"))).collect();
     let mut addresses = Vec::new();
     for _ in &leaves {
-        // A port that is free for both.
-        let tcp = TcpListener::bind("127.0.0.1:0").await?;
-        let udp = UdpSocket::bind(tcp.local_addr()?).await?;
+        let (udp, _tcp) = at_one_port().await?;
         addresses.push((udp.local_addr()?, AtomicUsize::new(1)));
     }
     let group: Group = Arc::new(addresses);
@@ -1797,4 +1879,86 @@ fn carriers_are_named_in_configuration() {
     }
     assert!("h2c".parse::<PeerCarrier>().is_err());
     assert_eq!(PeerCarrier::default(), PeerCarrier::Http3);
+}
+
+/// Counts what a server says about the `/fail` requests it lets go of.
+struct LetGo(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for LetGo {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Find(bool);
+        impl tracing::field::Visit for Find {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 |= format!("{value:?}").contains(ONE_OF_MANY);
+            }
+        }
+        let mut find = Find(false);
+        event.record(&mut find);
+        self.0.fetch_add(usize::from(find.0), Ordering::SeqCst);
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Each ended request holds a few KiB until its connection lets go of it, so
+/// that has to happen while others keep coming.  `peer/tcp.rs` tests the same
+/// for the other carriers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ended_requests_are_let_go_while_others_keep_coming() -> TestResult {
+    const REQUESTS: usize = 4_000;
+    let let_go = Arc::new(AtomicUsize::new(0));
+    // Only this test asks for `/fail`.
+    tracing::subscriber::set_global_default(LetGo(let_go.clone()))?;
+    let pki = Pki::new();
+    let (one, two) = (pki.relay("relay-one"), pki.relay("relay-two"));
+    let accepts = [PeerCarrier::Http3];
+    let server = Server::start(
+        &pki,
+        &one,
+        pins(&[&one, &two]),
+        PeerTransportLimits::default(),
+        &accepts,
+    )
+    .await?;
+    // Frames written ahead and answers left alone: a peer that asks as fast as
+    // it can.
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(
+        pki.identity(&two)
+            .quinn_client_config(pki.ca.pem().as_bytes())?,
+    );
+    let connection = endpoint.connect(server.udp, SERVER_NAME)?.await?;
+    let mut control = connection.open_uni().await?;
+    // The control stream, and SETTINGS that say nothing.
+    control.write_all(&[0, 4, 0]).await?;
+    let mut fields = vec![0, 0, 0xd1, 0xd7];
+    for (name, value) in [(0x50, SERVER_NAME), (0x51, "/fail")] {
+        fields.extend([name, u8::try_from(value.len())?]);
+        fields.extend(value.as_bytes());
+    }
+    let mut request = vec![1, u8::try_from(fields.len())?];
+    request.extend(fields);
+    let (mut answers, mut most) = (Vec::with_capacity(REQUESTS), 0);
+    for _ in 0..REQUESTS {
+        let (mut send, answer) = timeout(PATIENCE, connection.open_bi()).await??;
+        send.write_all(&request).await?;
+        send.finish()?;
+        answers.push(answer);
+        let gone = let_go.load(Ordering::SeqCst);
+        most = most.max(server.counted.load(Ordering::SeqCst).saturating_sub(gone));
+    }
+    assert!(most <= 256, "{most} ended requests were held");
+    connection.close(0_u32.into(), b"");
+    server.stop().await
 }

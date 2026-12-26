@@ -33,7 +33,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
 use tunnel_connector::{TICKET_HEADER, Ticket};
-use tunnel_identity::{OnKeyProven, rush::HANDSHAKES};
+use tunnel_identity::OnKeyProven;
+use tunnel_rush::HANDSHAKES;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -59,7 +60,7 @@ use crate::{
 pub(crate) const MAX_CONNECTIONS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// For a handshake to start, after a place was found for its connection.
-const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(3);
+const HANDSHAKE_PATIENCE: Duration = tunnel_rush::PATIENCE;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests still running when the relay stops get this long.
 const DRAIN: Duration = Duration::from_secs(5);

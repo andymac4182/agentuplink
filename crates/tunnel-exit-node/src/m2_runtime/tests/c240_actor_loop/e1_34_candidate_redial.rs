@@ -499,7 +499,7 @@ struct Recovering {
 const EPISODE: &str = "e1-34-episode";
 
 impl Recovering {
-    async fn new(steps: &[Step]) -> Proof<Self> {
+    async fn new(steps: &[Step], lost: usize) -> Proof<Self> {
         let (mut actor, active_key, active_receiver, control) =
             test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
         // Joinable carrier tasks, as the recovery close path requires.
@@ -522,7 +522,7 @@ impl Recovering {
         actor.events = events_tx;
         let (listener, router, tls, candidate) =
             Candidate::prepare(&mut actor.config, Arc::new(script(steps))).await?;
-        let candidate = candidate.serve(listener, router, tls);
+        let candidate = candidate.serve_after(lost, listener, router, tls);
         actor.remember_recovery_trigger(RecoveryTriggerClass::WriterFailed, &active_key);
         Ok(Self {
             actor,
@@ -666,7 +666,16 @@ impl Recovering {
 }
 
 async fn recovering(steps: &[Step], scenario: impl AsyncFnOnce(&mut Recovering) -> Proof) -> Proof {
-    let mut recovering = Recovering::new(steps).await?;
+    recovering_after(0, steps, scenario).await
+}
+
+/// [`recovering`] with a listener that first drops `lost` connections.
+async fn recovering_after(
+    lost: usize,
+    steps: &[Step],
+    scenario: impl AsyncFnOnce(&mut Recovering) -> Proof,
+) -> Proof {
+    let mut recovering = Recovering::new(steps, lost).await?;
     let outcome = match timeout(WITHIN, scenario(&mut recovering)).await {
         Ok(outcome) => outcome,
         Err(_) => Err("scenario exceeded its bound".to_owned()),
@@ -770,6 +779,41 @@ async fn a_recovery_candidate_refused_for_its_whole_attempt_fails_once_and_is_re
     })
     .await
     .expect("a recovery candidate refused for its whole attempt");
+}
+
+/// Task row M7-C260.  The relay that carried the data was killed, and the load
+/// balancer still leads the first two dials to it.  The third opens within the
+/// same attempt and with the same ticket.  Before, the first one was the end
+/// of the attempt, and the owner replaced it only after ten seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_candidate_passes_a_relay_that_is_gone() {
+    recovering_after(2, &[], async |recovery| {
+        recovery.begin(1).await?;
+        let prepared = Instant::now();
+        recovery.prepare(1, 20_000).await?;
+        let event = timeout(Duration::from_secs(5), recovery.events.recv())
+            .await
+            .map_err(|_| "the dial task reported nothing")?
+            .ok_or("the event channel closed")?;
+        let ActorEvent::Data(event) = event;
+        require!(
+            matches!(&event, CarrierEvent::CandidateOpened { attempt, .. } if *attempt == recovery.attempt(1)),
+            "the candidate did not open past a relay that is gone"
+        );
+        require!(
+            recovery.dials() == 1,
+            "{} requests with one ticket",
+            recovery.dials()
+        );
+        require!(
+            prepared.elapsed() < Duration::from_secs(4),
+            "it took {:?}",
+            prepared.elapsed()
+        );
+        Ok(())
+    })
+    .await
+    .expect("a recovery candidate past a relay that is gone");
 }
 
 /// E1-33, measured on a hosted Linux run of the held-cut gate: the owner's

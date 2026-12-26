@@ -82,16 +82,16 @@ impl Store {
         let key = self.singleton(DIRECTORY);
         for _ in 0..ATTEMPTS {
             let loaded = self.load::<Directory>(&key, "tenants").await?;
-            let mut directory = loaded.value.clone().unwrap_or_default();
+            let mut directory = loaded.value.unwrap_or_default();
             let answer = match change(&mut directory) {
                 Ok(answer) => answer,
                 refused => return Ok(refused),
             };
             directory.revision += 1;
             let mut batch = Batch::default();
-            batch.unchanged(&key, &loaded);
-            batch.set(&key, &encode(&directory)?);
-            batch.set(&self.singleton(REVISION), &directory.revision.to_string());
+            batch.unchanged_raw(&key, loaded.raw);
+            batch.set_owned(&key, encode(&directory)?);
+            batch.set_owned(&self.singleton(REVISION), directory.revision.to_string());
             if self.commit(batch).await? {
                 return Ok(Ok(answer));
             }

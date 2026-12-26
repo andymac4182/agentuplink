@@ -1,0 +1,18 @@
+[package]
+name = "tunnel-rush"
+description = "When a relay may start one more TLS handshake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mesh-cache = { path = "../mesh-cache", default-features = false }
+tokio = { version = "1.54.2", features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

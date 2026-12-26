@@ -1478,7 +1478,10 @@ async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
                         http.shutdown(0).await?;
                     }
                     request = http.accept() => {
-                        let Some(request) = request? else { return TestResult::Ok(()) };
+                        // It goes on with what it has, and so does this one.
+                        let Some(request) = request? else {
+                            return std::future::pending::<TestResult>().await;
+                        };
                         if matches!(goaway, GoAwayFrame::First) && !told {
                             told = true;
                             http.shutdown(0).await?;
@@ -1501,13 +1504,29 @@ async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
         let connection = client.connect(destination).await?;
         // The refusal can be there before the request is known to be sent.
         let opened = connection.open(request()).await;
-        timeout(CASE_TIMEOUT, refusals.wait_for(|refused| *refused == 1)).await??;
-        // Time for the refusal to get here.  It is only to be told now.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let answer = async { opened?.recv_response().await };
-        let answer = timeout(Duration::from_millis(30), answer)
+        timeout(CASE_TIMEOUT, refusals.wait_for(|refused| *refused > 0)).await??;
+        // What the owner says later has arrived, so the refusal has too.  It
+        // is only to be told now, and that takes no waiting at all.
+        let later = async {
+            loop {
+                match (goaway, connection.open(request()).await) {
+                    // Nobody answers what is asked after a GOAWAY.
+                    (GoAwayFrame::First, Err(PeerTransportError::GoAway)) => break,
+                    (GoAwayFrame::First, _) => tokio::time::sleep(Duration::from_millis(1)).await,
+                    (_, Ok(mut later)) => {
+                        let _ = later.recv_response().await;
+                        break;
+                    }
+                    (_, Err(_)) => break,
+                }
+            }
+        };
+        timeout(CASE_TIMEOUT, later)
             .await
-            .map_err(|_| format!("{goaway:?}: a known refusal became a timeout"))?;
+            .map_err(|_| format!("{goaway:?}: nothing later arrived"))?;
+        let answer = async { opened?.recv_response().await };
+        let answer = futures_util::FutureExt::now_or_never(answer)
+            .ok_or_else(|| format!("{goaway:?}: a known refusal is not told at once"))?;
         match (goaway, answer) {
             (GoAwayFrame::First, Err(PeerTransportError::GoAway))
             | (GoAwayFrame::Lost | GoAwayFrame::Late, Err(PeerTransportError::Capacity)) => {}
@@ -1528,7 +1547,9 @@ async fn a_refusal_is_told_without_waiting_for_a_goaway() -> TestResult {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             };
-            timeout(CASE_TIMEOUT, ended).await?;
+            timeout(CASE_TIMEOUT, ended)
+                .await
+                .map_err(|_| format!("{goaway:?}: the GOAWAY changed nothing"))?;
         }
         drop(connection);
         client.shutdown().await?;

@@ -326,24 +326,7 @@ impl TwoRelays {
     /// owner's session is first frozen with the OPEN in the roster. Returns
     /// the OPEN.
     async fn refuse_open(&mut self, refusal: OpenRefusal, freeze: bool) -> tunnel_protocol::Open {
-        let open = timeout(BUDGET, async {
-            loop {
-                match self.control_rx.recv().await.expect("control stays live") {
-                    ControlOutbound::Text(text) => {
-                        let (text, mut charge) = text.into_parts();
-                        charge.release();
-                        if let ControlMessage::Open(open) =
-                            wire::parse_control(text.as_bytes()).expect("control message")
-                        {
-                            return open;
-                        }
-                    }
-                    ControlOutbound::Close => {}
-                }
-            }
-        })
-        .await
-        .expect("the forwarded stream's OPEN is queued at the owner");
+        let open = self.next_open().await;
         if freeze {
             self.fixture
                 .handle
@@ -368,6 +351,28 @@ impl TwoRelays {
             .await
             .expect("the connector's REJECTED is delivered");
         open
+    }
+
+    /// The next OPEN that the owner queues for the connector.
+    async fn next_open(&mut self) -> tunnel_protocol::Open {
+        timeout(BUDGET, async {
+            loop {
+                match self.control_rx.recv().await.expect("control stays live") {
+                    ControlOutbound::Text(text) => {
+                        let (text, mut charge) = text.into_parts();
+                        charge.release();
+                        if let ControlMessage::Open(open) =
+                            wire::parse_control(text.as_bytes()).expect("control message")
+                        {
+                            return open;
+                        }
+                    }
+                    ControlOutbound::Close => {}
+                }
+            }
+        })
+        .await
+        .expect("the forwarded stream's OPEN is queued at the owner")
     }
 
     /// Open a consumer echo stream on the ingress.

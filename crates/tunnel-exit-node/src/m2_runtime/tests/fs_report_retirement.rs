@@ -160,6 +160,10 @@ impl Exchange {
         self.send_without_yield(Frame::data(1, 1, STREAM, sequence, ack, bytes));
         timeout(BOUND, async {
             loop {
+                self.actor
+                    .serve_due_readers()
+                    .await
+                    .expect("a waiting reader gets what arrived");
                 self.receive_carrier();
                 if let Some(record) = self.records.next_record().expect("actual provider record") {
                     let tunnel_fs_provider::Record::Message(bytes) = record else {
@@ -269,6 +273,11 @@ impl Exchange {
             .direction(Direction::ConnectorToRelay)
             .recv_contiguous();
         self.send_without_yield(Frame::fin(1, 1, STREAM, sequence, ack));
+        self.actor
+            .serve_due_readers()
+            .now_or_never()
+            .expect("actor reply needs no scheduling")
+            .expect("a waiting reader gets the FIN");
         timeout(BOUND, async {
             loop {
                 let request = self.requests.recv().await.expect("live exchange task");

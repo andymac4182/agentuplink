@@ -12,6 +12,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    task::unconstrained,
     time::{Instant, timeout_at},
 };
 
@@ -74,13 +75,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Line<S> {
     /// Whether nothing has come that nobody asked for, the end of the
     /// connection included.
     pub(crate) fn is_quiet(&mut self) -> bool {
-        let mut byte = [0];
-        let mut buffer = ReadBuf::new(&mut byte);
         let mut context = Context::from_waker(Waker::noop());
-        !self.busy
-            && Pin::new(&mut self.stream)
-                .poll_read(&mut context, &mut buffer)
-                .is_pending()
+        !self.busy && unasked(&mut self.stream, &mut context).is_pending()
     }
 
     /// Send `request` once and wait for its answer, until `deadline`.  If the
@@ -250,6 +246,27 @@ impl Turn {
         let flushed = ready!(Pin::new(stream).poll_flush(context));
         Poll::Ready(flushed.map_err(|error| broken(&error)))
     }
+}
+
+/// Why a connection that owes no answer is of no more use, if it is: nothing
+/// should come on it but its end.
+///
+/// A stream that has something says so here even when Tokio wants the task to
+/// give way.  "Nothing" for that reason would let the next command leave, and
+/// take what is here for its answer.
+pub(crate) fn unasked<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    context: &mut Context<'_>,
+) -> Poll<Kind> {
+    let mut byte = [0];
+    let mut buffer = ReadBuf::new(&mut byte);
+    let look = poll_fn(|context| Pin::new(&mut *stream).poll_read(context, &mut buffer));
+    let read = ready!(pin!(unconstrained(look)).poll(context));
+    Poll::Ready(match read {
+        Ok(()) if buffer.filled().is_empty() => Kind::Closed,
+        Ok(()) => Kind::Protocol(Violation::Unasked),
+        Err(error) => broken(&error),
+    })
 }
 
 /// One look at the stream.

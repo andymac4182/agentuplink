@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     peer_probe::{ApprovedPeerPins, PeerProbeError, verified_peer_identity},
-    peer_silence::{self, PeerSilence},
+    peer_silence::{self, LastLook, PeerSilence},
     tls::TlsIdentity,
 };
 
@@ -43,7 +43,7 @@ mod tcp;
 mod wire;
 
 pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
-use wire::{ClientRx, ClientTx, H2Response, ServerRx, ServerTx};
+use wire::{ClientRx, ClientTx, H2Response, H3Tx, ServerRx, ServerTx};
 
 /// The default maximum size of one body chunk exposed by this transport.
 pub const DEFAULT_PEER_BODY_CHUNK_BYTES: usize = 64 * 1024;
@@ -1204,7 +1204,7 @@ fn spawn_pin_watcher(
     cancel: CancellationToken,
     idle: Option<ConnectionIdleEviction>,
     silence: Option<PeerSilence>,
-    silent: watch::Sender<bool>,
+    last_look: LastLook,
 ) -> JoinHandle<()> {
     let pin = identity.spki_sha256();
     let mut updates = pins.subscribe();
@@ -1219,7 +1219,7 @@ fn spawn_pin_watcher(
             PeerLink::Quic(connection) => Some(connection),
             PeerLink::Tcp(_) => None,
         };
-        let gone = peer_silence::until_gone(quic, silence, &silent);
+        let gone = peer_silence::until_gone(quic, silence, &last_look);
         tokio::pin!(gone);
         loop {
             if !updates.borrow().contains(pin) {
@@ -1995,7 +1995,7 @@ struct ClientConnection {
     phase: watch::Sender<ClientConnectionPhase>,
     /// Whether the peer acknowledges nothing at the moment
     /// ([`crate::peer_silence`]).
-    silent: watch::Sender<bool>,
+    last_look: LastLook,
     /// The local peer identity generation read immediately before this
     /// connection's handshake began (0 when the client has no rotating
     /// identity).  Read *before* the dial, so a rotation racing the handshake
@@ -2055,7 +2055,7 @@ impl RequestSender {
                     let _ = dispatched.set(sender);
                 }
                 let (send, recv) = stream.split();
-                Ok((ClientTx::H3(send), ClientRx::H3(recv)))
+                Ok((ClientTx::H3(H3Tx::new(send)), ClientRx::H3(recv)))
             }
             Self::Http2 { sender, largest } => {
                 let classify = |error| wire::classify_h2_error(&error);
@@ -2378,12 +2378,24 @@ impl ClientConnection {
             Err(_) if self.phase().identity_retired() => {
                 Err(PeerTransportError::LocalIdentityRetired)
             }
-            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_))
-                if *self.silent.borrow() =>
-            {
+            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_)) if self.is_silent() => {
                 Err(PeerTransportError::Silent)
             }
             other => other,
+        }
+    }
+
+    /// Whether the peer acknowledges nothing at the moment.
+    fn is_silent(&self) -> bool {
+        self.last_look.is_silent(self.received())
+    }
+
+    /// The packets that have arrived, as [`LastLook`] counts them.
+    fn received(&self) -> u64 {
+        match &self.connection {
+            PeerLink::Quic(connection) => connection.stats().udp_rx.datagrams,
+            // Nobody looks at these.
+            PeerLink::Tcp(_) => 0,
         }
     }
 
@@ -2395,7 +2407,7 @@ impl ClientConnection {
         tokio::select! {
             biased;
             result = waiting => Some(result),
-            () = peer_silence::silence(self.silent.subscribe()) => None,
+            () = self.last_look.silence(|| self.received()) => None,
         }
     }
 
@@ -3266,6 +3278,8 @@ impl PeerPool {
         let room = self.limits.max_streams_per_connection
             - (self.limits.max_streams_per_connection / 16).max(1);
         let same = |other: &PeerDestination| {
+            #[cfg(test)]
+            steps::count(1, 0);
             other.address == destination.address && other.server_name == destination.server_name
         };
         let links = || self.dials.keys().filter(|it| same(it));
@@ -3309,6 +3323,8 @@ impl PeerPool {
     /// between its checkout and its stream, so a link may seem full early and
     /// never late.
     fn used(&self, link: &PeerDestination) -> usize {
+        #[cfg(test)]
+        steps::count(0, 1);
         let waiting = match self.dials.get(link) {
             Some(DialSlot::Dialing { waiters, .. }) => waiters.len() + 1,
             Some(DialSlot::Idle) | None => 0,
@@ -3749,9 +3765,7 @@ impl PeerClient {
             .await
             .flatten()
             .is_some_and(|first| {
-                !first.connection.is_closed()
-                    && !first.cancel.is_cancelled()
-                    && !*first.silent.borrow()
+                !first.connection.is_closed() && !first.cancel.is_cancelled() && !first.is_silent()
             })
     }
 
@@ -3904,7 +3918,7 @@ impl PeerClient {
         .await?;
         let uses = Arc::new(AtomicU64::new(0));
         let handles = Arc::new(AtomicUsize::new(0));
-        let silent = watch::Sender::new(false);
+        let last_look = LastLook::default();
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
@@ -3919,7 +3933,7 @@ impl PeerClient {
                 phase: phase.clone(),
             }),
             self.limits.silence,
-            silent.clone(),
+            last_look.clone(),
         );
 
         let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
@@ -3945,7 +3959,7 @@ impl PeerClient {
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
-            silent,
+            last_look,
             local_generation,
             carrier,
             runs_over: self.dialers[carrier].carrier(),
@@ -5393,6 +5407,18 @@ where
                 requested_mode = PeerShutdownMode::PlannedDrain;
                 break;
             }
+            // Before the next one: it holds its memory until then, and there may
+            // always be a next one.
+            Some(result) = tasks.join_next() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(?error, "peer connection closed"),
+                    Err(error) => {
+                        supervisor_error = Some(PeerTransportError::Task(error));
+                        break;
+                    }
+                }
+            }
             incoming = async {
                 tokio::select! {
                     incoming = endpoint.accept() => incoming.map(|incoming| Incoming::Quic(Box::new(incoming))),
@@ -5505,16 +5531,6 @@ where
                     }
                 });
             }
-            Some(result) = tasks.join_next() => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "peer connection closed"),
-                    Err(error) => {
-                        supervisor_error = Some(PeerTransportError::Task(error));
-                        break;
-                    }
-                }
-            }
         }
     }
 
@@ -5607,7 +5623,7 @@ where
         cancel.clone(),
         None,
         limits.silence,
-        watch::Sender::new(false),
+        LastLook::default(),
     );
     let places = Places::new(limits);
     // The cell lease is held to the end of this connection: dropping it
@@ -5642,6 +5658,18 @@ where
             _ = planned.draining(), if mode == PeerShutdownMode::PlannedDrain => {
                 drain.on_event(DrainEvent::PlannedRequested);
                 break;
+            }
+            // Before the next one: it holds its memory until then, and there may
+            // always be a next one.
+            Some(result) = stream_tasks.join_next() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer stream closed"),
+                    Err(error) => {
+                        connection_error = Some(PeerTransportError::Task(error));
+                        break;
+                    }
+                }
             }
             result = h3_connection.accept() => {
                 let resolver = match result {
@@ -5703,16 +5731,6 @@ where
                     )
                     .await
                 });
-            }
-            Some(result) = stream_tasks.join_next() => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer stream closed"),
-                    Err(error) => {
-                        connection_error = Some(PeerTransportError::Task(error));
-                        break;
-                    }
-                }
             }
         }
     }
@@ -6056,7 +6074,7 @@ where
         let budget = body_budget(&limits, connection_bytes);
         let (send, recv) = stream.split();
         let stream = PeerServerStream::new(
-            ServerTx::H3(send),
+            ServerTx::H3(H3Tx::new(send)),
             ServerRx::H3(recv),
             budget,
             Arc::new(StreamLease { _permit: permit }),
@@ -6094,9 +6112,74 @@ fn request_outcome(cancelled: bool, result: &Result<(), PeerTransportError>) -> 
 #[path = "peer_resolver_lifecycle_tests.rs"]
 mod resolver_lifecycle_tests;
 
+/// What [`PeerPool::link_with_room`] does, counted, because a time says little
+/// on a busy machine.
+#[cfg(test)]
+mod steps {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TAKEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// Destinations compared, and links looked at closely.
+    pub(super) fn count(compared: usize, looked_at: usize) {
+        let (a, b) = TAKEN.get();
+        TAKEN.set((a + compared, b + looked_at));
+    }
+
+    pub(super) fn take() -> (usize, usize) {
+        TAKEN.replace((0, 0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Task row M7-C224. The way to a link with room is looked for on every
+    /// request, so it may grow with the number of links and no faster.
+    #[test]
+    fn finding_a_link_with_room_takes_a_few_steps_for_each_link() {
+        const STREAMS: usize = 8;
+        let limits = PeerTransportLimits {
+            max_connections: 512,
+            max_destinations: 512,
+            max_streams_per_connection: STREAMS,
+            ..PeerTransportLimits::default()
+        };
+        let choices = || choice::Choices::new(&[], &limits);
+        for links in [32_usize, 128, 448] {
+            let (view, _) = watch::channel(Vec::new());
+            let stop = CancellationToken::new();
+            let mut pool = PeerPool::new(limits.clone(), stop, view, choices());
+            let to = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
+            for link in 0..links {
+                // Its dial is out, and as many wait for it as it can carry.
+                let (_, outcome) = oneshot::channel();
+                let waiters = (0..STREAMS)
+                    .map(|_| CheckoutWaiter {
+                        pins: SharedPeerPins::empty().snapshot(),
+                        local_identity: None,
+                        reply: oneshot::channel().0,
+                    })
+                    .collect();
+                let full = DialSlot::Dialing { outcome, waiters };
+                let to = PeerDestination { link, ..to.clone() };
+                pool.dials.insert(to, full);
+            }
+            steps::take();
+            let found = pool.link_with_room(&to);
+            // The last eighth is not for a further link.
+            assert_eq!(found, (links < 448).then_some(links));
+            let (compared, looked_at) = steps::take();
+            assert!(looked_at <= links, "{looked_at} looks at {links} links");
+            assert!(
+                compared <= 4 * links,
+                "{compared} comparisons for {links} links"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn dialling_with_no_published_pins_is_its_own_typed_refusal() {
