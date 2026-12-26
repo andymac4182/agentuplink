@@ -1,12 +1,7 @@
 //! Cloud machines: what the relay passes on to the machine manager, and what
 //! the two tell each other.  The manager here only writes down what it hears.
 
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use aws_lc_rs::hmac;
 use axum::{Router, body::Bytes, extract::State};
@@ -16,6 +11,7 @@ use t3_connect::contract::{
     jwt::{ACTIVITY_PUBLISH_TYP, HOST_REQUEST_TYP},
     time::iso,
 };
+use tokio::sync::watch;
 use tunnel_public::digest::base64url;
 
 use crate::{
@@ -96,15 +92,15 @@ struct Heard {
 /// A manager that answers what it is told to.
 #[derive(Clone)]
 struct Manager {
-    heard: Arc<Mutex<Vec<Heard>>>,
-    answer: Arc<Mutex<(StatusCode, Value)>>,
+    heard: watch::Sender<Vec<Heard>>,
+    answer: watch::Sender<(StatusCode, Value)>,
 }
 
 impl Manager {
     async fn start() -> (Self, SocketAddr) {
         let manager = Self {
-            heard: Arc::default(),
-            answer: Arc::new(Mutex::new((StatusCode::OK, json!({})))),
+            heard: watch::Sender::new(Vec::new()),
+            answer: watch::Sender::new((StatusCode::OK, json!({}))),
         };
         let app = Router::new()
             .fallback(Self::hear)
@@ -130,36 +126,29 @@ impl Manager {
             headers,
             body: serde_json::from_slice(&body).unwrap_or_default(),
         };
-        manager.heard.lock().expect("heard").push(heard);
-        let (status, answer) = manager.answer.lock().expect("answer").clone();
+        manager.heard.send_modify(|all| all.push(heard));
+        let (status, answer) = manager.answer.borrow().clone();
         (status, answer.to_string())
     }
 
     fn answers(&self, status: StatusCode, body: Value) {
-        *self.answer.lock().expect("answer") = (status, body);
+        self.answer.send_replace((status, body));
     }
 
     /// The next thing it hears, which may still be on its way.
     async fn next(&self) -> Heard {
-        let next = async {
-            loop {
-                {
-                    let mut heard = self.heard.lock().expect("heard");
-                    if !heard.is_empty() {
-                        return heard.remove(0);
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(5), next)
-            .await
-            .expect("the manager hears of it")
+        let mut all = self.heard.subscribe();
+        let some = all.wait_for(|all| !all.is_empty());
+        let some = tokio::time::timeout(Duration::from_secs(5), some).await;
+        drop(some.expect("the manager hears of it"));
+        let mut next = None;
+        self.heard.send_modify(|all| next = Some(all.remove(0)));
+        next.expect("what it heard")
     }
 
     async fn hears_nothing(&self) {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let heard = self.heard.lock().expect("heard");
+        let heard = self.heard.borrow();
         let targets: Vec<_> = heard.iter().map(|it| &it.target).collect();
         assert!(targets.is_empty(), "{targets:?}");
     }

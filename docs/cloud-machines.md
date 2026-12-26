@@ -10,9 +10,10 @@ that runs beside the relay. The relay checks who asks and passes the request on.
 The manager holds the provider keys, so the program that faces the internet has
 none.
 
-**This is the first step of several.** It works with containers of the Docker on
-one computer, and T3 Code runs in them and joins its person's account by itself. The
-relay does not pass requests to it yet, and no app shows it. See [what is missing](#what-is-missing).
+**These are the first steps of several.** It works with containers of the Docker on
+one computer. T3 Code runs in them and joins its person's account by itself, and an app
+that is signed in can list, start, pause and delete them through the relay. No app shows
+them yet. See [what is missing](#what-is-missing).
 
 ## Try it
 
@@ -32,7 +33,7 @@ To run the program itself, make two secrets and start it:
 ```sh
 openssl rand -base64 32 > relay-secret
 openssl rand -base64 32 > vault-key
-MACHINES_NAMESPACE=try MACHINES_SERVER_URL=https://{tenant}.example.com \
+MACHINES_NAMESPACE=try \
 MACHINES_RELAY_SECRET_FILE=relay-secret MACHINES_VAULT_KEY_FILE=vault-key \
 MACHINES_REDIS_URL=redis://127.0.0.1:6379 MACHINES_DOCKER=1 \
   node src/main.ts
@@ -41,12 +42,41 @@ MACHINES_REDIS_URL=redis://127.0.0.1:6379 MACHINES_DOCKER=1 \
 | Setting | Meaning |
 | --- | --- |
 | `MACHINES_NAMESPACE` | Tells this server's keys and machines from another's |
-| `MACHINES_SERVER_URL` | The address of a tenant, with `{tenant}` in place of its label. Machines join there |
 | `MACHINES_LISTEN` | `127.0.0.1:7460`. Never a public address |
 | `MACHINES_RELAY_SECRET_FILE` | What the relay proves itself with |
 | `MACHINES_VAULT_KEY_FILE` | Seals the customers' provider keys. Without it they are lost |
 | `MACHINES_REDIS_URL` | The relay's own Redis will do |
 | `MACHINES_DOCKER` | `1` offers this computer's Docker as a provider. For tests only: a container shares this computer's kernel |
+
+Then tell the relay where it is, and give a tenant cloud machines:
+
+```toml
+# The relay's configuration
+[public.machines]
+secret_file = "/etc/agentuplink/machines-secret"   # what MACHINES_RELAY_SECRET_FILE names
+manager = "127.0.0.1:7460"                         # loopback or a private address
+
+# The tenant's file
+[machines]
+admins = ["ann@example.com"]
+```
+
+An admin is named by a proven address, by the subject that the identity provider gives
+them, or by the name they were invited under with a passkey. Without both tables the
+relay answers `404` to every call below. Update every relay of a cluster before the
+first tenant has `[machines]`: an older one does not know the table, and cannot
+read that tenant.
+
+### One manager for each cluster
+
+A cluster of relays with its own Redis has a manager of its own, with a namespace of its
+own. It learns from the relay which address a tenant is served at, so the domain does not
+matter to it, and it knows nothing of other clusters. Run a copy beside each relay: any of
+them answers, and one of them does the work.
+
+A tenant that moves to another cluster takes its keys in Redis along, everything below
+`{machines:<namespace>:<tenant>}:`. No command does that yet, and the namespace is part
+of the label its machines have at the provider. Until then, delete its machines first.
 
 ### With T3 Code in it
 
@@ -62,36 +92,42 @@ TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379 \
   node scripts/t3-connect/machine.mjs agentuplink-t3-machine
 ```
 
-That starts a relay and the manager, has the manager start a machine, waits until T3 Code
-has joined the person's account, reaches it through its tunnel, pauses and resumes it, and
-checks that it is not deleted with work on it.
+That starts a relay and the manager, signs a person in, and asks for a machine as an app
+does. It waits until T3 Code has joined the person's account, reaches it through its tunnel,
+pauses and resumes it, checks that it is not deleted with work on it, and then that it is
+off the person's list.
 
 ## How a machine joins
 
 T3 Code can ask an email address to be let in: `t3 connect --for ann@example.com`. Someone
 who has that address says yes on another device, and the machine never gets the account's
 sign-in. A cloud machine does the same, with a pass in place of the address, and the relay
-says yes itself:
-
-```toml
-[public.machines]
-secret_file = "/etc/agentuplink/machines-secret"   # what MACHINES_RELAY_SECRET_FILE names
-```
+says yes itself.
 
 The manager signs a pass with that secret for one machine, one account and one tenant,
 for an hour. The first machine key to show it is let in, and nobody after it. So a stolen
 machine can act as itself and cannot reach the person's other machines. T3 Code needs no
-change for this. Without the table, a pass is an address that nobody has.
+change for this. Without `[public.machines]`, a pass is an address that nobody has.
+
+The relay tells the manager which environment joined, so that `environmentId` in the list
+says which one an app opens. When the machine is deleted, the manager tells the relay, at
+the tenant's own address and signed with the same secret, and the environment leaves the
+person's list. It tries for a day.
 
 Whoever has the secret can add a machine to any account of the relay. Keep it as you keep
 the relay's own keys.
 
 ## The calls
 
-Every request carries `Authorization: Bearer <the relay's secret>`,
-`x-agentuplink-tenant` and `x-agentuplink-account`, and `x-agentuplink-admin: 1`
-for an admin of the tenant. The relay sets these from the sign-in it checked, and
-must drop any that a client sent.
+An app sends them to its tenant's own address, signed with the access token and the key
+that it connects to a machine with: `Authorization: DPoP …`, a `DPoP` proof, and the scope
+`environment:connect`. The [managed devices](t3-connect.md#managed-phones) of a tenant count
+here too. `t3_connect.cloud_machines` in the tenant's discovery document says that it has
+them, and `available` in the options that an admin has set them up.
+
+The relay takes nothing from the app's headers. It passes on the method, the path and the
+body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
+`x-agentuplink-origin`, `x-agentuplink-account`, and `x-agentuplink-admin: 1` for an admin.
 
 | Call | What it does |
 | --- | --- |
@@ -103,8 +139,13 @@ must drop any that a client sent.
 | `DELETE /v1/machines/{id}` | Refuses with `unsaved_work` unless nothing would be lost, and says what in `work` |
 | `GET`, `PUT /v1/machine-settings` | Admins: sizes, image, repositories, limits, idle time |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
-| `POST /internal/machines/{id}/report` | What a machine says: whether an agent is `busy` |
-| `POST /internal/person-left` | Pauses the machines of someone who was taken off |
+
+Two more are the relay's own, and it passes no app's request on to them:
+
+| Call | What it does |
+| --- | --- |
+| `POST /internal/machines/{id}/report` | Whether an agent is `busy`, and the `environmentId` |
+| `POST /internal/person-left` | Pauses the machines of someone who was taken off with `remove-person` |
 
 `?version=` on a change says which version the app saw. If there is a newer one,
 the answer is `changed`. `?confirm=busy,unsaved_work` says that the person was
@@ -128,6 +169,10 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
   provider too.
 - **An idle machine is paused** after 30 minutes, and deleted after 7 days if nothing
   on it is [unsaved](#unsaved-work). Otherwise it is kept until someone decides.
+- **A machine with an agent at work is not idle.** T3 Code tells the relay what its agents
+  do, every four minutes while one works, and the relay tells the manager. The image turns
+  this on. The relay then keeps the titles of threads and projects for a day, as it does for
+  the phones of anyone who has alerts on.
 - **A machine stops by itself** within 30 minutes if the manager is gone.
 - **The provider is asked again** until it has done what was wanted. A start that
   cannot work, or that no provider has room for within 30 minutes, fails, and what
@@ -135,8 +180,10 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
 - **Each minute the list is compared** with what the provider has. A machine with our
   label that nobody knows is paused, and deleted after a day. A listing that fails
   changes nothing.
-- **One process works at a time.** Another one waits, and takes over within 15
-  seconds.
+- **One process works at a time.** Another one answers apps all the same, and takes
+  over the work within 15 seconds.
+- **`tunnel-relay public remove` refuses** a tenant that still has machines, because
+  nobody could see them any more.
 
 ### Unsaved work
 
@@ -205,10 +252,11 @@ with three. So an app has to read the list and connect only to what someone open
 
 ## What is missing
 
-- The relay passing requests on, and an admin role in a tenant
-- Taking a deleted machine off the person's list in T3 Code
 - A published machine image. Its parts are here, and T3 Code's Linux build is private
-- The list and its buttons in the apps, connecting only to opened machines
+- The list and its buttons in the apps, connecting only to opened machines. An app has to
+  call `extend` while someone uses a machine and no agent works
+- Git and AI access for a new machine, its repository, and its first thread
+- Moving a tenant's machines to another cluster
 - Saving unpushed work before a pause
 - Drivers for Daytona, E2B and Vercel
 - Refusing the same provider account for two customers
