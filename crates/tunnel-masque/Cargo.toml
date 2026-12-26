@@ -17,7 +17,8 @@ http = "1.6.0"
 h2 = "0.4.21"
 tokio-rustls.workspace = true
 quinn.workspace = true
-# The generator of connection IDs that a restarted listener knows again.
+# The generator of connection IDs that a restarted listener knows again, and
+# two types of the `crypto::Session` trait that quinn does not re-export.
 quinn-proto = { version = "0.11", default-features = false }
 rustls.workspace = true
 socket2 = "0.6.7"

@@ -2087,7 +2087,7 @@ Each column splits the corresponding total in the samples table. A count
 of zero means no samples landed there. Earlier reports have no breakdown.
 
 For a download, the relay decrypts the tunnel records and encrypts the
-response for the HTTPS caller. It also computes a SHA-256 fingerprint of
+response for the HTTPS caller. It also computes an XXH3 fingerprint of
 each received DATA payload. The receiver keeps a bounded set of these
 fingerprints to check duplicates without keeping entire delivered bodies.
 For an upload the exit receives the tunnel DATA and does that check.
@@ -2101,7 +2101,7 @@ acknowledgement cannot certify that an upstream POST ran successfully.
 Why hash the first copy? By the time a duplicate arrives, the receiver
 may already have forwarded and released the original bytes. With
 [64 KiB maximum payloads](../crates/tunnel-protocol/src/frame.rs),
-128 full frames carry 8 MiB. Their SHA-256 values take 4 KiB, plus
+128 full frames carry 8 MiB. Their 16-byte hashes take 2 KiB, plus
 bookkeeping for the frames. This saves memory at the cost of reading every
 payload even when there are no duplicates. For 1,000 replies/s of 4 MiB
 each, the relay has to fingerprint at least 4,000 MiB/s for each exit.
@@ -2180,7 +2180,7 @@ On the M1 Pro, AWS-LC hashed 64 KiB frames 12% faster. The
 [paired HTTP comparison](production-readiness.md#does-a-faster-sha-256-implementation-help-http)
 found a modest reduction in relay CPU per reply and no throughput gain.
 
-### Compare SHA-256 and BLAKE3 over HTTP
+### Compare the replay hash with SHA-256 over HTTP
 
 Use the separate `replay` workflow or run the comparison on a test
 machine with the [local prerequisites](#run-from-source-on-a-mac-or-linux-server).
@@ -2194,7 +2194,9 @@ python3 -IB scripts/http-load-compare.py ./replay-trials
 
 The first command exports the committed sources to a temporary directory.
 It builds the release pair there, applies a [benchmark-only change](../scripts/http-load-replay.patch)
-to that copy and rebuilds. Only the local DATA fingerprint changes.
+to that copy and rebuilds. Only the local DATA fingerprint changes: the
+relay and the exit use XXH3 since task MPATH-08, and the change puts the
+SHA-256 that it replaced back.
 Both builds run the protocol tests and keep the same TLS, identity
 checks and pinned dependency versions. The experiment never installs
 either build. The second command reproduces the table from the reports.
@@ -2204,15 +2206,16 @@ uploads and 4 MiB downloads with 12 calls in flight, three HTTP/2
 generator threads and two exits. Each measurement lasts 18 seconds
 after 64 warm-ups. The profile order changes every two pairs. Compare
 receiver CPU per validated call, latency and throughput on the same
-machine. The [Mac and Linux results](production-readiness.md#sha-256-and-blake3-over-http)
+machine. The [earlier results with BLAKE3](production-readiness.md#sha-256-and-blake3-over-http)
 show why raw hash throughput alone cannot predict HTTP performance.
 The short trials measure performance. Use the separate capacity suite
 to verify rotation and the per-exit floor.
 
 ### Does the replay hash need to change for post-quantum TLS?
 
-Keep SHA-256 for this [replay check](https://agentuplink.dev/docs/production#replay-cost).
-A retransmission has to match a particular
+No. The hash of this [replay check](https://agentuplink.dev/docs/production#replay-cost)
+is XXH3 with a seed that each process draws for itself, and no
+cryptographic hash. A retransmission has to match a particular
 frame the receiver already accepted. The receiver compares the sequence,
 metadata, length and local digest while it still has the fingerprint.
 It never sends or signs that digest. Changing it would leave both the
@@ -2226,7 +2229,7 @@ as the Category 4 reference. [FIPS 204, Table 1](https://nvlpubs.nist.gov/nistpu
 places ML-DSA-65 in Category 3. Deployments requiring Category 3 or
 higher for every collision check would need to review each use in the
 table above. A full SHA-384 replay digest would increase the 128-entry
-digest storage from 4 to 6 KiB per direction. See the [separate AWS
+digest storage from 2 to 6 KiB per direction. See the [separate AWS
 compatibility notes](aws-pqc-compatibility.md) for actual handshake limits.
 
 ### Compare where the receiver hashes DATA
@@ -2628,7 +2631,7 @@ Select `concurrency` for the [six-level comparison](#how-many-requests-should-ru
 The job checks the 24 reports again before publishing
 `concurrency/comparison.md`. Both longer experiments run separately
 from `all`. Neither sets a minimum rate.
-The [`replay` experiment](#compare-sha-256-and-blake3-over-http)
+The [`replay` experiment](#compare-the-replay-hash-with-sha-256-over-http)
 runs only when explicitly selected. Its archive includes the two build
 identities, 16 paired reports and `comparison.md`. The `latency` and `all`
 suites save separate `delayed-caller` and `delayed-tunnel` reports.

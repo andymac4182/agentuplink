@@ -665,7 +665,7 @@ fn serve_rejects_unavailable_checkpoint_before_public_serving() {
 /// The four fake-Redis tests above failed on the GitHub Linux runner with
 /// `stage=authority_identity class=io`: the fixture closed the relay's primary
 /// connection while the relay was opening its other lanes. This holds each
-/// handshake for 50 ms, so the primary is idle for about 500 ms, and requires
+/// handshake for 50 ms, so the primary is idle for about 300 ms, and requires
 /// startup still to reach the membership check the fixture exists to reach.
 #[test]
 fn serve_reaches_the_membership_check_when_redis_lanes_open_slowly() {
@@ -1117,8 +1117,8 @@ impl FakeRedisTls {
 
     /// A fake whose every TLS handshake is held for `handshake_delay` first,
     /// standing in for a slower host. The relay opens its primary connection,
-    /// then ten more lanes one at a time, so the primary sits idle for about
-    /// ten of these delays before its next command.
+    /// then its lanes one at a time, so the primary sits idle for about one of
+    /// these delays for each before its next command.
     fn start_with_handshake_delay(fixture: &StartupFixture, handshake_delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake Redis TLS listener");
         listener
@@ -1152,9 +1152,9 @@ impl FakeRedisTls {
                         _ = sleep(Duration::from_millis(10)) => {}
                         accepted = listener.accept() => {
                             let Ok((stream, _)) = accepted else { break };
-                            // The primary connection and ten lanes, plus a
-                            // small fixed fixture allowance for teardown.
-                            if connections.len() >= 16 {
+                            // The relay's primary connection and its lanes, and a
+                            // small fixed allowance for teardown.
+                            if connections.len() >= 1 + tunnel_catalog::LANE_CONNECTIONS + 3 {
                                 drop(stream);
                                 continue;
                             }
@@ -1229,7 +1229,7 @@ where
 ///
 /// The wait used to be bounded too, at 250 ms, which closed the relay's
 /// **primary** connection while it legitimately sat idle: after its
-/// `PING`/`INFO` the relay opens six more lanes before its next command on
+/// `PING`/`INFO` the relay opens its lanes before its next command on
 /// the primary. On a fast host that took about 20 ms; on the GitHub Linux
 /// runner it took longer than 250 ms, and every test that reaches the
 /// incarnation `EVAL` failed with `stage=authority_identity class=io` instead
