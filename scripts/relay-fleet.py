@@ -60,6 +60,10 @@ def arguments():
     parser.add_argument("--restart", choices=["none", "kill", "stop"], default="none")
     parser.add_argument("--drop", action="store_true",
                         help="end one process with all its exits at once, as when a network goes")
+    parser.add_argument("--hostile", default="", help="ways to attack the relay, one after the other, like "
+                        "still,holds,drips,wakes,deaf,churns,keys")
+    parser.add_argument("--hostiles", type=int, default=500, help="hostile exits in each attack")
+    parser.add_argument("--hostile-every", type=int, default=10, help="milliseconds between two acts of one of them")
     parser.add_argument("--restart-seconds", type=int, default=600)
     parser.add_argument("--faults", default="", help="after the calls, one after another, like "
                         "redis-pause:2,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500")
@@ -130,7 +134,10 @@ class Fleet:
         self.redis = self.spawn("redis", ["redis-server", self.directory / "redis/redis.conf"], env=environment)
         self.until(lambda: self.redis_command("PING") == "PONG", 10, "Redis")
         started = time.monotonic()
-        counts = [word for kind in KINDS for word in (f"--{kind}", str(getattr(self.options, kind)))]
+        wanted = {kind: getattr(self.options, kind) for kind in KINDS}
+        if self.options.hostile:
+            wanted["ws"] += self.options.hostiles
+        counts = [word for kind in KINDS for word in (f"--{kind}", str(wanted[kind]))]
         self.run("prepare", "--step", "catalog", *counts)
         self.report("prepared", seconds=round(time.monotonic() - started, 1))
         self.origin = self.spawn("origin", self.program("origin"))
@@ -307,6 +314,31 @@ class Fleet:
                 after = self.counts()
                 self.report("calls", spread=spread, **result, lost=after["losses"] - counted["losses"],
                             **self.compare(before, self.snapshot()))
+
+    def attack(self, held):
+        """Let hostile exits do each of their worst for a while, beside calls to the others."""
+        for mode in self.options.hostile.split(","):
+            path = self.logs / f"hostile-{mode}.jsonl"
+            before = self.snapshot()
+            child = self.spawn(f"hostile-{mode}", self.program(
+                "hostile", "--mode", mode, "--from", self.options.ws, "--count", self.options.hostiles,
+                "--every", self.options.hostile_every, "--rate", self.options.rate),
+                stdout=open(path, "wb"), env=EXITS_ENVIRONMENT)
+            time.sleep(self.options.hostiles / self.options.rate + 3)
+            joined, at, counted = self.snapshot(), time.monotonic(), self.counts()
+            time.sleep(self.options.idle)
+            hostile = json.loads(open(path, "rb").read().split(b"\n")[-2])
+            self.report("attacked", mode=mode, hostile=hostile, start_mib=round(before["relay"]["mib"]),
+                        **self.compare(joined, self.snapshot()))
+            if sum(held.values()):
+                self.call(held)
+            self.children.remove(child)
+            child.kill()
+            child.wait()
+            time.sleep(5)
+            after = self.counts()
+            self.report("attack over", mode=mode, seconds=round(time.monotonic() - at, 1),
+                        lost=after.get("losses", 0) - counted.get("losses", 0), **self.compare(joined, self.snapshot()))
 
     def drop(self):
         """End one process's exits together. The others must not notice."""
@@ -492,6 +524,8 @@ def main():
                 break
         for what in filter(None, options.faults.split(",")):
             fleet.fault(what)
+        if options.hostile:
+            fleet.attack(held)
         if options.drop:
             fleet.drop()
         elif options.restart != "none":
