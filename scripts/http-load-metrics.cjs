@@ -13,6 +13,7 @@ const STAGES = [
 const PHASES = ['active', 'preparing', 'quiescing', 'draining', 'committing', 'retiring', 'aborting', 'recovering', 'closed'];
 const OUTCOMES = ['commit', 'abort', 'recovery', 'session_loss'];
 const REASONS = ['after_bound', 'hold_full', 'revocation'];
+const REFUSALS = 'tunnel_relay_consumer_refusals_total';
 const LOCAL_STAGES = ['identity', 'selection', 'grant', 'admission', 'open', 'head'];
 const LOCAL_HEADS = 'tunnel_relay_http_proxy_local_heads_total';
 const LOCAL_TIMES = 'tunnel_relay_http_proxy_local_stage_microseconds_total';
@@ -96,7 +97,7 @@ const SERIES = [
   ['tunnel_relay_listener_capacity_refusals_total', 'counters.consumerCapacityRefusals', 'c', { listener: LISTENERS }, { listener: 'consumer' }, null, 'consumerCapacityRefusals'],
   ['tunnel_relay_listener_fairness_handoffs_total', 'counters.listenerFairnessHandoffs', 'c', { listener: LISTENERS }, { listener: 'consumer' }, null, 'listener.fairnessHandoffs'],
   ['tunnel_relay_listener_fairness_recycled_total', 'counters.listenerFairnessRecycled', 'c', { listener: LISTENERS }, { listener: 'consumer' }, null, 'listener.fairnessRecycled'],
-  ['tunnel_relay_consumer_refusals_total', 'counters.requestRefusalsByStage', 'c', { route: ROUTES, stage: STAGES }, null, null, 'requestRefusalsByStage', 'stage'],
+  [REFUSALS, 'counters.requestRefusalsByStage', 'c', { route: ROUTES, stage: STAGES }, null, null, 'requestRefusalsByStage', 'stage'],
   ['tunnel_relay_sessions_by_rotation_phase', 'rotation.sessionsByPhase', 'g', { phase: PHASES }, null, null, null, 'phase'],
   ['tunnel_relay_rotation_freeze_hold_held_total', 'rotation.freezeHoldHeld', 'c', null, null, null, 'rotation.freezeHoldHeld'],
   ['tunnel_relay_rotation_freeze_hold_current', 'rotation.freezeHoldCurrent', 'g', null, null, null, 'rotation.freezeHoldCurrent'],
@@ -194,6 +195,16 @@ function parse(text) {
     }
     const rows = BY_METRIC.get(sample.name);
     if (!rows) { integer(sample.value, true); continue; }
+    // A newer relay has stages this program doesn't know. That is still a
+    // refusal, and no reason to lose the whole sample.
+    if (sample.name === REFUSALS && /^[a-z_]{1,64}$/.test(sample.labels.stage) && !STAGES.includes(sample.labels.stage)) {
+      const unknown = `${sample.name}|${Object.entries(sample.labels).sort().join('|')}`;
+      if (seen.has(unknown)) throw bad();
+      seen.add(unknown);
+      exactLabels({...sample.labels, stage:'other'}, rows[0].labels);
+      metrics.counters.requestRefusalsByStage.other += integer(sample.value);
+      continue;
+    }
     for (const row of rows) exactLabels(sample.labels, row.labels || {});
     const key = `${sample.name}|${Object.entries(sample.labels).sort().join('|')}`;
     if (seen.has(key)) throw bad();

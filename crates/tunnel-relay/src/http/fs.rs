@@ -73,8 +73,12 @@ use crate::routing::{OwnerRoute, OwnerScope};
 use crate::runtime::StreamTerminalCause;
 use tunnel_http_bridge::{CarrierEvent, CarrierReader as _, CarrierWriter as _};
 
+use tokio::sync::OwnedSemaphorePermit;
+use tunnel_catalog::ValidatedClaims;
+
 use super::{
-    HttpState, bearer, cluster_is_ready, parse_uuid, service_and_grant_of_type, subprotocol_offered,
+    HttpState, NotEntered, bearer, cluster_is_ready, parse_uuid, service_and_grant_of_type,
+    subprotocol_offered,
 };
 
 /// The header a Node client sends the descriptor's `grantRevision` in.
@@ -203,11 +207,7 @@ pub(crate) async fn fs_route(
         );
     }
     if !cluster_is_ready(&state) {
-        return fs_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "BACKEND_UNAVAILABLE",
-            "cluster readiness unavailable",
-        );
+        return cluster_unready_fs_error();
     }
     if !is_upgrade(&headers) {
         return serve_descriptor(state, headers, device, service).await;
@@ -276,9 +276,56 @@ fn export_case_sensitivity(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
-async fn admit(
+/// M6-C53: the same classification, status and message as every other route,
+/// in this contract's code vocabulary.
+fn refused_credential(error: &tunnel_catalog::OidcError) -> Response {
+    let refusal = super::classify_consumer_refusal(error);
+    super::log_consumer_refusal("fs", &refusal);
+    let code = match refusal.status {
+        StatusCode::SERVICE_UNAVAILABLE => "BACKEND_UNAVAILABLE",
+        StatusCode::FORBIDDEN => "ACCESS_DENIED",
+        _ => "UNAUTHENTICATED",
+    };
+    refusal.with_bearer_challenge(fs_error(refusal.status, code, refusal.message))
+}
+
+fn cluster_unready_fs_error() -> Response {
+    fs_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "BACKEND_UNAVAILABLE",
+        "cluster readiness unavailable",
+    )
+}
+
+/// Who sent the request, and its place on the relay.
+async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
+) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
+    let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
+        return Err(fs_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "BACKEND_UNAVAILABLE",
+            "catalog unavailable",
+        ));
+    };
+    state
+        .enter(oidc, bearer(headers))
+        .await
+        .map_err(|refused| match refused {
+            NotEntered::Refused(error) => refused_credential(&error),
+            NotEntered::Full => fs_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "RESOURCE_EXHAUSTED",
+                "admission capacity exhausted",
+            ),
+            NotEntered::Unready => cluster_unready_fs_error(),
+        })
+}
+
+async fn admit(
+    state: &HttpState,
+    claims: tunnel_catalog::ValidatedClaims,
     device: &str,
     service: &str,
 ) -> Result<Admitted, Response> {
@@ -290,26 +337,9 @@ async fn admit(
         ));
     };
     let validated = oidc
-        .authenticate_for_scope(
-            &**catalog,
-            bearer(headers),
-            None,
-            crate::FS_SESSION_OPERATION,
-        )
+        .resolve_for_scope(&**catalog, claims, None, crate::FS_SESSION_OPERATION)
         .await
-        .map_err(|error| {
-            // M6-C53: the same classification, status and message as every
-            // other route, in this contract's code vocabulary.  Before it,
-            // every refusal here said no token was sent.
-            let refusal = super::classify_consumer_refusal(&error);
-            super::log_consumer_refusal("fs", &refusal);
-            let code = match refusal.status {
-                StatusCode::SERVICE_UNAVAILABLE => "BACKEND_UNAVAILABLE",
-                StatusCode::FORBIDDEN => "ACCESS_DENIED",
-                _ => "UNAUTHENTICATED",
-            };
-            refusal.with_bearer_challenge(fs_error(refusal.status, code, refusal.message))
-        })?;
+        .map_err(|error| refused_credential(&error))?;
     let device_id = parse_uuid(device).map_err(|()| {
         // A nonexistent and an undiscoverable export get the same external
         // answer, so a 404 discloses nothing about which it was.
@@ -485,24 +515,32 @@ async fn availability(state: &HttpState, tenant: Uuid, device_id: Uuid) -> Avail
     }
 }
 
-async fn serve_descriptor(
+pub(super) async fn serve_descriptor(
     state: HttpState,
     headers: HeaderMap,
     device: String,
     service: String,
 ) -> Response {
-    let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
-        return fs_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "RESOURCE_EXHAUSTED",
-            "admission capacity exhausted",
-        );
+    let (claims, permit) = match enter(&state, &headers).await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
-    let admitted = match timeout(
-        ADMISSION_TIMEOUT,
-        admit(&state, &headers, &device, &service),
-    )
+    // What a running call needs is large, and a waiting one does without it.
+    let target = (device, service);
+    Box::pin(descriptor_with_place(
+        state, headers, target, claims, permit,
+    ))
     .await
+}
+
+async fn descriptor_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    claims: ValidatedClaims,
+    _permit: OwnedSemaphorePermit,
+) -> Response {
+    let admitted = match timeout(ADMISSION_TIMEOUT, admit(&state, claims, &device, &service)).await
     {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(response)) => return response,
@@ -563,7 +601,7 @@ fn export_identity(admitted: &Admitted) -> Option<ExportIdentity> {
     })
 }
 
-async fn upgrade_session(
+pub(super) async fn upgrade_session(
     state: HttpState,
     headers: HeaderMap,
     device: String,
@@ -579,18 +617,26 @@ async fn upgrade_session(
             "the agent-tunnel.9p.v1 subprotocol is required",
         );
     }
-    let Ok(permit) = state.admission.clone().try_acquire_owned() else {
-        return fs_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "RESOURCE_EXHAUSTED",
-            "admission capacity exhausted",
-        );
+    let (claims, permit) = match enter(&state, &headers).await {
+        Ok(entered) => entered,
+        Err(response) => return response,
     };
-    let admitted = match timeout(
-        ADMISSION_TIMEOUT,
-        admit(&state, &headers, &device, &service),
-    )
+    let target = (device, service);
+    Box::pin(session_with_place(
+        state, headers, target, upgrade, claims, permit,
+    ))
     .await
+}
+
+async fn session_with_place(
+    state: HttpState,
+    headers: HeaderMap,
+    (device, service): (String, String),
+    upgrade: WebSocketUpgrade,
+    claims: ValidatedClaims,
+    permit: OwnedSemaphorePermit,
+) -> Response {
+    let admitted = match timeout(ADMISSION_TIMEOUT, admit(&state, claims, &device, &service)).await
     {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(response)) => return response,

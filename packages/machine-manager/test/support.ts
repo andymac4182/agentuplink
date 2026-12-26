@@ -9,7 +9,7 @@ export const REDIS_URL = process.env['TEST_REDIS_URL'];
 
 export const SETTINGS = {
   image: { kind: 'oci', ref: 'pretend' },
-  sizes: { standard: { cpus: 4, memoryGb: 8, diskGb: 20 } },
+  sizes: { standard: { values: { cpus: 4, memoryGb: 8, diskGb: 20 } } },
   repositories: ['github.com/example/*'],
 };
 export const MINUTE = 60_000;

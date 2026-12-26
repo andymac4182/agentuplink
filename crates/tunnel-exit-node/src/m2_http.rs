@@ -2992,6 +2992,109 @@ mod tests {
         assert!(actor.streams[&1].output.fin());
     }
 
+    /// The bytes of a larger request wait at the relay until their ACK, so
+    /// that goes out with the request's end and not with the answer.
+    #[tokio::test]
+    async fn a_larger_request_is_acknowledged_at_its_end() {
+        let small = usize::try_from(super::super::SMALL_REQUEST).unwrap();
+        for (length, waits) in [(small, true), (small + 1, false)] {
+            let (mut actor, key, mut carrier, _control) =
+                super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+            let mut stream = http_stream(Some(state().0));
+            stream.sequence = tunnel_protocol::StreamState::new(1, 64 * 1024).unwrap();
+            actor.streams.insert(1, stream);
+            let data = tunnel_protocol::Frame::data(1, 1, 1, 1, 0, vec![7; length]);
+            actor.handle_frame(key.clone(), data).await.unwrap();
+            let end = tunnel_protocol::Frame::fin(1, 1, 1, 2, 0);
+            actor.handle_frame(key.clone(), end).await.unwrap();
+            let mut acknowledged = None;
+            while let Ok(CarrierCommand::Frame(frame)) = carrier.try_recv() {
+                let frame = tunnel_protocol::Frame::decode(&frame.bytes).unwrap();
+                acknowledged = Some(frame.ack);
+            }
+            assert_eq!(acknowledged, (!waits).then_some(2), "{length} bytes");
+        }
+    }
+
+    /// While a request is still coming, a relay may hold its next part back
+    /// for room and sends it on an ACK frame. An answer that has begun does
+    /// not take that frame's place.
+    #[tokio::test]
+    async fn an_early_answer_leaves_the_ack_of_an_unfinished_request() {
+        let (mut actor, key, mut carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = http_stream(Some(state().0));
+        let long = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
+            .expect("test deadline");
+        stream.auth.deadline = long;
+        stream.auth.operation_deadline = long;
+        actor.streams.insert(1, stream);
+        let part = tunnel_protocol::Frame::data(1, 1, 1, 1, 0, vec![7; 16]);
+        actor.handle_frame(key.clone(), part).await.unwrap();
+        let (reply, _written) = oneshot::channel();
+        actor
+            .handle_http_request(HttpActorRequest::Write {
+                stream_id: 1,
+                data: vec![9; 8],
+                fin: false,
+                reply,
+            })
+            .await
+            .unwrap();
+        let mut kinds = Vec::new();
+        while let Ok(CarrierCommand::Frame(frame)) = carrier.try_recv() {
+            kinds.push(tunnel_protocol::Frame::decode(&frame.bytes).unwrap().kind);
+        }
+        assert!(kinds.contains(&FrameKind::Data));
+        assert!(
+            kinds.contains(&FrameKind::Ack)
+                || actor.active.pending_controls[&1].acknowledged == Some(1),
+            "the ACK is sent or still due"
+        );
+    }
+
+    /// Taking queued messages costs a task nothing of its turn with tokio, so
+    /// a queue that is always full must not keep the thread from the others.
+    #[tokio::test]
+    async fn a_full_queue_leaves_other_tasks_their_turns() {
+        let (mut actor, _key, _carrier, _control) =
+            super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let (requests, mut queued) = mpsc::channel(64);
+        let (_events, mut events) = mpsc::channel(1);
+        let turns = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = std::rc::Rc::clone(&turns);
+        let neighbour = async move {
+            loop {
+                counted.set(counted.get() + 1);
+                tokio::task::yield_now().await;
+            }
+        };
+        let local = tokio::task::LocalSet::new();
+        local.spawn_local(neighbour);
+        local
+            .run_until(async {
+                for _ in 0..80 {
+                    while queued.len() < 40 {
+                        let (reply, _) = oneshot::channel();
+                        requests
+                            .try_send(HttpActorRequest::Finish {
+                                stream_id: 1,
+                                reply,
+                            })
+                            .unwrap();
+                    }
+                    let now = Instant::now() + Duration::from_secs(60);
+                    actor
+                        .drain_ready(now, &mut queued, &mut events)
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+        // 1,280 messages, at most 128 for each turn of the session.
+        assert!(turns.get() >= 9, "{} turns", turns.get());
+    }
+
     /// Queued messages follow the one in hand only until the turn's time or
     /// count is up, or a stop: control and the deadlines wait no longer.
     #[tokio::test]
