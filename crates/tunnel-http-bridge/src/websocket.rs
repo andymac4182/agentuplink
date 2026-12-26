@@ -33,6 +33,8 @@ const LONGEST: Duration = if cfg!(feature = "short-limits") {
 const RECORD_BUDGET: Duration = Duration::from_secs(60);
 /// How long one direction may go on after the other has ended.
 const LINGER: Duration = Duration::from_secs(10);
+/// How long a consumer has to take the close of a cut connection.
+const LAST_WORD: Duration = Duration::from_secs(1);
 const CHUNK: usize = 16 * 1024;
 
 /// The limits of an exchange that is a WebSocket.  Both ends use them.
@@ -77,6 +79,65 @@ pub fn is_open<B>(response: &http::Response<B>) -> bool {
         && response.headers().contains_key(SEC_WEBSOCKET_ACCEPT)
 }
 
+/// The close that a consumer gets when its exchange breaks: 1012, "service
+/// restart".  It says that the connection was cut and may be opened again,
+/// not that the service was done.
+const CUT: [u8; 4] = [0x88, 2, 0x03, 0xf4];
+
+/// Follows the frames that a service sends, only to know where one ends.  A
+/// close may not be put into the middle of another frame.
+#[derive(Debug, Default)]
+struct Frames {
+    /// The header read so far.
+    header: [u8; 14],
+    filled: usize,
+    /// What is still to come of the payload.
+    payload: u64,
+    closed: bool,
+}
+
+impl Frames {
+    fn pass(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.payload > 0 {
+                let here =
+                    usize::try_from(self.payload).map_or(bytes.len(), |n| n.min(bytes.len()));
+                self.payload -= here as u64;
+                bytes = &bytes[here..];
+                continue;
+            }
+            self.header[self.filled] = bytes[0];
+            self.filled += 1;
+            bytes = &bytes[1..];
+            if self.filled < 2 {
+                continue;
+            }
+            let [first, second, ..] = self.header;
+            let mask = if second & 0x80 == 0 { 0 } else { 4 };
+            let wide = match second & 0x7f {
+                126 => 2,
+                127 => 8,
+                _ => 0,
+            };
+            if self.filled < 2 + wide + mask {
+                continue;
+            }
+            self.payload = match wide {
+                0 => u64::from(second & 0x7f),
+                _ => (self.header[2..2 + wide].iter())
+                    .fold(0, |length, byte| length << 8 | u64::from(*byte)),
+            };
+            self.filled = 0;
+            self.closed |= first & 0x0f == 8;
+        }
+    }
+
+    /// Whether a close may follow what went out so far.
+    fn may_close(&self) -> bool {
+        self.filled == 0 && self.payload == 0 && !self.closed
+    }
+}
+
 /// Carry a switched connection over the two bodies of its exchange, until
 /// either end closes it or the exchange ends.
 ///
@@ -95,7 +156,9 @@ where
 
 /// [`splice`] for the consumer's end.  Once the service has ended the
 /// connection, nothing that the consumer still sends can reach it, and `place`
-/// is dropped: a consumer that ignores the end keeps nobody else out.
+/// is dropped: a consumer that ignores the end keeps nobody else out.  When
+/// the exchange fails between two frames, the consumer gets a close with code
+/// 1012 before its connection ends.  In the middle of a frame it is dropped.
 ///
 /// # Errors
 /// As [`splice`].
@@ -156,6 +219,7 @@ where
         }
     };
     let inbound = async {
+        let mut frames = place.is_some().then(Frames::default);
         let mut body = std::pin::pin!(from_tunnel);
         loop {
             match std::future::poll_fn(|context| body.as_mut().poll_frame(context)).await {
@@ -163,9 +227,21 @@ where
                     answered.store(true, Ordering::Relaxed);
                     return writer.shutdown().await;
                 }
-                Some(Err(_)) => return Err(io::ErrorKind::ConnectionReset.into()),
+                Some(Err(_)) => {
+                    if frames.as_ref().is_some_and(Frames::may_close) {
+                        let close = async {
+                            writer.write_all(&CUT).await?;
+                            writer.shutdown().await
+                        };
+                        let _ = tokio::time::timeout(LAST_WORD, close).await;
+                    }
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
+                        if let Some(frames) = &mut frames {
+                            frames.pass(&data);
+                        }
                         writer.write_all(&data).await?;
                         writer.flush().await?;
                     }
@@ -306,6 +382,41 @@ mod tests {
             ended.expect_err("failed").kind(),
             io::ErrorKind::ConnectionReset
         );
+    }
+
+    /// A consumer whose exchange breaks is told so, unless a frame or a close
+    /// of the service went out just before.
+    #[tokio::test]
+    async fn a_consumer_is_told_that_its_connection_was_cut() {
+        let long = [&[0x82, 126, 0x01, 0x00][..], &[7; 256]].concat();
+        let longest = [&[0x82, 127, 0, 0, 0, 0, 0, 0, 0, 3][..], b"abc"].concat();
+        for (sent, told) in [
+            (vec![], true),
+            (vec![0x81, 2, b'h', b'i'], true),
+            (long.clone(), true),
+            (longest, true),
+            (vec![0x01, 1, b'h'], true),
+            (long[..200].to_vec(), false),
+            (long[..3].to_vec(), false),
+            (vec![0x81], false),
+            (vec![0x88, 2, 0x03, 0xe8], false),
+        ] {
+            let (near, mut far) = tokio::io::duplex(1024);
+            let (to_tunnel, _sent) = ChannelBody::channel(4, None, None);
+            let (arrives, from_tunnel) = ChannelBody::channel(400, None, None);
+            // However the frames are cut up on their way.
+            for byte in &sent {
+                let byte = Bytes::copy_from_slice(&[*byte]);
+                arrives.send(byte).await.expect("send");
+            }
+            arrives.fail(crate::HttpErrorCode::StreamInterrupted);
+            let ended = splice_consumer(near, to_tunnel, from_tunnel, ()).await;
+            assert!(ended.is_err());
+            let mut got = Vec::new();
+            far.read_to_end(&mut got).await.expect("read");
+            let expected = [&sent[..], if told { &CUT } else { &[] }].concat();
+            assert_eq!(got, expected);
+        }
     }
 
     #[tokio::test(start_paused = true)]

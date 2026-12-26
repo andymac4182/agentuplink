@@ -140,7 +140,9 @@ ignores it in the catalog, and an older exit refuses to start with it.
   is cut off. Each holds one of the exit's request slots, and a new one can
   [wait for a slot](#when-an-exit-is-full) as any call can. The tunnel never
   [compresses](#compress-bodies-inside-the-tunnel) one. HTTP/2 callers cannot
-  open one.
+  open one. If the way to the origin breaks, for
+  example because a relay stops, the caller gets a close with code 1012. If
+  that happens in the middle of a frame, the connection just ends.
 - **Cookies:** every service of a relay shares the relay's host name, so a
   browser would send one service's cookies to the next. Use them with one
   service, with callers that keep them apart, or with
