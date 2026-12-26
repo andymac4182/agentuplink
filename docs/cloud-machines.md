@@ -170,8 +170,10 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
   and what was not used is given back. So the limit holds although many machines
   start together. It is an estimate from the provider's prices: set a limit with the
   provider too.
-- **An idle machine is paused** after 30 minutes, and deleted after 7 days if nothing
-  on it is [unsaved](#unsaved-work). Otherwise it is kept until someone decides.
+- **An idle machine is paused** after 30 minutes. Nothing deletes it by itself. After 7
+  days (`keepDays`) its reason becomes `expired`, or `unsaved_work` if something on it may
+  be [unsaved](#unsaved-work), so that an app can ask its person. A paused machine may cost
+  something until then.
 - **A machine with an agent at work is not idle.** T3 Code tells the relay what its agents
   do, every four minutes while one works, and the relay tells the manager. The image turns
   this on. The relay then keeps the titles of threads and projects for a day, as it does for
@@ -197,6 +199,33 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
   over the work within 15 seconds.
 - **`tunnel-relay public remove` refuses** a tenant that still has machines, because
   nobody could see them any more.
+
+### When a disk is deleted
+
+One function decides it, `mayGo` in [`disposal.ts`](../packages/machine-manager/src/disposal.ts),
+and one place makes the call. All of this has to hold:
+
+1. **A person said that this machine goes**: its owner, or an admin. Time, a failed start, a
+   missing record, a lost Redis and someone's leaving are no reasons.
+2. **They knew what goes with it.** Either they confirmed `unsaved_work`, and then it goes,
+   whatever it does by now. Or they were told that nothing is on it, and then this is checked
+   once more when it is deleted:
+   - A machine that runs is looked at again. Anything but a plain zero keeps it.
+   - A machine that is paused has not run since the pause that found nothing. The provider's
+     driver has to say so, with a `generation` that is new each time a machine runs. With a
+     provider that cannot say it, people have to confirm.
+   - One that has failed is kept, and one in between is waited for.
+
+What is kept in the end is paused, and its person sees why. What the provider has is read
+once for each decision, so that nothing that appears later goes with it.
+
+**One gap is left.** No provider can look at a machine and pause or delete it in one step. What
+is written in the moment between the two is not seen.
+
+`test/disposal.test.ts` puts starts, pauses, deletes, late answers, a manager that dies before
+or after any call, machines that others wake and use, sweeps and an older copy of Redis in
+random orders. It fails if a machine goes without someone's word, or with work that they were
+not told of, or if one is left that no list shows. `DISPOSAL_ROUNDS` sets how many.
 
 ### Unsaved work
 
@@ -233,7 +262,7 @@ import { driverContract } from '@agentuplink/machine-manager/testing';
 ```
 
 They ask for the same machine twice, lose an answer, start a second manager, delete
-twice, pause with work on the disk, let a machine's time run out with no manager, run a
+twice, pause with work on the disk, tell one run from the next, let a machine's time run out with no manager, run a
 program, and check each error. They fail if anything is left at the provider.
 
 ## How many machines

@@ -51,8 +51,12 @@ export interface DockerOptions {
 interface Inspected {
   Id: string;
   Created: string;
-  State: { Status: string; ExitCode: number };
+  State: { Status: string; ExitCode: number; StartedAt: string; FinishedAt: string };
   Config: { Labels: Record<string, string> | null };
+}
+
+interface Stats {
+  cpu_stats?: { cpu_usage?: { total_usage?: number } };
 }
 
 interface Listed {
@@ -200,7 +204,9 @@ export class DockerDriver implements MachineDriver {
   }
 
   async get(id: string): Promise<Machine> {
-    return this.#machine(await this.#inspect(id));
+    const found = await this.#inspect(id);
+    const generation = await this.#generation(found);
+    return { ...this.#machine(found), ...(generation === undefined ? {} : { generation }) };
   }
 
   async list(query: { owner: string; cursor?: string }): Promise<MachinePage> {
@@ -320,6 +326,22 @@ export class DockerDriver implements MachineDriver {
       throw new DriverError('rejected', 'the image runs nothing');
     }
     return command;
+  }
+
+  /** A paused container uses no processor time, so any that it used says that it ran. */
+  async #generation({ Id, State }: Inspected): Promise<string | undefined> {
+    if (State.Status === 'exited') {
+      return `${State.StartedAt} ${State.FinishedAt}`;
+    }
+    if (State.Status !== 'paused') {
+      return undefined;
+    }
+    const reply = await this.#call('GET', `/containers/${Id}/stats?stream=false&one-shot=true`);
+    if (reply.status !== 200) {
+      return undefined;
+    }
+    const used = (JSON.parse(reply.body) as Stats).cpu_stats?.cpu_usage?.total_usage;
+    return used === undefined || used === 0 ? undefined : `${State.StartedAt} ${used}`;
   }
 
   /** Only a machine of ours, so that no mistake reaches another container. */

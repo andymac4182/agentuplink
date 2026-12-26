@@ -41,6 +41,13 @@ export interface Machine {
   reason?: string;
   createdAt: Date;
   endsAt?: Date;
+  /**
+   * Of a paused machine: a value that no other run has, of this machine or any
+   * other that had its operation.  `get` and `pause`
+   * give it, and a list may leave it out.  Without one, a pause that found
+   * nothing unsaved proves nothing later on.
+   */
+  generation?: string;
   /** What it was made with, where the provider still says so. */
   size?: Size;
   /** From `create`: this very call started it, so nobody can have worked on it yet. */
