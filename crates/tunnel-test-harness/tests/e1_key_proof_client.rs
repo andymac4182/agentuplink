@@ -800,6 +800,8 @@ impl DataSocketLog {
 fn key_proof() -> ConnectionConfig {
     ConnectionConfig {
         masque_congestion: Default::default(),
+        tcp_slow_start: Default::default(),
+        tcp_start_state: Default::default(),
         transport: Default::default(),
         device_auth: DeviceAuth::KeyProof,
         proxy: None,
@@ -1341,6 +1343,8 @@ async fn the_client_dials_through_a_connect_proxy_when_one_is_configured() {
         BUDGET,
         tunnel_exit_node::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
             masque_congestion: Default::default(),
+            tcp_slow_start: Default::default(),
+            tcp_start_state: Default::default(),
             transport: Default::default(),
             device_auth: DeviceAuth::KeyProof,
             proxy: Some(format!("http://{proxy_address}")),
@@ -1378,6 +1382,8 @@ async fn a_proxy_that_refuses_connect_is_a_retryable_transport_error() {
         BUDGET,
         tunnel_exit_node::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
             masque_congestion: Default::default(),
+            tcp_slow_start: Default::default(),
+            tcp_start_state: Default::default(),
             transport: Default::default(),
             device_auth: DeviceAuth::KeyProof,
             proxy: Some(format!("http://{proxy_address}")),
@@ -1414,6 +1420,8 @@ async fn a_proxy_that_requires_authentication_is_a_terminal_configuration_error(
         BUDGET,
         tunnel_exit_node::connect(ConnectOptions::new(deployment.client(ConnectionConfig {
             masque_congestion: Default::default(),
+            tcp_slow_start: Default::default(),
+            tcp_start_state: Default::default(),
             transport: Default::default(),
             device_auth: DeviceAuth::KeyProof,
             proxy: Some(format!("http://{proxy_address}")),
@@ -1476,6 +1484,8 @@ async fn a_terminator_without_tls_1_3_is_named_and_retryable_under_key_proof_onl
     let attempt = |device_auth| {
         let mut config = deployment.client(ConnectionConfig {
             masque_congestion: Default::default(),
+            tcp_slow_start: Default::default(),
+            tcp_start_state: Default::default(),
             transport: Default::default(),
             device_auth,
             proxy: None,
