@@ -48,6 +48,9 @@ const PROXY_IO_DEADLINE: StdDuration = StdDuration::from_secs(5);
 struct ProxyControl {
     armed: Arc<AtomicBool>,
     malformed: Arc<AtomicBool>,
+    /// Select scripts that come by hash, and cut after this many of them have
+    /// run.  0 selects the first that comes by source.
+    cut_after_hashed: Arc<AtomicUsize>,
     selected_seen: Arc<Notify>,
     selected_count: Arc<AtomicUsize>,
 }
@@ -57,6 +60,7 @@ impl ProxyControl {
         Self {
             armed: Arc::new(AtomicBool::new(false)),
             malformed: Arc::new(AtomicBool::new(false)),
+            cut_after_hashed: Arc::new(AtomicUsize::new(0)),
             selected_seen: Arc::new(Notify::new()),
             selected_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -184,6 +188,8 @@ async fn run_proxy(
     while connections.join_next().await.is_some() {}
 }
 
+const NOSCRIPT: &[u8] = b"-NOSCRIPT No matching script.\r\n";
+
 async fn proxy_connection(mut client: TcpStream, upstream: String, control: ProxyControl) {
     let Ok(Ok(mut server)) = timeout(PROXY_IO_DEADLINE, TcpStream::connect(upstream)).await else {
         return;
@@ -194,6 +200,17 @@ async fn proxy_connection(mut client: TcpStream, upstream: String, control: Prox
             Ok(Err(_)) | Err(_) => return,
         };
         let command = command_name(&request);
+        // The selected script comes by its source, whatever Redis has cached.
+        let cut_after = control.cut_after_hashed.load(Ordering::Acquire);
+        if cut_after == 0
+            && command.as_deref() == Some("EVALSHA")
+            && control.armed.load(Ordering::Acquire)
+        {
+            match timeout(PROXY_IO_DEADLINE, client.write_all(NOSCRIPT)).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
         match timeout(PROXY_IO_DEADLINE, server.write_all(&request)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) | Err(_) => return,
@@ -202,6 +219,17 @@ async fn proxy_connection(mut client: TcpStream, upstream: String, control: Prox
             Ok(Ok(response)) => response,
             Ok(Err(_)) | Err(_) => return,
         };
+        if cut_after > 0
+            && command.as_deref() == Some("EVALSHA")
+            && control.armed.load(Ordering::Acquire)
+        {
+            // Redis has run it, and nobody hears of it.
+            if control.selected_count.fetch_add(1, Ordering::AcqRel) + 1 == cut_after {
+                control.selected_seen.notify_one();
+                return;
+            }
+            continue;
+        }
         if command.as_deref() == Some("EVAL") && control.armed.load(Ordering::Acquire) {
             control.selected_count.fetch_add(1, Ordering::AcqRel);
             control.selected_seen.notify_one();
@@ -1135,4 +1163,99 @@ async fn m7_c189_membership_publish_withheld_reply_is_typed_unknown_and_committe
             )
         }
     }
+}
+
+/// The connection breaks with batches of owner claims on their way and more
+/// of them waiting (M6-C892).  Redis has run some and not others, and no
+/// caller can tell: each hears that its outcome is unknown.  Each settles
+/// that as the relay does, by reading the owner and releasing its own exact
+/// token.  After that every device joins again, once.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_batch_of_claims_with_lost_replies_is_unknown_to_every_caller() {
+    const DEVICES: usize = 100;
+    // In the middle of the second batch, while the others wait.
+    const RUN: usize = 8;
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("lost batch Redis URL");
+    let namespace = format!("test-lost-batch-{}", Uuid::new_v4().simple());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, INCARNATION)
+        .await
+        .expect("connect the direct catalog");
+    catalog.activate_deployment_incarnation().await.unwrap();
+    let (mut fixture, tenant_id, _, first, _) = fixture_values();
+    for _ in 1..DEVICES {
+        let mut device = fixture.devices[0].clone();
+        device.device_id = Uuid::new_v4();
+        fixture.devices.push(device);
+    }
+    catalog.seed_fixture(&fixture).await.unwrap();
+    let devices: Vec<_> = fixture.devices.iter().map(|it| it.device_id).collect();
+    let request = |device_id, session: &str| OwnerClaimRequest {
+        deployment_incarnation: INCARNATION.into(),
+        tenant_id,
+        device_id,
+        node_id: "lost-batch-node".into(),
+        boot_id: "lost-batch-boot".into(),
+        session_id: format!("{session}-{device_id}"),
+        lease_expires_at: Utc::now() + Duration::seconds(20),
+    };
+    // Redis knows the script from here on, so claims go by hash.
+    let warm = catalog.claim_owner(&request(first, "warm")).await.unwrap();
+    assert!(catalog.release_owner(&warm.token).await.unwrap());
+
+    let proxy = LoopbackProxy::start(&url).await;
+    let control = proxy.control.clone();
+    let proxied = RedisCatalog::connect_for_recovery(&proxy.url, &namespace, INCARNATION)
+        .await
+        .expect("connect proxied catalog");
+    control.cut_after_hashed.store(RUN, Ordering::Release);
+    control.arm_selected_mutation();
+    let mut claims = JoinSet::new();
+    for device in &devices {
+        let (proxied, request) = (proxied.clone(), request(*device, "lost"));
+        claims.spawn(async move {
+            let outcome = timeout(PROXY_IO_DEADLINE, proxied.claim_owner(&request)).await;
+            (request.device_id, outcome)
+        });
+    }
+    // A claim that still waited for its turn was never sent, and says so.
+    let mut unsent = Vec::new();
+    while let Some(outcome) = claims.join_next().await {
+        match outcome.unwrap() {
+            (device, Ok(Err(CatalogError::Database(_)))) => unsent.push(device),
+            (_, outcome) => assert_typed_unknown(outcome, "owner claim"),
+        }
+    }
+    assert!(unsent.len() < devices.len() - RUN);
+    control.wait_selected_mutation().await;
+    drop(proxied);
+    proxy.shutdown().await;
+    assert_eq!(control.selected_count(), RUN, "none is sent twice");
+
+    let mut committed = 0;
+    for device in &devices {
+        let owner = catalog
+            .current_owner(tenant_id, *device, Utc::now())
+            .await
+            .unwrap();
+        if let Some(owner) = owner {
+            assert!(!unsent.contains(device), "it was called unsent");
+            assert_eq!(owner.token.session_id, format!("lost-{device}"));
+            assert_eq!(owner.token.epoch, if *device == first { 2 } else { 1 });
+            assert!(catalog.release_owner(&owner.token).await.unwrap());
+            committed += 1;
+        }
+    }
+    assert_eq!(committed, RUN, "exactly those that Redis ran");
+    for device in &devices {
+        let again = request(*device, "again");
+        let claim = catalog
+            .claim_owner(&again)
+            .await
+            .expect("nothing in its way");
+        assert_eq!(claim.token.session_id, again.session_id);
+        let second = catalog.claim_owner(&request(*device, "double")).await;
+        assert!(matches!(second, Err(CatalogError::OwnerBusy)), "{second:?}");
+    }
+    catalog.cleanup_fixture_namespace().await.unwrap();
 }

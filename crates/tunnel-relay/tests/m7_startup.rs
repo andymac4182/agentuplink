@@ -1210,7 +1210,7 @@ where
                 let body = format!("# Server\r\nrun_id:{REDIS_RUN_ID}\r\n\r\n");
                 format!("${}\r\n{}\r\n", body.len(), body).into_bytes()
             }
-            Some("EVAL") => b"*1\r\n$2\r\nok\r\n".to_vec(),
+            Some("EVAL" | "EVALSHA") => b"*1\r\n$2\r\nok\r\n".to_vec(),
             // A provisioned namespace: `serve`'s provisioning fence (M6-C34)
             // reads the reservation with `GET` and requires `1`.
             Some("GET") => b"$1\r\n1\r\n".to_vec(),
