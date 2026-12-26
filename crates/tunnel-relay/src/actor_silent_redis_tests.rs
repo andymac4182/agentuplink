@@ -1,0 +1,211 @@
+//! Streams and their sessions while Redis is silent (M6-C906).
+
+use std::time::Instant;
+
+use super::*;
+use crate::actor::{
+    AUTHORITY_UNAVAILABLE, Command, MaintenanceAuthorityCategory, MaintenanceAuthorityFailure,
+    MaintenanceAuthorityOperation,
+};
+use tunnel_catalog::{DeviceChangeMark, DeviceChanges};
+
+const SECOND: StdDuration = StdDuration::from_secs(1);
+
+fn ago(age: StdDuration) -> Instant {
+    Instant::now().checked_sub(age).unwrap()
+}
+
+impl HttpFixture {
+    /// The last answer of Redis was asked for this long ago.
+    fn redis_answered(&mut self, age: StdDuration) {
+        let mark = DeviceChangeMark {
+            redis_run: "run".into(),
+            number: 1,
+        };
+        let changes = DeviceChanges {
+            mark,
+            devices: Some(Vec::new()),
+            more: false,
+        };
+        self.actor
+            .finish_device_changes(ago(age), Ok(Some(changes)));
+    }
+
+    fn permit(&mut self, stream_id: u64, until: Option<Instant>) {
+        let session = self.actor.session_mut(&self.key).unwrap();
+        session
+            .streams
+            .get_mut(&stream_id)
+            .unwrap()
+            .authorized_until = until;
+    }
+
+    fn ended(&self, stream_id: u64) -> bool {
+        self.stream(stream_id).terminal
+    }
+
+    /// The check of the device gets no answer.
+    async fn check_is_unanswered(&mut self) {
+        let failure = MaintenanceAuthorityFailure {
+            operation: MaintenanceAuthorityOperation::ResolveDevice,
+            category: MaintenanceAuthorityCategory::RedisIo,
+            elapsed_ms: 1,
+            unknown_cause: None,
+        };
+        let session = self.actor.session_mut(&self.key).unwrap();
+        session
+            .lease_maintenance
+            .on_event(crate::actor::LeaseEvent::RoundStarted)
+            .unwrap();
+        self.actor.maintenance_in_flight = 1;
+        self.actor
+            .finish_maintenance(self.key.clone(), None, Err(failure))
+            .await;
+    }
+
+    fn held_until(&self) -> Option<Instant> {
+        self.actor
+            .session_for(&self.key)
+            .and_then(|session| session.lease_maintenance.identity_recheck_deadline())
+    }
+
+    async fn answer_of_the_hold(&mut self) -> Command {
+        loop {
+            let command = tokio::time::timeout(SECOND * 3, self.actor.rx.recv())
+                .await
+                .expect("the hold reports")
+                .unwrap();
+            if matches!(command, Command::IdentityRechecked { .. }) {
+                return command;
+            }
+        }
+    }
+
+    fn last_reason(&self) -> Option<&'static str> {
+        let last = self.actor.session_terminal_events.back();
+        last.map(|event| event.reason)
+    }
+}
+
+/// One stream that ran out, one within the grace, one with time left.
+#[tokio::test]
+async fn only_silence_ends_a_stream_whose_permission_ran_out() {
+    let silent = Some(SECOND * 2);
+    for (answered, ends) in [(None, false), (Some(SECOND / 10), false), (silent, true)] {
+        let mut fixture = HttpFixture::new(3).await;
+        fixture.drain_data();
+        if let Some(age) = answered {
+            fixture.redis_answered(age);
+        }
+        fixture.permit(1, Some(ago(SECOND)));
+        fixture.permit(2, Some(ago(SECOND * 3 / 10)));
+        fixture.permit(3, Some(Instant::now() + SECOND));
+        fixture.actor.tick().await;
+        let ended = [1, 2, 3].map(|stream| fixture.ended(stream));
+        assert_eq!(ended, [ends, false, false], "{answered:?}");
+        let resets: Vec<_> = fixture
+            .drain_data()
+            .into_iter()
+            .filter(|frame| frame.kind == FrameKind::Reset)
+            .map(|frame| frame.stream_id)
+            .collect();
+        assert_eq!(resets, if ends { vec![1] } else { vec![] });
+        if ends {
+            // The caller hears that it may ask again.
+            let reset = fixture.registrations[0].peer_reset.borrow().unwrap();
+            assert_eq!(reset.reason, reset_reason::AUTHORIZATION_STALE);
+            let session = fixture.actor.session_for(&fixture.key).unwrap();
+            assert!(!session.terminal_fin_failure_deadline.is_armed());
+        }
+    }
+}
+
+/// The session is held with its streams, takes nothing new, does its work for
+/// the streams, and goes on when Redis answers.
+#[tokio::test]
+async fn a_session_with_streams_outlives_silence() {
+    let mut fixture = HttpFixture::new(2).await;
+    fixture.redis_answered(SECOND * 2);
+    fixture.permit(1, Some(Instant::now() + SECOND * 60));
+    fixture.permit(2, Some(ago(SECOND)));
+    fixture.check_is_unanswered().await;
+    assert!(fixture.held_until().is_some());
+    fixture.actor.tick().await;
+    assert_eq!([1, 2].map(|stream| fixture.ended(stream)), [false, true]);
+    assert!(fixture.held_until().is_some());
+    let reset = fixture.drain_data();
+    assert!(matches!(&reset[..], [frame] if frame.stream_id == 2));
+    // What the device still sends on the open stream is taken.
+    let frames = fixture.response_data(1, 1, b"still here").await;
+    assert!(!frames.iter().any(|frame| frame.kind == FrameKind::Reset));
+    let answer = fixture.answer_of_the_hold().await;
+    fixture.actor.handle(answer).await;
+    assert!(fixture.held_until().is_none());
+    let session = fixture.actor.session_for(&fixture.key).unwrap();
+    assert!(!session.lease_maintenance.blocks_admission());
+    assert!(!fixture.ended(1));
+}
+
+/// A stream that never had a permission waits for one that can't come.
+#[tokio::test]
+async fn a_stream_without_any_permission_ends_with_the_hold() {
+    let mut fixture = HttpFixture::new(1).await;
+    fixture.redis_answered(SECOND * 2);
+    fixture.permit(1, None);
+    fixture.actor.tick().await;
+    assert!(!fixture.ended(1));
+    let mut fixture = HttpFixture::new(1).await;
+    fixture.redis_answered(SECOND * 2);
+    fixture.permit(1, None);
+    fixture.check_is_unanswered().await;
+    fixture.actor.tick().await;
+    assert!(fixture.ended(1));
+    assert!(fixture.held_until().is_some());
+}
+
+/// Without a number nothing would end the streams, so the session ends.
+#[tokio::test]
+async fn a_catalog_without_a_number_holds_no_session_with_streams() {
+    let mut fixture = HttpFixture::new(1).await;
+    fixture.check_is_unanswered().await;
+    assert!(fixture.actor.sessions.is_empty());
+    assert_eq!(fixture.last_reason(), Some(AUTHORITY_UNAVAILABLE));
+}
+
+/// Revoked in the gap: the stream ends with its permission, and the session
+/// with the first answer. If there is none, it ends with its lease.
+#[tokio::test]
+async fn a_device_revoked_in_the_gap_ends_with_the_first_answer() {
+    let mut fixture = HttpFixture::new(1).await;
+    let (tenant, device) = (fixture.key.tenant_id, fixture.key.device_id);
+    fixture
+        .actor
+        .catalog
+        .revoke_device(tenant, device, Utc::now())
+        .await
+        .unwrap();
+    fixture.redis_answered(SECOND * 2);
+    fixture.check_is_unanswered().await;
+    fixture.permit(1, Some(ago(SECOND)));
+    fixture.actor.tick().await;
+    assert!(fixture.ended(1));
+    let answer = fixture.answer_of_the_hold().await;
+    fixture.actor.handle(answer).await;
+    assert!(fixture.actor.sessions.is_empty());
+    assert_eq!(fixture.last_reason(), Some("AUTHORIZATION_REVOKED"));
+
+    let mut fixture = HttpFixture::new(1).await;
+    fixture.redis_answered(SECOND * 2);
+    let margin = crate::actor::OWNER_LEASE_SAFETY_MARGIN;
+    let left = StdDuration::from_millis(200);
+    let age = fixture.actor.options.owner_lease - margin - left;
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    session.last_lease_renewal = ago(age);
+    fixture.check_is_unanswered().await;
+    let until = fixture.held_until().unwrap();
+    assert!(until <= Instant::now() + left);
+    tokio::time::sleep_until(until.into()).await;
+    fixture.actor.tick().await;
+    assert!(fixture.actor.sessions.is_empty());
+    assert_eq!(fixture.last_reason(), Some(AUTHORITY_UNAVAILABLE));
+}

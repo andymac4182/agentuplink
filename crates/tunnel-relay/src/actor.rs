@@ -158,6 +158,9 @@ const AUTHORIZATION_LIFETIME: Duration = Duration::from_secs(5);
 /// narrower reasons mapped in `authorization_failure_code`, so it carries the
 /// existing `AUTHORIZATION_INVALIDATED` code rather than adding a new one.
 const CHALLENGE_MISMATCH_REASON: &str = "challenge mismatch";
+/// How long after a stream's permission ran out the relay ends it, while Redis
+/// is silent: a new permission may be on its way.
+const PERMISSION_GRACE: Duration = Duration::from_millis(500);
 /// Reason returned for a device authorization request whose stream reached a
 /// terminal state while the request was outstanding.  The stream is already
 /// terminal here, so this answer changes no relay stream state; it exists so
@@ -4281,12 +4284,8 @@ impl DeviceSession {
     /// preparing rotation, unflushed frame, open handshake, armed deadline
     /// or uncertain owner always takes the full ordered path below.
     fn only_authority_due(&self, now: Instant) -> bool {
-        !self.closed
-            && !self.http_freeze_published
-            && self.owner_fencing.is_settled()
-            && !self.lease_maintenance.is_outcome_unknown()
+        self.only_authority_or_streams_due(now)
             && self.streams.is_empty()
-            && self.pending.is_empty()
             && self.unary_tombstones.is_empty()
             && self.owed_acks.is_empty()
             && self.late_resets.is_empty()
@@ -4295,6 +4294,17 @@ impl DeviceSession {
             && !self.owner_forget_deadline.is_armed()
             && !self.flow_control_owed_deadline.is_armed()
             && !self.terminal_fin_failure_deadline.is_armed()
+    }
+
+    /// As [`Self::only_authority_due`], but the session may have streams, and
+    /// what is owed for them. A unary echo is none: it takes its answer
+    /// without a permission.
+    fn only_authority_or_streams_due(&self, now: Instant) -> bool {
+        !self.closed
+            && !self.http_freeze_published
+            && self.owner_fencing.is_settled()
+            && !self.lease_maintenance.is_outcome_unknown()
+            && self.pending.is_empty()
             && self.rotation_deferred_since.is_none()
             && self.rotation_unready_since.is_none()
             && self.freeze_timing.is_idle()
@@ -12620,6 +12630,10 @@ impl RelayActor {
                 {
                     close_terminal = Terminal::Reset(tunnel_protocol::reset_reason::CANCELLED);
                     http.mark_local_reset(tunnel_protocol::reset_reason::CANCELLED);
+                }
+                if cause == Some(StreamTerminalCause::PermissionRanOut) {
+                    let reason = tunnel_protocol::reset_reason::AUTHORIZATION_STALE;
+                    close_terminal = Terminal::Reset(reason);
                 }
             }
             if !writer_deferred
@@ -21463,6 +21477,7 @@ impl RelayActor {
         // due first, once every session has been visited.
         let mut due_rotations: Vec<(Instant, SessionKey)> = Vec::new();
         for key in &keys {
+            let mut held = false;
             if let Some(deadline) = self
                 .session_for(key)
                 .and_then(|session| session.lease_maintenance.identity_recheck_deadline())
@@ -21472,8 +21487,17 @@ impl RelayActor {
                 if now >= deadline {
                     self.close_idle_identity_recheck(key, AUTHORITY_UNAVAILABLE)
                         .await;
+                    continue;
                 }
-                continue;
+                held = true;
+                if self
+                    .session_for(key)
+                    .is_some_and(|session| session.only_authority_due(now))
+                {
+                    continue;
+                }
+                // Its streams go on as far as their permissions, and what
+                // they owe is due as ever.
             }
             let owner_fence_expired = self
                 .session_for(key)
@@ -21498,6 +21522,7 @@ impl RelayActor {
                 continue;
             }
             self.expire_unclaimed_echo_streams(key, now);
+            self.end_streams_without_permission(key, now, held);
             let owner_forgets_ready = self.flush_owner_stream_forgets(key);
             let retry_quiesce = owner_forgets_ready
                 && self.session_for(key).is_some_and(|session| {
@@ -21612,7 +21637,7 @@ impl RelayActor {
             // its own candidate, or while enough rotations are still
             // preparing.  The session stays due, so a later tick starts it;
             // nothing is skipped.
-            if let Some(due_at) = self.scheduled_rotation_candidate(key, rotation_due_at) {
+            if !held && let Some(due_at) = self.scheduled_rotation_candidate(key, rotation_due_at) {
                 due_rotations.push((due_at, key.clone()));
             }
             self.expire_pending_echoes(key);
@@ -22100,6 +22125,54 @@ impl RelayActor {
                 stream_id,
                 &operation_id,
                 Some(StreamTerminalCause::AdmissionLeaseExpired),
+            );
+        }
+    }
+
+    /// While Redis is silent, end what goes on without its word (M6-C906).
+    ///
+    /// The exit asks for a new permission long before the last one ends, and
+    /// the relay refuses it when Redis does not answer. That leaves a device
+    /// that keeps sending and does not ask. It is of no matter while Redis
+    /// answers, since the session's own check or the change number then ends
+    /// a revoked device; without an answer, nothing else would.
+    fn end_streams_without_permission(&mut self, key: &SessionKey, now: Instant, held: bool) {
+        if !self.device_watch.is_silent(now) {
+            return;
+        }
+        let Some(session) = self.session_for(key) else {
+            return;
+        };
+        let ended: Vec<_> = session
+            .streams
+            .iter()
+            .filter(|(_, stream)| {
+                !stream.terminal
+                    && stream
+                        .authorized_until
+                        .map_or(held, |end| now >= end + PERMISSION_GRACE)
+            })
+            .map(|(stream_id, stream)| (*stream_id, stream.operation_id.clone()))
+            .collect();
+        for (stream_id, operation_id) in ended {
+            if let Some(session) = self.session_mut(key) {
+                let queue_budget = session.queue_budget.clone();
+                if let Some(stream) = session.streams.get_mut(&stream_id) {
+                    stream.authorization_failure_code = Some("AUTHORIZATION_STALE");
+                    if let Some(http) = stream.http.as_mut() {
+                        let reason = tunnel_protocol::reset_reason::AUTHORIZATION_STALE;
+                        http.mark_local_reset(reason);
+                        // The caller may ask again, on the same session.
+                        let discarded = http.accept_reset(reason);
+                        release_m2_bytes(&queue_budget, stream, discarded);
+                    }
+                }
+            }
+            let _ = self.close_echo_stream_with_cause(
+                key,
+                stream_id,
+                &operation_id,
+                Some(StreamTerminalCause::PermissionRanOut),
             );
         }
     }

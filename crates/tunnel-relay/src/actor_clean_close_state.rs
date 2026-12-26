@@ -104,7 +104,8 @@ const fn cause_keeps_offer(cause: Option<StreamTerminalCause>) -> bool {
             | StreamTerminalCause::QueueExhausted
             | StreamTerminalCause::PhysicalWriteTimeout
             | StreamTerminalCause::AdmissionLeaseExpired
-            | StreamTerminalCause::PlannedDrain,
+            | StreamTerminalCause::PlannedDrain
+            | StreamTerminalCause::PermissionRanOut,
         ) => false,
     }
 }

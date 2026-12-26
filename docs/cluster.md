@@ -490,6 +490,18 @@ lease can only shorten. Traffic still requires normal per-request
 authorization. A failed confirmation ends the session, and a late
 result cannot unblock a successor.
 
+A session with open streams is held in the same way (M6-C906), with one
+rule more. While Redis is silent, the relay ends each stream 0.5 s after
+its permission ran out, and one that never had a permission as soon as the
+session is held. The caller gets the reset reason that lets it ask again,
+on the same session. So a device that only this relay can't check keeps an
+open stream for at most about 3 s after its last permission was given, or
+6 s with the longest `challenge_interval` (5 s). Redis counts as silent
+when the last answer about the [device change
+number](#the-device-change-number-m6-c900) was asked for more than 1.25 s
+ago; a catalog without that number holds no session with streams. A unary
+echo needs no permission for its answer, so a session with one is not held.
+
 Only an identity read gets this extra check. It never repeats a renewal
 or replays an application request. A lost renewal reply uses the
 separate owner reconciliation path below.

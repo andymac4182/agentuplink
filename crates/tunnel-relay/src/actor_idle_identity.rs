@@ -5,9 +5,14 @@
 //! have all of them; the checks of all held devices share a few turns of their
 //! own. There is no write or lease extension here.
 //!
-//! Such a session has no stream and gets none, so that it stays connected
+//! An idle session has no stream and gets none, so that it stays connected
 //! gives a revoked device nothing. Ending it made it join again, which costs
 //! a slow Redis more than the check (M6-C894).
+//!
+//! A session with streams is held as well (M6-C906). Its streams go on as far
+//! as the permissions that Redis gave, and then the relay ends them itself
+//! (`end_streams_without_permission`). That needs a catalog with a device
+//! change number, by which the relay notices the silence.
 
 use std::{
     sync::Arc,
@@ -148,7 +153,9 @@ impl RelayActor {
     ) -> bool {
         !self.options.shutdown.is_cancelled()
             && !self.node_fence.is_fenced()
-            && session.only_authority_due(through)
+            && (session.only_authority_due(through)
+                || self.device_watch.notices_silence()
+                    && session.only_authority_or_streams_due(through))
             && !self.owner_forgets.contains_key(&session.key)
             && !self.http_maintenance.is_writer_held_session(&session.key)
             && !session.control_tx.is_closed()

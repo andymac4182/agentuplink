@@ -84,6 +84,17 @@ impl DeviceWatch {
             .is_some_and(|asked| now.saturating_duration_since(asked) < FRESH)
     }
 
+    /// Whether Redis fell silent: it has answered with a number, and the last
+    /// answer is too old. Never true of a catalog that has no number.
+    pub(super) fn is_silent(&self, now: Instant) -> bool {
+        self.last.is_some() && !self.is_fresh(now)
+    }
+
+    /// Whether this relay would notice silence.
+    pub(super) fn notices_silence(&self) -> bool {
+        self.last.is_some()
+    }
+
     /// The only place that decides what an answer unsettles: the devices that
     /// this returns, or with `None` all of them, in a new era.
     fn observe(&mut self, changes: DeviceChanges, asked: Instant) -> Option<Vec<(Uuid, Uuid)>> {
