@@ -29,9 +29,29 @@ const WORDS: [&str; 16] = [
     "connect", "pair", "redeem", "approve",
 ];
 
+/// How often a path is decoded. Some services, or a proxy and the service
+/// behind it, do it twice.
+const DECODINGS: usize = 3;
+
 /// Whether a call to `path` is about signing in, or hands out or takes a key.
+/// A path that is still encoded after a few times counts as one: nobody
+/// writes that without wanting to hide something.
 pub(crate) fn private_path(path: &str) -> bool {
-    let path = decoded(path);
+    let mut path = path.to_ascii_lowercase();
+    for _ in 0..DECODINGS {
+        let next = decoded(&path);
+        if names_a_secret(&next) {
+            return true;
+        }
+        if next == path {
+            return false;
+        }
+        path = next;
+    }
+    decoded(&path) != path
+}
+
+fn names_a_secret(path: &str) -> bool {
     path.split('/').any(|part| {
         ANYWHERE.iter().any(|name| part.contains(name))
             || part
@@ -169,6 +189,13 @@ mod tests {
             "/%61uth/session",
             "/a/%4C%6fgin",
             "/x%2Fauth%2Fy",
+            "/%2561uth/session",
+            "/%252561uth/session",
+            "/x%252Fauth",
+            // Encoded more often than anyone does.
+            "/%25252561uth/session",
+            "/%2525252561uth/session",
+            "/%25252520",
             "//auth",
             "/sso/saml",
             "/.well-known/oauth-authorization-server",
@@ -193,6 +220,10 @@ mod tests {
             "/v1/messages",
             "/src/main.tsx",
             "/100%",
+            "/100%25",
+            "/a%20b/%C3%A9",
+            "/a%2520b",
+            "/%252F",
             "/%zz",
             "/%4",
         ] {
