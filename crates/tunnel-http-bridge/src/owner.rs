@@ -17,7 +17,7 @@ use tunnel_http_forward::{
 };
 
 use crate::body::{BodySender, ChannelBody};
-use crate::body_zstd::{Collector, Encoder};
+use crate::body_zstd::{BodyZstdAnswer, Collector, Encoder};
 use crate::exchange::{Dir, Exchange};
 use crate::normalize;
 use crate::private::{no_store, private_path};
@@ -349,7 +349,9 @@ where
     // Large `no-store` bodies are compressed only as answers. Few callers say
     // it of what they send, and those stay plain.
     let private = private_path(&ingress.head.path) || no_store(&parts.headers);
-    let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
+    let answer = parts.extensions.get::<BodyZstdAnswer>().cloned();
+    let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared)
+        .map(|encoder| encoder.after(answer.clone(), ingress.record.len()));
     let (head, mut head_rx) = HeadSlot::new();
     let consumer = CancellationToken::new();
     let owner = Arc::new(Owner {
@@ -378,6 +380,7 @@ where
         method,
         profile,
         config,
+        answer,
         from_device,
         run_settled,
     );
@@ -440,6 +443,7 @@ async fn run<B>(
     method: Method,
     profile: Arc<Profile>,
     config: BridgeConfig,
+    answer: Option<BodyZstdAnswer>,
     from_device: FrameReceiver,
     settled: DropGuard,
 ) -> ExchangeReport
@@ -474,6 +478,8 @@ where
         &owner,
         from_device,
         ResponseReader::new(profile.response.clone(), method).with_body_zstd(config.body_zstd()),
+        // The first response bytes come after the answer to this.
+        answer.filter(|_| config.body_zstd()),
         method,
         config.body_queue(),
         discard_until,
@@ -533,6 +539,7 @@ async fn response_pump(
     owner: &Owner,
     mut from_device: FrameReceiver,
     mut reader: ResponseReader,
+    mut answer: Option<BodyZstdAnswer>,
     method: Method,
     queue: usize,
     discard_until: Instant,
@@ -585,6 +592,9 @@ async fn response_pump(
                 }
             },
             Some(Frame::Data(bytes)) => {
+                if let Some(answer) = answer.take() {
+                    reader = reader.with_body_zstd(answer.agreed());
+                }
                 let mut input: &[u8] = &bytes;
                 loop {
                     let event = match reader.read(&mut input) {

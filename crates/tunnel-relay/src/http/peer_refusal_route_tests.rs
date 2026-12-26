@@ -13,6 +13,7 @@
 
 use super::*;
 
+use crate::http::gated_catalog::GatedCatalog;
 use crate::{
     actor::SessionKey,
     http::{ECHO_STREAM_SUBPROTOCOL, consumer_router_with_peer_and_barriers},
@@ -26,10 +27,13 @@ use tokio::{
 use tokio_tungstenite::tungstenite::{
     Message as WsMessage, client::IntoClientRequest, http::HeaderValue,
 };
+use tunnel_cluster::peer_frame::PeerRecord;
 use tunnel_protocol::{Rejected, open_refusal::OpenRefusal};
 
 const PROFILE: &str = "mcp-2026-07-28";
 const BUDGET: Duration = Duration::from_secs(10);
+/// How long the ingress waits for an owner that never answers.
+const SILENT_OWNER_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn http_service_id() -> Uuid {
     Uuid::from_u128(0x4400_0000_0000_0000_0000_0000_0000_00c1)
@@ -61,6 +65,43 @@ fn owner_exports() -> crate::http::forward::HttpForwardExports {
         .expect("export")
 }
 
+/// When the owner answers a forwarded request.
+#[derive(Clone)]
+enum OwnerAnswers {
+    /// As in production.
+    AtOnce,
+    /// Only after it has read the exchange's first record, with a refusal.
+    AfterTheRequest(mpsc::UnboundedSender<Option<PeerRecord>>),
+    /// Never.  Counts the requests.
+    Never(Arc<AtomicUsize>),
+    /// As in production, with a catalog that cannot read a consumer.
+    WithoutConsumers(Arc<OnceLock<Arc<GatedCatalog>>>),
+}
+
+struct Answering<H> {
+    inner: H,
+    answers: OwnerAnswers,
+}
+
+impl<H: PeerIngressHandler> PeerIngressHandler for Answering<H> {
+    fn handle(&self, request: InboundPeerRequest) -> PeerIngressHandlerFuture {
+        match self.answers.clone() {
+            OwnerAnswers::AtOnce | OwnerAnswers::WithoutConsumers(_) => self.inner.handle(request),
+            OwnerAnswers::AfterTheRequest(first) => Box::pin(async move {
+                let (mut send, mut recv) = request.split();
+                let _ = first.send(recv.recv_message().await?);
+                send.respond(StatusCode::FORBIDDEN).await?;
+                send.finish().await
+            }),
+            OwnerAnswers::Never(asked) => Box::pin(async move {
+                asked.fetch_add(1, Ordering::AcqRel);
+                let _unanswered = request;
+                std::future::pending().await
+            }),
+        }
+    }
+}
+
 /// The owner relay (the fixture) with one M2 device session, and an ingress
 /// relay's consumer router on a loopback listener.
 struct TwoRelays {
@@ -69,6 +110,8 @@ struct TwoRelays {
     key: SessionKey,
     control_rx: mpsc::Receiver<ControlOutbound>,
     _data_rx: mpsc::Receiver<DataOutbound>,
+    /// The ingress relay's router, as its listener at `address` serves it.
+    router: axum::Router,
     address: SocketAddr,
     token: String,
     oidc: Arc<OidcVerifier>,
@@ -81,6 +124,15 @@ impl TwoRelays {
 
     /// As [`Self::start`], with the owner relay's own limits.
     async fn start_with(label: &str, owner_limits: crate::RelayLimits) -> Self {
+        Self::start_answering(label, owner_limits, OwnerAnswers::AtOnce).await
+    }
+
+    async fn start_answering(
+        label: &str,
+        owner_limits: crate::RelayLimits,
+        answers: OwnerAnswers,
+    ) -> Self {
+        let silent = matches!(answers, OwnerAnswers::Never(_));
         // Set once, by the one handler factory call the fixture makes.
         let oidc_slot: Arc<OnceLock<Arc<OidcVerifier>>> = Arc::default();
         let slot = Arc::clone(&oidc_slot);
@@ -92,6 +144,13 @@ impl TwoRelays {
                     slot.set(Arc::clone(&oidc)).is_ok(),
                     "the handler factory runs once"
                 );
+                let catalog: tunnel_catalog::SharedCatalog = match &answers {
+                    OwnerAnswers::WithoutConsumers(slot) => {
+                        let failing = Arc::new(GatedCatalog::failing_consumers(catalog));
+                        slot.get_or_init(|| failing).clone()
+                    }
+                    _ => catalog,
+                };
                 let production_handler =
                     super::super::super::peer_ingress_handler_with_http_forward(
                         handle,
@@ -102,7 +161,10 @@ impl TwoRelays {
                         Some(owner_exports()),
                     );
                 runtime.server_handler(RecordingHandler {
-                    inner: production_handler,
+                    inner: Answering {
+                        inner: production_handler,
+                        answers: answers.clone(),
+                    },
                     returned_errors,
                 })
             },
@@ -201,6 +263,11 @@ impl TwoRelays {
         options.node_id = SOURCE_NODE.to_owned();
         options.boot_id = SOURCE_BOOT.to_owned();
         options.deployment_incarnation = DEPLOYMENT_INCARNATION.to_owned();
+        if silent {
+            options.limits.operation_timeout = SILENT_OWNER_TIMEOUT;
+            // So that a call finds out whether the one before it has ended.
+            options.limits.max_pending_operations = 1;
+        }
         let limits = options.limits.clone();
         let ingress = RelayHandle::spawn(options, fixture.catalog.clone());
         let router = consumer_router_with_peer_and_barriers(
@@ -216,8 +283,9 @@ impl TwoRelays {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
+        let served = router.clone();
         tokio::spawn(async move {
-            axum::serve(listener, router.into_make_service())
+            axum::serve(listener, served.into_make_service())
                 .await
                 .expect("ingress consumer router");
         });
@@ -245,6 +313,7 @@ impl TwoRelays {
             key,
             control_rx,
             _data_rx: data_rx,
+            router,
             address,
             token,
             oidc,
@@ -674,6 +743,230 @@ async fn m6c144_forwarded_echo_stream_to_an_owner_without_the_device_is_retryabl
     assert_eq!(body["code"], "PEER_UNAVAILABLE", "{body}");
     assert_eq!(body["execution"], "not_dispatched", "{body}");
     assert_eq!(body["retryable"], true, "{body}");
+    relays.shutdown().await;
+}
+
+/// Task row MPATH-02: the request leaves with the envelope instead of a round
+/// trip after it, so an owner that answers nothing until it has read the
+/// request still gets it.  The owner's refusal is then the consumer's answer.
+#[tokio::test]
+async fn mpath02_a_forwarded_request_does_not_wait_for_the_owners_answer() {
+    let (first, mut firsts) = mpsc::unbounded_channel();
+    let relays = TwoRelays::start_answering(
+        "mpath02-early",
+        crate::RelayLimits::default(),
+        OwnerAnswers::AfterTheRequest(first),
+    )
+    .await;
+    let (head, body) = relays.http_forward_answer().await;
+    let record = firsts
+        .try_recv()
+        .expect("the owner answered after it read")
+        .expect("the request came before the answer");
+    assert!(!record.into_released_body().is_empty());
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}\n{body}");
+    assert_eq!(body["code"], "FORBIDDEN", "{head}\n{body}");
+    assert_eq!(body["execution"], "not_dispatched", "{head}\n{body}");
+    relays.shutdown().await;
+}
+
+impl TwoRelays {
+    async fn with_a_silent_owner(label: &str) -> (Self, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let answers = OwnerAnswers::Never(Arc::clone(&asked));
+        let relays = Self::start_answering(label, crate::RelayLimits::default(), answers).await;
+        (relays, asked)
+    }
+
+    /// The one exchange the ingress recorded.
+    async fn recorded(&self) -> crate::http_forward_diagnostics::HttpExchangeRecord {
+        timeout(BUDGET, async {
+            loop {
+                let snapshot = self.ingress.http_forward_diagnostics().snapshot();
+                if let Some(record) = snapshot.exchanges.into_iter().next() {
+                    return record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the ingress records the exchange")
+    }
+}
+
+/// Task row MPATH-02: a request that left with its envelope and was never
+/// answered may have run.  The consumer is told so, the ingress keeps the
+/// exchange's record, and the request is not sent again.
+#[tokio::test]
+async fn mpath02_an_owner_that_never_answers_leaves_the_outcome_unknown() {
+    let (relays, asked) = TwoRelays::with_a_silent_owner("mpath02-silent").await;
+    let (head, body) = relays.http_forward_answer().await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}\n{body}");
+    assert_eq!(body["code"], "PEER_UNAVAILABLE", "{head}\n{body}");
+    assert_eq!(body["execution"], "unknown", "{head}\n{body}");
+    let record = relays.recorded().await;
+    assert_eq!(record.role, "ingress_remote", "{record:?}");
+    assert!(record.error_code.is_some(), "{record:?}");
+    assert_ne!(record.execution, "not_dispatched", "{record:?}");
+    assert_eq!(asked.load(Ordering::Acquire), 1, "sent once");
+    relays.shutdown().await;
+}
+
+/// Task row MPATH-02: a call that has already failed at the ingress, here by a
+/// body that breaks off, is answered at once.  It does not wait for the owner.
+#[tokio::test]
+async fn mpath02_a_broken_request_is_answered_before_a_silent_owner() {
+    let (relays, asked) = TwoRelays::with_a_silent_owner("mpath02-broken").await;
+    let request = format!(
+        "POST /v1/devices/{}/services/{}/http/mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Connection: close\r\nAuthorization: Bearer {}\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+         MCP-Protocol-Version: 2026-07-28\r\nTransfer-Encoding: chunked\r\n\r\n\
+         1\r\n{{\r\nnot a chunk\r\n",
+        device_id(),
+        http_service_id(),
+        relays.token,
+    );
+    let started = tokio::time::Instant::now();
+    let (status, _, body) = relays.raw(request).await;
+    assert!(started.elapsed() < SILENT_OWNER_TIMEOUT, "{body}");
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["execution"], "unknown", "{body}");
+    let record = relays.recorded().await;
+    assert!(record.error_code.is_some(), "{record:?}");
+    assert_eq!(asked.load(Ordering::Acquire), 1, "sent once");
+    relays.shutdown().await;
+}
+
+impl TwoRelays {
+    /// Begin a call whose body has `size` bytes, and wait until the owner has
+    /// its envelope. Dropping the future is what a server does with the call
+    /// of a caller that left.
+    async fn ask_a_silent_owner(
+        &self,
+        asked: &AtomicUsize,
+        size: usize,
+    ) -> impl Future<Output = StatusCode> + use<> {
+        use tower::ServiceExt as _;
+        let before = asked.load(Ordering::Acquire);
+        let path = format!(
+            "/v1/devices/{}/services/{}/http/mcp",
+            device_id(),
+            http_service_id()
+        );
+        let mut body = br#"{"jsonrpc":"2.0","id":1,"method":"ping","p":""#.to_vec();
+        body.resize(size - 2, b'x');
+        body.extend(br#""}"#);
+        let request = Request::post(path)
+            .header("host", "127.0.0.1")
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("content-length", size)
+            .body(axum::body::Body::from(body))
+            .expect("request");
+        let mut call = Box::pin(self.router.clone().oneshot(request));
+        tokio::select! {
+            early = &mut call => panic!("{size}: answered early: {early:?}"),
+            () = async {
+                while asked.load(Ordering::Acquire) == before {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // The whole body, and what ends it, wait behind the answer.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } => {}
+        }
+        async move { call.await.expect("infallible").status() }
+    }
+}
+
+/// Task row MPATH-05: a caller that leaves takes its call along, also when
+/// more of it waits for the owner's answer than may leave before that. Its
+/// place, and what it held of the connection between the relays, are free long
+/// before the owner's time to answer is over.
+#[tokio::test]
+async fn mpath05_a_caller_that_leaves_before_the_answer_ends_its_call() {
+    for size in [100, 16_000, 16_384, 40_000, 400_000] {
+        let (relays, asked) = TwoRelays::with_a_silent_owner("mpath05-leaves").await;
+        let live = || {
+            let diagnostics = relays.ingress.http_forward_diagnostics();
+            diagnostics.snapshot().live_peer_hops.len()
+        };
+        let caller = relays.ask_a_silent_owner(&asked, size).await;
+        assert_eq!(live(), 1, "{size}");
+        drop(caller);
+        timeout(SILENT_OWNER_TIMEOUT / 3, async {
+            while live() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{size}: the call outlives its caller"));
+        // This relay has one place for a call.
+        drop(relays.ask_a_silent_owner(&asked, 100).await);
+        relays.shutdown().await;
+    }
+}
+
+/// Task row MPATH-02: a stopping relay resets a request that it never looked
+/// at with `H3_REQUEST_REJECTED`.  The caller hears `not_dispatched`, and the
+/// ingress records no exchange that would call it unknown.  Any other reset
+/// can follow a dispatch, so there both say unknown.
+#[tokio::test]
+async fn mpath02_the_record_agrees_with_the_answer_when_the_owner_resets_a_request() {
+    for (code, execution) in [
+        (h3::error::Code::H3_REQUEST_REJECTED, "not_dispatched"),
+        (h3::error::Code::H3_REQUEST_CANCELLED, "unknown"),
+    ] {
+        let mut relays = TwoRelays::start("mpath02-reset").await;
+        let owner = relays.fixture.reset_the_next_request(code).await;
+        let (head, body) = relays.http_forward_answer().await;
+        assert!(head.starts_with("HTTP/1.1 503"), "{code:?}: {head}\n{body}");
+        assert_eq!(body["code"], "PEER_UNAVAILABLE", "{code:?}: {head}\n{body}");
+        assert_eq!(body["execution"], execution, "{code:?}: {head}\n{body}");
+        // The hop leaves the live list just before its exchange is recorded.
+        timeout(BUDGET, async {
+            let diagnostics = relays.ingress.http_forward_diagnostics();
+            while !diagnostics.snapshot().live_peer_hops.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the hop ends");
+        if execution == "unknown" {
+            let record = relays.recorded().await;
+            assert_ne!(record.execution, "not_dispatched", "{record:?}");
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let exchanges = relays
+                .ingress
+                .http_forward_diagnostics()
+                .snapshot()
+                .exchanges;
+            assert!(exchanges.is_empty(), "{exchanges:?}");
+        }
+        assert!(!owner.is_finished(), "the request was not sent again");
+        owner.abort();
+        relays.shutdown().await;
+    }
+}
+
+/// Task row MPATH-01: an owner whose catalog fails the read of a request's
+/// consumer refuses at once, as retryable.  It does not wait on the same
+/// catalog again for the owner.
+#[tokio::test]
+async fn mpath01_a_failed_consumer_read_is_not_followed_by_an_owner_read() {
+    let slot = Arc::default();
+    let answers = OwnerAnswers::WithoutConsumers(Arc::clone(&slot));
+    let relays =
+        TwoRelays::start_answering("mpath01-failing", crate::RelayLimits::default(), answers).await;
+    let (head, body) = relays.http_forward_answer().await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}\n{body}");
+    assert_eq!(body["code"], "PEER_UNAVAILABLE", "{head}\n{body}");
+    assert_eq!(body["execution"], "not_dispatched", "{head}\n{body}");
+    assert_eq!(body["retryable"], true, "{head}\n{body}");
+    assert_eq!(slot.get().expect("the owner's catalog").owner_reads(), 0);
     relays.shutdown().await;
 }
 
