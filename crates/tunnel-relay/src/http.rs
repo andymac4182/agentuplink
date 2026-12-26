@@ -1030,8 +1030,10 @@ async fn run_scoped_admission(
                     short.set(true);
                     return Err(NoPlace::Exit);
                 }
-                // One call at a time finds out whether an exit answers again. Its
-                // caller's share may be calls that hang there.
+                // One call at a time finds out whether a service of an exit answers
+                // again. Its caller's share may be calls that hang there. The
+                // services share the exit's places, so the last one stays free.
+                let tries = tries && exit.free.available_permits() > 1;
                 if open < permits && shared && !tries && !exit.may_take(caller) {
                     return Err(NoPlace::Caller);
                 }

@@ -210,7 +210,7 @@ impl Turns {
         let mut waits = false;
         let mut take = |device| {
             let known = known(device);
-            if waits && known == Known::Silent {
+            if waits && matches!(known, Known::Silent | Known::Tried) {
                 return None;
             }
             let call = Behind {
@@ -1339,6 +1339,123 @@ mod tests {
         assert_eq!(picks, [Some((exit, true)), None], "one call is chosen");
         assert!(matches!(choose(false).await.unwrap(), Choice::Full { .. }));
         assert!(matches!(choose(true).await.unwrap(), Choice::Selected(_)));
+    }
+
+    fn small() -> std::sync::Arc<ScopedAdmission> {
+        let limits = crate::RelayLimits {
+            exit_groups: crate::config::ExitGroups::LocalFirst,
+            share_exit_between_callers: Some(true),
+            max_pending_operations: 1_024,
+            max_pending_operations_per_owner: 16,
+            ..crate::RelayLimits::default()
+        };
+        let relay = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+        ScopedAdmission::for_limits(&limits, relay)
+    }
+
+    async fn picked(registry: &ScopedAdmission, member: Member) -> Option<(Uuid, bool)> {
+        let (reply, answer) = oneshot::channel();
+        let turn = Turn {
+            scope: scope(),
+            tiers: [vec![member.device], vec![]],
+            places: vec![member],
+            doubts: Vec::new(),
+            due: false,
+            reply: Reply::Exit(reply),
+        };
+        let request = ScopedAdmissionRequest::Group(turn);
+        registry.requests().send(request).await.ok().unwrap();
+        answer.await.unwrap()
+    }
+
+    /// Many calls pick a silent exit while one read of the catalog takes five
+    /// seconds. One of them tries it.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_read_hands_out_one_try() {
+        let registry = small();
+        let member = Member {
+            device: id(11),
+            here: true,
+            epoch: 1,
+        };
+        let choose =
+            |due| registry.reserve_member(scope(), [vec![id(11)], vec![]], vec![member], due);
+        let mut hanging = Vec::new();
+        while let Choice::Selected(call) = choose(false).await.unwrap() {
+            hanging.push(call);
+        }
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        let mut picks = 0;
+        for _ in 0..50 {
+            picks += usize::from(picked(&registry, member).await == Some((id(11), true)));
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        }
+        let mut tries = Vec::new();
+        for _ in 0..picks {
+            if let Choice::Selected(call) = choose(true).await.unwrap() {
+                tries.push(call);
+            }
+        }
+        assert_eq!(tries.len(), 1);
+    }
+
+    /// A caller picks a silent exit and leaves. Another call tries it soon.
+    #[tokio::test(start_paused = true)]
+    async fn a_try_whose_caller_left_comes_back() {
+        let registry = small();
+        let member = Member {
+            device: id(11),
+            here: true,
+            epoch: 1,
+        };
+        let choose =
+            |due| registry.reserve_member(scope(), [vec![id(11)], vec![]], vec![member], due);
+        let mut hanging = Vec::new();
+        while let Choice::Selected(call) = choose(false).await.unwrap() {
+            hanging.push(call);
+        }
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        assert!(picked(&registry, member).await.is_some());
+        let mut waited = 0;
+        while picked(&registry, member).await.is_none() {
+            tokio::time::advance(std::time::Duration::from_millis(10)).await;
+            waited += 10;
+        }
+        assert!(waited <= 1_260);
+    }
+
+    /// Calls to six services of one exit hang. Their tries leave a place for
+    /// another caller of a service that works.
+    #[tokio::test(start_paused = true)]
+    async fn tries_of_many_services_leave_places_to_others() {
+        let registry = small();
+        let member = Member {
+            device: id(11),
+            here: true,
+            epoch: 1,
+        };
+        let choose = |service: u128, principal: u128| {
+            let mut scope = scope();
+            scope.service = id(service);
+            scope.principal = id(principal);
+            registry.reserve_member(scope, [vec![id(11)], vec![]], vec![member], false)
+        };
+        let mut hanging = Vec::new();
+        for call in 0..12 {
+            match choose(100 + call % 6, 1).await.unwrap() {
+                Choice::Selected(call) => hanging.push(call),
+                Choice::Full { .. } => panic!("its share"),
+            }
+        }
+        assert!(matches!(choose(200, 1).await.unwrap(), Choice::Full { .. }));
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        for service in 100..106 {
+            if let Choice::Selected(call) = choose(service, 1).await.unwrap() {
+                hanging.push(call);
+            }
+        }
+        let other = matches!(choose(200, 2).await.unwrap(), Choice::Selected(_));
+        assert!(other);
     }
 
     #[tokio::test]

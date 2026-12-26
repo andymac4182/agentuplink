@@ -145,7 +145,7 @@ Together with `share_exit_between_callers`, which `small-256` turns on:
 
 - The one call that finds out whether a silent exit of this relay answers again
   may do so although its caller holds its share there. It is one call at a time
-  for each exit and service.
+  for each exit and service, and never takes the exit's last free place that way.
 - A caller at its share of all exits that answer waits for a place on one of
   them. It is not sent to a silent one.
 - A caller that waits for several full exits leaves some of its tenant's waiting

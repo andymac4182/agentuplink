@@ -166,6 +166,8 @@ enum Standing {
     /// second, may try it again.
     Bad {
         due: bool,
+        /// A call tries it now.
+        trying: bool,
     },
 }
 
@@ -344,8 +346,10 @@ impl ExitLoad {
         let bad = silence > self.patience() || (recent && self.failing.load(Relaxed) > WHOLE / 2);
         let standing = if bad {
             let rested = !within(&self.tried_at, self.rest());
+            let trying = self.trying.load(Relaxed);
             Standing::Bad {
-                due: rested && !self.trying.load(Relaxed),
+                due: rested && !trying,
+                trying,
             }
         } else if here || told {
             Standing::Good
@@ -632,7 +636,7 @@ impl Loads {
                     good_there.push((device, view));
                 }
                 Standing::Unknown { free: false } => unknown.push((device, view)),
-                Standing::Bad { due: true } if here => due.push((device, view)),
+                Standing::Bad { due: true, .. } if here => due.push((device, view)),
                 Standing::Bad { .. } => bad.push((device, view)),
             }
         }
@@ -695,7 +699,8 @@ impl Loads {
                     Standing::Good => Known::Good,
                     Standing::Unknown { .. } => Known::Unknown,
                     // Another relay's exit is never due here.
-                    Standing::Bad { due: true } if view.here => Known::Due,
+                    Standing::Bad { due: true, .. } if view.here => Known::Due,
+                    Standing::Bad { trying: true, .. } => Known::Tried,
                     Standing::Bad { .. } => Known::Silent,
                 };
                 (device, known)
@@ -755,6 +760,8 @@ pub(super) enum Known {
     Unknown,
     /// It fails or is silent, and this call finds out whether it still does.
     Due,
+    /// Another call finds that out now.
+    Tried,
     /// It fails or is silent, and it is not its time to be tried.
     Silent,
 }
