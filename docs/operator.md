@@ -1855,6 +1855,14 @@ relay built before that accepted RSA and ECDSA. Without this check the first
 sign is a relay that exits on every start. `check-serve-config` does not
 cover it, because it reads no credential.
 
+With [public addresses](public-services.md), also run the new binary's
+`tunnel-relay public check --config PATH`. A tenant's settings are kept in
+Redis, and a newer relay may know one of them no longer. It then starts without
+that tenant, whose machines stay away. The check names each such tenant and why,
+exits 1, and changes nothing, so the older relay can go on serving. A relay that
+starts anyway prints `public WARNING: not serving`, and `public list` shows the
+tenant as `not-open`.
+
 **Save the settings for cloud machines once more (T3C-61).** This is only for a
 tenant whose admin set up [cloud machines](cloud-machines.md) before providers
 described their own sizes. After the machine manager's upgrade nobody of that

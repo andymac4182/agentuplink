@@ -1406,6 +1406,16 @@ async fn start_public(
         .await
         .map_err(boxed)?;
     eprintln!("tunnel-relay public listening: {}", service.address());
+    if let [first, others @ ..] = service.left_out() {
+        let others = match others.len() {
+            0 => String::new(),
+            count => format!(" and {count} more"),
+        };
+        eprintln!(
+            "tunnel-relay public WARNING: not serving {first}{others}, which this version cannot open. \
+             `tunnel-relay public check --config PATH` says why."
+        );
+    }
     Ok(Some(service))
 }
 

@@ -336,12 +336,13 @@ What CloudFront changes. T3 Code is the example, because it was tried:
 | --- | --- |
 | `check --config … --tenant FILE` | Reads a tenant's file and the files it names. Changes nothing. |
 | `add`, `update` `--config … --tenant FILE` | Adds a tenant, or replaces its settings. `update` also makes the relay read the secret files again. |
+| `check --config …` | Says whether this version of the relay can open every tenant that Redis holds, and names each one that it can't, with the reason. Exits 1 then. Changes nothing, so run the new version's before an update. |
 | `suspend`, `resume` `--config … --label NAME` | Stops and starts serving a tenant. Its devices keep their addresses. |
 | `remove --config … --label NAME` | Deletes a suspended tenant with every account, address and session. Refuses while it has [cloud machines](cloud-machines.md). |
 | `export --config … --label NAME --out FILE` | Writes a suspended tenant with its keys and records to a file, for [another server](shards.md#move-a-customer). This one no longer serves it. |
 | `import --config … --in FILE` | Takes it in, suspended. Run it at every relay of a cluster. |
 | `take-back --config … --label NAME` | Serves an exported tenant here again, when it was not resumed elsewhere. |
-| `list --config …` | Shows every tenant: its label, state, address, ID and number of addresses. |
+| `list --config …` | Shows every tenant: its label, state, address, ID and number of addresses. One that this version cannot open is `not-open`, and the reason goes to standard error. |
 | `addresses --config … --label NAME` | Shows the addresses in a tenant, their owners and who may open them. |
 | `remove-address --config … --label NAME --name ADDRESS` | Ends an address and revokes its device. |
 | `invite --config … --label NAME --person NAME [--email ADDRESS]` | Prints a link that adds one passkey for a person, new or known. A newer link replaces it. |

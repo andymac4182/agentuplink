@@ -417,6 +417,21 @@ state_dir = "{directory}/state"
         }
     }
 
+    /// Settings as another version may have left them in Redis.
+    pub async fn stored(&self, label: &str, change: impl Fn(&mut serde_json::Value)) {
+        let (_, store) = open(&self.redis, &self.config.redis_namespace).await;
+        let changed = store.change_directory(|directory| {
+            change(&mut directory.tenants.get_mut(label).expect("a tenant").settings);
+            Ok::<_, String>(())
+        });
+        changed.await.expect("Redis").expect("changed");
+    }
+
+    /// The tenants that the running relay could not open at its start.
+    pub fn left_out(&self) -> &[String] {
+        self.running.as_ref().expect("a relay").0.left_out()
+    }
+
     pub async fn restart(&mut self) {
         self.stop_relay().await;
         self.start_relay().await;

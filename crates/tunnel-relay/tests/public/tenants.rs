@@ -335,7 +335,7 @@ async fn an_operator_changes_tenants_while_the_relay_serves() {
         .await;
     ends(socket).await;
     assert!(open().await.is_err());
-    assert!(operator.list().await.expect("list").contains("suspended"));
+    assert!(operator.list().await.expect("list").0.contains("suspended"));
     operator.resume("home").await.expect("resume");
     deployment.until_status("home", StatusCode::OK).await;
     assert_eq!(home.lists(&session).await, StatusCode::OK);
@@ -463,4 +463,78 @@ async fn only_a_new_key_has_every_address_read() {
     assert_eq!(reads(), 1);
     host.stop();
     deployment.stop().await;
+}
+
+/// An update can take a setting away that a tenant still has in Redis.  The
+/// operator hears of it before the update, and the relay says it at its start.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_tenant_this_version_cannot_open_is_named() {
+    let mut deployment = Deployment::start().await;
+    let other = deployment.settings("other", "");
+    deployment.operator.add(&other).await.expect("add");
+    deployment.until_status("other", StatusCode::OK).await;
+    let said = deployment.operator.check_stored().await.expect("all open");
+    assert!(said.ends_with("There are 2."), "{said}");
+    assert!(deployment.left_out().is_empty());
+
+    for (planted, reason) in [
+        (
+            json!({ "clerk": { "issuer": "https://clerk.t3.test" } }),
+            "[adapter.clerk]",
+        ),
+        (json!({ "planted": 1 }), "planted"),
+        // What a value is does not show, whatever type it has now.
+        (
+            json!({ "web_origins": "canary-7f3a" }),
+            "[adapter]: web_origins: expected a sequence",
+        ),
+    ] {
+        deployment
+            .stored("home", |settings| {
+                for (name, value) in planted.as_object().expect("a table") {
+                    settings["adapter"][name] = value.clone();
+                }
+            })
+            .await;
+        deployment
+            .until_status("home", StatusCode::SERVICE_UNAVAILABLE)
+            .await;
+        let (listed, left_out) = deployment.operator.list().await.expect("list");
+        let states: Vec<_> = listed
+            .lines()
+            .map(|line| line.split('\t').take(2).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(states, [["home", "not-open"], ["other", "active"]]);
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(left_out[0].starts_with("home cannot be opened: "));
+        assert!(left_out[0].contains(reason), "{left_out:?}");
+        let said = deployment.operator.check_stored().await.unwrap_err();
+        assert!(said.contains("1 of 2 tenants"), "{said}");
+        assert!(said.ends_with(&left_out[0]), "{said}");
+        assert!(!said.contains("canary"), "{said}");
+
+        deployment.restart().await;
+        assert_eq!(deployment.left_out(), ["home"]);
+        deployment.until_status("other", StatusCode::OK).await;
+
+        // Its file as this version wants it brings it back.
+        let home = deployment.settings("home", "");
+        deployment.update(&home).await;
+        deployment.until_status("home", StatusCode::OK).await;
+        deployment.operator.check_stored().await.expect("all open");
+    }
+
+    // One that is suspended would stay out when it is resumed.
+    deployment
+        .stored("home", |settings| settings["planted"] = json!(1))
+        .await;
+    deployment.operator.suspend("home").await.expect("suspend");
+    let (listed, left_out) = deployment.operator.list().await.expect("list");
+    assert!(listed.starts_with("home\tsuspended\t"), "{listed}");
+    assert!(
+        left_out[0].contains("unknown field `planted`"),
+        "{left_out:?}"
+    );
+    assert!(deployment.operator.check_stored().await.is_err());
 }

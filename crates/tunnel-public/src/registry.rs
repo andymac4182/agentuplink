@@ -22,7 +22,7 @@ use crate::{
     provider::Provider,
     routes,
     service::{Shared, until},
-    settings::{HttpProxySettings, TenantSettings},
+    settings::{HttpProxySettings, TenantSettings, read_json},
     store::{Directory, Store, StoreError, TenantEntry, TenantState},
     tenant::Tenant,
     tunnels::Tunnels,
@@ -99,6 +99,17 @@ pub fn adapter_of<'a>(
 }
 
 impl Parts {
+    /// The settings that Redis holds, as this version reads them.
+    pub fn stored(
+        settings: &serde_json::Value,
+        adapters: &[Arc<dyn Adapter>],
+        secrets: &Path,
+    ) -> Result<Self, String> {
+        let settings: TenantSettings = read_json(settings.clone())
+            .map_err(|error| format!("its settings cannot be read: {error}"))?;
+        Self::read(settings, adapters, secrets)
+    }
+
     pub fn read(
         mut settings: TenantSettings,
         adapters: &[Arc<dyn Adapter>],
@@ -176,18 +187,18 @@ impl Registry {
         self.by_label(label)
     }
 
-    /// Read the directory and serve what it says.  Whether every tenant that
-    /// should be open is.
-    pub async fn refresh(&self) -> Result<(u64, bool), StoreError> {
+    /// Read the directory and serve what it says.  Also the labels of tenants
+    /// that should be open and are not, which the log gives the reasons of.
+    pub async fn refresh(&self) -> Result<(u64, Vec<String>), StoreError> {
         let directory = self.root.directory().await?;
         let revision = directory.revision;
         Ok((revision, self.serve(directory)))
     }
 
-    fn serve(&self, directory: Directory) -> bool {
+    fn serve(&self, directory: Directory) -> Vec<String> {
         let before = self.tenants.borrow().clone();
         let mut after = Tenants::default();
-        let mut complete = true;
+        let mut left_out = Vec::new();
         for (label, entry) in directory.tenants {
             let known = before.get(&label).cloned().flatten();
             let open = match entry.state {
@@ -197,7 +208,7 @@ impl Registry {
                         Ok(open) => Some(Arc::new(open)),
                         Err(error) => {
                             tracing::warn!("public: tenant {label} is not open: {error}");
-                            complete = false;
+                            left_out.push(label.clone());
                             None
                         }
                     },
@@ -218,18 +229,20 @@ impl Registry {
             }
         }
         self.tenants.send_replace(Arc::new(after));
-        complete
+        left_out
     }
 
     fn open(&self, entry: TenantEntry, known: Option<&Open>) -> Result<Open, String> {
-        let settings: TenantSettings = serde_json::from_value(entry.settings.clone())
-            .map_err(|error| format!("its settings cannot be read: {error}"))?;
         let service = self.service.clone();
         let Parts {
             settings,
             provider,
             adapter,
-        } = Parts::read(settings, &self.adapters, &service.config.secrets_dir())?;
+        } = Parts::stored(
+            &entry.settings,
+            &self.adapters,
+            &service.config.secrets_dir(),
+        )?;
         let keys = service
             .state
             .tenant(entry.id, settings.key_generation, entry.moved_key)
@@ -355,9 +368,9 @@ impl Registry {
             }
             tried = Instant::now();
             match self.refresh().await {
-                Ok((revision, all)) => {
+                Ok((revision, left_out)) => {
                     seen = Some(revision);
-                    complete = all;
+                    complete = left_out.is_empty();
                 }
                 Err(error) => tracing::warn!("public: tenants: {error}"),
             }
