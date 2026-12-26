@@ -225,6 +225,7 @@ pub(super) async fn open_exchange(
         ForwardHints {
             body_zstd: ask_body_zstd.asks(),
             opening,
+            reopens: opening == HttpOpening::BodylessRead && state.limits.http_open_reservations,
         },
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {

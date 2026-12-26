@@ -2564,7 +2564,9 @@ pub(crate) fn open_refusal_close(open_refusal: Option<&str>) -> Option<(u16, &'s
             crate::actor::ROTATION_FREEZE_ECHO_CODE,
         )),
         "RESOURCE_EXHAUSTED" => Some((ROTATION_FREEZE_STREAM_CLOSE_CODE, "RESOURCE_EXHAUSTED")),
-        "DEVICE_REJECTED" => Some((DEVICE_REJECTED_STREAM_CLOSE_CODE, "DEVICE_REJECTED")),
+        "DEVICE_REJECTED" | crate::actor::OFFER_EXPIRED_CODE => {
+            Some((DEVICE_REJECTED_STREAM_CLOSE_CODE, "DEVICE_REJECTED"))
+        }
         _ => None,
     }
 }

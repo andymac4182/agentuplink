@@ -445,6 +445,14 @@ in a refusal. An older relay ignores the header, and a repeated or unknown
 value counts as missing. Both give the ordinary opening. The header never
 comes from the client.
 
+With such a read the ingress also sends `x-agent-tunnel-http-reopen: v1` when
+`http_open_reservations` is on. The owner may then tell it that the exit
+refused the call because the offer had ended, with hop refusal code 3. The
+ingress opens the call once more without an offer. It got nothing from the
+exit before that, and it reads the token, the grant and the owner again.
+Without the header, as from an older ingress, the owner says
+`DEVICE_REJECTED`. An older owner always does.
+
 These are transport bridge routes, not arbitrary HTTP proxies. The request envelope has a version, request ID, source node/boot identity, destination owner token, tenant/device/service scope, principal and grant version, deadline, remaining hop count, and adapter metadata. Derive source identity from mTLS and compare it to the envelope. Reject a requested destination different from this authenticated owner.
 
 The owner rechecks the durable authorization/grant snapshot and local owner state; mTLS authenticates the forwarding server, not the originating user. In the initial token-based consumer profile, forward the independently verifiable consumer access token only to the owner over mTLS; the owner validates issuer, gateway audience, expiry, and requested scope itself. A future browser-session profile must define its verifiable internal delegation separately. Never forward that consumer credential to the device. Only allowlisted request/response headers and content types cross service bridges; strip hop-by-hop, caller-forged internal, and upstream credential headers.
