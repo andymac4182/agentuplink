@@ -2598,7 +2598,9 @@ impl CleanupWorker {
     #[cfg(test)]
     fn spawn(catalog: SharedCatalog) -> Self {
         let (backlog, drain) = OwnerBacklog::new(CLEANUP_QUEUE_CAPACITY);
-        let mut worker = Self::spawn_with_backlog(catalog, backlog, Arc::new(Notify::new()));
+        let runtime = tokio::runtime::Handle::current();
+        let mut worker =
+            Self::spawn_with_backlog(&runtime, catalog, backlog, Arc::new(Notify::new()));
         if let Some(dispatcher) = worker.dispatcher.as_mut() {
             dispatcher.test_backlog_drain = Some(Arc::new(drain));
         }
@@ -2609,6 +2611,7 @@ impl CleanupWorker {
     /// kept, so the actor refills the queue as soon as it has room rather
     /// than once per tick (task row M6-C186).
     fn spawn_with_backlog(
+        runtime: &tokio::runtime::Handle,
         catalog: SharedCatalog,
         backlog: OwnerBacklog,
         backlog_notify: Arc<Notify>,
@@ -2620,7 +2623,7 @@ impl CleanupWorker {
         let worker_backlog = backlog.clone();
         let worker_notify = backlog_notify.clone();
         let retry_cap = backlog.bound.cap.load(Ordering::Acquire);
-        let task = tokio::spawn(async move {
+        let task = runtime.spawn(async move {
             let mut retry = OwnerReleaseRetry::new(retry_cap);
             loop {
                 let item = if retry.is_empty() {
@@ -6162,15 +6165,16 @@ impl RelayHandle {
         let (owner_backlog, owner_backlog_drain) =
             OwnerBacklog::new(options.limits.max_devices.max(CLEANUP_QUEUE_CAPACITY));
         let owner_backlog_notify = Arc::new(Notify::new());
-        let cleanup = CleanupWorker::spawn_with_backlog(
-            catalog.clone(),
-            owner_backlog.clone(),
-            owner_backlog_notify.clone(),
-        );
         let runtime = options
             .session_runtime
             .clone()
             .unwrap_or_else(tokio::runtime::Handle::current);
+        let cleanup = CleanupWorker::spawn_with_backlog(
+            &runtime,
+            catalog.clone(),
+            owner_backlog.clone(),
+            owner_backlog_notify.clone(),
+        );
         let actor_cancel = options.shutdown.clone();
         let maintenance_cancel = options.shutdown.clone();
         let actor_completion = ActorCompletion::default();
