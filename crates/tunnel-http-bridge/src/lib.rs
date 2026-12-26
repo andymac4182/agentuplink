@@ -22,6 +22,7 @@
 //! metadata; failures after headers error the body stream and emit RESET,
 //! never a fabricated END.
 
+mod addressed;
 pub mod body;
 pub mod carrier;
 pub mod device;
@@ -34,6 +35,7 @@ pub mod status;
 pub mod stream;
 pub mod websocket;
 
+pub use addressed::{Addressed, PASSED_ERROR};
 pub use body::{BodyError, BodySender, ChannelBody};
 pub use carrier::{
     CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, HANDOFF_CAPACITY, InboundEnd,
@@ -49,7 +51,8 @@ pub use progress::{
     MAX_PROGRESS_BUDGET, PauseController, PauseSignal, ProgressBudgets, ProgressKind,
 };
 pub use status::{
-    ExchangeReport, Execution, GatewayError, Origin, Outcome, ResetDetail, gateway_status,
+    ExchangeReport, Execution, FromDevice, GatewayError, Origin, Outcome, ResetDetail,
+    gateway_status,
 };
 pub use stream::{
     Frame, FrameReceiver, FrameSender, QueueStats, ResetNotifier, ResetSignal, SendError,

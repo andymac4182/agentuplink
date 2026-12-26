@@ -109,6 +109,11 @@ pub struct ExchangeReport {
     pub progress_expired: Option<crate::progress::ProgressKind>,
 }
 
+/// Response extension on a response that a device sent.  One without it was made
+/// on the way there, whatever it says.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FromDevice;
+
 /// Response extension on a gateway-generated response.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct GatewayError {

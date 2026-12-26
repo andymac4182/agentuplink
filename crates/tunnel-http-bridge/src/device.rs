@@ -7,7 +7,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Request, Response, Uri, Version};
+use http::{HeaderName, Request, Response, Uri, Version};
 use http_body::Body;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -70,8 +70,7 @@ fn build_request(
     for field in &head.headers {
         let name = HeaderName::from_bytes(field.name.as_bytes())
             .map_err(|_| HttpErrorCode::InvalidHead)?;
-        let mut value =
-            HeaderValue::from_str(&field.value).map_err(|_| HttpErrorCode::InvalidHead)?;
+        let mut value = normalize::header_value(&field.value)?;
         if field.name == tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION {
             value.set_sensitive(true);
         }
