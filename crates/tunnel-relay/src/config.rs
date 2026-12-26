@@ -642,11 +642,11 @@ pub struct ClusterConfig {
     pub max_clock_skew_seconds: u64,
 
     /// How many peers may stop answering before this relay stops serving
-    /// (task row M7-C225).  0, the default, stops all public work while one
-    /// running peer cannot be reached.  Above 0, only requests for that
-    /// peer's devices are refused, as long as this relay reaches at least as
-    /// many peers as it misses.
-    #[serde(default)]
+    /// (task row M7-C225).  By default any number may, as long as this relay
+    /// reaches at least as many peers as it misses or there is only one other:
+    /// then only requests for the missing peers' devices are refused.  0 stops
+    /// all public work while one running peer cannot be reached.
+    #[serde(default = "default_tolerated_unreachable_peers")]
     pub tolerated_unreachable_peers: usize,
 
     /// Up to how many connections this relay opens to its peers, and how many
@@ -2541,6 +2541,10 @@ fn default_peer_drain_timeout_seconds() -> u64 {
 
 fn default_checkpoint_timeout_seconds() -> u64 {
     MAX_CLUSTER_CHECKPOINT_TIMEOUT_SECONDS
+}
+
+fn default_tolerated_unreachable_peers() -> usize {
+    tunnel_cluster::membership::MAX_AUTHORIZED_NODES - 1
 }
 
 fn default_cluster_clock_skew_seconds() -> u64 {
@@ -4439,16 +4443,19 @@ profiles = ["http-proxy-v1"]
         );
     }
 
-    /// M7-C223 and M7-C225: both are as before unless they are set, and
-    /// neither takes a number that no cluster can use.
+    /// M7-C223, M7-C225 and M7-C243: lost peers are tolerated unless that is
+    /// turned off, links stay as they were unless they are set, and neither
+    /// takes a number that no cluster can use.
     #[test]
-    fn a_cluster_tolerates_and_widens_nothing_unless_told_to() {
+    fn a_cluster_tolerates_lost_peers_and_widens_nothing_unless_told_to() {
         let with = |line: &str| {
             let toml = valid_cluster_toml().replace("[cluster]\n", &format!("[cluster]\n{line}\n"));
             ServeConfig::parse(&toml).map(|config| config.cluster.expect("cluster"))
         };
         let unset = with("").expect("neither");
-        assert_eq!(unset.tolerated_unreachable_peers, 0);
+        assert_eq!(unset.tolerated_unreachable_peers, 31);
+        let off = with("tolerated_unreachable_peers = 0").expect("off");
+        assert_eq!(off.tolerated_unreachable_peers, 0);
         assert_eq!(unset.peer_links, None);
         for links in [16, 96, 512] {
             let set = with(&format!("peer_links = {links}")).expect("in bounds");

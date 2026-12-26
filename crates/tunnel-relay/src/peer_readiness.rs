@@ -780,6 +780,15 @@ impl RouteTable {
     }
 
     fn replace_routes(&mut self, targets: Vec<PeerRouteTarget>) {
+        // A relay that is starting tries every peer before it serves.  One
+        // that serves already and tolerates a lost peer goes on when a peer
+        // gets another key or address or a new one joins: it refuses requests
+        // for that peer until a probe has reached it, as for a lost one.
+        let untried = if self.tolerated_unreachable > 0 && !self.routes.is_empty() {
+            PeerProbeState::Unreachable
+        } else {
+            PeerProbeState::Pending
+        };
         let mut next = BTreeMap::new();
         for target in targets {
             let key = target.key();
@@ -799,7 +808,7 @@ impl RouteTable {
             // public readiness until the next probe pass completed (M8-C30).
             // With no recorded proof, any pin change still resets, as before.
             let previous = installed.filter(|previous| previous.survives(&target));
-            let route_state = previous.map_or(PeerProbeState::Pending, |previous| previous.state);
+            let route_state = previous.map_or(untried, |previous| previous.state);
             let last_probe = previous.and_then(|previous| previous.last_probe);
             let available_capacity = previous.and_then(|previous| previous.available_capacity);
             let proven_spki = previous.and_then(|previous| previous.proven_spki.clone());
@@ -893,6 +902,9 @@ impl RouteTable {
     /// readiness as it does without tolerance.  A peer whose link has no
     /// stream left is there, so it counts as neither missing nor cut off; the
     /// observation must be fresh.
+    ///
+    /// With only one other relay left there is no larger side to leave the
+    /// work to, so losing that one stops nothing here.
     fn routes_ready(&self) -> bool {
         let (mut there, mut missing) = (0_usize, 0_usize);
         for route in self.routes.values() {
@@ -912,7 +924,9 @@ impl RouteTable {
             }
         }
         self.routes_known
-            && (missing == 0 || (missing <= self.tolerated_unreachable && missing <= there))
+            && (missing == 0
+                || (missing <= self.tolerated_unreachable
+                    && (missing <= there || missing + there == 1)))
             && self
                 .available_capacity
                 .is_some_and(|available| available >= self.required_capacity)
@@ -1039,9 +1053,9 @@ impl PeerReadiness {
     }
 
     /// Stay ready while up to `unreachable` peers do not answer their
-    /// probes (task row M7-C225).  With 0, the default, one peer that does
-    /// not answer makes this relay refuse all public work until the peer is
-    /// back or excused.  Otherwise only requests for that peer's devices are
+    /// probes (task row M7-C225).  With 0 one peer that does not answer makes
+    /// this relay refuse all public work until the peer is back or excused.
+    /// Otherwise only requests for that peer's devices are
     /// refused, and at once ([`Self::route_refusal`]).
     ///
     /// Call this before the first change to the routes: from then on the
@@ -1624,14 +1638,22 @@ impl PeerReadiness {
     /// without a stream for the whole of the probe's deadline.  A tolerated
     /// peer would otherwise hold each request for the handshake deadline,
     /// and with them the places other requests need.  The next refresh pass
-    /// that reaches the peer ends the refusal.
+    /// that reaches the peer ends the refusal.  That also holds between the
+    /// publication of another key or address for a lost peer and the pass that
+    /// installs it.
     #[must_use]
     pub fn route_refusal(&self, target: &PeerRouteTarget) -> Option<RouteRefusal> {
         let table = self.current_table();
-        let required = table
+        let installed = table
             .routes
             .get(&target.key())
-            .filter(|required| required.target.matches_route_observation(target))?;
+            .filter(|required| required.target.matches_route_observation(target));
+        let Some(required) = installed else {
+            let of_node = |route: &&RequiredRoute| route.target.node_id == target.node_id;
+            return (table.routes.values().filter(of_node))
+                .any(|route| table.refuses(route) == Some(RouteRefusal::Gone))
+                .then_some(RouteRefusal::Gone);
+        };
         if required.excused(table.probe_ttl) {
             return Some(RouteRefusal::Gone);
         }
@@ -1745,14 +1767,20 @@ impl PeerReadiness {
     /// membership moves on its own task; between the two, `is_ready` alone
     /// answers from evidence the next pass is about to discard, so a relay
     /// read ready and then refused public work at that pass.  Both are judged
-    /// against one sample of the table.  This is what `/readyz` reports;
+    /// against one sample of the table.  Where lost peers are tolerated, a
+    /// peer whose evidence is about to be discarded counts as lost.  This is
+    /// what `/readyz` reports;
     /// admission stays on `is_ready` (see `PeerRuntime::reports_ready`).
     #[must_use]
     pub fn is_ready_for(&self, targets: &[PeerRouteTarget]) -> bool {
         self.admission_sample().is_some_and(|(listener, table)| {
             listener == PeerListenerState::Bound
                 && table.routes_ready()
-                && table.evidence_covers(targets)
+                && (table.evidence_covers(targets) || {
+                    let mut next = RouteTable::clone(&table);
+                    next.replace_routes(targets.to_vec());
+                    next.routes_ready()
+                })
         })
     }
 
@@ -1908,6 +1936,48 @@ mod tests {
         // Coverage never makes an unready table ready.
         readiness.mark_route_unreachable(&old).await;
         assert!(!readiness.is_ready_for(&[old]));
+    }
+
+    /// **M7-C243.** Where lost peers are tolerated, one that gets another key
+    /// or address, or joins, costs only its own devices until it is reached:
+    /// neither readiness nor `/readyz` waits for its probe.  A relay that is
+    /// starting still tries every peer first.
+    #[tokio::test]
+    async fn a_replaced_peer_costs_only_its_own_devices() {
+        for tolerated in [0, 1] {
+            for (case, replaced) in [
+                ("another key", target_with_pins("peer-bb", &["other"])),
+                (
+                    "another address",
+                    PeerRouteTarget {
+                        peer_endpoint: "10.0.0.99:8443".to_owned(),
+                        ..target("peer-bb", "b")
+                    },
+                ),
+            ] {
+                let (readiness, alive, dead) =
+                    ready_with_two_routes_tolerating(DEFAULT_PEER_PROBE_TTL, tolerated).await;
+                let next = [alive.clone(), replaced.clone()];
+                assert_eq!(readiness.is_ready_for(&next), tolerated == 1, "{case}");
+                assert_eq!(readiness.route_refusal(&replaced), None, "{case}");
+                readiness.mark_route_unreachable(&dead).await;
+                let gone = (tolerated == 1).then_some(RouteRefusal::Gone);
+                assert_eq!(readiness.route_refusal(&replaced), gone, "{case}");
+                let revision = readiness
+                    .replace_required_routes_with_revision(next.clone())
+                    .await
+                    .expect("route set");
+                assert_eq!(readiness.is_ready(), tolerated == 1, "{case}");
+                assert_eq!(readiness.is_ready_for(&next), tolerated == 1, "{case}");
+                assert_eq!(readiness.route_refusal(&replaced), gone, "{case}");
+                assert_eq!(readiness.route_refusal(&alive), None, "{case}");
+                readiness
+                    .record_probe_at(revision, &replaced, PeerProbeState::Reachable)
+                    .await
+                    .expect("probe");
+                assert!(readiness.is_ready() && readiness.route_refusal(&replaced).is_none());
+            }
+        }
     }
 
     /// Whether any installed route still carries a probe proof. The proof is
@@ -2731,22 +2801,76 @@ mod tests {
         }
     }
 
-    /// **M7-C225.** A peer that has not been tried yet is not tolerated.
+    /// **M7-C243.** Of two relays, the one that is left serves on, also when
+    /// a third one is excused, unless nothing is tolerated.
+    #[tokio::test]
+    async fn the_last_of_two_relays_serves_on() {
+        for tolerated in [0, 1] {
+            let readiness = PeerReadiness::new_with_probe_ttl(1, DEFAULT_PEER_PROBE_TTL)
+                .expect("capacity floor")
+                .tolerating(tolerated);
+            readiness.set_listener_state(PeerListenerState::Bound);
+            readiness.set_available_capacity(1).await;
+            let other = target("peer-a", "a");
+            let revision = readiness
+                .replace_required_routes_with_revision([other.clone()])
+                .await
+                .expect("route set");
+            assert!(!readiness.is_ready(), "not tried yet");
+            readiness
+                .record_probe_at(revision, &other, PeerProbeState::Reachable)
+                .await
+                .expect("probe");
+            readiness.mark_route_unreachable(&other).await;
+            assert_eq!(readiness.is_ready(), tolerated == 1);
+
+            let (readiness, alive, dead) =
+                ready_with_two_routes_tolerating(DEFAULT_PEER_PROBE_TTL, tolerated).await;
+            for _ in 0..ABSENT_PEER_CONFIRMATIONS {
+                pass_with_absent_beacon(&readiness, &alive, &dead).await;
+            }
+            assert_eq!(readiness.snapshot().excused_routes, 1);
+            readiness.mark_route_unreachable(&alive).await;
+            assert_eq!(readiness.is_ready(), tolerated == 1);
+        }
+    }
+
+    /// **M7-C225.** A relay that starts is ready only once it tried every
+    /// peer.  One that serves already refuses requests for a newcomer until
+    /// it reached that one (M7-C243).
     #[tokio::test]
     async fn a_relay_that_starts_tries_every_peer_before_it_is_ready() {
-        let (readiness, alive, dead) =
-            ready_with_two_routes_tolerating(DEFAULT_PEER_PROBE_TTL, 1).await;
-        let newcomer = target("peer-ccc", "c");
+        let readiness = PeerReadiness::new_with_probe_ttl(1, DEFAULT_PEER_PROBE_TTL)
+            .expect("capacity floor")
+            .tolerating(1);
+        readiness.set_listener_state(PeerListenerState::Bound);
+        readiness.set_available_capacity(1).await;
+        let (alive, dead) = (target("peer-a", "a"), target("peer-bb", "b"));
         let revision = readiness
-            .replace_required_routes_with_revision([alive, dead, newcomer.clone()])
+            .replace_required_routes_with_revision([alive.clone(), dead.clone()])
             .await
             .expect("route set");
-        assert!(!readiness.is_ready(), "the newcomer is untried");
+        assert!(!readiness.is_ready(), "nobody was tried");
         readiness
-            .record_probe_at(revision, &newcomer, PeerProbeState::Unreachable)
+            .record_probe_at(revision, &alive, PeerProbeState::Reachable)
             .await
             .expect("probe");
-        assert!(readiness.is_ready(), "tried, and one of three is missing");
+        assert!(!readiness.is_ready(), "one is untried");
+        readiness
+            .record_probe_at(revision, &dead, PeerProbeState::Unreachable)
+            .await
+            .expect("probe");
+        assert!(readiness.is_ready(), "tried, and one of two is missing");
+
+        let (readiness, alive, other) =
+            ready_with_two_routes_tolerating(DEFAULT_PEER_PROBE_TTL, 1).await;
+        let newcomer = target("peer-ccc", "c");
+        readiness
+            .replace_required_routes([alive, other, newcomer.clone()])
+            .await
+            .expect("route set");
+        assert!(readiness.is_ready());
+        assert_eq!(readiness.route_refusal(&newcomer), Some(RouteRefusal::Gone));
     }
 
     /// **M7-C225.** A full link stops requests to that peer alone where

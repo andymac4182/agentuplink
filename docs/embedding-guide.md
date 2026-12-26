@@ -266,7 +266,7 @@ allowed_ports = [8443]                           # default [8443]; must contain 
 # peer_drain_timeout_seconds = 30                # 1..=30
 # checkpoint_timeout_seconds = 2                 # 1..=2
 # max_clock_skew_seconds = 5                     # 0..=5
-# tolerated_unreachable_peers = 0                # 0..=31; with 0, one peer that stops answering stops this one until it is excused
+# tolerated_unreachable_peers = 31               # 0..=31; with 0, one peer that stops answering stops this one until it is excused
 
 # [http_forward]                                 # only if you serve MCP or ACP services (section 10 first)
 # profiles = ["mcp-2025-11-25"]                  # of: mcp-2026-07-28, mcp-2025-11-25, acp-http-v1, computer-v1
