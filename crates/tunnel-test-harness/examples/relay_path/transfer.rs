@@ -188,11 +188,22 @@ impl Caller {
                 course: Vec::new(),
             });
         }
+        let pace = std::env::var("PATH_PACE")
+            .ok()
+            .and_then(|pace| pace.parse::<f64>().ok());
         let (mut arrived, mut course) = (0, Vec::new());
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|error| format!("after {arrived} bytes: {error}"))?;
             arrived += frame.data_ref().map_or(0, Bytes::len);
             let at = began.elapsed().as_secs_f64();
+            // PATH_PACE holds a reader to that many MB/s, to tell queues in
+            // the path from a machine that has no processor time left.
+            if let Some(pace) = pace {
+                let due = arrived as f64 / 1e6 / pace;
+                if due > at + 0.001 {
+                    tokio::time::sleep(Duration::from_secs_f64(due - at)).await;
+                }
+            }
             if course.last().is_none_or(|(last, _)| at - last > 0.05) {
                 course.push((at, arrived));
             }
@@ -278,7 +289,7 @@ impl Done {
 /// else runs.
 pub struct SmallCalls {
     stop: tokio::sync::oneshot::Sender<()>,
-    calls: tokio::task::JoinHandle<Outcome<Vec<f64>>>,
+    calls: tokio::task::JoinHandle<Outcome<Vec<(f64, f64)>>>,
 }
 
 impl SmallCalls {
@@ -290,14 +301,15 @@ impl SmallCalls {
         let calls = tokio::spawn(async move {
             let mut every = tokio::time::interval(Duration::from_millis(40));
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut took = Vec::new();
+            let (began, mut took) = (Instant::now(), Vec::new());
             loop {
                 tokio::select! {
                     _ = &mut stopped => return Ok(took),
                     _ = every.tick() => {}
                 }
+                let at = began.elapsed().as_secs_f64();
                 let done = caller.transfer(&mut connection, false, 100).await?;
-                took.push(done.seconds * 1_000.0);
+                took.push((done.seconds * 1_000.0, at));
             }
         });
         Ok(Self { stop, calls })
@@ -307,12 +319,23 @@ impl SmallCalls {
     pub async fn stop(self) -> Outcome<serde_json::Value> {
         let _ = self.stop.send(());
         let mut took = self.calls.await.map_err(|error| error.to_string())??;
-        took.sort_by(f64::total_cmp);
+        took.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let tenth = |value: f64| (value * 10.0).round() / 10.0;
+        // The slowest, and how many seconds in they started.
+        let slowest: Vec<_> = took
+            .iter()
+            .rev()
+            .take(6)
+            .map(|(ms, at)| (tenth(*ms), tenth(*at)))
+            .collect();
         let at = |part: f64| {
             let index = ((took.len() as f64 * part) as usize).min(took.len().saturating_sub(1));
-            took.get(index).map(|ms| (ms * 10.0).round() / 10.0)
+            took.get(index).map(|(ms, _)| tenth(*ms))
         };
-        Ok(json!({"calls": took.len(), "p50": at(0.5), "p99": at(0.99), "most": at(1.0)}))
+        Ok(
+            json!({"calls": took.len(), "p50": at(0.5), "p99": at(0.99), "most": at(1.0),
+            "slowest_ms_and_start": slowest}),
+        )
     }
 }
 
