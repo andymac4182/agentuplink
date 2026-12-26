@@ -5377,6 +5377,9 @@ struct DeviceSession {
     /// The session's one active data socket: its identity and its writer,
     /// set and cleared as one value.  See [`DeviceSession::data_tx`].
     active_carrier: Option<DataCarrier>,
+    /// The exit was sent the `DATA_READY` of its first data socket. Until then
+    /// it knows no other word, and [`RelayActor::close_session`] says none.
+    told_ready: bool,
     generation: u64,
     connection_id: String,
     profile: RuntimeProfile,
@@ -8526,7 +8529,8 @@ impl RelayActor {
                 path,
                 response,
             } => {
-                self.begin_attach_data(*identity, ticket, path, response);
+                let refused = self.begin_attach_data(*identity, ticket, path, response);
+                self.end_session_left_without_data(refused).await;
             }
             Command::AttachResolved {
                 spki,
@@ -8535,8 +8539,13 @@ impl RelayActor {
                 response,
                 result,
             } => {
-                self.finish_attach_data(spki, *ticket, path, response, *result)
-                    .await;
+                let refused = Ticket::clone(&ticket);
+                if !self
+                    .finish_attach_data(spki, *ticket, path, response, *result)
+                    .await
+                {
+                    self.end_session_left_without_data(Some(refused)).await;
+                }
             }
             Command::AttachForwardedData {
                 device,
@@ -8544,7 +8553,8 @@ impl RelayActor {
                 ticket,
                 response,
             } => {
-                self.begin_attach_forwarded_data(*device, spki, ticket, response);
+                let refused = self.begin_attach_forwarded_data(*device, spki, ticket, response);
+                self.end_session_left_without_data(refused).await;
             }
             Command::CatalogTicketResolved {
                 key,
@@ -9815,6 +9825,7 @@ impl RelayActor {
                 control_tx,
                 silence_check: silence_check.clone(),
                 active_carrier: None,
+                told_ready: false,
                 generation: 1,
                 connection_id: data_connection_id.clone(),
                 profile,
@@ -9934,16 +9945,16 @@ impl RelayActor {
         ticket_value: String,
         path: DataPath,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
-    ) {
+    ) -> Option<Ticket> {
         if !matches!(identity.role(), CertificateRole::Device { .. }) {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         }
         let spki = identity.spki_sha256().to_hex();
         let now_wall = Utc::now();
         let Some(existing_ticket) = self.tickets.get(&ticket_value).cloned() else {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         };
         if existing_ticket.value != ticket_value
             || existing_ticket.expires_at <= Instant::now()
@@ -9958,19 +9969,19 @@ impl RelayActor {
                 ))
         {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         }
         if !self.attachment_ready(&existing_ticket) {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return Some(existing_ticket);
         }
         let Some(ticket) = self.tickets.get_mut(&ticket_value) else {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         };
         if ticket.transition(TicketEvent::BeginConsume).is_err() {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         }
         let ticket = ticket.clone();
         let catalog = self.catalog.clone();
@@ -10024,6 +10035,7 @@ impl RelayActor {
             )
             .await;
         });
+        None
     }
 
     fn begin_attach_forwarded_data(
@@ -10032,11 +10044,11 @@ impl RelayActor {
         spki: String,
         ticket_value: String,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
-    ) {
+    ) -> Option<Ticket> {
         let now_wall = Utc::now();
         let Some(existing_ticket) = self.tickets.get(&ticket_value).cloned() else {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         };
         if device.spki_fingerprint != spki
             || device.tenant_id != existing_ticket.tenant_id
@@ -10047,7 +10059,7 @@ impl RelayActor {
             || device.expires_at <= now_wall
         {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         }
         if existing_ticket.value != ticket_value
             || existing_ticket.expires_at <= Instant::now()
@@ -10062,19 +10074,19 @@ impl RelayActor {
                 ))
         {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         }
         if !self.attachment_ready(&existing_ticket) {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return Some(existing_ticket);
         }
         let Some(ticket) = self.tickets.get_mut(&ticket_value) else {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         };
         if ticket.transition(TicketEvent::BeginConsume).is_err() {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return None;
         }
         let ticket = ticket.clone();
         let catalog = self.catalog.clone();
@@ -10121,8 +10133,38 @@ impl RelayActor {
             )
             .await;
         });
+        None
     }
 
+    /// End a session whose first data socket was refused. The exit has done
+    /// its part and waits on the control socket for `DATA_READY`, for up to ten
+    /// seconds. Released exits know nothing of the refusal, and take the closed
+    /// control socket as the word to join again (task row M6-C939).
+    ///
+    /// Nothing ends for a ticket of a rotation or recovery, which has its own
+    /// deadline, for a ticket of an earlier generation, or when another socket
+    /// was attached in the meantime.
+    async fn end_session_left_without_data(&mut self, refused: Option<Ticket>) {
+        let Some(ticket) = refused.filter(|ticket| !ticket.is_candidate()) else {
+            return;
+        };
+        let key = self
+            .sessions
+            .get(&ticket.scope())
+            .filter(|session| {
+                session.key.session_id == ticket.session_id
+                    && session.key.epoch == ticket.epoch
+                    && session.generation == ticket.generation
+                    && session.connection_id == ticket.connection_id
+                    && session.data_tx().is_none()
+            })
+            .map(|session| session.key.clone());
+        if let Some(key) = key {
+            self.close_session(&key, AUTHORITY_UNAVAILABLE).await;
+        }
+    }
+
+    /// Whether the data socket was attached.
     async fn finish_attach_data(
         &mut self,
         spki: String,
@@ -10130,11 +10172,11 @@ impl RelayActor {
         path: DataPath,
         response: oneshot::Sender<Result<DataRegistration, RelayError>>,
         result: AttachResolvedResult,
-    ) {
+    ) -> bool {
         let now_wall = Utc::now();
         if !self.ticket_matches(&ticket) {
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return false;
         }
         if ticket.expires_at <= Instant::now()
             || now_wall < ticket.issued_at_wall
@@ -10142,14 +10184,14 @@ impl RelayActor {
         {
             self.remove_ticket_if_matches(&ticket);
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return false;
         }
         let (identity_result, owner_result, consumed) = match result {
             Ok(value) => value,
             Err(_) => {
                 self.remove_ticket_if_matches(&ticket);
                 let _ = response.send(Err(RelayError::Unauthorized));
-                return;
+                return false;
             }
         };
         let valid_identity = identity_result.filter(|record| {
@@ -10164,7 +10206,7 @@ impl RelayActor {
         let Some(device_identity) = valid_identity else {
             self.remove_ticket_if_matches(&ticket);
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return false;
         };
         if ticket.is_catalog_backed()
             && consumed
@@ -10173,7 +10215,7 @@ impl RelayActor {
         {
             self.remove_ticket_if_matches(&ticket);
             let _ = response.send(Err(RelayError::Unauthorized));
-            return;
+            return false;
         }
         let mut result =
             self.attach_data_verified(spki, ticket.clone(), device_identity, owner_result);
@@ -10214,7 +10256,9 @@ impl RelayActor {
             };
             self.start_recovery_snapshots(&key);
         }
+        let attached = result.is_ok();
         self.send_data_registration(response, result).await;
+        attached
     }
 
     async fn send_control_registration(
@@ -10397,6 +10441,7 @@ impl RelayActor {
             }
         } else {
             session.active_carrier = Some(registered);
+            session.told_ready = true;
         }
         tracing::info!(
             tenant_id = %session.identity.tenant_id,
@@ -23764,17 +23809,23 @@ impl RelayActor {
             phase = "session_closed",
             data_carrier_closed,
         );
-        let rejected = wire::rejected(
-            &wire::random_token(),
-            &session.key.session_id,
-            session.key.epoch,
-            1,
-            "session",
-            reason,
-            "device session closed",
-        );
-        if let Ok(text) = wire::encode_control_message(&rejected) {
-            let _ = queue_control(&session.control_tx, &session.queue_budget, text);
+        // An exit that still waits for `DATA_READY` hears only the close. Every
+        // released exit up to 2026-12-26 takes any other message in that moment
+        // for a breach of the protocol, ends for good and never comes back
+        // (task row M6-C939).
+        if session.told_ready {
+            let rejected = wire::rejected(
+                &wire::random_token(),
+                &session.key.session_id,
+                session.key.epoch,
+                1,
+                "session",
+                reason,
+                "device session closed",
+            );
+            if let Ok(text) = wire::encode_control_message(&rejected) {
+                let _ = queue_control(&session.control_tx, &session.queue_budget, text);
+            }
         }
         let _ = session.control_tx.try_send(ControlOutbound::Close);
         if let Some(data) = session.data_tx() {
@@ -27763,6 +27814,8 @@ mod stream_identity_tests {
             control_tx,
             silence_check: Default::default(),
             active_carrier: None,
+            // Most tests go on as if the exit had its data socket.
+            told_ready: true,
             generation: 1,
             connection_id: "test-data".to_owned(),
             profile: super::RuntimeProfile::M1,
@@ -29989,6 +30042,7 @@ mod stream_identity_tests {
                     control_tx,
                     silence_check: Default::default(),
                     active_carrier: None,
+                    told_ready: true,
                     generation: 1,
                     connection_id: "successor-data".to_owned(),
                     profile: super::RuntimeProfile::M1,
@@ -34358,6 +34412,7 @@ mod stream_identity_tests {
             control_tx,
             silence_check: Default::default(),
             active_carrier: None,
+            told_ready: true,
             generation: 1,
             connection_id: "test-data".to_owned(),
             profile: super::RuntimeProfile::M1,
