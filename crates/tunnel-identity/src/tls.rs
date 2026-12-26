@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
+use crate::seen_signatures::remembering;
+
 const TLS13: &[&rustls::SupportedProtocolVersion] = &[&version::TLS13];
 const DEVICE_ROLE_PREFIX: &str = "urn:agent-tunnel:device:";
 const PEER_ROLE_PREFIX: &str = "urn:agent-tunnel:peer:";
@@ -1264,13 +1266,21 @@ pub fn process_provider_is_aws_lc_rs() -> bool {
     format!("{:?}", installed.secure_random).starts_with("AwsLcRs")
 }
 
+/// The same provider for a verifier of client certificates, which then checks
+/// an authority's signature on the same certificate only once.
+fn remembering_chains(provider: Arc<CryptoProvider>) -> Arc<CryptoProvider> {
+    let mut provider = Arc::unwrap_or_clone(provider);
+    provider.signature_verification_algorithms = remembering(&provider);
+    Arc::new(provider)
+}
+
 /// Require client certificates chained to the supplied roots using this provider.
 pub(crate) fn require_client_ca_with_provider(
     ca_pem: &[u8],
     provider: Arc<CryptoProvider>,
 ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TlsConfigError> {
     let roots = Arc::new(require_root_certificates(ca_pem)?);
-    WebPkiClientVerifier::builder_with_provider(roots, provider)
+    WebPkiClientVerifier::builder_with_provider(roots, remembering_chains(provider))
         .build()
         .map_err(|error| TlsConfigError::Verifier(error.to_string()))
 }
@@ -1281,7 +1291,7 @@ pub(crate) fn require_ml_dsa_65_client_ca_with_provider(
     provider: Arc<CryptoProvider>,
 ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TlsConfigError> {
     let roots = Arc::new(require_ml_dsa_65_root_certificates(ca_pem)?);
-    WebPkiClientVerifier::builder_with_provider(roots, provider)
+    WebPkiClientVerifier::builder_with_provider(roots, remembering_chains(provider))
         .build()
         .map_err(|error| TlsConfigError::Verifier(error.to_string()))
 }

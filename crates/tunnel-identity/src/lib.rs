@@ -9,6 +9,7 @@ pub mod peer;
 pub mod pem;
 mod proven;
 pub mod rush;
+mod seen_signatures;
 mod tls;
 pub use proven::OnKeyProven;
 pub use tls::{
