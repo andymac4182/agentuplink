@@ -391,7 +391,8 @@ async fn send_head(http2: bool, fields: usize, size: usize) -> Option<(u16, Stri
 async fn a_head_that_is_copied_is_small_enough() {
     const FIELDS: usize = tunnel_transport::DEFAULT_MAX_HTTP1_HEADERS;
     const LIST: usize = tunnel_transport::DEFAULT_MAX_HTTP2_HEADER_LIST_BYTES as usize;
-    assert!(FIELDS <= 100 && LIST <= 32 * 1024, "the limits have grown");
+    // Whoever raises a limit has to look at what is copied.
+    const { assert!(FIELDS <= 100 && LIST <= 32 * 1024, "the limits have grown") };
 
     let most = (200, FIELDS.to_string());
     assert_eq!(send_head(false, FIELDS, 1_000).await, Some(most));
