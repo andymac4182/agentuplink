@@ -25,7 +25,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, ready},
     time::Duration,
@@ -44,6 +44,7 @@ use crate::{
     error::{Error, Kind, Sent, Stage, Violation},
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Caller, Parcel, Place, Reply, Request},
+    words::{Left, Taken},
 };
 
 /// How a [`Shared`] connection groups and bounds its work.
@@ -121,8 +122,8 @@ impl Shared {
             batches: config.batches.max(1),
             far_batches: config.far_batches.max(config.batches).max(1),
             batch_commands: config.batch_commands.max(1),
-            queue_commands: config.queue_commands.clamp(1, Room::COMMANDS),
-            queue_bytes: config.queue_bytes.clamp(1, Room::BYTES),
+            queue_commands: config.queue_commands.clamp(1, Taken::COMMANDS),
+            queue_bytes: config.queue_bytes.clamp(1, Taken::BYTES),
             ..config
         };
         let (mailbox, incoming) = unbounded_channel();
@@ -278,7 +279,7 @@ impl Drop for Waits<'_> {
         let waited = !caller.had_left();
         // Its request counts as abandoned from here on.
         drop(caller);
-        if waited && !self.shared.room.left.swap(true, Ordering::AcqRel) {
+        if waited && self.shared.room.left.tell() {
             let _ = self.shared.mailbox.send(None);
         }
     }
@@ -298,97 +299,53 @@ impl std::fmt::Debug for Shared {
 /// A command with room gets in with one atomic step.  Only those that find
 /// none wait in line, and only they use what has a lock inside.
 struct Room {
-    /// Commands in the upper bits, bytes in the lower.
-    taken: AtomicU64,
-    commands: u64,
-    bytes: u64,
+    taken: Taken,
     closed: AtomicBool,
-    /// Those in line, who go before anybody new.
-    in_line: AtomicUsize,
     line: Semaphore,
     freed: Notify,
-    /// Callers left and the task has not looked for their requests yet.
-    left: AtomicBool,
+    left: Left,
     origin: Instant,
     /// Milliseconds after `origin` since when Redis owes an answer, plus one.
     silent: AtomicU64,
 }
 
 impl Room {
-    const SHIFT: u32 = 40;
-    const COMMANDS: usize = 1 << 20;
-    const BYTES: usize = 1 << 39;
-
     fn new(config: SharedConfig) -> Self {
         Self {
-            taken: AtomicU64::new(0),
-            commands: config.queue_commands as u64,
-            bytes: config.queue_bytes as u64,
+            taken: Taken::new(config.queue_commands, config.queue_bytes),
             closed: AtomicBool::new(false),
-            in_line: AtomicUsize::new(0),
             line: Semaphore::new(1),
             freed: Notify::new(),
-            left: AtomicBool::new(false),
+            left: Left::new(),
             origin: Instant::now(),
             silent: AtomicU64::new(0),
         }
     }
 
-    fn share(commands: usize, bytes: usize) -> u64 {
-        ((commands as u64) << Self::SHIFT) | bytes as u64
-    }
-
-    fn try_enter(&self, commands: u64, bytes: u64) -> bool {
-        let mut taken = self.taken.load(Ordering::Relaxed);
-        loop {
-            let after = (
-                (taken >> Self::SHIFT) + commands,
-                (taken & ((1 << Self::SHIFT) - 1)) + bytes,
-            );
-            if after.0 > self.commands || after.1 > self.bytes {
-                return false;
-            }
-            match self.taken.compare_exchange_weak(
-                taken,
-                (after.0 << Self::SHIFT) | after.1,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(now) => taken = now,
-            }
-        }
-    }
-
     async fn enter(&self, commands: usize, bytes: usize, deadline: Instant) -> Result<(), Error> {
-        let (commands, bytes) = (commands as u64, bytes as u64);
-        if commands > self.commands || bytes > self.bytes {
+        if !self.taken.fits(commands, bytes) {
             return Err(Error::unsent(Kind::TooLarge, Stage::Check));
         }
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::unsent(Kind::Closed, Stage::Queue));
         }
-        if self.in_line.load(Ordering::SeqCst) == 0 && self.try_enter(commands, bytes) {
+        let share = Taken::share(commands, bytes);
+        if self.taken.enter(share) {
             return Ok(());
         }
-        self.wait_in_line(commands, bytes, deadline).await
+        self.wait_in_line(share, deadline).await
     }
 
     #[cold]
-    async fn wait_in_line(
-        &self,
-        commands: u64,
-        bytes: u64,
-        deadline: Instant,
-    ) -> Result<(), Error> {
-        struct InLine<'a>(&'a AtomicUsize);
+    async fn wait_in_line(&self, share: u64, deadline: Instant) -> Result<(), Error> {
+        struct InLine<'a>(&'a Taken);
         impl Drop for InLine<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
+                self.0.step_out();
             }
         }
-        self.in_line.fetch_add(1, Ordering::SeqCst);
-        let _in_line = InLine(&self.in_line);
+        self.taken.line_up();
+        let _in_line = InLine(&self.taken);
         let waits = async {
             // First come, first served: only the first in line looks.
             let _turn = self.line.acquire().await;
@@ -397,7 +354,7 @@ impl Room {
                 if self.closed.load(Ordering::Acquire) {
                     return Err(Error::unsent(Kind::Closed, Stage::Queue));
                 }
-                if self.try_enter(commands, bytes) {
+                if self.taken.enter_from_line(share) {
                     return Ok(());
                 }
                 freed.await;
@@ -409,8 +366,7 @@ impl Room {
     }
 
     fn leave(&self, share: u64) {
-        self.taken.fetch_sub(share, Ordering::SeqCst);
-        if self.in_line.load(Ordering::SeqCst) > 0 {
+        if self.taken.leave(share) {
             self.freed.notify_one();
         }
     }
@@ -546,8 +502,8 @@ struct Driver<S> {
     drained: VecDeque<Box<Parcel>>,
 }
 
-/// What a quiet connection reads into, and a busy one.
-const QUIET_INPUT: usize = 2 * 1024;
+/// What a connection reads into at first, and a busy one.
+const FIRST_INPUT: usize = 2 * 1024;
 const BUSY_INPUT: usize = 32 * 1024;
 /// Most that is taken from the mailbox in one step.
 const ARRIVED: usize = 64;
@@ -591,7 +547,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             out: Vec::new(),
             written: 0,
             unflushed: false,
-            input: vec![0; QUIET_INPUT].into_boxed_slice(),
+            input: Box::default(),
             scanner: Scanner::new(config.reply),
             silent: None,
             earliest: None,
@@ -662,12 +618,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
         }
         if left {
-            self.room.left.store(false, Ordering::SeqCst);
+            self.room.left.hear();
             let mut freed = 0;
             self.waiting.retain(|parcel| {
                 let stays = !parcel.abandoned();
                 if !stays {
-                    freed += Room::share(parcel.commands, parcel.bytes.len());
+                    freed += Taken::share(parcel.commands, parcel.bytes.len());
                 }
                 stays
             });
@@ -696,7 +652,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let Some(mut parcel) = self.waiting.pop_front() else {
                 break;
             };
-            freed += Room::share(parcel.commands, size);
+            freed += Taken::share(parcel.commands, size);
             if abandoned {
                 continue;
             }
@@ -704,7 +660,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 parcel.go_back(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
                 continue;
             }
-            parcel.sent.store(true, Ordering::Release);
+            parcel.sent.set();
             commands += parcel.commands;
             if commands == parcel.commands && size > self.config.batch_bytes {
                 // Alone, so it need not be copied.
@@ -806,6 +762,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                     Err(error) => Err(broken(&error)),
                 });
             }
+        }
+        if self.owed.is_empty() {
+            // Nothing should come but the end, and that needs no buffer.
+            let mut byte = [0];
+            let mut buffer = ReadBuf::new(&mut byte);
+            let read = ready!(Pin::new(&mut self.stream).poll_read(context, &mut buffer));
+            return Poll::Ready(Err(match read {
+                Ok(()) if buffer.filled().is_empty() => Kind::Closed,
+                Ok(()) => Kind::Protocol(Violation::Unasked),
+                Err(error) => broken(&error),
+            }));
+        }
+        if self.input.is_empty() {
+            self.input = vec![0; FIRST_INPUT].into_boxed_slice();
         }
         let mut buffer = ReadBuf::new(&mut self.input);
         if let Err(error) = ready!(Pin::new(&mut self.stream).poll_read(context, &mut buffer)) {
@@ -967,7 +937,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 break;
             };
             if parcel.deadline <= now {
-                freed += Room::share(parcel.commands, parcel.bytes.len());
+                freed += Taken::share(parcel.commands, parcel.bytes.len());
                 parcel.go_back(Err(Error::unsent(Kind::TimedOut, Stage::Queue)));
             } else {
                 later(parcel.deadline);
@@ -985,9 +955,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
 
     /// A quiet connection keeps little.
     fn rest(&mut self) {
-        if self.input.len() > QUIET_INPUT {
-            self.input = vec![0; QUIET_INPUT].into_boxed_slice();
-        }
+        self.input = Box::default();
         if self.out.is_empty() {
             self.out = Vec::new();
         }
@@ -1102,5 +1070,17 @@ mod tests {
             });
             assert_eq!(sent, received, "round {round}");
         }
+    }
+
+    #[test]
+    fn the_largest_limits_do_not_run_into_each_other() {
+        let taken = Taken::new(Taken::COMMANDS, Taken::BYTES);
+        let all = Taken::share(1, Taken::BYTES);
+        assert!(taken.enter(all));
+        assert!(!taken.enter(all) && !taken.enter(Taken::share(1, 1)));
+        assert!(taken.enter(Taken::share(Taken::COMMANDS - 1, 0)));
+        assert!(!taken.enter(Taken::share(1, 0)));
+        assert!(!taken.leave(all));
+        assert!(taken.enter(all));
     }
 }

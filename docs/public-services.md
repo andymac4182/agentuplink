@@ -475,6 +475,11 @@ After a change of the settings, a device uses byte streams until it reconnects.
 **A cluster with relays of two versions.** A request goes through the proxy only
 if the relay that the device is connected to has said in Redis that it knows it.
 So you can update relays one by one: devices at an older one have byte streams.
+The relay asks again right before it opens the request at the other one. If the
+device has just gone to an older relay, the caller gets 503 and nothing is sent
+there. A further try of a request that waits for the device begins only before its
+wait ends. This limit is for further tries: the first one can begin a moment after
+it, if its answer from Redis came just in time.
 
 **Going back to an older relay.** Without the table and `http_body_zstd` there is
 nothing to undo. Take both out first, also `enabled = false`: an older relay does

@@ -251,7 +251,8 @@ function createOrigin({label, uploadBytes, downloadBytes, delayMs, close = false
     if (stopping || Object.keys(req.headers).some(key => SENSITIVE.has(key) || key.startsWith('x-exit-node-'))) {
       return reject();
     }
-    res.setHeader('cache-control', 'no-store');
+    // Not `no-store`: the tunnel never compresses such a body (docs/compression.md).
+    res.setHeader('cache-control', 'no-cache');
     if (shared || close) res.setHeader('connection', 'close');
     // Only synthetic SDK status probes can use these fixed virtual hosts.
     // An accidental timed dispatch to an idle SDK must never count as an A
