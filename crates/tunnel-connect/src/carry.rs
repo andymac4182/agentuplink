@@ -89,10 +89,12 @@ async fn one_way(
             continue;
         };
         let mut left = &buffer[..length?];
+        // Also for the end: it, and what still goes before it, may wait for
+        // the other end to take it.
+        way.send_modify(|way| way.waits = None);
         if left.is_empty() {
             return taken(to.shutdown()).await;
         }
-        way.send_modify(|way| way.waits = None);
         while !left.is_empty() {
             let length = taken(to.write(left)).await?;
             if length == 0 {
@@ -538,6 +540,136 @@ mod tests {
         assert!(received == sent, "{} bytes", received.len());
         let carried = carried.await.unwrap();
         assert_eq!((carried.why, carried.done), (BOTH_CLOSED, true));
+    }
+
+    /// A client over HTTP/2 that is done sending and gives no credit yet.  What
+    /// came for it has left the relay as far as the relay can see, and is not
+    /// with it: the end can only be told once it is.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_and_its_end_wait_for_a_client_without_credit() {
+        for late in [QUIET_END, STALL] {
+            for credit_at in [late - Duration::from_secs(1), late + Duration::from_secs(1)] {
+                let (near, far) = tokio::io::duplex(64 * 1024);
+                let (mut device, mut target) = tokio::io::duplex(1024);
+                let (upgrades, mut opened) = tokio::sync::mpsc::unbounded_channel();
+                let service = hyper::service::service_fn(move |request: hyper::Request<_>| {
+                    let _ = upgrades.send(hyper::upgrade::on(request));
+                    let body = http_body_util::Empty::<Bytes>::new();
+                    std::future::ready(Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        body,
+                    )))
+                });
+                let server = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                tokio::spawn(server.serve_connection(TokioIo::new(near), service));
+                let (mut requests, mut connection) = h2::client::Builder::new()
+                    .initial_window_size(0)
+                    .handshake::<_, Bytes>(far)
+                    .await
+                    .unwrap();
+                let (credit, credited) = tokio::sync::oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = &mut connection => return,
+                        _ = credited => connection.set_initial_window_size(1024).unwrap(),
+                    }
+                    let _ = connection.await;
+                });
+                let request = hyper::Request::connect("files.test:22").body(()).unwrap();
+                let (answer, mut stream) = requests.send_request(request, false).unwrap();
+                let mut answer = answer.await.unwrap().into_body();
+                let client = TokioIo::new(opened.recv().await.unwrap().await.unwrap());
+                let carried = tokio::spawn(async move {
+                    carry(Whole::new(client), &mut device, std::future::pending()).await
+                });
+                stream.send_data("ask".into(), true).unwrap();
+                let mut asked = Vec::new();
+                target.read_to_end(&mut asked).await.unwrap();
+                target.write_all(b"yes").await.unwrap();
+                drop(target);
+                tokio::time::sleep(credit_at).await;
+                if credit_at > STALL {
+                    let carried = carried.await.unwrap();
+                    assert_eq!((carried.why, carried.done), (STALLED, false));
+                    continue;
+                }
+                assert!(!carried.is_finished(), "ended before {credit_at:?}");
+                credit.send(()).unwrap();
+                let mut got = Vec::new();
+                while let Some(part) = answer.data().await {
+                    got.extend_from_slice(&part.unwrap());
+                }
+                assert_eq!(got, b"yes");
+                let carried = carried.await.unwrap();
+                assert_eq!((carried.why, carried.done), (BOTH_CLOSED, true));
+                assert_eq!((carried.sent, carried.received), (3, 3));
+            }
+        }
+    }
+
+    /// One whose end takes a while to be taken.
+    struct Closes(tokio::io::DuplexStream, Pin<Box<Sleep>>);
+
+    impl AsyncRead for Closes {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Closes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(self.1.as_mut().poll(cx));
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    /// In either direction, telling the end has the time of a write.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_has_as_long_as_a_write() {
+        let second = Duration::from_secs(1);
+        for (takes, done) in [
+            (QUIET_END + second, true),
+            (STALL - second, true),
+            (STALL + second, false),
+        ] {
+            // The client's end, for a target that said nothing at all.
+            let (mut client, near) = tokio::io::duplex(64);
+            let near = Closes(near, Box::pin(tokio::time::sleep(takes)));
+            let (mut far, target) = tokio::io::duplex(64);
+            client.shutdown().await.unwrap();
+            drop(target);
+            let carried = carry(near, &mut far, std::future::pending()).await;
+            assert_eq!(carried.done, done, "{takes:?}: {}", carried.why);
+            // The target's, for a client that is done.
+            let (mut client, near) = tokio::io::duplex(64);
+            let (far, mut target) = tokio::io::duplex(64);
+            let mut far = Closes(far, Box::pin(tokio::time::sleep(takes)));
+            client.shutdown().await.unwrap();
+            let target = tokio::spawn(async move {
+                let end = target.read(&mut [0; 8]).await;
+                drop(target);
+                end.unwrap()
+            });
+            let carried = carry(near, &mut far, std::future::pending()).await;
+            assert_eq!(carried.done, done, "{takes:?}: {}", carried.why);
+            drop(far);
+            assert_eq!(target.await.unwrap(), 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -364,8 +364,11 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
                 Ok(Some(ResponseEvent::Head(head))) => {
                     if let Some(watch) = &self.watch {
                         let connects = *self.method.borrow() == Some(Method::Connect);
-                        let of_target = connects && super::missed(head.status);
-                        watch.answered(!of_target && super::failed(head.status));
+                        if connects && super::missed(head.status) {
+                            watch.answered_of_target();
+                        } else {
+                            watch.answered(super::failed(head.status));
+                        }
                     }
                 }
                 Ok(Some(_)) => {}
@@ -937,11 +940,13 @@ mod tests {
     #[tokio::test]
     async fn a_target_that_cannot_be_reached_does_not_count_against_the_exit() {
         let (_, policy) = policies();
-        for (method, status, failed) in [
-            (Method::Connect, 502, false),
-            (Method::Connect, 504, false),
-            (Method::Connect, 503, true),
-            (Method::Get, 502, true),
+        for (method, status, failed, timed) in [
+            // Nor does it say how quick the exit is.
+            (Method::Connect, 502, false, false),
+            (Method::Connect, 504, false, false),
+            (Method::Connect, 503, true, false),
+            (Method::Connect, 200, false, true),
+            (Method::Get, 502, true, false),
         ] {
             let head = ResponseHead {
                 status,
@@ -966,6 +971,7 @@ mod tests {
                 Some(failed),
                 "{method:?} {status}"
             );
+            assert_eq!(watch.has_timed(), timed, "{method:?} {status}");
         }
     }
 

@@ -1086,7 +1086,12 @@ where
         .max_frame_size(frame_bytes(limits))
         .max_concurrent_streams(
             u32::try_from(limits.max_streams_per_connection).unwrap_or(u32::MAX),
-        );
+        )
+        // The peer is a relay we approved, and many of its callers can leave at
+        // once.  h2's own bound of 20 ended the whole connection for that.
+        // Each may hold its header, so this grows with the streams: see
+        // docs/cluster.md.
+        .max_pending_accept_reset_streams(8 * limits.max_streams_per_connection);
     // The same deadline as for everything before it, and a relay that stops
     // does not wait for a peer that says nothing.
     let mut connection = tokio::select! {
@@ -1394,6 +1399,8 @@ where
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use tokio::io::AsyncWriteExt as _;
+
     use super::super::{ApprovedPeerPins, PeerServerStream};
     use super::*;
 
@@ -1486,10 +1493,7 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    /// Each ended request holds a few KiB until the connection lets go of it,
-    /// so it has to do that while others keep coming.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn ended_requests_are_let_go_while_others_keep_coming() {
+    fn peer() -> (TlsIdentity, SharedPeerPins) {
         let key = rcgen::KeyPair::generate().expect("key");
         let mut params = rcgen::CertificateParams::default();
         params.subject_alt_names.push(rcgen::SanType::URI(
@@ -1500,6 +1504,14 @@ mod tests {
             parse_leaf_identity(std::slice::from_ref(certificate.der())).expect("identity");
         let pin = identity.spki_sha256();
         let pins = SharedPeerPins::new(ApprovedPeerPins::new([pin]).expect("pins")).expect("pins");
+        (identity, pins)
+    }
+
+    /// Each ended request holds a few KiB until the connection lets go of it,
+    /// so it has to do that while others keep coming.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ended_requests_are_let_go_while_others_keep_coming() {
+        let (identity, pins) = peer();
 
         let answered = Arc::new(AtomicUsize::new(0));
         let let_go = Arc::new(AtomicUsize::new(0));
@@ -1527,6 +1539,9 @@ mod tests {
             }
         };
         let cancel = CancellationToken::new();
+        // With one subscriber alive, a log line that another test's thread
+        // reaches first is switched off for this one too. With two it isn't.
+        let _second = tracing::Dispatch::new(LetGo(Arc::default()));
         let connection = {
             let cancel = cancel.clone();
             // Of this task alone, which is the one that lets go.
@@ -1570,5 +1585,67 @@ mod tests {
         connection.await.expect("connection").expect("served");
         let most = most.load(Ordering::SeqCst);
         assert!(most <= 2 * AT_ONCE, "{most} ended requests were held");
+    }
+    /// Many callers of a peer that leave at once, before their requests are
+    /// looked at, end their own streams and no other.
+    #[tokio::test]
+    async fn requests_given_up_together_leave_the_connection() {
+        const GIVEN_UP: u32 = 100;
+        let (identity, pins) = peer();
+        let (near, mut far) = tokio::io::duplex(1 << 20);
+        let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        sent.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        for number in 0..=GIVEN_UP {
+            let stream = (2 * number + 1).to_be_bytes();
+            sent.extend([0, 0, 6, 1, 5]);
+            sent.extend(stream);
+            sent.extend([0x82, 0x87, 0x84, 0x01, 0x01, b'r']);
+            if number < GIVEN_UP {
+                sent.extend([0, 0, 4, 3, 0]);
+                sent.extend(stream);
+                sent.extend(u32::from(h2::Reason::CANCEL).to_be_bytes());
+            }
+        }
+        // All of it is there when the server first reads.
+        far.write_all(&sent).await.expect("sent");
+        let served = Arc::new(tokio::sync::Notify::new());
+        let handler = {
+            let served = served.clone();
+            move |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| {
+                let served = served.clone();
+                async move {
+                    stream.send_response(http::Response::new(())).await?;
+                    served.notify_one();
+                    stream.finish().await
+                }
+            }
+        };
+        let cancel = CancellationToken::new();
+        let limits = PeerTransportLimits::default();
+        let established = Established {
+            io: Watched::new(Box::new(near)),
+            identity,
+            server_name: None,
+            carrier: PeerCarrier::Http2,
+        };
+        let serving = serve_connection(
+            established,
+            &pins,
+            &limits,
+            Arc::new(|_: &TlsIdentity, _: &Request<()>| true),
+            Arc::new(handler),
+            None,
+            cancel.clone(),
+            PeerShutdownMode::Emergency,
+            PlannedDrainSignal::new(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        let last = async {
+            let answer = tokio::time::timeout(Duration::from_secs(10), served.notified());
+            answer.await.expect("the last one is answered");
+            cancel.cancel();
+        };
+        let (ended, ()) = tokio::join!(serving, last);
+        ended.expect("served to its end");
     }
 }

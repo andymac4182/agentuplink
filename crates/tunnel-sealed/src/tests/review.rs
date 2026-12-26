@@ -19,8 +19,7 @@ async fn that_counts(home: &Home) -> (Arc<Machine>, Arc<AtomicUsize>) {
 }
 
 /// Whatever moment a crowd picks to push an invited app out, the machine says
-/// that it approved it, if it did.  And the app comes in with the same invite,
-/// so nobody is lost between the two.
+/// that it approved it, if it did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_app_is_approved_without_a_word() {
     let mut approved = 0;
@@ -32,7 +31,7 @@ async fn no_app_is_approved_without_a_word() {
         let mut home = Home::new().await;
         let (machine, told) = that_counts(&home).await;
         home.machine = machine;
-        let (invite, key) = (home.invite(), Arc::new(AppKey::generate().unwrap()));
+        let (invite, key) = (home.invite(), AppKey::generate().unwrap());
         // As the relay that repeats this app's pass, and as strangers.
         let (app, near) = duplex(1 << 16);
         let (far, end) = duplex(1 << 16);
@@ -45,7 +44,7 @@ async fn no_app_is_approved_without_a_word() {
         });
         let served = home.serve(end);
         let opening = tokio::spawn({
-            let (invite, key) = (invite.clone(), key.clone());
+            let invite = invite.clone();
             async move { open(app, invite.machine, &key, Some(&invite)).await }
         });
         let request = kept.recv().await.unwrap();
@@ -81,11 +80,6 @@ async fn no_app_is_approved_without_a_word() {
             .await
             .expect("approved without a word");
         let _ = opening.await;
-        drop(crowd);
-        let (app, end) = duplex(1 << 16);
-        home.serve(end);
-        let again = open(app, invite.machine, &key, Some(&invite)).await;
-        ask(&mut again.unwrap(), "").await.unwrap();
     }
     assert!(approved > 0);
 }

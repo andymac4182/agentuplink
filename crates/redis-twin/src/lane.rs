@@ -1042,6 +1042,120 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_cooperative_yield_is_not_an_idle_socket_check() {
+        use std::{future::poll_fn, task::Poll};
+        use tokio::task::{coop, yield_now};
+
+        // A spawned task always receives a cooperative budget, even if
+        // the runtime's outer block_on future is unconstrained.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Case {
+            Parked,
+            Inbox,
+            Cancelled,
+            Expired,
+            Outstanding,
+        }
+        for case in [
+            Case::Parked,
+            Case::Inbox,
+            Case::Cancelled,
+            Case::Expired,
+            Case::Outstanding,
+        ] {
+            tokio::spawn(async move {
+                let outstanding = case == Case::Outstanding;
+                let (lane, mut peer, owner) = stepped_lane(
+                    Config {
+                        limits: wire::Limits {
+                            frame: 4,
+                            ..wire::Limits::default()
+                        },
+                        batch_commands: 1,
+                        max_batches: if outstanding { 2 } else { 1 },
+                        ..Config::default()
+                    },
+                    64,
+                );
+                let mut owner = pin!(owner);
+                let deadline = Instant::now() + std::time::Duration::from_millis(5);
+                let mut first = Some(Box::pin(lane.query_args_before(&[b"PING"], deadline)));
+                let mut second = pin!(lane.query_args(&[b"PING"]));
+                let mut next = pin!(lane.query_args(&[b"PING"]));
+                poll_pending(first.as_mut().unwrap().as_mut()).await;
+                if outstanding {
+                    poll_pending(second.as_mut()).await;
+                }
+                if case != Case::Inbox {
+                    poll_pending(next.as_mut()).await;
+                }
+                poll_pending(owner.as_mut()).await;
+                peer.read_exact(&mut [0; 14]).await.unwrap();
+                if outstanding {
+                    peer.read_exact(&mut [0; 14]).await.unwrap();
+                }
+                match case {
+                    Case::Inbox => poll_pending(next.as_mut()).await,
+                    Case::Cancelled => drop(first.take()),
+                    Case::Expired => {
+                        tokio::time::advance(std::time::Duration::from_millis(8)).await
+                    }
+                    _ => {}
+                }
+                assert_eq!(lane.0.capacity.occupied(), (1, 14));
+                // The first frame consumes the final cooperative step. A
+                // cancelled or expired call must still consume this reply.
+                peer.write_all(b":1\r\n:2\r\n").await.unwrap();
+                if outstanding {
+                    peer.write_all(b":3\r\n").await.unwrap();
+                }
+                yield_now().await;
+                poll_fn(|cx| {
+                    for _ in 0..4096 {
+                        let Poll::Ready(step) = coop::poll_proceed(cx) else {
+                            panic!("expected a fresh cooperative budget");
+                        };
+                        if !coop::has_budget_remaining() {
+                            drop(step); // restore exactly the last step
+                            assert!(owner.as_mut().poll(cx).is_pending());
+                            return Poll::Ready(());
+                        }
+                        step.made_progress();
+                    }
+                    panic!("expected a budgeted task");
+                })
+                .await;
+                let reserved = lane.0.capacity.occupied();
+                yield_now().await;
+                // The real idle probe now sees the extra frame. Shut down
+                // without writing the parked call or assigning it the stray reply.
+                let finished = poll_fn(|cx| Poll::Ready(owner.as_mut().poll(cx).is_ready())).await;
+                if let Some(first) = first {
+                    let expected = if case == Case::Expired {
+                        Err(Error::OutcomeUnknown)
+                    } else {
+                        Ok(Value::Integer(1))
+                    };
+                    assert_eq!(first.await, expected, "{case:?}");
+                }
+                if outstanding {
+                    assert_eq!(second.await, Ok(Value::Integer(2)));
+                }
+                let result = tokio::time::timeout(std::time::Duration::from_millis(5), next)
+                    .await
+                    .expect("missing wake for the parked call");
+                assert_eq!(result, Err(Error::NotDispatched), "{case:?}");
+                assert_eq!(reserved, (1, 14), "premature dispatch");
+                assert!(finished);
+                assert!(lane.is_closed());
+                assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_stray_reply_in_the_next_read_cannot_answer_a_waiting_call() {
         // Only the first reply fits. The next frame is already readable
         // before a second command can take the sole dispatch slot.

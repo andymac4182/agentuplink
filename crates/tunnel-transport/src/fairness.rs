@@ -32,7 +32,7 @@
 //! Work is a request that is being answered, an answer that waits for its own
 //! source, such as an event stream, or an answer of which the client takes at
 //! least [`WORK_BYTES`] in that time.  Such a connection is asked to finish
-//! first and closed at the next look, even if an answer is still untaken.
+//! first and closed half a second later, even if an answer is still untaken.
 //!
 //! **Hand-off.** A freed permit must reach a client that was waiting, not the
 //! recycled client's own immediate reconnect, which is usually already in the
@@ -69,6 +69,7 @@ use std::{
 
 use bytes::Buf;
 use hyper::body::{Body, Frame, SizeHint};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use mesh_transport::RecordSocketDiagnostics;
@@ -158,6 +159,9 @@ pub(crate) struct ListenerPressure {
     last_full_ms: AtomicU64,
     episode_start_ms: AtomicU64,
     episode: AtomicU64,
+    /// Sent when an episode begins. Connections wait for it, so on a listener
+    /// with room none of them has a timer for this.
+    begins: watch::Sender<()>,
     named: Arc<NamedCounters>,
     diagnostics: Option<crate::AcceptedSocketDiagnostics>,
 }
@@ -171,6 +175,7 @@ impl ListenerPressure {
             last_full_ms: AtomicU64::new(0),
             episode_start_ms: AtomicU64::new(0),
             episode: AtomicU64::new(0),
+            begins: watch::Sender::new(()),
             named: named(listener),
             diagnostics,
         })
@@ -182,13 +187,17 @@ impl ListenerPressure {
     pub(crate) fn record_full(&self) {
         let now = now_mark();
         let last = self.last_full_ms.load(Ordering::Acquire);
-        if last == 0 || now.saturating_sub(last) > window_ms() {
+        let begins = last == 0 || now.saturating_sub(last) > window_ms();
+        if begins {
             self.episode_start_ms.store(now, Ordering::Release);
             self.episode.fetch_add(1, Ordering::AcqRel);
             self.named.pressure_episodes.fetch_add(1, Ordering::AcqRel);
         }
         self.last_full_ms.store(now, Ordering::Release);
         self.named.last_full_ms.store(now, Ordering::Release);
+        if begins {
+            self.begins.send_replace(());
+        }
     }
 
     /// Count one `503 CONNECTION_LIMIT` refusal.
@@ -260,6 +269,9 @@ fn pack_episode_mark(episode: u64, requests_before_episode: u64) -> u64 {
 /// link that carries less than this in ten seconds is slower than any phone's.
 const WORK_BYTES: u64 = 16 * 1024;
 
+/// How long a connection that was asked to finish may take when it has no work.
+const TIME_TO_FINISH: Duration = Duration::from_millis(500);
+
 /// One served connection's turnover state.
 #[derive(Debug)]
 pub(crate) struct ConnectionTurnover {
@@ -323,23 +335,42 @@ impl ConnectionTurnover {
         }
     }
 
-    /// Whether the listener is full and there was no work here for too long.
-    fn is_idle_under_pressure(&self) -> bool {
-        let now = now_mark();
-        self.pressure.current(now).is_some()
-            && self.working.load(Ordering::Acquire) == 0
-            && Duration::from_millis(now.saturating_sub(self.worked_ms.load(Ordering::Acquire)))
-                >= self.policy.max_age
+    /// How much longer this connection may be without work, at least.
+    fn idle_left(&self) -> Duration {
+        if self.working.load(Ordering::Acquire) > 0 {
+            return self.policy.max_age;
+        }
+        let idle = now_mark().saturating_sub(self.worked_ms.load(Ordering::Acquire));
+        self.policy
+            .max_age
+            .saturating_sub(Duration::from_millis(idle))
     }
 
-    /// Resolves at a look at this connection that finds it without work while
-    /// the listener is full.
+    /// Resolves when the listener is full and this connection was without work
+    /// for too long. Until the listener is full it only waits to be told so.
     pub(crate) async fn idle_under_pressure(&self) {
-        let look =
-            (self.policy.max_age / 10).clamp(Duration::from_millis(50), Duration::from_secs(1));
+        let mut begins = self.pressure.begins.subscribe();
         loop {
-            tokio::time::sleep(look).await;
-            if self.is_idle_under_pressure() {
+            begins.borrow_and_update();
+            if self.pressure.current(now_mark()).is_none() {
+                // The sender is as old as `self`, so it is never gone.
+                let _ = begins.changed().await;
+                continue;
+            }
+            let left = self.idle_left();
+            if left.is_zero() {
+                return;
+            }
+            tokio::time::sleep(left).await;
+        }
+    }
+
+    /// Resolves when a connection that was asked to finish still is without
+    /// work a moment later. A request that crossed the question is work.
+    pub(crate) async fn still_idle(&self) {
+        loop {
+            tokio::time::sleep(self.idle_left().max(TIME_TO_FINISH)).await;
+            if self.idle_left().is_zero() {
                 return;
             }
         }

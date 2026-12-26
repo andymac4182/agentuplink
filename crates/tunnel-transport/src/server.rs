@@ -1476,10 +1476,10 @@ where
                     graceful(connection.as_mut());
                 }
             }
-            () = idle_under_pressure(turnover.as_deref()) => {
-                // Asked at the first look, which is all that a connection
-                // without an open answer needs. What is still here at the
-                // next one, and still without work, is not waited for.
+            () = without_work(turnover.as_deref(), !phase.awaits_goaway()) => {
+                // To be asked is all that a connection without an open answer
+                // needs. One that was asked and is still here without work is
+                // not waited for.
                 let Ok(next) = phase.on_event(ServedConnectionEvent::Turnover) else {
                     return Ok(());
                 };
@@ -1506,8 +1506,9 @@ where
 }
 
 /// Never resolves on a listener without turnover.
-async fn idle_under_pressure(turnover: Option<&crate::fairness::ConnectionTurnover>) {
+async fn without_work(turnover: Option<&crate::fairness::ConnectionTurnover>, asked: bool) {
     match turnover {
+        Some(turnover) if asked => turnover.still_idle().await,
         Some(turnover) => turnover.idle_under_pressure().await,
         None => std::future::pending().await,
     }

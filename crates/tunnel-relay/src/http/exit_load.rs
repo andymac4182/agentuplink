@@ -417,6 +417,12 @@ impl CallWatch {
         answered.then(|| self.exit.failing.load(Relaxed) > 0)
     }
 
+    /// Whether a time to the first byte is known of its exit.
+    #[cfg(test)]
+    pub(super) fn has_timed(&self) -> bool {
+        self.exit.first_byte.load(Relaxed) > 0 || self.exit.quickest.load(Relaxed) > 0
+    }
+
     /// What to say of an exit of this relay, this call included.
     pub(crate) fn tell(&self) -> Told {
         Told {
@@ -428,6 +434,20 @@ impl CallWatch {
     /// The exit still has the owner that it had when this call began.
     fn is_news(&self) -> bool {
         self.exit.epoch.load(Relaxed) == self.epoch
+    }
+
+    /// The exit answered, and said only that it could not reach what the
+    /// caller had named. It is there, and nothing else is learned: neither that
+    /// its service works nor how quick it is.
+    pub(crate) fn answered_of_target(&self) {
+        if self.answered.swap(true, Relaxed) {
+            return;
+        }
+        self.exit.unanswered.fetch_sub(1, Relaxed);
+        if self.is_news() {
+            self.exit.silent_from.store(self.exit.now(), Relaxed);
+            self.done_trying();
+        }
     }
 
     /// The first byte came, or a refusal in place of it. Only the first call
