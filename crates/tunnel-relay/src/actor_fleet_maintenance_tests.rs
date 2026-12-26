@@ -1072,3 +1072,29 @@ fn twenty_five_thousand_synthetic_keys_remain_bounded_and_deduplicated() {
     assert_eq!(popped, SESSIONS);
     assert_eq!(backlog.len(), 0);
 }
+
+/// The tick itself notices that it comes late (LOSS-12). Which clock says so
+/// is in `a_pause_shows_on_either_clock`.
+#[tokio::test]
+async fn a_late_tick_counts_as_a_pause() {
+    let mut actor = actor_with_sessions(3);
+    let pauses = |actor: &RelayActor| {
+        let load = &actor.actor_load;
+        (
+            load.pauses.load(Ordering::Relaxed),
+            load.longest_pause_millis.load(Ordering::Relaxed),
+        )
+    };
+    actor.tick().await;
+    actor.tick().await;
+    assert_eq!(pauses(&actor), (0, 0));
+    for (stood_still, longest) in [(12, 12_000), (7, 12_000), (3, 12_000)] {
+        let ago = std::time::Duration::from_millis(stood_still * 1_000 + 500);
+        let before = (Instant::now() - ago, Utc::now() - ago);
+        assert_eq!(actor.pause_watch.tick(before.0, before.1), None);
+        actor.tick().await;
+        let millis = pauses(&actor).1;
+        assert!((longest..longest + 1_000).contains(&millis), "{millis}");
+    }
+    assert_eq!(pauses(&actor).0, 2, "3 s is no pause");
+}

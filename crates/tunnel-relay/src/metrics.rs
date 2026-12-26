@@ -1274,6 +1274,18 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         "Authority maintenance rounds currently in flight.",
         load.maintenance_in_flight,
     );
+    counter(
+        &mut out,
+        "tunnel_relay_actor_pauses_total",
+        "Policy/maintenance ticks that came at least 5 s late, because the relay or its computer stood still.",
+        load.pauses,
+    );
+    gauge(
+        &mut out,
+        "tunnel_relay_actor_longest_pause_milliseconds",
+        "The longest such delay since the relay started, in milliseconds.",
+        load.longest_pause_millis,
+    );
 
     render_listener_fairness(&mut out, &input.listeners);
 
