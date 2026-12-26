@@ -64,8 +64,8 @@
 //! dial is reported to the owner at once.
 //!
 //! A lost relay had thousands of connectors, and they all lose it in the same
-//! instant.  So this wait starts longer and is spread from nearly nothing to
-//! its ceiling.  A connect and a TLS handshake may take [`REACH`] in the first
+//! instant.  So this wait is spread from the shortest one after a refusal to
+//! a ceiling that is several times as high.  A connect and a TLS handshake may take [`REACH`] in the first
 //! dial and twice as long in each one after, so a relay that swallows packets
 //! doesn't take the whole attempt and a slow way still gets its time.
 //!
@@ -93,8 +93,6 @@ pub(super) const MIN_DIAL: Duration = Duration::from_millis(250);
 /// reached.
 pub(super) const UNREACHED_INITIAL: Duration = Duration::from_millis(500);
 pub(super) const UNREACHED_CEILING: Duration = Duration::from_secs(2);
-/// The shortest of those waits.
-pub(super) const UNREACHED_FLOOR: Duration = Duration::from_millis(50);
 /// What the first dial may take to connect and finish TLS.
 pub(super) const REACH: Duration = Duration::from_secs(2);
 
@@ -150,19 +148,17 @@ pub(super) fn decide(
     if redials >= MAX_REDIALS {
         return Decision::GiveUp;
     }
-    let (initial, ceiling, hint) = match reason.into() {
-        NotOpened::Refused(refusal) => (INITIAL, CEILING, refusal.retry_after_ms),
-        NotOpened::Unreached => (UNREACHED_INITIAL, UNREACHED_CEILING, None),
+    let doubled = |initial: Duration, most: Duration| {
+        let factor = 1_u32.checked_shl(redials).unwrap_or(u32::MAX);
+        let ceiling = initial.saturating_mul(factor).min(most);
+        u64::try_from(ceiling.as_millis()).unwrap_or(u64::MAX)
     };
-    let unreached = initial == UNREACHED_INITIAL;
-    let ceiling = initial
-        .saturating_mul(1_u32.checked_shl(redials).unwrap_or(u32::MAX))
-        .min(ceiling);
-    let ceiling_ms = u64::try_from(ceiling.as_millis()).unwrap_or(u64::MAX);
-    let floor_ms = if unreached {
-        u64::try_from(UNREACHED_FLOOR.as_millis()).unwrap_or(u64::MAX)
-    } else {
-        ceiling_ms / 2
+    let refused_ms = doubled(INITIAL, CEILING);
+    // Never sooner than after a refusal, so `max_dials` holds for both.
+    let floor_ms = refused_ms / 2;
+    let (ceiling_ms, hint) = match reason.into() {
+        NotOpened::Refused(refusal) => (refused_ms, refusal.retry_after_ms),
+        NotOpened::Unreached => (doubled(UNREACHED_INITIAL, UNREACHED_CEILING), None),
     };
     let jittered = floor_ms + random % (ceiling_ms - floor_ms + 1);
     let wait = Duration::from_millis(jittered.max(hint.unwrap_or(0)));
@@ -411,7 +407,14 @@ mod tests {
     #[test]
     fn the_wait_after_a_relay_that_was_not_reached_is_spread_wide() {
         let budget = Duration::from_secs(60);
-        for (redials, ceiling_ms) in [(0, 500), (1, 1_000), (2, 2_000), (3, 2_000), (11, 2_000)] {
+        for (redials, least, most) in [
+            (0, 50, 500),
+            (1, 100, 1_000),
+            (2, 200, 2_000),
+            (3, 400, 2_000),
+            (4, 500, 2_000),
+            (11, 500, 2_000),
+        ] {
             let wait = |random| match decide(
                 redials,
                 NotOpened::Unreached,
@@ -422,9 +425,9 @@ mod tests {
                 Decision::Redial(wait) => wait.as_millis(),
                 Decision::GiveUp => panic!("redial {redials} gave up inside the budget"),
             };
-            assert_eq!(wait(0), 50);
-            assert_eq!(wait(ceiling_ms - 50), u128::from(ceiling_ms));
-            assert!((50..=u128::from(ceiling_ms)).contains(&wait(u64::MAX)));
+            assert_eq!(wait(0), least);
+            assert_eq!(wait(u64::try_from(most - least).expect("small")), most);
+            assert!((least..=most).contains(&wait(u64::MAX)));
         }
         assert_eq!(
             decide(MAX_REDIALS, NotOpened::Unreached, Duration::ZERO, budget, 0),
