@@ -3215,6 +3215,21 @@ async fn http_forward_route_inner(
                 }
             },
         };
+        // The owner can have changed since the sender chose this way for it.
+        if let Some((_, route @ OwnerRoute::Remote { .. })) = &route
+            && let Some(relays) = addressed.as_ref().and_then(|it| it.relays.as_ref())
+            && !relays.take_it(route.node_id(), route.boot_id()).await
+        {
+            let response = gateway_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PEER_UNAVAILABLE",
+                "not_dispatched",
+            );
+            if let Some(wait) = &mut wait {
+                wait.refused(response.status());
+            }
+            return response;
+        }
         admission_us += proxy_stage_us(&mut stage_start);
         let refusal = match open_exchange(
             &state,

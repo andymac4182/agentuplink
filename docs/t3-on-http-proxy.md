@@ -89,7 +89,10 @@ byte-stream service, so that has to move before the profile can go.
 5. In a cluster the device may be connected to another relay, and an older one
    refuses the proxy's requests. Each relay that knows it keeps a key in Redis
    under the name of its process, for a minute at a time. Without that key a
-   request goes as a byte stream.
+   request goes as a byte stream. A device can move after that choice, so the
+   relay it is at is asked about again just before the request is opened there,
+   and for each further try. If that one does not know the proxy, nothing is
+   sent to it, the client gets a 503, and its next request finds the byte stream.
 6. The edge calls the same routes as a relay that is only an HTTP proxy. It
    names the service in an attachment that exists only inside the process, so
    the client's own `Authorization` and headers stay as they are. The

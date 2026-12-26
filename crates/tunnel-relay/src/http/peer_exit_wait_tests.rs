@@ -19,6 +19,7 @@ use crate::{
         gated_catalog::GatedCatalog,
     },
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
 /// Long enough to see that nothing more happens.
@@ -32,6 +33,7 @@ fn proxy_service_id() -> Uuid {
 struct ProxyIngress {
     relays: TwoRelays,
     address: SocketAddr,
+    router: axum::Router,
     admission: Arc<Semaphore>,
     scoped: Arc<ScopedAdmission>,
     /// Holds the grant reads of the ingress when a test asks for it.
@@ -114,8 +116,9 @@ impl ProxyIngress {
             .with_state(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
+        let served = router.clone();
         tokio::spawn(async move {
-            axum::serve(listener, router.into_make_service())
+            axum::serve(listener, served.into_make_service())
                 .await
                 .expect("ingress proxy route");
         });
@@ -123,6 +126,7 @@ impl ProxyIngress {
         Self {
             relays,
             address,
+            router,
             admission,
             scoped,
             gate,
@@ -572,4 +576,74 @@ async fn a_forwarded_call_asks_for_zstd_bodies_again_and_counts_one_hop() {
     let exchanges = diagnostics.snapshot().exchanges;
     let labels: Vec<_> = exchanges.iter().map(|record| record.body_zstd).collect();
     assert_eq!(labels, ["on"]);
+}
+
+/// Says so many times that a relay takes requests of this process, and then
+/// that it does not.
+struct Told {
+    takes: AtomicUsize,
+    asked: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+impl tunnel_http_bridge::Relays for Told {
+    fn take_it(
+        &self,
+        node_id: &str,
+        boot_id: &str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        let _ = self.asked.send(format!("{node_id}/{boot_id}"));
+        let answer = self
+            .takes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        Box::pin(async move { answer })
+    }
+}
+
+/// A public address chose the proxy, and the relay that has the exit when the
+/// call is opened is asked about by name, for each try.  One that does not
+/// take it is sent nothing.
+#[tokio::test]
+async fn a_call_of_this_process_is_opened_only_at_a_relay_that_takes_it() {
+    for opened in [0, 1] {
+        let label = format!("peer-exit-wait-takes-{opened}");
+        let mut ingress = ProxyIngress::start(&label, Duration::from_secs(5)).await;
+        let (asked, mut names) = tokio::sync::mpsc::unbounded_channel();
+        let told = Arc::new(Told {
+            takes: opened.into(),
+            asked,
+        });
+        let mut request = axum::http::Request::get("/peer-exit-wait")
+            .body(axum::body::Body::empty())
+            .expect("a request");
+        request
+            .extensions_mut()
+            .insert(tunnel_http_bridge::Addressed {
+                device_id: device_id().to_string(),
+                service_id: proxy_service_id().to_string(),
+                bearer: ingress.relays.token.as_str().into(),
+                ended: tokio_util::sync::CancellationToken::new(),
+                held: None,
+                relays: Some(told),
+            });
+        let call = tokio::spawn(tower::ServiceExt::oneshot(ingress.router.clone(), request));
+        until(|| async { ingress.scoped.waiting().await == 1 }).await;
+        let owner = ingress.relays.fixture.handle.clone();
+        // The owner refuses every OPEN for now, which allows another try.
+        let key = ingress.relays.key.clone();
+        let _carrier = owner.take_carrier_for_test(key).await;
+        ingress.slots.clear();
+        let response = call.await.expect("a call").expect("an answer");
+        assert_eq!(response.status(), 503);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await;
+        let body: serde_json::Value = serde_json::from_slice(&body.expect("a body")).expect("JSON");
+        assert_eq!(body["code"], "PEER_UNAVAILABLE", "{body}");
+        assert_eq!(ingress.refusals().await.len(), opened);
+        let asked: Vec<_> = std::iter::from_fn(|| names.try_recv().ok()).collect();
+        let owner = format!("{DESTINATION_NODE}/{DESTINATION_BOOT}");
+        assert_eq!(asked, vec![owner; opened + 1]);
+        ingress.finish(WaitOutcome::Unavailable).await;
+    }
 }
