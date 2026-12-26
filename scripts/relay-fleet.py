@@ -63,11 +63,13 @@ def arguments():
                         help="end one process with all its exits at once, as when a network goes")
     parser.add_argument("--restart-seconds", type=int, default=600)
     parser.add_argument("--faults", default="", help="after the calls, one after another, like "
-                        "redis-pause:2,redis-flap:60,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500")
+                        "redis-pause:2,redis-flap:60,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500,"
+                        "or with --redis-ms, revoke-cut-off:3")
     parser.add_argument("--fault-calls", type=int, default=0,
                         help="calls per second to --few exits of each kind while a fault lasts")
     parser.add_argument("--redis-ms", type=float, default=0,
                         help="put Redis this many milliseconds away, there and back, for the relay alone")
+    parser.add_argument("--relay-cores", type=int, default=0, help="let the relay have this many cores only")
     parser.add_argument("--revoke-with", type=Path, help="another release's tunnel-relay to revoke with")
     parser.add_argument("--settings", default="", help="lines for the top of the relay's configuration")
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
@@ -172,7 +174,8 @@ class Fleet:
             text = config.read_text()
             assert text.count(f"localhost:{near}/") == 1
             config.write_text(text.replace(f"localhost:{near}/", f"localhost:{port}/"))
-            self.spawn("far-redis", [sys.executable, __file__, "--far-away", port, near, self.options.redis_ms / 1000])
+            self.far_command = [sys.executable, __file__, "--far-away", port, near, self.options.redis_ms / 1000]
+            self.far = self.spawn("far-redis", self.far_command)
         self.start_relay()
 
     def redis_command(self, *words):
@@ -231,8 +234,9 @@ class Fleet:
     def start_relay(self):
         environment = {**os.environ, "RUST_LOG": os.environ.get("RELAY_LOG", "warn")}
         started = time.monotonic()
+        cores = sorted(os.sched_getaffinity(0))[:self.options.relay_cores or None]
         self.relay = self.spawn("relay", [self.options.relay, "serve", "--config", self.directory / "relay.toml"],
-                                env=environment)
+                                env=environment, preexec_fn=lambda: os.sched_setaffinity(0, cores))
         port = json.loads((self.directory / "fleet.json").read_text())["public_port"]
 
         def listening():
@@ -408,6 +412,8 @@ class Fleet:
             more = self.revoke(int(amount))
         elif name == "revoke-many":
             more = self.revoke_many(int(amount))
+        elif name == "revoke-cut-off":
+            more = self.revoke_cut_off(amount)
         else:
             raise SystemExit(f"no fault {name}")
         target = counted["ready"] - more.get("revoked", 0)
@@ -428,16 +434,18 @@ class Fleet:
                     ready=after["ready"], seconds=round(time.monotonic() - started, 1), **more,
                     **self.compare(before, self.snapshot()))
 
-    def devices(self, count):
-        """Connected devices that were not revoked yet."""
+    def devices(self, count, which=""):
+        """Connected devices that were not revoked yet: any, or the last to be renewed."""
         keys = self.redis_command("EVAL", """
-local names = {}
+local found, names = {}, {}
 for _, key in ipairs(redis.call('KEYS', ARGV[1])) do
-  if #names < tonumber(ARGV[2]) and redis.call('HGET', key, 'active') == '1'
-     and redis.call('HGET', key, 'last_seen_at_us') then names[#names + 1] = key end
+  local seen = redis.call('HGET', key, 'last_seen_at_us')
+  if seen and redis.call('HGET', key, 'active') == '1' then found[#found + 1] = {tonumber(seen), key} end
 end
+if ARGV[3] == 'newest' then table.sort(found, function(a, b) return a[1] > b[1] end) end
+for i = 1, math.min(#found, tonumber(ARGV[2])) do names[i] = found[i][2] end
 return table.concat(names, ' ')
-""", "0", "tunnel-catalog:*:device:*", str(count))
+""", "0", "tunnel-catalog:*:device:*", str(count), which)
         return [key.rsplit(":", 2) for key in keys.split()]
 
     def ended(self, since, wanted):
@@ -475,9 +483,9 @@ return table.concat(names, ' ')
                 missing += 1
         return {"revoked": count, "with": str(binary), "milliseconds": sorted(took), "not_ended": missing}
 
-    def revoke_many(self, count):
+    def revoke_many(self, count, which="", then=lambda: None):
         """All in one instant, written as the catalog's own script writes them."""
-        devices = self.devices(count)
+        devices = self.devices(count, which)
         prefix = devices[0][0].rsplit("device", 1)[0]
         since = (self.logs / "relay.log").stat().st_size
         self.redis_command("EVAL", """
@@ -490,11 +498,28 @@ end
 redis.call('ZREMRANGEBYRANK', ARGV[1] .. 'coord:device_changes', 0, -4097)
 return 'done'
 """, "0", prefix, *(f"{tenant}:{device}" for _, tenant, device in devices))
+        then()
         at = time.time()
         ends = self.ended(since, {device for _, _, device in devices})
         times = sorted(round((end - at) * 1000) for end in ends.values())
         return {"revoked": count, "not_ended": count - len(times),
                 "milliseconds": [times[int(share * (len(times) - 1))] for share in (0, 0.5, 0.99, 1)] if times else []}
+
+    def revoke_cut_off(self, seconds):
+        """The relay alone loses Redis, and 200 devices are revoked there meanwhile.
+
+        They are those whose leases are the newest, so the relay confirms them
+        last. The times count from when it can reach Redis again.
+        """
+        self.children.remove(self.far)
+        self.far.kill()
+        self.far.wait()
+        cut = time.monotonic()
+        time.sleep(0.5)
+        more = self.revoke_many(200, "newest", lambda: (
+            time.sleep(max(0, cut + seconds - time.monotonic())),
+            setattr(self, "far", self.spawn("far-redis", self.far_command))))
+        return more
 
     def restart(self, held):
         """End the relay, start it at once and wait for every exit."""
