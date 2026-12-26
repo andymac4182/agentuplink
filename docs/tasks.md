@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T07:35:13+10:00
+Last updated: 2026-12-27T07:35:23+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5563,3 +5563,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T07:03:51+10:00 | PERF-08 | shared admission | The HTTP/2 caller only tries to reserve capacity. Replace the waiting semaphore with a shared numeric charge held by both request and caller. Recheck cancellation, refusal and delivery. Track the earliest possible expiry before walking the handshake map. No change to the expiration or admission thresholds. |
 | 2026-12-27T07:22:13+10:00 | PERF-08 | tests and limits | Three regressions failed before the fixes. Preserve newer observations across expiry or eviction. Compact oversized discovery buffers and release a large backing buffer before parked readers wake. Limit hint storage to actual batches. Passed the custom store example, both live store contracts, Redis expiry and size cases, default and minimal builds, consumer checks, and 19 allocation and instruction limits with overrun controls on Apple silicon using Rust 1.95.0 and 1.100.1. Delayed cross-zone traffic and deployment checks remain separate. |
 | 2026-12-27T07:35:13+10:00 | PERF-09 | regression and implementation | Concurrent writer clones could publish FIN ahead of DATA and RESET ahead of FIN. The bounded stream owner now publishes each transition in order and wakes blocked clones on closure. Two public reentrant writer tests failed before the fix. The bridge and forwarding suites pass. A local 64-byte pump measured 2,989 to 920 instructions per transfer. Recheck contention under load, where the ordered design can cost more. |
+| 2026-12-27T07:35:23+10:00 | PERF-05 | regressions | Dropping a Redis Twin ticket now releases the suspended caller even if the driver is parked. Cooperative yields and exact frame boundaries no longer masquerade as an idle socket before dispatch. Checked queued, parked, cancelled, expired and overlapping requests, including a stale reply after a 512-byte read in both a session and a lease. Both 78-case transport contracts, live Redis checks and allocation and instruction limits passed locally. |
