@@ -2156,6 +2156,57 @@ fn carriers_are_named_in_configuration() {
     assert_eq!(PeerCarrier::default(), PeerCarrier::Http3);
 }
 
+/// Early data reaches a peer before the handshake that then fails, and can be
+/// sent to it twice. A relay lets some calls go to another exit because the way
+/// to the first one failed (`docs/exit-groups-lost-relay.md`). That is safe only
+/// while no link between relays can carry early data.
+#[tokio::test]
+async fn no_link_between_relays_can_carry_early_data() -> TestResult {
+    let pki = Pki::new();
+    let ca = pki.ca.pem();
+    let [server, client] = ["relay-a", "relay-b"].map(|node| pki.identity(&pki.relay(node)));
+    let accepts = server.tcp_server_config(ca.as_bytes())?;
+    assert_eq!(
+        (accepts.max_early_data_size, accepts.send_tls13_tickets),
+        (0, 0)
+    );
+    assert!(!client.tcp_client_config(ca.as_bytes())?.enable_early_data);
+
+    // And over QUIC, with the configurations as a relay makes them.
+    let limits = PeerTransportLimits::default();
+    let mut accepts = server.quinn_server_config(ca.as_bytes())?;
+    limits.apply_to_server_config(&mut accepts)?;
+    let mut dials = client.quinn_client_config(ca.as_bytes())?;
+    limits.apply_to_client_config(&mut dials)?;
+    let (udp, _tcp) = at_one_port().await?;
+    let address = udp.local_addr()?;
+    let listener = quic_endpoint(accepts, udp)?;
+    let accepting = tokio::spawn(async move {
+        while let Some(incoming) = listener.accept().await {
+            let connection = incoming.await.expect("a connection");
+            let mut stream = connection.open_uni().await.expect("a stream");
+            // After the handshake, where a ticket would come.
+            stream.write_all(b"hello").await.expect("a greeting");
+            stream.finish().expect("the end");
+            connection.closed().await;
+        }
+    });
+    let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    for _ in 0..3 {
+        let connecting = endpoint.connect_with(dials.clone(), address, SERVER_NAME)?;
+        let connecting = connecting
+            .into_0rtt()
+            .map(|_| "early data")
+            .expect_err("none");
+        let connection = connecting.await?;
+        let mut stream = connection.accept_uni().await?;
+        assert_eq!(stream.read_to_end(16).await?, b"hello");
+        connection.close(0_u32.into(), b"done");
+    }
+    accepting.abort();
+    Ok(())
+}
+
 /// Counts what a server says about the `/fail` requests it lets go of.
 struct LetGo(Arc<AtomicUsize>);
 

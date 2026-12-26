@@ -612,7 +612,8 @@ impl Loads {
     /// The members in the order in which the call should ask for a place, and
     /// whether the call then finds out about its exit. `members` are in turn.
     ///
-    /// 1. A member of this relay that is due for a new try.
+    /// 1. The members of this relay that are due for a new try, of which the
+    ///    call gets the first with a free place.
     /// 2. The member of this relay with the fewest unanswered calls and a free
     ///    place, unless it is overloaded beside the better one of two others
     ///    at random.
@@ -630,7 +631,7 @@ impl Loads {
         let mut good_there = Vec::new();
         let mut unknown = Vec::new();
         let mut bad = Vec::new();
-        let mut first = None;
+        let mut due = Vec::new();
         let places = self.places;
         for &Member {
             device,
@@ -648,9 +649,7 @@ impl Loads {
                     good_there.push((device, view));
                 }
                 Standing::Unknown { free: false } => unknown.push((device, view)),
-                Standing::Bad { due: true } if here && first.is_none() => {
-                    first = Some((device, view));
-                }
+                Standing::Bad { due: true } if here => due.push((device, view)),
                 Standing::Bad { .. } => bad.push((device, view)),
             }
         }
@@ -691,11 +690,11 @@ impl Loads {
             (None, _) => true,
             _ => false,
         };
-        // A sole member has nobody to compare with, and a group where every
-        // member is bad has nobody to spare: they take turns as usual.
-        let tries = first.is_some();
         let mut order = Vec::with_capacity(members.len());
-        order.extend(first);
+        // The call finds out about the first of these that has a place. Those
+        // whose places all hang are passed over there, and must not keep the
+        // ones behind them from their try.
+        order.append(&mut due);
         if crosses {
             order.extend(other);
             order.append(&mut good_here);
@@ -708,11 +707,7 @@ impl Loads {
         order.append(&mut bad);
         order
             .into_iter()
-            .enumerate()
-            .map(|(place, (device, view))| {
-                let finds_out = (tries && place == 0) || !matches!(view.standing, Standing::Good);
-                (device, finds_out)
-            })
+            .map(|(device, view)| (device, !matches!(view.standing, Standing::Good)))
             .collect()
     }
 }

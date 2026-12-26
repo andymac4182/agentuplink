@@ -49,6 +49,8 @@ pub const DEFAULT_EXIT_WAIT: Duration = Duration::from_secs(1);
 /// As [`DEFAULT_EXIT_WAIT`] for the `small-256` profile.
 pub const HTTP_OPEN_SMALL_256_EXIT_WAIT: Duration = Duration::from_secs(2);
 pub const MAX_EXIT_WAIT: Duration = Duration::from_secs(5);
+/// The longest a relay may choose from what it read of an exit group.
+pub const MAX_EXIT_GROUP_LIST: Duration = Duration::from_secs(1);
 /// One part in this many of the relay-wide permits is kept for calls that did
 /// not wait, unless configured.
 const NEW_CALL_RESERVE_PART: usize = 8;
@@ -147,6 +149,13 @@ pub struct RelayLimits {
     pub share_exit_between_callers: Option<bool>,
     /// Which exit of a group a call goes to.
     pub exit_groups: ExitGroups,
+    /// How long a relay may choose from what it last read of a group, at most
+    /// one second. The chosen exit is always checked afresh. Zero reads the
+    /// whole group for each call.
+    pub exit_group_list: Duration,
+    /// Let a group's call go to another exit, once, when the way to its exit's
+    /// relay failed before anything of the request was sent.
+    pub exit_group_move: bool,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -218,6 +227,8 @@ impl Default for RelayLimits {
             new_call_reserve: None,
             share_exit_between_callers: None,
             exit_groups: ExitGroups::Even,
+            exit_group_list: Duration::ZERO,
+            exit_group_move: false,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -368,6 +379,11 @@ impl RelayLimits {
         if self.max_exit_wait.is_some_and(|wait| wait > MAX_EXIT_WAIT) {
             return Err(ConfigError::Invalid(
                 "exit_wait_ms must be 0..=5000; 0 refuses at once",
+            ));
+        }
+        if self.exit_group_list > MAX_EXIT_GROUP_LIST {
+            return Err(ConfigError::Invalid(
+                "exit_group_list_ms must be 0..=1000; 0 reads the group for each call",
             ));
         }
         if self
@@ -1261,6 +1277,17 @@ pub struct ServeConfig {
     /// overloaded beside another. Default `"even"`.
     #[serde(default)]
     pub exit_groups: ExitGroups,
+    /// How long in milliseconds, `0..=1000`, the relay may choose from what
+    /// it last read of a group. The chosen exit is always checked afresh; an
+    /// exit that joins gets its first call that much later. Default 0: read
+    /// the whole group for each call.
+    #[serde(default)]
+    pub exit_group_list_ms: u64,
+    /// Whether a group's call may go to another exit, once, when the way to
+    /// its exit's relay failed before anything of the request was sent.
+    /// Default false.
+    #[serde(default)]
+    pub exit_group_move: bool,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1834,6 +1861,8 @@ impl ServeConfig {
             .share_exit_between_callers
             .or(limits.share_exit_between_callers);
         limits.exit_groups = self.exit_groups;
+        limits.exit_group_list = Duration::from_millis(self.exit_group_list_ms);
+        limits.exit_group_move = self.exit_group_move;
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -4185,6 +4214,28 @@ profiles = ["http-proxy-v1"]
             assert_eq!(limits.exit_groups, expected, "{line}");
         }
         assert!(read("exit_groups = \"nearest\"").is_err());
+        for (line, expected) in [("", false), ("exit_group_move = true", true)] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_group_move, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_group_is_read_for_each_call_unless_a_list_is_kept_for_up_to_a_second() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", 0),
+            ("exit_group_list_ms = 0", 0),
+            ("exit_group_list_ms = 1000", 1_000),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            limits.validate().expect("in range");
+            assert_eq!(limits.exit_group_list, Duration::from_millis(expected));
+        }
+        let error = read("exit_group_list_ms = 1001").expect_err("too long");
+        assert!(error.to_string().contains("exit_group_list_ms"), "{error}");
     }
 
     #[test]

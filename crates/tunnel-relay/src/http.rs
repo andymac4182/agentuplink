@@ -560,6 +560,8 @@ pub(crate) mod forward;
 mod forwarded_data;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
 pub(crate) mod fs;
+/// Lists of exit groups, kept for a moment.
+mod kept_group;
 /// The MASQUE carrier for authenticated device control/data sockets.
 pub(crate) mod masque;
 /// The bounded wait for a slot on a full exit.
@@ -606,6 +608,9 @@ pub(crate) struct ScopedAdmission {
     signal: Arc<waiting::Signal>,
     /// With `local-first` exit groups, the calls that one exit may run.
     local_first: Option<usize>,
+    /// How long a list of a group is kept, and whether one is.
+    group_list: Duration,
+    keeps_groups: bool,
 }
 
 /// How many calls one exit may have open for each relay-wide permit that is
@@ -642,6 +647,8 @@ const SCOPED_ADMISSION_QUEUE: usize = 64;
 enum ScopedAdmissionRequest {
     Group(exit_node_group::Turn),
     Wait(waiting::Wait),
+    /// What this relay last read of a group.
+    Lists(kept_group::ListCall),
     /// Count a call that another relay forwarded to an exit of this one.
     Watch {
         call: exit_load::Behind,
@@ -683,8 +690,11 @@ impl ScopedAdmission {
             limits.permits_after_wait(),
             limits.shares_exits(),
             limits.max_waiting_calls,
-            (limits.exit_groups == crate::config::ExitGroups::LocalFirst)
-                .then_some(limits.max_streams_per_device),
+            (
+                (limits.exit_groups == crate::config::ExitGroups::LocalFirst)
+                    .then_some(limits.max_streams_per_device),
+                limits.exit_group_list,
+            ),
         )
     }
 
@@ -701,7 +711,15 @@ impl ScopedAdmission {
     fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
         // Nothing in these tests takes a relay-wide permit.
         let relay = Arc::new(Semaphore::new(global));
-        Self::build(per_owner, (global, relay), per_exit, global, false, 0, None)
+        Self::build(
+            per_owner,
+            (global, relay),
+            per_exit,
+            global,
+            false,
+            0,
+            (None, Duration::ZERO),
+        )
     }
 
     /// As [`Self::with_waiting`], with places kept free for other callers.
@@ -715,7 +733,7 @@ impl ScopedAdmission {
             per_owner,
             true,
             0,
-            None,
+            (None, Duration::ZERO),
         )
     }
 
@@ -726,7 +744,7 @@ impl ScopedAdmission {
         after_wait: usize,
         shared: bool,
         waiting_calls: usize,
-        local_first: Option<usize>,
+        (local_first, group_list): (Option<usize>, Duration),
     ) -> Arc<Self> {
         Arc::new(Self {
             line: call_line::CallLine::new(Arc::clone(&relay), waiting_calls),
@@ -741,6 +759,8 @@ impl ScopedAdmission {
             requests: OnceLock::new(),
             signal: Arc::default(),
             local_first,
+            group_list,
+            keeps_groups: !group_list.is_zero(),
         })
     }
 
@@ -777,6 +797,7 @@ impl ScopedAdmission {
                 Arc::clone(&self.relay),
                 Arc::clone(&self.signal),
                 self.local_first.map(exit_load::Loads::new),
+                kept_group::GroupLists::new(self.group_list),
             ));
             requests
         })
@@ -934,6 +955,7 @@ async fn run_scoped_admission(
     relay: Arc<Semaphore>,
     signal: Arc<waiting::Signal>,
     mut loads: Option<exit_load::Loads>,
+    mut lists: kept_group::GroupLists,
 ) {
     let local_first = loads.is_some();
     let mut turns = exit_node_group::Turns::default();
@@ -976,6 +998,10 @@ async fn run_scoped_admission(
                 if let Some(loads) = &mut loads {
                     let _ = reply.send(loads.begin_any(call));
                 }
+                continue;
+            }
+            Some(ScopedAdmissionRequest::Lists(ask)) => {
+                lists.answer(ask);
                 continue;
             }
             Some(ScopedAdmissionRequest::Group(mut turn)) => {
@@ -1049,7 +1075,10 @@ async fn run_scoped_admission(
             place(call.exit, Some(call.service), caller, 0)
         });
         match request {
-            None | Some(ScopedAdmissionRequest::Watch { .. }) => continue,
+            None
+            | Some(ScopedAdmissionRequest::Watch { .. } | ScopedAdmissionRequest::Lists(_)) => {
+                continue;
+            }
             // A new call never takes a slot ahead of one that is waiting for
             // it. One whose caller holds its share does not wait for this one.
             Some(ScopedAdmissionRequest::Group(turn)) => {

@@ -1439,6 +1439,22 @@ impl PeerRuntime {
         )
     }
 
+    /// This runtime with a table of its peers, for a fixture made without one.
+    #[cfg(test)]
+    pub(crate) fn watching(&self, readiness: Arc<PeerReadiness>) -> Self {
+        Self {
+            records: self.records.clone(),
+            client: self.client.clone(),
+            router: Arc::clone(&self.router),
+            bindings: Arc::clone(&self.bindings),
+            source: self.source.clone(),
+            readiness: Some(readiness),
+            liveness: self.liveness.clone(),
+            budgets: Arc::clone(&self.budgets),
+            waiting_places: Arc::clone(&self.waiting_places),
+        }
+    }
+
     fn new_inner(
         client: PeerClient,
         router: Arc<OwnerRouter<dyn Catalog>>,
