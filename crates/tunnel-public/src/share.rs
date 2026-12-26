@@ -39,6 +39,10 @@ const PER_CLIENT: usize = 96;
 /// One client leaves a host's other clients some room.
 const PER_CLIENT_AND_TUNNEL: usize = 32;
 const CONNECTIONS_PER_CLIENT: usize = 256;
+/// One more for each connector's socket that the address has, up to this many:
+/// a fleet behind one address comes back faster the more of it is back, and a
+/// stranger has no connector.
+const CONNECTIONS_PER_FLEET: usize = 2_048;
 /// Of these, what CONNECT may hold.  Such a connection can last a day, and a
 /// host's service needs streams too.
 const CONNECTS_PER_ACCOUNT: usize = 64;
@@ -63,12 +67,15 @@ const MOST_PROOFS: usize = 512;
 /// its turn to prove its key.  A connector gives up after ten seconds, and the
 /// proof has to fit in too.
 const TURN: Duration = Duration::from_secs(3);
-/// As many connections wait for a place, and of one network.  They have not
-/// been answered at all yet.
-const CONNECTIONS_WAITING: usize = 1_024;
+/// As many connections wait for a place, and of one network: an office whose
+/// machines all come back at once.  They have not been answered at all yet,
+/// and cost a file and a few KiB each.  Half of what the listener holds, so
+/// that they never take it all.
+const CONNECTIONS_WAITING: usize = 2_048;
+const CONNECTIONS_WAITING_PER_CLIENT: usize = 1_024;
 /// As many sockets wait to prove their key, and of one network.
-const PROOFS_WAITING: usize = 512;
-const PROOFS_WAITING_PER_NETWORK: usize = 128;
+const PROOFS_WAITING: usize = 1_024;
+const PROOFS_WAITING_PER_NETWORK: usize = 512;
 /// One for control and one for data.
 const SOCKETS_PER_CONNECTOR: usize = 2;
 /// A connector has a second data socket for a moment when it changes them.
@@ -128,6 +135,8 @@ enum Share {
     ProofsWaitingOf(Network),
     /// A connector's socket for as long as it lasts.
     Connectors,
+    /// The same of one network, which is only counted.
+    ConnectorsOf(Network),
     /// As `Streams`, for those that wait.
     Waiting,
     WaitingReserved(Uuid),
@@ -232,16 +241,20 @@ impl State {
             Share::Tunnel(_) => PER_TUNNEL,
             Share::Client(_) => PER_CLIENT,
             Share::ClientOfTunnel(..) => PER_CLIENT_AND_TUNNEL,
-            Share::Connections(_) => CONNECTIONS_PER_CLIENT,
+            Share::Connections(network) => {
+                let fleet = self.taken.get(&Share::ConnectorsOf(*network));
+                let more = fleet.copied().unwrap_or(0);
+                (CONNECTIONS_PER_CLIENT + more).min(CONNECTIONS_PER_FLEET)
+            }
             Share::ConnectsOfAccount(..) => CONNECTS_PER_ACCOUNT,
             Share::ConnectsOfTunnel(_) => CONNECTS_PER_TUNNEL,
             Share::Sockets(Some(_)) => self.proofs / 2,
             Share::Sockets(None) => self.proofs / 4,
             Share::ConnectionsWaiting => CONNECTIONS_WAITING,
-            Share::ConnectionsWaitingOf(_) => CONNECTIONS_PER_CLIENT,
+            Share::ConnectionsWaitingOf(_) => CONNECTIONS_WAITING_PER_CLIENT,
             Share::ProofsWaiting => PROOFS_WAITING,
             Share::ProofsWaitingOf(_) => PROOFS_WAITING_PER_NETWORK,
-            Share::Connectors => self.connectors,
+            Share::Connectors | Share::ConnectorsOf(_) => self.connectors,
             Share::Waiting => WAITING,
             Share::WaitingReserved(_) => waiting,
             Share::WaitingCommon => WAITING - waiting * self.tenants,
@@ -605,7 +618,10 @@ impl Shares {
         };
         let proof = Wanted::one(Share::Sockets(known.then_some(network)));
         Some(DeviceSocket {
-            place: self.take(&Wanted::one(Share::Connectors))?,
+            place: self.take(&Wanted {
+                either: vec![Share::Connectors],
+                all: vec![Share::ConnectorsOf(network)],
+            })?,
             unproven: self.soon(proof, room, TURN).await?,
         })
     }
@@ -1143,6 +1159,36 @@ mod tests {
         assert!(device_socket(&shares, "203.0.113.3").is_some());
     }
 
+    /// A stranger's address has a fixed number of connections.  That of a
+    /// fleet has more with each machine that is back.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_with_a_fleet_has_more_connections() {
+        use futures_util::FutureExt as _;
+        let shares = Shares::new(20_000, DEFAULT_STREAMS);
+        let fill = |client| {
+            let client = ip(client);
+            std::iter::from_fn(|| shares.connection(client).now_or_never()?).collect::<Vec<_>>()
+        };
+        let held = fill("203.0.113.3");
+        assert_eq!(held.len(), CONNECTIONS_PER_CLIENT);
+        // One that waits gets the place that a machine brings.
+        let waits = shares.connection(ip("203.0.113.3"));
+        let machine = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let machines: Vec<_> = (0..100)
+                .map(|_| device_socket(&shares, "203.0.113.3").unwrap().place)
+                .collect();
+            drop(held);
+            machines
+        };
+        let (waited, machines) = tokio::join!(waits, machine);
+        assert!(waited.is_some());
+        assert_eq!(fill("203.0.113.3").len(), CONNECTIONS_PER_CLIENT + 99);
+        assert_eq!(fill("198.51.100.7").len(), CONNECTIONS_PER_CLIENT);
+        drop(machines);
+        assert_eq!(fill("203.0.113.3").len(), CONNECTIONS_PER_CLIENT - 1);
+    }
+
     /// More machines than can prove their key at once come from one address.
     /// They take turns, and are not turned away.  One network's cannot fill
     /// the line of the others.
@@ -1152,7 +1198,7 @@ mod tests {
         let client = ip("203.0.113.3");
         shares.enrolled(client);
         let fleet = async {
-            let proofs = (0..PROOFS_WAITING_PER_NETWORK * 3 / 2).map(async |_| {
+            let proofs = (0..192).map(async |_| {
                 let socket = shares.device_socket(client).await.expect("its turn");
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 drop(socket.unproven);
@@ -1161,7 +1207,7 @@ mod tests {
             futures_util::future::join_all(proofs).await
         };
         let started = Instant::now();
-        assert_eq!(fleet.await.len(), PROOFS_WAITING_PER_NETWORK * 3 / 2);
+        assert_eq!(fleet.await.len(), 192);
         assert_eq!(started.elapsed(), Duration::from_millis(400));
 
         // Machines that never prove a key, as many as get in.
