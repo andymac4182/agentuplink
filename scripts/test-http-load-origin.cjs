@@ -468,7 +468,7 @@ test('CLI EOF performs bounded cleanup and prints one aggregate line', async (t)
 test('compared bodies repeat exactly, differ per call and shrink about threefold', () => {
   const zlib = require('node:zlib');
   const {bodySource, EVENTS} = require('./http-load-origin.cjs');
-  // As the tunnel does it: level 1, 16 KiB at a time, 8 bytes per record.
+  // As the tunnel does it: level 1 with a small table, 16 KiB at a time, 8 bytes per record.
   const ratio = (kind, size) => {
     const source = bodySource(kind, size, true);
     let sent = 0;
@@ -477,12 +477,13 @@ test('compared bodies repeat exactly, differ per call and shrink about threefold
       assert.equal(body.length, size);
       for (let at = 0; at < size; at += 16384) {
         sent += 8 + zlib.zstdCompressSync(body.subarray(at, at + 16384),
-          {params:{[zlib.constants.ZSTD_c_compressionLevel]:1}}).length;
+          {params:{[zlib.constants.ZSTD_c_compressionLevel]:1, [zlib.constants.ZSTD_c_hashLog]:12,
+            [zlib.constants.ZSTD_c_minMatch]:7}}).length;
       }
     }
     return 20 * size / sent;
   };
-  for (const size of [65536, 1048576]) assert.ok(Math.abs(ratio('json', size) - 3.05) < 0.15);
+  for (const size of [65536, 1048576]) assert.ok(Math.abs(ratio('json', size) - 2.87) < 0.1);
   assert.ok(ratio('random', 65536) < 1);
   const requests = bodySource('json', 65536, false), replies = bodySource('json', 65536, true);
   const seen = new Set();

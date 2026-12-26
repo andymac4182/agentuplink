@@ -1989,8 +1989,9 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
         stack.start()
         if stack.fleet is not None:
             stack.fleet.connect()
-        if args.body_zstd == "default":
-            # The relay's first Ping tells it how far the exit is.
+        if args.body_zstd is not None:
+            # The relay's first Ping tells it how far the exit is. Every arm
+            # waits: TCP starts slowly again after a pause.
             time.sleep(DEVICE_PING_SECONDS + 1)
         all_profiles = profile == "all"
         for stage in stages:

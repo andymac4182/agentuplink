@@ -373,7 +373,7 @@ python3 -IB scripts/http-load-packets.py zstd --mtu 1500 --out target/packets-zs
 
 Keep `--mtu 1500`. The default loopback packet is so large that a new connection carries a whole body at once, which hides the gain on a long link. TIMING Leave the computer free of other work.
 
-**What differs.** "Off" sets `http_body_zstd = false` at the relay and on both service records. "On" sets nothing, as an operator who installs a relay, and starts 11 seconds after the exits connected, when the relay knows how far away they are. With 2 ms, "on" also sets `http_body_zstd_min_rtt_ms = 0`, so it always compresses. Binaries, payloads, calls in flight, link and TCP limits are the same. Off and on run one after the other as a pair. A fixed seed sets the order of links, cases and arms, so `--plan` lists it.
+**What differs.** "Off" sets `http_body_zstd = false` at the relay and on both service records. "On" sets nothing, as an operator who installs a relay. Both start 11 seconds after the exits connected, when the relay knows how far away they are. With 2 ms, "on" also sets `http_body_zstd_min_rtt_ms = 0`, so it always compresses. Binaries, payloads, calls in flight, link and TCP limits are the same. Off and on run one after the other as a pair. A fixed seed sets the order of links, cases and arms, so `--plan` lists it.
 
 | Case | Request | Reply | In flight |
 | --- | --- | --- | ---: |
