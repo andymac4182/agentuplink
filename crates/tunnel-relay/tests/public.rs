@@ -24,6 +24,8 @@ mod links;
 mod load;
 #[path = "public/managed.rs"]
 mod managed;
+#[path = "public/many_machines.rs"]
+mod many_machines;
 #[path = "public/passkeys.rs"]
 mod passkeys;
 #[path = "public/provider.rs"]
