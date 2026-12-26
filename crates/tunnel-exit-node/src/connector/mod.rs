@@ -42,6 +42,11 @@ use join::JoinError;
 use key::DeviceKey;
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// The first try after a session that was served comes at any time up to this.
+/// All machines of a relay that went away lose it in the same moment, and with
+/// [`BACKOFF_BASE`] all of them were back within half a second: of 2,000 behind
+/// one address most were turned away.  One machine waits 1.5 s on average.
+const FIRST_SPREAD: Duration = Duration::from_secs(3);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Between attempts with a token the relay rejected.
 const REJECTED_DELAY: Duration = Duration::from_secs(60);
@@ -199,7 +204,7 @@ async fn serve(
                 jittered(REJECTED_DELAY)
             }
             Ended::Disconnected(code, detail) => {
-                let delay = jittered(waits.next(connected.map(|since| since.elapsed())));
+                let delay = waits.pause(connected.map(|since| since.elapsed()));
                 shared.observer.note(&detail);
                 shared.observer.event(&Event::Disconnected {
                     code,
@@ -219,8 +224,11 @@ async fn serve(
 /// Between half and the whole of `delay`, so connectors that lost one relay
 /// together do not return together.
 fn jittered(delay: Duration) -> Duration {
-    let random = uuid::Uuid::new_v4().as_bytes()[0];
-    delay / 2 + (delay / 2).mul_f64(f64::from(random) / 255.0)
+    delay / 2 + (delay / 2).mul_f64(f64::from(random_byte()) / 255.0)
+}
+
+fn random_byte() -> u8 {
+    uuid::Uuid::new_v4().as_bytes()[0]
 }
 
 /// How long to wait after each try.  Tries that fail in a row wait longer and
@@ -241,6 +249,17 @@ impl Default for Waits {
 }
 
 impl Waits {
+    /// The same as [`Self::next`], so spread that a fleet does not come back
+    /// all at once.
+    fn pause(&mut self, served: Option<Duration>) -> Duration {
+        match self.next(served) {
+            BACKOFF_BASE if served.is_some() => {
+                FIRST_SPREAD.mul_f64(f64::from(random_byte()) / 255.0)
+            }
+            wait => jittered(wait),
+        }
+    }
+
     /// After a try whose session served for `served`, if it came to one.
     fn next(&mut self, served: Option<Duration>) -> Duration {
         let wait = match served {
@@ -456,12 +475,25 @@ mod tests {
                 let (mut waits, mut now) = (Waits::default(), Duration::ZERO);
                 while let Some(knocks) = knocks.get_mut(now.as_secs() as usize) {
                     *knocks += 1;
-                    now += served.unwrap_or_default() + jittered(waits.next(served));
+                    now += served.unwrap_or_default() + waits.pause(served);
                 }
             }
             let busiest = knocks[120..].iter().max().expect("seconds");
             assert!(*busiest < 2_000, "{busiest} in one second, {served:?}");
         }
+    }
+
+    /// 20,000 machines whose relay goes away and is back at once.
+    #[test]
+    fn a_fleet_that_lost_its_relay_comes_back_over_three_seconds() {
+        let served = Some(Duration::from_secs(3_600));
+        let mut tries = vec![0_u32; 31];
+        for _ in 0..20_000 {
+            let pause = Waits::default().pause(served);
+            tries[pause.as_millis() as usize / 100] += 1;
+        }
+        let busiest = tries.iter().max().expect("tenths");
+        assert!(*busiest < 1_000, "{busiest} in a tenth of a second");
     }
 
     #[test]
