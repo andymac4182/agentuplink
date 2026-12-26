@@ -128,16 +128,15 @@ async fn a_link_that_was_cut_works_again_for_the_same_app() {
 async fn an_upload_that_was_cut_does_not_look_whole() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (tell, mut told) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let tell = tell.clone();
-            tokio::spawn(async move {
-                let mut all = Vec::new();
-                let _ = socket.read_to_end(&mut all).await;
-                let _ = tell.send(all);
-            });
+    let some = Arc::new(AtomicUsize::new(0));
+    let came = some.clone();
+    let service = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut all = Vec::new();
+        while let Ok(1..) = socket.read_buf(&mut all).await {
+            came.store(all.len(), Ordering::SeqCst);
         }
+        all
     });
     let directory = tempfile::tempdir().unwrap();
     let store = Store::in_state(directory.path());
@@ -148,33 +147,24 @@ async fn an_upload_that_was_cut_does_not_look_whole() {
     let key = AppKey::generate().unwrap();
     let (app, near) = duplex(1 << 16);
     let (far, end) = duplex(1 << 16);
-    let passed = Arc::new(AtomicUsize::new(0));
-    between(near, far, move |app, piece| {
-        let before = if app {
-            passed.fetch_add(piece.len(), Ordering::SeqCst)
-        } else {
-            0
-        };
-        (before < 200_000).then_some(piece)
+    // Once the service has a good part of it, the relay is gone.
+    between(near, far, move |_, piece| {
+        (some.load(Ordering::SeqCst) < 100_000).then_some(piece)
     });
     tokio::spawn(async move { machine.serve_websocket(end, HOST).await });
     let mut http = open(app, invite.machine, &key, Some(&invite))
         .await
         .unwrap();
     // No length said, as for something that streams.
-    let pieces = futures_util::stream::iter(
-        (0..200).map(|_| Ok(hyper::body::Frame::data(Bytes::from(vec![b'u'; 10_000])))),
-    );
+    let piece = Bytes::from(vec![b'u'; 10_000]);
+    let pieces =
+        futures_util::stream::repeat_with(move || Ok(hyper::body::Frame::data(piece.clone())));
     let request = Request::post(format!("https://{HOST}/up"))
-        .body(http_body_util::BodyExt::boxed(
-            http_body_util::StreamBody::new(pieces),
-        ))
+        .body(BodyExt::boxed(http_body_util::StreamBody::new(pieces)))
         .unwrap();
-    assert!(http.http.send_request(request).await.is_err());
-    let all = tokio::time::timeout(Duration::from_secs(5), told.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(all.len() > 1_000, "something came");
+    let limit = Duration::from_secs(20);
+    let sent = tokio::time::timeout(limit, http.http.send_request(request));
+    assert!(sent.await.unwrap().is_err());
+    let all = tokio::time::timeout(limit, service).await.unwrap().unwrap();
     assert!(!all.ends_with(b"0\r\n\r\n"), "it ended as if whole");
 }

@@ -88,6 +88,9 @@ Version 0, which may change without notice.
 4. The machine answers `welcome`, or `refused` and why. Only then does it read any HTTP/2.
 5. HTTP/2 carries requests, and WebSockets as RFC 8441 has them, to the one service on the machine.
 
+It works the same for a service that the relay reaches as byte streams and for one behind the
+[HTTP proxy](http-proxy.md), where the relay sees one WebSocket and none of the requests inside it.
+
 The relay needs no change for the WebSocket. What it tells the machine changes nothing here: the service that
 encrypted connections lead to is the one named on the machine, and the lists of apps and invites are files
 on it, under `sealed` in its state directory.
@@ -103,7 +106,8 @@ connections.
 
 | Limit | Value |
 | --- | --- |
-| Encrypted connections to one machine | 128 |
+| Connections that haven't shown who they are | 128. One more, and the longest there leaves |
+| Connections of one app | 32. One more, and its oldest leaves |
 | Time for each step before `welcome` | 15 seconds |
 | The first bytes of a stream from the relay | 30 seconds |
 | A service's answer to a WebSocket | 30 seconds, then 504 |
@@ -114,10 +118,9 @@ connections.
 
 ### Not there
 
-- An app that speaks it. The code for one end is in `crates/tunnel-sealed`, and a browser version on the branch
-  `claude/e2e-encryption`.
+- An app that people can install. T3 Code's desktop app speaks it on the branch `sealed-connections` of our
+  fork, and a browser version is on the branch `claude/e2e-encryption` here.
 - Passing a machine on from one device to another, planned key changes, and rounding of sizes.
-- Services that are reached through the [HTTP proxy](http-proxy.md).
 
 ## What the relay can read today
 
@@ -289,8 +292,8 @@ Everything stays off until it's switched on for a machine.
 
 1. **The machine's end (built, off by default):** `tunnel-exit-node` makes the key, shows the fingerprint, keeps the list of apps and takes encrypted connections.
 2. **One shared piece for the apps (begun),** in Rust: the encrypted connection, the check of the machine's key, and two connections so that large transfers don't hold up small ones.
-3. **The Mac app and pairing:** QR code or link, approval always on, the label, and the stop when a key changes.
-4. **Attack tests (begun, for the machine's end):** a relay that swaps keys, replays, downgrades, drops and signs itself in. Each one has to fail in a test that runs with the project's checks.
+3. **The Mac app and pairing (on a branch of our fork, tried on Linux only):** QR code or link, approval always on, the label, and the stop when a key changes.
+4. **Attack tests (begun, for both ends):** a relay that swaps keys, replays, downgrades, drops and signs itself in. Each one has to fail in a test that runs with the project's checks.
 5. **Outside review,** then fixes. Only after this does anything say "end-to-end encrypted" to people outside.
 6. **iPhone, then the web app** on its own address, then Android.
 7. **Later:** the normal HTTP proxy for programs, sealed activity, and certificates on machines for public addresses.
@@ -312,6 +315,11 @@ These run with the project's checks, in `crates/tunnel-sealed` and `crates/tunne
 | Uses an invite whose approval the machine couldn't save | Refused. Only the app that began can finish |
 | Replays a recorded connection, or a signature made for another one | Refused |
 | Changes bytes, in either direction | The connection ends. Nobody gets changed data |
+| Does one of fifteen things to a TLS record of its choice: 600 connections in each run, 48 at a time, from a new seed. It drops, repeats, swaps, changes, relabels, shortens, cuts, holds, sends back, or brings an older record or one of another connection | The service gets each request once, whole and in order, and the app its own answer or an error |
+| Splits or joins records, waits, or chatters in between | Everything works |
+| Cuts a first link at any of 174 places | The same link works again for the same app, and for no other |
+| Cuts an upload short | The service can tell |
+| Lets a crowd of strangers in who say nothing, or never says that an app left | An app that is known still gets in |
 | Cuts an answer short, or restarts | The app gets an error, not half an answer, and connects again |
 | Still lets in an app that was removed on the machine | The machine doesn't, and ends its open connections |
 | Asks the service itself, or by CONNECT, with `only` | 403 |
