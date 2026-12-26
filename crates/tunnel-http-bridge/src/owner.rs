@@ -19,7 +19,7 @@ use tunnel_http_forward::{
 use crate::body::{BodySender, ChannelBody};
 use crate::body_zstd::{BodyZstdAnswer, Collector, Encoder};
 use crate::exchange::{Dir, Exchange};
-use crate::normalize;
+use crate::normalize::{self, IngressRequest};
 use crate::private::{no_store, private_path};
 use crate::progress::{
     self, BudgetClock, PauseSignal, ProgressKind, WaitMark, track_partial_record,
@@ -332,14 +332,44 @@ where
     B: Body<Data = Bytes> + Send + 'static,
 {
     let (parts, body) = request.into_parts();
-    let ingress = match normalize::request_head(&parts, &profile.request) {
-        Ok(ingress) => ingress,
+    match normalize::request_head(&parts, &profile.request) {
+        Ok(ingress) => {
+            let request = Request::from_parts(parts, body);
+            begin_normalized(
+                ingress,
+                request,
+                profile,
+                config,
+                to_device,
+                from_device,
+                pause,
+            )
+        }
         Err(error) => {
             let (response, handle) =
                 rejected(error.status(), error.code(), Execution::NotDispatched);
-            return (handle, Box::pin(std::future::ready(response)));
+            (handle, Box::pin(std::future::ready(response)))
         }
-    };
+    }
+}
+
+/// [`begin_paused`] for a caller that has already normalized the head of
+/// `request`, to refuse it early.  `ingress` must be what
+/// [`normalize::request_head`] made of this request's head and
+/// `profile.request`: it is what the device gets, and it is not checked again.
+pub fn begin_normalized<B>(
+    ingress: IngressRequest,
+    request: Request<B>,
+    profile: Arc<Profile>,
+    config: BridgeConfig,
+    to_device: FrameSender,
+    from_device: FrameReceiver,
+    pause: PauseSignal,
+) -> (ExchangeHandle, PendingHead)
+where
+    B: Body<Data = Bytes> + Send + 'static,
+{
+    let (parts, body) = request.into_parts();
     let method = ingress.head.method;
     let declared = ingress.head.body_length;
     let limit = profile.request.body_limit_for(&ingress.head);

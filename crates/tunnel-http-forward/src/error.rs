@@ -174,9 +174,6 @@ pub enum CodecError {
 
     // Caller-observed progress.
     RecordDeadlineExceeded,
-
-    // The encoder's serialized head did not re-parse to the same value.
-    EncoderRoundTrip,
 }
 
 impl CodecError {
@@ -225,8 +222,7 @@ impl CodecError {
             | Self::ZeroBodyRequired
             | Self::InvalidPath(_)
             | Self::InvalidQuery(_)
-            | Self::InvalidHeader(_)
-            | Self::EncoderRoundTrip => HttpErrorCode::InvalidHead,
+            | Self::InvalidHeader(_) => HttpErrorCode::InvalidHead,
             Self::DeclaredLengthExceedsLimit | Self::BodyLimitExceeded => HttpErrorCode::BodyLimit,
             Self::BodyShorterThanDeclared | Self::BodyLongerThanDeclared | Self::BodyForbidden => {
                 HttpErrorCode::LengthMismatch

@@ -54,7 +54,8 @@ pub use carrier::{
 pub use device::{HandlerCancellation, serve, serve_paused, serve_prepared};
 pub use normalize::NormalizeError;
 pub use owner::{
-    ExchangeHandle, PendingHead, begin_paused, forward, forward_paused, rejection_response,
+    ExchangeHandle, PendingHead, begin_normalized, begin_paused, forward, forward_paused,
+    rejection_response,
 };
 pub use progress::{
     MAX_PROGRESS_BUDGET, PauseController, PauseSignal, ProgressBudgets, ProgressKind,
