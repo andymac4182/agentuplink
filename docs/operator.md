@@ -1471,6 +1471,9 @@ time on each listener. A free place goes to the address that holds and waits for
 the fewest. If callers with valid tokens, or devices, hold every place and none
 comes free, `503 CONNECTION_LIMIT` follows after half a second or more.
 
+Each new connection costs a handshake, so while thousands a second arrive calls
+are slower: with a relay on two cores a typical one took 53 ms in place of 4.
+
 The relay goes by the address that it sees. Behind a proxy or a content network
 that is the front's own address, and callers of one office or mobile network
 share one too. They then have no better place than any other from there. So let
