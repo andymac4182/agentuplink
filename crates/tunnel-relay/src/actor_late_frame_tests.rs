@@ -553,7 +553,27 @@ async fn refused_records_never_advance_the_relay_sequence_or_leak_budget() {
         });
         original
     };
-    let mut refused = fixture.write(STREAM_A, b"refused");
+    // One that is only full for now holds the record, and one that is gone
+    // refuses it. Neither takes a sequence number.
+    let mut held = fixture.write(STREAM_A, b"held");
+    assert!(resolved(&mut held).is_none(), "a full writer is waited for");
+    assert_eq!(
+        fixture.cursors(STREAM_A),
+        before,
+        "a held frame must not advance last_emitted or sent_bytes"
+    );
+    assert_eq!(
+        fixture.stream(STREAM_A).budget_bytes,
+        budget_before + b"held".len(),
+        "a held record stays charged, and only its body"
+    );
+    assert!(matches!(full_rx.try_recv(), Ok(DataOutbound::Close)));
+    assert!(
+        full_rx.try_recv().is_err(),
+        "nothing was queued behind the filler"
+    );
+    drop(full_rx);
+    let mut refused = fixture.write(STREAM_B, b"refused");
     assert!(
         matches!(
             resolved(&mut refused),
@@ -564,24 +584,14 @@ async fn refused_records_never_advance_the_relay_sequence_or_leak_budget() {
         ),
         "a queue refusal is a typed, not-dispatched outcome"
     );
+    assert_eq!(fixture.relay_last_emitted(STREAM_B), 0);
     assert_eq!(
-        fixture.cursors(STREAM_A),
-        before,
-        "a refused frame must not advance last_emitted or sent_bytes"
-    );
-    assert_eq!(
-        fixture.stream(STREAM_A).budget_bytes,
-        budget_before,
+        fixture.stream(STREAM_B).budget_bytes,
+        0,
         "a refused frame must release its stream budget reservation"
     );
-    assert!(matches!(full_rx.try_recv(), Ok(DataOutbound::Close)));
-    assert!(
-        full_rx.try_recv().is_err(),
-        "nothing was queued behind the filler"
-    );
-    drop(full_rx);
 
-    // With the writer restored the next record takes the very next sequence.
+    // With the writer restored the held record takes the very next sequence.
     {
         let session = fixture
             .actor
@@ -595,12 +605,17 @@ async fn refused_records_never_advance_the_relay_sequence_or_leak_budget() {
         });
     }
     let mut next = fixture.write(STREAM_A, b"next");
+    fixture.actor.retry_writer_held_http();
     assert_eq!(
         sequenced(&fixture.drain_frames()),
-        vec![(STREAM_A, FrameKind::Data, 2)]
+        vec![
+            (STREAM_A, FrameKind::Data, 2),
+            (STREAM_A, FrameKind::Data, 3)
+        ]
     );
-    assert_eq!(fixture.relay_last_emitted(STREAM_A), 2);
+    assert_eq!(fixture.relay_last_emitted(STREAM_A), 3);
     assert!(resolved(&mut accepted).is_none());
+    assert!(resolved(&mut held).is_none());
     assert!(resolved(&mut next).is_none());
     assert!(fixture.session_alive());
 }
