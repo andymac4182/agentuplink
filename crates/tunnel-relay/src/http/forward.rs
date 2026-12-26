@@ -51,10 +51,10 @@ use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
     Addressed, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter,
     ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin,
-    OutboundEnd, Outcome, PauseController, PauseSignal, Profile, QueueStats, ResetDetail,
-    ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel, detail_from_reason,
-    detail_from_status, gateway_status, pump_inbound, pump_outbound, rejection_response,
-    reset_reason_for, reset_signal_pair,
+    OutboundEnd, Outcome, PauseController, PauseSignal, PlainBodies, Profile, QueueStats,
+    ResetDetail, ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel,
+    detail_from_reason, detail_from_status, gateway_status, pump_inbound, pump_outbound,
+    rejection_response, reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
@@ -82,7 +82,7 @@ mod websocket;
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
 pub use hold::{HttpRelayHoldPoint, HttpRelayInterposer};
-use open_retry::{Opened, Retry, open_exchange};
+use open_retry::{Held, OpenRefusal, Opened, Refused, Retry, open_exchange};
 use owner_relay::{OwnerRequestWriter, OwnerResponseWriter, OwnerVerdict};
 
 /// The peer hop's per-direction window, in encoded record bytes: three
@@ -327,10 +327,7 @@ impl HttpForwardExports {
         // No other profile can turn this on, whatever its record says: T3
         // Connect bodies, for one, carry whole requests with credentials.
         export.body_zstd = id == tunnel_http_forward::proxy::PROFILE_ID
-            && crate::provisioning::opted_in(
-                capabilities,
-                crate::provisioning::HTTP_BODY_ZSTD_CAPABILITY,
-            );
+            && crate::provisioning::allows_body_zstd(capabilities);
         export.interposer = self.interposer.clone();
         Some(export)
     }
@@ -2749,7 +2746,7 @@ fn prepare_forward(
     let AuthorizedForward {
         service_id,
         grant,
-        export,
+        mut export,
     } = authorized;
     let &ForwardTarget {
         exports,
@@ -2890,6 +2887,8 @@ fn prepare_forward(
         limits
     };
     let exchange_deadline = tokio::time::Instant::now() + config.discard_bound();
+    // Whoever sends the call can want plain bodies too, not only the service.
+    export.body_zstd &= parts.extensions.get::<PlainBodies>().is_none();
     let prepared = PreparedForward {
         parts,
         scope: OwnerScope::new(grant.tenant_id, device_id),
@@ -2905,14 +2904,15 @@ fn prepare_forward(
 /// Which relay owns the exit. `None` on a relay without peers.
 type ForwardRoute = Option<(Arc<PeerRuntime>, OwnerRoute)>;
 
-async fn owner_route(state: &HttpState, scope: OwnerScope) -> Result<ForwardRoute, Response> {
+async fn owner_route(
+    state: &HttpState,
+    scope: OwnerScope,
+) -> Result<ForwardRoute, PeerRuntimeError> {
     let Some(peer) = state.peer.clone() else {
         return Ok(None);
     };
-    match super::consumer_route(state, &peer, scope).await {
-        Ok(route) => Ok(Some((peer, route))),
-        Err(error) => Err(peer_failure_response(error)),
-    }
+    let route = super::consumer_route(state, &peer, scope).await?;
+    Ok(Some((peer, route)))
 }
 
 async fn http_forward_route_inner(
@@ -3207,28 +3207,29 @@ async fn http_forward_route_inner(
             };
         let route = match known_route.take() {
             Some(route) => route,
-            None => match owner_route(&state, prepared.scope).await {
-                Ok(route) => route,
-                Err(response) => {
-                    if let Some(wait) = &mut wait {
-                        wait.refused(response.status());
-                    }
-                    return response;
-                }
-            },
+            None => owner_route(&state, prepared.scope).await,
         };
         admission_us += proxy_stage_us(&mut stage_start);
-        let refusal = match open_exchange(
-            &state,
-            route,
-            &prepared,
-            grant,
-            prepared.opening(is_http_proxy, &body),
-            &validated,
-            &bearer_token,
-        )
-        .await
-        {
+        let owner = match &route {
+            Ok(Some((_, route))) => Some(route.owner_token().clone()),
+            _ => None,
+        };
+        let opened = match route {
+            Ok(route) => {
+                open_exchange(
+                    &state,
+                    route,
+                    &prepared,
+                    grant,
+                    prepared.opening(is_http_proxy, &body),
+                    &validated,
+                    &bearer_token,
+                )
+                .await
+            }
+            Err(error) => Err(OpenRefusal::Peer(error)),
+        };
+        let refusal = match opened {
             Ok(opened) => {
                 if let Some(wait) = &mut wait {
                     wait.end(WaitOutcome::Admitted);
@@ -3240,20 +3241,23 @@ async fn http_forward_route_inner(
         let Some(spare) = spare else {
             return refusal.into_response();
         };
-        let next = match &mut wait {
-            Some(wait) => {
-                retry
-                    .again(&state, &mut target, &mut scope_permit, wait, refusal)
-                    .await
-            }
-            None => {
-                retry
-                    .after_move(&state, &target, prepared.scope, refusal)
-                    .await
-            }
+        let refused = Refused {
+            scope: prepared.scope,
+            owner,
+            refusal,
         };
-        match next {
-            Ok(next) => (authorized, known_route) = (next.authorized, Some(next.route)),
+        let held = Held {
+            relay: permit,
+            slot: &mut scope_permit,
+        };
+        match retry
+            .again(&state, &mut target, held, &mut wait, refused)
+            .await
+        {
+            Ok(next) => {
+                permit = next.permit;
+                (authorized, known_route) = (next.authorized, Some(next.route));
+            }
             Err(response) => return response,
         }
         parts = spare;
@@ -5544,9 +5548,9 @@ mod tests {
     }
 
     #[test]
-    fn only_an_http_proxy_service_can_opt_into_body_compression() {
+    fn an_http_proxy_service_compresses_bodies_unless_its_record_refuses() {
         use tunnel_http_forward::proxy::{PROFILE_ID, policies};
-        // An embedder's own bridge setting must not count as an opt-in.
+        // An embedder's own bridge setting must not count for other profiles.
         let preset = || {
             HttpForwardExport::new(
                 Arc::new(policies(1024, 1024).unwrap()),
@@ -5559,6 +5563,7 @@ mod tests {
             "acp-http-v1",
             "computer-v1",
             "t3-connect-v1",
+            "byte-stream-v1",
             "custom",
         ];
         let mut exports = HttpForwardExports::new()
@@ -5574,9 +5579,10 @@ mod tests {
             }
             exports.select(&caps).unwrap().body_zstd
         };
-        assert!(selected(PROFILE_ID, Some(serde_json::json!(true))));
+        for on in [None, Some(serde_json::json!(true))] {
+            assert!(selected(PROFILE_ID, on.clone()), "{on:?}");
+        }
         for off in [
-            None,
             Some(serde_json::json!(false)),
             Some(serde_json::json!("true")),
             Some(serde_json::json!("v1")),
@@ -5587,7 +5593,9 @@ mod tests {
             assert!(!selected(PROFILE_ID, off.clone()), "{off:?}");
         }
         for id in others {
-            assert!(!selected(id, Some(serde_json::json!(true))), "{id}");
+            for value in [None, Some(serde_json::json!(true))] {
+                assert!(!selected(id, value), "{id}");
+            }
         }
     }
 

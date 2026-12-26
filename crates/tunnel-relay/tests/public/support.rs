@@ -29,6 +29,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
+use futures_util::StreamExt;
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -43,7 +44,7 @@ use t3_connect::contract::{
     time::iso,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
 };
@@ -60,10 +61,17 @@ pub const DOMAIN: &str = "t3.test";
 /// The domain of a second shard, below the first one's.
 pub const SHARD: &str = "south.t3.test";
 pub const ENVIRONMENT_ID: &str = "env-one";
-/// The settings with which a tenant's services are HTTP proxies.
-/// `T3_CONNECT_TEST_HTTP_PROXY=1` gives them to every tenant of these tests.
+/// The settings that T3 Connect gives a tenant's services, for one without it.
 pub const HTTP_PROXY: &str = "[http_proxy]\npass_through = true\nwebsockets = true";
+/// What turns them off.  `T3_CONNECT_TEST_BYTE_STREAMS=1` does for every
+/// tenant of these tests that has T3 Connect.
+pub const BYTE_STREAMS: &str = "[http_proxy]\nenabled = false";
 pub const INCARNATION: &str = "test-1";
+
+/// Whether tenants get [`BYTE_STREAMS`].
+pub fn by_byte_streams() -> bool {
+    std::env::var_os("T3_CONNECT_TEST_BYTE_STREAMS").is_some()
+}
 
 /// A relay that serves nothing but T3 Connect, and who runs it.
 pub struct Deployment {
@@ -357,6 +365,36 @@ state_dir = "{directory}/state"
         (Arc::new(catalog), store)
     }
 
+    /// Every command from now on that Redis gets with this in it, as it says
+    /// them itself.
+    pub async fn watch_redis(&self, wanted: &str) -> mpsc::UnboundedReceiver<String> {
+        let mut redis = self.plain_redis().await;
+        redis.write_all(b"MONITOR\r\n").await.expect("asked");
+        let mut lines = tokio::io::BufReader::new(redis).lines();
+        assert_eq!(
+            lines.next_line().await.expect("read").as_deref(),
+            Some("+OK")
+        );
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let wanted = wanted.to_owned();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains(&wanted) && sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        receiver
+    }
+
+    /// A connection to Redis with nothing of the relay's in between.
+    pub async fn plain_redis(&self) -> TcpStream {
+        let address = self.redis.trim_start_matches("redis://");
+        TcpStream::connect(address.trim_end_matches('/'))
+            .await
+            .expect("Redis")
+    }
+
     pub fn relay(&self) -> &RunningRelay {
         &self.running.as_ref().expect("it runs").1
     }
@@ -400,11 +438,7 @@ kind = "t3-connect"
 web_origins = ["https://app.example.test"]
 "#,
             issuer = self.provider.issuer,
-            http_proxy = if std::env::var_os("T3_CONNECT_TEST_HTTP_PROXY").is_some() {
-                HTTP_PROXY
-            } else {
-                ""
-            },
+            http_proxy = if by_byte_streams() { BYTE_STREAMS } else { "" },
         )
     }
 
@@ -481,6 +515,41 @@ web_origins = ["https://app.example.test"]
     pub async fn send(&self, host: &str, request: http::request::Builder, body: &str) -> Answer {
         let request = request.header(header::HOST, host);
         self.send_to(self.address, host, request, body).await
+    }
+
+    /// Upload `pieces`, one every `gap`, and give the answer if one comes.
+    pub async fn upload_to(
+        &self,
+        address: SocketAddr,
+        name: &str,
+        path: &str,
+        pieces: Vec<Bytes>,
+        gap: Duration,
+    ) -> Option<Answer> {
+        let stream = TokioIo::new(self.dial_at(address, name).await);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(stream)
+            .await
+            .expect("HTTP");
+        let driver = tokio::spawn(connection);
+        let pieces = futures_util::stream::iter(pieces).then(move |piece| async move {
+            tokio::time::sleep(gap).await;
+            Ok::<_, std::convert::Infallible>(http_body::Frame::data(piece))
+        });
+        let request = Request::post(path)
+            .header(header::HOST, name)
+            .body(http_body_util::StreamBody::new(Box::pin(pieces)))
+            .expect("request");
+        let answer = async {
+            let (parts, body) = sender.send_request(request).await.ok()?.into_parts();
+            Some(Answer {
+                status: parts.status,
+                headers: parts.headers,
+                body: body.collect().await.ok()?.to_bytes(),
+            })
+        }
+        .await;
+        driver.abort();
+        answer
     }
 
     /// Send a request, with the `Host` it already has, to any listener.
@@ -711,6 +780,7 @@ impl Host {
             .route("/seen", any(seen))
             .route("/large", post(|body: Bytes| async move { body }))
             .route("/api/hooks/{hook}/{token}", any(hook))
+            .route("/upload/{id}", post(upload))
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(state);
         let task = tokio::spawn(async move {
@@ -864,6 +934,27 @@ async fn hook(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     seen(request).await
+}
+
+/// Note when an upload arrives, and again when all of it has.
+async fn upload(
+    State(state): State<HostState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let note = |what: String| state.hooks.send_modify(|hooks| hooks.push(what));
+    note(format!("{id} began"));
+    match request.into_body().collect().await {
+        Ok(body) => {
+            let body = body.to_bytes();
+            note(format!("{id} whole {}", body.len()));
+            base64url(&sha256(&body)).into_response()
+        }
+        Err(_) => {
+            note(format!("{id} broke off"));
+            StatusCode::BAD_REQUEST.into_response()
+        }
+    }
 }
 
 /// Repeat what arrived.
