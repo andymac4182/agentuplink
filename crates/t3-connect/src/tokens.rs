@@ -11,7 +11,11 @@ use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 pub(crate) const CHALLENGE_MINUTES: i64 = 5;
-pub(crate) const ACCESS_TOKEN_SECONDS: i64 = 30 * 60;
+pub(crate) const ACCESS_TOKEN_SECONDS: i64 = if cfg!(feature = "short-limits") {
+    60
+} else {
+    30 * 60
+};
 
 pub(crate) fn issue_challenge(
     key: &SigningKey,
