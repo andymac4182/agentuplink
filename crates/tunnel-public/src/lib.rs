@@ -23,6 +23,7 @@ pub mod config;
 pub mod connect;
 pub mod digest;
 pub mod edge;
+mod exchange;
 pub mod grants;
 pub mod health;
 pub mod held;
@@ -32,7 +33,9 @@ mod join;
 pub mod jwks;
 pub mod jwt;
 pub mod keys;
+pub mod machines;
 pub mod managed;
+mod moving;
 mod operator;
 pub mod pages;
 mod passkeys;
@@ -57,8 +60,8 @@ pub use keys::{KeysError, State};
 pub use operator::Operator;
 pub use service::{RelayAccess, Service, StartError};
 pub use settings::{
-    AccessSettings, ClientAuth, HttpProxySettings, ManagedDeviceSettings, PasskeySettings,
-    ProviderSettings, TenantSettings,
+    AccessSettings, ClientAuth, HttpProxySettings, MachineSettings, ManagedDeviceSettings,
+    PasskeySettings, ProviderSettings, TenantSettings,
 };
 pub use store::{Store, StoreError, StoreTls};
 pub use tenant::Tenant;

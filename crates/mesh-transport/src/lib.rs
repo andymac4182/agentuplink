@@ -10,6 +10,7 @@ use thiserror::Error;
 
 mod diagnostics;
 pub mod flow;
+pub mod h3_body;
 pub mod pins;
 pub mod requests;
 pub use diagnostics::{AcceptedSocketDiagnostics, RecordSocketDiagnostics};

@@ -17,10 +17,11 @@ use tunnel_protocol::{ControlMessage, Hello};
 use uuid::Uuid;
 
 use super::{
-    gated_catalog::{DEVICES, GatedCatalog},
+    ControlSocket,
+    gated_catalog::{CLAIMS, DEVICES, GatedCatalog},
     handle_control, masque, wire,
 };
-use crate::{RelayHandle, config::RelayOptions};
+use crate::{RelayHandle, actor::Custody, config::RelayOptions};
 
 const BUDGET: Duration = Duration::from_secs(20);
 const TENANT: Uuid = Uuid::from_u128(0x8930_0000_0000_0000_0000_0000_0000_0001);
@@ -118,7 +119,14 @@ impl Stage {
             any(move |upgrade: WebSocketUpgrade| async move {
                 upgrade.on_upgrade(move |socket| async move {
                     let socket = masque::DeviceSocket::WebSocket(Box::new(socket));
-                    handle_control(socket, identity, relay, None, BUDGET).await;
+                    handle_control(Box::new(ControlSocket {
+                        socket,
+                        identity,
+                        handle: relay,
+                        control_attach_barrier: None,
+                        operation_timeout: BUDGET,
+                    }))
+                    .await;
                     ended_tx.send_modify(|ended| *ended += 1);
                 })
             }),
@@ -162,18 +170,55 @@ impl Stage {
 
 #[tokio::test]
 async fn a_device_that_leaves_while_it_waits_is_not_admitted() {
+    leaves_and_returns(0).await;
+}
+
+/// What it sent before it left does not hide that it did.
+#[tokio::test]
+async fn a_device_that_sends_early_and_leaves_is_not_admitted() {
+    leaves_and_returns(super::MOST_EARLY).await;
+}
+
+/// One message more than is kept ends the attempt, though the device stays.
+#[tokio::test]
+async fn a_device_that_sends_too_much_before_its_welcome_is_not_admitted() {
     let mut stage = Stage::start().await;
     stage.catalog.hold(DEVICES);
-    let socket = stage.hello("leaves").await;
+    let mut socket = stage.hello("talks").await;
     stage.catalog.until_held(1).await;
+    for _ in 0..=super::MOST_EARLY {
+        let text = Message::Text("early".into());
+        socket.send(text).await.expect("early text");
+    }
+    timeout(BUDGET, stage.ended.wait_for(|ended| *ended == 1))
+        .await
+        .expect("the relay ends the attempt, though Redis is silent")
+        .expect("stage");
+    stage.catalog.release(DEVICES);
+    returns(&stage).await;
+}
+
+async fn leaves_and_returns(early: usize) {
+    let mut stage = Stage::start().await;
+    stage.catalog.hold(DEVICES);
+    let mut socket = stage.hello("leaves").await;
+    stage.catalog.until_held(1).await;
+    for _ in 0..early {
+        let text = Message::Text("early".into());
+        socket.send(text).await.expect("early text");
+    }
+    socket.flush().await.expect("sent");
     drop(socket);
     timeout(BUDGET, stage.ended.wait_for(|ended| *ended == 1))
         .await
         .expect("the relay sees that the device left, though Redis is silent")
         .expect("stage");
     stage.catalog.release(DEVICES);
+    returns(&stage).await;
+}
 
-    // It comes back and finds nothing in its way.
+/// It comes back and finds nothing in its way.
+async fn returns(stage: &Stage) {
     let mut back = None;
     for _ in 0..100 {
         let mut socket = stage.hello("returns").await;
@@ -227,5 +272,37 @@ async fn what_a_device_sends_before_it_is_admitted_is_kept() {
         .await
         .expect("the early message is read after the WELCOME")
         .expect("stage");
+    let _ = stage.handle.shutdown().await;
+}
+
+/// M7-C238: other relays can read a claim before this one has the session.
+/// The device is not gone then, and nobody may wait for a later claim.
+#[tokio::test]
+async fn a_device_whose_claim_is_seen_first_is_on_its_way() {
+    let stage = Stage::start().await;
+    stage.catalog.hold(CLAIMS);
+    let mut socket = stage.hello("claimed").await;
+    stage.catalog.until_held(1).await;
+    let claim = stage.catalog.current_owner(TENANT, DEVICE, Utc::now());
+    let claim = claim.await.expect("read").expect("a claim").token;
+    let custody = stage.handle.holds_session(claim.clone()).await;
+    assert_eq!(custody, Custody::Coming);
+    let mut other = claim.clone();
+    other.device_id = USER;
+    assert_eq!(stage.handle.holds_session(other).await, Custody::Gone);
+
+    stage.catalog.release(CLAIMS);
+    let first = timeout(BUDGET, socket.next()).await.expect("an answer");
+    assert!(matches!(first, Some(Ok(Message::Text(_)))), "{first:?}");
+    let custody = stage.handle.holds_session(claim.clone()).await;
+    assert_eq!(custody, Custody::Held);
+    drop(socket);
+    timeout(BUDGET, async {
+        while stage.handle.holds_session(claim.clone()).await != Custody::Gone {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the session ends with its socket");
     let _ = stage.handle.shutdown().await;
 }

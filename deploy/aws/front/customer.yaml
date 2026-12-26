@@ -1,0 +1,88 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One customer behind front.yaml, or the name at which one shard's machines connect. In us-east-1.
+Metadata:
+  com.aws.cloudformation.Context:
+    ref:
+      - at: deploy/aws/front/README.md
+        has: The runbook, its limits and what is not proven.
+    must:
+      - Change Shard only as a step of docs/shards.md, "Move a customer". The records have to be there first.
+
+Parameters:
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+  DistributionId:
+    Type: String
+    AllowedPattern: '[A-Z0-9]+'
+    Description: DistributionId output of front.yaml.
+  ConnectionGroupId:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9_]+'
+    Description: ConnectionGroupId output of front.yaml.
+  RoutingEndpoint:
+    Type: String
+    AllowedPattern: '[a-z0-9.]+\.cloudfront\.net'
+    Description: RoutingEndpoint output of front.yaml.
+  Host:
+    Type: String
+    MinLength: 3
+    MaxLength: 220
+    AllowedPattern: '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+    Description: The customer's address, for example andy.t3.example.com. It and every name one level below it lead to the shard.
+  Shard:
+    Type: String
+    AllowedPattern: '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+    Description: The shard that has the customer.
+
+Resources:
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: No wildcard covers two levels, and CloudFront's own certificates cover no wildcard at all. ACM renews this one by itself for as long as the validation record is there.
+    Properties:
+      DomainName: !Ref Host
+      SubjectAlternativeNames: [!Sub '*.${Host}']
+      ValidationMethod: DNS
+      # The wildcard has the same proof record.  Named here too, the record would
+      # be made twice, and the stack fails.
+      DomainValidationOptions:
+        - { DomainName: !Ref Host, HostedZoneId: !Ref HostedZoneId }
+
+  Tenant:
+    Type: AWS::CloudFront::DistributionTenant
+    Properties:
+      Name: !Join ['-', !Split ['.', !Ref Host]]
+      DistributionId: !Ref DistributionId
+      ConnectionGroupId: !Ref ConnectionGroupId
+      Enabled: true
+      Domains: [!Ref Host, !Sub '*.${Host}']
+      Customizations:
+        Certificate:
+          Arn: !Ref Certificate
+      Parameters:
+        - Name: shard
+          Value: !Ref Shard
+
+  # Both are needed.  The validation record below Host makes Host a name of its
+  # own, and a wildcard above it then no longer answers for it.
+  HostRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref Host
+      Type: CNAME
+      TTL: '300'
+      ResourceRecords: [!Ref RoutingEndpoint]
+  MachinesRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub '*.${Host}'
+      Type: CNAME
+      TTL: '300'
+      ResourceRecords: [!Ref RoutingEndpoint]
+
+Outputs:
+  TenantId:
+    Value: !GetAtt Tenant.Id

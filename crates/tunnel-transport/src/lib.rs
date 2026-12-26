@@ -13,6 +13,7 @@ pub mod log_limit;
 mod peer;
 mod peer_identity;
 mod peer_probe;
+mod peer_silence;
 pub use tunnel_identity::pem;
 mod server;
 mod tls;
@@ -26,21 +27,23 @@ pub use mesh_http::Body as PeerSendBody;
 pub use peer::{
     DEFAULT_PEER_BODY_CHUNK_BYTES, DEFAULT_PEER_CONNECTION_BODY_BYTES, DEFAULT_PEER_CONNECTIONS,
     DEFAULT_PEER_DESTINATIONS, DEFAULT_PEER_HANDSHAKE_TIMEOUT, DEFAULT_PEER_HEADER_BYTES,
-    DEFAULT_PEER_STREAM_BODY_BYTES, DEFAULT_PEER_STREAM_TIMEOUT,
+    DEFAULT_PEER_STREAM_BODY_BYTES, DEFAULT_PEER_STREAM_TIMEOUT, DEFAULT_PEER_STREAM_WINDOW_BYTES,
     DEFAULT_PEER_STREAMS_PER_CONNECTION, LOCAL_IDENTITY_RETIRED_CODE,
     LOCAL_IDENTITY_RETIRED_REASON, MAX_DYNAMIC_PEER_PINS, MAX_ROTATION_DRAINING_CONNECTIONS,
-    PEER_KEEP_ALIVE_INTERVAL, PEER_LIVENESS_TIMEOUT, PeerBodyChunk, PeerClient, PeerClientRecv,
-    PeerClientSend, PeerClientStream, PeerConnectionHandle, PeerDestination, PeerHandlerFuture,
-    PeerOpenProgress, PeerPinSnapshot, PeerPolicyRejected, PeerPoolConnectionStats, PeerPoolStats,
-    PeerRequestHandler, PeerRequestPolicy, PeerServer, PeerServerConnectionStats,
-    PeerServerDiagnostics, PeerServerRecv, PeerServerSend, PeerServerStats, PeerServerStream,
-    PeerTransportError, PeerTransportLimits, PeerTransportOpenStage, SharedPeerPins, serve_peer,
+    PEER_KEEP_ALIVE_INTERVAL, PEER_LIVENESS_TIMEOUT, PeerBodyChunk, PeerCarrier, PeerClient,
+    PeerClientRecv, PeerClientSend, PeerClientStream, PeerCongestion, PeerConnectionHandle,
+    PeerDestination, PeerHandlerFuture, PeerOpenProgress, PeerPinSnapshot, PeerPolicyRejected,
+    PeerPoolConnectionStats, PeerPoolStats, PeerRequestHandler, PeerRequestPolicy, PeerServer,
+    PeerServerConnectionStats, PeerServerDiagnostics, PeerServerRecv, PeerServerSend,
+    PeerServerStats, PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
+    PeerTransportOpenStage, SharedPeerPins, UnknownPeerCarrier, serve_peer,
 };
 pub use peer_identity::{PeerIdentityError, RotatingPeerIdentity, StagedPeerIdentity};
 pub use peer_probe::{
     ApprovedPeerPins, PeerProbeError, PeerProbeLimits, PeerProbeResponse, peer_probe,
     serve_peer_probe,
 };
+pub use peer_silence::PeerSilence;
 pub use server::{
     ACCEPT_ERROR_BACKOFF, AcceptedSocketDiagnostics, AcceptedSocketOptions, AuthenticatedH2,
     CONNECTION_LIMIT_BODY, CONNECTION_LIMIT_RETRY_AFTER_MS, DEFAULT_HANDSHAKE_TIMEOUT,

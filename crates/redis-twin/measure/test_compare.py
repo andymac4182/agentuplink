@@ -82,6 +82,41 @@ class ComparatorTests(unittest.TestCase):
             with self.assertRaises(KeyError):
                 compare.duplex(args, self.writer)
 
+    def test_admission_is_separate_and_requires_both_reply_modes(self):
+        args = argparse.Namespace(paths=["fixture"])
+        data = {(driver, "alloc", case, 512): ("request", 8192, {"alloc_op": 1})
+                for driver in ("twin", "uplink", "transport")
+                for case in compare.ADMISSION}
+        with patch.object(compare, "samples", return_value=data):
+            self.assertTrue(compare.duplex(args, self.writer))
+            rows = list(csv.reader(io.StringIO(self.output.getvalue())))
+            self.assertEqual(len(rows), 5)
+            self.assertEqual({(r[0], r[1], r[4]) for r in rows[1:]},
+                             {(case, "512", driver) for case in compare.ADMISSION
+                              for driver in ("uplink", "transport")})
+            del data["transport", "alloc", "admission_projected", 512]
+            with self.assertRaises(KeyError):
+                compare.duplex(args, self.writer)
+
+    def test_workloads_compare_only_equivalent_commands(self):
+        args = argparse.Namespace(paths=["fixture"])
+        data = {(driver, "cpu", case, width): ("request", 256, {"instructions_op": 9000})
+                for driver in ("twin", "uplink", "transport")
+                for case, widths in {**compare.ARRAYS, **compare.VIEWS}.items()
+                for width in widths}
+        for case in compare.LEASES:
+            data["twin", "cpu", case, 1] = ("sequence", 128, {"instructions_op": 15000})
+        with patch.object(compare, "samples", return_value=data):
+            self.assertTrue(compare.duplex(args, self.writer))
+            self.assertNotIn("lease_set_get_wait", self.output.getvalue())
+            for case in compare.LEASES:
+                data["transport", "cpu", case, 1] = ("sequence", 128, {"instructions_op": 16000})
+            self.assertTrue(compare.duplex(args, self.writer))
+            self.assertIn("lease_set_get_wait_projected,1,sequence,instructions_op,transport", self.output.getvalue())
+            del data["transport", "cpu", compare.LEASES[0], 1]
+            with self.assertRaises(KeyError):
+                compare.duplex(args, self.writer)
+
 
 if __name__ == "__main__":
     unittest.main()

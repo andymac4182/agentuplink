@@ -28,6 +28,9 @@ pub struct Environment {
     /// The name of its address, when this server carries the traffic.  The
     /// address itself is the relay's record.
     pub endpoint_key: Option<String>,
+    /// The cloud machine that it runs on, by the machine manager's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 impl Environment {}
@@ -78,6 +81,7 @@ pub struct LinkChange<'a> {
     /// The name of the environment's address, when this server carries the
     /// traffic.
     pub endpoint_key: Option<&'a str>,
+    pub machine: Option<String>,
     pub credential: Credential,
     pub now: DateTime<Utc>,
 }
@@ -165,11 +169,13 @@ impl Records {
         let owner_key = self.owner_key(&identity_digest);
         let account_key = self.account_key(change.user_id);
         for _ in 0..ATTEMPTS {
-            let owner = self
-                .load::<EnvironmentOwner>(&owner_key, "environment")
+            let (owner, loaded) = self
+                .load_pair::<EnvironmentOwner, Account>(
+                    (&owner_key, "environment"),
+                    (&account_key, "account"),
+                )
                 .await?;
-            let mut loaded = self.load_account(change.user_id).await?;
-            let mut account = loaded.value.take().unwrap_or_default();
+            let mut account = loaded.value.unwrap_or_default();
             let existing = account.environments.remove(change.identity.environment_id);
             if existing
                 .as_ref()
@@ -178,8 +184,8 @@ impl Records {
                 return Ok(LinkOutcome::OtherKey);
             }
             let mut batch = Batch::default();
-            batch.unchanged(&owner_key, &owner);
-            batch.unchanged(&account_key, &loaded);
+            batch.unchanged_raw(&owner_key, owner.raw);
+            batch.unchanged_raw(&account_key, loaded.raw);
             let mut hold_webhooks = existing.as_ref().is_some_and(|link| link.hold_webhooks);
 
             // The key proves it is the same machine, so an account switch
@@ -191,7 +197,7 @@ impl Records {
             if let Some(user_id) = &taken_from {
                 let other_key = self.account_key(user_id);
                 let other = self.load_account(user_id).await?;
-                batch.unchanged(&other_key, &other);
+                batch.unchanged_raw(&other_key, other.raw);
                 let mut other = other.value.unwrap_or_default();
                 if other
                     .environments
@@ -201,7 +207,7 @@ impl Records {
                 {
                     hold_webhooks |= lost.hold_webhooks;
                     self.forget_endpoint(&mut batch, lost.endpoint_key.as_deref());
-                    batch.set(&other_key, &encode(&other)?);
+                    batch.set_owned(&other_key, encode(&other)?);
                 }
             }
 
@@ -216,7 +222,7 @@ impl Records {
                     user_id: change.user_id.to_owned(),
                     environment_id: change.identity.environment_id.to_owned(),
                 })?;
-                batch.set(&self.endpoint_key(endpoint_key), &owner);
+                batch.set_owned(&self.endpoint_key(endpoint_key), owner);
             }
             let environment = Environment {
                 public_key: change.identity.public_key.to_owned(),
@@ -228,15 +234,16 @@ impl Records {
                 linked_at: existing.map_or(change.now, |existing| existing.linked_at),
                 updated_at: change.now,
                 endpoint_key: change.endpoint_key.map(str::to_owned),
+                machine: change.machine.clone(),
             };
             account.environments.insert(
                 change.identity.environment_id.to_owned(),
                 environment.clone(),
             );
-            batch.set(&account_key, &encode(&account)?);
-            batch.set(
+            batch.set_owned(&account_key, encode(&account)?);
+            batch.set_owned(
                 &owner_key,
-                &encode(&EnvironmentOwner {
+                encode(&EnvironmentOwner {
                     user_id: change.user_id.to_owned(),
                     environment_id: change.identity.environment_id.to_owned(),
                     public_key: change.identity.public_key.to_owned(),
@@ -270,8 +277,8 @@ impl Records {
     ) -> Result<Option<Environment>, StoreError> {
         let account_key = self.account_key(user_id);
         for _ in 0..ATTEMPTS {
-            let mut loaded = self.load_account(user_id).await?;
-            let mut account = loaded.value.take().unwrap_or_default();
+            let loaded = self.load_account(user_id).await?;
+            let mut account = loaded.value.unwrap_or_default();
             let Some(link) = account.environments.remove(environment_id) else {
                 return Ok(None);
             };
@@ -284,9 +291,9 @@ impl Records {
                 .load::<EnvironmentOwner>(&owner_key, "environment")
                 .await?;
             let mut batch = Batch::default();
-            batch.unchanged(&account_key, &loaded);
-            batch.unchanged(&owner_key, &owner);
-            batch.set(&account_key, &encode(&account)?);
+            batch.unchanged_raw(&account_key, loaded.raw);
+            batch.unchanged_raw(&owner_key, owner.raw);
+            batch.set_owned(&account_key, encode(&account)?);
             if owner.value.is_some_and(|owner| owner.user_id == user_id) {
                 batch.delete(&owner_key);
                 batch.delete(&self.activity_key(&identity.digest()));
@@ -320,8 +327,8 @@ impl Records {
     ) -> Result<Option<Environment>, StoreError> {
         let key = self.account_key(user_id);
         for _ in 0..ATTEMPTS {
-            let mut loaded = self.load_account(user_id).await?;
-            let mut account = loaded.value.take().unwrap_or_default();
+            let loaded = self.load_account(user_id).await?;
+            let mut account = loaded.value.unwrap_or_default();
             let Some(environment) = account.environments.get_mut(environment_id) else {
                 return Ok(None);
             };
@@ -330,8 +337,8 @@ impl Records {
             }
             let changed = environment.clone();
             let mut batch = Batch::default();
-            batch.unchanged(&key, &loaded);
-            batch.set(&key, &encode(&account)?);
+            batch.unchanged_raw(&key, loaded.raw);
+            batch.set_owned(&key, encode(&account)?);
             if self.commit(batch).await? {
                 return Ok(Some(changed));
             }

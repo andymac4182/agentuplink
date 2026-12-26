@@ -792,3 +792,70 @@ async fn a_distant_redis_gets_more_batches_and_a_busy_one_does_not() {
         assert!((0.9..1.05).contains(&busy), "{travel} {turn}: {busy}");
     }
 }
+
+/// The runtime with the connection's task stops while callers of another one
+/// are sending.  Each of them hears of it, and none waits for an answer that
+/// nobody can give.  In a longer run without the wait in `inbox.rs`, one did after
+/// some hundred to some thousand rounds.
+#[test]
+fn a_runtime_that_stops_leaves_nobody_waiting() {
+    let callers = runtime(3);
+    for round in 0..60 {
+        let own = runtime(1);
+        let (ours, theirs) = duplex(1 << 16);
+        let shared = {
+            let _inside = own.enter();
+            share_verified(ours, SharedConfig::default())
+        };
+        own.spawn(answer_all(theirs));
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let shared = shared.clone();
+                callers.spawn(async move {
+                    let mut answered = 0;
+                    loop {
+                        let far = Instant::now() + Duration::from_secs(3600);
+                        match shared.run(Request::new("PING"), far).await {
+                            Ok(_) => answered += 1,
+                            Err(error) => {
+                                assert_eq!(error.kind(), &Kind::Closed);
+                                return answered;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_micros(500 + round * 40));
+        own.shutdown_background();
+        callers.block_on(async {
+            for task in tasks {
+                let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+                ended.expect("a caller still waits").unwrap();
+            }
+        });
+    }
+}
+
+fn runtime(threads: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+async fn answer_all(mut stream: DuplexStream) {
+    let mut input = [0; 4096];
+    while let Ok(count @ 1..) = stream.read(&mut input).await {
+        // One star for each command.
+        let commands = input[..count].iter().filter(|byte| **byte == b'*').count();
+        if stream
+            .write_all(&b"+PONG\r\n".repeat(commands))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}

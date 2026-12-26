@@ -1,6 +1,7 @@
 //! Bounded TLS acceptor and Axum connection supervisor.
 
 use std::{sync::Arc, time::Duration};
+use tunnel_rush::{Expected, HANDSHAKES};
 
 use axum::{Extension, Router};
 use hyper_util::{
@@ -26,6 +27,7 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
+use tunnel_tcp_start::{StartStream, TcpStart};
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
 mod loopback;
@@ -176,6 +178,10 @@ pub struct AcceptedSocketOptions {
     /// accepted is served until the listener's own cancellation.  `None`,
     /// the default, accepts until that cancellation.
     pub stop_accepting: Option<CancellationToken>,
+    /// How each served socket starts, for the listener of long device links.
+    /// The default leaves every socket alone. Connections over the limit are
+    /// never touched.
+    pub tcp_start: TcpStart,
 }
 
 /// An opt-in callback for an authenticated device connection that negotiated
@@ -192,7 +198,7 @@ pub struct AcceptedSocketOptions {
 /// listener free for handshakes.  Until then the place bounds the connection.
 pub type AuthenticatedH2 = std::sync::Arc<
     dyn Fn(
-            tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+            tokio_rustls::server::TlsStream<StartStream>,
             crate::TlsIdentity,
             tokio::sync::OwnedSemaphorePermit,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
@@ -425,6 +431,7 @@ async fn serve_with_listener_options_and_mode(
     let acceptor = TlsAcceptor::from(config);
     let permits = Arc::new(tokio::sync::Semaphore::new(capacity.max_connections));
     let refusals = Arc::new(tokio::sync::Semaphore::new(capacity.refusal_margin));
+    let second = Expected::default();
     let mut tasks = JoinSet::new();
     let child_cancel = cancel.child_token();
     let mut first_error = None;
@@ -435,6 +442,7 @@ async fn serve_with_listener_options_and_mode(
         crate::fairness::ListenerPressure::new(listener_name, socket_options.diagnostics.clone());
 
     let stop_accepting = socket_options.stop_accepting.clone();
+    let tcp_start = &socket_options.tcp_start;
     let mut accepting_stopped = false;
     loop {
         // M6-C153: take a slot before accepting.  While neither a connection
@@ -524,21 +532,34 @@ async fn serve_with_listener_options_and_mode(
         let connection_cancel = child_cancel.child_token();
         match slot {
             Slot::Serve(permit) => {
-                let router = router.clone();
-                let route_mode = route_mode.clone();
+                let routes = AuthenticatedRoutes {
+                    router: router.clone(),
+                    route_mode: route_mode.clone(),
+                    tcp_start: tcp_start.clone(),
+                };
                 let turnover = turnover.map(|policy| {
                     crate::fairness::ConnectionTurnover::new(policy, pressure.clone())
                 });
+                let came = tokio::time::Instant::now();
+                let second = second.clone();
                 tasks.spawn(async move {
+                    let expected = second.is_expected(remote_addr.ip());
+                    if expected {
+                        HANDSHAKES.started();
+                    } else if !HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await {
+                        tracing::debug!(%remote_addr, "too busy for one more handshake");
+                        return Ok(());
+                    }
                     if let Err(error) = serve_connection(
                         (stream, remote_addr),
                         permit,
                         acceptor,
-                        AuthenticatedRoutes { router, route_mode },
+                        routes,
                         connection_cancel,
                         timeouts,
                         listener_name,
                         turnover,
+                        (!expected).then_some(second),
                     )
                     .await
                     {
@@ -553,10 +574,13 @@ async fn serve_with_listener_options_and_mode(
                 // (before any TLS work) in the permit queue, so a permit freed
                 // by turnover reaches a connection that was already waiting.
                 let handoff = turnover.map(|policy| (policy, permits.clone()));
-                let router = router.clone();
+                let routes = AuthenticatedRoutes {
+                    router: router.clone(),
+                    route_mode: route_mode.clone(),
+                    tcp_start: tcp_start.clone(),
+                };
                 let pressure = pressure.clone();
                 let diagnostics = socket_options.diagnostics.clone();
-                let route_mode = route_mode.clone();
                 tasks.spawn(async move {
                     if let Some((policy, permits)) = handoff {
                         let permit = tokio::select! {
@@ -574,11 +598,12 @@ async fn serve_with_listener_options_and_mode(
                                 (stream, remote_addr),
                                 permit,
                                 acceptor,
-                                AuthenticatedRoutes { router, route_mode },
+                                routes,
                                 connection_cancel,
                                 timeouts,
                                 listener_name,
                                 Some(turnover),
+                                None,
                             )
                             .await
                             {
@@ -983,6 +1008,7 @@ where
 struct AuthenticatedRoutes {
     router: Router,
     route_mode: ListenerRouteMode,
+    tcp_start: TcpStart,
 }
 
 async fn accept_tls<IO>(
@@ -995,7 +1021,10 @@ async fn accept_tls<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let handshake = timeout(timeouts.handshake_timeout, acceptor.accept(stream));
+    let handshake = timeout(
+        timeouts.handshake_timeout,
+        HANDSHAKES.run(acceptor.accept(stream)),
+    );
     match tokio::select! {
         _ = cancel.cancelled() => return None,
         result = handshake => result,
@@ -1025,6 +1054,10 @@ where
 /// `net.core.somaxconn`.
 const LISTEN_BACKLOG: u32 = 4_096;
 
+/// How long a connection may wait for its handshake to start. A device gives
+/// up after ten seconds, and the handshake has to fit in too.
+const HANDSHAKE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Open a public listener.
 ///
 /// # Errors
@@ -1052,9 +1085,15 @@ async fn serve_connection(
     timeouts: ListenerTimeouts,
     listener: &'static str,
     turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
+    // Where to say that a device's second connection is due.
+    second: Option<Expected>,
 ) -> Result<(), TransportError> {
-    let AuthenticatedRoutes { router, route_mode } = routes;
-    // Keep the authenticated H2 callback's concrete TcpStream and the
+    let AuthenticatedRoutes {
+        router,
+        route_mode,
+        tcp_start,
+    } = routes;
+    // Keep the authenticated H2 callback's concrete StartStream and the
     // pinned origin path intact. Use the peer from accept, never a header.
     #[cfg(target_os = "macos")]
     if let ListenerRouteMode::Direct(None, credit) = &route_mode
@@ -1077,7 +1116,8 @@ async fn serve_connection(
         )
         .await;
     }
-    let accepted = Box::pin(accept_tls(socket.0, acceptor, &cancel, timeouts, listener));
+    let stream = tcp_start.wrap(socket.0);
+    let accepted = Box::pin(accept_tls(stream, acceptor, &cancel, timeouts, listener));
     let Some(tls_stream) = accepted.await else {
         return Ok(());
     };
@@ -1112,6 +1152,13 @@ async fn serve_connection(
         }
         ListenerRouteMode::Direct(h2, credit) => {
             let identity = verified_identity(&tls_stream)?;
+            if let Some(second) = second
+                && identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.role().is_device())
+            {
+                second.expect(socket.1.ip());
+            }
             if tls_stream
                 .get_ref()
                 .1
@@ -2071,6 +2118,7 @@ mod tests {
                 capacity: ListenerCapacity::default(),
                 turnover: None,
                 stop_accepting: None,
+                tcp_start: TcpStart::default(),
             },
         ));
 
@@ -2124,6 +2172,7 @@ mod tests {
                 capacity: ListenerCapacity::default(),
                 turnover: None,
                 stop_accepting: None,
+                tcp_start: TcpStart::default(),
             },
         ));
 
@@ -2189,6 +2238,7 @@ mod tests {
                 },
                 turnover: None,
                 stop_accepting: None,
+                tcp_start: TcpStart::default(),
             },
         ));
 
@@ -2255,6 +2305,7 @@ mod tests {
                 capacity: ListenerCapacity::default(),
                 turnover: None,
                 stop_accepting: None,
+                tcp_start: TcpStart::default(),
             },
         ));
 

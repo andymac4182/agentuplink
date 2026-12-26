@@ -15,9 +15,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_cluster::membership::TrustedPublisherKey;
+use tunnel_protocol::congestion::MasqueCongestion;
 use tunnel_transport::{
-    PeerClient, PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, SpkiSha256,
-    spki_sha256_from_der,
+    PeerCarrier, PeerClient, PeerCongestion, PeerSilence, PeerTcpListener, PeerTransportLimits,
+    RotatingPeerIdentity, SharedPeerPins, SpkiSha256, spki_sha256_from_der,
 };
 
 use crate::{
@@ -147,8 +148,14 @@ impl ClusterRelay {
         // of the explicit shutdown request.  `RunningRelay::shutdown`
         // requests the actor's shutdown and then cancels the same token on
         // every path; the cancel below only covers the tasks that share it.
-        membership_handle.cancel();
         let running_result = running.shutdown().await;
+        // The membership runtime ends after the relay, not before it
+        // (MPATH-07).  Its end withdraws every peer pin, which closes the
+        // peer connections: a request forwarded here while the owners were
+        // being released then found a closed connection and no departure
+        // marker, and made the relay that sent it refuse all its callers.
+        // Until here a revoked peer is cut off as at any other time.
+        membership_handle.cancel();
         shutdown.cancel();
         let peer_result = peer_task
             .await
@@ -194,18 +201,52 @@ fn bind_peer_socket(address: std::net::SocketAddr) -> Result<std::net::UdpSocket
     })
 }
 
-/// Start the private peer listener's QUIC endpoint on [`bind_peer_socket`]'s
-/// socket; otherwise as `quinn::Endpoint::server`.
-fn bind_peer_endpoint(
-    config: quinn::ServerConfig,
+/// Bind the private peer listener's TCP socket, for the carriers that use one.
+async fn bind_peer_tcp(address: std::net::SocketAddr) -> Result<TcpListener, StartupError> {
+    TcpListener::bind(address).await.map_err(|error| {
+        format!(
+            "the cluster peer listener could not bind its TCP socket ([cluster].peer_bind): {error}"
+        )
+        .into()
+    })
+}
+
+/// Say what the relays use between them, and what a network in the middle
+/// can see when the HTTP outside is not encrypted.
+fn report_peer_transports(dials: &[PeerCarrier], accepts: &[PeerCarrier]) {
+    tracing::info!(
+        peer_transport = %crate::peer_runtime::names(dials),
+        peer_accept = %crate::peer_runtime::names(accepts),
+        "relay peer transports"
+    );
+    if dials
+        .iter()
+        .chain(accepts)
+        .any(|carrier| carrier.is_plain())
+    {
+        tracing::warn!(
+            "relay peer traffic may use unencrypted HTTP: its contents stay encrypted between the relays, and the network can see that they are relays, when they talk and how much"
+        );
+    }
+}
+
+/// Start a QUIC endpoint for relay peers on [`bind_peer_socket`]'s socket: the
+/// listener with a server configuration, or the one that only dials.
+///
+/// The socket holds what arrives while the relay is busy, and the system
+/// drops the rest. Its usual 200 KiB is less than one burst of a fast link,
+/// and QUIC slows down for every loss.
+fn peer_endpoint(
+    config: Option<quinn::ServerConfig>,
     address: std::net::SocketAddr,
 ) -> Result<quinn::Endpoint, StartupError> {
     let socket = bind_peer_socket(address)?;
+    tunnel_masque::grow_udp_buffers(&socket);
     let runtime = quinn::default_runtime()
         .ok_or("no async runtime is available for the cluster peer listener")?;
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
-        Some(config),
+        config,
         socket,
         runtime,
     )?)
@@ -221,13 +262,18 @@ pub use jwks::{oidc_verifier, parse_jwks};
 /// # Errors
 /// [`RedisConnectionError`] for every connection and provisioning refusal.
 pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupError> {
-    let catalog = redis_connection::connect(
-        &config.redis_endpoint()?,
-        &config.redis_namespace,
-        &config.deployment_incarnation,
-        &tls_material(config),
-    )
-    .await?;
+    let (endpoint, namespace, incarnation, material) = (
+        config.redis_endpoint()?,
+        config.redis_namespace.clone(),
+        config.deployment_incarnation.clone(),
+        tls_material(config),
+    );
+    // Its connections live where they are opened.
+    let catalog = crate::session_threads::handle()?
+        .spawn(async move {
+            redis_connection::connect(&endpoint, &namespace, &incarnation, &material).await
+        })
+        .await??;
     if let Err(error) = catalog.ensure_provisioned().await {
         let failure = CatalogConnectionFailure::classify(&error);
         let stage = match failure {
@@ -488,10 +534,22 @@ pub async fn start_cluster(
 
     let pins = SharedPeerPins::empty();
 
-    let peer_limits = PeerTransportLimits::default().with_timeouts(
+    let mut peer_limits = PeerTransportLimits::default().with_timeouts(
         Duration::from_secs(cluster.peer_idle_timeout_seconds),
         Duration::from_secs(cluster.peer_drain_timeout_seconds),
     )?;
+    if let Some(links) = cluster.peer_links {
+        peer_limits = peer_limits.spreading_over(links);
+    }
+    if cluster.tolerated_unreachable_peers > 0 {
+        // One lost relay costs its own devices alone, so it may be given up
+        // before the liveness timeout.
+        peer_limits = peer_limits.noticing_silence(PeerSilence::default());
+    }
+    peer_limits.congestion = match cluster.peer_congestion {
+        MasqueCongestion::Cubic => PeerCongestion::Cubic,
+        MasqueCongestion::Bbr => PeerCongestion::Bbr,
+    };
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.
@@ -511,13 +569,35 @@ pub async fn start_cluster(
         &options.node_id,
     )
     .await?;
-    let peer_server_endpoint = bind_peer_endpoint(peer_server_config, cluster.peer_bind)?;
+    let accepted = cluster.accepted_peer_transports();
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
-    let mut peer_client_endpoint = quinn::Endpoint::client(client_bind)?;
+    let peer_server_endpoint = if accepted.contains(&PeerCarrier::Http3) {
+        peer_endpoint(Some(peer_server_config), cluster.peer_bind)?
+    } else {
+        peer_endpoint(None, client_bind)?
+    };
+    let peer_tcp_listener = if accepted
+        .iter()
+        .any(|carrier| *carrier != PeerCarrier::Http3)
+    {
+        Some(PeerTcpListener::new(
+            bind_peer_tcp(cluster.peer_bind).await?,
+            peer_identity.tcp_server_config(&peer_ca)?,
+            accepted,
+        ))
+    } else {
+        None
+    };
+    report_peer_transports(&cluster.peer_transport, accepted);
+    let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
     peer_client_endpoint.set_default_client_config(peer_client_config);
     let peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
-            .with_local_identity(Arc::clone(&peer_identity));
+            .with_local_identity(Arc::clone(&peer_identity))
+            .with_carriers(
+                &cluster.peer_transport,
+                peer_identity.tcp_client_config(&peer_ca)?,
+            )?;
     let rekey = PeerRekey::new(
         Arc::clone(&peer_identity),
         Arc::clone(&membership),
@@ -536,7 +616,8 @@ pub async fn start_cluster(
     let peer_capacity = peer_limits
         .max_connections
         .min(peer_limits.max_streams_per_connection);
-    let peer_readiness = Arc::new(PeerReadiness::new(1)?);
+    let peer_readiness =
+        Arc::new(PeerReadiness::new(1)?.tolerating(cluster.tolerated_unreachable_peers));
     // Relay liveness (E1-14): this process's own beacon, and the bounded
     // reads of its peers' beacons that let the route refresh excuse a peer
     // shared evidence says is gone.  Availability only: it is never an input
@@ -599,6 +680,7 @@ pub async fn start_cluster(
         .await;
     let peer_listener = PeerListenerConfig {
         endpoint: peer_server_endpoint,
+        tcp: peer_tcp_listener,
         pins: pins.clone(),
         limits: peer_limits,
     };
@@ -856,6 +938,10 @@ fn required_peer_routes(
         .collect()
 }
 
+/// How often relays that do not answer are asked again between two passes,
+/// where the cluster goes on without them.
+const PEER_ANSWERS_AGAIN: Duration = Duration::from_secs(1);
+
 async fn peer_refresh_loop(
     membership: Arc<MembershipRuntime>,
     pins: SharedPeerPins,
@@ -867,6 +953,8 @@ async fn peer_refresh_loop(
 ) {
     let mut ticker = tokio::time::interval(interval.min(Duration::from_secs(5)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut again = tokio::time::interval(PEER_ANSWERS_AGAIN);
+    again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // E1-43: readiness is held false from the moment signed membership stops
     // matching the installed route evidence, so the pass that installs and
     // probes the new set runs on that publication and not up to a tick later.
@@ -888,6 +976,20 @@ async fn peer_refresh_loop(
                 }
             }
             _ = ticker.tick() => {}
+            // A relay that was cut off for a moment is not kept out until the
+            // next pass.  This records nothing: only a pass does, so a lost
+            // relay is found to be gone as slowly as before.
+            _ = again.tick(), if peer.misses_a_route() => {
+                let targets = required_peer_routes(&membership, &local_node_id);
+                let answers = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    answers = peer.unreachable_route_answers(targets) => answers,
+                };
+                if !answers {
+                    continue;
+                }
+                ticker.reset();
+            }
         }
         // One refresh pass.
         {
@@ -921,8 +1023,8 @@ async fn peer_refresh_loop(
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 result = peer.refresh_required_routes(targets) => {
-                    if result.is_err() {
-                        tracing::warn!("authenticated peer readiness probe failed");
+                    if let Err(error) = result {
+                        tracing::warn!(%error, peer_transport = %peer.peer_transports(), "authenticated peer readiness probe failed");
                     }
                 }
             }

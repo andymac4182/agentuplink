@@ -129,7 +129,14 @@ so 4,096 slots held at most 2,048 exits. [Relay capacity](relay-capacity.md)
 has measurements with 20,000 exits over all transports.
 
 An association uses no UDP port of its own. HTTP/3 connections share
-the listener's one UDP socket. The [open-file warning](operator.md)
+the listener's one UDP socket. A thread of its own reads that socket,
+so that a busy relay does not leave packets in it until the kernel drops
+them. When 10,200 HTTP/3 exits moved to another address in the same second,
+two thirds lost their session before this, and none after it (one run each
+on one Linux machine, with changes that are not on main yet). The thread
+reads at most 32 MiB before the relay's other tasks have had a turn, then it
+waits, and the kernel drops what does not fit. That does not limit the queue
+of one slow connection. The [open-file warning](operator.md)
 includes room for upgraded WebSockets as well. With the defaults the
 warning threshold is 2,216 descriptors, or 2,217 with MASQUE enabled.
 
@@ -217,6 +224,15 @@ it takes effect if HTTP/3 is selected.
 In [paired tests at 200 ms](http-distance.md#http3-with-bbr), BBR carried three
 times the 64 KiB calls of CUBIC on a clean link. We have not tested how it
 shares a link with other traffic.
+
+### Change how TCP connections start
+
+WebSocket and HTTP/2 MASQUE run on TCP. Their opt-in for long links is
+`tcp_slow_start` on the exit and `device_tcp_slow_start` on the relay
+([how to use it](long-distance-links.md#keep-a-cold-connection-ramping-up)).
+It is separate from the HTTP/3 setting above, and neither changes the other's
+transport. With `auto` you can set both, and the one for the selected transport
+takes effect.
 
 ### When auto can switch
 

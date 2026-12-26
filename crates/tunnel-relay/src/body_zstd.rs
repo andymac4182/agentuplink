@@ -122,6 +122,31 @@ impl StreamOutcome {
     }
 }
 
+/// Whether this relay asks the owner of a forwarded call for BODY_ZSTD
+/// records. Decided when the call opens, and counted once the owner answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AskBodyZstd {
+    /// The service did not opt in here, or this relay's switch is off.
+    NotAllowed,
+    /// This relay would ask, but has no processor time to spare.
+    Busy,
+    Ask,
+}
+
+impl AskBodyZstd {
+    pub(crate) const fn new(allowed: bool, busy: bool) -> Self {
+        match (allowed, busy) {
+            (false, _) => Self::NotAllowed,
+            (true, true) => Self::Busy,
+            (true, false) => Self::Ask,
+        }
+    }
+
+    pub(crate) const fn asks(self) -> bool {
+        matches!(self, Self::Ask)
+    }
+}
+
 /// Decided once at each end of a stream forwarded between relays.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HopOutcome {
@@ -157,14 +182,13 @@ impl HopOutcome {
         Self::OwnerBadHeader,
     ];
 
-    /// `busy` only counts for a call that would have asked.
-    pub(crate) const fn at_ingress(allowed: bool, busy: bool, answer: PeerBodyZstd) -> Self {
-        match (allowed, busy, answer) {
-            (false, _, _) => Self::IngressNotAsked,
-            (true, true, _) => Self::IngressBusy,
-            (true, false, PeerBodyZstd::V1) => Self::IngressSelected,
-            (true, false, PeerBodyZstd::Absent) => Self::IngressDeclined,
-            (true, false, PeerBodyZstd::Unexpected) => Self::IngressBadHeader,
+    pub(crate) const fn at_ingress(asked: AskBodyZstd, answer: PeerBodyZstd) -> Self {
+        match (asked, answer) {
+            (AskBodyZstd::NotAllowed, _) => Self::IngressNotAsked,
+            (AskBodyZstd::Busy, _) => Self::IngressBusy,
+            (AskBodyZstd::Ask, PeerBodyZstd::V1) => Self::IngressSelected,
+            (AskBodyZstd::Ask, PeerBodyZstd::Absent) => Self::IngressDeclined,
+            (AskBodyZstd::Ask, PeerBodyZstd::Unexpected) => Self::IngressBadHeader,
         }
     }
 
@@ -422,13 +446,17 @@ mod tests {
             (false, Absent, HopOutcome::IngressNotAsked),
             (false, Unexpected, HopOutcome::IngressNotAsked),
         ] {
-            assert_eq!(HopOutcome::at_ingress(asked, false, answer), expected);
+            let ask = AskBodyZstd::new(asked, false);
+            assert_eq!(ask.asks(), asked);
+            assert_eq!(HopOutcome::at_ingress(ask, answer), expected);
             let busy = if asked {
                 HopOutcome::IngressBusy
             } else {
                 HopOutcome::IngressNotAsked
             };
-            assert_eq!(HopOutcome::at_ingress(asked, true, answer), busy);
+            let ask = AskBodyZstd::new(asked, true);
+            assert!(!ask.asks());
+            assert_eq!(HopOutcome::at_ingress(ask, answer), busy);
         }
         for (asked, service, stream, expected) in [
             (V1, true, true, HopOutcome::OwnerSelected),

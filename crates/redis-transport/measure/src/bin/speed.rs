@@ -12,7 +12,7 @@ use std::{
 };
 
 use redis_transport::{Dial, Error};
-use redis_transport_measure::{Alone, Case, Client, Ours, Plain, Today, multiplexed};
+use redis_transport_measure::{Alone, Case, Client, Ours, Plain, Today, Twin, multiplexed};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -160,31 +160,36 @@ async fn leased(server: &Server, case: &Arc<Case>) {
 }
 
 async fn compare(server: &Server, case: &Arc<Case>, callers: &[usize]) {
-    let (mut ours, mut today, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut ours, mut twin) = (Vec::new(), Vec::new());
+    let (mut today, mut plain) = (Vec::new(), Vec::new());
     for _ in 0..CONNECTIONS {
         ours.push(Ours::new(server.connect().await));
+        twin.push(Twin::new(server.connect().await));
         today.push(Today::over(multiplexed(server.connect().await).await));
         plain.push(Plain(multiplexed(server.connect().await).await));
     }
     for &callers in callers {
-        let mut found: [(Vec<Vec<u64>>, f64); 3] = Default::default();
+        let mut found: [(Vec<Vec<u64>>, f64); 4] = Default::default();
         window(&ours, case, callers).await;
+        window(&twin, case, callers).await;
         window(&today, case, callers).await;
         window(&plain, case, callers).await;
         for round in 0..ROUNDS {
             // Each goes first in turn.
-            for turn in 0..3 {
-                let which = (round + turn) % 3;
+            for turn in 0..4 {
+                let which = (round + turn) % 4;
                 let (took, processor) = match which {
                     0 => window(&ours, case, callers).await,
-                    1 => window(&today, case, callers).await,
+                    1 => window(&twin, case, callers).await,
+                    2 => window(&today, case, callers).await,
                     _ => window(&plain, case, callers).await,
                 };
                 found[which].0.push(took);
                 found[which].1 += processor;
             }
         }
-        for (name, (took, processor)) in [Ours::NAME, Today::NAME, Plain::NAME].iter().zip(found) {
+        let names = [Ours::NAME, Twin::NAME, Today::NAME, Plain::NAME];
+        for (name, (took, processor)) in names.iter().zip(found) {
             println!(
                 "| {} | {callers} | {}",
                 case.name,

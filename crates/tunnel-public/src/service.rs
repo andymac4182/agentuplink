@@ -32,17 +32,20 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
+use tunnel_connector::{TICKET_HEADER, Ticket};
 use tunnel_identity::OnKeyProven;
+use tunnel_rush::HANDSHAKES;
 use zeroize::Zeroizing;
 
 use crate::{
     adapter::Adapter,
     cluster::{Cluster, Whereabouts},
-    config::{ServiceConfig, split_label},
+    config::{Place, ServiceConfig},
     connect,
     edge::unavailable,
     health, held,
     keys::State,
+    machines::Machines,
     registry::{Found, Registry},
     share::{DeviceSocket, Held, PROOF_TIME, Shares},
     store::{Store, StoreError},
@@ -56,6 +59,8 @@ use crate::{
 /// The sockets of connectors that have are bounded by their own share.
 pub(crate) const MAX_CONNECTIONS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// For a handshake to start, after a place was found for its connection.
+const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(3);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests still running when the relay stops get this long.
 const DRAIN: Duration = Duration::from_secs(5);
@@ -114,6 +119,8 @@ pub struct Shared {
     pub state: State,
     pub shares: Shares,
     pub relay: Arc<Relay>,
+    /// The machine manager, if there is one.
+    pub machines: Option<Machines>,
 }
 
 /// The public listener while it runs.
@@ -155,6 +162,12 @@ impl Service {
             None => None,
         };
         let edge_key = state.edge_key().map_err(|error| failed("keys", error))?;
+        let machines = config
+            .machines
+            .as_ref()
+            .map(Machines::load)
+            .transpose()
+            .map_err(|error| failed("public.machines.secret_file", error))?;
         let RelayAccess {
             catalog,
             consumer,
@@ -180,6 +193,7 @@ impl Service {
                 cluster: cluster.clone(),
             }),
             shares: Shares::new(max_devices, max_streams),
+            machines,
             config,
             state,
         });
@@ -419,26 +433,29 @@ async fn accept(
             Listens::ToAll => front.service.config.client_ip_header.is_some(),
             Listens::ToConnect => false,
         };
-        let held = match terminated {
-            false => match front.service.shares.connection(peer.ip()) {
-                Some(held) => Some(held),
-                None => continue,
-            },
-            true => None,
-        };
         let _ = socket.set_nodelay(true);
         if front.service.config.connect.is_some() {
             keep_asking(&socket);
         }
-        let places = Arc::new(Places {
-            listener: watch::Sender::new(Some((permit, held))),
-            proven: Notify::new(),
-            connector: OnceLock::new(),
-        });
         let front = front.clone();
         let tls = tls.as_ref().map(|tls| tls.borrow().clone());
         let stop = stop.clone();
         tasks.spawn(async move {
+            let held = if terminated {
+                None
+            } else {
+                let place = tokio::select! {
+                    () = stop.cancelled() => return,
+                    place = front.service.shares.connection(peer.ip()) => place,
+                };
+                let Some(place) = place else { return };
+                Some(place)
+            };
+            let places = Arc::new(Places {
+                listener: watch::Sender::new(Some((permit, held))),
+                proven: Notify::new(),
+                connector: OnceLock::new(),
+            });
             match (listens, tls) {
                 (Listens::ToConnect, Some(tls)) => {
                     to_connect(socket, peer, tls, front, places, stop).await;
@@ -447,6 +464,14 @@ async fn accept(
             }
         });
     }
+}
+
+/// Whether there is time for one more handshake, or will be soon.
+async fn may_start() -> bool {
+    let came = tokio::time::Instant::now();
+    // How long this takes shows how far behind the relay is.
+    tokio::task::yield_now().await;
+    HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await
 }
 
 /// A connection to the listener that is for CONNECT alone.
@@ -458,7 +483,10 @@ async fn to_connect(
     places: Arc<Places>,
     stop: CancellationToken,
 ) {
-    let handshake = TlsAcceptor::from(tls).accept(socket);
+    if !may_start().await {
+        return;
+    }
+    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
     };
@@ -501,7 +529,10 @@ async fn connection(
     let Some(tls) = tls else {
         return http(socket, peer, None, front, places, stop).await;
     };
-    let handshake = TlsAcceptor::from(tls).accept(socket);
+    if !may_start().await {
+        return;
+    }
+    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
     };
@@ -740,7 +771,7 @@ impl Front {
             return self.route(client, request, places).await;
         }
         // The proxy's connections say nothing about who holds how many.
-        match self.service.shares.connection(client.0) {
+        match self.service.shares.connection(client.0).await {
             Some(held) => held.until_sent(self.route(client, request, places).await),
             None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
@@ -781,23 +812,24 @@ impl Front {
         if host == self.relay_host {
             return self.connector(client, request, places).await;
         }
-        let Some(label) = self.service.config.label_of(&host) else {
-            return StatusCode::MISDIRECTED_REQUEST.into_response();
-        };
-        if let Some((name, tenant)) = split_label(label) {
-            if self.service.config.connect.is_some() {
-                let (parts, body) = request.into_parts();
-                let asked = connect::asked(&parts);
-                request = Request::from_parts(parts, body);
-                if asked.is_some() {
-                    return self.connect(client, &host, request).await;
+        let label = match self.service.config.place(&host) {
+            None => return StatusCode::MISDIRECTED_REQUEST.into_response(),
+            Some(Place::Tenant(label)) => label,
+            Some(Place::Address { name, tenant }) => {
+                if self.service.config.connect.is_some() {
+                    let (parts, body) = request.into_parts();
+                    let asked = connect::asked(&parts);
+                    request = Request::from_parts(parts, body);
+                    if asked.is_some() {
+                        return self.connect(client, &host, request).await;
+                    }
                 }
+                return match self.registry.by_label(tenant) {
+                    Found::Open(open) => self.address(&open.tenant, name, client, request).await,
+                    Found::Closed | Found::Unknown => unavailable(TunnelError::Down),
+                };
             }
-            return match self.registry.by_label(tenant) {
-                Found::Open(open) => self.address(&open.tenant, name, client, request).await,
-                Found::Closed | Found::Unknown => unavailable(TunnelError::Down),
-            };
-        }
+        };
         match self.registry.find(label).await {
             Found::Open(open) => {
                 request.extensions_mut().insert(client);
@@ -858,9 +890,12 @@ impl Front {
         let found = self
             .service
             .config
-            .label_of(host)
-            .and_then(split_label)
-            .and_then(|(name, tenant)| match self.registry.by_label(tenant) {
+            .place(host)
+            .and_then(|place| match place {
+                Place::Address { name, tenant } => Some((name, self.registry.by_label(tenant))),
+                Place::Tenant(_) => None,
+            })
+            .and_then(|(name, found)| match found {
                 Found::Open(open) => Some((name.to_owned(), open.tenant.clone())),
                 Found::Closed | Found::Unknown => None,
             });
@@ -885,12 +920,17 @@ impl Front {
         if !request.uri().path().starts_with(DEVICE_SOCKETS) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let Some(socket) = self.service.shares.device_socket(client.0) else {
+        let Some(socket) = self.service.shares.device_socket(client.0).await else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let DeviceSocket { place, unproven } = socket;
         let proving = Arc::downgrade(places);
+        let service = Arc::downgrade(&self.service);
         request.extensions_mut().insert(OnKeyProven::new(move || {
+            // After a restart no network is known, and all of them come back.
+            if let Some(service) = service.upgrade() {
+                service.shares.enrolled(client.0);
+            }
             if let Some(places) = proving.upgrade() {
                 places.proven();
             }
@@ -933,10 +973,16 @@ impl Front {
             request = Request::from_parts(parts, body);
         }
         let device = address.device_id;
+        // Between the app and this relay, and nobody else's to see.
+        let ticket = request.headers_mut().remove(TICKET_HEADER);
+        let known = match ticket.and_then(|ticket| Ticket::read(ticket.as_bytes())) {
+            Some(ticket) if tenant.store.made_by(device, &ticket).await => Some(ticket),
+            _ => None,
+        };
         let held = self
             .service
             .shares
-            .stream_soon(client.0, tenant.id, &address.account, device)
+            .stream_soon(client.0, tenant.id, &address.account, device, known)
             .await;
         let Some(held) = held else {
             return unavailable(TunnelError::Busy);
@@ -977,6 +1023,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_a_proof_gives_an_unproven_place_back_early() {
+        use futures_util::FutureExt as _;
         let shares = Shares::new(10, crate::share::DEFAULT_STREAMS);
         let stranger = "203.0.113.7".parse().unwrap();
         let open = || {
@@ -985,7 +1032,7 @@ mod tests {
                 proven: Notify::new(),
                 connector: OnceLock::new(),
             });
-            let socket = shares.device_socket(stranger)?;
+            let socket = shares.device_socket(stranger).now_or_never()??;
             let _ = places.connector.set(socket.place);
             tokio::spawn(until_proven(places.clone(), socket.unproven));
             Some(places)
