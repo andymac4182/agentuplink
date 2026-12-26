@@ -60,6 +60,10 @@ def arguments():
     parser.add_argument("--restart", choices=["none", "kill", "stop"], default="none")
     parser.add_argument("--drop", action="store_true",
                         help="end one process with all its exits at once, as when a network goes")
+    parser.add_argument("--within", type=float, default=0,
+                        help="fail unless every exit has answered a call so many seconds after the relay ended")
+    parser.add_argument("--crashes", type=int, default=1, help="end the relay this often, before it has all exits back")
+    parser.add_argument("--crash-seconds", type=float, default=3, help="how long it serves between two of them")
     parser.add_argument("--restart-seconds", type=int, default=600)
     parser.add_argument("--faults", default="", help="after the calls, one after another, like "
                         "redis-pause:2,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500")
@@ -216,7 +220,7 @@ class Fleet:
             if len(lines) < 2 or not lines[-2].startswith(b"{"):
                 continue
             newest = json.loads(lines[-2])
-            for name in ("ready", "connects", "losses", "ended"):
+            for name in ("ready", "connects", "losses", "ended", "answered"):
                 total[name] = total.get(name, 0) + newest[name]
             total[kind] = total.get(kind, 0) + newest["ready"]
         return total
@@ -234,8 +238,9 @@ class Fleet:
                 count = min(self.options.per_process, wanted[kind] - start)
                 rate = max(1, self.options.rate * missing[kind] // everything // groups)
                 path = self.logs / f"exits-{kind}-{start}.jsonl"
+                last = self.logs / f"last-{kind}-{start}.jsonl"
                 child = self.spawn(f"exits-{kind}-{start}", self.program(
-                    "exits", "--kind", kind, "--from", start, "--count", count, "--rate", rate),
+                    "exits", "--kind", kind, "--from", start, "--count", count, "--rate", rate, "--last", last),
                     stdout=open(path, "wb"), env=EXITS_ENVIRONMENT)
                 self.exits.append((child, kind, path))
                 start += count
@@ -437,29 +442,42 @@ return 'done'
         return {"revoked": count, "not_ended": count - len(times),
                 "milliseconds": [times[int(share * (len(times) - 1))] for share in (0, 0.5, 0.99, 1)] if times else []}
 
-    def restart(self, held):
-        """End the relay, start it at once and wait for every exit."""
-        target = sum(held.values())
-        connects = self.counts()["connects"]
-        started = time.monotonic()
+    def end_relay(self):
         self.relay.send_signal(signal.SIGKILL if self.options.restart == "kill" else signal.SIGTERM)
         self.relay.wait()
         self.children.remove(self.relay)
+
+    def restart(self, held):
+        """End the relay, start it at once and wait for every exit to answer a call."""
+        target = sum(held.values())
+        # The earlier crashes find most exits in the middle of coming back.
+        for _ in range(self.options.crashes - 1):
+            self.end_relay()
+            self.start_relay()
+            time.sleep(self.options.crash_seconds)
+        first = self.counts()
+        started = time.monotonic()
+        self.end_relay()
         ended = time.monotonic() - started
         self.start_relay()
         serving = time.monotonic() - started
-        before, back = self.snapshot(), {}
+        before, back, answered = self.snapshot(), {}, {}
         while time.monotonic() - started < self.options.restart_seconds:
             counts = self.counts()
-            fresh = counts["connects"] - connects
-            for share in (50, 90, 99, 100):
-                if share not in back and fresh >= target * share / 100 and (share < 100 or counts["ready"] >= target):
-                    back[share] = round(time.monotonic() - started, 1)
-            if 100 in back:
+            now = round(time.monotonic() - started, 1)
+            for name, times in (("connects", back), ("answered", answered)):
+                fresh = counts[name] - first[name]
+                for share in (50, 90, 99, 100):
+                    if share not in times and fresh >= target * share / 100 and (share < 100 or counts["ready"] >= target):
+                        times[share] = now
+            if 100 in answered:
                 break
             time.sleep(0.25)
         self.report("restarted", how=self.options.restart, ended=round(ended, 1), serving=round(serving, 1),
-                    back_seconds=back, exits=self.counts(), **self.compare(before, self.snapshot()))
+                    back_seconds=back, answered_seconds=answered, exits=self.counts(),
+                    **self.compare(before, self.snapshot()))
+        if self.options.within and answered.get(100, self.options.within) >= self.options.within:
+            raise SystemExit(f"not every exit answered within {self.options.within} s of the relay's end")
 
     def stop(self):
         for child in reversed(self.children):

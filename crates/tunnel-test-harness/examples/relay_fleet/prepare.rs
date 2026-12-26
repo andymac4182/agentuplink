@@ -2,7 +2,7 @@
 //!
 //! Twice: `--step files` before Redis starts, `--step catalog` after.
 
-use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
@@ -62,10 +62,16 @@ fn server(names: &[&str]) -> Result<[String; 3], Failure> {
     Ok([ca.pem(), leaf.pem(), key.serialize_pem()])
 }
 
+/// A free port below those that clients dial from: one of many exits could
+/// have it while the relay is down.
 fn free_port() -> Result<u16, Failure> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
+    for _ in 0..100 {
+        let port = 20_000 + (uuid::Uuid::new_v4().as_u128() % 10_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err("no free port".into())
 }
 
 fn files(arguments: &Arguments) -> Result<(), Failure> {
@@ -73,6 +79,8 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
     std::fs::create_dir_all(directory.join("redis"))?;
     std::fs::create_dir_all(directory.join("machines"))?;
     let write = |name: &str, text: &str| std::fs::write(directory.join(name), text);
+
+    let host: Ipv4Addr = arguments.get("host", Ipv4Addr::LOCALHOST)?;
 
     let [ca, chain, key] = server(&["localhost", "127.0.0.1", &format!("*.{DOMAIN}")])?;
     write("public-ca.pem", &ca)?;
@@ -104,6 +112,7 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
         },
     )?;
     let fleet = Fleet {
+        host,
         consumer_port: free_port()?,
         device_port: free_port()?,
         public_port: free_port()?,
@@ -129,8 +138,8 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
         "relay.toml",
         &format!(
             r#"{settings}
-consumer_bind = "127.0.0.1:{consumer}"
-device_bind = "127.0.0.1:{device}"
+consumer_bind = "{host}:{consumer}"
+device_bind = "{host}:{device}"
 device_masque = true
 oidc_issuer = "{ISSUER}"
 oidc_audience = ["{AUDIENCE}"]
@@ -150,7 +159,7 @@ consumer_tls_private_key = "{here}/public-key.pem"
 profiles = ["http-proxy-v1"]
 [public]
 domain = "{DOMAIN}"
-bind = "127.0.0.1:{public}"
+bind = "{host}:{public}"
 public_port = {public}
 tls_cert_chain = "{here}/public.pem"
 tls_private_key = "{here}/public-key.pem"
@@ -226,10 +235,10 @@ async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
     .await?;
 
     let pki = Arc::new(FixturePki::new()?);
-    let server = pki.issue(CertificateProfile {
-        validity: Validity::one_day(),
-        ..CertificateProfile::server_with_loopback_ip("localhost")
-    })?;
+    let mut profile = CertificateProfile::server("localhost");
+    profile.dns_names.push(arguments.fleet()?.host.to_string());
+    profile.validity = Validity::one_day();
+    let server = pki.issue(profile)?;
     let write = |name: &str, text: &str| std::fs::write(directory.join(name), text);
     write("device-server-ca.pem", &pki.server_ca.certificate_pem)?;
     write("device-ca.pem", &pki.device_ca.certificate_pem)?;

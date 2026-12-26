@@ -6,14 +6,15 @@
 //! this process; `origin` is the service behind them; `call` asks them things
 //! at a fixed rate.  `docs/relay-capacity.md` has the results.
 //!
-//! Everything it makes is synthetic and only on loopback.
+//! Everything it makes is synthetic, and on loopback unless `prepare --host`
+//! names a private address of the relay's own computer.
 
 mod call;
 mod exits;
 mod origin;
 mod prepare;
 
-use std::{collections::HashMap, path::PathBuf, str::FromStr};
+use std::{collections::HashMap, net::Ipv4Addr, path::PathBuf, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -65,6 +66,8 @@ impl FromStr for Kind {
 /// Where everything is.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Fleet {
+    /// Where the relay listens.
+    pub host: Ipv4Addr,
     pub consumer_port: u16,
     pub device_port: u16,
     pub public_port: u16,
