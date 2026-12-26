@@ -1,9 +1,10 @@
-//! Two owners per issued command. Cancellation never returns a live handoff to
-//! the cache. A successful exchange consumes exactly one notification before
-//! the recipient gets exclusive access to its storage.
+//! Two owners per command. Validated views can be read directly from a
+//! published packet. Moving an owned value requires exclusive access. The
+//! cache accepts only completed exchanges whose producer has let go.
 use crate::{
     Error, Value,
     cancel::Cancellations,
+    slots::{Permit, Slots},
     wire::{Frame, Layout},
 };
 use atomic_waker::AtomicWaker;
@@ -13,10 +14,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::{future::poll_fn, task::Poll};
-use tokio::{
-    sync::{Semaphore, SemaphorePermit},
-    time::{Instant, timeout_at},
-};
+use tokio::time::Instant;
 
 const QUEUED: usize = 0;
 const SENT: usize = 1;
@@ -26,12 +24,17 @@ fn position(id: usize) -> usize {
     (id + 1) << 2
 }
 
-// Keep small lanes small. A second bank only appears at the first burst
-// above 32 simultaneous replies. Combined retained payload is at most 4 MiB.
+// Keep the common one-to-eight caller path in a small bank. Allocate
+// metadata for larger bursts only when completed cells actually spill.
+// The first 32 cells share the original large-payload retention policy.
+const SMALL: usize = 8;
+const MEDIUM: usize = 64;
 const PRIMARY: usize = 32;
-const MAX_CACHED: usize = 512;
-const SPILL_KEEP: usize = 4096;
+const MAX_CACHED: usize = 1024;
 const KEEP: usize = 64 * 1024;
+const PAYLOAD_BUDGET: usize = 4 * 1024 * 1024;
+const BURST_BUDGET: usize = PAYLOAD_BUDGET - PRIMARY * KEEP;
+const MAX_SPILL: usize = 4096;
 
 /// A complete reply. Views borrow this handle's storage. Drop the handle when
 /// finished to release its slot. Holding every slot backpressures new queries.
@@ -41,6 +44,7 @@ pub struct Response {
 }
 
 impl Response {
+    #[inline]
     pub fn view(&self) -> Frame<'_> {
         let packet = self.ticket.cell().packet.get().expect("completed reply");
         self.layout.view(&packet.buffer)
@@ -58,9 +62,24 @@ pub(crate) enum Output {
     View(Layout),
 }
 
-struct Packet {
-    buffer: Vec<u8>,
+// While in flight the packet owns the producer's Cell reference. The
+// reference is detached before publication, so a completed packet cannot
+// keep its own cell alive. The same box travels through the FIFO each time.
+pub(crate) struct Packet {
+    owner: Option<Arc<Cell>>,
+    pub buffer: Vec<u8>,
+    dispatch: Option<crate::lane::Dispatch>,
     output: Option<Result<Output, Error>>,
+}
+
+impl Packet {
+    #[inline]
+    fn view(&self) -> Option<Layout> {
+        match &self.output {
+            Some(Ok(Output::View(layout))) => Some(*layout),
+            _ => None,
+        }
+    }
 }
 
 // One waiter per exchange. The signal outlives the producer separately
@@ -78,19 +97,17 @@ impl Signal {
         }
     }
 
-    async fn wait(&self) {
-        poll_fn(|cx| {
+    #[inline]
+    fn notified(&self, waker: &std::task::Waker) -> bool {
+        if !self.posted.load(Ordering::Acquire) {
+            self.waker.register(waker);
             if !self.posted.load(Ordering::Acquire) {
-                self.waker.register(cx.waker());
-                if !self.posted.load(Ordering::Acquire) {
-                    return Poll::Pending;
-                }
-                // Posting may have raced with registration.
-                self.waker.take();
+                return false;
             }
-            Poll::Ready(())
-        })
-        .await
+            // Posting may have raced with registration.
+            self.waker.take();
+        }
+        true
     }
 
     fn post(&self) {
@@ -101,28 +118,37 @@ impl Signal {
 
 struct Cell {
     state: AtomicUsize,
-    packet: OnceLock<Packet>,
+    packet: OnceLock<Box<Packet>>,
     ready: Arc<Signal>,
 }
 
+type Bank = ArrayQueue<Arc<Cell>>;
+
 pub(crate) struct Cache {
     pub cancellations: Cancellations,
-    idle: OnceLock<ArrayQueue<Arc<Cell>>>,
-    burst: OnceLock<ArrayQueue<Arc<Cell>>>,
-    slots: Semaphore,
+    idle: Bank,
+    // Box the cache-padded queue headers as well as deferring their slots.
+    extra: [OnceLock<Box<Bank>>; 3],
+    slots: Slots,
     generation: AtomicUsize,
     size: usize,
+    spill_keep: usize,
 }
 
 impl Cache {
     pub fn new(cap: usize) -> Arc<Self> {
+        let size = cap.min(MAX_CACHED);
+        let secondary = size.saturating_sub(PRIMARY).max(1);
         Arc::new(Self {
             cancellations: Cancellations::new(cap),
-            idle: OnceLock::new(),
-            burst: OnceLock::new(),
-            slots: Semaphore::new(cap),
+            idle: Bank::new(size.min(SMALL)),
+            extra: std::array::from_fn(|_| OnceLock::new()),
+            slots: Slots::new(cap),
             generation: AtomicUsize::new(0),
-            size: cap.min(MAX_CACHED),
+            size,
+            // Preserve all primary buffers. Only very large windows need a
+            // smaller allowance per overflow cell.
+            spill_keep: MAX_SPILL.min(BURST_BUDGET / secondary),
         })
     }
 
@@ -139,8 +165,16 @@ impl Cache {
         self.drain();
     }
 
+    fn banks(&self) -> impl Iterator<Item = &Bank> {
+        std::iter::once(&self.idle).chain(
+            self.extra
+                .iter()
+                .filter_map(|bank| bank.get().map(Box::as_ref)),
+        )
+    }
+
     fn drain(&self) {
-        for idle in [self.idle.get(), self.burst.get()].into_iter().flatten() {
+        for idle in self.banks() {
             for _ in 0..idle.capacity() {
                 if idle.pop().is_none() {
                     break;
@@ -151,67 +185,168 @@ impl Cache {
 
     #[cfg(test)]
     pub fn cached(&self) -> usize {
-        self.idle.get().map_or(0, ArrayQueue::len) + self.burst.get().map_or(0, ArrayQueue::len)
+        self.banks().map(Bank::len).sum()
     }
 
-    pub async fn reserve(&self, deadline: Instant) -> Result<SemaphorePermit<'_>, Error> {
-        match self.slots.try_acquire() {
-            Ok(permit) => Ok(permit),
-            Err(_) => timeout_at(deadline, self.slots.acquire())
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or(Error::NotDispatched),
+    #[inline]
+    pub fn try_reserve(&self) -> Result<Option<Permit<'_>>, Error> {
+        self.slots.try_reserve()
+    }
+
+    #[cold]
+    pub async fn reserve(&self, deadline: Instant) -> Result<Permit<'_>, Error> {
+        self.slots.reserve(deadline).await
+    }
+
+    #[inline]
+    fn take(&self) -> Option<Arc<Cell>> {
+        if self.extra[0].get().is_none() || !self.idle.is_empty() {
+            return self.idle.pop().or_else(|| self.take_extra());
+        }
+        self.take_extra().or_else(|| self.idle.pop())
+    }
+
+    #[inline]
+    fn take_extra(&self) -> Option<Arc<Cell>> {
+        for bank in &self.extra {
+            let bank = bank.get()?;
+            if !bank.is_empty()
+                && let Some(cell) = bank.pop()
+            {
+                return Some(cell);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn store(&self, mut cell: Arc<Cell>) {
+        // Never recycle a view while the producer still owns a reference.
+        if Arc::strong_count(&cell) != 1 {
+            return;
+        }
+        if self.extra[0].get().is_none() || !self.idle.is_full() {
+            Self::limit(&mut cell, KEEP);
+            cell = match self.idle.push(cell) {
+                Ok(()) => return,
+                Err(cell) => cell,
+            };
+        }
+        self.store_extra(cell);
+    }
+
+    #[inline]
+    fn store_extra(&self, mut cell: Arc<Cell>) {
+        let mut start = SMALL;
+        for (bank, end) in self.extra.iter().zip([PRIMARY, MEDIUM, MAX_CACHED]) {
+            if start >= self.size {
+                return;
+            }
+            let bank = bank.get_or_init(|| Box::new(Bank::new(self.size.min(end) - start)));
+            start = end;
+            if bank.is_full() {
+                continue;
+            }
+            Self::limit(
+                &mut cell,
+                if end == PRIMARY {
+                    KEEP
+                } else {
+                    self.spill_keep
+                },
+            );
+            cell = match bank.push(cell) {
+                Ok(()) => return,
+                Err(cell) => cell,
+            };
         }
     }
 
-    pub fn checkout(self: &Arc<Self>, permit: SemaphorePermit<'_>, n: usize) -> (Ticket, Producer) {
+    #[inline]
+    fn limit(cell: &mut Arc<Cell>, maximum: usize) {
+        if cell
+            .packet
+            .get()
+            .expect("completed packet")
+            .buffer
+            .capacity()
+            > maximum
+        {
+            let inner = Arc::get_mut(cell).expect("only the consumer remains");
+            inner.packet.get_mut().expect("complete packet").buffer = Vec::new();
+        }
+    }
+
+    #[inline]
+    pub fn checkout(self: &Arc<Self>, permit: Permit<'_>, n: usize) -> (Ticket, Producer) {
         let generation = self.generation.load(Ordering::Acquire);
-        let idle = self
-            .idle
-            .get_or_init(|| ArrayQueue::new(self.size.min(PRIMARY)));
-        let (cell, mut buffer) =
-            if let Some(mut cell) = idle.pop().or_else(|| self.burst.get()?.pop()) {
-                let inner = Arc::get_mut(&mut cell).expect("idle cell has no other owners");
-                *inner.state.get_mut() = QUEUED;
-                inner.ready.posted.store(false, Ordering::Relaxed);
-                let packet = inner.packet.take().expect("previous exchange completed");
-                (cell, packet.buffer)
-            } else {
-                (
-                    Arc::new(Cell {
-                        state: AtomicUsize::new(QUEUED),
-                        packet: OnceLock::new(),
-                        ready: Arc::new(Signal::new()),
-                    }),
-                    Vec::new(),
-                )
-            };
-        buffer.clear();
-        buffer.reserve_exact(n);
-        let producer = Producer {
-            cell: Some(cell.clone()),
-            buffer,
+        let (cell, mut packet) = if let Some(mut cell) = self.take() {
+            let inner = Arc::get_mut(&mut cell).expect("idle cell has no other owners");
+            *inner.state.get_mut() = QUEUED;
+            inner.ready.posted.store(false, Ordering::Relaxed);
+            let packet = inner.packet.take().expect("previous exchange completed");
+            (cell, packet)
+        } else {
+            (
+                Arc::new(Cell {
+                    state: AtomicUsize::new(QUEUED),
+                    packet: OnceLock::new(),
+                    ready: Arc::new(Signal::new()),
+                }),
+                Box::new(Packet {
+                    owner: None,
+                    buffer: Vec::new(),
+                    dispatch: None,
+                    output: None,
+                }),
+            )
         };
+        debug_assert!(packet.owner.is_none() && packet.dispatch.is_none());
+        packet.output = None;
+        packet.buffer.clear();
+        packet.buffer.reserve_exact(n);
+        packet.owner = Some(cell.clone());
+        let producer = Producer(packet);
         let ticket = Ticket {
             cache: self.clone(),
             cell: Some(cell),
             generation,
             reusable: false,
         };
-        permit.forget();
+        permit.transfer();
         (ticket, producer)
     }
 }
 
-pub(crate) struct Producer {
-    cell: Option<Arc<Cell>>,
-    pub buffer: Vec<u8>,
+pub(crate) struct Producer(Box<Packet>);
+
+impl std::ops::Deref for Producer {
+    type Target = Packet;
+    fn deref(&self) -> &Packet {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Producer {
+    fn deref_mut(&mut self) -> &mut Packet {
+        &mut self.0
+    }
 }
 
 impl Producer {
     fn cell(&self) -> &Cell {
-        self.cell.as_ref().expect("active producer")
+        self.owner.as_ref().expect("active producer")
+    }
+
+    #[inline]
+    pub fn queue(mut self, dispatch: crate::lane::Dispatch) -> Self {
+        self.dispatch = Some(dispatch);
+        self
+    }
+
+    #[inline]
+    pub fn dequeue(&mut self) -> crate::lane::Dispatch {
+        self.dispatch.take().expect("queued producer")
     }
 
     pub fn park(&self, id: usize) -> bool {
@@ -263,30 +398,53 @@ impl Producer {
         self.send(result);
     }
 
+    pub fn pipeline_view(self, layout: crate::wire::ArrayLayout) {
+        self.send(Ok(Output::View(Layout::Array(layout))));
+    }
+
     pub fn pipeline(self, values: Vec<Value>) {
         self.send(Ok(Output::Owned(Value::Array(values))));
     }
 
     fn send(mut self, result: Result<Output, Error>) {
-        let packet = Packet {
-            buffer: std::mem::take(&mut self.buffer),
-            output: Some(result),
-        };
-        assert!(self.cell().packet.set(packet).is_ok());
+        let cell = self.owner.take().expect("active producer");
+        self.output = Some(result);
+        assert!(cell.packet.set(self.0).is_ok());
+        signal(cell);
     }
 }
 
-impl Drop for Producer {
+impl Drop for Packet {
     fn drop(&mut self) {
-        let cell = self.cell.take().expect("active producer");
-        // The signal is separate so an immediately scheduled consumer owns the
-        // last Cell reference. The driver drops the producer without a packet
-        // at timeout or disconnect. The dispatch bit distinguishes both cases
-        // from a command known to be unsent. No such cell is recycled.
-        let signal = cell.ready.clone();
-        drop(cell);
-        signal.post();
+        // A failed send, cancellation, deadline, or shutdown drops a packet
+        // that was never published. Notify exactly as for an empty cell.
+        if let Some(cell) = self.owner.take() {
+            signal(cell);
+        }
     }
+}
+
+fn signal(cell: Arc<Cell>) {
+    if cell.packet.get().and_then(|packet| packet.view()).is_some() {
+        // Immutable views need no exclusive handoff. Detach the pending
+        // wake before releasing the cell, so we cannot take a subsequent
+        // generation's waker. A racing reader may consume the published
+        // layout immediately but cannot recycle until the reference drops.
+        cell.ready.posted.store(true, Ordering::Release);
+        let wake = cell.ready.waker.take();
+        drop(cell);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+        return;
+    }
+    // The signal is separate so an immediately scheduled consumer owns the
+    // last Cell reference. The driver drops the producer without a packet
+    // at timeout or disconnect. The dispatch bit distinguishes both cases
+    // from a command known to be unsent. No such cell is recycled.
+    let signal = cell.ready.clone();
+    drop(cell);
+    signal.post();
 }
 
 pub(crate) struct Ticket {
@@ -317,10 +475,26 @@ impl Ticket {
         }
     }
 
-    pub async fn receive(&mut self) -> Result<Output, Error> {
+    #[inline]
+    pub fn receive(&mut self) -> impl Future<Output = Result<Output, Error>> {
+        debug_assert!(!self.reusable, "one result per exchange");
         // Once published, the driver owns the deadline and drops the
         // producer on timeout. No per-request timer or second wakeup.
-        self.cell().ready.wait().await;
+        poll_fn(move |cx| {
+            if self.cell().ready.notified(cx.waker()) {
+                Poll::Ready(self.take_result())
+            } else {
+                Poll::Pending
+            }
+        })
+    }
+
+    #[inline]
+    fn take_result(&mut self) -> Result<Output, Error> {
+        if let Some(layout) = self.cell().packet.get().and_then(|packet| packet.view()) {
+            self.reusable = true;
+            return Ok(Output::View(layout));
+        }
         let cell = Arc::get_mut(self.cell.as_mut().expect("active receiver"))
             .expect("producer released its reference before signalling");
         let Some(packet) = cell.packet.get_mut() else {
@@ -338,29 +512,7 @@ impl Ticket {
     }
 
     fn recycle(&mut self) {
-        let mut cell = self.cell.take().expect("active receiver");
-        let inner = Arc::get_mut(&mut cell).expect("completed exchange");
-        let packet = inner.packet.get_mut().expect("complete packet");
-        if packet.buffer.capacity() > KEEP {
-            packet.buffer = Vec::new();
-        }
-        if let Err(mut cell) = self.cache.idle.get().expect("checked out cache").push(cell)
-            && self.cache.size > PRIMARY
-        {
-            let packet = Arc::get_mut(&mut cell)
-                .expect("completed exchange")
-                .packet
-                .get_mut()
-                .expect("complete packet");
-            if packet.buffer.capacity() > SPILL_KEEP {
-                packet.buffer = Vec::new();
-            }
-            let burst = self
-                .cache
-                .burst
-                .get_or_init(|| ArrayQueue::new(self.cache.size - PRIMARY));
-            let _ = burst.push(cell);
-        }
+        self.cache.store(self.cell.take().expect("active receiver"));
         // A trim could have drained the queues between the generation check
         // and our push. In that rare case discard cached cells again. Do not
         // advance the generation or invalidate any newer live tickets.
@@ -377,7 +529,7 @@ impl Drop for Ticket {
         } else if !self.reusable {
             self.withdraw();
         }
-        self.cache.slots.add_permits(1);
+        self.cache.slots.release();
     }
 }
 
@@ -496,5 +648,301 @@ mod tests {
                 Ok(Output::Owned(Value::Integer(8)))
             ));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retained_response_owns_its_slot_until_drop() {
+        use std::future::ready;
+        let cache = Cache::new(1);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (mut ticket, reply) = cache.checkout(cache.reserve(deadline).await.unwrap(), 16);
+        assert!(reply.commit_at(None, 0));
+        reply.single(Frame::Bulk(Some(b"kept")), true);
+        let Output::View(layout) = ticket.receive().await.unwrap() else {
+            panic!("retained view");
+        };
+        let response = ticket.response(layout);
+        let mut waiting = std::pin::pin!(cache.reserve(deadline));
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("slot returned early"),
+            _ = ready(()) => {}
+        }
+        assert_eq!(response.view(), Frame::Bulk(Some(b"kept")));
+        drop(response);
+        let (cancelled, sender) = cache.checkout(waiting.await.unwrap(), 16);
+        drop(cancelled);
+        assert!(!sender.commit_at(None, 0));
+        drop(sender);
+        drop(cache.reserve(deadline).await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn borrowed_reply_can_finish_inside_the_publish_window() {
+        let cache = Cache::new(1);
+        let end = Instant::now() + Duration::from_secs(1);
+        let (mut ticket, producer) = cache.checkout(cache.reserve(end).await.unwrap(), 8);
+        assert!(producer.commit_at(None, 0));
+        let mut buffer = Vec::new();
+        let layout = Layout::save(Frame::Bulk(Some(b"first")), &mut buffer);
+        assert!(
+            producer
+                .cell()
+                .packet
+                .set(Box::new(Packet {
+                    owner: None,
+                    buffer,
+                    dispatch: None,
+                    output: Some(Ok(Output::View(layout))),
+                }))
+                .is_ok()
+        );
+        // The receiving thread runs after the release store but before the
+        // producer drops its reference. A view can be read, never recycled.
+        producer.cell().ready.posted.store(true, Ordering::Release);
+        let Output::View(layout) = ticket.receive().await.unwrap() else {
+            panic!("view")
+        };
+        let view = ticket.response(layout);
+        assert_eq!(view.view(), Frame::Bulk(Some(b"first")));
+        drop(view);
+        assert_eq!(cache.cached(), 0);
+
+        let (mut next, current) = cache.checkout(cache.reserve(end).await.unwrap(), 8);
+        assert!(!std::ptr::eq(producer.cell(), current.cell()));
+        drop(producer);
+        tokio::select! {
+            biased;
+            _ = next.receive() => panic!("old publisher woke the replacement"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(current.commit_at(None, 0));
+        current.single(Frame::Integer(9), true);
+        let Output::View(layout) = next.receive().await.unwrap() else {
+            panic!("view")
+        };
+        assert_eq!(next.response(layout).view(), Frame::Integer(9));
+        assert_eq!(cache.cached(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alternating_reply_kinds_reuse_one_cell_without_stale_data() {
+        let cache = Cache::new(1);
+        let end = Instant::now() + Duration::from_secs(1);
+        let mut address = None;
+        for n in 0..160 {
+            let (mut ticket, sender) = cache.checkout(cache.reserve(end).await.unwrap(), 32);
+            let current = sender.cell() as *const Cell as usize;
+            assert_eq!(*address.get_or_insert(current), current);
+            assert!(sender.commit_at(None, 0));
+            match n % 4 {
+                0 => {
+                    sender.single(Frame::Bulk(Some(b"a\0b")), true);
+                    let Output::View(layout) = ticket.receive().await.unwrap() else {
+                        panic!("view")
+                    };
+                    assert_eq!(ticket.response(layout).view(), Frame::Bulk(Some(b"a\0b")));
+                }
+                1 => {
+                    sender.single(Frame::Integer(n), false);
+                    assert!(
+                        matches!(ticket.receive().await, Ok(Output::Owned(Value::Integer(value))) if value == n)
+                    );
+                }
+                2 => {
+                    sender.single(Frame::Rejected(b"ERR"), true);
+                    assert!(
+                        matches!(ticket.receive().await, Err(Error::Server(code)) if code == "ERR")
+                    );
+                }
+                _ => {
+                    sender.pipeline(vec![Value::Integer(n), Value::NullArray]);
+                    assert!(
+                        matches!(ticket.receive().await, Ok(Output::Owned(Value::Array(values))) if values == [Value::Integer(n), Value::NullArray])
+                    );
+                }
+            }
+        }
+        assert_eq!(cache.cached(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unobserved_publication_and_cancelled_call_release_their_storage() {
+        let cache = Cache::new(1);
+        let end = Instant::now() + Duration::from_secs(1);
+        for after in [false, true] {
+            let (ticket, sender) = cache.checkout(cache.reserve(end).await.unwrap(), KEEP);
+            let signal = Arc::downgrade(&sender.cell().ready);
+            assert!(sender.commit_at(None, 0));
+            if after {
+                sender.single(Frame::Integer(11), true);
+                drop(ticket);
+            } else {
+                drop(ticket);
+                sender.single(Frame::Integer(22), true);
+            }
+            assert!(signal.upgrade().is_none());
+            assert_eq!(cache.cached(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cache_grows_only_at_completed_burst_boundaries() {
+        for cap in [
+            1,
+            SMALL,
+            SMALL + 1,
+            PRIMARY,
+            PRIMARY + 1,
+            MEDIUM,
+            MEDIUM + 1,
+            512,
+        ] {
+            let cache = Cache::new(512);
+            let end = Instant::now() + Duration::from_secs(1);
+            let mut held = Vec::new();
+            for i in 0..cap {
+                let (mut ticket, sender) = cache.checkout(cache.reserve(end).await.unwrap(), 16);
+                assert!(sender.commit_at(None, i));
+                sender.single(Frame::Integer(i as i64), true);
+                let Output::View(layout) = ticket.receive().await.unwrap() else {
+                    panic!("view")
+                };
+                held.push(ticket.response(layout));
+            }
+            assert!(cache.extra.iter().all(|bank| bank.get().is_none()));
+            drop(held);
+            assert_eq!(cache.cached(), cap);
+            for (bank, start) in cache.extra.iter().zip([SMALL, PRIMARY, MEDIUM]) {
+                assert_eq!(bank.get().is_some(), cap > start);
+            }
+            cache.trim();
+            assert_eq!(cache.cached(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_thousand_small_views_reuse_both_banks_and_trim_together() {
+        let cache = Cache::new(MAX_CACHED);
+        let end = Instant::now() + Duration::from_secs(1);
+        let mut signals = Vec::new();
+        let mut views = Vec::new();
+        for round in 0..2 {
+            for n in 0..MAX_CACHED {
+                let (mut ticket, sender) = cache.checkout(cache.reserve(end).await.unwrap(), 64);
+                if round == 0 {
+                    signals.push(Arc::downgrade(&sender.cell().ready));
+                } else {
+                    let old = signals[n]
+                        .upgrade()
+                        .expect("a previous exchange was retained");
+                    assert!(Arc::ptr_eq(&old, &sender.cell().ready));
+                    assert!(sender.buffer.capacity() >= 256);
+                }
+                assert!(sender.commit_at(None, n));
+                sender.single(Frame::Bulk(Some(&[n as u8; 256])), true);
+                let Output::View(layout) = ticket.receive().await.unwrap() else {
+                    panic!("view")
+                };
+                views.push(ticket.response(layout));
+            }
+            for (n, view) in views.drain(..).enumerate() {
+                assert_eq!(view.view(), Frame::Bulk(Some(&[n as u8; 256])));
+                drop(view);
+                if round == 0 && n == PRIMARY - 1 {
+                    assert!(cache.extra[1].get().is_none());
+                }
+            }
+            assert_eq!(cache.cached(), MAX_CACHED);
+        }
+        cache.trim();
+        assert_eq!(cache.cached(), 0);
+        assert!(signals.iter().all(|weak| weak.upgrade().is_none()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn primary_payload_survives_overflow_and_total_capacity_is_bounded() {
+        let max = MAX_CACHED + 17;
+        let cache = Cache::new(max);
+        assert_eq!(Cache::new(385).spill_keep, MAX_SPILL);
+        assert_eq!(Cache::new(512).spill_keep, MAX_SPILL);
+        let end = Instant::now() + Duration::from_secs(1);
+        let mut held = Vec::new();
+        for n in 0..max {
+            let bytes = if n < PRIMARY {
+                KEEP
+            } else if n == PRIMARY {
+                cache.spill_keep + 1
+            } else {
+                cache.spill_keep
+            };
+            let (mut ticket, sender) = cache.checkout(cache.reserve(end).await.unwrap(), bytes);
+            assert!(sender.commit_at(None, n));
+            sender.single(Frame::Integer(n as i64), true);
+            let Output::View(layout) = ticket.receive().await.unwrap() else {
+                panic!("view")
+            };
+            held.push(ticket.response(layout));
+        }
+        for response in held {
+            drop(response);
+        }
+        assert_eq!(cache.cached(), MAX_CACHED);
+        let mut total = 0;
+        for n in 0..MAX_CACHED {
+            let cell = cache.take().unwrap();
+            let size = cell.packet.get().unwrap().buffer.capacity();
+            if n < PRIMARY {
+                assert_eq!(size, KEEP);
+            } else if n == PRIMARY {
+                assert_eq!(size, 0);
+            } else {
+                assert!(size <= cache.spill_keep);
+            }
+            total += size;
+        }
+        assert_eq!(cache.cached(), 0);
+        assert!(total <= PAYLOAD_BUDGET);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_worker_views_survive_cancellation_and_delayed_release() {
+        let cache = Cache::new(64);
+        let end = Instant::now() + Duration::from_secs(30);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(i64, Producer)>(16);
+        let runner = tokio::spawn(async move {
+            while let Some((n, reply)) = rx.recv().await {
+                if reply.commit_at(None, 0) {
+                    reply.single(Frame::Integer(n), true);
+                }
+            }
+        });
+        let mut held = Vec::new();
+        for n in 0..2048 {
+            let (mut ticket, sender) = cache.checkout(cache.reserve(end).await.unwrap(), 32);
+            assert!(tx.send((n, sender)).await.is_ok());
+            if n % 7 == 0 {
+                drop(ticket);
+                continue;
+            }
+            let Output::View(layout) = ticket.receive().await.unwrap() else {
+                panic!("view")
+            };
+            let response = ticket.response(layout);
+            assert_eq!(response.view(), Frame::Integer(n));
+            if n % 41 == 0 {
+                held.push((n, response));
+            }
+            if n % 103 == 0 {
+                cache.trim();
+            }
+        }
+        drop(tx);
+        runner.await.unwrap();
+        cache.trim();
+        for (n, response) in held {
+            assert_eq!(response.view(), Frame::Integer(n));
+        }
+        assert_eq!(cache.cached(), 0);
     }
 }
