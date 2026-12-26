@@ -487,7 +487,9 @@ three CPUs the load itself is the limit.
 Only the exit's leg is shaped, except on `far`. Every packet is one segment of
 at most 1,500 bytes, so each loss and each place in a queue is one real packet.
 
-**What decides.** A trial fails when it refuses more than 1,000 calls. With the
+**What decides.** A trial fails when it refuses more than 1,000 calls. On `far`
+it also fails when it needs more than 10 seconds to reach 95% of the asked rate,
+because calls that wait for a free slot are slow without being refused. With the
 setting on it also fails when it breaks.
 
 - `main` passes with a two-sided Fisher p under 0.05, fewer failures with the

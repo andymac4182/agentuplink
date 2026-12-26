@@ -330,6 +330,21 @@ class Reports(unittest.TestCase):
         (out / "trials.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [*rows, *extra]))
         return host.report(out)
 
+    def test_a_cold_start_that_stays_slow_fails_without_refusals(self):
+        def after(seconds, trial):
+            made = result(trial)
+            made["calls"]["answeredPerSecond"] = ([20] * seconds + [1050] * trial["seconds"])[:trial["seconds"]]
+            return made
+
+        trial = next(t for t in plan.trials("main", 1) if t["arm"] == "system")
+        self.assertFalse(host.failed(trial, after(10, trial)))
+        self.assertTrue(host.failed(trial, after(11, trial)))
+        self.assertTrue(host.failed(trial, after(trial["seconds"], trial)))
+        other = next(t for t in plan.trials("harm", 1) if t["link"] != plan.FAR)
+        self.assertFalse(host.failed(other, after(other["seconds"], other)))
+        text = self.saved("main", lambda t: after(15 if t["arm"] == "system" and t["block"] <= 10 else 2, t))
+        self.assertIn("| Failures | 10 | 0 |", text)
+
     def test_fisher_matches_known_tables(self):
         self.assertAlmostEqual(host.fisher(3, 4, 1, 4), 0.4857, 4)
         self.assertAlmostEqual(host.fisher(8, 10, 1, 6), 0.0350, 4)
