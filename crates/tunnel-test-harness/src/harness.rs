@@ -3,7 +3,7 @@ use crate::error::{HarnessError, Result};
 use crate::fixture::{FixtureTopology, SharedFixtureIdentity};
 use crate::oidc::OidcFixture;
 use crate::pki::FixturePki;
-use crate::proxy::{ProxyConfig, ProxyHandle, TcpProxy};
+use crate::proxy::ProxyHandle;
 use http_body_util::{BodyExt, Empty};
 use hyper::{Request, StatusCode, body::Bytes};
 use hyper_util::rt::TokioIo;
@@ -28,8 +28,6 @@ const FIXTURE_DEPLOYMENT_INCARNATION: &str = "m1-local";
 pub struct HarnessOptions {
     pub redis_url: Option<String>,
     pub namespace_prefix: Option<String>,
-    pub proxy_target: Option<SocketAddr>,
-    pub proxy_config: ProxyConfig,
     /// Effective data-carrier rotation policy used by the production relay.
     /// M1 callers can keep the defaults; M2 acceptance overrides this with an
     /// accelerated policy while preserving the same real runtime path.
@@ -124,8 +122,6 @@ impl Default for HarnessOptions {
         Self {
             redis_url: None,
             namespace_prefix: Some("m1-fixture".to_owned()),
-            proxy_target: None,
-            proxy_config: ProxyConfig::default(),
             rotation: RotationConfig::default(),
             shared_device_uuid: false,
             shared_fixture_identity: None,
@@ -141,21 +137,9 @@ impl Default for HarnessOptions {
 
 impl HarnessOptions {
     pub fn from_env() -> Result<Self> {
-        let proxy_target = std::env::var("TUNNEL_TEST_PROXY_TARGET")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| {
-                value.parse::<SocketAddr>().map_err(|error| {
-                    HarnessError::InvalidInput(format!(
-                        "TUNNEL_TEST_PROXY_TARGET {value:?}: {error}"
-                    ))
-                })
-            })
-            .transpose()?;
         Ok(Self {
             redis_url: std::env::var("TEST_REDIS_URL").ok(),
             namespace_prefix: std::env::var("TUNNEL_TEST_REDIS_NAMESPACE_PREFIX").ok(),
-            proxy_target,
             ..Self::default()
         })
     }
@@ -167,16 +151,6 @@ impl HarnessOptions {
 
     pub fn namespace_prefix(mut self, value: impl Into<String>) -> Self {
         self.namespace_prefix = Some(value.into());
-        self
-    }
-
-    pub fn proxy_target(mut self, value: SocketAddr) -> Self {
-        self.proxy_target = Some(value);
-        self
-    }
-
-    pub fn proxy_config(mut self, value: ProxyConfig) -> Self {
-        self.proxy_config = value;
         self
     }
 
@@ -280,16 +254,6 @@ impl Harness {
                 return Err(with_redis_cleanup(error, redis.close().await));
             }
         };
-        let proxy = match options.proxy_target {
-            Some(target) => match TcpProxy::bind(target, options.proxy_config).await {
-                Ok(proxy) => Some(proxy),
-                Err(error) => {
-                    return Err(with_redis_cleanup(error, redis.close().await));
-                }
-            },
-            None => None,
-        };
-
         // Connect and seed the same production RedisCatalog instance that the
         // relay will receive.  This is intentionally a one-time seed; callers
         // obtain clones through RunningHarness::production_catalog.
@@ -479,7 +443,7 @@ impl Harness {
             topology,
             admission_devices,
             ambiguous_echo_service,
-            proxy,
+            proxy: None,
             production_catalog: Some(catalog),
             production_relay: None,
             rotation: options.rotation,

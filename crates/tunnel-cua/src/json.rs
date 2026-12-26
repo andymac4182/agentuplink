@@ -22,6 +22,8 @@
 //!
 //! Nothing here reads a network or a file, and no error carries input bytes.
 
+use std::borrow::Cow;
+
 /// The deepest accepted nesting of arrays and objects.
 ///
 /// A `computer.v1` request nests two levels (`params` and, at most, one object
@@ -88,7 +90,7 @@ pub fn strict_object(
 }
 
 struct Scanner<'a> {
-    bytes: &'a [u8],
+    text: &'a str,
     index: usize,
     depth: usize,
 }
@@ -96,7 +98,7 @@ struct Scanner<'a> {
 impl<'a> Scanner<'a> {
     const fn new(text: &'a str) -> Self {
         Self {
-            bytes: text.as_bytes(),
+            text,
             index: 0,
             depth: 0,
         }
@@ -106,7 +108,7 @@ impl<'a> Scanner<'a> {
         self.skip_whitespace();
         self.value()?;
         self.skip_whitespace();
-        if self.index == self.bytes.len() {
+        if self.index == self.text.len() {
             Ok(())
         } else {
             Err(JsonError::TrailingData)
@@ -114,16 +116,13 @@ impl<'a> Scanner<'a> {
     }
 
     fn skip_whitespace(&mut self) {
-        while matches!(
-            self.bytes.get(self.index),
-            Some(b' ' | b'\t' | b'\n' | b'\r')
-        ) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.index += 1;
         }
     }
 
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.index).copied()
+        self.text.as_bytes().get(self.index).copied()
     }
 
     fn eat(&mut self, byte: u8) -> Result<(), JsonError> {
@@ -139,7 +138,7 @@ impl<'a> Scanner<'a> {
         match self.peek().ok_or(JsonError::Syntax)? {
             b'{' => self.object(),
             b'[' => self.array(),
-            b'"' => self.string().map(|_| ()),
+            b'"' => self.string(false).map(|_| ()),
             b't' => self.literal(b"true"),
             b'f' => self.literal(b"false"),
             b'n' => self.literal(b"null"),
@@ -149,7 +148,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn literal(&mut self, word: &[u8]) -> Result<(), JsonError> {
-        if self.bytes[self.index..].starts_with(word) {
+        if self.text.as_bytes()[self.index..].starts_with(word) {
             self.index += word.len();
             Ok(())
         } else {
@@ -210,7 +209,7 @@ impl<'a> Scanner<'a> {
     fn object(&mut self) -> Result<(), JsonError> {
         self.enter()?;
         self.eat(b'{')?;
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen = Vec::new();
         self.skip_whitespace();
         if self.peek() == Some(b'}') {
             self.index += 1;
@@ -219,9 +218,8 @@ impl<'a> Scanner<'a> {
         }
         loop {
             self.skip_whitespace();
-            let name = self.string()?;
-            // Compared after unescaping, so `"a"` and `"a"` are the same
-            // member -- which is exactly the pair a byte comparison misses.
+            // Compare decoded names so "a" and "\u0061" are the same member.
+            let name = self.string(true)?;
             if seen.contains(&name) {
                 return Err(JsonError::DuplicateKey);
             }
@@ -243,45 +241,51 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// Scan one string and return its unescaped value.
-    fn string(&mut self) -> Result<String, JsonError> {
+    /// Validate every escape. Only member names need decoding for comparison.
+    /// Values keep their original spelling until the final serde_json parse.
+    fn string(&mut self, decode_name: bool) -> Result<Cow<'a, str>, JsonError> {
         self.eat(b'"')?;
-        let mut out = String::new();
+        let mut start = self.index;
+        let mut decoded = String::new();
         loop {
+            // The input is already UTF-8. Scanning by byte is safe because
+            // quotes and backslashes are ASCII and each escape ends on a
+            // character boundary. Only slice the text at those boundaries.
+            let end = self.index;
             let byte = self.peek().ok_or(JsonError::Syntax)?;
             self.index += 1;
             match byte {
-                b'"' => return Ok(out),
-                // Raw control characters are never legal inside a JSON string,
-                // and a permissive parser that accepts them lets a member name
-                // carry a byte no log line can render.
+                b'"' => {
+                    let tail = &self.text[start..end];
+                    if decoded.is_empty() {
+                        return Ok(Cow::Borrowed(tail));
+                    }
+                    decoded.push_str(tail);
+                    return Ok(Cow::Owned(decoded));
+                }
                 0x00..=0x1f => return Err(JsonError::Syntax),
                 b'\\' => {
                     let escape = self.peek().ok_or(JsonError::Syntax)?;
                     self.index += 1;
-                    match escape {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => out.push(self.unicode_escape()?),
+                    let character = match escape {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => self.unicode_escape()?,
                         _ => return Err(JsonError::Syntax),
+                    };
+                    if decode_name {
+                        decoded.push_str(&self.text[start..end]);
+                        decoded.push(character);
+                        start = self.index;
                     }
                 }
-                _ => {
-                    // The input is already known to be UTF-8, so stepping back
-                    // and taking one whole character is safe and cheap.
-                    self.index -= 1;
-                    let rest = core::str::from_utf8(&self.bytes[self.index..])
-                        .map_err(|_| JsonError::InvalidUtf8)?;
-                    let character = rest.chars().next().ok_or(JsonError::Syntax)?;
-                    self.index += character.len_utf8();
-                    out.push(character);
-                }
+                _ => {}
             }
         }
     }
@@ -312,11 +316,10 @@ impl<'a> Scanner<'a> {
     }
 
     fn hex4(&mut self) -> Result<u16, JsonError> {
-        let slice = self
-            .bytes
+        let text = self
+            .text
             .get(self.index..self.index + 4)
             .ok_or(JsonError::Syntax)?;
-        let text = core::str::from_utf8(slice).map_err(|_| JsonError::Syntax)?;
         let value = u16::from_str_radix(text, 16).map_err(|_| JsonError::Syntax)?;
         self.index += 4;
         Ok(value)
@@ -347,12 +350,43 @@ mod tests {
         );
         // Unescaped comparison: these are the same member name.
         assert_eq!(
-            strict_object(br#"{"a":1,"a":2}"#),
+            strict_object(br#"{"a":1,"\u0061":2}"#),
             Err(JsonError::DuplicateKey)
         );
         // Non-vacuity: two genuinely different names are fine, so the rule is
         // comparing names rather than counting members.
         assert!(strict_object(br#"{"a":1,"b":2}"#).is_ok());
+    }
+
+    #[test]
+    fn the_scanner_only_allocates_string_data_for_escaped_names() {
+        let plain = Scanner::new(r#""café🌍""#).string(true).unwrap();
+        assert!(matches!(plain, Cow::Borrowed("café🌍")));
+        let escaped = r#""café\n\ud83c\udf0d\t茶""#;
+        let value = Scanner::new(escaped).string(false).unwrap();
+        assert!(matches!(value, Cow::Borrowed(r"café\n\ud83c\udf0d\t茶")));
+        let name = Scanner::new(escaped).string(true).unwrap();
+        assert_eq!(name, "café\n🌍\t茶");
+    }
+
+    #[test]
+    fn escaped_names_match_across_utf8_runs_and_values_keep_their_text() {
+        let duplicate = r#"{"é🌍水":1,"é\ud83c\udf0d水":2}"#;
+        assert_eq!(
+            strict_object(duplicate.as_bytes()),
+            Err(JsonError::DuplicateKey)
+        );
+        let body = r#"{"é\u0061水":"🌍\n茶\"\\é","next":1}"#;
+        let map = strict_object(body.as_bytes()).unwrap();
+        assert_eq!(map["éa水"], "🌍\n茶\"\\é");
+        assert_eq!(map["next"], 1);
+    }
+
+    #[test]
+    fn the_scanner_checks_escapes_even_when_discarding_values() {
+        for value in [r#""é\q""#, r#""🌍\ud800x""#, r#""é\u123茶""#, r#""茶\"#] {
+            assert_eq!(Scanner::new(value).scan(), Err(JsonError::Syntax));
+        }
     }
 
     #[test]

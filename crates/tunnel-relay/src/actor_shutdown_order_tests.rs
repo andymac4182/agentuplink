@@ -108,6 +108,7 @@ impl StopFixture {
             tls,
             PeerListenerConfig {
                 endpoint: server_endpoint,
+                tcp: None,
                 pins: SharedPeerPins::new(server_pins).expect("peer pins"),
                 limits,
             },

@@ -8,9 +8,6 @@ use crate::contract::{
     wire::{AgentActivityState, Descriptor, ManagedEndpoint, Origin, ReportedHost},
 };
 
-pub const CAPABILITY_ACTIVITY: &str = "agent_activity_notifications";
-pub const CAPABILITY_TUNNELS: &str = "managed_tunnels";
-
 pub const SCOPE_CONNECT: &str = "environment:connect";
 pub const SCOPE_STATUS: &str = "environment:status";
 pub const SCOPE_MOBILE: &str = "mobile:registration";

@@ -44,7 +44,8 @@ pub(super) async fn open(state: HttpState, mut request: Request) -> Response {
         parts.headers.remove(field);
     }
     parts.extensions.insert(Opening);
-    let addressed = parts.extensions.get::<Addressed>().cloned();
+    let mut addressed = parts.extensions.get::<Addressed>().cloned();
+    let held = addressed.as_mut().and_then(|it| it.held.take());
     let (to_device, body) = ChannelBody::channel(DEFAULT_BODY_QUEUE, None, None);
     let request = Request::from_parts(parts, Body::new(body));
     let target = PublicForwardTarget::HttpProxy;
@@ -60,7 +61,8 @@ pub(super) async fn open(state: HttpState, mut request: Request) -> Response {
         // exchange and with it the origin's connection.
         let spliced = async {
             if let Ok(connection) = connection.await {
-                let _ = websocket::splice(TokioIo::new(connection), to_device, from_device).await;
+                let connection = TokioIo::new(connection);
+                let _ = websocket::splice_consumer(connection, to_device, from_device, held).await;
             }
         };
         match &addressed {

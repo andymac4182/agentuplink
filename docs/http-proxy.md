@@ -446,9 +446,9 @@ Bodies cross the tunnel compressed with zstd. The origin and the caller still se
 | Catalog service record | `http_body_zstd = false` | on |
 | Exit configuration, `[limits]` | `http_body_zstd = false` | on |
 
-> **Turn it off for a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. An example is a page that shows a visitor's search text beside a session token. The tunnel cannot detect this.
+> **Turn it off for a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. An example is a page that shows a visitor's search text beside a session token. The tunnel cannot detect this, and since large `no-store` answers are compressed, `no-store` does not prevent it. [Which services should turn it off](compression.md#which-services-should-turn-it-off).
 
-Bodies that are likely to hold a password, a session or a token always stay plain: every call whose path is about signing in, tokens or keys, and every answer with `Set-Cookie` or `Cache-Control: no-store`. [The rule](compression.md#why-each-piece-stands-alone) goes by names, so it misses a token on a path that does not say so.
+Bodies that are likely to hold a password, a session or a token always stay plain: every call whose path is about signing in, tokens or keys, every answer with `Set-Cookie`, and every answer with `Cache-Control: no-store` that is shorter than 64 KiB. [The rule](compression.md#why-each-piece-stands-alone) goes by names, so it misses a token on a path that does not say so. It sees through a path that is encoded two or three times, and leaves one that is encoded more often plain.
 
 Turn it off for one service, while the relay runs:
 

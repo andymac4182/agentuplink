@@ -122,22 +122,14 @@ export class T3Host {
 
   /** `t3 connect link`, signed in to with a browser elsewhere. */
   async link() {
-    const output = await this.withPerson(["connect", "link", "--headless"], async (address) => {
-      const browser = this.stack.browser();
-      const page = await browser.visit(address);
-      const first = await browser.submit(page, {
-        user_code: page.body.match(/value="([A-Z]{4}-[A-Z]{4})"/)[1],
-      });
-      const question = await this.stack.asPerson(browser, first, this.authenticator);
-      const answer = await browser.submit(question, { answer: "yes" });
-      assert.match(answer.body, /The machine is signed in/);
-    });
+    const approve = (address) => this.stack.approve(address, this.authenticator);
+    const output = await this.withPerson(["connect", "link", "--headless"], approve);
     assert.match(output, /Relay client ready/);
     return output;
   }
 
-  /** `t3 serve`, up to its machine being online. */
-  async start() {
+  /** `t3 serve`, up to its machine being online, if the relay can tell. */
+  async start(online = true) {
     const port = await new Promise((resolve) => {
       const server = net.createServer().listen(0, "127.0.0.1", () => {
         const { port } = server.address();
@@ -158,7 +150,7 @@ export class T3Host {
     });
     this.environmentId = listed.environmentId;
     this.endpoint = listed.endpoint.httpBaseUrl;
-    await this.online();
+    if (online) await this.online();
   }
 
   async online(seconds = 60) {
