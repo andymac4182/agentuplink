@@ -1,3 +1,5 @@
+use bytes::BufMut;
+
 use super::BitWindow;
 
 #[derive(Debug, PartialEq)]
@@ -8,18 +10,85 @@ pub struct Error {
     text: String,
 }
 
-#[derive(Clone, Debug)]
+const MAX_CODE_BITS: u32 = 30;
+
 struct EncodeValue {
-    buffer: &'static [u8],
+    code: u32,
     bit_count: u32,
+    #[cfg(test)]
+    buffer: &'static [u8],
 }
 
+impl EncodeValue {
+    // The table lists full bytes followed by a right-aligned partial byte.
+    // Pack them once at compile time. Only the reference encoder needs the slices.
+    const fn new(bit_count: u32, buffer: &'static [u8]) -> Self {
+        assert!(bit_count > 0 && bit_count <= MAX_CODE_BITS);
+        let mut code = 0;
+        let mut remaining = bit_count;
+        let mut i = 0;
+        while i < buffer.len() {
+            let width = if remaining < 8 { remaining } else { 8 };
+            let part = buffer[i] as u32;
+            assert!(width > 0 && part < (1 << width));
+            code = (code << width) | part;
+            remaining -= width;
+            i += 1;
+        }
+        assert!(remaining == 0);
+        Self {
+            code,
+            bit_count,
+            #[cfg(test)]
+            buffer,
+        }
+    }
+}
+
+pub(super) fn encoded_len(input: &[u8]) -> Option<u64> {
+    // Bound the sum once so the inner loop need not check every addition.
+    if input.len() as u64 > u64::MAX / u64::from(MAX_CODE_BITS) {
+        return None;
+    }
+    let bits: u64 = input
+        .iter()
+        .map(|&byte| u64::from(HPACK_STRING[byte as usize].bit_count))
+        .sum();
+    Some(bits.div_ceil(8))
+}
+
+pub(super) fn write_encoded<B: BufMut>(input: &[u8], dst: &mut B) {
+    let mut bits = 0u64;
+    let mut pending = 0u32;
+    for &byte in input {
+        let entry = &HPACK_STRING[byte as usize];
+        // Only the low pending bits are live. At most 31 + 30 bits are needed.
+        bits = (bits << entry.bit_count) | u64::from(entry.code);
+        pending += entry.bit_count;
+        if pending >= 32 {
+            pending -= 32;
+            dst.put_u32((bits >> pending) as u32);
+        }
+    }
+
+    // HPACK pads the last partial byte with ones. Byte-aligned input gets no padding.
+    if pending != 0 {
+        let bytes = pending.div_ceil(8);
+        let pad = bytes * 8 - pending;
+        let tail = ((bits as u32) << pad) | ((1u32 << pad) - 1);
+        dst.put_slice(&tail.to_be_bytes()[4 - bytes as usize..]);
+    }
+}
+
+// Keep the original bit-window encoder as a differential test oracle.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 struct HuffmanEncoder {
     buffer_pos: BitWindow,
     buffer: Vec<u8>,
 }
 
+#[cfg(test)]
 impl HuffmanEncoder {
     fn new() -> HuffmanEncoder {
         HuffmanEncoder {
@@ -82,6 +151,7 @@ impl HuffmanEncoder {
 ///
 /// The bits to be written to are expected to be set to 1 when calling this function. Similarly,
 /// this function maintains the invariant that unused bits in the output bytes are set to 1.
+#[cfg(test)]
 fn write_bits(out: &mut [u8], pos: &BitWindow, value: u8) {
     debug_assert!(pos.bit < 8);
     debug_assert!(pos.count <= 8);
@@ -107,21 +177,42 @@ fn write_bits(out: &mut [u8], pos: &BitWindow, value: u8) {
     }
 }
 
+#[cfg(test)]
 const PAD_RIGHT: [u8; 9] = [0, 1, 3, 7, 15, 31, 63, 127, 255];
+#[cfg(test)]
 const PAD_LEFT: [u8; 9] = [0, 128, 192, 224, 240, 248, 252, 254, 255];
 
 macro_rules! bits_encode {
     [ $( ( $len:expr => [ $( $byte:expr ),* ] ), )* ] => {
         [ $(
-            EncodeValue{
-                buffer: &[ $( $byte as u8 ),* ],
-                bit_count: $len
-            } ,
+            EncodeValue::new($len, &[ $( $byte as u8 ),* ]),
         )* ]
     }
 }
 
-const HPACK_STRING: [EncodeValue; 256] = bits_encode![
+// Use the same canonical codes to build the one-byte decoder at compile time.
+pub(super) const fn short_codes() -> [(u8, u8); 256] {
+    let mut table = [(0, 0); 256];
+    let mut symbol = 0;
+    while symbol < CODES.len() {
+        let entry = &CODES[symbol];
+        if entry.bit_count <= 8 {
+            let tail_bits = 8 - entry.bit_count;
+            let start = (entry.code << tail_bits) as usize;
+            let mut index = start;
+            while index < start + (1 << tail_bits) {
+                table[index] = (symbol as u8, entry.bit_count as u8);
+                index += 1;
+            }
+        }
+        symbol += 1;
+    }
+    table
+}
+
+static HPACK_STRING: [EncodeValue; 256] = CODES;
+
+const CODES: [EncodeValue; 256] = bits_encode![
     ( 13 => [0b1111_1111, 0b0001_1000]),
     ( 23 => [0b1111_1111, 0b1111_1111, 0b0101_1000]),
     ( 28 => [0b1111_1111, 0b1111_1111, 0b1111_1110, 0b0000_0010]),
@@ -380,11 +471,13 @@ const HPACK_STRING: [EncodeValue; 256] = bits_encode![
     ( 26 => [0b1111_1111, 0b1111_1111, 0b1111_1011, 0b0000_0010]),
 ];
 
-pub trait HpackStringEncode {
+#[cfg(test)]
+trait HpackStringEncode {
     fn hpack_encode(&self) -> Result<Vec<u8>, Error>;
 }
 
-impl HpackStringEncode for Vec<u8> {
+#[cfg(test)]
+impl HpackStringEncode for [u8] {
     fn hpack_encode(&self) -> Result<Vec<u8>, Error> {
         let mut encoder = HuffmanEncoder::new();
         for code in self {
@@ -399,6 +492,93 @@ mod tests {
     #![allow(clippy::identity_op)]
 
     use super::*;
+    use proptest::prelude::{any, proptest};
+
+    fn compare(input: &[u8]) {
+        let expected = input.hpack_encode().unwrap();
+        assert_eq!(encoded_len(input), Some(expected.len() as u64));
+        let mut actual = Vec::new();
+        write_encoded(input, &mut actual);
+        assert_eq!(actual, expected, "input {input:?}");
+    }
+
+    #[test]
+    fn direct_matches_every_symbol_and_pair() {
+        compare(&[]);
+        for first in 0..=u8::MAX {
+            compare(&[first]);
+            for second in 0..=u8::MAX {
+                compare(&[first, second]);
+            }
+        }
+        compare(&(0..=u8::MAX).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn direct_covers_all_padding_and_word_boundaries() {
+        // Repeating a five-bit symbol reaches every bit offset modulo 32.
+        for len in 0..=64 {
+            let input = vec![b'a'; len];
+            compare(&input);
+            let mut actual = Vec::new();
+            write_encoded(&input, &mut actual);
+            let padding = (8 - len * 5 % 8) % 8;
+            if padding != 0 {
+                let mask = (1u8 << padding) - 1;
+                assert_eq!(actual.last().unwrap() & mask, mask);
+            }
+        }
+    }
+
+    fn check_segmented(input: &[u8], size: u8, flags: u8, split: usize) {
+        let payload = input.hpack_encode().unwrap();
+        let mut expected = Vec::new();
+        crate::qpack::prefix_int::encode(
+            size - 1,
+            flags << 1 | 1,
+            payload.len() as u64,
+            &mut expected,
+        );
+        expected.extend_from_slice(&payload);
+
+        let mut actual = vec![0; expected.len()];
+        let (head, rest) = actual.split_at_mut(split % (expected.len() + 1));
+        let (middle, tail) = rest.split_at_mut(3.min(rest.len()));
+        let mut dst = head.chain_mut(middle).chain_mut(tail);
+        super::super::encode(size, flags, input, &mut dst).unwrap();
+        assert_eq!(dst.remaining_mut(), 0);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn direct_handles_prefix_length_boundaries() {
+        // '&' is exactly eight bits in the HPACK table.
+        for (size, flags) in [(4, 0b0010), (6, 0b01), (8, 0)] {
+            let boundary = (1usize << (size - 1)) - 1;
+            for len in [
+                0,
+                boundary - 1,
+                boundary,
+                boundary + 1,
+                boundary + 127,
+                boundary + 128,
+            ] {
+                for split in 0..=8 {
+                    check_segmented(&vec![b'&'; len], size, flags, split);
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn direct_matches_arbitrary_strings_in_segmented_output(
+            input in proptest::collection::vec(any::<u8>(), 0..1025),
+            split in any::<usize>(),
+        ) {
+            check_segmented(&input, 8, 0, split);
+        }
+    }
 
     #[test]
     fn test_set_bits() {
