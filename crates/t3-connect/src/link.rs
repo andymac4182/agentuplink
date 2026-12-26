@@ -24,6 +24,7 @@ use tunnel_public::tenant::{Reserved, Wanted};
 
 use crate::{
     app::App,
+    machines,
     records::{Credential, EnvironmentIdentity, EnvironmentOwner, LinkChange, LinkOutcome},
     tokens,
 };
@@ -195,6 +196,7 @@ pub(crate) async fn link(
             capabilities: wanted,
             endpoint: &endpoint,
             endpoint_key: address.as_ref().map(|address| address.name.as_str()),
+            machine: machines::runs_on(app, identity).await,
             credential: stored,
             now,
         })
@@ -238,6 +240,13 @@ pub(crate) async fn unlink(
     let unlinked = app.store.unlink(user_id, environment_id).await?;
     // The host may have asked for its address back in between.
     app.end_named(&endpoint_key).await?;
+    if let Some(environment) = &unlinked {
+        let identity = EnvironmentIdentity {
+            environment_id,
+            public_key: &environment.public_key,
+        };
+        machines::unlinked(app, identity).await?;
+    }
     Ok(unlinked.is_some())
 }
 
