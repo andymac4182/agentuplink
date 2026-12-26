@@ -15,9 +15,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_cluster::membership::TrustedPublisherKey;
+use tunnel_protocol::congestion::MasqueCongestion;
 use tunnel_transport::{
-    PeerClient, PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, SpkiSha256,
-    spki_sha256_from_der,
+    PeerCarrier, PeerClient, PeerCongestion, PeerTcpListener, PeerTransportLimits,
+    RotatingPeerIdentity, SharedPeerPins, SpkiSha256, spki_sha256_from_der,
 };
 
 use crate::{
@@ -192,6 +193,32 @@ fn bind_peer_socket(address: std::net::SocketAddr) -> Result<std::net::UdpSocket
         )
         .into()
     })
+}
+
+/// Bind the private peer listener's TCP socket, for the carriers that use one.
+async fn bind_peer_tcp(address: std::net::SocketAddr) -> Result<TcpListener, StartupError> {
+    TcpListener::bind(address).await.map_err(|error| {
+        format!(
+            "the cluster peer listener could not bind its TCP socket ([cluster].peer_bind): {error}"
+        )
+        .into()
+    })
+}
+
+/// Say what the relays use between them, and what a network in the middle
+/// can see when the HTTP outside is not encrypted.
+fn report_peer_transports(dials: PeerCarrier, accepts: &[PeerCarrier]) {
+    let accepts = accepts
+        .iter()
+        .map(|carrier| carrier.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::info!(peer_transport = dials.as_str(), peer_accept = %accepts, "relay peer transports");
+    if dials.is_plain() || accepts.contains("-plain") {
+        tracing::warn!(
+            "relay peer traffic may use unencrypted HTTP: its contents stay encrypted between the relays, and the network can see that they are relays, when they talk and how much"
+        );
+    }
 }
 
 /// Start a QUIC endpoint for relay peers on [`bind_peer_socket`]'s socket: the
@@ -493,10 +520,14 @@ pub async fn start_cluster(
 
     let pins = SharedPeerPins::empty();
 
-    let peer_limits = PeerTransportLimits::default().with_timeouts(
+    let mut peer_limits = PeerTransportLimits::default().with_timeouts(
         Duration::from_secs(cluster.peer_idle_timeout_seconds),
         Duration::from_secs(cluster.peer_drain_timeout_seconds),
     )?;
+    peer_limits.congestion = match cluster.peer_congestion {
+        MasqueCongestion::Cubic => PeerCongestion::Cubic,
+        MasqueCongestion::Bbr => PeerCongestion::Bbr,
+    };
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.
@@ -516,13 +547,35 @@ pub async fn start_cluster(
         &options.node_id,
     )
     .await?;
-    let peer_server_endpoint = peer_endpoint(Some(peer_server_config), cluster.peer_bind)?;
+    let accepted = cluster.accepted_peer_transports();
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
+    let peer_server_endpoint = if accepted.contains(&PeerCarrier::Http3) {
+        peer_endpoint(Some(peer_server_config), cluster.peer_bind)?
+    } else {
+        peer_endpoint(None, client_bind)?
+    };
+    let peer_tcp_listener = if accepted
+        .iter()
+        .any(|carrier| *carrier != PeerCarrier::Http3)
+    {
+        Some(PeerTcpListener::new(
+            bind_peer_tcp(cluster.peer_bind).await?,
+            peer_identity.tcp_server_config(&peer_ca)?,
+            accepted,
+        ))
+    } else {
+        None
+    };
+    report_peer_transports(cluster.peer_transport, accepted);
     let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
     peer_client_endpoint.set_default_client_config(peer_client_config);
     let peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
-            .with_local_identity(Arc::clone(&peer_identity));
+            .with_local_identity(Arc::clone(&peer_identity))
+            .with_carrier(
+                cluster.peer_transport,
+                peer_identity.tcp_client_config(&peer_ca)?,
+            )?;
     let rekey = PeerRekey::new(
         Arc::clone(&peer_identity),
         Arc::clone(&membership),
@@ -604,6 +657,7 @@ pub async fn start_cluster(
         .await;
     let peer_listener = PeerListenerConfig {
         endpoint: peer_server_endpoint,
+        tcp: peer_tcp_listener,
         pins: pins.clone(),
         limits: peer_limits,
     };
@@ -926,8 +980,8 @@ async fn peer_refresh_loop(
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 result = peer.refresh_required_routes(targets) => {
-                    if result.is_err() {
-                        tracing::warn!("authenticated peer readiness probe failed");
+                    if let Err(error) = result {
+                        tracing::warn!(%error, peer_transport = peer.peer_transport().as_str(), "authenticated peer readiness probe failed");
                     }
                 }
             }

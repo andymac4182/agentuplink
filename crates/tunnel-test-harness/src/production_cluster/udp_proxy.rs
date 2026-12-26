@@ -4,6 +4,12 @@
 //! inspect application content.  Each client source address gets one
 //! connected upstream socket, so replies cannot be delivered to a different
 //! relay when several peer clients use the same advertised endpoint.
+//!
+//! When the relays use a TCP transport between them
+//! (`AGENTUPLINK_HARNESS_PEER_TRANSPORT`), the same port also forwards TCP.
+//! A cut holds its bytes back, as a network that loses every packet does.
+//! A cut of one client finds its TCP connections by the IP address, which each
+//! relay then has to itself.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,13 +22,16 @@ use std::{
 };
 
 use tokio::{
-    net::UdpSocket,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, watch},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+use tunnel_transport::PeerCarrier;
 
+use super::peer_transport_from_env;
 use crate::{HarnessError, Result};
 
 const MAX_CLIENT_FLOWS: usize = 32;
@@ -70,6 +79,8 @@ pub(crate) struct UdpFaultProxy {
     suppressed: Arc<AtomicUsize>,
     cancel: CancellationToken,
     task: Option<JoinHandle<Result<()>>>,
+    /// Forwards TCP while this lives.
+    _tcp: Option<JoinSet<()>>,
 }
 
 impl UdpFaultProxy {
@@ -92,6 +103,19 @@ impl UdpFaultProxy {
         crate::c11_capture::record_udp_endpoint_sentinel(address)?;
         let drop_packets = Arc::new(AtomicBool::new(false));
         let (drop_clients, drop_clients_rx) = watch::channel(HashSet::new());
+        let tcp = if peer_transport_from_env()? == PeerCarrier::Http3 {
+            None
+        } else {
+            let listener = TcpListener::bind(address).await?;
+            let mut tasks = JoinSet::new();
+            tasks.spawn(run_tcp(
+                listener,
+                server_address,
+                drop_packets.clone(),
+                drop_clients_rx.clone(),
+            ));
+            Some(tasks)
+        };
         let (drop_replies_to, blocked_replies) = watch::channel(None);
         let suppressed = Arc::new(AtomicUsize::new(0));
         let cancel = CancellationToken::new();
@@ -117,6 +141,7 @@ impl UdpFaultProxy {
             suppressed,
             cancel,
             task: Some(task),
+            _tcp: tcp,
         })
     }
 
@@ -182,6 +207,63 @@ impl Drop for UdpFaultProxy {
         self.cancel.cancel();
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+    }
+}
+
+async fn run_tcp(
+    listener: TcpListener,
+    server: SocketAddr,
+    all: Arc<AtomicBool>,
+    clients: watch::Receiver<HashSet<SocketAddr>>,
+) {
+    let mut flows = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((client, source)) = accepted else { return };
+                let (all, clients) = (all.clone(), clients.clone());
+                flows.spawn(async move {
+                    let cut = || {
+                        all.load(Ordering::Acquire)
+                            || clients.borrow().iter().any(|client| client.ip() == source.ip())
+                    };
+                    let Ok(server) = TcpStream::connect(server).await else { return };
+                    let _ = (client.set_nodelay(true), server.set_nodelay(true));
+                    let (client_read, client_write) = client.into_split();
+                    let (server_read, server_write) = server.into_split();
+                    tokio::join!(
+                        forward_tcp(client_read, server_write, &cut),
+                        forward_tcp(server_read, client_write, &cut),
+                    );
+                });
+            }
+            Some(_) = flows.join_next() => {}
+        }
+    }
+}
+
+async fn forward_tcp(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    cut: &impl Fn() -> bool,
+) {
+    let mut bytes = vec![0_u8; MAX_DATAGRAM_BYTES];
+    loop {
+        let read = from.read(&mut bytes).await;
+        while cut() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        match read {
+            Ok(length @ 1..) => {
+                if to.write_all(&bytes[..length]).await.is_err() {
+                    return;
+                }
+            }
+            Ok(0) | Err(_) => {
+                let _ = to.shutdown().await;
+                return;
+            }
         }
     }
 }

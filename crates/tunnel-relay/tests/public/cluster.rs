@@ -222,6 +222,7 @@ impl Pair {
                     start.devices,
                     PeerListenerConfig {
                         endpoint: peer.endpoint.clone(),
+                        tcp: None,
                         pins: SharedPeerPins::new(pins).expect("pins"),
                         limits,
                     },

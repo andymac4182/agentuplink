@@ -283,7 +283,7 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
         }
         let (target_rejected, target_responded, target_protocol_error, target_error) =
             if matches!(case, ResolverCase::PendingHeaders | ResolverCase::Malformed) {
-                let (mut send, mut recv) = timeout(BOUND, connection.inner.connection.open_bi()).await??;
+                let (mut send, mut recv) = timeout(BOUND, connection.inner.connection.quic().open_bi()).await??;
                 let bytes: &[u8] = if matches!(case, ResolverCase::Malformed) {
                     &[0, 0] // DATA before HEADERS is a genuine H3_FRAME_UNEXPECTED.
                 } else {
@@ -312,6 +312,7 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
             connection_close_before_cleanup: connection
                 .inner
                 .connection
+                .quic()
                 .close_reason()
                 .map(|error| error.to_string()),
             policy_calls: policy_calls.load(Ordering::Acquire),
@@ -499,6 +500,7 @@ async fn capacity_resolver_case(hold_finished_permit: bool) -> TestResult<Observ
             connection_close_before_cleanup: connection
                 .inner
                 .connection
+                .quic()
                 .close_reason()
                 .map(|error| error.to_string()),
             policy_calls: handler_calls.load(Ordering::Acquire),
@@ -632,14 +634,14 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
         .await?;
     let max_connections = limits().max_connections;
     assert_eq!(client.connections.available_permits(), max_connections - 1);
-    assert!(dialed.connection.close_reason().is_none());
+    assert!(dialed.connection.quic().close_reason().is_none());
 
     // Shutdown begins and completes with the dial still out: it has nothing
     // to join and forgets nothing.
     timeout(BOUND, client.shutdown()).await??;
-    assert!(dialed.connection.close_reason().is_none());
+    assert!(dialed.connection.quic().close_reason().is_none());
 
-    let quic = dialed.connection.clone();
+    let quic = dialed.connection.quic().clone();
     let retained = Arc::downgrade(&dialed);
     let result = timeout(BOUND, client.finish_dial(turn, dialed)).await?;
     assert!(

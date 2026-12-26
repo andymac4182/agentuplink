@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_transport::PeerCarrier;
 
 use crate::redis_connection::RedisTlsMaterialPaths;
 
@@ -614,14 +615,63 @@ pub struct ClusterConfig {
     /// relay retires it locally.  Defaults to 600 (`docs/cluster.md`).
     #[serde(default)]
     pub peer_rekey_overlap_seconds: Option<u64>,
+
+    /// What this relay reaches the other relays over (`docs/relay-mesh-http.md`):
+    /// `http3` (the default), `http2`, `http1`, `http2-plain` or
+    /// `http1-plain`. There is no fallback, so every other relay must accept
+    /// it. The relays' own mutual TLS runs end to end over each of them.
+    #[serde(default, deserialize_with = "peer_carrier")]
+    pub peer_transport: PeerCarrier,
+    /// What this relay accepts from the others. Absent, only
+    /// `peer_transport`. To change a running cluster, add the new one here on
+    /// every relay first, then change `peer_transport`.
+    #[serde(default, deserialize_with = "peer_carriers")]
+    pub peer_accept: Option<Vec<PeerCarrier>>,
+    /// How this relay slows down for loss when it sends to the others:
+    /// `cubic` (the default) or `bbr`, which keeps far more speed on a long
+    /// link that loses packets.
+    #[serde(default)]
+    pub peer_congestion: MasqueCongestion,
+}
+
+fn parse_carrier<E: serde::de::Error>(name: &str) -> Result<PeerCarrier, E> {
+    name.parse()
+        .map_err(|error| E::custom(format!("{name:?} {error}")))
+}
+
+fn peer_carrier<'de, D: serde::Deserializer<'de>>(input: D) -> Result<PeerCarrier, D::Error> {
+    parse_carrier(&String::deserialize(input)?)
+}
+
+fn peer_carriers<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Vec<PeerCarrier>>, D::Error> {
+    Vec::<String>::deserialize(input)?
+        .iter()
+        .map(|name| parse_carrier(name))
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 impl ClusterConfig {
+    /// The transports this relay accepts from the others.
+    #[must_use]
+    pub fn accepted_peer_transports(&self) -> &[PeerCarrier] {
+        self.peer_accept
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&self.peer_transport))
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_cluster_identifier(&self.deployment_id, "cluster.deployment_id")?;
         if self.peer_bind.port() == 0 {
             return Err(ConfigError::Invalid(
-                "cluster.peer_bind must use a nonzero UDP port",
+                "cluster.peer_bind must use a nonzero port",
+            ));
+        }
+        if self.accepted_peer_transports().is_empty() {
+            return Err(ConfigError::Invalid(
+                "cluster.peer_accept must name at least one transport",
             ));
         }
         validate_config_path(&self.peer_tls_cert_chain, "cluster.peer_tls_cert_chain")?;
@@ -2748,6 +2798,39 @@ consumer_tls_private_key = "consumer-key.pem"
         let rejected =
             ServeConfig::parse(&format!("device_masque = true\n{embedded}")).unwrap_err();
         assert!(rejected.to_string().contains("device_masque"));
+    }
+
+    #[test]
+    fn relays_use_http3_between_them_unless_configured() {
+        let cluster = |settings: &str| {
+            let table = format!("[cluster]\n{settings}");
+            ServeConfig::parse(&valid_cluster_toml().replacen("[cluster]", &table, 1))
+                .map(|config| config.cluster.expect("the table"))
+        };
+        let today = cluster("").unwrap();
+        assert_eq!(today.peer_transport, PeerCarrier::Http3);
+        assert_eq!(today.accepted_peer_transports(), [PeerCarrier::Http3]);
+        assert_eq!(today.peer_congestion, MasqueCongestion::Cubic);
+
+        // A relay accepts what it uses, and only that, unless told otherwise.
+        let plain = cluster("peer_transport = \"http1-plain\"\npeer_congestion = \"bbr\"");
+        let plain = plain.unwrap();
+        assert_eq!(plain.accepted_peer_transports(), [PeerCarrier::Http1Plain]);
+        assert_eq!(plain.peer_congestion, MasqueCongestion::Bbr);
+        let moving = cluster("peer_accept = [\"http3\", \"http2\"]").unwrap();
+        assert_eq!(moving.peer_transport, PeerCarrier::Http3);
+        assert_eq!(
+            moving.accepted_peer_transports(),
+            [PeerCarrier::Http3, PeerCarrier::Http2]
+        );
+
+        for refused in [
+            "peer_transport = \"http\"",
+            "peer_accept = [\"tcp\"]",
+            "peer_accept = []",
+        ] {
+            assert!(cluster(refused).is_err(), "{refused}");
+        }
     }
 
     fn origin_profile(pins: &str) -> String {

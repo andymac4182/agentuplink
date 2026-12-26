@@ -11,6 +11,8 @@ publish = false
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 bytes = "1.12.2"
+futures-util = { version = "0.3.34", features = ["sink"] }
+h2 = "0.4.21"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1.6.0"
@@ -18,10 +20,11 @@ hyper = { version = "1.13.1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.22", features = ["server-auto", "service", "tokio"] }
 quinn.workspace = true
 rustls.workspace = true
-socket2 = "0.6.7"
+socket2 = { version = "0.6.7", features = ["all"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "stream"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing = "0.1.45"
 
@@ -33,7 +36,6 @@ rustix = { version = "1.1.6", default-features = false, features = ["std"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 # HTTP/2 client, streamed bodies and body collection for the M6-C193
 # turnover tests; all already in Cargo.lock.
-futures-util = "0.3.34"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["client", "http1", "http2", "server"] }
 rcgen.workspace = true

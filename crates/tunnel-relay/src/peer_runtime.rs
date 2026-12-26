@@ -1453,6 +1453,12 @@ impl PeerRuntime {
         }
     }
 
+    /// What this relay reaches the others over.
+    #[must_use]
+    pub fn peer_transport(&self) -> tunnel_transport::PeerCarrier {
+        self.client.carrier()
+    }
+
     /// Publish a bounded observation of available peer transport capacity.
     pub async fn set_peer_capacity(&self, available: usize) {
         if let Some(readiness) = &self.readiness {
