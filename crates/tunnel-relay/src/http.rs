@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use crate::silence::Liveness as ControlLiveness;
 use axum::{
     Extension, Json, Router,
     body::to_bytes,
@@ -4556,7 +4557,8 @@ async fn handle_peer_device_control(
     let mut outbound = registration.rx;
     let mut cleanup = handle.control_cleanup_guard(key.clone());
     let peer_idle_timeout = recv.idle_timeout();
-    let mut last_peer_inbound = tokio::time::Instant::now();
+    let silence_check = registration.silence_check;
+    let mut liveness = ControlLiveness::with_idle(tokio::time::Instant::now(), peer_idle_timeout);
     let mut pings = peer_control_ping_ticker(peer_idle_timeout);
     let result: Result<(), PeerRuntimeError> = async {
         send.respond(StatusCode::OK).await?;
@@ -4565,20 +4567,28 @@ async fn handle_peer_device_control(
         loop {
             // A ticker or owner output must not restart the peer's receive
             // timeout. Keep one absolute deadline until a peer frame arrives.
-            let deadline = last_peer_inbound + peer_idle_timeout;
-            match next_peer_control_event(
-                recv.recv_message_until(deadline),
-                outbound.recv(),
-                &mut pings,
-                deadline,
-            )
-            .await
-            {
+            let deadline = liveness.deadline();
+            let event = tokio::select! {
+                biased;
+                event = next_peer_control_event(
+                    recv.recv_message_until(deadline),
+                    outbound.recv(),
+                    &mut pings,
+                    deadline,
+                ) => event,
+                // A new connection for this device was refused. Find out now
+                // whether anyone is still here.
+                () = silence_check.asked() => {
+                    liveness.ask(tokio::time::Instant::now());
+                    PeerControlEvent::Ping
+                }
+            };
+            match event {
                 PeerControlEvent::Inbound(inbound) => {
                     let Some(record) = inbound? else {
                         break;
                     };
-                    last_peer_inbound = tokio::time::Instant::now();
+                    liveness.observe_inbound(tokio::time::Instant::now());
                     if record.kind() != PeerRecordKind::CompleteControlText {
                         break;
                     }
@@ -5399,6 +5409,7 @@ async fn handle_control(
         return;
     }
     let mut rx = registration.rx;
+    let silence_check = registration.silence_check;
     // EC-061: the closure cause for this task body.  Every exit from the loop
     // below sets it before breaking, so the tuple names the structural reason
     // the socket stopped rather than being reconstructed afterwards.  It is
@@ -5467,6 +5478,12 @@ async fn handle_control(
             _ = pings.tick() => {
                 if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
             }
+            // A new connection for this device was refused. Find out now
+            // whether anyone is still here.
+            () = silence_check.asked() => {
+                liveness.ask(tokio::time::Instant::now());
+                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
+            }
             () = tokio::time::sleep_until(idle_deadline) => {
                 tracing::info!(
                     device_id = %key.device_id,
@@ -5485,33 +5502,6 @@ async fn handle_control(
     rx.close();
     while rx.try_recv().is_ok() {}
     finish_control_task(&handle, key, closure_cause, &mut cleanup).await;
-}
-
-/// Task row M6-C68: the idle deadline of one device control socket.
-///
-/// Only inbound frames move the deadline.  A relay write completes into the
-/// kernel's send buffer whether or not anyone is still at the other end, so
-/// it proves nothing about the path; the device's Pong to the relay's Ping
-/// does.
-#[derive(Clone, Copy, Debug)]
-struct ControlLiveness {
-    last_inbound: tokio::time::Instant,
-}
-
-impl ControlLiveness {
-    fn new(admitted_at: tokio::time::Instant) -> Self {
-        Self {
-            last_inbound: admitted_at,
-        }
-    }
-
-    fn observe_inbound(&mut self, at: tokio::time::Instant) {
-        self.last_inbound = self.last_inbound.max(at);
-    }
-
-    fn deadline(&self) -> tokio::time::Instant {
-        self.last_inbound + DEVICE_CONTROL_IDLE_TIMEOUT
-    }
 }
 
 /// The relay's keepalive on one device data socket (task row E1-10): a

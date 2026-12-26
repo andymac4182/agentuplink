@@ -67,6 +67,8 @@ def add_tunnel_transport(parser):
                         help="exit-to-relay transport on the direct local fixture, pinned without fallback")
     parser.add_argument("--masque-congestion", choices=["cubic", "bbr"], default="cubic",
                         help="congestion controller on both ends of the masque transport")
+    parser.add_argument("--tcp-congestion", choices=["system", "cubic", "bbr"], default="system",
+                        help="congestion controller on both ends of the websocket or masque-h2 transport, on Linux")
 
 
 def cli():
@@ -225,6 +227,7 @@ def parse_command(argv):
         args = parser.parse_args(["local", "--connection", "h2", "--profiles", options.payload, *workload])
         args.tunnel_transport = options.tunnel_transport
         args.masque_congestion = options.masque_congestion
+        args.tcp_congestion = options.tcp_congestion
         args.http_open_profile = options.http_open_profile
         args.observer, args.bin_dir, args.out = options.mode, options.bin_dir, options.out
         return args
@@ -260,6 +263,8 @@ def plan(args):
         args.http_open_reservations = True
     require(args.masque_congestion == "cubic" or args.tunnel_transport == "masque",
             "--masque-congestion requires --tunnel-transport masque.")
+    require(args.tcp_congestion == "system" or local and args.tunnel_transport != "masque",
+            "--tcp-congestion requires a local websocket or masque-h2 transport.")
     require(args.tunnel_transport == "websocket" or local and args.interrupt_kib is None and not args.fleet,
             "MASQUE transport comparisons require direct local exits without the WebSocket interruption proxy.")
     if args.redis_probe:
@@ -627,11 +632,11 @@ def delayed_recovery(layout, profile, after_kib, rtt_ms):
                 demo.prepare._write(path, source)
 
 
-def configure_local_transport(layout, transport, congestion="cubic"):
+def configure_local_transport(layout, transport, congestion="cubic", tcp_congestion="system"):
     """Pin the synthetic exits to a direct transport. Do not permit auto fallback."""
-    if transport == "websocket":
+    if transport == "websocket" and tcp_congestion == "system":
         return
-    require(transport in ("masque", "masque-h2"), "Choose an explicit local tunnel transport.")
+    require(transport in ("websocket", "masque", "masque-h2"), "Choose an explicit local tunnel transport.")
     updates = []
     for path in (layout.client_a_config, layout.client_b_config):
         source = path.read_text(encoding="utf-8")
@@ -645,10 +650,15 @@ def configure_local_transport(layout, transport, congestion="cubic"):
         if congestion != "cubic":
             parsed["connection"]["masque_congestion"] = congestion
             selected += f'\nmasque_congestion = "{congestion}"'
+        if tcp_congestion != "system":
+            parsed["connection"]["tcp_congestion"] = tcp_congestion
+            selected += f'\ntcp_congestion = "{tcp_congestion}"'
         updated = source.replace('transport = "websocket"', selected)
         require(tomllib.loads(updated) == parsed, "Unexpected local transport configuration.")
         updates.append((path, updated))
-    relay = {"device_masque": True}
+    relay = {} if transport == "websocket" else {"device_masque": True}
+    if tcp_congestion != "system":
+        relay["device_tcp_congestion"] = tcp_congestion
     if congestion != "cubic":
         relay["device_masque_congestion"] = congestion
     _apply_http_window_config(layout.root / "relay/relay.toml", relay,
@@ -1784,7 +1794,7 @@ def local(args, stages, report):
                 options["consumer_port"] = args.caller_port
             layout = demo._build_layout(Path(temp), bin_dir=binary_dir,
                                         consumer_algorithm=demo.prepare.ML_DSA_65, **options)
-            configure_local_transport(layout, args.tunnel_transport, args.masque_congestion)
+            configure_local_transport(layout, args.tunnel_transport, args.masque_congestion, args.tcp_congestion)
             if args.path_timing:
                 with (layout.root / "relay/redis/redis.conf").open("a", encoding="utf-8") as config:
                     config.write("\nlatency-monitor-threshold 5\n")
@@ -2287,6 +2297,8 @@ def main(argv=None):
         report["tunnelTransport"] = args.tunnel_transport
         if args.masque_congestion != "cubic":
             report["masqueCongestion"] = args.masque_congestion
+        if args.tcp_congestion != "system":
+            report["tcpCongestion"] = args.tcp_congestion
     if args.http_open_profile:
         report["httpOpenProfile"] = args.http_open_profile
     if args.min_early_percent is not None:

@@ -344,6 +344,7 @@ async fn h3_carries_bulk_messages_with_bbr_on_both_ends() {
     let bbr = QuicProfile {
         windows: WindowProfile::Large,
         congestion: MasqueCongestion::Bbr,
+        follow_network: false,
     };
     timeout(Duration::from_secs(20), async {
         let fixture = Fixture::start_quic(
@@ -388,6 +389,105 @@ async fn h3_carries_bulk_messages_with_bbr_on_both_ends() {
     })
     .await
     .expect("BBR echo timed out");
+}
+
+/// Forward datagrams to `server` and back. Each message on `moves` changes
+/// the address the server sees, as when a client changes network.
+async fn moving_path(server: u16, mut moves: mpsc::Receiver<()>) -> u16 {
+    let bind = || tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+    let near = bind().await.unwrap();
+    let mut far = bind().await.unwrap();
+    far.connect((Ipv4Addr::LOCALHOST, server)).await.unwrap();
+    let port = near.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut client = None;
+        let (mut out, mut back) = (vec![0; 65_535], vec![0; 65_535]);
+        loop {
+            tokio::select! {
+                received = near.recv_from(&mut out) => {
+                    let (len, from) = received.unwrap();
+                    client = Some(from);
+                    let _ = far.send(&out[..len]).await;
+                }
+                received = far.recv(&mut back) => {
+                    if let (Ok(len), Some(client)) = (received, client) {
+                        near.send_to(&back[..len], client).await.unwrap();
+                    }
+                }
+                moved = moves.recv() => {
+                    if moved.is_none() {
+                        return;
+                    }
+                    // The old address is gone, with whatever was on its way.
+                    far = bind().await.unwrap();
+                    far.connect((Ipv4Addr::LOCALHOST, server)).await.unwrap();
+                }
+            }
+        }
+    });
+    port
+}
+
+/// A device keeps its HTTP/3 connection when its address changes, if the
+/// relay allows it. Without that the relay ignores the new address.
+#[tokio::test]
+async fn h3_moves_to_another_address_only_where_the_relay_allows_it() {
+    timeout(Duration::from_secs(30), async {
+        for follow_network in [true, false] {
+            let quic = QuicProfile {
+                follow_network,
+                ..WindowProfile::Standard.into()
+            };
+            let fixture = Fixture::start_quic(
+                "device",
+                Arc::new(|incoming| {
+                    Box::pin(async move {
+                        let mut socket = incoming.accept(MAX_FRAME_LEN).await.expect("accept");
+                        while let Some(Ok(message)) = socket.next().await {
+                            if socket.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                }),
+                quic,
+            )
+            .await;
+            let (moves, moved) = mpsc::channel(1);
+            let port = moving_path(fixture.h3_port, moved).await;
+            let mut socket = connect_with_profile(
+                "127.0.0.1",
+                port,
+                fixture.client.clone(),
+                Role::Data,
+                Some("fixture"),
+                MAX_FRAME_LEN,
+                quic,
+            )
+            .await
+            .expect("dial");
+            for index in 0..3u8 {
+                let sent = Message::Binary(Bytes::from(vec![index; 60_000]));
+                socket.send(sent.clone()).await.unwrap();
+                let echo = timeout(Duration::from_secs(5), socket.next()).await;
+                if index == 0 || follow_network {
+                    let received = echo.expect("still connected").expect("open");
+                    assert_eq!(received.expect("echo"), sent);
+                } else {
+                    assert!(echo.is_err(), "the relay answers only the first address");
+                    break;
+                }
+                moves.send(()).await.unwrap();
+            }
+            // Its peer may never hear of the close, so do not wait for it.
+            drop(socket);
+            if follow_network {
+                fixture.shutdown().await;
+            }
+        }
+    })
+    .await
+    .expect("moving echo timed out");
 }
 
 /// Busy tunnels carry many acknowledgements and credit updates. On a distant

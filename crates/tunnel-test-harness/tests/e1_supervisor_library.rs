@@ -230,6 +230,8 @@ impl Deployment {
             .collect(),
             connection: ConnectionConfig {
                 masque_congestion: Default::default(),
+                tcp_congestion: Default::default(),
+                follow_network: false,
                 transport: Default::default(),
                 device_auth: DeviceAuth::KeyProof,
                 proxy: None,

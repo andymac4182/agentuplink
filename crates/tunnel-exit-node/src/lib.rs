@@ -1284,7 +1284,10 @@ async fn try_open_masque_socket(
                 role,
                 ticket,
                 max_message_size,
-                transport.masque_windows,
+                tunnel_masque::TcpProfile {
+                    windows: transport.masque_windows,
+                    congestion: transport.tcp_congestion,
+                },
             )
             .await
         } else {
@@ -1298,6 +1301,7 @@ async fn try_open_masque_socket(
                 tunnel_masque::QuicProfile {
                     windows: transport.masque_windows,
                     congestion: transport.masque_congestion,
+                    follow_network: transport.follow_network,
                 },
             )
             .await
@@ -1517,6 +1521,7 @@ async fn open_socket_noting_refusal(
             detail: sanitize_error(&error.to_string()),
         },
     })?;
+    choose_tcp_congestion(&socket, transport.tcp_congestion);
     #[cfg(feature = "masque")]
     let mut socket = ClientWebSocket::from(socket);
     #[cfg(not(feature = "masque"))]
@@ -1537,6 +1542,45 @@ async fn open_socket_noting_refusal(
     transport.pin_auto_transport(ConnectionTransport::WebSocket);
     Ok(socket)
 }
+
+/// The far and near addresses of a connection.
+type TcpPath = (std::net::SocketAddr, std::net::IpAddr);
+
+/// The path of a socket that runs on TCP. HTTP/3 has none here: it moves with
+/// the host by itself.
+fn tcp_path(socket: &ClientWebSocket) -> Option<TcpPath> {
+    #[cfg(feature = "masque")]
+    let socket = match socket {
+        ClientWebSocket::WebSocket(socket) => socket,
+        ClientWebSocket::Masque(socket) => return socket.tcp_path(),
+    };
+    let tcp = match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => stream,
+        MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
+        _ => return None,
+    };
+    Some((tcp.peer_addr().ok()?, tcp.local_addr().ok()?.ip()))
+}
+
+/// Apply `[connection] tcp_congestion`. A host that does not offer it keeps
+/// its own controller, and `connect` has already said so at startup.
+#[cfg(target_os = "linux")]
+fn choose_tcp_congestion(
+    socket: &tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    choice: tunnel_protocol::congestion::TcpCongestion,
+) {
+    let tcp = match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => stream,
+        MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
+        _ => return,
+    };
+    if let Some(name) = choice.kernel_name() {
+        let _ = socket2::SockRef::from(tcp).set_tcp_congestion(name.as_bytes());
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn choose_tcp_congestion<S>(_: &S, _: tunnel_protocol::congestion::TcpCongestion) {}
 
 async fn send_control_direct(
     socket: &mut ClientWebSocket,
@@ -3205,6 +3249,11 @@ pub const DEVICE_KEY_PROOF_UNEXPECTED_SCOPE: &str = "device key proof exchange";
 /// started on it.  Retryable: the path is dead, not the device.
 pub const DEVICE_SOCKET_SILENT_SCOPE: &str = "device socket receive deadline";
 
+/// The detail of the [`ClientError::Transport`] that ends a session on TCP
+/// because this host lost the address it connected from
+/// (`[connection] follow_network`). Retryable.
+pub const NETWORK_CHANGED: &str = "this host changed network";
+
 /// `Transport` scope of a `STREAM_FORGET` whose terminal proof was still
 /// waiting for the relay's final data-channel ACK when its bounded
 /// revalidation window ended (task row M6-C105). Everything but that ACK
@@ -4084,6 +4133,47 @@ mod tests {
         );
         drop(socket);
         server.await.expect("server task");
+    }
+
+    /// The exit's own TCP connection takes the chosen controller, or keeps
+    /// the host's where this process may not have it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_device_socket_takes_the_chosen_tcp_congestion() {
+        use tunnel_protocol::congestion::{TcpCongestion, tcp_warning};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        for choice in [TcpCongestion::Cubic, TcpCongestion::Bbr] {
+            let tcp = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
+            let name = |tcp: &tokio::net::TcpStream| {
+                let name = socket2::SockRef::from(tcp).tcp_congestion().expect("name");
+                String::from_utf8_lossy(&name)
+                    .trim_end_matches('\0')
+                    .to_owned()
+            };
+            let before = name(&tcp);
+            let socket = WebSocketStream::from_raw_socket(
+                MaybeTlsStream::Plain(tcp),
+                tokio_tungstenite::tungstenite::protocol::Role::Client,
+                None,
+            )
+            .await;
+            choose_tcp_congestion(&socket, choice);
+            let MaybeTlsStream::Plain(tcp) = socket.get_ref() else {
+                unreachable!("built from a plain stream");
+            };
+            let after = name(tcp);
+            if tcp_warning("test", choice).is_none() {
+                assert_eq!(Some(after.as_str()), choice.kernel_name());
+            } else {
+                // An administrator may still set it.
+                assert!(after == before || Some(after.as_str()) == choice.kernel_name());
+            }
+        }
     }
 
     /// Task row M6-C194 (a): a device upgrade refused by a relay listener

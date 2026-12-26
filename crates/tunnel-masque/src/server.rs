@@ -234,7 +234,7 @@ impl Server {
         server
             .transport_config(quic_config(quic))
             .max_incoming(limit)
-            .migration(false);
+            .migration(quic.follow_network);
         let endpoint = udp::server(server, addr).map_err(|_| Error::Transport)?;
         let local = endpoint.local_addr().map_err(|_| Error::Transport)?;
         Ok(Self {

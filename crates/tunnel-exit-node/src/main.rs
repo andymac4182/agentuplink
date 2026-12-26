@@ -930,6 +930,12 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
     {
         eprintln!("{warning}");
     }
+    if let Some(warning) = tunnel_protocol::congestion::tcp_warning(
+        "tunnel-exit-node",
+        config.connection.tcp_congestion,
+    ) {
+        eprintln!("{warning}");
+    }
     connect_profile(config, json, no_reconnect, stop).await
 }
 
