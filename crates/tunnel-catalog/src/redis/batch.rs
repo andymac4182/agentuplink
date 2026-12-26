@@ -350,6 +350,37 @@ mod tests {
         assert_eq!(turns.iter().sum::<usize>(), 2 + 5 + 2 + 1, "{turns:?}");
     }
 
+    /// A caller that goes after its command went out: Redis runs it, its reply
+    /// goes nowhere, and the others in the batch have theirs.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_that_leaves_takes_no_other_reply_with_it() {
+        let (connection, redis) = connect(Duration::from_millis(10)).await;
+        let ask = |word: &'static str| {
+            let connection = connection.clone();
+            tokio::spawn(async move { echo(&connection, word).await })
+        };
+        let first = [ask("a"), ask("b"), ask("c"), ask("d")];
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // All four are on their way.  The second goes.
+        first[1].abort();
+        let second = [ask("e"), ask("f"), ask("g")];
+        for (caller, word) in first.into_iter().zip(["a", "b", "c", "d"]) {
+            match caller.await {
+                Ok(answer) => assert_eq!(answer.unwrap(), word),
+                Err(gone) => assert!(gone.is_cancelled() && word == "b"),
+            }
+        }
+        for (caller, word) in second.into_iter().zip(["e", "f", "g"]) {
+            assert_eq!(caller.await.unwrap().unwrap(), word);
+        }
+        drop(connection);
+        let turns = tokio::time::timeout(DEADLINE, redis)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turns.iter().sum::<usize>(), 7, "{turns:?}");
+    }
+
     /// The connection ends with commands on their way and in the queue: each
     /// caller hears of it, and at once.
     #[tokio::test(start_paused = true)]
