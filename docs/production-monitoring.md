@@ -362,6 +362,21 @@ response head count, including application errors. Check refusals and
 timeouts separately. To measure a download after headers, use the
 [local caller and origin timing test](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back).
 
+### Calls that wait for a full relay
+
+A call that finds `max_pending_operations` used up [waits up to 2
+seconds](http-proxy.md#when-the-relay-itself-is-full). It adds one to one
+outcome of `tunnel_relay_call_wait_total` when that wait ends:
+
+| Outcome | What it means | What to do |
+| --- | --- | --- |
+| `admitted` | It got a place. | Nothing for short bursts. If the count keeps rising, raise `max_pending_operations`. |
+| `timed_out` | No place came free within 2 seconds. | Check Redis and the exits first: calls that wait for them hold the places. |
+| `line_full` | Calls that go first filled the line, or `max_waiting_calls` is 0. | As above. One caller can fill the line, and then loses its own newest calls. |
+| `caller_left` | The caller disconnected first. | Check the caller's timeout. |
+
+`tunnel_relay_call_wait_current` is the number of calls waiting now.
+
 ### Calls that wait for a full exit
 
 A proxy call to a full exit [waits briefly](http-proxy.md#when-an-exit-is-full).

@@ -130,6 +130,8 @@ async fn proxy_to(mut to: impl FnMut() -> u16 + Send + 'static) -> String {
                 }
                 assert!(head.starts_with(b"CONNECT "));
                 let mut relay = TcpStream::connect(("127.0.0.1", to)).await?;
+                client.set_nodelay(true)?;
+                relay.set_nodelay(true)?;
                 client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
                 tokio::io::copy_bidirectional(&mut client, &mut relay).await
             });
@@ -520,6 +522,7 @@ web_origins = ["https://app.example.test"]
             _ => &self.client_tls,
         };
         let tcp = TcpStream::connect(address).await.expect("dial");
+        tcp.set_nodelay(true).expect("nodelay");
         tokio_rustls::TlsConnector::from(tls.clone())
             .connect(name.to_owned().try_into().expect("name"), tcp)
             .await
@@ -827,6 +830,7 @@ impl Host {
             .route("/large", post(|body: Bytes| async move { body }))
             .route("/api/hooks/{hook}/{token}", any(hook))
             .route("/upload/{id}", post(upload))
+            .route("/slow/{id}", any(slow))
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(state);
         let task = tokio::spawn(async move {
@@ -1001,6 +1005,13 @@ async fn upload(
             StatusCode::BAD_REQUEST.into_response()
         }
     }
+}
+
+/// Note a request at once, and answer it after a second.
+async fn slow(State(state): State<HostState>, Path(id): Path<String>) -> &'static str {
+    state.hooks.send_modify(|hooks| hooks.push(id));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    "done"
 }
 
 /// Repeat what arrived.

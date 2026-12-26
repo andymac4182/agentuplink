@@ -343,7 +343,8 @@ impl PeerFaultCause {
             PeerRuntimeError::Membership(_) => Self::Membership,
             PeerRuntimeError::InvalidEndpoint(_) => Self::InvalidEndpoint,
             PeerRuntimeError::PeerIdentityMismatch => Self::IdentityMismatch,
-            PeerRuntimeError::Transport(error) => match error {
+            PeerRuntimeError::Transport(error) | PeerRuntimeError::NotReached(error) => match error
+            {
                 PeerTransportError::Timeout | PeerTransportError::Silent => Self::TransportTimeout,
                 PeerTransportError::GoAway => Self::TransportGoAway,
                 PeerTransportError::Cancelled => Self::TransportCancelled,

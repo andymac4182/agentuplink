@@ -206,6 +206,11 @@ impl DeviceTransport {
         Arc::clone(&self.tls)
     }
 
+    #[cfg(all(test, feature = "masque"))]
+    pub(crate) fn over(self, transport: ConnectionTransport) -> Self {
+        Self { transport, ..self }
+    }
+
     pub(crate) fn transport(&self) -> ConnectionTransport {
         self.auto_selected.get().copied().unwrap_or(self.transport)
     }

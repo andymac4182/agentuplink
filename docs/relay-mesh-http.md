@@ -14,9 +14,11 @@ what each costs and how it was measured.
 | It passes only unencrypted HTTP/1.1, with WebSockets | `http1-plain` |
 | A firewall lets through only TLS that announces HTTP/1.1 | `http1` |
 
-On a link of 20 ms or more that can lose packets, also set
-`peer_congestion = "bbr"`. It matters far more than the HTTP version: see
-[the results](#results).
+On a link of 20 ms or more that can lose packets, `peer_congestion = "bbr"`
+matters far more than the HTTP version: see [the results](#results). **Set it
+only where the relays have the whole path to themselves.** On a shared link it
+leaves almost nothing to other traffic, your own exits included: see
+[BBR beside other traffic](http-versions-with-loss.md#bbr-beside-other-traffic).
 
 ```toml
 [cluster]
@@ -32,13 +34,15 @@ your own server reads the same settings: see the
 - **Each pair of relays uses the first one of the list that works.** The next
   one is tried when a transport is refused, or has not answered after a second.
   A transport that connects and then keeps failing is not left for another one.
-- **The choice holds as long as the connection does.** When that ends, the next
-  one begins with the first of the list again, or with what worked last if that
-  was less than 30 seconds ago. So a pair that fell back stays there while its
-  connection lives, even when the preferred transport works again. Restart
-  either relay to go back sooner.
-- **A call stays where it began.** It is never sent again on another transport.
-  When a connection dies, the calls on it fail, as they do with one transport.
+- **It returns to a preferred one by itself.** While a relay uses another one,
+  it tries those before it again beside it: after 30 seconds, then after twice
+  as long each time, up to 10 minutes. One that keeps failing soon after such a
+  return is tried less and less often, so calls do not swing back and forth. It
+  only tries while two more connections to other relays may be opened, so that
+  it never takes the last one.
+- **New calls move and open ones stay.** A call is never sent again on another
+  transport. The old connection closes with its last call. When a connection
+  dies, the calls on it fail, as they do with one transport.
 - **Nothing outside the list is used.** Someone between two relays can block a
   transport and so choose among those listed, but nothing else. List a plain
   one only if you would also use it alone.
@@ -117,7 +121,8 @@ how the sender reacts to loss decides nearly everything.
 
 These numbers are from commit `67972212`, before HTTP/3 between relays got a
 smaller window for each stream, which slows one large HTTP/3 transfer. The
-others had 1.25 MB then and have 384 KiB now.
+others had 1.25 MB then and have 384 KiB now. For later numbers with 0 to 3%
+loss see [HTTP versions on links that lose packets](http-versions-with-loss.md).
 
 ### Far links
 
@@ -175,7 +180,9 @@ Those two transfers together, MB/s:
   for 4 MiB. Linux gives at most `net.core.rmem_max`, so
   [raise it](#tune-the-hosts).
 - **BBR** was 9 to 40 times faster at 80 ms with loss, on every version.
-  CUBIC takes each lost packet for a full network.
+  CUBIC takes each lost packet for a full network. It takes that
+  speed [from others on the same link](http-versions-with-loss.md#bbr-beside-other-traffic)
+  too.
 - **With BBR and loss, HTTP/3 has the lower delays.** On TCP one lost packet
   holds back every call behind it. HTTP/3 delays only the call that lost it.
 - **At 200 ms HTTP/3's small calls wait for a free stream.** A connection
@@ -291,7 +298,9 @@ TCP with a tuned host and 4 MiB for UDP.
 What this does not show:
 
 - **Real networks.** Loss came at random, not in bursts, and the rate never
-  changed. BBR was not run beside other traffic on the same link.
+  changed.
+- **BBR beside other traffic,** which is
+  [a run of its own](http-versions-with-loss.md#bbr-beside-other-traffic).
 - **Network cards** that do part of the work, and hosts with many cores.
 - **Whole relays at these loads.** The harness runs three real relays on each
   version and checks that they work, not how fast.

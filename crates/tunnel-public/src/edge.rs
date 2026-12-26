@@ -13,13 +13,16 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
     body::Body,
     response::{IntoResponse, Response},
 };
-use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header, uri::Authority};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header, uri::Authority,
+};
 use hyper_util::{
     client::legacy::{
         Client,
@@ -28,15 +31,16 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tunnel_connector::TunnelIo;
-use tunnel_http_bridge::PASSED_ERROR;
+use tunnel_http_bridge::{DEFAULT_DEADLINE, PASSED_ERROR};
 use uuid::Uuid;
 
 use crate::{
     config::HttpForward,
     share::Held,
-    tunnels::{HttpProxyTarget, TunnelError, Tunnels},
+    tunnels::{HttpProxyTarget, Lost, TunnelError, Tunnels, Unanswered},
 };
 
 /// For a client to see that its service has ended an upgraded connection.
@@ -159,6 +163,11 @@ impl Edge {
     }
 
     /// Send a request through the relay's HTTP proxy.
+    ///
+    /// The device may leave its relay with the request on its way.  A request
+    /// without a body is then sent once more, to wherever the device is by
+    /// then, if the service has not seen it or if it only reads.  Anything
+    /// else the service may have acted on, and its sender is told.
     async fn send_to_proxy(
         &self,
         target: HttpProxyTarget,
@@ -176,12 +185,61 @@ impl Edge {
         if let Some(length) = length {
             headers.insert(header::CONTENT_LENGTH, length.into());
         }
-        let answer = self.tunnels.proxy(target, request, ended, held).await?;
+        let began = Instant::now();
+        let (parts, body) = request.into_parts();
+        let spare = hyper::body::Body::is_end_stream(&body).then(|| parts.clone());
+        let request = Request::from_parts(parts, body);
+        let device = target.device_id;
+        let first = self
+            .tunnels
+            .proxy(target, request, ended.clone(), held.clone());
+        let answer = match (first.await, spare) {
+            (Ok(answer), _) => answer,
+            (Err(Unanswered { error, lost }), Some(spare)) if may_go_again(lost, &spare) => {
+                count(SENT_AGAIN);
+                tracing::debug!(
+                    device_id = %device,
+                    "public: the device's connection ended; the request is sent again"
+                );
+                let request = Request::from_parts(spare, Body::empty());
+                let again = self.send_again(device, request, (ended, held));
+                match timeout_at(began + CALL_DEADLINE, again).await {
+                    Ok(Some(answer)) => answer,
+                    // What happened first is the answer.
+                    Ok(None) | Err(_) => return Err(error),
+                }
+            }
+            (Err(Unanswered { error, .. }), _) => return Err(error),
+        };
         if answer.headers().contains_key(PASSED_ERROR) {
             return Err(TunnelError::OriginUnreachable);
         }
         let ended = Box::pin(self.streams.clone().cancelled_owned());
         Ok(answer.map(|body| Body::new(UntilEnded { body, ended })))
+    }
+
+    /// The second try of a request that the proxy lost.  The device may be at
+    /// a relay that does not know the proxy now.
+    async fn send_again(
+        &self,
+        device: Uuid,
+        request: Request<Body>,
+        (ended, held): (CancellationToken, Option<Arc<dyn Any + Send + Sync>>),
+    ) -> Option<Response> {
+        match self.tunnels.http_proxy(device).await {
+            Some(target) => {
+                let answer = self.tunnels.proxy(target, request, ended, held);
+                answer.await.ok()
+            }
+            // A WebSocket there needs the client's connection from the start.
+            None if request.headers().contains_key(header::UPGRADE) => None,
+            None => {
+                let mut answer = self.send_on_stream(device, request).await.ok()?;
+                // The proxy's sender would take it for the device's.
+                unmark_error(answer.headers_mut());
+                Some(answer)
+            }
+        }
     }
 
     /// Send a request over a connection of this edge's to the service.
@@ -372,6 +430,24 @@ impl Edge {
     }
 }
 
+/// How long after its first try the head of an answer may come: the proxy's
+/// own limit for a whole exchange.
+const CALL_DEADLINE: Duration = DEFAULT_DEADLINE;
+
+/// Whether a request without a body, whose connection to the device ended, may
+/// be sent a second time.
+fn may_go_again(lost: Option<Lost>, request: &http::request::Parts) -> bool {
+    match lost {
+        Some(Lost::Untouched) => true,
+        // As on a byte stream, never an upgrade: that opens something.
+        Some(Lost::Perhaps) => {
+            matches!(request.method, Method::GET | Method::HEAD)
+                && !request.headers.contains_key(header::UPGRADE)
+        }
+        None => false,
+    }
+}
+
 /// The bytes of an upgraded connection, both ways.  Once the service has ended
 /// it, nothing of the client's can reach it, and the place is given back: a
 /// client that ignores the end keeps nobody else out.
@@ -505,7 +581,11 @@ fn refusal_in(error: &(dyn std::error::Error + 'static)) -> Option<TunnelError> 
         if let Some(tunnel) = error.downcast_ref::<TunnelError>() {
             return Some(*tunnel);
         }
-        source = error.source();
+        // An I/O error's `source` leaves out the error it holds.
+        source = match error.downcast_ref::<std::io::Error>() {
+            Some(error) => error.get_ref().map(|error| error as _),
+            None => error.source(),
+        };
     }
     None
 }
@@ -582,14 +662,12 @@ impl tower::Service<Uri> for TunnelConnector {
                 .map(Authority::host)
                 .and_then(|host| host.parse().ok())
                 .ok_or(TunnelError::Down)?;
-            tunnels.open(id).await.map(|io| {
-                TokioIo::new(TunnelConnection {
-                    io,
-                    line: Line::New,
-                    unanswered_later: UnansweredLater::default(),
-                    ended: Box::pin(streams.cancelled_owned()),
-                })
-            })
+            Ok(TokioIo::new(TunnelConnection {
+                io: tunnels.open_ahead(id),
+                line: Line::New,
+                unanswered_later: UnansweredLater::default(),
+                ended: Box::pin(streams.cancelled_owned()),
+            }))
         })
     }
 }
@@ -739,6 +817,29 @@ mod tests {
                 from.unanswered_later(),
                 matches!(from, LaterWriting | LaterSent)
             );
+        }
+    }
+
+    #[test]
+    fn only_what_the_service_has_not_acted_on_goes_again() {
+        let ask = |method, upgrade: bool| {
+            let mut request = Request::builder().method(method);
+            if upgrade {
+                request = request.header(header::UPGRADE, "websocket");
+            }
+            request.body(()).expect("a request").into_parts().0
+        };
+        for (method, upgrade, perhaps) in [
+            (Method::GET, false, true),
+            (Method::HEAD, false, true),
+            (Method::GET, true, false),
+            (Method::POST, false, false),
+            (Method::DELETE, false, false),
+        ] {
+            let request = ask(method, upgrade);
+            assert!(may_go_again(Some(Lost::Untouched), &request));
+            assert_eq!(may_go_again(Some(Lost::Perhaps), &request), perhaps);
+            assert!(!may_go_again(None, &request));
         }
     }
 
