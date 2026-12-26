@@ -167,6 +167,10 @@ fn rendered() -> String {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
+        call_waits: LineTotals {
+            current: 5,
+            outcomes: [71, 72, 73, 74],
+        },
         exit_waits: ExitWaitTotals {
             current: 4,
             outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
@@ -522,6 +526,10 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             heads: 2,
             stage_microseconds: [11, 22, 33, 44, 55, 66],
         },
+        call_waits: LineTotals {
+            current: 5,
+            outcomes: [71, 72, 73, 74],
+        },
         exit_waits: ExitWaitTotals {
             current: 4,
             outcomes: [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61],
@@ -668,6 +676,11 @@ fn exit_waits_and_rotation_series_are_scraped() {
     let text = rendered();
     for line in [
         "tunnel_relay_exit_wait_current 4",
+        "tunnel_relay_call_wait_current 5",
+        "tunnel_relay_call_wait_total{outcome=\"admitted\"} 71",
+        "tunnel_relay_call_wait_total{outcome=\"timed_out\"} 72",
+        "tunnel_relay_call_wait_total{outcome=\"line_full\"} 73",
+        "tunnel_relay_call_wait_total{outcome=\"caller_left\"} 74",
         "tunnel_relay_exit_wait_total{outcome=\"admitted\"} 51",
         "tunnel_relay_exit_wait_total{outcome=\"timed_out\"} 52",
         "tunnel_relay_exit_wait_total{outcome=\"exit_queue_full\"} 53",

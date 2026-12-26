@@ -22,7 +22,7 @@ use std::{
     hash::Hash,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -37,6 +37,9 @@ use tunnel_catalog::CallerKey;
 /// beside what a caller waits for an answer.
 pub(super) const WAIT: Duration = Duration::from_secs(2);
 
+/// The line clears away calls that left once they are this part of it.
+const CLEAR_PART: usize = 8;
+
 type Grant = oneshot::Sender<OwnedSemaphorePermit>;
 
 struct Waiting<K> {
@@ -45,29 +48,115 @@ struct Waiting<K> {
     grant: Grant,
 }
 
+/// How a call that found the relay full went on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LineOutcome {
+    Admitted,
+    TimedOut,
+    /// The line was full of calls that go first, or there is none.
+    LineFull,
+    CallerLeft,
+}
+
+impl LineOutcome {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Admitted,
+        Self::TimedOut,
+        Self::LineFull,
+        Self::CallerLeft,
+    ];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::TimedOut => "timed_out",
+            Self::LineFull => "line_full",
+            Self::CallerLeft => "caller_left",
+        }
+    }
+}
+
+/// One relay's calls that found it full, for its metrics.
+#[derive(Debug, Default)]
+pub(crate) struct LineCounters {
+    current: AtomicU64,
+    outcomes: [AtomicU64; LineOutcome::ALL.len()],
+}
+
+/// A reading of [`LineCounters`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LineTotals {
+    pub(crate) current: u64,
+    /// In the order of [`LineOutcome::ALL`].
+    pub(crate) outcomes: [u64; LineOutcome::ALL.len()],
+}
+
+impl LineCounters {
+    pub(crate) fn totals(&self) -> LineTotals {
+        LineTotals {
+            current: self.current.load(Ordering::Relaxed),
+            outcomes: self
+                .outcomes
+                .each_ref()
+                .map(|it| it.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// One call that found the relay full, counted when it ends.
+struct Counted<'a> {
+    counters: &'a LineCounters,
+    outcome: LineOutcome,
+}
+
+impl<'a> Counted<'a> {
+    fn begin(counters: &'a LineCounters) -> Self {
+        counters.current.fetch_add(1, Ordering::Relaxed);
+        Self {
+            counters,
+            outcome: LineOutcome::CallerLeft,
+        }
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.counters.current.fetch_sub(1, Ordering::Relaxed);
+        self.counters.outcomes[self.outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// What the callers and the task that hands out places share.
 #[derive(Default)]
 struct Counts {
     /// Calls in the line now.
     waiting: AtomicUsize,
-    /// Calls that left since the task last cleared them away.
+    /// Calls that left without an answer since the task last cleared them away.
     left: AtomicUsize,
 }
 
 /// One call's stay in the line.
-struct Stay<'a>(&'a Counts);
+struct Stay<'a> {
+    counts: &'a Counts,
+    answered: bool,
+}
 
 impl<'a> Stay<'a> {
     fn begin(counts: &'a Counts) -> Self {
         counts.waiting.fetch_add(1, Ordering::AcqRel);
-        Self(counts)
+        Self {
+            counts,
+            answered: false,
+        }
     }
 }
 
 impl Drop for Stay<'_> {
     fn drop(&mut self) {
-        self.0.left.fetch_add(1, Ordering::Release);
-        self.0.waiting.fetch_sub(1, Ordering::AcqRel);
+        if !self.answered {
+            self.counts.left.fetch_add(1, Ordering::Release);
+        }
+        self.counts.waiting.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -91,22 +180,44 @@ impl<K: Copy + Eq + Hash + Send + 'static> CallLine<K> {
     }
 
     /// One of the relay's places, now or within [`WAIT`].
-    pub(crate) async fn place(&self, caller: K) -> Option<OwnedSemaphorePermit> {
+    pub(crate) async fn place(
+        &self,
+        caller: K,
+        counters: &LineCounters,
+    ) -> Option<OwnedSemaphorePermit> {
         // No call goes past one that waits.
         if self.counts.waiting.load(Ordering::Acquire) == 0
             && let Ok(place) = Arc::clone(&self.relay).try_acquire_owned()
         {
             return Some(place);
         }
+        let mut counted = Counted::begin(counters);
+        let place = self.wait(caller).await;
+        counted.outcome = match &place {
+            Ok(_) => LineOutcome::Admitted,
+            Err(refused) => *refused,
+        };
+        place.ok()
+    }
+
+    async fn wait(&self, caller: K) -> Result<OwnedSemaphorePermit, LineOutcome> {
         if self.length == 0 {
-            return None;
+            return Err(LineOutcome::LineFull);
         }
-        let _stay = Stay::begin(&self.counts);
+        let mut stay = Stay::begin(&self.counts);
         let (grant, granted) = oneshot::channel();
         let caller = Some(caller);
-        self.joining().try_send(Waiting { caller, grant }).ok()?;
+        let joined = self.joining().try_send(Waiting { caller, grant });
+        if joined.is_err() {
+            stay.answered = true;
+            return Err(LineOutcome::LineFull);
+        }
         // A place that arrives as the caller leaves goes back with `granted`.
-        tokio::time::timeout(WAIT, granted).await.ok()?.ok()
+        let Ok(place) = tokio::time::timeout(WAIT, granted).await else {
+            return Err(LineOutcome::TimedOut);
+        };
+        stay.answered = true;
+        place.map_err(|_| LineOutcome::LineFull)
     }
 
     /// One of the relay's places for a call that waited for a full exit and
@@ -158,6 +269,7 @@ async fn hand_out<K: Copy + Eq + Hash>(
 ) {
     loop {
         if line.is_empty() {
+            line.release();
             let Some(waiting) = joined.recv().await else {
                 return;
             };
@@ -188,11 +300,21 @@ struct Line<K> {
     held: usize,
     /// Whose turn it is. Each caller with a waiting call is here once.
     turns: VecDeque<K>,
-    calls: HashMap<K, VecDeque<Grant>>,
+    calls: HashMap<K, Calls>,
+    /// The callers with one waiting call, with two, and so on. The last is
+    /// never empty, so whoever has the most is found without a search.
+    levels: Vec<Vec<K>>,
     /// Calls that waited for a full exit before.  `held` leaves them out.
     again: VecDeque<Grant>,
     /// Whether the next place is for one of those.
     again_next: bool,
+}
+
+/// One caller's waiting calls, oldest first.
+struct Calls {
+    grants: VecDeque<Grant>,
+    /// Where the caller is in its level.
+    at: usize,
 }
 
 impl<K: Copy + Eq + Hash> Line<K> {
@@ -203,6 +325,7 @@ impl<K: Copy + Eq + Hash> Line<K> {
             held: 0,
             turns: VecDeque::new(),
             calls: HashMap::new(),
+            levels: Vec::new(),
             again: VecDeque::new(),
             again_next: true,
         }
@@ -212,6 +335,12 @@ impl<K: Copy + Eq + Hash> Line<K> {
         self.held == 0 && self.again.is_empty()
     }
 
+    /// Gives back all memory. For an empty line, so that a relay on which
+    /// nobody waits pays nothing for it.
+    fn release(&mut self) {
+        *self = Self::new(self.length, Arc::clone(&self.counts));
+    }
+
     /// Without room the grant is dropped, and that is the caller's answer.
     fn join(&mut self, Waiting { caller, grant }: Waiting<K>) {
         let Some(caller) = caller else {
@@ -219,46 +348,101 @@ impl<K: Copy + Eq + Hash> Line<K> {
             return;
         };
         if self.held >= self.length {
-            if self.counts.left.swap(0, Ordering::AcqRel) > 0 {
+            // The walk is paid for by the calls that it clears away.
+            let left = self.counts.left.load(Ordering::Acquire);
+            if left.saturating_mul(CLEAR_PART) >= self.length {
+                self.counts.left.fetch_sub(left, Ordering::AcqRel);
                 self.clear_left();
             }
             if self.held >= self.length && !self.make_room(caller) {
                 return;
             }
         }
+        self.add(caller, grant);
+    }
+
+    fn add(&mut self, caller: K, grant: Grant) {
         self.held += 1;
         if let Some(calls) = self.calls.get_mut(&caller) {
-            calls.push_back(grant);
+            calls.grants.push_back(grant);
+            let now = calls.grants.len();
+            self.change_level(caller, now - 1, now);
         } else {
+            let calls = Calls {
+                grants: VecDeque::from([grant]),
+                at: 0,
+            };
+            self.calls.insert(caller, calls);
             self.turns.push_back(caller);
-            self.calls.insert(caller, VecDeque::from([grant]));
+            self.change_level(caller, 0, 1);
+        }
+    }
+
+    /// `caller` had `before` waiting calls and has `now`.
+    fn change_level(&mut self, caller: K, before: usize, now: usize) {
+        if before > 0
+            && let Some(at) = self.calls.get(&caller).map(|calls| calls.at)
+        {
+            let level = &mut self.levels[before - 1];
+            level.swap_remove(at);
+            let moved = level.get(at).copied();
+            if let Some(moved) = moved.and_then(|moved| self.calls.get_mut(&moved)) {
+                moved.at = at;
+            }
+        }
+        if now > 0 {
+            if self.levels.len() < now {
+                self.levels.resize_with(now, Vec::new);
+            }
+            let level = &mut self.levels[now - 1];
+            if let Some(calls) = self.calls.get_mut(&caller) {
+                calls.at = level.len();
+            }
+            level.push(caller);
+        }
+        while self.levels.last().is_some_and(Vec::is_empty) {
+            self.levels.pop();
         }
     }
 
     /// Turns away the newest call of whoever has the most, unless `caller`
-    /// would have as many then.
+    /// would have as many then. Each time the two are closer than before, so
+    /// callers can't push each other out in turns.
     fn make_room(&mut self, caller: K) -> bool {
-        let own = self.calls.get(&caller).map_or(0, VecDeque::len);
-        let Some(most) = self.calls.values_mut().max_by_key(|calls| calls.len()) else {
-            return false;
-        };
-        if most.len() <= own + 1 {
+        let own = self
+            .calls
+            .get(&caller)
+            .map_or(0, |calls| calls.grants.len());
+        let most = self.levels.len();
+        if most <= own + 1 {
             return false;
         }
+        let Some(&other) = self.levels[most - 1].last() else {
+            return false;
+        };
         // It keeps at least one, so its turn stays.
-        most.pop_back();
+        if let Some(calls) = self.calls.get_mut(&other) {
+            calls.grants.pop_back();
+        }
         self.held -= 1;
+        self.change_level(other, most, most - 1);
         true
     }
 
     fn clear_left(&mut self) {
-        self.calls.retain(|_, calls| {
-            calls.retain(|grant| !grant.is_closed());
-            !calls.is_empty()
-        });
-        self.turns.retain(|caller| self.calls.contains_key(caller));
+        let turns = std::mem::take(&mut self.turns);
+        let mut calls = std::mem::take(&mut self.calls);
+        self.levels.clear();
+        self.held = 0;
+        for caller in turns {
+            let grants = calls.remove(&caller).map(|calls| calls.grants);
+            for grant in grants.into_iter().flatten() {
+                if !grant.is_closed() {
+                    self.add(caller, grant);
+                }
+            }
+        }
         self.again.retain(|grant| !grant.is_closed());
-        self.held = self.calls.values().map(VecDeque::len).sum();
     }
 
     /// To the next call in turn, and past those whose caller has left.
@@ -298,16 +482,19 @@ impl<K: Copy + Eq + Hash> Line<K> {
             let Some(calls) = self.calls.get_mut(&caller) else {
                 continue;
             };
+            let before = calls.grants.len();
             let mut handed = Err(place);
             while let Err(place) = handed {
-                let Some(grant) = calls.pop_front() else {
+                let Some(grant) = calls.grants.pop_front() else {
                     handed = Err(place);
                     break;
                 };
-                self.held -= 1;
                 handed = grant.send(place);
             }
-            if calls.is_empty() {
+            let now = calls.grants.len();
+            self.held -= before - now;
+            self.change_level(caller, before, now);
+            if now == 0 {
                 self.calls.remove(&caller);
             } else {
                 self.turns.push_back(caller);
@@ -355,7 +542,7 @@ mod tests {
         for number in 0..count {
             let line = Arc::clone(line);
             calls.spawn(async move {
-                let place = line.place(name).await;
+                let place = line.place(name, &LineCounters::default()).await;
                 (name.to_owned(), number, place)
             });
             settle().await;
@@ -366,10 +553,10 @@ mod tests {
     async fn without_a_line_a_full_relay_refuses_at_once() {
         let (line, mut taken) = full(2, 0);
         let began = Instant::now();
-        assert!(line.place("ann").await.is_none());
+        assert!(line.place("ann", &LineCounters::default()).await.is_none());
         assert_eq!(began.elapsed(), Duration::ZERO);
         taken.pop();
-        assert!(line.place("ann").await.is_some());
+        assert!(line.place("ann", &LineCounters::default()).await.is_some());
     }
 
     /// A stall as Redis has them: nobody is refused, and nothing stays behind.
@@ -393,13 +580,13 @@ mod tests {
     async fn a_call_waits_no_longer_than_it_may() {
         let (line, taken) = full(1, 4);
         let began = Instant::now();
-        assert!(line.place("ann").await.is_none());
+        assert!(line.place("ann", &LineCounters::default()).await.is_none());
         assert_eq!(began.elapsed(), WAIT);
         // The place that comes back now is nobody's.
         drop(taken);
         settle().await;
         assert_eq!(line.relay.available_permits(), 1);
-        assert!(line.place("ann").await.is_some());
+        assert!(line.place("ann", &LineCounters::default()).await.is_some());
     }
 
     /// A single call goes ahead of a caller's long row, and no new call goes
@@ -480,6 +667,97 @@ mod tests {
         }
     }
 
+    /// Refused callers that try again at once come to an end, with as many
+    /// calls each, and nobody goes round in circles.
+    #[tokio::test]
+    async fn callers_do_not_push_each_other_out_in_turns() {
+        const LENGTH: usize = 64;
+        let names = ["ann", "bob", "cat"];
+        let mut line = Line::new(LENGTH, Arc::default());
+        let mut waiting: Vec<(usize, oneshot::Receiver<_>)> = Vec::new();
+        let mut pushed_out = 0;
+        // Ann comes first and fills the line. Then all three ask for ever more.
+        for step in 0..10_000 {
+            let who = if step < LENGTH { 0 } else { step % names.len() };
+            let (grant, granted) = oneshot::channel();
+            line.join(Waiting {
+                caller: Some(names[who]),
+                grant,
+            });
+            waiting.push((who, granted));
+            let before = waiting.len();
+            waiting.retain_mut(|(_, granted)| {
+                matches!(granted.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+            });
+            assert!(before - waiting.len() <= 1, "one goes for one that comes");
+            if step >= LENGTH && waiting.last().is_some_and(|(last, _)| *last == who) {
+                pushed_out += 1;
+            }
+            assert_eq!(line.held, waiting.len());
+            assert_eq!(line.held, (step + 1).min(LENGTH));
+        }
+        let mut each = [0; 3];
+        for (who, _) in &waiting {
+            each[*who] += 1;
+        }
+        each.sort_unstable();
+        assert_eq!(each, [21, 21, 22]);
+        assert_eq!(line.levels.len(), 22);
+        println!("{pushed_out} came in past a full line");
+        // And all of it is given back.
+        let relay = Arc::new(Semaphore::new(1));
+        while !line.is_empty() {
+            line.hand(Arc::clone(&relay).try_acquire_owned().unwrap());
+            waiting.retain_mut(|(_, granted)| granted.try_recv().is_err());
+        }
+        assert!(waiting.is_empty() && line.levels.is_empty() && line.calls.is_empty());
+    }
+
+    /// What a walk over all callers would show: a newcomer costs the same
+    /// however many wait.
+    #[tokio::test]
+    async fn the_levels_agree_with_the_calls() {
+        const LENGTH: usize = 100;
+        let mut line = Line::<usize>::new(LENGTH, Arc::default());
+        let mut waiting = Vec::new();
+        let relay = Arc::new(Semaphore::new(1));
+        for step in 0..5_000_usize {
+            let caller = (step * step + step / 7) % 23;
+            let (grant, granted) = oneshot::channel();
+            line.join(Waiting {
+                caller: Some(caller),
+                grant,
+            });
+            waiting.push(granted);
+            if step % 3 == 0 {
+                // Some leave, and some get a place.
+                let at = (step * 31) % waiting.len();
+                drop(waiting.swap_remove(at));
+                line.counts.left.fetch_add(1, Ordering::Release);
+                line.hand(Arc::clone(&relay).try_acquire_owned().unwrap());
+            }
+            waiting.retain_mut(|granted| {
+                matches!(granted.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+            });
+            assert_eq!(line.turns.len(), line.calls.len());
+            assert!(line.held <= LENGTH);
+            assert_eq!(
+                line.held,
+                line.calls
+                    .values()
+                    .map(|calls| calls.grants.len())
+                    .sum::<usize>()
+            );
+            for (caller, calls) in &line.calls {
+                assert_eq!(line.levels[calls.grants.len() - 1][calls.at], *caller);
+            }
+            assert_eq!(
+                line.levels.iter().map(Vec::len).sum::<usize>(),
+                line.calls.len()
+            );
+        }
+    }
+
     /// A caller that leaves gives up its spot, and its place goes on.
     #[tokio::test(start_paused = true)]
     async fn a_call_whose_caller_left_holds_nothing() {
@@ -497,5 +775,29 @@ mod tests {
         }
         settle().await;
         assert_eq!(line.relay.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_wait_is_counted_by_how_it_ended() {
+        let counters = LineCounters::default();
+        let (line, taken) = full(1, 1);
+        {
+            let mut left = std::pin::pin!(line.place("ann", &counters));
+            assert!(futures_util::poll!(&mut left).is_pending());
+            assert_eq!(counters.totals().current, 1);
+        }
+        assert!(line.place("ann", &counters).await.is_none());
+        let (none, _taken) = full(1, 0);
+        assert!(none.place("ann", &counters).await.is_none());
+        let (place, ()) = tokio::join!(line.place("ann", &counters), async {
+            settle().await;
+            drop(taken);
+        });
+        assert!(place.is_some());
+        drop(place);
+        // A call that finds a place at once is not one of these.
+        assert!(line.place("ann", &counters).await.is_some());
+        let totals = counters.totals();
+        assert_eq!((totals.current, totals.outcomes), (0, [1, 1, 1, 1]));
     }
 }

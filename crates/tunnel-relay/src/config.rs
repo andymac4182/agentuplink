@@ -25,6 +25,9 @@ use crate::redis_connection::RedisTlsMaterialPaths;
 /// half of a relay's concurrent ingress.  A deployment with many tenants per
 /// relay can lower it deliberately.
 pub const DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER: usize = 64;
+/// A second of calls at a thousand a second, which is how long Redis can stand
+/// still before a call is refused.
+pub const DEFAULT_MAX_WAITING_CALLS: usize = 1_024;
 /// Hard ceiling for the per-owner consumer admission bound.  It matches the
 /// relay-global ceiling so the configuration cannot advertise a per-owner
 /// allowance the process bound could never grant.
@@ -155,7 +158,7 @@ impl Default for RelayLimits {
             max_streams_per_device: 64,
             max_pending_operations: 128,
             max_pending_operations_per_owner: DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER,
-            max_waiting_calls: 0,
+            max_waiting_calls: DEFAULT_MAX_WAITING_CALLS,
             max_waiting_per_exit: None,
             max_exit_wait: None,
             new_call_reserve: None,
@@ -1170,9 +1173,9 @@ pub struct ServeConfig {
     #[serde(default = "default_max_pending_operations_per_owner")]
     pub max_pending_operations_per_owner: usize,
     /// Calls that may wait up to 2 seconds for one of the relay's own
-    /// `max_pending_operations` places, `0..=8192`. Zero, the default,
+    /// `max_pending_operations` places, `0..=8192`. Absent, 1,024. Zero
     /// refuses them at once.
-    #[serde(default)]
+    #[serde(default = "default_max_waiting_calls")]
     pub max_waiting_calls: usize,
     /// HTTP proxy calls that may wait for one full exit, `0..=4096`. A tenant
     /// gets twice this and the relay four times this. Absent, 32, or 1,024
@@ -2491,6 +2494,10 @@ fn default_max_streams_per_device() -> usize {
 
 fn default_max_pending_operations() -> usize {
     RelayLimits::default().max_pending_operations
+}
+
+fn default_max_waiting_calls() -> usize {
+    DEFAULT_MAX_WAITING_CALLS
 }
 
 fn default_max_pending_operations_per_owner() -> usize {

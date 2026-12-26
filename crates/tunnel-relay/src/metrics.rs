@@ -45,7 +45,10 @@ use crate::{
     RelayHandle,
     body_zstd::{HopOutcome, SessionOutcome, StreamOutcome},
     health::ReadinessChecks,
-    http::exit_wait::{ExitWaitTotals, WaitOutcome},
+    http::{
+        call_line::{LineOutcome, LineTotals},
+        exit_wait::{ExitWaitTotals, WaitOutcome},
+    },
     peer_runtime::PeerRuntime,
     peer_transport_diagnostics::cells::{LabelTable, bump, read},
 };
@@ -353,6 +356,8 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) late_resets: u64,
     /// Proxy calls that found their exit full (M6-C829).
     pub(crate) exit_waits: ExitWaitTotals,
+    /// Calls that found the relay full (M6-C942).
+    pub(crate) call_waits: LineTotals,
     /// Process-wide body compression work.
     pub(crate) body_zstd: tunnel_http_bridge::BodyZstdTotals,
     /// Why sessions, streams and relay hops use it or not.
@@ -623,6 +628,28 @@ fn render_certificates(out: &mut Writer) {
             "tunnel_relay_certificate_not_after_seconds",
             &[("certificate", name)],
             u64::try_from(not_after).unwrap_or(0),
+        );
+    }
+}
+
+/// Calls that found the relay full.  Each ends with one `outcome`.
+fn render_call_waits(out: &mut Writer, waits: &LineTotals) {
+    gauge(
+        out,
+        "tunnel_relay_call_wait_current",
+        "Calls waiting for one of this relay's places now.",
+        waits.current,
+    );
+    out.family(
+        "tunnel_relay_call_wait_total",
+        "counter",
+        "Calls that found this relay full, by how the wait ended.",
+    );
+    for (outcome, total) in LineOutcome::ALL.into_iter().zip(waits.outcomes) {
+        out.sample(
+            "tunnel_relay_call_wait_total",
+            &[("outcome", outcome.label())],
+            total,
         );
     }
 }
@@ -1444,6 +1471,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     }
 
     render_exit_waits(&mut out, &input.exit_waits);
+    render_call_waits(&mut out, &input.call_waits);
     render_body_zstd(&mut out, &input.body_zstd, &input.body_zstd_outcomes);
     render_rotation_freeze_hold(&mut out, &snapshot.rotation_freeze_hold);
     render_warm_candidates(&mut out, &snapshot.warm_candidates);
@@ -1627,6 +1655,11 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         snapshot: &snapshot,
         local_proxy: state.handle.http_forward_diagnostics().local_proxy_totals(),
         late_resets: state.handle.http_forward_diagnostics().late_resets(),
+        call_waits: state
+            .handle
+            .http_forward_diagnostics()
+            .call_waits()
+            .totals(),
         exit_waits: state
             .handle
             .http_forward_diagnostics()

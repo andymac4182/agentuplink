@@ -2534,7 +2534,7 @@ pub(crate) async fn http_forward_route(
 /// `ANY /*path` in the HTTP-only proxy router.
 pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Request) -> Response {
     if websocket::is_opening(&request) {
-        return websocket::open(state, request).await;
+        return Box::pin(websocket::open(state, request)).await;
     }
     http_forward_route_inner(state, request, PublicForwardTarget::HttpProxy).await
 }
@@ -3060,7 +3060,7 @@ async fn http_forward_route_inner(
     mut request: Request,
     target: PublicForwardTarget,
 ) -> Response {
-    let mut stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
+    let stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
@@ -3081,7 +3081,7 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     }
-    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    let (Some(_), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
         return gateway_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "AUTHORIZATION_UNAVAILABLE",
@@ -3101,9 +3101,47 @@ async fn http_forward_route_inner(
         Ok(claims) => claims,
         Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
     };
-    let Some(mut permit) = state.scoped_admission.relay_place(claims.caller()).await else {
+    let caller = claims.caller();
+    let Some(permit) = state.relay_place(caller).await else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
+    drop(authorization);
+    // What a running call needs is large, and a waiting one does without it.
+    let known = KnownCall {
+        exports,
+        target,
+        addressed,
+        claims,
+        permit,
+        stage_start,
+    };
+    Box::pin(forward_with_place(state, request, known)).await
+}
+
+/// A call whose caller is known and which has one of the relay's places.
+struct KnownCall {
+    exports: HttpForwardExports,
+    target: PublicForwardTarget,
+    addressed: Option<Addressed>,
+    claims: tunnel_catalog::ValidatedClaims,
+    permit: OwnedSemaphorePermit,
+    stage_start: Option<Instant>,
+}
+
+async fn forward_with_place(state: HttpState, request: Request, known: KnownCall) -> Response {
+    let KnownCall {
+        exports,
+        target,
+        addressed,
+        claims,
+        mut permit,
+        mut stage_start,
+    } = known;
+    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+        return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched");
+    };
+    let proxy_only = is_http_proxy_only(&exports);
+    let headers = request.headers();
     // Parse the selector once. Keep malformed-target errors behind the
     // bearer challenge. Only a scoped and verified request can combine the
     // identity and selection reads, and a group's only on a local-only relay.
@@ -6925,5 +6963,43 @@ mod interruption_tests {
                 execution: Execution::NotDispatched,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod waiting_size_tests {
+    use super::*;
+
+    fn size1<A, R>(_: impl Fn(A) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    fn size2<A, B, R>(_: impl Fn(A, B) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    fn size3<A, B, C, R>(_: impl Fn(A, B, C) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    fn size4<A, B, C, D, R>(_: impl Fn(A, B, C, D) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    /// A handler is allocated whole when its request comes in, and a thousand
+    /// may wait for a place. What only a running call needs comes later.
+    #[test]
+    fn a_waiting_call_is_small() {
+        let sizes = [
+            ("proxy", size2(http_proxy_route)),
+            ("service", size3(http_forward_route)),
+            ("devices", size2(super::super::list_devices)),
+            ("services", size3(super::super::list_services)),
+            ("echo", size4(super::super::echo)),
+        ];
+        println!("{sizes:?}, running {}", size3(forward_with_place));
+        for (name, size) in sizes {
+            assert!(size <= 4_096, "{name} takes {size} bytes");
+        }
     }
 }

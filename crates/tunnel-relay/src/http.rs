@@ -708,11 +708,6 @@ impl ScopedAdmission {
         })
     }
 
-    /// One of the relay's own places, after a short wait if it is full.
-    pub(crate) async fn relay_place(&self, caller: CallerKey) -> Option<OwnedSemaphorePermit> {
-        self.line.place(caller).await
-    }
-
     /// Places for calls whose caller has left.
     fn abandoned(&self) -> Arc<Semaphore> {
         Arc::clone(&self.abandoned)
@@ -920,6 +915,14 @@ impl Drop for ScopedAdmissionPermit {
         }
         self.signal.released.fetch_add(1, Ordering::Release);
         self.signal.wake.notify_one();
+    }
+}
+
+impl HttpState {
+    /// One of the relay's own places, after a short wait if it is full.
+    pub(crate) async fn relay_place(&self, caller: CallerKey) -> Option<OwnedSemaphorePermit> {
+        let counters = self.handle.http_forward_diagnostics().call_waits();
+        self.scoped_admission.line.place(caller, counters).await
     }
 }
 
@@ -1320,7 +1323,7 @@ async fn list_devices(State(state): State<HttpState>, headers: HeaderMap) -> Res
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    let Some(_permit) = state.scoped_admission.relay_place(claims.caller()).await else {
+    let Some(_permit) = state.relay_place(claims.caller()).await else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let principal = match resolve(&state, claims, "devices").await {
@@ -1353,7 +1356,7 @@ async fn list_services(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    let Some(_permit) = state.scoped_admission.relay_place(claims.caller()).await else {
+    let Some(_permit) = state.relay_place(claims.caller()).await else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let principal = match resolve(&state, claims, "services").await {
@@ -1425,7 +1428,7 @@ async fn echo(
         Ok(claims) => claims,
         Err(error) => return consumer_authentication_response(&error, "echo"),
     };
-    let Some(_permit) = state.scoped_admission.relay_place(claims.caller()).await else {
+    let Some(_permit) = state.relay_place(claims.caller()).await else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let validated = match oidc
@@ -1804,7 +1807,7 @@ async fn echo_stream(
         Ok(claims) => claims,
         Err(error) => return consumer_authentication_response(&error, "stream"),
     };
-    let Some(permit) = state.scoped_admission.relay_place(claims.caller()).await else {
+    let Some(permit) = state.relay_place(claims.caller()).await else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     let validated = match oidc

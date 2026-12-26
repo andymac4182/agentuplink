@@ -509,7 +509,7 @@ async fn serve_descriptor(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    let Some(_permit) = state.scoped_admission.relay_place(claims.caller()).await else {
+    let Some(_permit) = state.relay_place(claims.caller()).await else {
         return fs_error(
             StatusCode::TOO_MANY_REQUESTS,
             "RESOURCE_EXHAUSTED",
@@ -597,7 +597,7 @@ async fn upgrade_session(
         Ok(claims) => claims,
         Err(response) => return response,
     };
-    let Some(permit) = state.scoped_admission.relay_place(claims.caller()).await else {
+    let Some(permit) = state.relay_place(claims.caller()).await else {
         return fs_error(
             StatusCode::TOO_MANY_REQUESTS,
             "RESOURCE_EXHAUSTED",

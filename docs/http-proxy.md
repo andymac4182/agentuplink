@@ -296,8 +296,8 @@ in-flight response.
   this relay, a new group request can go to B. When no permitted
   candidate has a free slot, the call [waits briefly](#when-an-exit-is-full).
   After that the relay returns HTTP 429 with `ADMISSION_LIMIT`
-  and `not_dispatched`. A full relay can also reject the request at its
-  global limit. It checks the token's signature first, so a request without a
+  and `not_dispatched`. A full relay lets the request [wait
+  too](#when-the-relay-itself-is-full), and rejects it when it finds no place. It checks the token's signature first, so a request without a
   valid token gets `401` there too and takes no slot. Each relay tracks its own slots. This check cannot predict
   a later refusal at a remote owner, on the stream or at the destination.
 - Each relay keeps up to 1,024 independent round-robin positions. A restart
@@ -340,7 +340,7 @@ The relay's metrics [count how each wait ended](production-monitoring.md#calls-t
 and how long it took.
 
 To turn the wait off, set either setting to `0`. A full exit then refuses at
-once. Other routes, such as MCP, always refuse at once.
+once. Other routes, such as MCP, always refuse a call to a full exit at once.
 
 `max_pending_operations` limits the running calls on the whole relay. It can be
 1 to 8,192, and at least 512 with `small-256`. Its default stays 128. Raise it
@@ -358,15 +358,12 @@ with calls to many exits that are not full.
 
 ### When the relay itself is full
 
-A relay runs `max_pending_operations` calls at once and refuses the next one
-with `429 ADMISSION_LIMIT`. Every running call may be waiting for Redis. At
-1,000 calls a second, a silence of 1.2 seconds therefore refuses about 1,000
-calls with the default of 128.
-
-`max_waiting_calls` lets such calls wait instead, up to 2 seconds, in a line of
-that length. It can be 0 to 8,192. The default is 0, which refuses at once. It
-covers the HTTP proxy, MCP, the echo routes, the filesystem and the lists of
-devices and services.
+A relay runs `max_pending_operations` calls at once. The next ones wait up to 2
+seconds in a line of `max_waiting_calls`, and get `429 ADMISSION_LIMIT` when the
+line is full or their time is over. It can be 0 to 8,192. The default is 1,024,
+which covers a second of silence from Redis at 1,000 calls a second. `0` refuses
+such calls at once. The line covers the HTTP proxy, MCP, the echo routes, the
+filesystem and the lists of devices and services.
 
 - The relay has read no body and asked Redis nothing for a waiting call. It
   costs about 50 KiB of memory with a small head, so a full line of 1,024 costs
