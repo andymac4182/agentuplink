@@ -55,6 +55,27 @@ fn setup_error(connection: &quinn::Connection) -> Error {
         .unwrap_or(Error::Transport)
 }
 
+/// The relay is there and has no place for one more connection just now.
+fn is_refused(error: &ConnectionError) -> bool {
+    matches!(error, ConnectionError::ConnectionClosed(close)
+        if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED)
+}
+
+/// Between two tries at a full relay, at first and at most. The places are
+/// for connections that are being set up, so one is free again soon.
+const FULL: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(1));
+
+/// Between half of it and all of it, so that a crowd spreads.
+fn spread(delay: Duration) -> Duration {
+    let mut random = [0];
+    // Without randomness the whole delay is as good.
+    let part = match aws_lc_rs::rand::fill(&mut random) {
+        Ok(()) => f64::from(random[0]) / 255.0,
+        Err(_) => 1.0,
+    };
+    delay.mul_f64(0.5 + part / 2.0)
+}
+
 // Bound the UDP probe even for dual-stack names. Try one address per
 // family sequentially to preserve the socket budget during rotation.
 // Stop immediately on authentication or protocol errors. A replacement
@@ -97,24 +118,34 @@ async fn open_quic(
             Err(_) => return Err(Error::Transport),
         };
         let local = endpoint.local_addr().map_err(|_| Error::Transport)?;
-        let mut connecting = endpoint
-            .connect_with(config.clone(), address, host)
-            .map_err(|_| Error::Transport)?;
-        // The budget is for silence. A relay that has answered is there, and
-        // giving up on it now would waste the work that both have done.
-        // `SETUP` bounds the rest.
-        if timeout(interval, connecting.handshake_data())
-            .await
-            .is_err()
-        {
-            continue;
-        }
-        match connecting.await {
-            Ok(connection) => return Ok((endpoint, local, connection)),
-            Err(error) => match connection_error(error) {
-                Error::Unavailable => continue,
-                other => return Err(other),
-            },
+        let mut full = FULL.0;
+        loop {
+            let mut connecting = endpoint
+                .connect_with(config.clone(), address, host)
+                .map_err(|_| Error::Transport)?;
+            // The budget is for silence. A relay that has answered is there, and
+            // giving up on it now would waste the work that both have done.
+            // `SETUP` bounds the rest.
+            if timeout(interval, connecting.handshake_data())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            match connecting.await {
+                Ok(connection) => return Ok((endpoint, local, connection)),
+                // No request has been sent. A device whose second connection
+                // is refused would otherwise lose the session that its first
+                // one was just admitted to, and find it in its way.
+                Err(error) if is_refused(&error) => {
+                    tokio::time::sleep(spread(full)).await;
+                    full = FULL.1.min(full * 2);
+                }
+                Err(error) => match connection_error(error) {
+                    Error::Unavailable => break,
+                    other => return Err(other),
+                },
+            }
         }
     }
     Err(Error::Unavailable)

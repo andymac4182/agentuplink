@@ -298,15 +298,18 @@ async fn an_accepted_association_leaves_its_place_to_the_next() {
                 })
                 .collect();
             tokio::time::sleep(Duration::from_secs(1)).await;
-            assert!(
-                fixture
-                    .dial(carrier, Role::Data, Some("stay"))
-                    .await
-                    .is_err(),
-                "{carrier:?} must refuse while its places are taken"
-            );
+            let mut late = Box::pin(fixture.dial(carrier, Role::Data, Some("stay")));
+            let first = timeout(Duration::from_millis(500), &mut late).await;
+            match carrier {
+                Carrier::H2 => assert!(matches!(first, Ok(Err(_))), "no place is free"),
+                // It asks again, and has the first place that comes back.
+                Carrier::H3 => assert!(first.is_err(), "no place is free"),
+            }
             for task in waiting {
                 task.abort();
+            }
+            if matches!(carrier, Carrier::H3) {
+                late.await.expect("a place is free again");
             }
         }
         fixture.shutdown().await;
