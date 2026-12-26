@@ -170,6 +170,7 @@ jobs:
           python3 -I -B scripts/test_http_load_udp.py
           python3 -I -B scripts/test_http_load_redis_probe.py
           python3 -I -B scripts/test_http_load_packets.py
+          python3 -I -B scripts/test_http_load_slow_start.py
           python3 -I -B scripts/test_http_load_transports.py
           python3 -I -B scripts/test_http_load_matrix.py
           python3 -I -B scripts/test_http_load_receipts.py

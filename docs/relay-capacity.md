@@ -64,7 +64,8 @@ allows 20,000 open files for a process, and the others need two each.
 | Redis commands a second, idle | 4,900 | 24,300 | 48,400 | 97,100 |
 | Time to connect the new ones at 150 a second (s) | 7 | 28 | 61 | 94 |
 
-No exit lost its session in any step. Redis counts each command inside a script,
+No exit lost its session in any step. The relay takes about half of this memory since the changes under
+[Memory for an exit](#memory-for-an-exit). Redis counts each command inside a script,
 so these are about five for each round trip.
 
 Since then an idle relay asks Redis one question for all its exits, and a script
@@ -129,6 +130,13 @@ of them with the exits' own side of the handshakes. An exit over HTTP/3
 notices a crash only after 25 s without an answer; one over WebSocket or HTTP/2
 at once.
 
+That was before handshakes, claims and retries were changed on 2026-12-26. Since
+then 10,000 exits, 5,500 of them over HTTP/3 and 2,000 T3 Connect machines, were
+all connected again after 19.4 to 20.0 s in five crashes of five. The last had
+answered a call after 24.4 to 25.0 s. The relay used 1.5 cores and the exits 1.9
+of the same four. 20,000 have not been measured since, because this computer
+can't hold their side of the handshakes too.
+
 When 1,000 or 2,000 exits of one kind dropped at the same moment, the
 others kept their sessions.
 
@@ -185,31 +193,98 @@ would save a whole handshake for each join. It needs a new protocol feature (M6-
 
 ### Memory for an exit
 
-The relay's whole memory with 1,000 idle exits of one kind, for each exit:
+What one more idle exit adds to the relay's memory, from two counts of each
+kind (1,000 and 4,000 over WebSocket and T3 Connect, 500 and 2,000 over the
+others), on December 26, 2026:
 
 | Transport | Before (KiB) | After (KiB) |
 | --- | ---: | ---: |
-| WebSocket | 255 | 123 |
-| T3 Connect | not possible | 129 |
-| HTTP/2 | 226 | 197 |
-| HTTP/3 | 263 | 228 |
+| WebSocket | 93 | 59 |
+| T3 Connect | 99 | 39 |
+| HTTP/2 | 170 | 150 |
+| HTTP/3 | 201 | 89 |
 
-"Before" is main at `2a3905c7`, with 4,096 listener connections. It cannot hold
-1,000 T3 Connect machines behind one address.
+"Before" is main at `4a0c50c4`. The second mix above, 20,000 exits, took
+1,569 MiB idle where main at `caf26bc4` took 3,105, one after the other on the
+same machine. Its first 10,000 calls, each to an exit that had had none, took
+12 ms at the median and 39 ms at p99, against 13 and 71. After 64 KiB each way
+to every one of 2,000 WebSocket exits the relay went back to 174 MiB; before it
+stayed at 372.
 
-The WebSocket library filled a buffer of 128 KiB with zeros before each read
-and kept it for each data connection. It is 16 KiB now. Replies of 4 MiB
-came at the same speed with 8, 16, 32 and 128 KiB. Steps that only run while a
-connection is set up no longer keep room in every connection.
+5,000 exits of each kind, built from `4a0c50c4`, against the new relay took 320
+MiB over WebSocket, 222 over T3 Connect, 768 over HTTP/2 and 462 over HTTP/3.
+Calls that woke all of them within five seconds were all answered. When the
+relay was killed, all came back: after 6 s over WebSocket and HTTP/2, and 31 s
+over the other two, where main at `caf26bc4` took as long.
+
+Where the memory went, for each exit (KiB of heap):
+
+| What | WebSocket | T3 Connect | HTTP/2 | HTTP/3 | Now |
+| --- | ---: | ---: | ---: | ---: | --- |
+| WebSocket read buffers | 20 | 48 | | | None while no frame is on its way ([patch](../vendor/tungstenite/UPSTREAM_PATCH.md)) |
+| TLS handshake: buffer and state | | | | 38 | Dropped after the handshake |
+| Certificate chain of the exit, one for each connection | 22 | | 22 | 22 | Dropped for HTTP/3. rustls has no way to drop it over TCP |
+| QUIC send buffer | | | | 26 | Freed when nothing is in flight ([patch](../vendor/quinn-proto/UPSTREAM_PATCH.md)) |
+| Buffers of the h2 library | | | 56 | | As before |
+| State of the socket tasks | 17 | 17 | 43 | 28 | 6 over WebSocket: the setup ends before the socket goes idle |
+| Places in the table of sessions | 10 | 10 | 10 | 10 | 3 |
+| TLS read buffers | 8 | 8 | 8 | | As before |
+| Queue between quinn and a connection | | | | 13 | As before |
+
+The kernel's own memory comes on top: 3.7 KiB for each TCP socket, so 7.4 for
+an exit, and nothing over HTTP/3. The program at the other end, the exit, takes
+13 to 15 MiB whatever it does; its own share of that is under 0.4.
 
 [OpenTunnel](https://github.com/anomalyco/opentunnel/blob/066cbdf/docs/server.md#capacity)
-found the same two causes and reports 29 KB for an idle connection. It has one
-connection for each client where a session here has two, each with a
-certificate of the exit, a journal and credit for every stream, so 29 KB is not
-the aim. Two of its other steps were here already: small writes that do not
-wait, and an exit that waits longer after each failure until a session is ready. A longer queue of waiting
-connections is new here. Resuming a TLS session is off on purpose, since every
-connection of an exit has to prove its key.
+reports 29 KB for an idle connection. It has one connection for each client
+where a session here has two, each with a certificate of the exit, a journal
+and credit for every stream. Resuming a TLS session is off on purpose, since
+every connection of an exit has to prove its key.
+
+#### Exits that mean harm
+
+An exit with a valid certificate can try to cost the relay more. Each attack ran
+for about 25 seconds on a fresh relay with 100 other exits, against main at
+`2a979a55` and with the changes above. Memory is what the attackers added.
+
+| Attack | Attackers | Main (MiB) | Now (MiB) | Relay cores, main | Now |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None: they answer pings and nothing else | 1,000 | 86 | 54 | 0.02 | 0.02 |
+| Messages one byte short of the limit that never end | 1,000 | 277 | 225 | 0.02 | 0.02 |
+| The same, one more byte every 50 ms | 500 | 138 | 111 | 0.20 | 0.19 |
+| A ping every 20 ms | 500 | 42 | 25 | 0.54 | 0.52 |
+| Pings whose answers are never read | 1,000 | 124 | 106 | 0.02 | 0.03 |
+| Joins and leaves at once, about 400 joins a second | 200 | 12 | 5 | 0.88 | 0.88 |
+| New QUIC keys every 20 ms | 500 | 42 | 20 | 0.52 | 0.50 |
+
+No other exit lost its session, and every call to them was answered. While
+500 attackers pinged, those calls took 6 to 9 ms at the median where they took 3
+to 4, on both versions: the relay, Redis, the attackers and the callers share four
+cores here. Seven attacks one after the other on one relay did not make it grow.
+What an attacker can hold is bounded by the limits on a message, which are the
+same as before, and nothing waits for a quiet time before it frees memory. A
+frame's whole length is reserved when its head arrives.
+
+400 real exits of each kind were also stopped in the middle of 64 KiB uploads,
+so that they read nothing for 35 seconds. The relay took 79 MiB over WebSocket (main:
+99), 96 over HTTP/3 (132), 116 over HTTP/2 (126) and 321 over T3 Connect (352).
+
+#### What could still go
+
+* **30 KiB over WebSocket and HTTP/2**: the certificate chain and the read
+  buffer that rustls keeps for each connection. Both need a patched rustls, or
+  a change upstream.
+* **56 KiB over HTTP/2**: a patched h2. Few exits use HTTP/2, which is there for
+  networks without UDP.
+* **The idle data connection**: an exit could close it and open it for the next
+  call. That would save about 26 KiB over WebSocket, 40 over HTTP/3 and half
+  of the sockets. The first call after a quiet time would wait for the message to the
+  exit, a new connection with its key proof and the ready message. Counted, not
+  measured, that is about four and a half round trips, 360 ms at 80 ms, where
+  today it waits for one. When
+  all exits are woken together, each costs the relay a handshake and Redis a
+  ticket, like a restart. It is not built, because calls to an idle exit are
+  the normal case here.
 
 ## What stopped a relay before
 
@@ -222,7 +297,7 @@ connection of an exit has to prove its key.
 | Rotations that prepare at once | 8 for a relay | The sockets kept for replacements | One for each 128 of `max_devices`, 8 to 256. 20,000 exits need 67 a second. |
 | Streams of public addresses | 512, 384 of them for clients | The relay's own routes | `[public] max_streams`; one for each of `max_devices` unless set. One client still gets 96. |
 | Ended sockets waiting for the relay's actor | 64. One more made the relay end **every** session: 1,000 HTTP/2 exits that dropped at once did. | Memory | A place in the queue for each socket and stream, taken before it is admitted. `max_devices` × (2 × `max_streams_per_device` + 4) + `max_pending_operations` places; past that a new one is refused, so nothing waits elsewhere. Only an ended one takes memory, 104 bytes: 8 MB when 20,000 exits with four sockets each end together, 275 MB if they also had 128 streams each. Other work goes after 64 of them. |
-| Calls at once | 128 unless set, 8,192 at most | Memory and Redis | Unchanged. Set it. |
+| Calls at once | 128 unless set, 8,192 at most | Memory and Redis | Unchanged. Set it. One relay therefore can't hold a call open to each of 20,000 exits at the same time. |
 | Wide windows | One grant for each stream, without a sum | Nothing | `http_wide_credit_mib` |
 | Connections the system holds for the relay | 1,024 | The system | 4,096, and no more than `somaxconn` |
 
@@ -263,7 +338,7 @@ These are worked out from the measurements above, except where they say measured
 | | 20,000 exits | Demo server |
 | --- | --- | --- |
 | Server | `c7g.xlarge` (4 cores, 8 GB) at least, `c7g.2xlarge` (8 cores, 16 GB) with room to spare | `t4g.micro` (2 cores in bursts, 1 GB), with Redis on it |
-| Memory | 3.6 GB idle and 4.3 GB after calls (measured), and 110 MB for Redis (measured) | About 2,500 exits in 500 MB |
+| Memory | 1.6 GB idle and after small calls (measured), and 119 MB for Redis (measured) | About 5,000 exits in 500 MB, if most use WebSocket or T3 Connect |
 | Open files | 40,000 when no exit uses HTTP/3 | 4,096 in its unit: about 1,900 exits |
 | Processor, idle | 0.8 cores and 0.4 for Redis (measured) | 0.2 cores are its steady share: about 3,000 idle exits |
 | Calls | 1,000 small ones a second take about 1 core more (measured) | About 100 a second for long, more in a burst |
@@ -275,7 +350,7 @@ each exit costs the relay about 3 ms of processor time to come back, so
 1,000 take a few seconds and 20,000 take a minute of one core, plus Redis.
 
 The transports weigh about the same. HTTP/3 needs no open files and somewhat
-more memory. WebSocket and T3 Connect need the least memory.
+more memory. T3 Connect needs the least, WebSocket little more.
 
 ## Run it again
 
@@ -291,7 +366,8 @@ scripts/relay-fleet.py --ws 4400 --h2 1000 --h3 10200 --t3 4400 --rate 180 \
 `fleet.toml` holds the first block of this page. Each step prints a line of
 JSON: `slowest_second` is the least number of answers in a whole second, and
 `back_seconds` says when each part of the exits was back. 20,000 exits need
-16 GB of memory and 20,000 open files for a process. `--drop` ends one
+16 GB of memory and 20,000 open files for a process. `--hostile holds,deaf` adds
+attackers, one kind after the other. `--drop` ends one
 process with all its exits at once and checks the others.
 
 A crash has a pass mark. This run fails unless each of 10,000 exits has

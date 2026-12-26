@@ -153,6 +153,9 @@ struct PrivilegedManager {
     application_success_acks: Arc<AtomicUsize>,
     unknown_effect_outcomes: Arc<AtomicUsize>,
     events: Arc<Notify>,
+    /// The caller has read the accepted record.  A stream that is dropped
+    /// unfinished is reset, and a reset takes what is not read yet with it.
+    accepted_read: CancellationToken,
 }
 
 impl PrivilegedManager {
@@ -183,6 +186,7 @@ impl PrivilegedManager {
             application_success_acks: Arc::new(AtomicUsize::new(0)),
             unknown_effect_outcomes: Arc::new(AtomicUsize::new(0)),
             events: Arc::new(Notify::new()),
+            accepted_read: CancellationToken::new(),
         }
     }
 
@@ -344,6 +348,7 @@ impl PrivilegedManager {
             // automatically replay the already-dispatched operation.
             self.partial_responses.fetch_add(1, Ordering::AcqRel);
             self.signal();
+            let _ = timeout(RESPONSE_TIMEOUT, self.accepted_read.cancelled()).await;
             return Ok(());
         }
         send.send_message(
@@ -1296,6 +1301,7 @@ async fn privileged_rpc_partial_response_is_transport_interruption_analogue_with
         first.expect("partial response record").body(),
         b"privileged-rpc-accepted"
     );
+    manager.accepted_read.cancel();
     let terminal = timeout(RESPONSE_TIMEOUT, recv.recv_message()).await;
     let transport_interrupted_without_terminal =
         matches!(terminal, Err(_) | Ok(Ok(None)) | Ok(Err(_)));

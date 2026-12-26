@@ -38,6 +38,7 @@ use tunnel_protocol::device_proof::{
     DeviceProofRole, DeviceProofTranscript, MAX_DEVICE_PROOF_CHAIN, decode_device_proof_message,
     encode_device_proof_message, normalize_relay_hostname,
 };
+use tunnel_tcp_start::TcpStart;
 use url::Url;
 
 use crate::{
@@ -75,6 +76,8 @@ pub(crate) struct DeviceTransport {
     proxy: Option<(String, u16)>,
     transport: ConnectionTransport,
     auto_selected: Arc<OnceLock<ConnectionTransport>>,
+    /// Wraps each TCP socket to the relay, whichever carrier runs on it.
+    pub(crate) tcp_start: TcpStart,
     #[cfg(feature = "masque")]
     pub(crate) masque_windows: tunnel_masque::WindowProfile,
     #[cfg(feature = "masque")]
@@ -105,6 +108,7 @@ impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
             #[cfg(feature = "masque")]
             masque_congestion: Default::default(),
             auto_selected: Arc::new(OnceLock::new()),
+            tcp_start: TcpStart::default(),
         }
     }
 }
@@ -149,6 +153,7 @@ impl DeviceTransport {
                 #[cfg(feature = "masque")]
                 masque_congestion: config.connection.masque_congestion,
                 auto_selected: Arc::new(OnceLock::new()),
+                tcp_start: config.connection.tcp_start(),
             }),
             DeviceAuth::KeyProof => {
                 let credentials =
@@ -191,6 +196,7 @@ impl DeviceTransport {
                     #[cfg(feature = "masque")]
                     masque_congestion: Default::default(),
                     auto_selected: Arc::new(OnceLock::new()),
+                    tcp_start: config.connection.tcp_start(),
                 })
             }
         }
@@ -456,7 +462,125 @@ fn proxy_status(head: &[u8]) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::proxy_status;
+    use super::{DeviceTransport, proxy_status};
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio::{io::AsyncReadExt as _, io::AsyncWriteExt as _, net::TcpListener};
+    use tokio_tungstenite::tungstenite::{self, Message};
+    use tunnel_tcp_start::{Mode, TcpStart};
+
+    /// A relay's end of one WebSocket: it echoes until the client leaves.
+    async fn echo_socket(listener: TcpListener) {
+        use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        #[allow(clippy::result_large_err)]
+        fn select(_: &Request, mut response: Response) -> Result<Response, ErrorResponse> {
+            let name = http::HeaderValue::from_static("agent-tunnel.test.v1");
+            response
+                .headers_mut()
+                .insert("sec-websocket-protocol", name);
+            Ok(response)
+        }
+        let (stream, _) = listener.accept().await.expect("accept");
+        let mut socket = tokio_tungstenite::accept_hdr_async(stream, select)
+            .await
+            .expect("upgrade");
+        while let Some(Ok(message)) = socket.next().await {
+            if message.is_binary() {
+                socket.send(message).await.expect("echo");
+            }
+        }
+    }
+
+    /// An HTTP proxy that serves one CONNECT.
+    async fn connect_proxy(listener: TcpListener) {
+        let (mut client, _) = listener.accept().await.expect("accept");
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(client.read_u8().await.expect("CONNECT"));
+        }
+        let head = String::from_utf8(head).expect("text");
+        let target = head.split(' ').nth(1).expect("authority");
+        let mut relay = tokio::net::TcpStream::connect(target).await.expect("dial");
+        client
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+            .await
+            .expect("answer");
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut relay).await;
+    }
+
+    /// M6-C846: a socket dialled directly or through a proxy is watched only
+    /// with `until-loss`, and keeps its bytes and TCP_NODELAY either way.
+    #[tokio::test]
+    async fn tcp_start_default_leaves_both_websocket_dials_alone() {
+        websocket_dials(Mode::System).await;
+    }
+
+    #[tokio::test]
+    async fn tcp_start_opt_in_reaches_both_websocket_dials() {
+        websocket_dials(Mode::UntilLoss).await;
+    }
+
+    async fn websocket_dials(mode: Mode) {
+        for proxied in [false, true] {
+            let relay = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+            let url = format!("ws://{}/", relay.local_addr().expect("address"));
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(echo_socket(relay));
+            let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+            let mut transport = DeviceTransport::from(std::sync::Arc::new(tls));
+            let start = TcpStart::new(mode);
+            transport.tcp_start = start.clone();
+            if proxied {
+                let proxy = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+                let port = proxy.local_addr().expect("address").port();
+                transport.proxy = Some(("127.0.0.1".to_owned(), port));
+                tasks.spawn(connect_proxy(proxy));
+            }
+            let mut socket = crate::open_socket(
+                &url::Url::parse(&url).expect("url"),
+                transport,
+                None,
+                "agent-tunnel.test.v1",
+                64 * 1024,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("open_socket");
+            {
+                let tcp = crate::socket_tcp(&socket).expect("a TCP socket");
+                assert!(tcp.get_ref().nodelay().expect("TCP_NODELAY"));
+                if mode == Mode::System {
+                    assert!(!tcp.is_watched(), "proxied={proxied}");
+                }
+            }
+            for _ in 0..3 {
+                let sent = Message::binary(vec![7; 1000]);
+                socket.send(sent.clone()).await.expect("send");
+                assert_eq!(socket.next().await.expect("open").expect("echo"), sent);
+            }
+            let decided: u64 = start
+                .snapshot()
+                .results
+                .iter()
+                .map(|(_, count)| count)
+                .sum();
+            assert_eq!(
+                decided,
+                u64::from(mode == Mode::UntilLoss),
+                "proxied={proxied}"
+            );
+            drop(socket);
+            assert_eq!(start.snapshot().active, 0);
+            while let Some(result) = tasks.join_next().await {
+                result.expect("fixture");
+            }
+        }
+    }
 
     #[test]
     fn proxy_status_reads_only_a_well_formed_status_line() {

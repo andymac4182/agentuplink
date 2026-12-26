@@ -27,12 +27,12 @@ use crate::{Arguments, Exit, Failure, Fleet, Kind};
 
 /// What the whole process counts, and says each second.
 #[derive(Default)]
-struct Counts {
+pub struct Counts {
     ready: AtomicI64,
     connects: AtomicU64,
     losses: AtomicU64,
     ended: AtomicU64,
-    notes: AtomicU64,
+    pub notes: AtomicU64,
     /// First calls that were answered, one for each time an exit was ready.
     answered: Arc<AtomicU64>,
     /// Where the time goes of exits that come back, in milliseconds and all
@@ -42,6 +42,46 @@ struct Counts {
     failed: AtomicU64,
     joined: AtomicU64,
     attempts: AtomicU64,
+}
+
+impl Counts {
+    /// One more is in, or one fewer.
+    pub fn is_in(&self, is_in: bool) {
+        if is_in {
+            self.ready.fetch_add(1, Ordering::Relaxed);
+            self.connects.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.ready.fetch_sub(1, Ordering::Relaxed);
+            self.losses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Print them twice a second for as long as the process lives.
+    pub fn tell(self: Arc<Self>) {
+        let started = Instant::now();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                ticks.tick().await;
+                let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+                println!(
+                    "{}",
+                    json!({
+                        "seconds": started.elapsed().as_secs_f64(),
+                        "ready": self.ready.load(Ordering::Relaxed),
+                        "connects": read(&self.connects),
+                        "losses": read(&self.losses),
+                        "ended": read(&self.ended),
+                        "answered": read(&self.answered),
+                        "waited": read(&self.waited),
+                        "failed": read(&self.failed),
+                        "joined": read(&self.joined),
+                        "attempts": read(&self.attempts),
+                    })
+                );
+            }
+        });
+    }
 }
 
 /// The newest of an exit: its number, whether it is ready, and what went
@@ -280,32 +320,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     let exits = arguments.exits(kind, from, count)?;
     let ca = std::fs::read(arguments.directory.join("device-server-ca.pem"))?;
     let counts = Arc::new(Counts::default());
-    let started = Instant::now();
-    tokio::spawn({
-        let counts = counts.clone();
-        async move {
-            let mut ticks = tokio::time::interval(Duration::from_millis(500));
-            loop {
-                ticks.tick().await;
-                let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
-                println!(
-                    "{}",
-                    json!({
-                        "seconds": started.elapsed().as_secs_f64(),
-                        "ready": counts.ready.load(Ordering::Relaxed),
-                        "connects": read(&counts.connects),
-                        "losses": read(&counts.losses),
-                        "ended": read(&counts.ended),
-                        "answered": read(&counts.answered),
-                        "waited": read(&counts.waited),
-                        "failed": read(&counts.failed),
-                        "joined": read(&counts.joined),
-                        "attempts": read(&counts.attempts),
-                    })
-                );
-            }
-        }
-    });
+    counts.clone().tell();
     let place = Arc::new((fleet, ca, arguments.directory.clone()));
     let mut ticks = tokio::time::interval(Duration::from_secs(1) / rate.max(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
