@@ -1,6 +1,7 @@
 # Design: a relay that stood still for longer than its leases (LOSS-12)
 
-Status: proposed, not built.
+Status: step 1 is built. Step 2 comes with M6-C906, which waits on its branch.
+Steps 3 and 4 are not needed after that, see [below](#what-is-left-of-it).
 
 **Yes, a relay can notice its own pause, and it can take most machines back
 without a new connection. That only helps when it stood still in part.** After
@@ -36,7 +37,8 @@ its 30 seconds. A slower server can still get there.
 1. **Notice.** The relay's tick is due every 0.5 seconds. If one comes more than
    5 seconds late, by the steady clock or by the wall clock, the relay writes one
    log line and counts it, with the longest gap as a metric. It needs both
-   clocks, because the steady one stands still while a computer sleeps.
+   clocks, because the steady one stands still while a computer sleeps. See
+   [Fleet maintenance](production-monitoring.md#fleet-maintenance).
 2. **Renew the living first.** Today the oldest lease goes first. After a pause
    those are the ones that are lost already, and leases that could still be saved
    run out behind them. Leases that still run go first, the shortest at the front.
@@ -55,6 +57,25 @@ its 30 seconds. A slower server can still get there.
    at once, as now. Its connection is closed at no more than 200 a second. The
    relay took back about 300 a second on a computer of 4 cores that also ran the
    machines, so they do not meet a full queue.
+
+## What is left of it
+
+M6-C906 keeps sessions through a short silence of Redis. For that it sets a
+strict limit: a session ends with its lease, at the next tick, and a lease that
+has ended is never renewed. This settles the rest of this design:
+
+- **Step 2** follows from it. Ended leases no longer take a turn, so all turns go
+  to those that still run, the shortest first. A test beside that change shows
+  it: of 200 ended and 100 running leases, the first 64 turns went to running
+  ones. Without M6-C906, running leases would need a place ahead of the ended.
+- **Step 3** would go against it. The limit is also how long a revoked device can
+  keep its session when the relay hears nothing. Taking an ended session back
+  means holding it past that limit until Redis answers.
+- **Step 4** has no case that needs it. All ended sessions end in one tick, and
+  the relay limits how many join at a time.
+
+I would reopen step 3 only if step 1 shows pauses of more than 20 seconds on a
+real server. Then the cause of the pause is the first thing to look at.
 
 ## Why this is safe
 
@@ -78,9 +99,8 @@ their usual explicit outcome.
 
 ## Order and tests
 
-Steps 1 and 2 are small and change no rule. Step 3 is the one that saves
-sessions, and it touches the ownership script, so it needs its own review. Step
-4 only matters for thousands of machines.
+Step 1 changes no rule. Should step 3 be built after all, it touches the
+ownership script and needs a review of its own, and these tests:
 
 - Hold back only the renewals for 35 seconds while Pings go on: all 720 sessions
   go on, and none reconnects.

@@ -632,6 +632,15 @@ The oldest confirmed lease gauge excludes uncertain writes. Monitor both.
 | `unknown_owner_readbacks_total` | Exact, live owner claims confirmed after an uncertain renewal |
 | `authority_session_closures_total` | Live sessions closed on a maintenance authority result |
 
+A relay that stood still renews nothing meanwhile. When its tick comes 5 s
+late or more, by the steady clock or by the time of day, it adds one to
+`tunnel_relay_actor_pauses_total`, keeps the longest delay in
+`tunnel_relay_actor_longest_pause_milliseconds` and logs one warning with the
+phase `relay_stood_still`. The log line counts the sessions whose lease had
+ended by then (`leases_ended`) and those due for renewal (`leases_due`). A
+jump of the time of day counts too: then only `wall_ms` is large. If sessions
+end soon after a pause, look at the relay's computer before Redis.
+
 Count the work at dispatch. If a queued identity check becomes due for
 renewal, it contributes one due dispatch. That round still checks the
 credential. Several owners can share one Redis command, so the number
