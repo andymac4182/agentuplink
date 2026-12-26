@@ -674,8 +674,18 @@ async fn a_device_has_one_key_and_a_replaced_one_never_returns() {
     assert_eq!(replaced(&same).await, DeviceKeyReplacement::Unchanged);
     assert!(usable(&fixture.previous).await);
 
+    // Relays that only follow the log of changes have to hear of it, and of a
+    // credential that was revoked.
+    let now = catalog.identity_changes(None).await.expect("read").read_at;
+    let heard_since = async |after| {
+        let changes = catalog.identity_changes(Some(after)).await.expect("read");
+        let ours = (fixture.tenant_id, fixture.device_id);
+        assert!(changes.devices.is_some_and(|devices| devices == [ours]));
+        changes.read_at
+    };
     let second = successor(&fixture, expires, 2);
     assert_eq!(replaced(&second).await, DeviceKeyReplacement::Replaced);
+    let now = heard_since(now).await;
     assert!(usable(&second).await);
     assert!(!usable(&fixture.previous).await);
     assert_eq!(replaced(&same).await, DeviceKeyReplacement::Superseded);
@@ -692,6 +702,14 @@ async fn a_device_has_one_key_and_a_replaced_one_never_returns() {
         left += u32::from(usable(credential).await);
     }
     assert_eq!(left, 1);
+    let now = heard_since(now).await;
+    for credential in &several {
+        let id = credential.credential_id;
+        let revoked =
+            catalog.revoke_credential(fixture.tenant_id, fixture.device_id, id, Utc::now());
+        assert!(matches!(revoked.await, Ok(_) | Err(CatalogError::NotFound)));
+    }
+    heard_since(now).await;
 
     // A key of another device, and a device that is gone.
     let mut foreign = successor(&fixture, expires, 20);
