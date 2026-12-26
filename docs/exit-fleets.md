@@ -51,10 +51,11 @@ listener_max_connections = 256
 * `max_devices` limits simultaneous sessions on this relay, across all
   tenants. It defaults to 1,024. Allow headroom for reconnects and for
   sessions arriving from another relay during failover.
-* `max_devices_per_user` defaults to 16 and accepts 1 through 64. It applies
+* `max_devices_per_user` defaults to 16 and accepts 1 through 1,000,000. It applies
   to the owning user within the tenant. For example, 20,000 online exits
   with 16 per owner need at least 1,250 owners. Caller grant counts are
-  independent. Running 20,000 sessions under one device owner cannot work.
+  independent. Raise it when one person has a machine for every task, as with
+  [cloud machines](cloud-machines.md).
 * `listener_max_connections` controls handshakes and HTTP connections
   before upgrade. Size it for the connection ramp and ingress traffic.
   A successful upgrade transfers the WebSocket to the device pool.
