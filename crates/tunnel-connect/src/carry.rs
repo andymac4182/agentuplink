@@ -1,11 +1,16 @@
 //! The bytes of an open connection, both ways, until it ends.
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::watch,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, Sleep, sleep_until, timeout},
 };
 
 const BUFFER: usize = 32 * 1024;
@@ -19,6 +24,10 @@ const LOOK: Duration = Duration::from_secs(15);
 /// connection, and the end of what it was sent could be lost on its way.  So
 /// it is read for a while and thrown away.
 const LINGER: Duration = Duration::from_secs(10);
+
+/// For the writing half to learn that a stream was cancelled.  Both halves are
+/// told at once, and each by a task of its own.
+const TOLD_WITHIN: Duration = Duration::from_millis(20);
 
 /// How long either end may take nothing of what is there for it.  It may only
 /// be slow, or a laptop that sleeps; but nobody else gets its place meanwhile.
@@ -123,6 +132,67 @@ fn broken(error: &io::Error, otherwise: &'static str) -> &'static str {
     }
 }
 
+/// A client whose stream of HTTP/2 is an error when it was cancelled, and not
+/// the end: what came of it may be half a file.
+struct Whole<C> {
+    client: C,
+    end: End,
+}
+
+enum End {
+    NotYet,
+    /// Until the writing half has been told.
+    Seen(Pin<Box<Sleep>>),
+    Meant,
+}
+
+impl<C: AsyncRead + AsyncWrite + Unpin> AsyncRead for Whole<C> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            match &mut self.end {
+                End::NotYet => {
+                    let before = buf.filled().len();
+                    ready!(Pin::new(&mut self.client).poll_read(cx, buf))?;
+                    if buf.filled().len() > before || buf.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    self.end = End::Seen(Box::pin(tokio::time::sleep(TOLD_WITHIN)));
+                }
+                End::Seen(told) => {
+                    ready!(told.as_mut().poll(cx));
+                    self.end = End::Meant;
+                    if let Poll::Ready(Err(left)) = Pin::new(&mut self.client).poll_flush(cx) {
+                        return Poll::Ready(Err(left));
+                    }
+                }
+                End::Meant => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+impl<C: AsyncWrite + Unpin> AsyncWrite for Whole<C> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.client).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.client).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.client).poll_shutdown(cx)
+    }
+}
+
 /// Carry a client's bytes to the device and back until one of them, or
 /// `ends`, is the end.  A stream that is not [`Carried::done`] has to be
 /// [aborted](tunnel_connector::TunnelIo::abort).
@@ -133,6 +203,10 @@ pub async fn carry(
 ) -> Carried {
     let (sent, received) = (Way::begin(), Way::begin());
     let client = std::pin::pin!(client);
+    let client = Whole {
+        client,
+        end: End::NotYet,
+    };
     let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_device, mut to_device) = tokio::io::split(device);
     let both = async {
@@ -177,6 +251,50 @@ pub async fn carry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    /// One that ends its stream has sent all.  One that cancels it has not, and
+    /// the target must not be told that it has.
+    #[tokio::test]
+    async fn a_cancelled_stream_of_http2_is_not_the_end_of_an_upload() {
+        for cancelled in [false, true] {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            let (mut device, mut target) = tokio::io::duplex(1024);
+            let (upgrades, mut opened) = tokio::sync::mpsc::unbounded_channel();
+            let service = hyper::service::service_fn(move |request: hyper::Request<_>| {
+                let _ = upgrades.send(hyper::upgrade::on(request));
+                let body = http_body_util::Empty::<Bytes>::new();
+                std::future::ready(Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                    body,
+                )))
+            });
+            let server = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            tokio::spawn(server.serve_connection(TokioIo::new(near), service));
+            let (mut requests, connection) = h2::client::handshake(far).await.unwrap();
+            tokio::spawn(connection);
+            let request = hyper::Request::connect("files.test:22").body(()).unwrap();
+            let (answer, mut stream) = requests.send_request(request, false).unwrap();
+            assert!(answer.await.unwrap().status().is_success());
+            let client = TokioIo::new(opened.recv().await.unwrap().await.unwrap());
+            let carried = tokio::spawn(async move {
+                carry(client, &mut device, std::future::pending()).await.why
+            });
+            stream.send_data("half".into(), false).unwrap();
+            let mut got = [0; 4];
+            target.read_exact(&mut got).await.unwrap();
+            if cancelled {
+                stream.send_reset(h2::Reason::CANCEL);
+                let carried = tokio::time::timeout(Duration::from_secs(10), carried);
+                assert_eq!(carried.await.unwrap().unwrap(), "the client left");
+            } else {
+                stream.send_data(Bytes::new(), true).unwrap();
+                assert_eq!(target.read(&mut got).await.unwrap(), 0);
+                drop(target);
+                assert_eq!(carried.await.unwrap(), BOTH_CLOSED);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_client_that_is_done_still_gets_its_answer() {
