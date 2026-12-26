@@ -1,0 +1,427 @@
+//! Exit nodes: one record, key and certificate each, and one real session each
+//! that is opened again whenever it ends, as the CLI's supervisor does.
+
+use std::{
+    collections::BTreeSet,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use tokio::{
+    net::{TcpListener, TcpStream, UdpSocket},
+    time::{sleep, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use tunnel_catalog::{
+    CredentialRecord, FixtureDevice, GrantSpec, MembershipRecord, MembershipRole, PermissionSet,
+    PrincipalIdentity, ServiceSpec, UserRecord,
+};
+use tunnel_exit_node::{
+    ClientError, ConnectConfig, ConnectOptions, ConnectionConfig, ConnectionTransport,
+    CredentialConfig, HttpProxyConfig, LocalExport, LocalExportKind,
+};
+use tunnel_test_harness::CertificateProfile;
+use uuid::Uuid;
+
+use super::{
+    group::{Group, Shared, private_directory},
+    run::{Options, Outcome},
+};
+
+/// As the catalog's bulk loader takes them, and as many as a user may have.
+const PAGE: usize = 16;
+
+pub struct Exit {
+    pub device: Uuid,
+    config: ConnectConfig,
+    pub ready: AtomicBool,
+    /// How often it became ready.
+    pub sessions: AtomicU64,
+    /// Milliseconds since the start of the run at which it last did.
+    pub ready_at: AtomicU64,
+    pub errors: AtomicU64,
+}
+
+/// Which relay a new connection of an exit goes to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Placement {
+    /// Any at random, as a load balancer that hashes connections does.  The
+    /// two sockets of a session then usually reach two relays.
+    Any,
+    /// The same relay for every connection of one exit while that relay runs.
+    Same,
+}
+
+/// Which relays run, for the stand-in load balancer.
+pub struct Targets {
+    devices: Vec<SocketAddr>,
+    up: Vec<AtomicBool>,
+    pub accepted: Vec<AtomicU64>,
+}
+
+impl Targets {
+    pub fn new(devices: Vec<SocketAddr>) -> Arc<Self> {
+        Arc::new(Self {
+            up: devices.iter().map(|_| AtomicBool::new(true)).collect(),
+            accepted: devices.iter().map(|_| AtomicU64::new(0)).collect(),
+            devices,
+        })
+    }
+
+    pub fn set(&self, relay: usize, up: bool) {
+        self.up[relay].store(up, Relaxed);
+    }
+
+    pub fn is_up(&self, relay: usize) -> bool {
+        self.up[relay].load(Relaxed)
+    }
+
+    fn any(&self) -> Option<usize> {
+        let up: Vec<_> = (0..self.devices.len()).filter(|n| self.is_up(*n)).collect();
+        let chosen = uuid::Uuid::new_v4().as_u64_pair().0 >> 16;
+        up.get(usize::try_from(chosen).unwrap_or(0) % up.len().max(1))
+            .copied()
+    }
+
+    /// Rendezvous hashing: only the exits of a relay that stops move, and
+    /// they spread over all the others.
+    pub fn of(&self, key: u64) -> Option<usize> {
+        let weight = |relay: usize| {
+            let mut mixed = key ^ (relay as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            mixed ^ (mixed >> 31)
+        };
+        (0..self.devices.len())
+            .filter(|relay| self.is_up(*relay))
+            .max_by_key(|relay| weight(*relay))
+    }
+}
+
+/// Forward TCP connections at a port of its own to a relay that runs.
+pub async fn balancer(targets: Arc<Targets>, key: Option<u64>) -> Outcome<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| error.to_string())?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| error.to_string())?
+        .port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            let relay = key.map_or_else(|| targets.any(), |key| targets.of(key));
+            let Some(relay) = relay else { continue };
+            targets.accepted[relay].fetch_add(1, Relaxed);
+            let to = targets.devices[relay];
+            tokio::spawn(async move {
+                let Ok(mut relay) = TcpStream::connect(to).await else {
+                    return;
+                };
+                let _ = client.set_nodelay(true);
+                let _ = relay.set_nodelay(true);
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut relay).await;
+            });
+        }
+    });
+    Ok(port)
+}
+
+/// The same for UDP: one relay for each client address.
+pub async fn datagram_balancer(targets: Arc<Targets>, key: Option<u64>, port: u16) -> Outcome {
+    let front = Arc::new(
+        UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .map_err(|error| error.to_string())?,
+    );
+    tokio::spawn(async move {
+        let mut flows: std::collections::HashMap<SocketAddr, (usize, Arc<UdpSocket>)> =
+            std::collections::HashMap::new();
+        let mut buffer = vec![0; 65_536];
+        loop {
+            let Ok((length, client)) = front.recv_from(&mut buffer).await else {
+                continue;
+            };
+            if flows
+                .get(&client)
+                .is_none_or(|(relay, _)| !targets.is_up(*relay))
+            {
+                let relay = key.map_or_else(|| targets.any(), |key| targets.of(key));
+                let Some(relay) = relay else { continue };
+                let Ok(back) = UdpSocket::bind("127.0.0.1:0").await else {
+                    continue;
+                };
+                if back.connect(targets.devices[relay]).await.is_err() {
+                    continue;
+                }
+                targets.accepted[relay].fetch_add(1, Relaxed);
+                let back = Arc::new(back);
+                let (from, to) = (back.clone(), front.clone());
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 65_536];
+                    while let Ok(Ok(length)) =
+                        timeout(Duration::from_secs(120), from.recv(&mut buffer)).await
+                    {
+                        let _ = to.send_to(&buffer[..length], client).await;
+                    }
+                });
+                flows.insert(client, (relay, back));
+            }
+            let _ = flows[&client].1.send(&buffer[..length]).await;
+        }
+    });
+    Ok(())
+}
+
+/// Register `count` exits in a group's catalog.
+pub async fn register(
+    shared: &Shared,
+    group: &Group,
+    options: &Options,
+    origin: u16,
+    ports: &[u16],
+    count: usize,
+) -> Outcome<Vec<Arc<Exit>>> {
+    let directory = shared.path(&format!("g{}/exits", group.index));
+    private_directory(&directory)?;
+    let ca = shared.path("server-ca.pem");
+    let pages = (0..count).step_by(PAGE).map(|first| {
+        let (directory, ca) = (directory.clone(), ca.clone());
+        async move {
+            let rows = (first..count.min(first + PAGE))
+                .map(|n| {
+                    record(
+                        shared,
+                        group,
+                        options,
+                        &directory,
+                        &ca,
+                        origin,
+                        ports[n % ports.len()],
+                    )
+                })
+                .collect::<Outcome<Vec<_>>>()?;
+            let owner = Uuid::new_v4();
+            let (rows, exits): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+            let rows = rows
+                .into_iter()
+                .map(|(device, credential, service, grant): Row| {
+                    let device = FixtureDevice {
+                        owner_user_id: owner,
+                        ..device
+                    };
+                    (device, credential, service, grant)
+                })
+                .collect::<Vec<_>>();
+            let user = UserRecord {
+                user_id: owner,
+                display_name: "Exit owner".to_owned(),
+            };
+            let identity = PrincipalIdentity {
+                issuer: "urn:agent-uplink:http-fleet".to_owned(),
+                subject: owner.to_string(),
+                user_id: owner,
+            };
+            let membership = MembershipRecord {
+                tenant_id: group.tenant,
+                user_id: owner,
+                role: MembershipRole::Member,
+                active: true,
+            };
+            group
+                .catalog
+                .add_fleet_fixture_page(&user, &identity, &membership, &rows)
+                .await
+                .map_err(|error| format!("registering exits: {error}"))?;
+            Ok::<_, String>(exits)
+        }
+    });
+    let pages: Vec<Vec<_>> = stream::iter(pages).buffered(4).try_collect().await?;
+    Ok(pages.into_iter().flatten().collect())
+}
+
+type Row = (FixtureDevice, CredentialRecord, ServiceSpec, GrantSpec);
+
+fn record(
+    shared: &Shared,
+    group: &Group,
+    options: &Options,
+    directory: &std::path::Path,
+    ca: &std::path::Path,
+    origin: u16,
+    port: u16,
+) -> Outcome<(Row, Arc<Exit>)> {
+    let device = Uuid::new_v4();
+    let leaf = shared
+        .pki
+        .issue(CertificateProfile::device(group.tenant, device))
+        .map_err(|error| error.to_string())?;
+    let time = |at: time::OffsetDateTime| {
+        chrono::DateTime::from_timestamp(at.unix_timestamp(), 0).ok_or("a certificate's time")
+    };
+    let write = |name: String, content: &str| -> Outcome<PathBuf> {
+        let path = directory.join(name);
+        super::group::write_private(&path, content.as_bytes())?;
+        Ok(path)
+    };
+    let chain = leaf.certificate_pem.clone() + &shared.pki.device_ca.certificate_pem;
+    let mut config = ConnectConfig {
+        device_id: device.to_string(),
+        relay_url: format!("wss://localhost:{port}/v1/tunnel/control"),
+        credentials: CredentialConfig {
+            client_certificate: write(format!("{device}.pem"), &chain)?,
+            client_key: write(format!("{device}.key"), &leaf.private_key_pem)?,
+            server_ca: ca.to_owned(),
+            ..Default::default()
+        },
+        connection: ConnectionConfig {
+            transport: match options.transport.as_str() {
+                "masque" => ConnectionTransport::Masque,
+                "masque-h2" => ConnectionTransport::MasqueH2,
+                _ => ConnectionTransport::WebSocket,
+            },
+            ..Default::default()
+        },
+        exports: [(
+            group.service.to_string(),
+            LocalExport {
+                kind: LocalExportKind::HttpForward,
+                proxy: Some(HttpProxyConfig {
+                    upstream: format!("http://127.0.0.1:{origin}"),
+                    host_header: Some(format!("{device}.invalid")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    config
+        .credentials
+        .pin()
+        .map_err(|error| error.to_string())?;
+    let row = (
+        FixtureDevice {
+            tenant_id: group.tenant,
+            device_id: device,
+            owner_user_id: Uuid::nil(),
+            display_name: "Exit".to_owned(),
+            active: true,
+            last_seen_at: None,
+        },
+        CredentialRecord {
+            tenant_id: group.tenant,
+            device_id: device,
+            credential_id: Uuid::new_v4(),
+            spki_fingerprint: leaf
+                .spki_fingerprint_sha256()
+                .map_err(|error| error.to_string())?,
+            serial: None,
+            not_before: time(leaf.not_before)?,
+            expires_at: time(leaf.not_after)?,
+            revoked_at: None,
+            active: true,
+        },
+        ServiceSpec {
+            tenant_id: group.tenant,
+            device_id: device,
+            service_id: group.service,
+            service_type: tunnel_relay::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
+            display_name: "Exit proxy".to_owned(),
+            capabilities: serde_json::json!({
+                "operations": [tunnel_relay::HTTP_FORWARD_OPERATION],
+                "http_forward_profile": "http-proxy-v1",
+            }),
+            version: 1,
+            active: true,
+        },
+        GrantSpec {
+            tenant_id: group.tenant,
+            principal_id: group.caller,
+            device_id: device,
+            service_id: group.service,
+            permissions: PermissionSet {
+                operations: BTreeSet::from([tunnel_relay::HTTP_FORWARD_OPERATION.to_owned()]),
+            },
+            constraints: serde_json::json!({}),
+            expires_at: None,
+            active: true,
+        },
+    );
+    let exit = Exit {
+        device,
+        config,
+        ready: AtomicBool::new(false),
+        sessions: AtomicU64::new(0),
+        ready_at: AtomicU64::new(0),
+        errors: AtomicU64::new(0),
+    };
+    Ok((row, Arc::new(exit)))
+}
+
+impl Exit {
+    /// Hold a session until `stop`, with the supervisor's delays: at random
+    /// up to a second at first, and up to twice as long after each failure.
+    pub async fn run(self: Arc<Self>, start: Instant, stop: CancellationToken) {
+        let mut failures = 0_u32;
+        while !stop.is_cancelled() {
+            let options = ConnectOptions::new(self.config.clone());
+            let session = options.cancellation.clone();
+            let mut wait = None;
+            let opened = Instant::now();
+            match timeout(Duration::from_secs(30), tunnel_exit_node::connect(options)).await {
+                Ok(Ok(mut handle)) => {
+                    if let Ok(Ok(_)) = timeout(Duration::from_secs(30), handle.wait_ready()).await {
+                        self.sessions.fetch_add(1, Relaxed);
+                        let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+                        self.ready_at.store(now, Relaxed);
+                        self.ready.store(true, Relaxed);
+                        let mut readiness = handle.readiness();
+                        tokio::select! {
+                            () = stop.cancelled() => {}
+                            _ = readiness.wait_for(|state| !state.is_ready()) => {}
+                        }
+                        self.ready.store(false, Relaxed);
+                        if opened.elapsed() > Duration::from_secs(60) {
+                            failures = 0;
+                        }
+                    } else {
+                        self.errors.fetch_add(1, Relaxed);
+                    }
+                    let _ = timeout(Duration::from_secs(5), handle.stop()).await;
+                }
+                Ok(Err(error)) => {
+                    self.errors.fetch_add(1, Relaxed);
+                    wait = ClientError::retry_after(&error);
+                }
+                Err(_) => {
+                    self.errors.fetch_add(1, Relaxed);
+                }
+            }
+            session.cancel();
+            let most = Duration::from_secs(1 << failures.min(6)).min(Duration::from_secs(60));
+            failures += 1;
+            let part = f64::from(u32::from_be_bytes(
+                Uuid::new_v4().as_bytes()[..4]
+                    .try_into()
+                    .expect("four bytes"),
+            )) / f64::from(u32::MAX);
+            let delay = most.mul_f64(part).max(wait.unwrap_or_default());
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = sleep(delay) => {}
+            }
+        }
+    }
+}
