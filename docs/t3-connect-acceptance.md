@@ -138,6 +138,36 @@ connector for macOS and T3 Code `459857a9`; the relay is in us-east-1. 14 of its
 
 Lines 3, 4, 6, 8, 15, 22 and 25 are open there, as is line 14.
 
+## The web app on AWS
+
+On 26 December 2026 T3 Code's web app, from the fork at `c7ce4ce1`, was driven
+against the AWS demo in a real Chrome without a screen, with a passkey device
+made in software for each of two people, again in the tenant `check`. This is
+the web third of lines 4 and 8, without a person's own passkey; the Mac and
+phone apps are not in it, so both lines stay open.
+
+| What | Result |
+| --- | --- |
+| An invitation adds a passkey in the browser; the used link is refused | yes |
+| `t3 connect link`, approved in the browser with the passkey | yes: "Authorized as one", and other devices could reach the machine |
+| **Use your own server**, **Sign in**, **Use a passkey**, **Yes, sign in** | yes: the app came back signed in by itself, and listed the machine as connected |
+| A project on the machine, a message, and its answer | yes: the answer showed 4 s after sending |
+| A terminal on the machine, and the diff | yes: `ls` ran there, and the diff showed the new file |
+| The second person, signed in the same way, sees no machine | yes |
+| The second person opens the address of the first's conversation | yes: nothing of it is shown, and their app does not go to that machine |
+| The machine's own address, for either person's browser | `authenticated: false` |
+
+The web app ran on a T3 Code host that was not the linked machine, so everything
+it showed of that machine came through the relay.
+
+- **Anyone who has a machine's address can read its description** without
+  signing in: `/.well-known/t3/environment` there answers with the name the
+  machine was given, which by default is the computer's own, its system, and
+  T3 Code's version. T3 Code decides that, not the relay. The address has 16
+  random characters and is shown to its owner only.
+- After the tenant was deleted, the app said that the machine was reconnecting
+  and that T3 Connect returned an error.
+
 ## Only the deployed relay or a real device can show
 
 Lines 3, 4, 6, 8, 15, 22 and 25: [the run sheet](t3-connect-run-sheet.md) says
