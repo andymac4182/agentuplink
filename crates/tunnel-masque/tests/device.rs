@@ -281,7 +281,12 @@ async fn an_accepted_association_leaves_its_place_to_the_next() {
                 assert_eq!(socket.next().await.unwrap().unwrap(), sent, "{carrier:?}");
             }
             // One that nobody has accepted does keep its place.
-            let waiting: Vec<_> = (0..PLACES)
+            // Over HTTP/3 one address has three quarters of them.
+            let places = match carrier {
+                Carrier::H3 => PLACES - PLACES / 4,
+                Carrier::H2 => PLACES,
+            };
+            let waiting: Vec<_> = (0..places)
                 .map(|_| {
                     let (h2, h3, tls) = (fixture.h2_port, fixture.h3_port, fixture.client.clone());
                     tokio::spawn(async move {

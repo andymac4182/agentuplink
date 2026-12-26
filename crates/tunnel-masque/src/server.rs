@@ -8,7 +8,14 @@ use crate::{
 use bytes::Bytes;
 use http::Response;
 use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     sync::{Semaphore, watch},
     task::JoinSet,
@@ -220,12 +227,63 @@ async fn respond(stream: &mut ServerStream, response: Response<()>) -> Result<()
     .map_err(|_| Error::Transport)?
 }
 
+/// The places for connections that are being set up.
+struct Room {
+    all: Arc<Semaphore>,
+    limit: usize,
+    /// Those with a connection here. An IPv6 sender has a whole /64.
+    senders: HashMap<IpAddr, Arc<Semaphore>>,
+}
+
+impl Room {
+    fn new(limit: usize) -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(limit)),
+            limit,
+            senders: HashMap::new(),
+        }
+    }
+
+    /// Whether a sender has to show first that it gets what is sent to its
+    /// address. One packet in anyone's name takes a place for as long as
+    /// a setup may last, and the way there and back costs a real device
+    /// little. So it is only asked for once a quarter of the places are taken.
+    fn is_busy(&self) -> bool {
+        self.all.available_permits() < self.limit - self.limit / 4
+    }
+
+    /// A place. One sender leaves a quarter of them to others: a fleet behind
+    /// one address needs many at once, and a stranger with one address must
+    /// not have them all.
+    fn take(&mut self, sender: IpAddr) -> Option<Place> {
+        let sender = match sender.to_canonical() {
+            IpAddr::V6(address) => IpAddr::V6((u128::from(address) >> 64 << 64).into()),
+            address @ IpAddr::V4(_) => address,
+        };
+        if self.senders.len() > 2 * self.limit {
+            // Each place holds its sender too, so at most `limit` stay.
+            self.senders
+                .retain(|_, places| Arc::strong_count(places) > 1);
+        }
+        let most = self.limit - self.limit / 4;
+        let own = self
+            .senders
+            .entry(sender)
+            .or_insert_with(|| Arc::new(Semaphore::new(most)))
+            .clone()
+            .try_acquire_owned()
+            .ok()?;
+        let place = self.all.clone().try_acquire_owned().ok()?;
+        Some(Box::new((place, own)))
+    }
+}
+
 /// HTTP/3 device listener. Its credentials and UDP socket are completely
 /// separate from the private peer listener.
 pub struct Server {
     endpoint: Endpoint,
     local: SocketAddr,
-    places: Arc<Semaphore>,
+    room: Room,
     profile: WindowProfile,
 }
 
@@ -271,7 +329,7 @@ impl Server {
         Ok(Self {
             endpoint,
             local,
-            places: Arc::new(Semaphore::new(limit)),
+            room: Room::new(limit),
             profile: quic.windows,
         })
     }
@@ -283,7 +341,7 @@ impl Server {
     /// Stop admitting new sockets independently of dropping live carriers.
     /// A per-connection protocol or TLS failure ends only that connection.
     pub async fn serve(
-        self,
+        mut self,
         handler: Handler,
         stop: CancellationToken,
         cancel: CancellationToken,
@@ -304,7 +362,12 @@ impl Server {
                 },
                 incoming=self.endpoint.accept(),if accepting=>{
                     let incoming=incoming.ok_or(Error::Closed)?;
-                    let Ok(place)=self.places.clone().try_acquire_owned() else {
+                    if !incoming.remote_address_validated()&&self.room.is_busy() {
+                        // Cannot fail for one that is not validated.
+                        let _=incoming.retry();
+                        continue;
+                    }
+                    let Some(place)=self.room.take(incoming.remote_address().ip()) else {
                         incoming.refuse();
                         continue;
                     };
@@ -314,7 +377,7 @@ impl Server {
                     tasks.spawn(async move {
                         tokio::select!{
                             ()=token.cancelled()=>{},
-                            _=connection(incoming,local,handler,profile,Box::new(place))=>{},
+                            _=connection(incoming,local,handler,profile,place)=>{},
                         }
                     });
                 }
@@ -429,4 +492,32 @@ async fn connection(
     // immediate QUIC CONNECTION_CLOSE can overtake a queued STREAM frame.
     let _ = timeout(Duration::from_secs(1), quic.closed()).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_sender_leaves_places_to_others() {
+        let mut room = Room::new(8);
+        let sender = |last: u16| IpAddr::from([0x2001, 0xdb8, 0, last, 0, 0, 0, last]);
+        let mut fill = |sender| std::iter::from_fn(|| room.take(sender)).collect::<Vec<_>>();
+        let first = fill(sender(1));
+        assert_eq!(first.len(), 6);
+        // The same /64 is the same sender.
+        assert_eq!(fill("2001:db8:0:1::7".parse().unwrap()).len(), 0);
+        let second = fill(sender(2));
+        assert_eq!((second.len(), fill(sender(3)).len()), (2, 0));
+        drop(first);
+        assert_eq!(fill(sender(3)).len(), 6);
+        assert!(!room.is_busy(), "a quarter is taken");
+        let more = room.take(sender(3));
+        assert!(room.is_busy());
+        drop((second, more));
+        for n in 10..100 {
+            assert!(room.take(sender(n)).is_some());
+        }
+        assert!(room.senders.len() <= 17, "{}", room.senders.len());
+    }
 }
