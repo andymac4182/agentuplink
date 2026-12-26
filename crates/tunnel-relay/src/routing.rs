@@ -442,6 +442,8 @@ enum RouteCacheCommand {
     },
     /// This owner no longer has the device, as it said itself.
     Leave(Box<OwnerToken>),
+    /// The device registers at the relay of this owner, or of the next one.
+    Come(Box<OwnerToken>),
     /// A read that began at `asked` found the device at no relay.
     Unowned {
         scope: OwnerScope,
@@ -455,12 +457,33 @@ enum RouteCacheCommand {
     },
     Invalidate(OwnerScope),
     Clear,
+    /// Answer nothing from the next [`Self::Leave`] or [`Self::Unowned`] on.
+    #[cfg(test)]
+    Stall(Stall),
     /// The stored entry, untouched.
     #[cfg(test)]
     Peek {
         scope: OwnerScope,
         reply: oneshot::Sender<Option<CachedOwner>>,
     },
+}
+
+/// A test's hold on the route-cache task.
+#[cfg(test)]
+struct Stall {
+    /// Fill the queue as well.
+    queue: Option<mpsc::Sender<RouteCacheCommand>>,
+    until: oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl Stall {
+    async fn over(self, scope: OwnerScope) {
+        if let Some(queue) = self.queue {
+            while queue.try_send(RouteCacheCommand::Invalidate(scope)).is_ok() {}
+        }
+        let _ = self.until.await;
+    }
 }
 
 /// The bounded route cache.  One task owns the map, so every lookup and
@@ -479,7 +502,15 @@ impl RouteCache {
 
     async fn run(mut commands: mpsc::Receiver<RouteCacheCommand>) {
         let mut cache: HashMap<OwnerScope, CachedOwner> = HashMap::new();
+        #[cfg(test)]
+        let mut stall: Option<Stall> = None;
         while let Some(command) = commands.recv().await {
+            #[cfg(test)]
+            if let RouteCacheCommand::Leave(_) | RouteCacheCommand::Unowned { .. } = command
+                && let Some(stall) = stall.take()
+            {
+                stall.over(OwnerScope::new(Uuid::nil(), Uuid::nil())).await;
+            }
             match command {
                 RouteCacheCommand::Lookup { scope, now, reply } => {
                     let entry = cache.get(&scope).cloned();
@@ -502,6 +533,13 @@ impl RouteCache {
                         entry.leave();
                     }
                 }
+                RouteCacheCommand::Come(owner) => {
+                    let scope = OwnerScope::new(owner.tenant_id, owner.device_id);
+                    let entry = cache.get_mut(&scope);
+                    if let Some(entry) = entry.filter(|it| it.owner.token == *owner) {
+                        entry.came = Some(Instant::now());
+                    }
+                }
                 RouteCacheCommand::Unowned { scope, asked } => {
                     let entry = cache.get_mut(&scope);
                     if let Some(entry) = entry.filter(|it| it.stored <= asked) {
@@ -519,6 +557,8 @@ impl RouteCache {
                     cache.remove(&scope);
                 }
                 RouteCacheCommand::Clear => cache.clear(),
+                #[cfg(test)]
+                RouteCacheCommand::Stall(next) => stall = Some(next),
                 #[cfg(test)]
                 RouteCacheCommand::Peek { scope, reply } => {
                     let _ = reply.send(cache.get(&scope).cloned());
@@ -843,6 +883,22 @@ where
         self.cache.send(RouteCacheCommand::Leave(owner)).await;
     }
 
+    /// [`Self::leave`] for a caller that must not wait.  The router may not
+    /// learn it then, and the next refusal says it again.
+    pub(crate) fn offer_leave(&self, owner: &OwnerToken) {
+        let command = RouteCacheCommand::Leave(Box::new(owner.clone()));
+        self.cache
+            .owner
+            .offer(ROUTE_CACHE_COMMANDS, RouteCache::run, command);
+    }
+
+    /// The device registers here, though this owner, the last one known, has
+    /// no session yet or no more.  Its new claim may not be written yet.
+    pub(crate) async fn come(&self, owner: &OwnerToken) {
+        let owner = Box::new(owner.clone());
+        self.cache.send(RouteCacheCommand::Come(owner)).await;
+    }
+
     /// A read that began at `asked` found the device at no relay.
     pub(crate) async fn unowned(&self, scope: OwnerScope, asked: Instant) {
         self.cache
@@ -870,6 +926,19 @@ where
             tokio::spawn(look_for_arrival(directory, scope, epoch, *until, came));
         }
         whereabouts
+    }
+
+    /// Once a device is seen to have left, answer nothing until the sender
+    /// is dropped, and take no more commands either if `full`.
+    #[cfg(test)]
+    pub(crate) async fn stall(&self, full: bool) -> oneshot::Sender<()> {
+        self.invalidate(OwnerScope::new(Uuid::nil(), Uuid::nil()))
+            .await;
+        let (release, until) = oneshot::channel();
+        let queue = full.then(|| self.cache.owner.queue());
+        let stall = Stall { queue, until };
+        self.cache.send(RouteCacheCommand::Stall(stall)).await;
+        release
     }
 
     /// The owner epoch this router currently goes by for `scope`, if any.

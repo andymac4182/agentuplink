@@ -1,6 +1,6 @@
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -3045,7 +3045,8 @@ impl UserSessionScope {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// In this order, so that a device is found without its key.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct PendingRegistrationKey {
     device_id: Uuid,
     spki: String,
@@ -6019,7 +6020,7 @@ impl RelayHandle {
             active_sessions_by_user: HashMap::new(),
             connector_rejected_tenants: Default::default(),
             registering: HashSet::new(),
-            pending_registering: HashSet::new(),
+            pending_registering: BTreeSet::new(),
             tickets: HashMap::new(),
             owner_forgets: HashMap::new(),
             principal_watches: HashMap::new(),
@@ -7379,7 +7380,7 @@ struct RelayActor {
     /// tenant is learned from the catalog asynchronously, so this bounded
     /// pre-resolution set is keyed by the complete observed credential rather
     /// than collapsing distinct tenant/device pairs onto a UUID.
-    pending_registering: HashSet<PendingRegistrationKey>,
+    pending_registering: BTreeSet<PendingRegistrationKey>,
     tickets: HashMap<String, Ticket>,
     /// Owner-originated STREAM_FORGETs waiting for bounded control-queue
     /// capacity. The complete SessionKey fences a retry from a successor
@@ -8102,7 +8103,9 @@ impl RelayActor {
                 let session = self.sessions.get(&scope);
                 let held = if session.is_some_and(|it| !it.closed && it.owner == owner) {
                     Custody::Held
-                } else if self.registering.contains(&scope) {
+                } else if self.registering.contains(&scope)
+                    || self.pending_registration(owner.device_id)
+                {
                     Custody::Coming
                 } else {
                     Custody::Gone
@@ -8610,6 +8613,17 @@ impl RelayActor {
             )
             .await;
         });
+    }
+
+    /// Whether a device with this id registers over its own TLS connection.
+    /// Its tenant is not known yet.
+    fn pending_registration(&self, device_id: Uuid) -> bool {
+        let first = PendingRegistrationKey {
+            device_id,
+            spki: String::new(),
+        };
+        let mut from = self.pending_registering.range(first..);
+        from.next().is_some_and(|key| key.device_id == device_id)
     }
 
     async fn enqueue_cleanup(&mut self, owner: OwnerToken) {

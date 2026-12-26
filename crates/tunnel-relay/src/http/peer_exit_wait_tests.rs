@@ -8,7 +8,7 @@
 use super::*;
 
 use crate::{
-    actor::HttpRoute,
+    actor::{Custody, HttpRoute},
     body_zstd::HopOutcome,
     http::{
         HttpState, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
@@ -18,6 +18,7 @@ use crate::{
         exit_wait_tests::{Reply, assert_refused, read},
         gated_catalog::GatedCatalog,
     },
+    routing::Whereabouts,
 };
 use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
@@ -694,4 +695,72 @@ async fn calls_that_waited_for_a_slot_follow_an_exit_that_moves() {
     ingress
         .finish_all(WaitOutcome::Admitted, CALLS as u64)
         .await;
+}
+
+/// The claim of an exit that registers here can be read before its session is
+/// there. A call waits its whole time for that one, not for a later claim, and
+/// uses it once it is there.
+#[tokio::test]
+async fn an_exit_that_registers_here_is_waited_for() {
+    let ingress = ProxyIngress::start("peer-move-registers", Duration::from_secs(5)).await;
+    let runtime = &ingress.relays.fixture.runtime;
+    let catalog = &ingress.relays.fixture.catalog;
+    let exit = Uuid::new_v4();
+    let connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+    ingress.disconnect(connected, exit).await;
+    let claim = catalog
+        .claim_owner(&OwnerClaimRequest {
+            deployment_incarnation: DEPLOYMENT_INCARNATION.to_owned(),
+            tenant_id: tenant_id(),
+            device_id: exit,
+            node_id: SOURCE_NODE.to_owned(),
+            boot_id: SOURCE_BOOT.to_owned(),
+            session_id: "peer-move-registers".to_owned(),
+            lease_expires_at: Utc::now() + ChronoDuration::minutes(5),
+        })
+        .await
+        .expect("claim for the ingress");
+    let scope = OwnerScope::new(tenant_id(), exit);
+    let coming = runtime.locate(scope, async |_| Custody::Coming).await;
+    assert!(matches!(
+        coming,
+        Err(PeerRuntimeError::OwnerNotReady { .. })
+    ));
+    let found = runtime.whereabouts(scope).await;
+    assert!(matches!(found, Whereabouts::Here { new: true }));
+    let route = runtime.locate(scope, async |_| Custody::Held).await;
+    let route = route.expect("a route");
+    assert!(route.is_local());
+    assert_eq!(route.owner_token(), &claim.token);
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// The task that remembers routes answers nothing, or takes nothing either.
+/// A call for an exit that left gives its relay-wide permit back at once, and
+/// ends in time.
+#[tokio::test]
+async fn a_call_for_an_exit_on_its_way_waits_for_routes_only_so_long() {
+    for full in [false, true] {
+        let mut ingress =
+            ProxyIngress::with_slots("peer-move-stall", Duration::from_secs(5), 1).await;
+        ingress.slots.clear();
+        let [exit, group] = [Uuid::new_v4(), Uuid::new_v4()];
+        let mut connected = ingress.second_exit(exit, group).await;
+        let known = ingress.call(exit).await;
+        arrive_once(&mut connected, vec![known]).await;
+        ingress.disconnect(connected, exit).await;
+
+        let stalled = ingress.relays.fixture.runtime.stall_routes(full).await;
+        let started = Instant::now();
+        let call = ingress.call(exit).await;
+        ingress.until_moving(exit, 1).await;
+        assert!(started.elapsed() < Duration::from_secs(1), "full: {full}");
+        let reply = call.await.expect("an answer");
+        assert_refused(&reply, 503, "DEVICE_OFFLINE", "");
+        let took = started.elapsed();
+        let budget = Duration::from_millis(1_900)..Duration::from_millis(2_800);
+        assert!(budget.contains(&took), "full: {full}, {took:?}");
+        drop(stalled);
+        ingress.finish_all(WaitOutcome::Admitted, 0).await;
+    }
 }

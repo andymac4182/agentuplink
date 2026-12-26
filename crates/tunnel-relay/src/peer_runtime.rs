@@ -1876,6 +1876,7 @@ impl PeerRuntime {
                 Ok(OwnerRoute::Local { owner }) => match held(owner.token.clone()).await {
                     Custody::Held => {}
                     Custody::Coming => {
+                        self.router.come(&owner.token).await;
                         let retry_after_ms = OWNER_NOT_READY_RETRY_AFTER_MS;
                         return Err(PeerRuntimeError::OwnerNotReady { retry_after_ms });
                     }
@@ -1902,6 +1903,12 @@ impl PeerRuntime {
     /// This relay just refused a request because the session of `owner` ended.
     pub(crate) async fn left(&self, owner: &tunnel_catalog::OwnerToken) {
         self.router.leave(owner).await;
+    }
+
+    /// See [`OwnerRouter::stall`].
+    #[cfg(test)]
+    pub(crate) async fn stall_routes(&self, full: bool) -> oneshot::Sender<()> {
+        self.router.stall(full).await
     }
 
     /// See [`OwnerRouter::whereabouts`].
@@ -2420,9 +2427,9 @@ impl RouteUnreachableHook {
         }
     }
 
-    async fn invalidate_owner_route(&self) {
+    fn invalidate_owner_route(&self) {
         let (router, owner) = &self.owner_route;
-        router.leave(owner).await;
+        router.offer_leave(owner);
     }
 }
 
@@ -2644,7 +2651,7 @@ impl PeerExchangeRecv {
                 // The route this ingress cached named an owner the peer no
                 // longer is; drop it so the consumer's retry reads afresh.
                 if let Some(hook) = self.route_hook.as_ref() {
-                    hook.invalidate_owner_route().await;
+                    hook.invalidate_owner_route();
                 }
                 return Err(PeerRuntimeError::OwnerChanged { retry_after_ms });
             }

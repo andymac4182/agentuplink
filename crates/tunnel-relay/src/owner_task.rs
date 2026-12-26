@@ -56,6 +56,21 @@ impl<C: Send + 'static> OwnerTask<C> {
         self.sender(capacity, run).send(command).await.is_ok()
     }
 
+    /// [`Self::send`] for a command that may be lost: a full queue drops it.
+    pub(crate) fn offer<F, Fut>(&self, capacity: usize, run: F, command: C)
+    where
+        F: FnOnce(mpsc::Receiver<C>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let _ = self.sender(capacity, run).try_send(command);
+    }
+
+    /// The way into the queue, once a command has used it.
+    #[cfg(test)]
+    pub(crate) fn queue(&self) -> mpsc::Sender<C> {
+        self.sender.get().expect("a command was sent").clone()
+    }
+
     /// Queue one command and wait for the owner's answer.  `None` means the
     /// owning task is gone and nothing answered.
     pub(crate) async fn request<R, F, Fut>(

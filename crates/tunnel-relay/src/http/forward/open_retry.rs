@@ -14,8 +14,8 @@
 //! Any call is tried again while its exit moves from one relay to another
 //! (task row M7-C238), after the refusals that prove the same. It has one
 //! deadline for all of this, two seconds after its first try. It gives its
-//! relay-wide permit back while it waits, so a device on its way takes no
-//! place from another. The calls for one device share one look for it.
+//! relay-wide permit back before it waits for anything, so a device on its way
+//! takes no place from another. The calls for one device share one look for it.
 
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -93,6 +93,15 @@ impl OpenRefusal {
                         | PeerRuntimeError::OwnerChanged { .. }
                         | PeerRuntimeError::Routing(OwnerRoutingError::NoLiveOwner(_))
                 )
+        )
+    }
+
+    /// Whether the owner that was asked said that it has the exit no more.
+    fn ends_owner(&self) -> bool {
+        matches!(
+            self,
+            Self::Local(RelayError::DeviceOffline)
+                | Self::Peer(PeerRuntimeError::OwnerChanged { .. })
         )
     }
 
@@ -319,24 +328,26 @@ impl Retry {
         let Some(peer) = peer else {
             return Err(refusal.into_response());
         };
-        if let (OpenRefusal::Local(RelayError::DeviceOffline), Some(owner)) = (&refusal, &owner) {
-            peer.left(owner).await;
-        }
         let Some(_place) = peer.waiting_place() else {
             return Err(refusal.into_response());
         };
-        let deadline = self.began + MAX_MOVE_WAIT;
-        let whereabouts = peer.whereabouts(scope).await;
         held.slot.after_wait = None;
         drop(held.relay);
-        let ready = match whereabouts {
-            Whereabouts::Unknown => false,
-            Whereabouts::Away { until, mut arrival } => {
+        let deadline = self.began + MAX_MOVE_WAIT;
+        let whereabouts = async {
+            if let (true, Some(owner)) = (refusal.ends_owner(), &owner) {
+                peer.left(owner).await;
+            }
+            peer.whereabouts(scope).await
+        };
+        let ready = match timeout_at(deadline, whereabouts).await {
+            Err(_) | Ok(Whereabouts::Unknown) => false,
+            Ok(Whereabouts::Away { until, mut arrival }) => {
                 let until = deadline.min(until.into());
                 let came = timeout_at(until, arrival.wait_for(|came| *came)).await;
                 matches!(came, Ok(Ok(_)))
             }
-            Whereabouts::Here { new } => {
+            Ok(Whereabouts::Here { new }) => {
                 let delay = self.delay;
                 self.delay = (delay * 2).min(LONGEST_DELAY);
                 let until = if new {
