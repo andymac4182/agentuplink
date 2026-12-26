@@ -4,10 +4,9 @@
 //! `examples/` and validates the relay ones. It defers the client files to this
 //! test, which validates each with the type the corresponding command actually
 //! loads: `ConnectConfig` (`tunnel_exit_node::config::RuntimeConfig`) for
-//! `config check --config` and `connect --config`, and the legacy
-//! `tunnel_core::ClientConfig` for `check-config [PATH]`.
+//! `config check --config` and `connect --config`.
 //!
-//! Both parsers validate TOML without touching the filesystem, so this walk is
+//! The parser validates TOML without touching the filesystem, so this walk is
 //! deterministic and does not require the credential files the placeholder
 //! paths name.
 
@@ -18,7 +17,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use tunnel_core::ClientConfig;
 use tunnel_exit_node::ConnectConfig;
 
 /// The parser that owns an example file at runtime.
@@ -27,9 +25,6 @@ enum ExampleParser {
     /// `tunnel_exit_node::ConnectConfig`: the type `config check --config PATH`
     /// and `connect --config PATH` both load.
     ClientRuntime,
-    /// `tunnel_core::ClientConfig`: the legacy `check-config [PATH]` type. It
-    /// carries no endpoint or credential reference and cannot connect.
-    ClientLegacy,
     /// A relay file, validated by the relay walk.
     Relay,
 }
@@ -38,7 +33,6 @@ enum ExampleParser {
 /// relay walk keeps the same inventory, so an example added without
 /// classification fails both tests.
 const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
-    ("client.toml", ExampleParser::ClientLegacy),
     ("cloudfront-relay.toml", ExampleParser::Relay),
     ("http-proxy-client.toml", ExampleParser::ClientRuntime),
     ("m1-client.toml", ExampleParser::ClientRuntime),
@@ -53,7 +47,6 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("m6-catalog-mcp.toml", ExampleParser::Relay),
     ("m6-catalog-proxy.toml", ExampleParser::Relay),
     ("m7-cluster-relay.toml", ExampleParser::Relay),
-    ("relay.toml", ExampleParser::Relay),
     ("public-relay.toml", ExampleParser::Relay),
     ("public-t3-connect-tenant.toml", ExampleParser::Relay),
     ("public-tenant.toml", ExampleParser::Relay),
@@ -116,18 +109,6 @@ fn every_checked_in_client_example_is_classified_and_parsed_by_its_loading_parse
                 ConnectConfig::parse(&input).unwrap_or_else(|error| {
                     panic!("example {name} is not a valid runtime client configuration: {error}")
                 });
-            }
-            ExampleParser::ClientLegacy => {
-                ClientConfig::parse(&input).unwrap_or_else(|error| {
-                    panic!("example {name} is not a valid legacy client configuration: {error}")
-                });
-                // The legacy starter must stay distinguishable from a runnable
-                // profile: it has no endpoint or credential reference, so a
-                // reader cannot mistake it for something `connect` accepts.
-                assert!(
-                    ConnectConfig::parse(&input).is_err(),
-                    "legacy starter {name} parsed as a runnable connect profile"
-                );
             }
             ExampleParser::Relay => {
                 // Validated by the relay walk. Confirm only that a relay
