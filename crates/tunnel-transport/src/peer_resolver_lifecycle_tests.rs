@@ -33,6 +33,13 @@ struct Endpoints {
 }
 
 fn endpoints(server_limits: &PeerTransportLimits) -> TestResult<Endpoints> {
+    endpoints_with_client_limits(server_limits, None)
+}
+
+fn endpoints_with_client_limits(
+    server_limits: &PeerTransportLimits,
+    client_limits: Option<&PeerTransportLimits>,
+) -> TestResult<Endpoints> {
     let ca_key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -68,15 +75,19 @@ fn endpoints(server_limits: &PeerTransportLimits) -> TestResult<Endpoints> {
     let server = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse()?)?;
     let destination = PeerDestination::new(server.local_addr()?, "localhost");
     let mut client_endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
-    client_endpoint.set_default_client_config(load_peer_client_config_from_pem(
+    let mut client_config = load_peer_client_config_from_pem(
         client_chain.as_bytes(),
         client_key.as_bytes(),
         ca.pem().as_bytes(),
-    )?);
+    )?;
+    if let Some(policy) = client_limits {
+        policy.apply_to_client_config(&mut client_config)?;
+    }
+    client_endpoint.set_default_client_config(client_config);
     let client = PeerClient::new(
         client_endpoint,
         ApprovedPeerPins::new([server_pin])?,
-        limits(),
+        client_limits.cloned().unwrap_or_else(limits),
     )?;
     Ok(Endpoints {
         server,
@@ -84,6 +95,104 @@ fn endpoints(server_limits: &PeerTransportLimits) -> TestResult<Endpoints> {
         destination,
         pins: SharedPeerPins::new(ApprovedPeerPins::new([client_pin])?)?,
     })
+}
+
+// Use raw Quinn on the configured endpoints to observe connection credit before
+// the peer adapters run. A fresh stream isolates MAX_DATA from MAX_STREAM_DATA.
+async fn check_initial_credit(server_receives: bool) -> TestResult {
+    const WINDOW: usize = 256 * 1024;
+    let small = PeerTransportLimits {
+        max_stream_body_bytes: WINDOW / 2,
+        max_connection_body_bytes: WINDOW,
+        ..limits()
+    };
+    let large = limits();
+    assert!(large.max_connection_body_bytes > WINDOW);
+    let (server_limits, client_limits) = if server_receives {
+        (&small, &large)
+    } else {
+        (&large, &small)
+    };
+    let Endpoints {
+        server,
+        client,
+        destination,
+        ..
+    } = endpoints_with_client_limits(server_limits, Some(client_limits))?;
+    let connecting = client
+        .endpoint
+        .connect(destination.address, &destination.server_name)?;
+    let incoming = server.accept().await.ok_or("no QUIC connection")?;
+    let accepting = incoming.accept()?;
+    let (dialed, accepted) = tokio::join!(connecting, accepting);
+    let (sender, receiver) = if server_receives {
+        (dialed?, accepted?)
+    } else {
+        (accepted?, dialed?)
+    };
+
+    mesh_test_support::flow::check_initial_credit(&sender, &receiver, WINDOW).await?;
+    sender.close(0u32.into(), b"done");
+    client.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_quic_initial_credit_is_bounded_and_reopens_in_both_directions() -> TestResult {
+    for server_receives in [true, false] {
+        timeout(BOUND, check_initial_credit(server_receives)).await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tiny_body_budget_preserves_http3_control_and_header_progress() -> TestResult {
+    let small = PeerTransportLimits {
+        max_chunk_bytes: 1,
+        max_stream_body_bytes: 1,
+        max_connection_body_bytes: 1,
+        ..limits()
+    };
+    let Endpoints {
+        server,
+        client,
+        destination,
+        pins,
+    } = endpoints_with_client_limits(&small, Some(&small))?;
+    let peer = PeerServer::new_with_pin_provider(
+        server,
+        pins,
+        small,
+        |_: &TlsIdentity, _: &Request<()>| true,
+        |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| async move {
+            stream.send_response(Response::new(())).await?;
+            stream.send_chunk(Bytes::from_static(b"!")).await?;
+            stream.finish().await
+        },
+    )?;
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(peer.serve(stop.clone()));
+    let result = timeout(BOUND, async {
+        let connection = client.connect(destination).await?;
+        let mut head = request("credit");
+        // A field larger than the initial credit requires fresh credit while
+        // processing headers. The one-byte body limit remains independent.
+        head.headers_mut()
+            .insert("x-pad", "z".repeat(8192).parse()?);
+        let mut stream = connection.open(head).await?;
+        stream.finish().await?;
+        assert!(stream.recv_response().await?.status().is_success());
+        let body = stream.recv_chunk().await?.ok_or("missing response")?;
+        assert_eq!(body.as_bytes(), b"!");
+        drop(body);
+        assert!(stream.recv_chunk().await?.is_none());
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await;
+    stop.cancel();
+    timeout(BOUND, client.shutdown()).await??;
+    timeout(BOUND, task).await???;
+    result?
 }
 
 fn request(path: &str) -> Request<()> {

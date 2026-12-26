@@ -18,8 +18,10 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use http::{Request, Response};
+use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded};
+use mesh_transport::requests::{RequestCounters, RequestGuard, RequestOutcome};
 use thiserror::Error;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
@@ -111,10 +113,8 @@ pub const PEER_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// The default bounded budget for a peer connection drain and joined shutdown.
 pub const DEFAULT_PEER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum number of relay peer SPKI keys retained by a dynamic pin
-/// snapshot.  A membership coordinator may keep current and next keys for a
-/// bounded relay roster; larger snapshots are rejected before allocation.
-pub const MAX_DYNAMIC_PEER_PINS: usize = 64;
+pub use mesh_transport::pins::MAX_DYNAMIC_PEER_PINS;
+use mesh_transport::pins::{PinUpdates, TooManyPins};
 
 /// Bounds applied independently to peer connections, streams, and body
 /// chunks.
@@ -334,6 +334,11 @@ impl PeerTransportLimits {
         )
     }
 
+    fn connection_window(&self) -> Result<quinn::VarInt, PeerTransportError> {
+        mesh_transport::flow::connection_window(self.max_connection_body_bytes)
+            .map_err(|_| PeerTransportError::InvalidLimits)
+    }
+
     fn quic_transport_config(&self) -> Result<Arc<quinn::TransportConfig>, PeerTransportError> {
         self.validate()?;
         let idle_timeout = quinn::IdleTimeout::try_from(self.effective_liveness_timeout())
@@ -345,8 +350,13 @@ impl PeerTransportLimits {
         // unidirectional streams.  Advertise that same bounded value during
         // the handshake instead of briefly exposing Quinn's default of 100.
         let uni_streams = quinn::VarInt::from_u32(16);
+        // Set MAX_DATA before the handshake. Reducing the receive window
+        // on a live connection cannot retract credit already advertised.
+        let window = self.connection_window()?;
         let mut transport = quinn::TransportConfig::default();
         transport
+            .receive_window(window)
+            .send_window(window.into_inner())
             // Liveness, not stream quietness: with keep-alive on both ends a
             // healthy connection never reaches this, however quiet its
             // streams are.  An unused pooled connection is closed by the
@@ -366,36 +376,14 @@ impl PeerTransportLimits {
 /// a chunk with [`Self::into_bytes`] transfers ownership to the caller and
 /// releases that transport reservation; caller-owned copies are governed by
 /// the caller's own budget.  Zero-length chunks carry no reservation metadata.
-pub struct PeerBodyChunk {
-    bytes: Bytes,
-    _charge: Option<Arc<BodyCharge>>,
-}
-
-impl Clone for PeerBodyChunk {
-    fn clone(&self) -> Self {
-        Self {
-            bytes: self.bytes.clone(),
-            _charge: self._charge.clone(),
-        }
-    }
-}
+#[derive(Clone, PartialEq, Eq)]
+pub struct PeerBodyChunk(Chunk);
 
 impl std::fmt::Debug for PeerBodyChunk {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PeerBodyChunk")
-            .field("len", &self.bytes.len())
-            .finish()
+        self.0.fmt(formatter)
     }
 }
-
-impl PartialEq for PeerBodyChunk {
-    fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
-    }
-}
-
-impl Eq for PeerBodyChunk {}
 
 impl PeerBodyChunk {
     /// Construct a chunk using the default 64 KiB chunk bound.
@@ -405,45 +393,31 @@ impl PeerBodyChunk {
 
     /// Construct a chunk with an explicit caller-selected bound.
     pub fn with_limit(bytes: Bytes, maximum: usize) -> Result<Self, PeerTransportError> {
-        if bytes.len() > maximum {
-            return Err(PeerTransportError::ChunkTooLarge {
-                observed: bytes.len(),
-                maximum,
-            });
-        }
-        Ok(Self {
-            bytes,
-            _charge: None,
-        })
+        Ok(Self(Chunk::outbound(bytes, maximum)?))
     }
 
     /// Return the chunk length.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.bytes.len()
+        self.as_bytes().len()
     }
 
     /// Return whether the chunk is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+        self.as_bytes().is_empty()
     }
 
     /// Borrow the chunk bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        self.bytes.as_ref()
+        self.0.as_ref()
     }
 
     /// Consume the wrapper and return the owned bytes.
     #[must_use]
     pub fn into_bytes(self) -> Bytes {
-        self.bytes
-    }
-
-    fn from_received(bytes: Bytes, charge: BodyCharge) -> Self {
-        let _charge = (charge.length != 0).then(|| Arc::new(charge));
-        Self { bytes, _charge }
+        self.0.into_bytes()
     }
 }
 
@@ -565,41 +539,13 @@ impl Default for PeerOpenProgress {
 /// connections whose pin is absent to close.  Transport does not mint or
 /// validate membership records; callers must update [`SharedPeerPins`] only
 /// from an already verified membership snapshot.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PeerPinSnapshot {
-    pins: Option<ApprovedPeerPins>,
-    revision: u64,
+pub type PeerPinSnapshot = mesh_transport::pins::PinSnapshot<crate::SpkiSha256>;
+
+trait VerifyPinSnapshot {
+    fn verify(&self, identity: &TlsIdentity) -> Result<(), PeerProbeError>;
 }
 
-impl PeerPinSnapshot {
-    fn new(pins: Option<ApprovedPeerPins>, revision: u64) -> Self {
-        Self { pins, revision }
-    }
-
-    /// Return whether this snapshot approves the supplied SPKI pin.
-    #[must_use]
-    pub fn contains(&self, pin: crate::SpkiSha256) -> bool {
-        self.pins.as_ref().is_some_and(|pins| pins.contains(pin))
-    }
-
-    /// Return the number of approved SPKI pins in this snapshot.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.pins.as_ref().map_or(0, ApprovedPeerPins::len)
-    }
-
-    /// Return whether this snapshot is fail-closed and approves no peers.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.pins.is_none()
-    }
-
-    /// Return the monotonically increasing update revision.
-    #[must_use]
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-
+impl VerifyPinSnapshot for PeerPinSnapshot {
     fn verify(&self, identity: &TlsIdentity) -> Result<(), PeerProbeError> {
         if !identity.role().is_peer() {
             return Err(PeerProbeError::WrongPeerRole);
@@ -622,86 +568,51 @@ impl PeerPinSnapshot {
 /// snapshot) so the watcher can close the corresponding connection.
 #[derive(Clone, Debug)]
 pub struct SharedPeerPins {
-    updates: watch::Sender<PeerPinSnapshot>,
+    updates: PinUpdates<crate::SpkiSha256>,
+}
+
+impl From<TooManyPins> for PeerTransportError {
+    fn from(error: TooManyPins) -> Self {
+        Self::TooManyPeerPins {
+            observed: error.observed,
+            maximum: MAX_DYNAMIC_PEER_PINS,
+        }
+    }
 }
 
 impl SharedPeerPins {
-    /// Create dynamic pin state from the non-empty static pin set.
+    /// Create dynamic pin state from the static pin set.
     pub fn new(pins: ApprovedPeerPins) -> Result<Self, PeerTransportError> {
-        if pins.len() > MAX_DYNAMIC_PEER_PINS {
-            return Err(PeerTransportError::TooManyPeerPins {
-                observed: pins.len(),
-                maximum: MAX_DYNAMIC_PEER_PINS,
-            });
-        }
-        let (updates, _receiver) = watch::channel(PeerPinSnapshot::new(Some(pins), 0));
-        Ok(Self { updates })
+        Ok(Self {
+            updates: PinUpdates::new(Some(pins.pins))?,
+        })
     }
 
     /// Create fail-closed dynamic pin state with no approved keys.
     #[must_use]
     pub fn empty() -> Self {
-        let (updates, _receiver) = watch::channel(PeerPinSnapshot::new(None, 0));
-        Self { updates }
+        Self {
+            updates: PinUpdates::new(None).expect("empty pin set fits"),
+        }
     }
 
     /// Return the current immutable pin snapshot.
     #[must_use]
     pub fn snapshot(&self) -> PeerPinSnapshot {
-        self.updates.borrow().clone()
+        self.updates.snapshot()
     }
 
-    /// Replace the approved key set from a bounded caller-owned membership
-    /// snapshot.  Empty input revokes every key and fails closed.
+    /// Replace the caller-verified membership. Empty input revokes every key.
     pub fn replace<I>(&self, pins: I) -> Result<(), PeerTransportError>
     where
         I: IntoIterator<Item = crate::SpkiSha256>,
     {
-        let mut values = Vec::with_capacity(MAX_DYNAMIC_PEER_PINS.min(8));
-        for pin in pins {
-            values.push(pin);
-            if values.len() > MAX_DYNAMIC_PEER_PINS {
-                return Err(PeerTransportError::TooManyPeerPins {
-                    observed: values.len(),
-                    maximum: MAX_DYNAMIC_PEER_PINS,
-                });
-            }
-        }
-        values.sort_unstable();
-        values.dedup();
-        let pins = if values.is_empty() {
-            None
-        } else {
-            Some(
-                ApprovedPeerPins::new(values)
-                    .map_err(|error| PeerTransportError::Authentication(error.to_string()))?,
-            )
-        };
-        self.replace_snapshot(pins);
-        Ok(())
+        Ok(self.updates.replace(pins)?)
     }
 
-    /// Replace the approved key set using an existing static pin set.
-    ///
-    /// This is useful when a membership coordinator already validated and
-    /// deduplicated its keys.  An empty set cannot be represented by
-    /// [`ApprovedPeerPins`]; use [`SharedPeerPins::empty`] or
-    /// [`SharedPeerPins::replace`] to revoke all keys.
+    /// Install a previously validated and deduplicated set without copying.
     pub fn replace_approved(&self, pins: ApprovedPeerPins) -> Result<(), PeerTransportError> {
-        if pins.len() > MAX_DYNAMIC_PEER_PINS {
-            return Err(PeerTransportError::TooManyPeerPins {
-                observed: pins.len(),
-                maximum: MAX_DYNAMIC_PEER_PINS,
-            });
-        }
-        self.replace_snapshot(Some(pins));
-        Ok(())
-    }
-
-    fn replace_snapshot(&self, pins: Option<ApprovedPeerPins>) {
-        let revision = self.updates.borrow().revision.saturating_add(1);
-        self.updates
-            .send_replace(PeerPinSnapshot::new(pins, revision));
+        Ok(self.updates.replace_set(pins.pins)?)
     }
 
     fn subscribe(&self) -> watch::Receiver<PeerPinSnapshot> {
@@ -920,77 +831,11 @@ struct StreamLease {
     _permit: OwnedSemaphorePermit,
 }
 
-struct BodyBudget {
-    stream_bytes: Arc<AtomicUsize>,
-    connection_bytes: Arc<AtomicUsize>,
-    max_stream_bytes: usize,
-    max_connection_bytes: usize,
-    max_chunk_bytes: usize,
-}
-
-impl BodyBudget {
-    fn reserve(&self, length: usize) -> Result<BodyCharge, PeerTransportError> {
-        if length > self.max_chunk_bytes {
-            return Err(PeerTransportError::ChunkTooLarge {
-                observed: length,
-                maximum: self.max_chunk_bytes,
-            });
-        }
-
-        reserve_counter(&self.stream_bytes, length, self.max_stream_bytes).map_err(|observed| {
-            PeerTransportError::BodyTooLarge {
-                observed,
-                maximum: self.max_stream_bytes,
-            }
-        })?;
-
-        if let Err(observed) = reserve_counter(
-            self.connection_bytes.as_ref(),
-            length,
-            self.max_connection_bytes,
-        ) {
-            self.stream_bytes.fetch_sub(length, Ordering::AcqRel);
-            return Err(PeerTransportError::BodyTooLarge {
-                observed,
-                maximum: self.max_connection_bytes,
-            });
-        }
-        Ok(BodyCharge {
-            stream: self.stream_bytes.clone(),
-            connection: self.connection_bytes.clone(),
-            length,
-        })
-    }
-}
-
-/// An in-flight body reservation owned by one send operation or returned
-/// receive chunk.  Dropping it releases both stream and connection bytes.
-#[derive(Debug)]
-struct BodyCharge {
-    stream: Arc<AtomicUsize>,
-    connection: Arc<AtomicUsize>,
-    length: usize,
-}
-
-impl Drop for BodyCharge {
-    fn drop(&mut self) {
-        self.stream.fetch_sub(self.length, Ordering::AcqRel);
-        self.connection.fetch_sub(self.length, Ordering::AcqRel);
-    }
-}
-
-fn reserve_counter(counter: &AtomicUsize, length: usize, maximum: usize) -> Result<(), usize> {
-    loop {
-        let current = counter.load(Ordering::Acquire);
-        let observed = current.saturating_add(length);
-        if observed > maximum {
-            return Err(observed);
-        }
-        if counter
-            .compare_exchange(current, observed, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Ok(());
+impl From<LimitExceeded> for PeerTransportError {
+    fn from(error: LimitExceeded) -> Self {
+        match error {
+            LimitExceeded::Chunk { observed, maximum } => Self::ChunkTooLarge { observed, maximum },
+            LimitExceeded::Body { observed, maximum } => Self::BodyTooLarge { observed, maximum },
         }
     }
 }
@@ -999,13 +844,12 @@ fn body_budget(
     limits: &PeerTransportLimits,
     connection_bytes: Arc<AtomicUsize>,
 ) -> Arc<BodyBudget> {
-    Arc::new(BodyBudget {
-        stream_bytes: Arc::new(AtomicUsize::new(0)),
+    BodyBudget::new(
         connection_bytes,
-        max_stream_bytes: limits.max_stream_body_bytes,
-        max_connection_bytes: limits.max_connection_body_bytes,
-        max_chunk_bytes: limits.max_chunk_bytes,
-    })
+        limits.max_stream_body_bytes,
+        limits.max_connection_body_bytes,
+        limits.max_chunk_bytes,
+    )
 }
 
 fn map_probe_error(error: PeerProbeError) -> PeerTransportError {
@@ -1237,16 +1081,14 @@ fn configure_quic_connection(
     connection: &quinn::Connection,
     limits: &PeerTransportLimits,
 ) -> Result<(), PeerTransportError> {
-    let window = quinn::VarInt::from_u64(limits.max_connection_body_bytes as u64)
-        .map_err(|_| PeerTransportError::InvalidLimits)?;
+    let window = limits.connection_window()?;
     let streams = quinn::VarInt::from_u64(limits.max_streams_per_connection as u64)
         .map_err(|_| PeerTransportError::InvalidLimits)?;
     let uni_streams = quinn::VarInt::from_u64(16).map_err(|_| PeerTransportError::InvalidLimits)?;
-    // These connection-local settings cap QUIC's receive and stream windows
-    // independently of application frame budgets.  The HTTP/3 implementation
-    // may retain a small amount of control/QPACK state outside this accounting.
+    // Keep live limits consistent with the initial transport configuration.
+    // Changing this after the handshake cannot reclaim advertised credit.
     connection.set_receive_window(window);
-    connection.set_send_window(limits.max_connection_body_bytes as u64);
+    connection.set_send_window(window.into_inner());
     connection.set_max_concurrent_bi_streams(streams);
     connection.set_max_concurrent_uni_streams(uni_streams);
     Ok(())
@@ -1425,7 +1267,21 @@ impl PeerServerSend {
         bytes: &[u8],
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        send_server_chunks_until(&mut self.inner, &self.budget, deadline, bytes).await
+        self.send_body_until(Body::Borrowed(bytes), deadline).await
+    }
+
+    /// Send owned or borrowed bytes under one absolute deadline. Owned
+    /// frames retain their backing allocation through backpressure. After
+    /// cancellation H3 can retain a pending write until the sender drops.
+    /// Bound and charge the full allocation behind owned input until its
+    /// last slice drops. For unbounded input use the borrowed form. Drop
+    /// this send half after cancelling a pending write.
+    pub async fn send_body_until(
+        &mut self,
+        body: Body<'_>,
+        deadline: Instant,
+    ) -> Result<(), PeerTransportError> {
+        send_server_chunks_until(&mut self.inner, &self.budget, deadline, body).await
     }
 
     /// Send one already bounded response body chunk.
@@ -1498,7 +1354,7 @@ impl PeerServerRecv {
 
 async fn send_server_chunk<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
     chunk: Bytes,
 ) -> Result<(), PeerTransportError>
@@ -1515,18 +1371,18 @@ where
 /// at a time.  An elapsed deadline cancels the stream before returning.
 async fn send_server_chunk_until<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     deadline: Instant,
     chunk: Bytes,
 ) -> Result<(), PeerTransportError>
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    if chunk.len() > budget.max_chunk_bytes {
+    if chunk.len() > budget.max_chunk_bytes() {
         stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
         return Err(PeerTransportError::ChunkTooLarge {
             observed: chunk.len(),
-            maximum: budget.max_chunk_bytes,
+            maximum: budget.max_chunk_bytes(),
         });
     }
     let charge = budget.reserve(chunk.len())?;
@@ -1543,14 +1399,20 @@ where
 
 async fn send_server_chunks<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
     bytes: &[u8],
 ) -> Result<(), PeerTransportError>
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    send_server_chunks_until(stream, budget, Instant::now() + idle_timeout, bytes).await
+    send_server_chunks_until(
+        stream,
+        budget,
+        Instant::now() + idle_timeout,
+        Body::Borrowed(bytes),
+    )
+    .await
 }
 
 /// Write one logical body as bounded chunks that all share one absolute
@@ -1558,22 +1420,22 @@ where
 /// clock cost of the body cannot grow with its chunk count.
 async fn send_server_chunks_until<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     deadline: Instant,
-    bytes: &[u8],
+    bytes: Body<'_>,
 ) -> Result<(), PeerTransportError>
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    for chunk in bounded_body_chunks(bytes, budget.max_chunk_bytes) {
-        send_server_chunk_until(stream, budget, deadline, Bytes::copy_from_slice(chunk)).await?;
+    for chunk in bytes.chunks(budget.max_chunk_bytes()) {
+        send_server_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
 }
 
 async fn recv_server_chunk<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
 ) -> Result<Option<PeerBodyChunk>, PeerTransportError>
 where
@@ -1585,7 +1447,7 @@ where
 /// Read one bounded request body chunk against an absolute deadline.
 async fn recv_server_chunk_until<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     deadline: Instant,
 ) -> Result<Option<PeerBodyChunk>, PeerTransportError>
 where
@@ -1598,22 +1460,15 @@ where
             return Err(PeerTransportError::Timeout);
         }
     };
-    let Some(mut chunk) = chunk else {
+    let Some(chunk) = chunk else {
         return Ok(None);
     };
-    let length = chunk.remaining();
-    if length > budget.max_chunk_bytes {
-        stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-        return Err(PeerTransportError::ChunkTooLarge {
-            observed: length,
-            maximum: budget.max_chunk_bytes,
-        });
-    }
-    let charge = budget.reserve(length)?;
-    Ok(Some(PeerBodyChunk::from_received(
-        chunk.copy_to_bytes(length),
-        charge,
-    )))
+    let received = budget.receive(chunk).inspect_err(|error| {
+        if matches!(error, LimitExceeded::Chunk { .. }) {
+            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
+    })?;
+    Ok(Some(PeerBodyChunk(received)))
 }
 
 /// Client-side request/response stream before splitting its directions.
@@ -1770,7 +1625,21 @@ impl PeerClientSend {
         bytes: &[u8],
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        let result = send_client_chunks_until(&mut self.inner, &self.budget, deadline, bytes).await;
+        self.send_body_until(Body::Borrowed(bytes), deadline).await
+    }
+
+    /// Send owned or borrowed bytes under one absolute deadline. Owned
+    /// frames retain their backing allocation through backpressure. After
+    /// cancellation H3 can retain a pending write until the sender drops.
+    /// Bound and charge the full allocation behind owned input until its
+    /// last slice drops. For unbounded input use the borrowed form. Drop
+    /// this send half after cancelling a pending write.
+    pub async fn send_body_until(
+        &mut self,
+        body: Body<'_>,
+        deadline: Instant,
+    ) -> Result<(), PeerTransportError> {
+        let result = send_client_chunks_until(&mut self.inner, &self.budget, deadline, body).await;
         self._connection.observe_stream_result(result)
     }
 
@@ -1865,7 +1734,7 @@ impl PeerClientRecv {
 
 async fn send_client_chunk<S>(
     stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
     chunk: Bytes,
 ) -> Result<(), PeerTransportError>
@@ -1879,18 +1748,18 @@ where
 /// deadline.  See [`send_server_chunk_until`] for the shared contract.
 async fn send_client_chunk_until<S>(
     stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     deadline: Instant,
     chunk: Bytes,
 ) -> Result<(), PeerTransportError>
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    if chunk.len() > budget.max_chunk_bytes {
+    if chunk.len() > budget.max_chunk_bytes() {
         stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
         return Err(PeerTransportError::ChunkTooLarge {
             observed: chunk.len(),
-            maximum: budget.max_chunk_bytes,
+            maximum: budget.max_chunk_bytes(),
         });
     }
     let charge = budget.reserve(chunk.len())?;
@@ -1907,40 +1776,42 @@ where
 
 async fn send_client_chunks<S>(
     stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
     bytes: &[u8],
 ) -> Result<(), PeerTransportError>
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    send_client_chunks_until(stream, budget, Instant::now() + idle_timeout, bytes).await
+    send_client_chunks_until(
+        stream,
+        budget,
+        Instant::now() + idle_timeout,
+        Body::Borrowed(bytes),
+    )
+    .await
 }
 
 /// Write one logical request body as bounded chunks that all share one
 /// absolute deadline created by the caller.
 async fn send_client_chunks_until<S>(
     stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     deadline: Instant,
-    bytes: &[u8],
+    bytes: Body<'_>,
 ) -> Result<(), PeerTransportError>
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    for chunk in bounded_body_chunks(bytes, budget.max_chunk_bytes) {
-        send_client_chunk_until(stream, budget, deadline, Bytes::copy_from_slice(chunk)).await?;
+    for chunk in bytes.chunks(budget.max_chunk_bytes()) {
+        send_client_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
 }
 
-fn bounded_body_chunks(bytes: &[u8], max_chunk_bytes: usize) -> impl Iterator<Item = &[u8]> {
-    bytes.chunks(max_chunk_bytes)
-}
-
 async fn recv_client_chunk<S>(
     stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     idle_timeout: Duration,
 ) -> Result<Option<PeerBodyChunk>, PeerTransportError>
 where
@@ -1952,7 +1823,7 @@ where
 /// Read one bounded response body chunk against an absolute deadline.
 async fn recv_client_chunk_until<S>(
     stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     deadline: Instant,
 ) -> Result<Option<PeerBodyChunk>, PeerTransportError>
 where
@@ -1965,22 +1836,15 @@ where
             return Err(PeerTransportError::Timeout);
         }
     };
-    let Some(mut chunk) = chunk else {
+    let Some(chunk) = chunk else {
         return Ok(None);
     };
-    let length = chunk.remaining();
-    if length > budget.max_chunk_bytes {
-        stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-        return Err(PeerTransportError::ChunkTooLarge {
-            observed: length,
-            maximum: budget.max_chunk_bytes,
-        });
-    }
-    let charge = budget.reserve(length)?;
-    Ok(Some(PeerBodyChunk::from_received(
-        chunk.copy_to_bytes(length),
-        charge,
-    )))
+    let received = budget.receive(chunk).inspect_err(|error| {
+        if matches!(error, LimitExceeded::Chunk { .. }) {
+            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
+    })?;
+    Ok(Some(PeerBodyChunk(received)))
 }
 
 struct ClientConnection {
@@ -4522,12 +4386,7 @@ struct PeerServerConnectionDiagnostics {
     connection: quinn::Connection,
     stream_permits: Arc<Semaphore>,
     max_stream_permits: usize,
-    accepted_streams: AtomicU64,
-    resolving_streams: AtomicU64,
-    active_streams: AtomicU64,
-    completed_streams: AtomicU64,
-    cancelled_streams: AtomicU64,
-    error_streams: AtomicU64,
+    requests: RequestCounters,
     /// The connection's drain state, published by its own task.
     drain: watch::Sender<PeerConnectionDrain>,
     /// Set once a later registration found this connection already closed:
@@ -4598,16 +4457,17 @@ impl PeerServerDiagnostics {
             .map(|connection| {
                 let stats = connection.connection.stats();
                 let drain = connection.drain.borrow().report();
+                let requests = connection.requests.snapshot();
                 PeerServerConnectionStats {
                     peer_node_id: connection.peer_node_id.clone(),
                     observed_server_name: connection.observed_server_name.clone(),
                     connection_id: connection.connection_id,
-                    accepted_streams: connection.accepted_streams.load(Ordering::Acquire),
-                    resolving_streams: connection.resolving_streams.load(Ordering::Acquire),
-                    active_streams: connection.active_streams.load(Ordering::Acquire),
-                    completed_streams: connection.completed_streams.load(Ordering::Acquire),
-                    cancelled_streams: connection.cancelled_streams.load(Ordering::Acquire),
-                    error_streams: connection.error_streams.load(Ordering::Acquire),
+                    accepted_streams: requests.accepted,
+                    resolving_streams: requests.resolving,
+                    active_streams: requests.active,
+                    completed_streams: requests.completed,
+                    cancelled_streams: requests.cancelled,
+                    error_streams: requests.errors,
                     available_stream_permits: connection.stream_permits.available_permits(),
                     max_stream_permits: connection.max_stream_permits,
                     frame_tx_max_streams_bidi: stats.frame_tx.max_streams_bidi,
@@ -4657,12 +4517,7 @@ impl PeerServerDiagnostics {
             connection: connection.clone(),
             stream_permits,
             max_stream_permits,
-            accepted_streams: AtomicU64::new(0),
-            resolving_streams: AtomicU64::new(0),
-            active_streams: AtomicU64::new(0),
-            completed_streams: AtomicU64::new(0),
-            cancelled_streams: AtomicU64::new(0),
-            error_streams: AtomicU64::new(0),
+            requests: RequestCounters::default(),
             drain: watch::Sender::new(PeerConnectionDrain::Serving),
             superseded: AtomicBool::new(false),
         });
@@ -4683,87 +4538,6 @@ fn observed_server_name(connection: &quinn::Connection) -> Option<String> {
         .downcast::<quinn::crypto::rustls::HandshakeData>()
         .ok()?
         .server_name
-}
-
-#[derive(Clone, Copy)]
-enum PeerServerRequestStage {
-    Resolving,
-    Active,
-}
-
-#[derive(Clone, Copy)]
-enum PeerServerRequestOutcome {
-    Pending,
-    Completed,
-    Cancelled,
-    Error,
-}
-
-struct PeerServerRequestDiagnosticsGuard {
-    diagnostics: Option<Arc<PeerServerConnectionDiagnostics>>,
-    stage: PeerServerRequestStage,
-    outcome: PeerServerRequestOutcome,
-}
-
-impl PeerServerRequestDiagnosticsGuard {
-    fn new(diagnostics: Option<Arc<PeerServerConnectionDiagnostics>>) -> Self {
-        if let Some(diagnostics) = &diagnostics {
-            diagnostics.resolving_streams.fetch_add(1, Ordering::AcqRel);
-        }
-        Self {
-            diagnostics,
-            stage: PeerServerRequestStage::Resolving,
-            outcome: PeerServerRequestOutcome::Pending,
-        }
-    }
-
-    fn mark_active(&mut self) {
-        if !matches!(self.stage, PeerServerRequestStage::Resolving) {
-            return;
-        }
-        if let Some(diagnostics) = &self.diagnostics {
-            diagnostics.resolving_streams.fetch_sub(1, Ordering::AcqRel);
-            diagnostics.active_streams.fetch_add(1, Ordering::AcqRel);
-        }
-        self.stage = PeerServerRequestStage::Active;
-    }
-
-    fn finish(&mut self, cancelled: bool, result: &Result<(), PeerTransportError>) {
-        self.outcome = if cancelled || matches!(result, Err(PeerTransportError::Cancelled)) {
-            PeerServerRequestOutcome::Cancelled
-        } else if result.is_ok() {
-            PeerServerRequestOutcome::Completed
-        } else {
-            PeerServerRequestOutcome::Error
-        };
-    }
-}
-
-impl Drop for PeerServerRequestDiagnosticsGuard {
-    fn drop(&mut self) {
-        let Some(diagnostics) = &self.diagnostics else {
-            return;
-        };
-        match self.stage {
-            PeerServerRequestStage::Resolving => {
-                diagnostics.resolving_streams.fetch_sub(1, Ordering::AcqRel);
-            }
-            PeerServerRequestStage::Active => {
-                diagnostics.active_streams.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        match self.outcome {
-            PeerServerRequestOutcome::Pending | PeerServerRequestOutcome::Cancelled => {
-                diagnostics.cancelled_streams.fetch_add(1, Ordering::AcqRel);
-            }
-            PeerServerRequestOutcome::Completed => {
-                diagnostics.completed_streams.fetch_add(1, Ordering::AcqRel);
-            }
-            PeerServerRequestOutcome::Error => {
-                diagnostics.error_streams.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-    }
 }
 
 impl<P, H> PeerServer<P, H>
@@ -5150,17 +4924,13 @@ where
                     }
                 };
                 if let Some(connection_diagnostics) = &connection_diagnostics {
-                    connection_diagnostics
-                        .accepted_streams
-                        .fetch_add(1, Ordering::AcqRel);
+                    connection_diagnostics.requests.record_accepted();
                 }
                 let permit = match stream_permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
                         if let Some(connection_diagnostics) = &connection_diagnostics {
-                            connection_diagnostics
-                                .cancelled_streams
-                                .fetch_add(1, Ordering::AcqRel);
+                            connection_diagnostics.requests.record_refused();
                         }
                         resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
                         continue;
@@ -5435,7 +5205,8 @@ where
     P: PeerRequestPolicy,
     H: PeerRequestHandler,
 {
-    let mut diagnostics = PeerServerRequestDiagnosticsGuard::new(diagnostics);
+    let mut diagnostics =
+        RequestGuard::new(diagnostics.as_ref().map(|connection| &connection.requests));
     let result = async {
         if !pin_provider.snapshot().contains(identity.spki_sha256()) {
             resolver.reject(h3::error::Code::H3_REQUEST_CANCELLED);
@@ -5503,7 +5274,18 @@ where
         }
     }
     .await;
-    diagnostics.finish(cancel.is_cancelled() || planned.is_draining(), &result);
+    diagnostics.finish(
+        if cancel.is_cancelled()
+            || planned.is_draining()
+            || matches!(&result, Err(PeerTransportError::Cancelled))
+        {
+            RequestOutcome::Cancelled
+        } else if result.is_ok() {
+            RequestOutcome::Completed
+        } else {
+            RequestOutcome::Error
+        },
+    );
     result
 }
 
@@ -5579,76 +5361,51 @@ mod tests {
 
     #[test]
     fn body_budget_rejects_stream_and_connection_limits() {
-        let budget = BodyBudget {
-            stream_bytes: Arc::new(AtomicUsize::new(0)),
-            connection_bytes: Arc::new(AtomicUsize::new(0)),
-            max_stream_bytes: 4,
-            max_connection_bytes: 8,
-            max_chunk_bytes: 4,
-        };
+        let budget = BodyBudget::new(Arc::new(AtomicUsize::new(0)), 4, 8, 4);
         let held = budget.reserve(4).unwrap();
         assert!(matches!(
-            budget.reserve(1),
+            budget.reserve(1).map_err(PeerTransportError::from),
             Err(PeerTransportError::BodyTooLarge { maximum: 4, .. })
         ));
         drop(held);
-        assert_eq!(budget.stream_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(budget.connection_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(budget.stream_bytes(), 0);
+        assert_eq!(budget.connection_bytes(), 0);
     }
 
     #[test]
     fn body_budget_retained_chunks_saturate_and_connection_failure_rolls_back() {
         let connection_bytes = Arc::new(AtomicUsize::new(0));
-        let budget = BodyBudget {
-            stream_bytes: Arc::new(AtomicUsize::new(0)),
-            connection_bytes: connection_bytes.clone(),
-            max_stream_bytes: 8,
-            max_connection_bytes: 8,
-            max_chunk_bytes: 8,
-        };
-        let first = budget.reserve(4).unwrap();
-        let retained = PeerBodyChunk::from_received(Bytes::from_static(b"1234"), first);
+        let budget = BodyBudget::new(connection_bytes.clone(), 8, 8, 8);
+        let retained = PeerBodyChunk(budget.receive(Bytes::from_static(b"1234")).unwrap());
         let retained_clone = retained.clone();
-        assert_eq!(budget.stream_bytes.load(Ordering::Acquire), 4);
+        assert_eq!(budget.stream_bytes(), 4);
         assert_eq!(connection_bytes.load(Ordering::Acquire), 4);
         assert!(matches!(
-            budget.reserve(5),
+            budget.reserve(5).map_err(PeerTransportError::from),
             Err(PeerTransportError::BodyTooLarge { maximum: 8, .. })
         ));
         drop(retained);
-        assert_eq!(budget.stream_bytes.load(Ordering::Acquire), 4);
+        assert_eq!(budget.stream_bytes(), 4);
         drop(retained_clone);
-        assert_eq!(budget.stream_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(budget.stream_bytes(), 0);
         assert_eq!(connection_bytes.load(Ordering::Acquire), 0);
 
-        let budget = BodyBudget {
-            stream_bytes: Arc::new(AtomicUsize::new(0)),
-            connection_bytes: Arc::new(AtomicUsize::new(0)),
-            max_stream_bytes: 8,
-            max_connection_bytes: 4,
-            max_chunk_bytes: 8,
-        };
+        let budget = BodyBudget::new(Arc::new(AtomicUsize::new(0)), 8, 4, 8);
         let held = budget.reserve(4).unwrap();
         assert!(matches!(
-            budget.reserve(4),
+            budget.reserve(4).map_err(PeerTransportError::from),
             Err(PeerTransportError::BodyTooLarge { maximum: 4, .. })
         ));
-        assert_eq!(budget.stream_bytes.load(Ordering::Acquire), 4);
-        assert_eq!(budget.connection_bytes.load(Ordering::Acquire), 4);
+        assert_eq!(budget.stream_bytes(), 4);
+        assert_eq!(budget.connection_bytes(), 4);
         drop(held);
-        assert_eq!(budget.stream_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(budget.connection_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(budget.stream_bytes(), 0);
+        assert_eq!(budget.connection_bytes(), 0);
     }
 
     #[test]
     fn body_budget_allows_repeated_transfers_after_each_write_releases() {
-        let budget = BodyBudget {
-            stream_bytes: Arc::new(AtomicUsize::new(0)),
-            connection_bytes: Arc::new(AtomicUsize::new(0)),
-            max_stream_bytes: 4,
-            max_connection_bytes: 4,
-            max_chunk_bytes: 4,
-        };
+        let budget = BodyBudget::new(Arc::new(AtomicUsize::new(0)), 4, 4, 4);
         // The byte ceilings are in-flight bounds, not a lifetime transfer
         // quota: completed writes release their charge and a long-lived H3
         // stream can keep transferring bounded chunks.
@@ -5656,63 +5413,38 @@ mod tests {
             let charge = budget.reserve(4).unwrap();
             drop(charge);
         }
-        assert_eq!(budget.stream_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(budget.connection_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(budget.stream_bytes(), 0);
+        assert_eq!(budget.connection_bytes(), 0);
     }
 
     #[test]
-    fn bounded_body_chunks_preserve_order_and_configured_boundaries() {
-        let maximum = DEFAULT_PEER_BODY_CHUNK_BYTES;
-        let mut body = Vec::with_capacity(maximum + 72);
-        body.extend((0..maximum + 72).map(|index| (index % 251) as u8));
-
-        let chunks: Vec<&[u8]> = bounded_body_chunks(&body, maximum).collect();
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].len(), maximum);
-        assert_eq!(chunks[1].len(), 72);
-        assert!(chunks.iter().all(|chunk| chunk.len() <= maximum));
-
-        let reconstructed: Vec<u8> = chunks
-            .iter()
-            .flat_map(|chunk| chunk.iter().copied())
-            .collect();
-        assert_eq!(reconstructed, body);
-
-        let smaller: Vec<&[u8]> = bounded_body_chunks(&body[..23], 7).collect();
-        assert_eq!(
-            smaller.iter().map(|chunk| chunk.len()).collect::<Vec<_>>(),
-            [7, 7, 7, 2]
-        );
-        assert_eq!(smaller.concat(), &body[..23]);
-    }
-
-    #[test]
-    fn bounded_body_chunks_exact_limit_has_no_empty_tail() {
-        let body = vec![0x5a; DEFAULT_PEER_BODY_CHUNK_BYTES];
-        let chunks: Vec<&[u8]> =
-            bounded_body_chunks(&body, DEFAULT_PEER_BODY_CHUNK_BYTES).collect();
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0], body.as_slice());
-        assert!(
-            bounded_body_chunks(&[], DEFAULT_PEER_BODY_CHUNK_BYTES)
-                .next()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn zero_length_receive_chunks_do_not_retain_budget_metadata() {
-        let budget = BodyBudget {
-            stream_bytes: Arc::new(AtomicUsize::new(0)),
-            connection_bytes: Arc::new(AtomicUsize::new(0)),
-            max_stream_bytes: 4,
-            max_connection_bytes: 4,
-            max_chunk_bytes: 4,
+    fn full_rotation_sets_fit_and_oversize_updates_preserve_the_previous_set() {
+        let pin = |n: u32| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&n.to_be_bytes());
+            crate::SpkiSha256::from_bytes(bytes)
         };
-        let zero = PeerBodyChunk::from_received(Bytes::new(), budget.reserve(0).unwrap());
-        assert!(zero._charge.is_none());
-        assert_eq!(budget.stream_bytes.load(Ordering::Acquire), 0);
-        assert_eq!(budget.connection_bytes.load(Ordering::Acquire), 0);
+        let shared = SharedPeerPins::empty();
+        shared.replace((0..2048).rev().map(pin)).unwrap();
+        let active = shared.snapshot();
+        assert_eq!(active.len(), 2048);
+        assert!(active.contains(pin(0)) && active.contains(pin(2047)));
+        assert!(!active.contains(pin(2048)));
+        let excessive = ApprovedPeerPins::new((0..2049).map(pin)).unwrap();
+        for result in [
+            shared.replace((0..2049).map(pin)),
+            shared.replace_approved(excessive.clone()),
+            SharedPeerPins::new(excessive).map(drop),
+        ] {
+            assert!(matches!(
+                result,
+                Err(PeerTransportError::TooManyPeerPins {
+                    observed: 2049,
+                    maximum: 2048
+                })
+            ));
+            assert_eq!(shared.snapshot(), active);
+        }
     }
 
     #[test]
@@ -5731,6 +5463,12 @@ mod tests {
         assert!(revoked.is_empty());
         assert!(!revoked.contains(first));
         assert_eq!(revoked.revision(), 1);
+
+        shared
+            .replace_approved(ApprovedPeerPins::default())
+            .unwrap();
+        assert!(shared.snapshot().is_empty());
+        assert_eq!(shared.snapshot().len(), 0);
 
         let too_many = (0..=MAX_DYNAMIC_PEER_PINS)
             .map(|value| crate::SpkiSha256::from_bytes([value as u8; 32]));

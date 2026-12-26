@@ -1715,6 +1715,7 @@ fn is_noscript(error: &RedisError) -> bool {
 mod tests {
     use super::super::open_verified_connection;
     use super::*;
+    use mesh_test_support::resp::{ParsedCommand, parse_command};
     use std::{
         collections::VecDeque,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2238,12 +2239,6 @@ mod tests {
         server.shutdown().await;
     }
 
-    #[derive(Debug)]
-    struct ParsedCommand {
-        name: String,
-        args: Vec<Vec<u8>>,
-    }
-
     #[derive(Clone)]
     struct FakeReplies {
         run_id: watch::Receiver<String>,
@@ -2563,42 +2558,6 @@ mod tests {
             }
         }
         active.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    /// Parse one complete RESP2 command array, returning its upper-cased name,
-    /// arguments and consumed byte count, or `None` while incomplete.
-    fn parse_command(bytes: &[u8]) -> Option<(ParsedCommand, usize)> {
-        let (count_line, mut offset) = resp_line(bytes, 0)?;
-        let count: usize = std::str::from_utf8(count_line.strip_prefix(b"*")?)
-            .ok()?
-            .parse()
-            .ok()?;
-        let mut name = None;
-        let mut args = Vec::new();
-        for index in 0..count {
-            let (length_line, next) = resp_line(bytes, offset)?;
-            let length: usize = std::str::from_utf8(length_line.strip_prefix(b"$")?)
-                .ok()?
-                .parse()
-                .ok()?;
-            let end = next.checked_add(length)?;
-            if bytes.len() < end.checked_add(2)? {
-                return None;
-            }
-            if index == 0 {
-                name = Some(String::from_utf8_lossy(&bytes[next..end]).to_ascii_uppercase());
-            } else {
-                args.push(bytes[next..end].to_vec());
-            }
-            offset = end + 2;
-        }
-        Some((ParsedCommand { name: name?, args }, offset))
-    }
-
-    fn resp_line(bytes: &[u8], start: usize) -> Option<(&[u8], usize)> {
-        let rest = bytes.get(start..)?;
-        let end = rest.windows(2).position(|window| window == b"\r\n")?;
-        Some((&rest[..end], start + end + 2))
     }
 
     async fn verified_lane(

@@ -73,7 +73,7 @@ impl PeerProbeLimits {
 /// approved relay keys may use the private peer route.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ApprovedPeerPins {
-    pins: Arc<[SpkiSha256]>,
+    pub(crate) pins: mesh_transport::pins::PinSet<SpkiSha256>,
 }
 
 impl ApprovedPeerPins {
@@ -83,19 +83,15 @@ impl ApprovedPeerPins {
     where
         I: IntoIterator<Item = SpkiSha256>,
     {
-        let mut pins: Vec<_> = pins.into_iter().collect();
-        pins.sort_unstable();
-        pins.dedup();
-        if pins.is_empty() {
-            return Err(PeerProbeError::EmptyPeerPins);
-        }
-        Ok(Self { pins: pins.into() })
+        let pins =
+            mesh_transport::pins::PinSet::nonempty(pins).ok_or(PeerProbeError::EmptyPeerPins)?;
+        Ok(Self { pins })
     }
 
     /// Return whether a public-key pin is currently approved.
     #[must_use]
     pub fn contains(&self, pin: SpkiSha256) -> bool {
-        self.pins.binary_search(&pin).is_ok()
+        self.pins.contains(pin)
     }
 
     /// Return the number of approved pins.

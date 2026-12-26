@@ -12,6 +12,7 @@ publish.workspace = true
 # `tokio` omits the `net` feature.  `zstd` compresses body records; only its
 # `zstd_safe` layer is used.
 [dependencies]
+mesh-http = { path = "../mesh-http" }
 bytes = "1.12.2"
 http = "1.6.0"
 http-body = "1.1.0"

@@ -21,6 +21,7 @@ use std::{
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
+use mesh_test_support::peer_delay;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
@@ -261,7 +262,13 @@ impl Server {
                 // the receive half unread, which QUIC reports to the dialler
                 // as STOP_SENDING(0): its `finish` then fails with "Remote
                 // reset: 0x0" whenever the answer wins that race.
-                while stream.recv_chunk().await?.is_some() {}
+                let mut echo = Vec::new();
+                while let Some(chunk) = stream.recv_chunk().await? {
+                    if request.uri().path() == DELAY_PATH {
+                        echo.extend_from_slice(chunk.as_bytes());
+                        assert!(echo.len() <= PAYLOAD);
+                    }
+                }
                 if request.uri().path() == QUIET_PATH {
                     admitted.notify_one();
                     // Silent: no response head, no body, until released.
@@ -277,8 +284,18 @@ impl Server {
                     .body(())
                     .map_err(|_| PeerTransportError::H3("test response build failed".to_owned()))?;
                 stream.send_response(response).await?;
-                stream.send_chunk(Bytes::from_static(RESPONSE)).await?;
-                stream.finish().await?;
+                if request.uri().path() == DELAY_PATH {
+                    let (mut send, _recv) = stream.split();
+                    send.send_body_until(
+                        mesh_http::Body::Owned(Bytes::from(echo)),
+                        Instant::now() + SETUP_TIMEOUT,
+                    )
+                    .await?;
+                    send.finish().await?;
+                } else {
+                    stream.send_chunk(Bytes::from_static(RESPONSE)).await?;
+                    stream.finish().await?;
+                }
                 guard.completed_normally = true;
                 Ok(())
             }
@@ -330,6 +347,15 @@ fn client(
     server_leaf: &Leaf,
     limits: &PeerTransportLimits,
 ) -> PeerClient {
+    client_with_address(pki, client_leaf, server_leaf, limits).0
+}
+
+fn client_with_address(
+    pki: &FixturePki,
+    client_leaf: &Leaf,
+    server_leaf: &Leaf,
+    limits: &PeerTransportLimits,
+) -> (PeerClient, SocketAddr) {
     let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
         .expect("liveness client endpoint");
     let mut client_config = load_peer_client_config_from_pem(
@@ -346,7 +372,93 @@ fn client(
         spki_sha256_from_der(&server_leaf.der).expect("liveness server pin")
     ])
     .expect("liveness server pin set");
-    PeerClient::new(endpoint, pins, limits.clone()).expect("liveness peer client")
+    let address = endpoint.local_addr().unwrap();
+    let client = PeerClient::new(endpoint, pins, limits.clone()).expect("liveness peer client");
+    (client, address)
+}
+
+const DELAY_PATH: &str = "/e1/delay";
+const PAYLOAD: usize = 131_123;
+
+/// Loopback mTLS transport only. Every stream carries a distinct body.
+#[tokio::test]
+#[ignore = "opt-in simulated peer latency"]
+async fn delayed_mesh_bursts_preserve_each_stream() -> TestResult {
+    for rtt_ms in [0, 1, 3, 10] {
+        timeout(
+            Duration::from_secs(15),
+            delayed_bursts(peer_delay::Profile::Delay(rtt_ms)),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "opt-in simulated peer loss, packet size limit and reordering"]
+async fn impaired_mesh_bursts_preserve_each_stream() -> TestResult {
+    for profile in peer_delay::Profile::IMPAIRED {
+        timeout(Duration::from_secs(15), delayed_bursts(profile)).await??;
+    }
+    Ok(())
+}
+
+async fn delayed_bursts(profile: peer_delay::Profile) -> TestResult {
+    let rtt_ms = profile.rtt_ms();
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("liveness-client");
+    let server_leaf = pki.issue_peer("liveness-server");
+    let limits = liveness_limits();
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let (client, ingress) = client_with_address(&pki, &client_leaf, &server_leaf, &limits);
+    let proxy = peer_delay::start_profile(ingress, server.address, profile);
+    let address = proxy.address;
+    for wave in 0..4 {
+        let bodies = (0..8)
+            .map(|id| {
+                Bytes::from(
+                    (0..PAYLOAD)
+                        .map(|i| ((i + wave * 8 + id) % 251) as u8)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        let client = &client;
+        let requests = bodies.iter().map(|body| async move {
+            let (mut send, mut recv) = client
+                .open(
+                    PeerDestination::new(address, SERVER_NAME),
+                    request(DELAY_PATH),
+                )
+                .await
+                .unwrap()
+                .split();
+            send.send_body_until(
+                mesh_http::Body::Owned(body.clone()),
+                Instant::now() + SETUP_TIMEOUT,
+            )
+            .await
+            .unwrap();
+            send.finish().await.unwrap();
+            assert_eq!(recv.recv_response().await.unwrap().status(), StatusCode::OK);
+            let mut echoed = Vec::with_capacity(PAYLOAD);
+            while let Some(chunk) = recv.recv_chunk().await.unwrap() {
+                echoed.extend_from_slice(chunk.as_bytes());
+            }
+            assert_eq!(echoed.as_slice(), body.as_ref());
+        });
+        futures_util::future::join_all(requests).await;
+        println!(
+            "UPLINK_BURST target_rtt_ms={rtt_ms} wave={wave} streams=8 bytes_each_way={PAYLOAD} elapsed_ms={:.2} connections={} profile={profile:?}",
+            start.elapsed().as_secs_f64() * 1e3,
+            server.connections()
+        );
+        assert_eq!(server.connections(), 1);
+    }
+    client.shutdown().await?;
+    proxy.stop();
+    Ok(())
 }
 
 fn request(path: &str) -> Request<()> {

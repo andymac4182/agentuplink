@@ -338,29 +338,9 @@ fn sanitize(headers: &mut HeaderMap) {
 }
 
 pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
-    let nominated: Vec<HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|name| HeaderName::try_from(name.trim()).ok())
-        .collect();
-    for name in nominated {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
+    mesh_http::strip_connection_headers(headers);
+    headers.remove(header::PROXY_AUTHENTICATE);
+    headers.remove(header::PROXY_AUTHORIZATION);
 }
 
 #[derive(Clone)]
@@ -557,6 +537,8 @@ mod tests {
             ("forwarded", "for=127.0.0.1"),
             ("connection", "keep-alive, x-secret"),
             ("x-secret", "1"),
+            ("proxy-authenticate", "test"),
+            ("proxy-authorization", "test"),
             ("authorization", "DPoP t"),
         ] {
             headers.append(name, HeaderValue::from_static(value));
