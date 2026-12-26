@@ -1694,6 +1694,12 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | PERF-03 | Keep large CONNECT-UDP datagrams working on macOS. | implemented awaiting verification | Codex | The default 9,216-byte send buffer returned EMSGSIZE at 65,507 bytes. The new socket regression and the existing full-size relay exchange passed on macOS. See [checks](shared-mesh.md). Confirm the complete public suite and hosted OS jobs. | — |
 | PERF-04 | Keep a peer stream moving alongside 127 paused readers without increasing aggregate credit. | implemented, verification in progress | Codex | [H3 flow control](shared-mesh.md). Fixed-slot credit sharing and duplex sizing pass the 127-reader release cases in both consumers. Recheck delayed and impaired paths, resource use and real inter-host throughput. Retain hosted M7 verification as an open gate. | — |
 
+### Bad links
+
+| ID | Task | Status | Owner | Acceptance scope and evidence | Completed at |
+| --- | --- | --- | --- | --- | --- |
+| LOSS-08 | [ ] Keep silent machines from blocking calls to the others on their relay. | implemented awaiting verification | Claude | **Found:** a call to an exit that has gone silent stays open until its deadline, 30 seconds, after its caller has left, because the exit may still answer. It kept its relay-wide permit (`max_pending_operations`, 128) all that time. Two such exits, each with its own 64 calls, held all of them: with 20 calls a second to each, calls to a third, healthy exit fell from 100% to 16%, and callers and tenants with nothing to do with either were refused. **Now** the permit goes back as soon as nobody waits for the call; the exit's own slot stays taken, so a silent exit blocks only itself. In two such runs 189 and 188 of 199 calls to the healthy exit worked, against 32 before (`a_silent_exit_does_not_keep_the_relays_permits`, `an_exchange_settles_when_its_consumer_leaves_a_silent_device`). The others met the listener's limit on connections in the first four seconds. **Open:** callers that keep waiting still hold their permits, up to 64 for each silent exit; a cluster has been checked only by reading. | — |
+
 ## Updating rules
 
 1. Add a stable-ID task when a defect, implementation slice, or missing test is
@@ -5290,3 +5296,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T21:13:49+10:00 | T3C-56 | evidence | The run of 25 hours was stopped after 5 h 55 min because the owner wants short tests now. Five hourly closes, each working again in 2 to 3 seconds, and nothing else dropped. The 24 hours of a stream were not reached. |
 | 2026-12-26T21:32:00+10:00 | M6-C897 | new scope and first completion | The unit tests of the public edge pass on Linux. |
 | 2026-12-26T20:19:00+10:00 | M6-C895 | new scope and first completion | Found in the logs of 9,000 exits on a slowed Redis, where 43 of them ended this way. The tests of the exit node pass on Linux. |
+| 2026-12-26T22:40:00+10:00 | LOSS-08 | new scope and evidence | Reproduced with the programs themselves and default limits: two exits stopped with `SIGSTOP`, a third healthy. On Linux with the change: formatting, clippy, the tests of the bridge and of the relay, and the same run again. Hosted CI has not run. |

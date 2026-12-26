@@ -2582,6 +2582,22 @@ async fn authorize_forward(
     })
 }
 
+/// Give the relay-wide permit back once nobody waits for the call any more.
+///
+/// A call to an exit that has gone silent stays open until its deadline after
+/// its caller has left. Two such exits used to hold every permit of a relay
+/// with the default limits, and calls to all others were refused (LOSS-08).
+fn release_when_settled(
+    exchange: &tunnel_http_bridge::ExchangeHandle,
+    permit: OwnedSemaphorePermit,
+) -> impl Future<Output = ()> + Send + 'static {
+    let settled = exchange.settled();
+    async move {
+        settled.await;
+        drop(permit);
+    }
+}
+
 /// A call that has its slot and its relay-wide permit back.
 struct Waited {
     permit: OwnedSemaphorePermit,
@@ -3307,8 +3323,11 @@ async fn http_forward_route_inner(
             // this handler drops only `head`, which cancels the exchange.
             let (body_stats_tx, body_stats_rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
-                let _permits = (permit, scope_permit);
-                let (report, _, _) = tokio::join!(exchange.report(), outbound, inbound);
+                // The exit's slot stays taken until the exchange is over there.
+                let _slot = scope_permit;
+                let settled = release_when_settled(&exchange, permit);
+                let (report, _, _, ()) =
+                    tokio::join!(exchange.report(), outbound, inbound, settled);
                 // Absent when no head reached the consumer.
                 let body_stats: std::sync::Arc<QueueStats> =
                     body_stats_rx.await.unwrap_or_default();
@@ -3400,9 +3419,11 @@ async fn http_forward_route_inner(
             let (body_stats_tx, body_stats_rx) = tokio::sync::oneshot::channel();
             let handle = state.handle.clone();
             tokio::spawn(async move {
-                let _permits = (permit, scope_permit);
-                let (report, outbound_end, inbound_end) =
-                    tokio::join!(exchange.report(), outbound, inbound);
+                // The exit's slot stays taken until the exchange is over there.
+                let _slot = scope_permit;
+                let settled = release_when_settled(&exchange, permit);
+                let (report, outbound_end, inbound_end, ()) =
+                    tokio::join!(exchange.report(), outbound, inbound, settled);
                 if report.error.is_some() && crate::http_forward_diagnostics::exchange_log_enabled()
                 {
                     // M6-C190: how each carrier pump ended, beside the
@@ -4063,6 +4084,36 @@ pub(crate) async fn handle_peer_http_stream(
 mod tests {
     use super::*;
     use tunnel_cluster::peer_frame::StreamBudget;
+
+    /// LOSS-08: a caller that has left frees its relay-wide permit, although
+    /// the call stays open towards a silent exit.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_exit_does_not_keep_the_relays_permits() {
+        let relay = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&relay).try_acquire_owned().expect("free");
+        let (to_device, _silent, _) = channel(HANDOFF_CAPACITY);
+        let (_open, from_device, _) = channel(HANDOFF_CAPACITY);
+        let limit = 64 * 1024;
+        let profile = proxy::policies(limit, limit).expect("the proxy profile");
+        let request = http::Request::get("/call").body(axum::body::Body::empty());
+        let (exchange, head) = begin_paused(
+            request.expect("request"),
+            Arc::new(profile),
+            BridgeConfig::default(),
+            to_device,
+            from_device,
+            PauseSignal::never(),
+        );
+        let settled = tokio::spawn(release_when_settled(&exchange, permit));
+        let mut report = tokio::spawn(exchange.report());
+        let second = Duration::from_secs(1);
+        assert!(timeout(second, &mut report).await.is_err());
+        assert_eq!(relay.available_permits(), 0, "somebody still waits");
+        drop(head);
+        timeout(second, settled).await.expect("at once").unwrap();
+        assert_eq!(relay.available_permits(), 1);
+        assert!(timeout(second, report).await.is_err(), "still open");
+    }
 
     /// A 4006 alone cannot tell us if an earlier grant let the handler
     /// run. Only the exit's correlated status can supply that evidence.

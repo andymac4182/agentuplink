@@ -1129,6 +1129,39 @@ async fn owner_terminal_discard_is_bounded_by_the_deadline_when_the_device_never
     silent.abort();
 }
 
+/// LOSS-08: the report waits for a silent device until the deadline, but what
+/// a call holds for its caller can go as soon as the caller has.
+#[tokio::test(start_paused = true)]
+async fn an_exchange_settles_when_its_consumer_leaves_a_silent_device() {
+    let Link {
+        to_device,
+        device_rx: _silent,
+        to_owner: _open,
+        owner_rx,
+        ..
+    } = link(STREAM_CREDIT);
+    let (handle, head) = tunnel_http_bridge::begin_paused(
+        request("GET", "/events", &[], empty_body()),
+        profile(),
+        BridgeConfig::default(),
+        to_device,
+        owner_rx,
+        tunnel_http_bridge::PauseSignal::never(),
+    );
+    let settled = handle.settled();
+    tokio::pin!(settled);
+    let second = Duration::from_secs(1);
+    assert!(tokio::time::timeout(second, &mut settled).await.is_err());
+    drop(head);
+    tokio::time::timeout(second, settled)
+        .await
+        .expect("settled at once");
+    let mut report = tokio::spawn(handle.report());
+    assert!(tokio::time::timeout(second, &mut report).await.is_err());
+    let report = report.await.expect("bounded by the deadline");
+    assert_eq!(report.error, Some(HttpErrorCode::Cancelled));
+}
+
 #[test]
 fn bridge_config_has_no_unlimited_deadline() {
     use tunnel_http_bridge::{ConfigError, DEFAULT_DEADLINE, MAX_DEADLINE};
