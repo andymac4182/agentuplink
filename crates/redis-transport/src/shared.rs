@@ -22,7 +22,7 @@
 use std::{
     collections::VecDeque,
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -32,7 +32,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     sync::{
         Notify, Semaphore,
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -43,7 +43,7 @@ use tokio::{
 use crate::{
     error::{Error, Kind, Sent, Stage, Violation},
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
-    request::{KEPT_BYTES, Parcel, Place, Reply, Request},
+    request::{Parcel, Place, Reply, Request},
 };
 
 /// How a [`Shared`] connection groups and bounds its work.
@@ -52,6 +52,10 @@ pub struct SharedConfig {
     /// Batches on their way at once.  With a second one Redis has work while
     /// the answer to the first travels.
     pub batches: usize,
+    /// The same for a Redis so far away that a batch travels much longer than
+    /// it is worked on.  The connection finds that out by itself, see
+    /// [`Distance`].
+    pub far_batches: usize,
     /// Most commands in a batch of more than one request.
     pub batch_commands: usize,
     /// Most bytes in a batch of more than one request: one TLS record, which
@@ -74,9 +78,10 @@ impl Default for SharedConfig {
     fn default() -> Self {
         Self {
             batches: 2,
+            far_batches: 32,
             batch_commands: 64,
             batch_bytes: 16 * 1024,
-            queue_commands: 256,
+            queue_commands: 1024,
             queue_bytes: 4 * 1024 * 1024,
             silence: Duration::from_secs(2),
             handover: Duration::from_millis(50),
@@ -111,6 +116,7 @@ impl Shared {
     {
         let config = SharedConfig {
             batches: config.batches.max(1),
+            far_batches: config.far_batches.max(config.batches).max(1),
             batch_commands: config.batch_commands.max(1),
             queue_commands: config.queue_commands.clamp(1, Room::COMMANDS),
             queue_bytes: config.queue_bytes.clamp(1, Room::BYTES),
@@ -399,8 +405,76 @@ struct Owed {
     parcel: Option<Box<Parcel>>,
     /// Commands whose answers are still to come.
     left: usize,
-    /// The last request of its batch.
-    ends_batch: bool,
+    /// For the last request of a batch: when that began to leave.
+    ends_batch: Option<Instant>,
+}
+
+/// How many batches may be on their way.
+///
+/// Batches that wait for each other at Redis are better one larger batch, and
+/// a batch that waits here while others travel only loses time.  What tells
+/// the two apart is how long an answer takes beside the quickest one lately:
+/// about as long, and the batches only travel, so more of them may go; much
+/// longer, and they queue at Redis, or it syncs its disk for each.  A road
+/// that is slow now and then delays some, a queue delays all, so the
+/// quickest of a few in a row speaks for them.
+struct Distance {
+    batches: usize,
+    least: usize,
+    most: usize,
+    /// The quickest answer in this period and in the one before.
+    quickest: [Duration; 2],
+    period: Instant,
+    /// The same for the last few, how many these are, and whether another
+    /// batch had to wait for one of them.
+    lately: Duration,
+    few: u32,
+    held: bool,
+}
+
+impl Distance {
+    /// A road can change, so an old quickest answer is forgotten.
+    const PERIOD: Duration = Duration::from_secs(10);
+    /// Nearer than this there is nothing to gain.
+    const NEAR: Duration = Duration::from_micros(250);
+    const FEW: u32 = 4;
+
+    fn new(config: SharedConfig) -> Self {
+        Self {
+            batches: config.batches,
+            least: config.batches,
+            most: config.far_batches,
+            quickest: [Duration::MAX; 2],
+            period: Instant::now(),
+            lately: Duration::MAX,
+            few: 0,
+            held: false,
+        }
+    }
+
+    /// A batch was answered.  `held` if another one had to wait for that.
+    fn answered(&mut self, now: Instant, took: Duration, held: bool) {
+        self.lately = self.lately.min(took);
+        self.held |= held;
+        self.few += 1;
+        if self.few < Self::FEW {
+            return;
+        }
+        let lately = std::mem::replace(&mut self.lately, Duration::MAX);
+        let held = std::mem::take(&mut self.held);
+        self.few = 0;
+        if now.saturating_duration_since(self.period) > Self::PERIOD {
+            self.period = now;
+            self.quickest = [Duration::MAX, self.quickest[0]];
+        }
+        self.quickest[0] = self.quickest[0].min(lately);
+        let quickest = self.quickest[0].min(self.quickest[1]);
+        if lately > quickest + quickest / 2 {
+            self.batches = (self.batches / 2).max(self.least);
+        } else if held && quickest > Self::NEAR && lately < quickest + quickest / 4 {
+            self.batches = (self.batches + self.batches.div_ceil(2)).min(self.most);
+        }
+    }
 }
 
 /// The task that owns the connection.
@@ -412,6 +486,7 @@ struct Driver<S> {
     waiting: VecDeque<Box<Parcel>>,
     owed: VecDeque<Owed>,
     batches: usize,
+    distance: Distance,
     /// The batch that is being written, and how much of it has gone.
     out: Vec<u8>,
     written: usize,
@@ -426,12 +501,33 @@ struct Driver<S> {
     armed: Option<Instant>,
     /// Nothing more comes, and who wants to know when all is done.
     ending: bool,
+    /// How the connection ended.
+    ended: Option<Result<(), Kind>>,
     drained: VecDeque<Box<Parcel>>,
 }
 
 /// What a quiet connection reads into, and a busy one.
 const QUIET_INPUT: usize = 2 * 1024;
 const BUSY_INPUT: usize = 32 * 1024;
+/// A batch's buffer with more room than this is not kept.
+const KEPT_OUT: usize = 32 * 1024;
+/// Most room made for the rest of a value before that has come.
+const AHEAD: usize = 64 * 1024;
+/// The rest of an answer that is read without a stop in between.
+const STRAIGHT: usize = 4 * 1024;
+
+/// Room for `more` bytes.  A small buffer gets just that, as what is asked
+/// for is what the answer will need, and a large one grows by its double.
+#[inline]
+fn make_room(bytes: &mut Vec<u8>, more: usize) {
+    if bytes.capacity() - bytes.len() < more {
+        if bytes.len() + more <= 2 * AHEAD {
+            bytes.reserve_exact(more);
+        } else {
+            bytes.reserve(more);
+        }
+    }
+}
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn new(
@@ -448,6 +544,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             waiting: VecDeque::new(),
             owed: VecDeque::new(),
             batches: 0,
+            distance: Distance::new(config),
             out: Vec::new(),
             written: 0,
             unflushed: false,
@@ -458,6 +555,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             timer: Box::pin(sleep_until(Instant::now())),
             armed: None,
             ending: false,
+            ended: None,
             drained: VecDeque::new(),
         }
     }
@@ -466,7 +564,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn step(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Kind>> {
         loop {
             self.collect(context);
-            if self.out.is_empty() && self.batches < self.config.batches && !self.waiting.is_empty()
+            if self.out.is_empty()
+                && self.batches < self.distance.batches
+                && !self.waiting.is_empty()
             {
                 self.gather();
             }
@@ -480,7 +580,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
             // A finished batch may leave room for the next one.
             let more = self.out.is_empty()
-                && self.batches < self.config.batches
+                && self.batches < self.distance.batches
                 && !self.waiting.is_empty();
             if !(read || wrote && more) {
                 break;
@@ -552,7 +652,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             self.owed.push_back(Owed {
                 left: parcel.commands,
                 parcel: Some(parcel),
-                ends_batch: false,
+                ends_batch: None,
             });
         }
         if freed > 0 {
@@ -560,7 +660,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         if commands > 0 {
             if let Some(last) = self.owed.back_mut() {
-                last.ends_batch = true;
+                last.ends_batch = Some(now);
             }
             self.batches += 1;
             if self.silent.is_none() {
@@ -595,7 +695,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         self.written = 0;
         self.out.clear();
-        if self.out.capacity() > 2 * KEPT_BYTES {
+        if self.out.capacity() > KEPT_OUT {
             self.out = Vec::new();
         }
         Ok(true)
@@ -605,34 +705,65 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn read(&mut self, context: &mut Context<'_>) -> Result<bool, Kind> {
         let mut any = false;
         loop {
-            let mut buffer = ReadBuf::new(&mut self.input);
-            match Pin::new(&mut self.stream).poll_read(context, &mut buffer) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(error)) => return Err(broken(&error)),
+            let (count, room) = match self.read_once(context) {
+                Poll::Ready(read) => read?,
                 Poll::Pending => return Ok(any),
-            }
-            let count = buffer.filled().len();
-            if count == 0 {
-                return Err(Kind::Closed);
-            }
+            };
             any = true;
-            self.answer(count).map_err(Kind::Protocol)?;
-            if count < self.input.len() {
+            if count < room {
                 // Most likely all of it.  The next look costs a system call
                 // unless the stream knows better, and there is work to hand
                 // on first.
                 return Ok(true);
             }
-            if count < BUSY_INPUT {
-                self.input = vec![0; BUSY_INPUT].into_boxed_slice();
-            }
         }
     }
 
-    /// Give each caller its part of the first `count` bytes of the input.
-    fn answer(&mut self, count: usize) -> Result<(), Violation> {
-        let mut rest = &self.input[..count];
-        let mut completed = false;
+    /// One look at the stream: how many bytes came, and how many could have.
+    fn read_once(&mut self, context: &mut Context<'_>) -> Poll<Result<(usize, usize), Kind>> {
+        if let Some(parcel) = self.owed.front_mut().and_then(|owed| owed.parcel.as_mut()) {
+            // A long rest of an answer goes straight to where it belongs, and
+            // so does any if that has much room.  What comes after it is
+            // handed on from there.
+            let before = parcel.bytes.len();
+            let left = self.scanner.likely_left().min(AHEAD);
+            if before > 0 && left >= STRAIGHT {
+                make_room(&mut parcel.bytes, left);
+            }
+            let room = parcel.bytes.capacity() - before;
+            if room >= BUSY_INPUT || before > 0 && left >= STRAIGHT {
+                let read = pin!(self.stream.read_buf(&mut parcel.bytes));
+                return Poll::Ready(match ready!(read.poll(context)) {
+                    Ok(0) => Err(Kind::Closed),
+                    Ok(count) => self
+                        .answer_in_place(before)
+                        .map(|()| (count, room))
+                        .map_err(Kind::Protocol),
+                    Err(error) => Err(broken(&error)),
+                });
+            }
+        }
+        let mut buffer = ReadBuf::new(&mut self.input);
+        if let Err(error) = ready!(Pin::new(&mut self.stream).poll_read(context, &mut buffer)) {
+            return Poll::Ready(Err(broken(&error)));
+        }
+        let count = buffer.filled().len();
+        if count == 0 {
+            return Poll::Ready(Err(Kind::Closed));
+        }
+        let mut input = std::mem::take(&mut self.input);
+        let room = input.len();
+        let answered = self.answer(&input[..count]);
+        if count == room && room < BUSY_INPUT {
+            input = vec![0; BUSY_INPUT].into_boxed_slice();
+        }
+        self.input = input;
+        Poll::Ready(answered.map(|()| (count, room)).map_err(Kind::Protocol))
+    }
+
+    /// Give each caller its part of what has come.
+    fn answer(&mut self, mut rest: &[u8]) -> Result<(), Violation> {
+        let mut completed = None;
         while !rest.is_empty() {
             let owed = self.owed.front_mut().ok_or(Violation::Unasked)?;
             let (here, whole) = match self.scanner.scan(rest)? {
@@ -642,31 +773,75 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let (part, after) = rest.split_at(here);
             rest = after;
             if let Some(parcel) = &mut owed.parcel {
+                // In one step what it will most likely need, or its next
+                // pieces would each make it grow.
+                let likely = if whole {
+                    part.len().saturating_mul(owed.left - 1)
+                } else {
+                    self.scanner.likely_left()
+                };
+                make_room(&mut parcel.bytes, part.len() + likely.min(AHEAD));
                 parcel.bytes.extend_from_slice(part);
             }
             if !whole {
                 break;
             }
-            completed = true;
             owed.left -= 1;
-            if owed.left > 0 {
-                continue;
-            }
-            self.scanner.renew();
-            if let Some(owed) = self.owed.pop_front() {
-                if owed.ends_batch {
-                    self.batches -= 1;
-                }
-                if let Some(parcel) = owed.parcel {
-                    parcel.go_back(Ok(()));
-                }
+            let last = owed.left == 0;
+            let now = *completed.get_or_insert_with(Instant::now);
+            if last && let Some(parcel) = self.settle(now) {
+                parcel.go_back(Ok(()));
             }
         }
-        if completed {
-            let since = (!self.owed.is_empty()).then(Instant::now);
-            self.set_silent(since);
-        }
+        self.progress(completed);
         Ok(())
+    }
+
+    /// The same for what was read into the first request's own buffer, from
+    /// `at` on.
+    fn answer_in_place(&mut self, mut at: usize) -> Result<(), Violation> {
+        let mut completed = None;
+        while let Some(owed) = self.owed.front_mut()
+            && let Some(parcel) = &owed.parcel
+            && at < parcel.bytes.len()
+        {
+            let Scan::Whole(end) = self.scanner.scan(&parcel.bytes[at..])? else {
+                break;
+            };
+            at += end;
+            owed.left -= 1;
+            let last = owed.left == 0;
+            let now = *completed.get_or_insert_with(Instant::now);
+            if last && let Some(mut parcel) = self.settle(now) {
+                self.progress(completed);
+                let others = self.answer(&parcel.bytes[at..]);
+                parcel.bytes.truncate(at);
+                parcel.go_back(Ok(()));
+                return others;
+            }
+        }
+        self.progress(completed);
+        Ok(())
+    }
+
+    /// The first request has all its answers.
+    fn settle(&mut self, now: Instant) -> Option<Box<Parcel>> {
+        self.scanner.renew();
+        let owed = self.owed.pop_front()?;
+        if let Some(left) = owed.ends_batch {
+            let held = self.batches >= self.distance.batches && !self.waiting.is_empty();
+            let took = now.saturating_duration_since(left);
+            self.distance.answered(now, took, held);
+            self.batches -= 1;
+        }
+        owed.parcel
+    }
+
+    /// An answer completed at `now`, so the silence begins anew.
+    fn progress(&mut self, now: Option<Instant>) {
+        if now.is_some() {
+            self.set_silent(now.filter(|_| !self.owed.is_empty()));
+        }
     }
 
     fn set_silent(&mut self, since: Option<Instant>) {
@@ -756,8 +931,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         self.owed.shrink_to(8);
     }
 
-    /// The connection is over: tell everybody how far they came.
-    fn end(&mut self, ended: Result<(), Kind>) {
+    /// The connection is over: tell everybody how far they came.  Pending
+    /// while a caller is between its place in the mailbox and its parcel in
+    /// it, or that parcel would lie there and the caller wait for ever.
+    fn end(&mut self, ended: &Result<(), Kind>, context: &mut Context<'_>) -> Poll<()> {
         self.room.close();
         self.mailbox.close();
         let why = ended.clone().err().unwrap_or(Kind::Closed);
@@ -766,8 +943,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 parcel.go_back(Err(Error::unanswered(why.clone())));
             }
         }
-        let late = std::iter::from_fn(|| self.mailbox.try_recv().ok());
-        for parcel in self.waiting.drain(..).chain(late) {
+        for parcel in self.waiting.drain(..) {
+            parcel.go_back(Err(Error::unsent(Kind::Closed, Stage::Queue)));
+        }
+        while let Some(parcel) = ready!(poll_last(&mut self.mailbox, context)) {
             if parcel.commands == 0 {
                 self.drained.push_back(parcel);
             } else {
@@ -778,6 +957,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let ended = ended.clone();
             end.go_back(ended.map_err(|kind| Error::unsent(kind, Stage::Reply)));
         }
+        Poll::Ready(())
     }
 }
 
@@ -785,18 +965,74 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        let ended = match self.step(context) {
-            Poll::Ready(ended) => ended,
-            Poll::Pending => return Poll::Pending,
+        let ended = match self.ended.take() {
+            Some(ended) => ended,
+            None => ready!(self.step(context)),
         };
-        self.end(ended);
-        Poll::Ready(())
+        let done = self.end(&ended, context);
+        self.ended = Some(ended);
+        done
     }
+}
+
+/// The next one in a mailbox that is closed, or `None` when no more can come.
+///
+/// `try_recv` is not enough: it finds nothing, too, while a sender is between
+/// its permission and its message.  That message would lie there for as long
+/// as anybody has a sender.
+fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -> Poll<Option<T>> {
+    mailbox.poll_recv(context)
 }
 
 fn broken(error: &std::io::Error) -> Kind {
     match error.kind() {
         std::io::ErrorKind::UnexpectedEof => Kind::Closed,
         kind => Kind::Io(kind),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, task::Waker, thread};
+
+    use super::*;
+
+    /// Threads send as fast as they can while the mailbox closes.  Whatever
+    /// was accepted must come out.  With `try_recv` in [`poll_last`] a message
+    /// is lost in one round of 25 when optimized and one of some hundred here.
+    #[test]
+    fn nothing_accepted_stays_in_a_closed_mailbox() {
+        const SENDERS: usize = 6;
+        for round in 0..300 {
+            let (sender, mut mailbox) = unbounded_channel();
+            let gate = Barrier::new(SENDERS + 1);
+            let (sent, received) = thread::scope(|scope| {
+                let senders: Vec<_> = (0..SENDERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            gate.wait();
+                            (0..).take_while(|_| sender.send(()).is_ok()).count()
+                        })
+                    })
+                    .collect();
+                gate.wait();
+                for _ in 0..round % 40 * 50 {
+                    std::hint::spin_loop();
+                }
+                mailbox.close();
+                let mut context = Context::from_waker(Waker::noop());
+                let mut received = 0;
+                loop {
+                    match poll_last(&mut mailbox, &mut context) {
+                        Poll::Ready(Some(())) => received += 1,
+                        Poll::Ready(None) => break,
+                        Poll::Pending => thread::yield_now(),
+                    }
+                }
+                let sent = senders.into_iter().map(|sender| sender.join().unwrap());
+                (sent.sum::<usize>(), received)
+            });
+            assert_eq!(sent, received, "round {round}");
+        }
     }
 }

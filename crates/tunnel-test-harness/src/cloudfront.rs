@@ -27,7 +27,7 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::SharedCatalog;
 use tunnel_core::RotationConfig;
-use tunnel_exit_node::{ConnectOptions, LocalExport, LocalExportKind, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, LocalExport, LocalExportKind};
 use tunnel_relay::{CloudFrontOptions, ListenerSocketOptions, Relay, RelayOptions, RunningRelay};
 use tunnel_transport::SpkiSha256;
 use uuid::Uuid;
@@ -250,7 +250,6 @@ async fn run_connected_flow(
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: cancellation.clone(),
-            profile: TransportProfile::M2,
         }),
     )
     .await

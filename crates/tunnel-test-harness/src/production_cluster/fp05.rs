@@ -477,7 +477,7 @@ async fn verify_inner(
         },
     )?;
     // The public unary route sends the raw HTTP body to the ingress relay;
-    // forward_unary frames it once before the owner-side echo_stream dispatch.
+    // The peer client frames it once before the owner-side echo_stream dispatch.
     // The device therefore observes the length-prefixed record, while the
     // public HTTP response is unframed again by the relay.
     let state_a = Arc::new(EffectState::new_append_framed(APPEND_BODY.to_vec())?);

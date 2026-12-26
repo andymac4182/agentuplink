@@ -304,12 +304,7 @@ pub struct RecoveryReport {
     pub failures: Vec<RecoveryFailure>,
 }
 
-impl RecoveryReport {
-    #[must_use]
-    pub fn is_clean(&self) -> bool {
-        self.failures.is_empty()
-    }
-}
+impl RecoveryReport {}
 
 /// A recovery verdict produced after the sequence agent reconciles one
 /// stream's two [`crate::sequence::DirectionSnapshot`] values.  Rotation does
@@ -463,21 +458,6 @@ impl ValidatedRecovery {
                 .collect(),
             ready: true,
         }
-    }
-
-    /// Convert a typed sequence-agent failure into an explicit scoped
-    /// recovery verdict.  The sequence state remains authoritative; this
-    /// adapter deliberately does not attempt a second cursor validation.
-    #[must_use]
-    pub fn from_sequence_error(stream_id: u64, error: &crate::sequence::SequenceError) -> Self {
-        let reason = match error {
-            crate::sequence::SequenceError::MissingHistory { .. }
-            | crate::sequence::SequenceError::ReplayBufferFull { .. } => {
-                RecoveryReason::MissingRetainedBytes
-            }
-            _ => RecoveryReason::ReconciliationConflict,
-        };
-        Self::failed(stream_id, reason, true)
     }
 }
 
@@ -923,16 +903,6 @@ impl RotationState {
         self.phase = RotationPhase::Preparing;
         self.assert_socket_bound();
         Ok(PrepareResult::Started)
-    }
-
-    /// Explicitly named alias for runtimes that model the wire phase as
-    /// `ROTATE_PREPARE`.
-    pub fn begin_prepare(
-        &mut self,
-        identity: RotationAttemptIdentity,
-        now_ms: RotationTime,
-    ) -> Result<PrepareResult, RotationError> {
-        self.prepare(identity, now_ms)
     }
 
     /// Candidate DATA_READY.  Readiness reserves the candidate but cannot

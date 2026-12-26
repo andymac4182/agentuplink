@@ -113,16 +113,41 @@ impl Scanner {
         self.values = self.limits.values;
     }
 
+    /// What the answer that has begun still lacks: the rest of its text, and
+    /// for each value to come in the inner list as much as those before it
+    /// had on average.  A guess, and never more than the limit.
+    pub(crate) fn likely_left(&self) -> usize {
+        let body = match self.state {
+            State::Body { left } => left + 2,
+            _ => 0,
+        };
+        let rest = self.depth.checked_sub(1).map_or(0, |inner| {
+            let left = self.open[inner] as usize - 1;
+            let had = self.limits.bytes - self.bytes + body;
+            let whole = self.limits.values - self.values;
+            let whole = whole.saturating_sub(left).max(1);
+            left.saturating_mul(had.div_ceil(whole))
+        });
+        body.saturating_add(rest).min(self.bytes)
+    }
+
     pub(crate) fn scan(&mut self, input: &[u8]) -> Result<Scan, Violation> {
         let mut state = self.state;
         let mut at = 0;
         while let Some(&byte) = input.get(at) {
             match state {
                 State::Marker => {
-                    at += 1;
                     if self.depth == 0 {
                         self.values = self.values.checked_sub(1).ok_or(Violation::Limit)?;
                     }
+                    if let Some(end) = whole_value(&input[at..]) {
+                        at += end;
+                        if self.value_ends() {
+                            return self.whole(at);
+                        }
+                        continue;
+                    }
+                    at += 1;
                     let number = |of| State::Number {
                         of,
                         negative: false,
@@ -361,10 +386,12 @@ impl<'a> Iterator for Values<'a> {
         self.left = self.left.checked_sub(1)?;
         let (value, end) = read(self.rest)?;
         let end = match value {
+            // Nobody reads on after the last one.
+            Value::Array(_) if self.left == 0 => return Some(value),
             Value::Array(values) => end + length(values)?,
             _ => end,
         };
-        self.rest = &self.rest[end..];
+        self.rest = self.rest.get(end..)?;
         Some(value)
     }
 
@@ -373,38 +400,41 @@ impl<'a> Iterator for Values<'a> {
     }
 }
 
-/// How many bytes these values take.
-fn length(mut values: Values<'_>) -> Option<usize> {
-    let whole = values.rest.len();
-    while values.left > 0 {
-        values.next()?;
+/// How many bytes these values take, with all that is in them.
+fn length(values: Values<'_>) -> Option<usize> {
+    let (mut left, mut at) = (values.left, 0);
+    while left > 0 {
+        let bytes = values.rest.get(at..)?;
+        left -= 1;
+        if let b'+' | b'-' = bytes.first()? {
+            at += bytes.iter().position(|byte| *byte == b'\n')? + 1;
+            continue;
+        }
+        let (negative, number, after) = number(bytes)?;
+        at += after;
+        match bytes.first()? {
+            b'$' if !negative => at += usize::try_from(number).ok()? + 2,
+            b'*' if !negative => left += usize::try_from(number).ok()?,
+            _ => {}
+        }
     }
-    Some(whole - values.rest.len())
+    Some(at)
 }
 
 /// The value at the front and where it ends.  An array ends after its head.
 fn read(bytes: &[u8]) -> Option<(Value<'_>, usize)> {
-    let (&marker, rest) = bytes.split_first()?;
-    let line = rest.iter().position(|byte| *byte == b'\r')?;
-    let after = line + 3;
-    let text = &rest[..line];
+    let marker = *bytes.first()?;
     if let b'+' | b'-' = marker {
+        let line = bytes.iter().position(|byte| *byte == b'\r')?;
+        let text = &bytes[1..line];
         let value = if marker == b'+' {
             Value::Status(text)
         } else {
             Value::Error(ErrorLine::new(text))
         };
-        return Some((value, after));
+        return Some((value, line + 2));
     }
-    let (negative, digits) = match text.split_first() {
-        Some((b'-', digits)) => (true, digits),
-        _ => (false, text),
-    };
-    let number = digits.iter().fold(0_u64, |number, digit| {
-        number
-            .wrapping_mul(10)
-            .wrapping_add(u64::from(digit.wrapping_sub(b'0')))
-    });
+    let (negative, number, after) = number(bytes)?;
     Some(match (marker, negative) {
         (b':', false) => (Value::Integer(i64::try_from(number).ok()?), after),
         (b':', true) => (Value::Integer(0_i64.checked_sub_unsigned(number)?), after),
@@ -416,12 +446,56 @@ fn read(bytes: &[u8]) -> Option<(Value<'_>, usize)> {
         }
         _ => {
             let values = Values {
-                rest: &bytes[after..],
+                rest: bytes.get(after..)?,
                 left: usize::try_from(number).ok()?,
             };
             (Value::Array(values), after)
         }
     })
+}
+
+/// The number after the marker, and what comes after its line.  `None` if it
+/// is not all here or has more than nineteen digits.
+#[inline]
+fn number(bytes: &[u8]) -> Option<(bool, u64, usize)> {
+    let (_, rest) = bytes.split_first()?;
+    let (negative, rest) = match rest {
+        [b'-', rest @ ..] => (true, rest),
+        _ => (false, rest),
+    };
+    let mut number = 0_u64;
+    for (count, byte) in rest.iter().enumerate().take(20) {
+        let digit = byte.wrapping_sub(b'0');
+        if digit <= 9 {
+            number = number.wrapping_mul(10).wrapping_add(u64::from(digit));
+            continue;
+        }
+        let ends = count > 0 && *byte == b'\r' && rest.get(count + 1) == Some(&b'\n');
+        return ends.then_some((negative, number, count + 3 + usize::from(negative)));
+    }
+    None
+}
+
+/// Where the text, number or missing value at the front ends, if all of it is
+/// here and there is nothing wrong with it.  Most values are read in this one
+/// step, and what this does not know the scanner takes byte by byte.
+#[inline]
+fn whole_value(bytes: &[u8]) -> Option<usize> {
+    let marker = *bytes.first()?;
+    if marker != b'$' && marker != b':' {
+        return None;
+    }
+    let (negative, number, after) = number(bytes)?;
+    if marker == b':' {
+        // The least and the largest number are for the scanner.
+        return (number < i64::MAX as u64).then_some(after);
+    }
+    if negative {
+        return (number == 1).then_some(after);
+    }
+    let end = after.checked_add(usize::try_from(number).ok()?)?;
+    let ends = bytes.get(end..end.checked_add(2)?)? == b"\r\n";
+    ends.then_some(end + 2)
 }
 
 impl std::fmt::Debug for Value<'_> {
@@ -600,12 +674,25 @@ mod tests {
                 bytes: 4096,
                 ..ReplyLimits::default()
             };
-            match scan_all(&wire, limits) {
+            let found = scan_all(&wire, limits);
+            // A byte at a time it takes no short way.
+            let mut scanner = Scanner::new(limits);
+            let slow = wire
+                .iter()
+                .enumerate()
+                .find_map(|(at, byte)| match scanner.scan(&[*byte]) {
+                    Ok(Scan::More) => None,
+                    Ok(Scan::Whole(_)) => Some(Ok(Scan::Whole(at + 1))),
+                    Err(violation) => Some(Err(violation)),
+                })
+                .unwrap_or(Ok(Scan::More));
+            assert_eq!(found, slow, "{}", wire.escape_ascii());
+            match found {
                 Ok(Scan::Whole(end)) => {
                     let mut again = Vec::new();
                     let mut values = Values::new(&wire[..end], 1);
                     hold(values.next().expect("readable")).write(&mut again);
-                    assert!(values.rest.is_empty());
+                    assert_eq!(length(Values::new(&wire[..end], 1)), Some(end));
                     // Only a zero in front of a number can differ.
                     assert!(again.len() <= end);
                 }
