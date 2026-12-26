@@ -376,6 +376,8 @@ filesystem and the lists of devices and services.
 - A caller is one issuer and subject, so one person's or one program's sign-in.
   It is not the customer: only Redis knows that, and a waiting call doesn't ask
   it. A customer with many sign-ins gets a turn for each of them.
+  Later the relay could remember the customer from a caller's last admitted
+  call, and share out the turns by that.
 - Free places go round the callers that wait, one each in turn. In a full line a
   caller displaces the newest call of the caller with the most, unless it would
   then have as many itself. The displaced call gets the same `429` as one that
