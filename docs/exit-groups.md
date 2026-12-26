@@ -123,6 +123,18 @@ With the relays further apart, no added work, the median for a group:
 | 2 ms | 7.2 | 4.2 |
 | 5 ms | 9.8 | 4.2 |
 
+What a relay knows of another's exit may be old, and it then chooses wrongly
+for a while. In a model of the same rule, not on real relays, that costs
+little, because each relay counts its own calls there at once. Slowest 1%
+begins at, in milliseconds, 10 ms of work on 16 calls at once:
+
+| Case | `even` | News at once | 50 ms old | 200 ms old | 1 s old |
+| --- | --- | --- | --- | --- | --- |
+| The local exit is overloaded, the others quiet | 30.2 | 29.3 | 29.7 | 29.3 | 28.9 |
+| All are busy | 32.5 | 32.0 | 38.5 | 32.7 | 33.2 |
+| Nine relays of ten are busy, one is quiet | 30.5 | 29.7 | 30.2 | 30.7 | 30.4 |
+| The quiet ones turn ten times slower halfway | 11,196 | 178 | 193 | 328 | 176 |
+
 An older relay beside two new ones with `local-first`, and a new one beside
 two older ones, failed no call.
 
