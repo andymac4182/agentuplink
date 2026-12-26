@@ -488,10 +488,15 @@ pub async fn start_cluster(
 
     let pins = SharedPeerPins::empty();
 
-    let peer_limits = PeerTransportLimits::default().with_timeouts(
-        Duration::from_secs(cluster.peer_idle_timeout_seconds),
-        Duration::from_secs(cluster.peer_drain_timeout_seconds),
-    )?;
+    let peer_limits = PeerTransportLimits::default()
+        .with_timeouts(
+            Duration::from_secs(cluster.peer_idle_timeout_seconds),
+            Duration::from_secs(cluster.peer_drain_timeout_seconds),
+        )?
+        .with_cluster_room(
+            tunnel_cluster::membership::MAX_AUTHORIZED_NODES,
+            config.max_devices,
+        );
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.
