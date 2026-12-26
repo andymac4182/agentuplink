@@ -9,7 +9,7 @@
 //! charged peer record of every stream.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     error::Error,
     fmt,
     future::Future,
@@ -2646,17 +2646,18 @@ impl PeerRuntime {
             .open_stream()
             .map_err(PeerFrameError::from)?;
         let mut decoder = PeerRecordDecoder::new(stream_budget.clone());
-        let mut pending = VecDeque::new();
+        let mut unread = None;
         let envelope_record = loop {
-            let Some(chunk) = recv.recv_chunk().await? else {
-                return Err(PeerRuntimeError::Closed);
-            };
-            let deadline = record_send_deadline(&stream_budget, None);
-            let mut unread = Some(Unread::from(chunk));
-            while unread.is_some() {
-                pending.extend(decode_when_room(&mut decoder, &mut unread, deadline, None).await?);
+            if unread.is_none() {
+                let Some(chunk) = recv.recv_chunk().await? else {
+                    return Err(PeerRuntimeError::Closed);
+                };
+                unread = Some(Unread::from(chunk));
             }
-            if let Some(envelope) = pending.pop_front() {
+            let deadline = record_send_deadline(&stream_budget, None);
+            if let Some(envelope) =
+                decode_when_room(&mut decoder, &mut unread, deadline, None).await?
+            {
                 break envelope;
             }
         };
@@ -2727,7 +2728,7 @@ impl PeerRuntime {
             send,
             recv,
             decoder,
-            pending,
+            unread,
             admission_cancellation,
             _connection_budget: connection_budget,
             _envelope_record: envelope_record,
@@ -2878,7 +2879,6 @@ impl PeerExchange {
                 recv,
                 decoder: PeerRecordDecoder::new(budget.clone()),
                 unread: None,
-                pending: VecDeque::new(),
                 response: ResponsePhase::AwaitingHead,
                 budget,
                 admission_cancellation,
@@ -2976,7 +2976,6 @@ pub struct PeerExchangeRecv {
     recv: PeerClientRecv,
     decoder: PeerRecordDecoder,
     unread: Option<Unread>,
-    pending: VecDeque<PeerRecord>,
     response: ResponsePhase,
     budget: StreamBudget,
     admission_cancellation: Option<CancellationToken>,
@@ -3082,7 +3081,15 @@ impl PeerExchangeRecv {
             ResponsePhase::Body => {}
         }
         loop {
-            if let Some(record) = self.pending.pop_front() {
+            if self.unread.is_some() {
+                let deadline =
+                    deadline.unwrap_or_else(|| TokioInstant::now() + self.recv.idle_timeout());
+                let admission = self.admission_context.as_ref();
+                let decoded =
+                    decode_when_room(&mut self.decoder, &mut self.unread, deadline, admission);
+                let Some(record) = decoded.await? else {
+                    continue;
+                };
                 if self
                     .admission_cancellation
                     .as_ref()
@@ -3094,15 +3101,6 @@ impl PeerExchangeRecv {
                     ));
                 }
                 return Ok(Some(record));
-            }
-            if self.unread.is_some() {
-                let deadline =
-                    deadline.unwrap_or_else(|| TokioInstant::now() + self.recv.idle_timeout());
-                let admission = self.admission_context.as_ref();
-                let decoded =
-                    decode_when_room(&mut self.decoder, &mut self.unread, deadline, admission);
-                self.pending.extend(decoded.await?);
-                continue;
             }
             let chunk =
                 match recv_client_chunk(&mut self.recv, self.admission_context.as_ref(), deadline)
@@ -3144,7 +3142,7 @@ pub struct InboundPeerRequest {
     send: PeerServerSend,
     recv: PeerServerRecv,
     decoder: PeerRecordDecoder,
-    pending: VecDeque<PeerRecord>,
+    unread: Option<Unread>,
     admission_cancellation: Option<PeerAdmissionCancellation>,
     _connection_budget: ConnectionBudget,
     _envelope_record: PeerRecord,
@@ -3284,7 +3282,7 @@ impl InboundPeerRequest {
             send,
             recv,
             decoder,
-            pending,
+            unread,
             admission_cancellation,
             _connection_budget,
             _envelope_record,
@@ -3306,8 +3304,7 @@ impl InboundPeerRequest {
                 binding,
                 recv,
                 decoder,
-                unread: None,
-                pending,
+                unread,
                 admission_cancellation: admission_token,
                 admission_context,
                 _connection_budget,
@@ -3436,7 +3433,6 @@ pub struct InboundPeerRecv {
     recv: PeerServerRecv,
     decoder: PeerRecordDecoder,
     unread: Option<Unread>,
-    pending: VecDeque<PeerRecord>,
     admission_cancellation: Option<CancellationToken>,
     admission_context: Option<PeerAdmissionCancellation>,
     _connection_budget: ConnectionBudget,
@@ -3509,7 +3505,15 @@ impl InboundPeerRecv {
             ));
         }
         loop {
-            if let Some(record) = self.pending.pop_front() {
+            if self.unread.is_some() {
+                let deadline =
+                    deadline.unwrap_or_else(|| TokioInstant::now() + self.recv.idle_timeout());
+                let admission = self.admission_context.as_ref();
+                let decoded =
+                    decode_when_room(&mut self.decoder, &mut self.unread, deadline, admission);
+                let Some(record) = decoded.await? else {
+                    continue;
+                };
                 if self
                     .admission_cancellation
                     .as_ref()
@@ -3521,15 +3525,6 @@ impl InboundPeerRecv {
                     ));
                 }
                 return Ok(Some(record));
-            }
-            if self.unread.is_some() {
-                let deadline =
-                    deadline.unwrap_or_else(|| TokioInstant::now() + self.recv.idle_timeout());
-                let admission = self.admission_context.as_ref();
-                let decoded =
-                    decode_when_room(&mut self.decoder, &mut self.unread, deadline, admission);
-                self.pending.extend(decoded.await?);
-                continue;
             }
             let Some(chunk) =
                 recv_server_chunk(&mut self.recv, self.admission_context.as_ref(), deadline)
@@ -3639,28 +3634,29 @@ impl From<PeerBodyChunk> for Unread {
     }
 }
 
-/// Decode the next part of `unread`, with a wait for room in the record
-/// budgets.  A caller that drops this wait can come back: what isn't decoded
+/// Decode the next record of `unread`, or what there is of it, with a wait for
+/// room in the record budgets.  A caller that drops this wait can come back: what isn't decoded
 /// stays in `unread`.
 async fn decode_when_room(
     decoder: &mut PeerRecordDecoder,
     unread: &mut Option<Unread>,
     deadline: TokioInstant,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
-) -> Result<Vec<PeerRecord>, PeerRuntimeError> {
+) -> Result<Option<PeerRecord>, PeerRuntimeError> {
     let Some(Unread { chunk, decoded }) = unread else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let rest = &chunk.as_bytes()[*decoded..];
-    let part = decoder.first_part(rest);
+    let part = decoder.first_record(rest);
     let budget = decoder.stream_budget().clone();
     let decoding = budget.when_there_is_room(|| decoder.push(&rest[..part]));
-    let records = within_admission(decoding, deadline, admission_cancellation).await?;
+    let mut records = within_admission(decoding, deadline, admission_cancellation).await?;
     *decoded += part;
     if part == rest.len() {
         *unread = None;
     }
-    Ok(records)
+    debug_assert!(records.len() <= 1);
+    Ok(records.pop())
 }
 
 async fn send_client_chunks(

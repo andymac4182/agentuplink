@@ -1625,16 +1625,28 @@ impl PeerRecordDecoder {
         Ok(output)
     }
 
-    /// How much of `input` ends the record in progress, when more follows.
-    /// Pushed alone it needs no room, so a full budget can't hold back the
-    /// record whose end makes some.
+    /// How much of `input` belongs to its first record, new or in progress.
+    ///
+    /// Pushed one record at a time, input never needs room for more than the
+    /// largest record, and the end of one in progress needs none.
     #[must_use]
-    pub fn first_part(&self, input: &[u8]) -> usize {
-        self.pending
-            .as_ref()
-            .map(|pending| pending.body_len - pending.body.len())
-            .filter(|rest| *rest > 0 && *rest < input.len())
-            .unwrap_or(input.len())
+    pub fn first_record(&self, input: &[u8]) -> usize {
+        let length = if let Some(pending) = &self.pending {
+            pending.body_len - pending.body.len()
+        } else {
+            let missing = PREFIX_LEN - self.prefix_len;
+            let mut prefix = self.prefix;
+            let Some(rest) = input.get(..missing) else {
+                return input.len();
+            };
+            prefix[self.prefix_len..].copy_from_slice(rest);
+            // A malformed one is for `push` to refuse.
+            let Ok((_, body_len)) = parse_prefix(&prefix) else {
+                return input.len();
+            };
+            missing + body_len
+        };
+        length.min(input.len())
     }
 
     /// Indicate that no more input will arrive.  A partial prefix or body is
@@ -2630,6 +2642,36 @@ mod tests {
         assert_eq!((connection.reserved_bytes(), total.held()), (0, 0));
     }
 
+    /// However the input is cut, what is pushed is one record or less, so a
+    /// chunk of many needs room for one at a time.
+    #[test]
+    fn a_chunk_of_many_records_needs_room_for_one() {
+        let ours = ConnectionBudget::new().open_stream().unwrap();
+        let kind = PeerRecordKind::CompleteControlText;
+        let bodies: Vec<Vec<u8>> = (0..MAX_CONTROL_RECORDS * 3)
+            .map(|n| vec![b'a'; n])
+            .collect();
+        let wire: Vec<u8> = bodies
+            .iter()
+            .flat_map(|it| ours.encode_parts(kind, &[it]).unwrap().wire().to_vec())
+            .collect();
+        for size in [1, 7, 8, 9, 100, wire.len()] {
+            let mut decoder = PeerRecordDecoder::new(ours.clone());
+            let mut received = Vec::new();
+            for mut rest in wire.chunks(size) {
+                while !rest.is_empty() {
+                    let (part, after) = rest.split_at(decoder.first_record(rest));
+                    let records = decoder.push(part).expect("room for one");
+                    assert!(records.len() <= 1);
+                    received.extend(records.iter().map(|it| it.body().to_vec()));
+                    rest = after;
+                }
+            }
+            decoder.finish().unwrap();
+            assert_eq!(received, bodies, "pieces of {size}");
+        }
+    }
+
     /// No wait is worth it for a record that an empty budget has no room for.
     #[test]
     fn a_record_that_never_fits_is_refused_at_once() {
@@ -2669,7 +2711,7 @@ mod tests {
         for chunk in wire.chunks(40_000) {
             let mut rest = chunk;
             while !rest.is_empty() {
-                let (part, after) = rest.split_at(decoder.first_part(rest));
+                let (part, after) = rest.split_at(decoder.first_record(rest));
                 received += decoder.push(part).expect("room").len();
                 rest = after;
             }
