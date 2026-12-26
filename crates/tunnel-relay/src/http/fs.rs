@@ -706,7 +706,14 @@ async fn session_with_place(
             match session {
                 peer::Admission::Local(registration) => {
                     let (sink, stream) = socket.split();
-                    pump(sink, stream, handle, *registration, consumer_expires_at).await;
+                    pump(
+                        sink,
+                        stream,
+                        crate::RelayHandle::clone(&handle),
+                        *registration,
+                        consumer_expires_at,
+                    )
+                    .await;
                 }
                 peer::Admission::Remote(admission) => {
                     peer::bridge(socket, *admission, consumer_expires_at).await;

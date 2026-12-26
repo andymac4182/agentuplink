@@ -1220,7 +1220,8 @@ impl From<HttpStateFields> for HttpState {
 // Calls copy the handle; only a test makes a second state of these.
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct HttpStateFields {
-    pub(crate) handle: RelayHandle,
+    /// Shared, so that a socket's task holds one pointer to it.
+    pub(crate) handle: Arc<RelayHandle>,
     pub(crate) catalog: Option<SharedCatalog>,
     pub(crate) oidc: Option<Arc<OidcVerifier>>,
     pub(crate) limits: RelayLimits,
@@ -1355,7 +1356,7 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
     let scoped_admission = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
     let _ = handle.exit_counts().set(Arc::clone(&scoped_admission));
     let state = HttpState::from(HttpStateFields {
-        handle,
+        handle: Arc::new(handle),
         catalog: Some(catalog),
         oidc: Some(oidc),
         scoped_admission,
@@ -1584,7 +1585,7 @@ fn device_routes_and_state(
     let device_key_proof = device_key_proof
         .map(|config| device_proof::DeviceKeyProof::new(config, limits.max_devices));
     let state = HttpState::from(HttpStateFields {
-        handle,
+        handle: Arc::new(handle),
         catalog,
         oidc: None,
         // Device sockets authenticate with their own mTLS identity and are
@@ -2342,7 +2343,7 @@ async fn echo_stream_with_place(
             if let Some((route, admission)) = remote {
                 handle_remote_consumer_stream(
                     socket,
-                    handle,
+                    RelayHandle::clone(&handle),
                     route,
                     service_id,
                     consumer_expires_at,
@@ -2353,7 +2354,7 @@ async fn echo_stream_with_place(
                 registration.claim_admission();
                 handle_consumer_stream(
                     socket,
-                    handle,
+                    RelayHandle::clone(&handle),
                     registration,
                     cleanup,
                     device_id,
@@ -5875,12 +5876,53 @@ async fn handle_peer_consumer_stream(
 struct ControlSocket {
     socket: masque::DeviceSocket,
     identity: TlsIdentity,
-    handle: RelayHandle,
+    handle: Arc<RelayHandle>,
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
     operation_timeout: Duration,
 }
 
+/// Take one control socket from its upgrade to the end of its session.
+///
+/// Like `serve_data`, the task of a quiet exit holds only the wait: admission
+/// and the work on each message are futures of their own on the heap.
 async fn handle_control(start: Box<ControlSocket>) {
+    let Some((mut cleanup, mut task)) = Box::pin(admit_control(start)).await else {
+        return;
+    };
+    // EC-061: the closure cause for this task body.  The loop ends with a
+    // cause only, so the tuple names the structural reason the socket stopped
+    // rather than being reconstructed afterwards.  It is observational: no
+    // branch, timeout or wire emission depends on it.
+    let closure_cause = loop {
+        let event = task.quiet().await;
+        if let Some(cause) = Box::pin(task.deal_with(event)).await {
+            break cause;
+        }
+    };
+    let ControlSocketTask {
+        socket: _socket,
+        mut rx,
+        handle,
+        key,
+        ..
+    } = task;
+    // Close admission to this writer before releasing every queued charge.
+    // The actor may still hold a sender until it processes the disconnect.
+    rx.close();
+    while rx.try_recv().is_ok() {}
+    Box::pin(finish_control_task(
+        &handle,
+        key,
+        closure_cause,
+        &mut cleanup,
+    ))
+    .await;
+}
+
+/// Read an exit's HELLO, register it and send its WELCOME.
+async fn admit_control(
+    start: Box<ControlSocket>,
+) -> Option<(TerminalCleanupGuard, ControlSocketTask)> {
     let ControlSocket {
         mut socket,
         identity,
@@ -5890,11 +5932,11 @@ async fn handle_control(start: Box<ControlSocket>) {
     } = unbox(start);
     let first = match timeout(Duration::from_secs(10), socket.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => text,
-        _ => return,
+        _ => return None,
     };
     let hello = match wire::parse_control(first.as_bytes()) {
         Ok(value) => value,
-        Err(_) => return,
+        Err(_) => return None,
     };
     // Fixture-only seam strictly between the device's HELLO and the
     // registration that produces its WELCOME.  Absent on every ordinary path.
@@ -5908,7 +5950,7 @@ async fn handle_control(start: Box<ControlSocket>) {
     let registration = tokio::select! {
         biased;
         registration = Box::pin(handle.register_control(identity, hello)) => registration,
-        () = device_leaves(&mut socket, &mut early) => return,
+        () = device_leaves(&mut socket, &mut early) => return None,
     };
     let registration = match registration {
         Ok(value) => value,
@@ -5924,7 +5966,7 @@ async fn handle_control(start: Box<ControlSocket>) {
                 log_device_refusal("control_hello", refusal, &device);
                 let _ = send_device_socket(&mut socket, close).await;
             }
-            return;
+            return None;
         }
     };
     let key = registration.key.clone();
@@ -5933,29 +5975,55 @@ async fn handle_control(start: Box<ControlSocket>) {
     if !send_device_socket(&mut socket, Message::Text(registration.welcome.into())).await {
         let failed = TaskClosureCause::WriteFailed;
         Box::pin(finish_control_task(&handle, key, failed, &mut cleanup)).await;
-        return;
+        return None;
     }
-    let mut rx = registration.rx;
-    let round_trip = registration.round_trip;
-    let mut ping_clock = PingClock::default();
-    // EC-061: the closure cause for this task body.  Every exit from the loop
-    // below sets it before breaking, so the tuple names the structural reason
-    // the socket stopped rather than being reconstructed afterwards.  It is
-    // observational: no branch, timeout or wire emission depends on it.
-    // Deliberately uninitialised: every exit from the loop below assigns a
-    // cause before it breaks, and leaving this without a default makes the
-    // compiler prove that rather than a comment claim it.  A new exit path
-    // that forgets to name its cause fails to compile.
-    let closure_cause: TaskClosureCause;
-    // M6-C68: the relay, not the device, must notice a vanished path.  It
-    // pings every `DEVICE_CONTROL_PING_INTERVAL` and ends the session once
-    // nothing at all has arrived for `DEVICE_CONTROL_IDLE_TIMEOUT`; the exit
-    // is the same `finish_control_task` hand-off as a device's own close, so
-    // the owner slot is released exactly as it is then.
-    let mut liveness = ControlLiveness::new(tokio::time::Instant::now());
-    let mut pings = control_ping_ticker();
-    loop {
-        let idle_deadline = liveness.deadline();
+    let task = ControlSocketTask {
+        socket,
+        early,
+        rx: registration.rx,
+        handle,
+        key,
+        max_roster_entries,
+        round_trip: registration.round_trip,
+        ping_clock: PingClock::default(),
+        // M6-C68: the relay, not the device, must notice a vanished path.  It
+        // pings every `DEVICE_CONTROL_PING_INTERVAL` and ends the session once
+        // nothing at all has arrived for `DEVICE_CONTROL_IDLE_TIMEOUT`; the exit
+        // is the same `finish_control_task` hand-off as a device's own close, so
+        // the owner slot is released exactly as it is then.
+        liveness: ControlLiveness::new(tokio::time::Instant::now()),
+        pings: control_ping_ticker(),
+    };
+    Some((cleanup, task))
+}
+
+struct ControlSocketTask {
+    socket: masque::DeviceSocket,
+    /// What the exit sent while it waited for its WELCOME.
+    early: VecDeque<Message>,
+    rx: mpsc::Receiver<crate::actor::ControlOutbound>,
+    handle: Arc<RelayHandle>,
+    key: SessionKey,
+    max_roster_entries: usize,
+    round_trip: Arc<crate::round_trip::RoundTrip>,
+    ping_clock: PingClock,
+    liveness: ControlLiveness,
+    pings: tokio::time::Interval,
+}
+
+/// What a control socket's task has to deal with next.
+enum ControlEvent {
+    Inbound(Option<Result<Message, ()>>),
+    Outbound(Option<crate::actor::ControlOutbound>),
+    Ping,
+    /// Nothing at all has arrived for [`DEVICE_CONTROL_IDLE_TIMEOUT`].
+    Silent,
+}
+
+impl ControlSocketTask {
+    /// Wait for the next event, and hold nothing but the wait.
+    async fn quiet(&mut self) -> ControlEvent {
+        let idle_deadline = self.liveness.deadline();
         // `biased`: arms are polled in the order written.  An unbiased select
         // picks at random among ready arms, so an inbound frame already
         // buffered when the idle deadline fires could lose to it and a live
@@ -5968,73 +6036,86 @@ async fn handle_control(start: Box<ControlSocket>) {
         // session but its own.
         tokio::select! {
             biased;
-            inbound = next_after(&mut early, &mut socket) => {
-                liveness.observe_inbound(tokio::time::Instant::now());
+            inbound = next_after(&mut self.early, &mut self.socket) => {
+                ControlEvent::Inbound(inbound)
+            }
+            outbound = self.rx.recv() => ControlEvent::Outbound(outbound),
+            _ = self.pings.tick() => ControlEvent::Ping,
+            () = tokio::time::sleep_until(idle_deadline) => ControlEvent::Silent,
+        }
+    }
+
+    /// Deal with one event. A cause ends the task.
+    async fn deal_with(&mut self, event: ControlEvent) -> Option<TaskClosureCause> {
+        let socket = &mut self.socket;
+        match event {
+            ControlEvent::Inbound(inbound) => {
+                self.liveness.observe_inbound(tokio::time::Instant::now());
                 match inbound {
                     Some(Ok(Message::Text(text))) if text.len() <= MAX_CONTROL_BYTES => {
-                        if let Ok(message) = wire::parse_control_with_roster_limit(
+                        let Ok(message) = wire::parse_control_with_roster_limit(
                             text.as_bytes(),
-                            max_roster_entries,
-                        ) {
-                            let _ = handle.inbound_control(key.clone(), message).await;
-                        } else { closure_cause = TaskClosureCause::ProtocolError; break; }
+                            self.max_roster_entries,
+                        ) else {
+                            return Some(TaskClosureCause::ProtocolError);
+                        };
+                        let _ = self.handle.inbound_control(self.key.clone(), message).await;
                     }
-                    Some(Ok(Message::Ping(payload))) => { if !send_device_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if !send_device_socket(socket, Message::Pong(payload)).await {
+                            return Some(TaskClosureCause::WriteFailed);
+                        }
+                    }
                     // The answer to the relay's own liveness Ping.  Beside the
                     // `observe_inbound` above it only says how far the exit is.
                     Some(Ok(Message::Pong(payload))) => {
-                        if let Some(sample) = ping_clock.pong(&payload, tokio::time::Instant::now()) {
-                            round_trip.observe(sample);
+                        let now = tokio::time::Instant::now();
+                        if let Some(sample) = self.ping_clock.pong(&payload, now) {
+                            self.round_trip.observe(sample);
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { closure_cause = TaskClosureCause::PeerClosed; break; }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        return Some(TaskClosureCause::PeerClosed);
+                    }
                     // The guarded text arm above already took every in-window
                     // control frame, so this arm is exactly the over-window
-                    // one.  It breaks as it always did; only the attribution
+                    // one.  It ends as it always did; only the attribution
                     // is new.
-                    Some(Ok(Message::Text(_))) => { closure_cause = TaskClosureCause::RecordTooLarge; break; }
-                    _ => { closure_cause = TaskClosureCause::UnexpectedMessage; break; }
+                    Some(Ok(Message::Text(_))) => return Some(TaskClosureCause::RecordTooLarge),
+                    _ => return Some(TaskClosureCause::UnexpectedMessage),
                 }
             }
-            outbound = rx.recv() => {
-                match outbound {
-                    Some(crate::actor::ControlOutbound::Text(text)) => {
-                        let (text, mut charge) = text.into_parts();
-                        let sent = send_device_socket(&mut socket, Message::Text(text.into())).await;
-                        charge.release();
-                        if !sent { closure_cause = TaskClosureCause::WriteFailed; break; }
-                    }
-                    Some(crate::actor::ControlOutbound::Close) | None => { let _ = send_device_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
+            ControlEvent::Outbound(Some(crate::actor::ControlOutbound::Text(text))) => {
+                let (text, mut charge) = text.into_parts();
+                let sent = send_device_socket(socket, Message::Text(text.into())).await;
+                charge.release();
+                if !sent {
+                    return Some(TaskClosureCause::WriteFailed);
                 }
             }
-            _ = pings.tick() => {
-                let ping = ping_clock.ping(tokio::time::Instant::now());
-                if !send_device_socket(&mut socket, Message::Ping(ping.to_vec().into())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
+            ControlEvent::Outbound(Some(crate::actor::ControlOutbound::Close) | None) => {
+                let _ = send_device_socket(socket, Message::Close(None)).await;
+                return Some(TaskClosureCause::ServerClose);
             }
-            () = tokio::time::sleep_until(idle_deadline) => {
+            ControlEvent::Ping => {
+                let ping = self.ping_clock.ping(tokio::time::Instant::now());
+                if !send_device_socket(socket, Message::Ping(ping.to_vec().into())).await {
+                    return Some(TaskClosureCause::WriteFailed);
+                }
+            }
+            ControlEvent::Silent => {
                 tracing::info!(
-                    device_id = %key.device_id,
-                    session_id = %key.session_id,
-                    epoch = key.epoch,
+                    device_id = %self.key.device_id,
+                    session_id = %self.key.session_id,
+                    epoch = self.key.epoch,
                     idle_timeout_ms = u64::try_from(DEVICE_CONTROL_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
                     phase = "control_liveness_timeout",
                 );
-                closure_cause = TaskClosureCause::LivenessTimeout;
-                break;
+                return Some(TaskClosureCause::LivenessTimeout);
             }
         }
+        None
     }
-    // Close admission to this writer before releasing every queued charge.
-    // The actor may still hold a sender until it processes the disconnect.
-    rx.close();
-    while rx.try_recv().is_ok() {}
-    Box::pin(finish_control_task(
-        &handle,
-        key,
-        closure_cause,
-        &mut cleanup,
-    ))
-    .await;
 }
 
 /// Task row M6-C68: the idle deadline of one device control socket.
@@ -6130,7 +6211,7 @@ struct DataSocket {
     socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
-    handle: RelayHandle,
+    handle: Arc<RelayHandle>,
 }
 
 async fn handle_data(start: Box<DataSocket>) {
@@ -6151,21 +6232,148 @@ async fn handle_data(start: Box<DataSocket>) {
 }
 
 /// Carry one attached data socket until either side ends it.
-async fn serve_data(
-    mut socket: masque::DeviceSocket,
+///
+/// An exit is quiet nearly all the time. The task then only waits, in the few
+/// bytes of [`DataSocketTask::quiet`]; the state of the writes and reads is on
+/// the heap from the first message until nothing has moved for a while.
+///
+/// Not an `async fn`: that would hold its arguments beside the state it makes
+/// from them.
+fn serve_data(
+    socket: masque::DeviceSocket,
     mut registration: DataRegistration,
-    handle: RelayHandle,
-) {
-    let carrier = registration.carrier.clone();
-    let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
-    let mut warm = registration
+    handle: Arc<RelayHandle>,
+) -> impl Future<Output = ()> + Send {
+    let place = registration.place.take();
+    let cleanup = handle.data_cleanup_guard(registration.carrier.clone(), place);
+    let warm = registration
         .warm
         .take()
-        .map(|candidate| warm::WarmSocket::new(&carrier, candidate));
-    // What becomes of a binary message once its filler has been taken out.
-    let deliver = |inbound: warm::Inbound, bytes: bytes::Bytes| {
-        let (handle, carrier) = (&handle, &carrier);
-        async move {
+        .map(|candidate| Box::new(warm::WarmSocket::new(&registration.carrier, candidate)));
+    let mut task = DataSocketTask {
+        socket,
+        registration,
+        handle,
+        warm,
+        // E1-10: keep an idle data socket alive through a proxy's idle timeout.
+        pings: data_keepalive_ticker(),
+        write_abandoned: false,
+        after_batch: None,
+        cleanup,
+    };
+    async move {
+        // EC-061: see `handle_control`.  The loop ends with a cause only.
+        let closure_cause = loop {
+            let woken = if warm_rests(task.warm.as_deref()) && task.after_batch.is_none() {
+                Some(task.quiet().await)
+            } else {
+                None
+            };
+            if let Some(cause) = Box::pin(task.busy(woken)).await {
+                break cause;
+            }
+        };
+        Box::pin(task.finish(closure_cause)).await;
+    }
+}
+
+/// How long nothing has to move on a data socket before its task is quiet.
+/// It is quiet after one to two of these.
+const DATA_QUIET_AFTER: Duration = Duration::from_millis(500);
+
+struct DataSocketTask {
+    socket: masque::DeviceSocket,
+    registration: DataRegistration,
+    handle: Arc<RelayHandle>,
+    warm: Option<Box<warm::WarmSocket>>,
+    pings: tokio::time::Interval,
+    /// Set when a limited write was given up, perhaps half way.
+    write_abandoned: bool,
+    /// What followed the last batch in the queue. It goes before the queue.
+    after_batch: Option<crate::actor::DataOutbound>,
+    cleanup: TerminalCleanupGuard,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a data socket of this test has gone quiet.
+    static TIMES_QUIET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a data socket has no filler to write, and none of its writes needs
+/// a limit. Only an event of the socket itself changes that again.
+fn warm_rests(warm: Option<&warm::WarmSocket>) -> bool {
+    warm.is_none_or(|warm| !warm.limits_writes() && !warm.wants_write())
+}
+
+/// What a data socket's task has to deal with next.
+enum DataEvent {
+    /// The session is gone. What is still queued was admitted under an
+    /// ownership or a credential that may be gone with it.
+    Ended,
+    Inbound(Option<Result<Message, ()>>),
+    Outbound(Option<crate::actor::DataOutbound>),
+    Ping,
+    /// One filler message for each turn. `yield_now` is not ready when it is
+    /// first polled, so a read that is waiting goes first; a check does the
+    /// same for commands.
+    Fill,
+    /// Another [`DATA_QUIET_AFTER`] has passed.
+    Look,
+}
+
+impl DataSocketTask {
+    async fn finish(self, closure_cause: TaskClosureCause) {
+        let Self {
+            socket,
+            mut registration,
+            handle,
+            write_abandoned,
+            mut cleanup,
+            ..
+        } = self;
+        if write_abandoned {
+            // No Close and no flush: either could wait on the same full buffer.
+            drop(socket);
+        }
+        finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
+    }
+
+    /// Wait for the next event, and hold nothing but the wait.
+    async fn quiet(&mut self) -> DataEvent {
+        #[cfg(test)]
+        TIMES_QUIET.with(|times| times.set(times.get() + 1));
+        let registration = &mut self.registration;
+        tokio::select! {
+            () = registration.ended.cancelled() => DataEvent::Ended,
+            inbound = self.socket.next(), if !registration.draining.is_cancelled() => {
+                DataEvent::Inbound(inbound)
+            }
+            outbound = registration.rx.recv() => DataEvent::Outbound(outbound),
+            _ = self.pings.tick() => DataEvent::Ping,
+        }
+    }
+
+    /// Deal with `woken` and all that follows, until the socket is quiet again
+    /// (`None`) or done (the cause).
+    async fn busy(&mut self, mut woken: Option<DataEvent>) -> Option<TaskClosureCause> {
+        let Self {
+            socket,
+            registration,
+            handle,
+            warm,
+            pings,
+            write_abandoned,
+            after_batch,
+            cleanup: _,
+        } = self;
+        let handle = &**handle;
+        let carrier = &registration.carrier;
+        let rx = &mut registration.rx;
+        let ended = &registration.ended;
+        let draining = &registration.draining;
+        // What becomes of a binary message once its filler has been taken out.
+        let deliver = |inbound: warm::Inbound, bytes: bytes::Bytes| async move {
             match inbound {
                 warm::Inbound::Frame => {
                     let _ = handle.inbound_data(carrier.clone(), bytes).await;
@@ -6173,165 +6381,168 @@ async fn serve_data(
                 warm::Inbound::Filler => {}
                 warm::Inbound::BothDone => handle.warm_ready(carrier),
             }
-        }
-    };
-    let rx = &mut registration.rx;
-    let ended = &registration.ended;
-    let draining = &registration.draining;
-    // EC-061: see `handle_control`.  Every break below sets this first.
-    // Deliberately uninitialised: every exit from the loop below assigns a
-    // cause before it breaks, and leaving this without a default makes the
-    // compiler prove that rather than a comment claim it.  A new exit path
-    // that forgets to name its cause fails to compile.
-    let closure_cause: TaskClosureCause;
-    // E1-10: keep an idle data socket alive through a proxy's idle timeout.
-    let mut pings = data_keepalive_ticker();
-    // Set when a limited write was given up, perhaps half way.
-    let mut write_abandoned = false;
-    // What followed the last batch in the queue. It goes before the queue.
-    let mut after_batch = None;
-    loop {
-        tokio::select! {
-            // The session is gone. What is still queued was admitted under
-            // an ownership or a credential that may be gone with it.
-            () = ended.cancelled() => {
-                let close = send_device_socket(&mut socket, Message::Close(None));
-                write_abandoned = !warm::within_limit(close).await;
-                closure_cause = TaskClosureCause::ServerClose;
-                break;
-            }
-            inbound = socket.next(), if !draining.is_cancelled() => {
-                // Both can be ready at once.
-                if draining.is_cancelled() {
-                    continue;
+        };
+        // Keepalives alone don't keep the task busy.
+        let mut awake = false;
+        // Whether something has moved since the last look.
+        let mut moved = false;
+        let mut looks = tokio::time::interval_at(
+            tokio::time::Instant::now() + DATA_QUIET_AFTER,
+            DATA_QUIET_AFTER,
+        );
+        looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let event = match woken.take() {
+                Some(event) => event,
+                None if !awake && warm_rests(warm.as_deref()) && after_batch.is_none() => {
+                    return None;
                 }
-                match inbound {
-                    Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
-                        let inbound = warm
-                            .as_mut()
-                            .map_or(warm::Inbound::Frame, |warm| warm.inbound(&bytes));
-                        deliver(inbound, bytes).await;
+                None => tokio::select! {
+                    () = ended.cancelled() => DataEvent::Ended,
+                    inbound = socket.next(), if !draining.is_cancelled() => {
+                        DataEvent::Inbound(inbound)
                     }
-                    Some(Ok(Message::Ping(payload))) => {
-                        let pong = Message::Pong(payload);
-                        let sent = match warm.as_mut().filter(|warm| warm.limits_writes()) {
-                            Some(warm) => {
-                                let sent = warm.send(&mut socket, pong, deliver).await;
-                                write_abandoned = sent.is_err();
-                                sent
-                            }
-                            None => {
-                                let write = socket.send_data(pong, &carrier, &handle);
-                                unless_ended(ended, &mut write_abandoned, write).await
-                            }
-                        };
-                        if let Err(cause) = sent {
-                            closure_cause = cause;
-                            break;
+                    outbound = async {
+                        match after_batch.take() {
+                            Some(item) => Some(item),
+                            None => rx.recv().await,
                         }
+                    } => DataEvent::Outbound(outbound),
+                    _ = pings.tick() => DataEvent::Ping,
+                    () = tokio::task::yield_now(),
+                        if warm.as_ref().is_some_and(|warm| warm.wants_write()) =>
+                    {
+                        DataEvent::Fill
                     }
-                    // The answer to a keepalive Ping; it carries nothing.
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { closure_cause = TaskClosureCause::PeerClosed; break; }
-                    // The guarded binary arm above took every in-window data
-                    // frame, so this arm is exactly the over-window one.
-                    Some(Ok(Message::Binary(_))) => { closure_cause = TaskClosureCause::RecordTooLarge; break; }
-                    _ => { closure_cause = TaskClosureCause::UnexpectedMessage; break; }
+                    _ = looks.tick() => DataEvent::Look,
+                },
+            };
+            match event {
+                DataEvent::Look => {
+                    awake = moved;
+                    moved = false;
                 }
-            }
-            outbound = async {
-                match after_batch.take() {
-                    Some(item) => Some(item),
-                    None => rx.recv().await,
+                DataEvent::Ended => {
+                    let close = send_device_socket(socket, Message::Close(None));
+                    *write_abandoned = !warm::within_limit(close).await;
+                    return Some(TaskClosureCause::ServerClose);
                 }
-            } => {
-                // Both can be ready at once. Nothing that was queued counts
-                // any more, a barrier least of all: it would vouch for frames
-                // that were never written.
-                if ended.is_cancelled() {
-                    let close = send_device_socket(&mut socket, Message::Close(None));
-                    write_abandoned = !warm::within_limit(close).await;
-                    closure_cause = TaskClosureCause::ServerClose;
-                    break;
-                }
-                match outbound {
-                    Some(crate::actor::DataOutbound::Binary(bytes)) => {
-                        let write = socket.send_queued(bytes, rx, ended, &carrier, &handle);
-                        match unless_ended(ended, &mut write_abandoned, write).await {
-                            Ok(after) => after_batch = after,
-                            Err(cause) => {
-                                closure_cause = cause;
-                                break;
+                DataEvent::Inbound(inbound) => {
+                    // Both can be ready at once.
+                    if draining.is_cancelled() {
+                        continue;
+                    }
+                    match inbound {
+                        Some(Ok(Message::Binary(bytes)))
+                            if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN =>
+                        {
+                            (awake, moved) = (true, true);
+                            let inbound = warm
+                                .as_mut()
+                                .map_or(warm::Inbound::Frame, |warm| warm.inbound(&bytes));
+                            deliver(inbound, bytes).await;
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            let pong = Message::Pong(payload);
+                            let sent = match warm.as_mut().filter(|warm| warm.limits_writes()) {
+                                Some(warm) => {
+                                    let sent = warm.send(socket, pong, deliver).await;
+                                    *write_abandoned = sent.is_err();
+                                    sent
+                                }
+                                None => {
+                                    let write = socket.send_data(pong, carrier, handle);
+                                    unless_ended(ended, write_abandoned, write).await
+                                }
+                            };
+                            if let Err(cause) = sent {
+                                return Some(cause);
                             }
                         }
+                        // The answer to a keepalive Ping; it carries nothing.
+                        Some(Ok(Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                            return Some(TaskClosureCause::PeerClosed);
+                        }
+                        // The guarded binary arm above took every in-window data
+                        // frame, so this arm is exactly the over-window one.
+                        Some(Ok(Message::Binary(_))) => {
+                            return Some(TaskClosureCause::RecordTooLarge);
+                        }
+                        _ => return Some(TaskClosureCause::UnexpectedMessage),
                     }
-                    Some(crate::actor::DataOutbound::Barrier(done)) => {
-                        handle.complete_writer_barrier(&carrier, done);
+                }
+                DataEvent::Outbound(outbound) => {
+                    (awake, moved) = (true, true);
+                    // Both can be ready at once. Nothing that was queued counts
+                    // any more, a barrier least of all: it would vouch for frames
+                    // that were never written.
+                    if ended.is_cancelled() {
+                        let close = send_device_socket(socket, Message::Close(None));
+                        *write_abandoned = !warm::within_limit(close).await;
+                        return Some(TaskClosureCause::ServerClose);
                     }
-                    Some(crate::actor::DataOutbound::Close) | None => {
-                        let close = send_device_socket(&mut socket, Message::Close(None));
-                        if warm.as_ref().is_some_and(warm::WarmSocket::limits_writes) {
-                            write_abandoned = !warm::within_limit(close).await;
-                        } else {
-                            tokio::select! {
-                                biased;
-                                _ = close => {}
-                                () = ended.cancelled() => write_abandoned = true,
+                    match outbound {
+                        Some(crate::actor::DataOutbound::Binary(bytes)) => {
+                            let write = socket.send_queued(bytes, rx, ended, carrier, handle);
+                            match unless_ended(ended, write_abandoned, write).await {
+                                Ok(after) => *after_batch = after,
+                                Err(cause) => return Some(cause),
                             }
                         }
-                        closure_cause = TaskClosureCause::ServerClose;
-                        break;
+                        Some(crate::actor::DataOutbound::Barrier(done)) => {
+                            handle.complete_writer_barrier(carrier, done);
+                        }
+                        Some(crate::actor::DataOutbound::Close) | None => {
+                            let close = send_device_socket(socket, Message::Close(None));
+                            if warm.as_ref().is_some_and(|warm| warm.limits_writes()) {
+                                *write_abandoned = !warm::within_limit(close).await;
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    _ = close => {}
+                                    () = ended.cancelled() => *write_abandoned = true,
+                                }
+                            }
+                            return Some(TaskClosureCause::ServerClose);
+                        }
                     }
                 }
-            }
-            _ = pings.tick() => {
-                let ping = Message::Ping(Default::default());
-                let sent = match warm.as_mut().filter(|warm| warm.limits_writes()) {
-                    Some(warm) => {
-                        let sent = warm.send(&mut socket, ping, deliver).await;
-                        write_abandoned = sent.is_err();
-                        sent
+                DataEvent::Ping => {
+                    let ping = Message::Ping(Default::default());
+                    let sent = match warm.as_mut().filter(|warm| warm.limits_writes()) {
+                        Some(warm) => {
+                            let sent = warm.send(socket, ping, deliver).await;
+                            *write_abandoned = sent.is_err();
+                            sent
+                        }
+                        None => {
+                            let write = socket.send_data(ping, carrier, handle);
+                            unless_ended(ended, write_abandoned, write).await
+                        }
+                    };
+                    if let Err(cause) = sent {
+                        return Some(cause);
                     }
-                    None => {
-                        let write = socket.send_data(ping, &carrier, &handle);
-                        unless_ended(ended, &mut write_abandoned, write).await
+                }
+                DataEvent::Fill => {
+                    if !rx.is_empty() {
+                        continue;
                     }
-                };
-                if let Err(cause) = sent {
-                    closure_cause = cause;
-                    break;
-                }
-            }
-            // One filler message for each turn. `yield_now` is not ready when
-            // it is first polled, so a read that is waiting goes first; the
-            // check below does the same for commands.
-            () = tokio::task::yield_now(),
-                if warm.as_ref().is_some_and(warm::WarmSocket::wants_write) =>
-            {
-                if !rx.is_empty() {
-                    continue;
-                }
-                let Some(warm) = warm.as_mut() else { continue };
-                let Some(message) = warm.next_message() else { continue };
-                if let Err(cause) = warm.send(&mut socket, message, deliver).await {
-                    write_abandoned = true;
-                    closure_cause = cause;
-                    break;
+                    let Some(filler) = warm.as_mut() else {
+                        continue;
+                    };
+                    let Some(message) = filler.next_message() else {
+                        continue;
+                    };
+                    if let Err(cause) = filler.send(socket, message, deliver).await {
+                        *write_abandoned = true;
+                        return Some(cause);
+                    }
                 }
             }
         }
     }
-    if write_abandoned {
-        // No Close and no flush: either could wait on the same full buffer.
-        drop(socket);
-    }
-    Box::pin(finish_data_task(
-        &handle,
-        &mut registration,
-        closure_cause,
-        &mut cleanup,
-    ))
-    .await;
 }
 
 /// Wait for a write to an exit, but no longer than its session lasts. A write

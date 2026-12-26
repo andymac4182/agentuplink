@@ -3833,7 +3833,7 @@ async fn forward_remote(
             let pending = OwnerAnswer::Unanswered(Box::new(PendingAnswer {
                 answer_by,
                 given_up: to_device_rx.reset_signal(),
-                handle: state.handle.clone(),
+                handle: RelayHandle::clone(&state.handle),
                 fault,
                 asked_body_zstd,
                 request_id: request_id.clone(),

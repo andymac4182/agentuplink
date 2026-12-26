@@ -106,7 +106,7 @@ impl Stage {
         .expect("the proxy profile");
         let diagnostics = handle.http_forward_diagnostics().clone();
         let state = HttpState::from(HttpStateFields {
-            handle: handle.clone(),
+            handle: Arc::new(handle.clone()),
             catalog: Some(shared),
             oidc: Some(oidc),
             limits: limits.clone(),
