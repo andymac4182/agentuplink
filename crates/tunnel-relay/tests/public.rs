@@ -53,6 +53,8 @@ mod sealed_push;
 mod sign_in;
 #[path = "public/slow_link.rs"]
 mod slow_link;
+#[path = "public/stalled.rs"]
+mod stalled;
 #[path = "public/support.rs"]
 mod support;
 #[path = "public/tenants.rs"]

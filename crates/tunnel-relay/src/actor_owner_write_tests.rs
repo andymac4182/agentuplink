@@ -83,6 +83,8 @@ struct LostReplyCatalog {
     owner_read: AtomicU8,
     /// The authority is away for owner releases: each one fails.
     release_away: AtomicBool,
+    /// How long the authority takes for one, in ms.
+    release_takes: AtomicU64,
     release_calls: AtomicUsize,
     /// Device lookups get no answer.
     lookups_hang: AtomicBool,
@@ -108,6 +110,7 @@ impl LostReplyCatalog {
             current_owner_calls: AtomicUsize::new(0),
             owner_read: AtomicU8::new(OwnerReadMode::Authoritative as u8),
             release_away: AtomicBool::new(false),
+            release_takes: AtomicU64::new(0),
             release_calls: AtomicUsize::new(0),
             lookups_hang: AtomicBool::new(false),
             lookup_calls: AtomicUsize::new(0),
@@ -314,6 +317,10 @@ impl Catalog for LostReplyCatalog {
 
     async fn release_owner(&self, token: &OwnerToken) -> Result<bool, CatalogError> {
         self.release_calls.fetch_add(1, Ordering::AcqRel);
+        let takes = Duration::from_millis(self.release_takes.load(Ordering::Acquire));
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         if self.release_away.load(Ordering::Acquire) {
             return Err(CatalogError::Database(
                 std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
@@ -1466,6 +1473,37 @@ async fn a_release_the_authority_could_not_take_is_retried_until_it_answers() {
             .shutdown_until(tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT)
             .await,
         "a release that eventually settled must permit clean shutdown"
+    );
+}
+
+/// A crowd of devices that lost their sessions waits for its claims to go.
+#[tokio::test(start_paused = true)]
+async fn many_claims_are_released_together() {
+    const LEFT: usize = 60;
+    let (catalog, _request, claim) = claimed_owner("crowd").await;
+    catalog.release_takes.store(200, Ordering::Release);
+    catalog.release_away.store(true, Ordering::Release);
+    let worker = super::CleanupWorker::spawn(Arc::clone(&catalog) as SharedCatalog);
+    let calls = || catalog.release_calls.load(Ordering::Acquire);
+    for _ in 0..LEFT {
+        worker.enqueue(claim.token.clone());
+    }
+    // One after the other they would take 12 s, away or not.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(calls(), LEFT);
+
+    // All are kept.  Away, each pass costs one attempt.
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert!((LEFT + 2..LEFT + 5).contains(&calls()), "{}", calls());
+    let before = calls();
+    catalog.release_away.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // One may have been under way.
+    assert!(calls() >= before + LEFT - 1, "{}", calls());
+    assert!(
+        worker
+            .shutdown_until(tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT)
+            .await
     );
 }
 
