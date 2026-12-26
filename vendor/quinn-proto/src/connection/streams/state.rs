@@ -101,6 +101,8 @@ pub struct StreamsState {
     pub(super) send_streams: usize,
     /// Streams with outgoing data queued, sorted by priority
     pub(super) pending: PendingStreamsQueue,
+    /// Streams to which less was written go first; see `TransportConfig::small_streams_first`
+    pub(crate) small_stream_bytes: u64,
 
     events: VecDeque<StreamEvent>,
     /// Streams blocked on connection-level flow control or stream window space
@@ -179,6 +181,7 @@ impl StreamsState {
             next_reported_remote: [0, 0],
             send_streams: 0,
             pending: PendingStreamsQueue::new(),
+            small_stream_bytes: 0,
             events: VecDeque::new(),
             connection_blocked: Vec::new(),
             max_data: 0,
@@ -676,6 +679,11 @@ impl StreamsState {
         }
     }
 
+    /// Whether the next stream to be sent is a small one
+    pub(crate) fn small_stream_waits(&self) -> bool {
+        self.small_stream_bytes > 0 && self.pending.small_waits()
+    }
+
     pub(crate) fn write_stream_frames(
         &mut self,
         buf: &mut Vec<u8>,
@@ -728,7 +736,8 @@ impl StreamsState {
                 // so that the other streams will have a chance to write data
                 // before we touch this stream again.
                 if fair {
-                    self.pending.push_pending(id, stream.priority);
+                    let small = stream.offset() < self.small_stream_bytes;
+                    self.pending.push_pending(id, stream.priority, small);
                 } else {
                     self.pending.reinsert_pending(id, stream.priority);
                 }
@@ -812,7 +821,8 @@ impl StreamsState {
             return;
         }
         if !stream.is_pending() {
-            self.pending.push_pending(frame.id, stream.priority);
+            let small = stream.offset() < self.small_stream_bytes;
+            self.pending.push_pending(frame.id, stream.priority, small);
         }
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);
@@ -832,7 +842,8 @@ impl StreamsState {
                     continue;
                 }
                 if !stream.is_pending() {
-                    self.pending.push_pending(id, stream.priority);
+                    let small = stream.offset() < self.small_stream_bytes;
+                    self.pending.push_pending(id, stream.priority, small);
                 }
                 stream.pending.retransmit_all_for_0rtt();
             }
@@ -2436,6 +2447,110 @@ mod tests {
                     vec![id_a, id_a, id_a, id_b, id_b, id_b, id_c, id_c, id_c]
                 );
             }
+        }
+    }
+
+    /// Streams that were written to, in the order in which their data is sent
+    fn order_of(small_bytes: u64, writes: &[usize]) -> Vec<usize> {
+        let mut server = make(Side::Server);
+        server.small_stream_bytes = small_bytes;
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 100u32.into(),
+            initial_max_data: 1_000_000u32.into(),
+            initial_max_stream_data_bidi_remote: 1_000_000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+        let mut ids = vec![];
+        for len in writes {
+            let id = Streams {
+                state: &mut server,
+                conn_state: &state,
+            }
+            .open(Dir::Bi)
+            .unwrap();
+            SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            }
+            .write(&vec![0; *len])
+            .unwrap();
+            ids.push(id);
+        }
+        let mut order = vec![];
+        loop {
+            let mut buf = Vec::with_capacity(1024);
+            let metas = server.write_stream_frames(&mut buf, 128, true);
+            if metas.is_empty() {
+                assert_eq!(server.pending.len(), 0);
+                return order;
+            }
+            order.extend(
+                metas
+                    .iter()
+                    .map(|meta| ids.iter().position(|id| *id == meta.id).unwrap()),
+            );
+        }
+    }
+
+    #[test]
+    fn small_streams_go_first_only_when_asked() {
+        let writes = [300, 300, 90];
+        assert_eq!(order_of(0, &writes)[..3], [0, 1, 2]);
+        assert_eq!(order_of(100, &writes)[..3], [2, 0, 1]);
+    }
+
+    #[test]
+    fn a_large_stream_gets_every_eighth_turn_beside_small_ones() {
+        let mut writes = vec![90; 30];
+        writes.push(1000);
+        let order = order_of(100, &writes);
+        let turns: Vec<usize> = (0..order.len()).filter(|turn| order[*turn] == 30).collect();
+        assert_eq!(turns[..4], [7, 15, 23, 31]);
+    }
+
+    #[test]
+    fn a_lost_piece_of_a_small_stream_goes_before_large_ones() {
+        for (small_bytes, first) in [(0, 0), (100, 1)] {
+            let mut server = make(Side::Server);
+            server.small_stream_bytes = small_bytes;
+            server.set_params(&TransportParameters {
+                initial_max_streams_bidi: 3u32.into(),
+                initial_max_data: 10_000u32.into(),
+                initial_max_stream_data_bidi_remote: 10_000u32.into(),
+                ..TransportParameters::default()
+            });
+            let (mut pending, state) = (Retransmits::default(), ConnState::Established);
+            let mut ids = vec![];
+            for len in [5000, 50] {
+                let id = Streams {
+                    state: &mut server,
+                    conn_state: &state,
+                }
+                .open(Dir::Bi)
+                .unwrap();
+                SendStream {
+                    id,
+                    state: &mut server,
+                    pending: &mut pending,
+                    conn_state: &state,
+                }
+                .write(&vec![0; len])
+                .unwrap();
+                ids.push(id);
+            }
+            let mut lost = None;
+            while lost.is_none() {
+                let mut buf = Vec::with_capacity(1024);
+                let metas = server.write_stream_frames(&mut buf, 128, true);
+                lost = metas.iter().find(|meta| meta.id == ids[1]).cloned();
+            }
+            server.retransmit(lost.unwrap());
+            let mut buf = Vec::with_capacity(1024);
+            let metas = server.write_stream_frames(&mut buf, 128, true);
+            assert_eq!(metas.iter().next().unwrap().id, ids[first]);
         }
     }
 

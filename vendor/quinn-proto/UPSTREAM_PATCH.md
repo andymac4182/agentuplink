@@ -27,6 +27,19 @@ data while the congestion window was full, and a closed connection reads no
 acknowledgement that would free it. So the peer was never told and waited for
 its own timeout. Drop this with the first release that has it.
 
+## Small streams first
+
+`TransportConfig::small_streams_first(bytes)` sends streams to which less than
+`bytes` were written before others of the same priority, also when a lost piece
+goes out again. While others wait, every eighth turn is theirs. Up to four
+packets a round trip may go ahead of the pacer (RFC 9002, section 7.7 allows
+bursts up to the initial window), never past the congestion window. Zero, the
+default, changes nothing. It is in `connection/small_streams.rs`,
+`PendingStreamsQueue` and `Connection::poll_transmit`. When upgrading, re-run
+`small_streams_go_first_only_when_asked`,
+`a_large_stream_gets_every_eighth_turn_beside_small_ones` and
+`a_lost_piece_of_a_small_stream_goes_before_large_ones`.
+
 ## Shared H3 flow control
 
 The opt-in `share_stream_receive_window` extension is local to this

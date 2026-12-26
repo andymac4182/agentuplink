@@ -548,6 +548,7 @@ pub async fn start_cluster(
         MasqueCongestion::Cubic => PeerCongestion::Cubic,
         MasqueCongestion::Bbr => PeerCongestion::Bbr,
     };
+    peer_limits.small_calls_first = cluster.peer_small_calls_first;
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.

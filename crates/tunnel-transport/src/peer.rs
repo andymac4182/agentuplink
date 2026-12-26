@@ -192,6 +192,10 @@ pub struct PeerTransportLimits {
     pub stream_window_bytes: usize,
     /// How this side's sending reacts to loss.
     pub congestion: PeerCongestion,
+    /// Over HTTP/3, a call goes before those that sent more until it has sent
+    /// 64 KiB itself. The others keep every eighth turn. Only the sender's
+    /// choice matters, so two relays need not agree.
+    pub small_calls_first: bool,
     /// How long a client stays with a carrier that is not the first of its
     /// list before it tries the ones before it again
     /// ([`PeerClient::with_carriers`]). Each further try waits twice as long,
@@ -213,6 +217,10 @@ pub enum PeerCongestion {
     Bbr,
 }
 
+/// A call that has sent less is a small one for
+/// [`PeerTransportLimits::small_calls_first`].
+const SMALL_CALL_BYTES: u64 = 64 * 1024;
+
 impl Default for PeerTransportLimits {
     fn default() -> Self {
         Self {
@@ -233,6 +241,7 @@ impl Default for PeerTransportLimits {
             spread: false,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
             congestion: PeerCongestion::default(),
+            small_calls_first: false,
             preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
         }
     }
@@ -295,6 +304,7 @@ impl PeerTransportLimits {
             spread: false,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
             congestion: PeerCongestion::default(),
+            small_calls_first: false,
             preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
         };
         limits.validate()?;
@@ -446,6 +456,9 @@ impl PeerTransportLimits {
         if self.congestion == PeerCongestion::Bbr {
             transport
                 .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
+        if self.small_calls_first {
+            transport.small_streams_first(SMALL_CALL_BYTES);
         }
         // Advertise the same limits before and after the handshake.
         // Credit already seen by a peer cannot be retracted.

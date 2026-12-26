@@ -412,7 +412,10 @@ impl<'a> SendStream<'a> {
         self.state.buffered_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            let small = stream.offset() < self.state.small_stream_bytes;
+            self.state
+                .pending
+                .push_pending(self.id, stream.priority, small);
         }
         Ok(written)
     }
@@ -443,7 +446,10 @@ impl<'a> SendStream<'a> {
         let was_pending = stream.is_pending();
         stream.finish()?;
         if !was_pending {
-            self.state.pending.push_pending(self.id, stream.priority);
+            let small = stream.offset() < self.state.small_stream_bytes;
+            self.state
+                .pending
+                .push_pending(self.id, stream.priority, small);
         }
 
         Ok(())
@@ -510,9 +516,17 @@ impl<'a> SendStream<'a> {
     }
 }
 
+/// How many small streams may go ahead of a waiting one of the same priority in a row
+const MAX_AHEAD: u8 = 7;
+
 /// A queue of streams with pending outgoing data, sorted by priority
 struct PendingStreamsQueue {
     streams: BinaryHeap<PendingStream>,
+    /// Those that go first among streams of the same priority, because little was written to them.
+    /// Empty unless `TransportConfig::small_streams_first` is set.
+    small: BinaryHeap<PendingStream>,
+    /// How many of `small` went ahead of a waiting stream in a row
+    ahead: u8,
     /// The next stream to write out. This is `Some` when `TransportConfig::send_fairness(false)` and writing a stream is
     /// interrupted while the stream still has some pending data. See `reinsert_pending()`.
     next: Option<PendingStream>,
@@ -525,6 +539,8 @@ impl PendingStreamsQueue {
     fn new() -> Self {
         Self {
             streams: BinaryHeap::new(),
+            small: BinaryHeap::new(),
+            ahead: 0,
             next: None,
             recency: u64::MAX,
         }
@@ -542,7 +558,7 @@ impl PendingStreamsQueue {
     }
 
     /// Push a pending stream ID with the given priority, queued after any already-queued streams for the priority
-    fn push_pending(&mut self, id: StreamId, priority: i32) {
+    fn push_pending(&mut self, id: StreamId, priority: i32, small: bool) {
         // Note that in the case where fairness is disabled, if we have a reinserted stream we don't
         // bump it even if priority > next.priority. In order to minimize fragmentation we
         // always try to complete a stream once part of it has been written.
@@ -552,7 +568,12 @@ impl PendingStreamsQueue {
         // This is enough to implement round-robin scheduling for streams that are still pending even after being handled,
         // as in that case they are removed from the `BinaryHeap`, handled, and then immediately reinserted.
         self.recency -= 1;
-        self.streams.push(PendingStream {
+        let queue = if small {
+            &mut self.small
+        } else {
+            &mut self.streams
+        };
+        queue.push(PendingStream {
             priority,
             recency: self.recency,
             id,
@@ -560,21 +581,51 @@ impl PendingStreamsQueue {
     }
 
     fn pop(&mut self) -> Option<PendingStream> {
-        self.next.take().or_else(|| self.streams.pop())
+        if let Some(next) = self.next.take() {
+            return Some(next);
+        }
+        if !self.small_waits() {
+            self.ahead = 0;
+            return self.streams.pop();
+        }
+        // Small streams that keep coming must not stop the others for good.
+        let overtakes = self
+            .streams
+            .peek()
+            .is_some_and(|other| Some(other.priority) == self.small.peek().map(|it| it.priority));
+        if overtakes && self.ahead >= MAX_AHEAD {
+            self.ahead = 0;
+            return self.streams.pop();
+        }
+        self.ahead = if overtakes { self.ahead + 1 } else { 0 };
+        self.small.pop()
+    }
+
+    /// Whether a small stream waits, and none of a higher priority
+    fn small_waits(&self) -> bool {
+        self.small.peek().is_some_and(|small| {
+            self.streams
+                .peek()
+                .is_none_or(|other| other.priority <= small.priority)
+        })
     }
 
     fn clear(&mut self) {
         self.next = None;
         self.streams.clear();
+        self.small.clear();
     }
 
     fn iter(&self) -> impl Iterator<Item = &PendingStream> {
-        self.next.iter().chain(self.streams.iter())
+        self.next
+            .iter()
+            .chain(self.small.iter())
+            .chain(self.streams.iter())
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.streams.len() + self.next.is_some() as usize
+        self.streams.len() + self.small.len() + self.next.is_some() as usize
     }
 }
 

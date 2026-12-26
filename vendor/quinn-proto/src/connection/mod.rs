@@ -67,6 +67,9 @@ pub(crate) mod qlog;
 
 mod send_buffer;
 
+mod small_streams;
+use small_streams::SmallStreamPackets;
+
 mod spaces;
 #[cfg(fuzzing)]
 pub use spaces::Retransmits;
@@ -233,6 +236,8 @@ pub struct Connection {
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
+    /// Packets that small streams sent ahead of the pacer
+    small_packets: SmallStreamPackets,
 
     streams: StreamsState,
     /// Surplus remote CIDs for future use on new paths
@@ -346,6 +351,7 @@ impl Connection {
             pto_count: 0,
 
             app_limited: false,
+            small_packets: SmallStreamPackets::default(),
             receiving_ecn: false,
             total_authed_packets: 0,
 
@@ -366,6 +372,7 @@ impl Connection {
         };
         this.streams.shared_stream_credit = this.config.shared_stream_credit;
         this.streams.first_burst = this.config.stream_receive_window.into_inner();
+        this.streams.small_stream_bytes = this.config.small_stream_bytes;
         if path_validated {
             this.on_path_validated();
         }
@@ -620,7 +627,9 @@ impl Connection {
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
-                    if self.path.in_flight.bytes + bytes_to_send >= self.path.congestion.window() {
+                    let smoothed_rtt = self.path.rtt.get();
+                    let window = self.path.congestion.window();
+                    if self.path.in_flight.bytes + bytes_to_send >= window {
                         space_idx += 1;
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
@@ -630,14 +639,20 @@ impl Connection {
                     }
 
                     // Check whether the next datagram is blocked by pacing
-                    let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
+                    let paced_until = self.path.pacing.delay(
                         smoothed_rtt,
                         bytes_to_send,
                         self.path.current_mtu(),
-                        self.path.congestion.window(),
+                        window,
                         now,
-                    ) {
+                    );
+                    // A few packets a round trip go ahead of the pacer when a
+                    // small stream waits.
+                    let goes_ahead = paced_until.is_some()
+                        && space_id == SpaceId::Data
+                        && self.streams.small_stream_waits()
+                        && self.small_packets.take(now, smoothed_rtt);
+                    if let Some(delay) = paced_until.filter(|_| !goes_ahead) {
                         self.timers.set(Timer::Pacing, delay);
                         congestion_blocked = true;
                         // Loss probes should be subject to pacing, even though
@@ -1848,7 +1863,8 @@ impl Connection {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
         let mut duration = self.path.rtt.pto_base() * backoff;
         let max_wait = self.config.max_probe_wait;
-        let capped = |wait: Duration| max_wait.map_or(wait, |max| wait.min(max.max(wait / backoff)));
+        let capped =
+            |wait: Duration| max_wait.map_or(wait, |max| wait.min(max.max(wait / backoff)));
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());

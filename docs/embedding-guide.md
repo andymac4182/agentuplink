@@ -258,6 +258,7 @@ allowed_ports = [8443]                           # default [8443]; must contain 
 # peer_transport = "http3"                       # or http2, http1, http2-plain, http1-plain, or a list, the preferred one first
 # peer_accept = ["http3"]                        # absent = what peer_transport names
 # peer_congestion = "cubic"                      # or bbr, for long links that lose packets
+# peer_small_calls_first = false                 # true: over HTTP/3, short calls go before large transfers
 
 # Optional [cluster] timings; each defaults to its maximum.
 # membership_record_lifetime_seconds = 60        # 1..=60

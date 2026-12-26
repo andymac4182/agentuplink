@@ -1,7 +1,7 @@
 # Sending fairly on links that lose packets
 
-Status, December 27, 2026: lab results for HTTP/3 between two relays. Nothing here is built into a release, and no
-default changed.
+Status, December 27, 2026: lab results for HTTP/3 between two relays. One result is built, off by default:
+[small calls first](#small-calls-first-on-the-same-connection). No default changed.
 
 **The question.** CUBIC, the default, takes every lost packet for a full link and slows down. BBR doesn't, but
 [takes the link from everybody else](http-versions-with-loss.md#bbr-beside-other-traffic). What is the best that a
@@ -9,9 +9,9 @@ sender can do which leaves others their share?
 
 **The answer, by what people feel first:**
 
-1. **Give small calls a connection of their own.** Beside four downloads they then took no longer than with no
-   download at all, wherever packets were lost. It takes no more of such a link than today, and needs no change to the
-   congestion control.
+1. **Let small calls go before large transfers.** Beside four downloads, calls on a connection of their own took no longer than with no
+   download at all, wherever packets were lost. On the same connection, going first gives about two thirds of that and needs no
+   guess about which call is small. Neither takes more of such a link than today.
 2. **Take back a slowdown that was a false alarm.** Where 1% of the packets only came 20 ms late, HTTP/3 fell to 0.2
    of 12 MB/s and TCP took the rest. With the undo it got 2.1. This is ordinary, standard behaviour that our QUIC
    library lacks.
@@ -43,6 +43,31 @@ A call here takes two round trips: one to open its stream and one for the answer
   waits for room, and a lost piece of it goes to the back of the line, behind the downloads.
 - **On a clean, full link nothing here helps.** The wait is the queue on the way, which the downloads fill.
 - **The slowest calls are slow because their own packet was lost** and nothing follows that would show it sooner.
+
+## Small calls first, on the same connection
+
+A second connection has a flaw: a call must go to one of the two before anyone knows how large it gets, and a download looks
+like a small call when it starts. With one of the four downloads on the wrong connection the middle call took 195 instead of 163 ms, at 80 ms and 1% loss.
+
+So we built the other way: `peer_small_calls_first = true`, off by default. On the one connection, each stream goes before
+those that sent more, until it has sent 64 KiB itself. Three rounds, middle / slowest 1% in ms:
+
+| Round trip, loss | Today | Small calls first | A second connection | Small calls first, and up to four packets over the limit |
+| --- | ---: | ---: | ---: | ---: |
+| 80 ms, 1% | 243 / 405 | 186 / 318 | 163 / 343 | 163 / 288 |
+| 80 ms, 3% | 296 / 555 | 213 / 399 | 162 / 442 | 164 / 427 |
+| 200 ms, 1% | 609 / 1,043 | 458 / 778 | 402 / 730 | 403 / 734 |
+
+- **The last column is not built.** A few packets beyond the congestion window would win the rest, but
+  [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002#section-7) allows that only for probes.
+- **The neighbour kept what it had** in all these runs. Without loss only the version of the last column was tried, once at 80 and
+  once at 200 ms: it shared as today or better.
+- **Large transfers don't starve.** While small ones wait, every eighth turn is theirs. With 1,000 calls a second
+  beside one download at 20 ms, the download was as fast as today, with and without 0.1% loss. With 250 answers of 60,000 bytes a second,
+  more than the link carries, it got 1.54 MB/s, against 0.14 today.
+- **When small calls alone fill the link,** they wait for each other as before.
+- **It costs** one short queue for each connection, and nothing on the wire. Each relay decides for what it sends itself, so set it on all of them.
+- **Not tried:** real networks, and many relays at once.
 
 ## What our downloads and the neighbour got
 
@@ -92,7 +117,7 @@ Read in `quinn-proto` 0.11.19 as we build it, and tried one by one in the lab:
 | Loss by later packets and by time, and probes for the last packet ([RFC 9002](https://www.rfc-editor.org/rfc/rfc9002)) | Yes | |
 | Undo of a slowdown when the packet arrives after all | No | **10 times the speed with 1% late packets.** Nothing on links that really lose |
 | Waiting longer for late packets once some came late | No | Not tried. TCP on Linux does it, which is why it kept its speed |
-| Resending lost pieces of small streams first | No, they go to the back of the line | 17 to 31% off the middle call with 1 to 3% loss |
+| Resending lost pieces of small streams first | Only with [small calls first](#small-calls-first-on-the-same-connection). Otherwise they go to the back of the line | 17 to 31% off the middle call with 1 to 3% loss |
 | A slow start that stops before the queue is full ([RFC 9406](https://www.rfc-editor.org/rfc/rfc9406)) | No | Nothing that shows in one round |
 | Going on evenly while it slows down ([RFC 9937](https://www.rfc-editor.org/rfc/rfc9937)) | No, it pauses first | Nothing that shows in one round |
 

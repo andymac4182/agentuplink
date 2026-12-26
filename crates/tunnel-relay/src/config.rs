@@ -693,6 +693,10 @@ pub struct ClusterConfig {
     /// link that loses packets.
     #[serde(default)]
     pub peer_congestion: MasqueCongestion,
+    /// Over HTTP/3, send short requests and answers to the other relays before
+    /// large transfers on the same connection. Off by default.
+    #[serde(default)]
+    pub peer_small_calls_first: bool,
 }
 
 fn http3_alone() -> Vec<PeerCarrier> {
@@ -3028,6 +3032,9 @@ consumer_tls_private_key = "consumer-key.pem"
         assert_eq!(today.peer_transport, [PeerCarrier::Http3]);
         assert_eq!(today.accepted_peer_transports(), [PeerCarrier::Http3]);
         assert_eq!(today.peer_congestion, MasqueCongestion::Cubic);
+        assert!(!today.peer_small_calls_first);
+        let first = cluster("peer_small_calls_first = true").unwrap();
+        assert!(first.peer_small_calls_first);
 
         // A relay accepts what it uses, and only that, unless told otherwise.
         let plain = cluster("peer_transport = \"http1-plain\"\npeer_congestion = \"bbr\"");

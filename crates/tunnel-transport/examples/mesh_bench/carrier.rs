@@ -49,6 +49,7 @@ pub struct Tuning {
     pub stream_window: u64,
     pub connection_window: u64,
     pub bbr: bool,
+    pub small_calls_first: bool,
     pub udp_buffer: usize,
     pub gso: bool,
     pub mtu: u16,
@@ -76,6 +77,7 @@ impl Tuning {
             stream_window: options.number("stream-window", 0),
             connection_window: options.number("conn-window", 0),
             bbr: options.text("cc", "cubic") == "bbr",
+            small_calls_first: options.number("small-calls-first", 0) == 1,
             udp_buffer: options.number("udp-buffer", 0) as usize,
             gso: options.number("gso", 1) == 1,
             mtu: mtu as u16,
@@ -104,6 +106,7 @@ impl Tuning {
         if self.bbr {
             limits.congestion = PeerCongestion::Bbr;
         }
+        limits.small_calls_first = self.small_calls_first;
         limits
     }
 

@@ -33,6 +33,7 @@ pub struct TransportConfig {
     pub(crate) receive_window: VarInt,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
+    pub(crate) small_stream_bytes: u64,
 
     pub(crate) packet_threshold: u32,
     pub(crate) time_threshold: f32,
@@ -182,6 +183,19 @@ impl TransportConfig {
     /// many small streams.
     pub fn send_fairness(&mut self, value: bool) -> &mut Self {
         self.send_fairness = value;
+        self
+    }
+
+    /// Send streams to which less than `bytes` were written before others of the same priority.
+    ///
+    /// Without this a short request beside large transfers waits for its turn, and a lost piece of
+    /// it goes to the back of the queue. While others wait, every eighth turn is still theirs. Up
+    /// to four packets a round trip may also go ahead of the pacer, within the congestion window.
+    ///
+    /// Zero, the default, turns it off. It is meant for connections with
+    /// [`send_fairness`](Self::send_fairness), the default.
+    pub fn small_streams_first(&mut self, bytes: u64) -> &mut Self {
+        self.small_stream_bytes = bytes;
         self
     }
 
@@ -415,6 +429,7 @@ impl Default for TransportConfig {
             receive_window: VarInt::MAX,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
+            small_stream_bytes: 0,
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
@@ -455,6 +470,7 @@ impl fmt::Debug for TransportConfig {
             receive_window,
             send_window,
             send_fairness,
+            small_stream_bytes,
             packet_threshold,
             time_threshold,
             initial_rtt,
@@ -486,6 +502,7 @@ impl fmt::Debug for TransportConfig {
             .field("receive_window", receive_window)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
+            .field("small_stream_bytes", small_stream_bytes)
             .field("packet_threshold", packet_threshold)
             .field("time_threshold", time_threshold)
             .field("initial_rtt", initial_rtt)

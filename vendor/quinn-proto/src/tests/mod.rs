@@ -25,6 +25,7 @@ use rustls::{
 use tracing::info;
 
 use super::*;
+use crate::congestion::CubicConfig;
 use crate::{
     Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
@@ -2208,6 +2209,41 @@ fn stop_during_finish() {
         pair.client_conn_mut(client_ch).poll(),
         Some(Event::Stream(StreamEvent::Stopped { id, error_code: ERROR })) if id == s
     );
+}
+
+fn send_small(pair: &mut Pair, client_ch: ConnectionHandle, len: usize) {
+    let small = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, small)
+        .write(&vec![2; len])
+        .unwrap();
+    pair.client_send(client_ch, small).finish().unwrap();
+    pair.drive_client();
+}
+
+#[test]
+fn small_streams_go_no_more_than_four_packets_ahead_of_the_pacer() {
+    let _guard = subscribe();
+    let mut sent = vec![];
+    for small_bytes in [0, 64 * 1024] {
+        let mut pair = Pair::default();
+        pair.latency = Duration::from_millis(50);
+        let mut transport = TransportConfig::default();
+        let mut cubic = CubicConfig::default();
+        cubic.initial_window(100 * 1200);
+        transport
+            .small_streams_first(small_bytes)
+            .congestion_controller_factory(Arc::new(cubic));
+        let mut config = client_config();
+        config.transport_config(transport.into());
+        let (client_ch, _) = pair.connect_with(config);
+        pair.drive();
+        let before = pair.client_conn_mut(client_ch).stats().path.sent_packets;
+        for _ in 0..60 {
+            send_small(&mut pair, client_ch, 1100);
+        }
+        sent.push(pair.client_conn_mut(client_ch).stats().path.sent_packets - before);
+    }
+    assert_eq!(sent[1], sent[0] + 4, "{sent:?}");
 }
 
 // Ensure we can recover from loss of tail packets when the congestion window is full

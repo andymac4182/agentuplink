@@ -20,11 +20,16 @@ only where the relays have the whole path to themselves.** On a shared link it
 leaves almost nothing to other traffic, your own exits included: see
 [BBR beside other traffic](http-versions-with-loss.md#bbr-beside-other-traffic).
 
+If short calls wait behind large transfers on such a link, try
+`peer_small_calls_first = true` instead. It takes nothing from other traffic:
+see [small calls first](sending-fairly-with-loss.md#small-calls-first-on-the-same-connection).
+
 ```toml
 [cluster]
 peer_transport = ["http2", "http3"]  # what this relay reaches the others over, the preferred one first
 peer_accept = ["http3", "http2"]     # what it takes from them; absent = what peer_transport names
 peer_congestion = "bbr"              # or "cubic", the default
+peer_small_calls_first = true        # HTTP/3 only; false is the default
 ```
 
 One name, such as `peer_transport = "http2"`, is a list of one. A relay inside
