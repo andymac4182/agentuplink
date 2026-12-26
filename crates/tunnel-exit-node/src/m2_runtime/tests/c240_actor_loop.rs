@@ -563,27 +563,49 @@ impl Candidate {
     /// redialled, so it admits more than the one connection the original
     /// fixture allows.
     fn serve(
+        self,
+        listener: TcpListener,
+        router: axum::Router,
+        tls: Arc<rustls::ServerConfig>,
+    ) -> Self {
+        self.serve_after(0, listener, router, tls)
+    }
+
+    /// [`Self::serve`] once `lost` connections were accepted and dropped, as
+    /// a load balancer does that still leads to a dead relay.
+    fn serve_after(
         mut self,
+        lost: usize,
         listener: TcpListener,
         router: axum::Router,
         tls: Arc<rustls::ServerConfig>,
     ) -> Self {
         let max_connections = if self.script.steps.is_empty() { 1 } else { 16 };
-        self.task = Some(tokio::spawn(tunnel_transport::serve_with_listener_options(
-            listener,
-            router,
-            tls,
-            self.cancel.clone(),
-            tunnel_transport::AcceptedSocketOptions {
-                capacity: tunnel_transport::ListenerCapacity {
-                    max_connections,
-                    refusal_margin: 1,
+        let cancel = self.cancel.clone();
+        self.task = Some(tokio::spawn(async move {
+            for _ in 0..lost {
+                tokio::select! {
+                    () = cancel.cancelled() => return Ok(()),
+                    _ = listener.accept() => {}
+                }
+            }
+            tunnel_transport::serve_with_listener_options(
+                listener,
+                router,
+                tls,
+                cancel,
+                tunnel_transport::AcceptedSocketOptions {
+                    capacity: tunnel_transport::ListenerCapacity {
+                        max_connections,
+                        refusal_margin: 1,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-            tunnel_transport::ListenerTimeouts::default(),
-        )));
+                tunnel_transport::ListenerTimeouts::default(),
+            )
+            .await
+        }));
         self
     }
 
