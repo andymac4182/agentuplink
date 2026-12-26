@@ -1,0 +1,45 @@
+//! Many real relays on one machine: `tunnel-authority serve`, `tunnel-relay
+//! serve` and a TLS Redis for each group of relays, real exit sessions through
+//! a stand-in for the load balancer, and callers that send requests to every
+//! relay.  One relay can be stopped or killed, or a whole group's Redis, while
+//! requests run.  Everything is on loopback and is removed at the end.
+//!
+//! ```sh
+//! cargo build --release --locked --bins -p tunnel-relay -p tunnel-authority
+//! cargo run --release --locked -p tunnel-test-harness --features masque \
+//!   --example relay_fleet -- --relays 8 --exits 800 --rps 400 --stop kill
+//! ```
+#[cfg(unix)]
+#[path = "relay_fleet/exits.rs"]
+mod exits;
+#[cfg(unix)]
+#[path = "relay_fleet/group.rs"]
+mod group;
+#[cfg(unix)]
+#[path = "relay_fleet/load.rs"]
+mod load;
+#[cfg(unix)]
+#[path = "relay_fleet/run.rs"]
+mod run;
+
+#[cfg(unix)]
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    if tunnel_transport::install_process_crypto_provider().is_err() {
+        eprintln!("relay_fleet: crypto provider unavailable");
+        return std::process::ExitCode::FAILURE;
+    }
+    match run::run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(failure) => {
+            eprintln!("relay_fleet: {failure}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!("relay_fleet needs a Unix host.");
+    std::process::ExitCode::FAILURE
+}

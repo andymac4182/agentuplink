@@ -1,0 +1,495 @@
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::{Duration, Instant},
+};
+
+use serde_json::json;
+use tokio::{sync::mpsc, time::sleep};
+use tokio_util::sync::CancellationToken;
+use tunnel_test_harness::{FixturePki, OidcFixture};
+
+use super::{
+    exits::{self, Exit, Placement, Targets},
+    group::{Group, Shared, metrics, private_directory, value},
+    load::{self, Caller, Sample},
+};
+
+pub type Outcome<T = ()> = Result<T, String>;
+
+const USAGE: &str = "relay_fleet [--groups 1] [--relays 3] [--exits 100 (in each group)] \
+[--rps 0 (in all)] [--seconds 60] [--transport websocket|masque|masque-h2] \
+[--placement any|same] [--stop none|term|kill|redis] [--connect-rate 100] \
+[--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
+[--binaries target/release] [--directory NEW_DIRECTORY]";
+
+pub struct Options {
+    pub groups: usize,
+    pub relays: usize,
+    pub exits: usize,
+    pub rps: usize,
+    pub seconds: u64,
+    pub transport: String,
+    pub placement: Placement,
+    pub stop: String,
+    pub connect_rate: usize,
+    pub relay_settings: String,
+    pub cluster_settings: String,
+    pub ready_seconds: u64,
+    pub binaries: PathBuf,
+    pub directory: Option<PathBuf>,
+}
+
+impl Options {
+    fn read() -> Outcome<Self> {
+        let mut given = BTreeMap::new();
+        let mut arguments = std::env::args().skip(1);
+        while let Some(flag) = arguments.next() {
+            let value = arguments.next().ok_or(USAGE)?;
+            given.insert(flag, value);
+        }
+        let mut take =
+            |flag: &str, usual: &str| given.remove(flag).unwrap_or_else(|| usual.to_owned());
+        let number = |text: String| text.parse::<usize>().map_err(|_| USAGE.to_owned());
+        let options = Self {
+            groups: number(take("--groups", "1"))?,
+            relays: number(take("--relays", "3"))?,
+            exits: number(take("--exits", "100"))?,
+            rps: number(take("--rps", "0"))?,
+            seconds: number(take("--seconds", "60"))? as u64,
+            transport: take("--transport", "websocket"),
+            placement: match take("--placement", "any").as_str() {
+                "any" => Placement::Any,
+                "same" => Placement::Same,
+                _ => return Err(USAGE.to_owned()),
+            },
+            stop: take("--stop", "none"),
+            connect_rate: number(take("--connect-rate", "100"))?.max(1),
+            relay_settings: take("--relay-settings", ""),
+            cluster_settings: take("--cluster-settings", ""),
+            ready_seconds: number(take("--ready-seconds", "90"))? as u64,
+            binaries: take("--binaries", "target/release").into(),
+            directory: Some(take("--directory", ""))
+                .filter(|it| !it.is_empty())
+                .map(PathBuf::from),
+        };
+        if given.is_empty() && options.groups > 0 && options.relays > 0 {
+            Ok(options)
+        } else {
+            Err(USAGE.to_owned())
+        }
+    }
+}
+
+fn jwks(oidc: &OidcFixture) -> String {
+    let encode = |bytes: &[u8]| {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        URL_SAFE_NO_PAD.encode(bytes)
+    };
+    json!({"keys": [{"kid": oidc.key_id, "kty": "RSA", "alg": "RS256",
+        "n": encode(oidc.public_modulus()), "e": encode(oidc.public_exponent())}]})
+    .to_string()
+}
+
+fn say(event: &str, facts: serde_json::Value) {
+    println!("{}", json!({"event": event, "facts": facts}));
+}
+
+fn shared(directory: PathBuf) -> Outcome<Shared> {
+    let text = |error: tunnel_test_harness::HarnessError| error.to_string();
+    private_directory(&directory)?;
+    let shared = Shared {
+        pki: FixturePki::new().map_err(text)?,
+        classical: FixturePki::new_classical().map_err(text)?,
+        oidc: OidcFixture::new("https://relay-fleet.invalid", "agent-tunnel").map_err(text)?,
+        directory: directory
+            .canonicalize()
+            .map_err(|error| error.to_string())?,
+    };
+    let server = shared.pki.issue_server("relay-fleet").map_err(text)?;
+    let redis = shared
+        .classical
+        .issue_server("relay-fleet-redis")
+        .map_err(text)?;
+    for (name, content) in [
+        ("server-ca.pem", &shared.pki.server_ca.certificate_pem),
+        ("device-ca.pem", &shared.pki.device_ca.certificate_pem),
+        ("peer-ca.pem", &shared.pki.peer_ca.certificate_pem),
+        ("server.pem", &server.certificate_pem),
+        ("server.key", &server.private_key_pem),
+        ("redis-ca.pem", &shared.classical.server_ca.certificate_pem),
+        ("redis.pem", &redis.certificate_pem),
+        ("redis.key", &redis.private_key_pem),
+        ("jwks.json", &jwks(&shared.oidc)),
+    ] {
+        shared.write(name, content.as_bytes())?;
+    }
+    Ok(shared)
+}
+
+/// How many relays of each group say that they are ready.
+async fn ready_relays(groups: &[Group]) -> Vec<usize> {
+    let mut ready = Vec::new();
+    for group in groups {
+        let answers = group.relays.iter().map(metrics);
+        let answers = futures_util::future::join_all(answers).await;
+        let is_ready = |answer: &Option<Vec<(String, f64)>>| {
+            answer
+                .as_ref()
+                .is_some_and(|it| value(it, "tunnel_relay_ready") >= 1.0)
+        };
+        ready.push(answers.iter().filter(|answer| is_ready(answer)).count());
+    }
+    ready
+}
+
+/// Of each group's relays, sums of the series that say how the load spreads.
+async fn spread(group: &Group) -> serde_json::Value {
+    let answers = group.relays.iter().map(metrics);
+    let answers = futures_util::future::join_all(answers).await;
+    let each = |name: &str| -> Vec<u64> {
+        let values = answers.iter().flatten().map(|answer| value(answer, name));
+        values.map(|it| it as u64).collect()
+    };
+    json!({
+        "sessions": each("tunnel_relay_device_sessions"),
+        "peer_routes_reachable": each("tunnel_relay_peer_routes_reachable"),
+    })
+}
+
+fn up(exits: &[Vec<Arc<Exit>>]) -> Vec<usize> {
+    let ready = |group: &Vec<Arc<Exit>>| group.iter().filter(|it| it.ready.load(Relaxed)).count();
+    exits.iter().map(ready).collect()
+}
+
+fn part(sorted: &[u64], percent: usize) -> f64 {
+    let index = (sorted.len() * percent).div_ceil(100).saturating_sub(1);
+    sorted.get(index).map_or(0.0, |it| *it as f64 / 1_000.0)
+}
+
+/// What came of the requests that ended in a span.
+fn summary(samples: &[Sample], from: u64, to: u64, group: Option<usize>) -> serde_json::Value {
+    let chosen: Vec<_> = samples
+        .iter()
+        .filter(|it| (from..to).contains(&it.at) && group.is_none_or(|group| it.group == group))
+        .collect();
+    let mut micros: Vec<_> = chosen
+        .iter()
+        .filter(|it| it.status == 200)
+        .map(|it| it.micros)
+        .collect();
+    micros.sort_unstable();
+    let mut failed = BTreeMap::new();
+    for sample in chosen.iter().filter(|it| it.status != 200) {
+        *failed
+            .entry(format!("{} {}", sample.status, sample.refusal))
+            .or_insert(0) += 1;
+    }
+    let seconds = (to.saturating_sub(from)) as f64 / 1_000.0;
+    json!({
+        "seconds": seconds, "asked": chosen.len(), "answered": micros.len(),
+        "per_second": (micros.len() as f64 / seconds.max(0.001)).round(),
+        "p50_ms": part(&micros, 50), "p95_ms": part(&micros, 95), "p99_ms": part(&micros, 99),
+        "failed": failed,
+    })
+}
+
+/// Answered, failed and the median, every five seconds after the stop.
+fn course(samples: &[Sample], from: u64, to: u64) -> Vec<serde_json::Value> {
+    (from..to)
+        .step_by(5_000)
+        .map(|at| {
+            let span = summary(samples, at, (at + 5_000).min(to), None);
+            let count = |name: &str| span[name].as_u64().unwrap_or(0);
+            let answered = count("answered");
+            json!([
+                (at - from) / 1_000,
+                answered,
+                count("asked") - answered,
+                span["p50_ms"]
+            ])
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_lines)]
+pub async fn run() -> Outcome {
+    let options = Options::read()?;
+    let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let directory = options
+        .directory
+        .clone()
+        .unwrap_or_else(|| temporary.path().join("fleet"));
+    let shared = shared(directory)?;
+    let start = Instant::now();
+    let now = || u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+
+    let mut groups = Vec::new();
+    for index in 0..options.groups {
+        groups.push(Group::prepare(&shared, &options, index).await?);
+    }
+    for group in &mut groups {
+        for relay in 0..options.relays {
+            group.start_relay(relay)?;
+        }
+    }
+    let began = now();
+    let limit = began + options.ready_seconds * 1_000;
+    let ready = loop {
+        let ready = ready_relays(&groups).await;
+        if ready.iter().all(|it| *it == options.relays) || now() > limit {
+            break ready;
+        }
+        // The authority publishes every 20 seconds; a relay that found
+        // nothing yet has ended.
+        for group in &mut groups {
+            for relay in 0..options.relays {
+                if !group.is_running(relay) {
+                    group.wait_relay(relay);
+                    group.start_relay(relay)?;
+                }
+            }
+        }
+        sleep(Duration::from_millis(500)).await;
+    };
+    say(
+        "relays",
+        json!({"groups": options.groups, "relays_each": options.relays, "ready": ready,
+            "after_seconds": (now() - began) as f64 / 1_000.0,
+            "memory_mib_redis_authority_relays": groups.iter().map(Group::memory).collect::<Vec<_>>()}),
+    );
+    if ready.iter().any(|it| *it < options.relays) {
+        let group = &groups[0];
+        say("spread", spread(group).await);
+        return Err(format!(
+            "not every relay became ready:\n{}",
+            group.log_of(0)
+        ));
+    }
+    if options.exits == 0 {
+        // What the relays cost each other with nothing to do.
+        let before: Vec<_> = groups.iter().map(Group::cpu).collect();
+        sleep(Duration::from_secs(options.seconds)).await;
+        let cores: Vec<Vec<f64>> = groups
+            .iter()
+            .zip(before)
+            .map(|(group, before)| {
+                let used = group
+                    .cpu()
+                    .into_iter()
+                    .zip(before)
+                    .map(|(now, then)| now - then);
+                used.map(|it| (it / options.seconds as f64 * 1_000.0).round() / 1_000.0)
+                    .collect()
+            })
+            .collect();
+        say(
+            "idle",
+            json!({"cores_redis_authority_relays": cores, "ready": ready_relays(&groups).await}),
+        );
+        return Ok(());
+    }
+
+    let served = Arc::default();
+    let origin = load::origin(served).await?;
+    let mut all_targets = Vec::new();
+    let mut all_exits = Vec::new();
+    for group in &groups {
+        let targets = Targets::new(group.relays.iter().map(|relay| relay.device).collect());
+        let mut ports = Vec::new();
+        let slots = match options.placement {
+            Placement::Any => 1,
+            // Enough that the exits of one relay spread over all others.
+            Placement::Same => (options.relays * 32).min(options.exits),
+        };
+        for slot in 0..slots {
+            let key = (options.placement == Placement::Same).then_some(slot as u64);
+            let port = exits::balancer(targets.clone(), key).await?;
+            if options.transport == "masque" {
+                exits::datagram_balancer(targets.clone(), key, port).await?;
+            }
+            ports.push(port);
+        }
+        all_exits
+            .push(exits::register(&shared, group, &options, origin, &ports, options.exits).await?);
+        all_targets.push(targets);
+    }
+    say(
+        "registered",
+        json!({"exits_each": options.exits, "at_seconds": now() / 1_000}),
+    );
+
+    let stop = CancellationToken::new();
+    let ramp = now();
+    let pause = Duration::from_secs_f64(1.0 / options.connect_rate as f64);
+    let mut running = Vec::new();
+    for n in 0..options.exits {
+        for group in &all_exits {
+            running.push(tokio::spawn(group[n].clone().run(start, stop.clone())));
+            sleep(pause).await;
+        }
+    }
+    let total = options.exits * options.groups;
+    let until = now() + options.ready_seconds * 1_000;
+    while up(&all_exits).iter().sum::<usize>() < total && now() < until {
+        sleep(Duration::from_millis(250)).await;
+    }
+    let errors: u64 = all_exits
+        .iter()
+        .flatten()
+        .map(|it| it.errors.load(Relaxed))
+        .sum();
+    say(
+        "exits",
+        json!({"up": up(&all_exits), "of_each": options.exits,
+            "ramp_seconds": (now() - ramp) as f64 / 1_000.0, "failed_attempts": errors,
+            "memory_mib_redis_authority_relays": groups.iter().map(Group::memory).collect::<Vec<_>>(),
+            "spread": spread(&groups[0]).await}),
+    );
+
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let tls = tunnel_transport::load_server_auth_client_config_from_pem_with_alpn(
+        shared.pki.server_ca.certificate_pem.as_bytes(),
+        &[b"http/1.1"],
+    )
+    .map_err(|error| error.to_string())?;
+    let callers = if options.rps == 0 {
+        0
+    } else {
+        (options.rps / 10).max(options.groups * options.relays)
+    };
+    for n in 0..callers {
+        let index = n % options.groups;
+        let group = &groups[index];
+        let caller = Caller {
+            group: index,
+            relay: (n / options.groups) % options.relays,
+            consumers: group.relays.iter().map(|relay| relay.consumer).collect(),
+            targets: all_targets[index].clone(),
+            exits: all_exits[index].clone(),
+            service: group.service.to_string(),
+            token: group.token.clone(),
+            tls: tls.clone(),
+            interval: Duration::from_secs_f64(callers as f64 / options.rps as f64),
+            start,
+            samples: sender.clone(),
+        };
+        running.push(tokio::spawn(caller.run(stop.clone())));
+    }
+    sleep(Duration::from_secs(3)).await;
+    let steady = now();
+    let before: Vec<_> = groups.iter().map(Group::cpu).collect();
+    let half = Duration::from_secs(options.seconds / 2);
+    sleep(half).await;
+    let stopped = now();
+    let cores: Vec<Vec<f64>> = groups
+        .iter()
+        .zip(before)
+        .map(|(group, before)| {
+            let used = group
+                .cpu()
+                .into_iter()
+                .zip(before)
+                .map(|(now, then)| now - then);
+            used.map(|it| (it / half.as_secs_f64() * 100.0).round() / 100.0)
+                .collect()
+        })
+        .collect();
+    say(
+        "steady",
+        json!({"up": up(&all_exits), "cores_redis_authority_relays": cores}),
+    );
+
+    let mut back = None;
+    let mut least = up(&all_exits);
+    let mut unready_ms = 0;
+    let mut stop_ms = None;
+    if options.stop != "none" {
+        match options.stop.as_str() {
+            "redis" => groups[0].kill_redis(),
+            how => {
+                if how == "term" {
+                    // As a deploy does: out of the load balancer first.
+                    all_targets[0].set(0, false);
+                    sleep(Duration::from_secs(1)).await;
+                }
+                groups[0].signal_relay(0, how == "kill")?;
+                if how == "kill" {
+                    // What a health check needs to notice.
+                    let targets = all_targets[0].clone();
+                    tokio::spawn(async move {
+                        sleep(Duration::from_secs(5)).await;
+                        targets.set(0, false);
+                    });
+                }
+            }
+        }
+        let end = now() + 1_000 * options.seconds;
+        let expected = options.relays - usize::from(options.stop != "redis");
+        let mut last = now();
+        while now() < end {
+            let online = up(&all_exits);
+            for (least, online) in least.iter_mut().zip(&online) {
+                *least = (*least).min(*online);
+            }
+            if stop_ms.is_none() && options.stop != "redis" && !groups[0].is_running(0) {
+                stop_ms = Some(now() - stopped);
+            }
+            if online[0] < options.exits {
+                back = None;
+            } else if back.is_none() {
+                back = Some(now() - stopped);
+            }
+            let ready = ready_relays(&groups[..1]).await[0];
+            if ready < expected {
+                unready_ms += now() - last;
+            }
+            last = now();
+            sleep(Duration::from_millis(200)).await;
+        }
+    } else {
+        sleep(half).await;
+    }
+    let ended = now();
+    let online = up(&all_exits);
+    let moved = all_exits[0]
+        .iter()
+        .filter(|it| it.sessions.load(Relaxed) > 1)
+        .count();
+    let mut arrivals: Vec<_> = all_exits[0]
+        .iter()
+        .filter(|it| it.sessions.load(Relaxed) > 1 && it.ready.load(Relaxed))
+        .map(|it| it.ready_at.load(Relaxed).saturating_sub(stopped) * 1_000)
+        .collect();
+    arrivals.sort_unstable();
+    let last = spread(&groups[0]).await;
+    stop.cancel();
+    drop(sender);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(20),
+        futures_util::future::join_all(running),
+    )
+    .await;
+    let mut samples = Vec::new();
+    while let Ok(sample) = receiver.try_recv() {
+        samples.push(sample);
+    }
+    let result = json!({
+        "before": summary(&samples, steady, stopped, None),
+        "after": summary(&samples, stopped, ended, None),
+        "after_in_the_first_group": summary(&samples, stopped, ended, Some(0)),
+        "after_in_the_others": summary(&samples, stopped, ended, Some(1)),
+        "last_10_seconds": summary(&samples, ended.saturating_sub(10_000), ended, None),
+        "every_5_seconds_answered_failed_p50": course(&samples, stopped, ended),
+        "stop": options.stop, "process_ended_after_ms": stop_ms,
+        "exits_up_at_the_least": least, "exits_up_at_the_end": online,
+        "exits_with_a_second_session": moved,
+        "all_back_after_ms": back,
+        "back_ms_p50_p95_max": [part(&arrivals, 50), part(&arrivals, 95), part(&arrivals, 100)],
+        "survivors_not_ready_ms": unready_ms,
+        "spread": last,
+    });
+    say("result", result);
+    Ok(())
+}
