@@ -658,9 +658,10 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub peer_congestion: MasqueCongestion,
     /// The most connections this relay opens to each other relay, 1 to 8.
-    /// The second and later ones open only while those before them are busy,
-    /// so small requests do not wait behind a large transfer. Set the same
-    /// on every relay: it also raises how many connections one accepts.
+    /// The second opens with the first, and later ones when those before them
+    /// are busy, so small requests do not wait behind a large transfer. Set
+    /// the same on every relay: it also raises how many connections one
+    /// accepts.
     #[serde(default = "one")]
     pub peer_connections: usize,
 }

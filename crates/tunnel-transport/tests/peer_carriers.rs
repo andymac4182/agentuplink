@@ -951,8 +951,8 @@ fn carriers_are_named_in_configuration() {
     assert_eq!(PeerCarrier::default(), PeerCarrier::Http3);
 }
 
-/// A transfer fills its connection. Meanwhile the client opens another, and
-/// requests go there; without a transfer it keeps one.
+/// A transfer fills its connection, and other requests go to another one. Each
+/// connection after the second is opened when those before it are busy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_beside_a_transfer_get_a_connection_of_their_own() -> TestResult {
     let pki = Pki::new();
@@ -986,7 +986,17 @@ async fn requests_beside_a_transfer_get_a_connection_of_their_own() -> TestResul
                 b"small"
             );
         }
-        assert_eq!(client.pool_stats().await.pooled_connections.len(), 1);
+        timeout(PATIENCE, async {
+            while client.pool_stats().await.pooled_connections.len() < most.min(2) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        // Small calls ask for no more than that, and stay on the first.
+        assert_eq!(
+            client.pool_stats().await.pooled_connections.len(),
+            most.min(2)
+        );
 
         // Two transfers that go on until they are told to stop.
         let stop = CancellationToken::new();
@@ -1017,7 +1027,7 @@ async fn requests_beside_a_transfer_get_a_connection_of_their_own() -> TestResul
                 .collect::<Vec<_>>()
         };
         timeout(PATIENCE, async {
-            while client.pool_stats().await.pooled_connections.len() < most.min(2) {
+            while client.pool_stats().await.pooled_connections.len() < most {
                 sleep(Duration::from_millis(10)).await;
             }
         })

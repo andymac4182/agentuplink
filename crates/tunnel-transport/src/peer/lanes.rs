@@ -1,11 +1,15 @@
 //! Several connections to one peer.
 //!
 //! A client keeps one pool for each connection it may have to a destination,
-//! its lanes. Everything uses the first one until that is busy: a connection
-//! that starts to carry much dials the next lane, and a request then goes to
-//! a lane that is quiet. So a small call does not wait behind a transfer that
-//! fills the connection, several transfers are not held to what one flow or
-//! one processor can carry, and an idle relay keeps the one connection it had.
+//! its lanes. Everything uses the first one until that is busy, and then a
+//! request goes to a lane that is quiet. So a small call does not wait behind
+//! a transfer that fills the connection, and several transfers are not held
+//! to what one flow or one processor can carry.
+//!
+//! The second lane is dialed with the first: a handshake takes several round
+//! trips, so one that began with a transfer would come too late for the calls
+//! that wait longest, those in the transfer's first second. Each later lane is
+//! dialed when the one before it is busy.
 //!
 //! A stream stays on the connection it was opened on.
 
@@ -103,7 +107,7 @@ impl ClientConnection {
 
 impl PeerClient {
     /// Keep up to `connections` to each destination instead of one. Each one
-    /// after the first is dialed while the ones before it are busy.
+    /// after the second is dialed when the one before it is busy.
     ///
     /// The connections of all of them count against
     /// [`super::PeerTransportLimits::max_connections`], here and at the peer.
@@ -173,7 +177,8 @@ impl PeerClient {
             .flatten()
     }
 
-    /// Dial the lane after this connection's when it becomes busy.
+    /// Dial the lane after this connection's: the second at once, a later one
+    /// when this connection becomes busy, and again if it has gone by then.
     pub(super) fn dial_next_when_busy(&self, connection: &Arc<ClientConnection>) {
         let lane = self
             .pools
@@ -190,11 +195,15 @@ impl PeerClient {
         client.pools = fresh_pools(1);
         client.state = client.pools[0].clone();
         tokio::spawn(async move {
+            let mut wait = next > 1;
             loop {
-                tokio::select! {
-                    () = cancel.cancelled() => return,
-                    () = load.busy.notified() => {}
+                if wait {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        () = load.busy.notified() => {}
+                    }
                 }
+                wait = true;
                 let Some(pools) = pools.upgrade() else { return };
                 let mut lane = client.on(&pools[next]);
                 lane.pools = pools;
