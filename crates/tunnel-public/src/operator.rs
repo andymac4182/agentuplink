@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{
     adapter::Adapter,
-    config::{ServiceConfig, address_label},
+    config::ServiceConfig,
     managed,
     passkeys::{INVITE_SECONDS, People},
     registry::{Parts, adapter_of},
@@ -494,7 +494,8 @@ impl Operator {
                 lines.push(format!(
                     "{}\t{}\t{}\t{}",
                     address.name,
-                    self.config.origin(&address_label(&address.name, label)),
+                    self.config
+                        .origin(&self.config.address_label(&address.name, label)),
                     address.access.as_str(),
                     address.account.escape_debug(),
                 ));
