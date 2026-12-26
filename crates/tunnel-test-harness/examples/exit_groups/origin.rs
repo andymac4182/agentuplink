@@ -111,7 +111,8 @@ impl Origin {
             if field("upgrade:").is_some() {
                 let key = whole.lines().find_map(|line| {
                     let (name, value) = line.split_once(':')?;
-                    (name.eq_ignore_ascii_case("sec-websocket-key")).then(|| value.trim().to_owned())
+                    (name.eq_ignore_ascii_case("sec-websocket-key"))
+                        .then(|| value.trim().to_owned())
                 })?;
                 return self.echo(stream, &key).await;
             }
@@ -192,4 +193,3 @@ impl Origin {
 fn many() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(Semaphore::MAX_PERMITS))
 }
-

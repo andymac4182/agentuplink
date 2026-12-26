@@ -401,8 +401,9 @@ pub async fn run() -> Outcome {
             // Those processes have load balancers of their own.
             vec![0]
         };
-        all_exits
-            .push(exits::register(&shared, group, &options, &[origin], &ports, options.exits).await?);
+        all_exits.push(
+            exits::register(&shared, group, &options, &[origin], &ports, options.exits).await?,
+        );
         all_targets.push(targets);
     }
     say(
