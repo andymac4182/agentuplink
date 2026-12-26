@@ -1,6 +1,6 @@
 pub use self::{
     decoder::{decode_stateless, Decoded, DecoderError},
-    encoder::{encode_stateless, EncoderError},
+    encoder::{encode_fields, EncoderError},
     field::HeaderField,
 };
 
@@ -14,6 +14,9 @@ mod vas;
 
 mod decoder;
 mod encoder;
+
+#[cfg(test)]
+pub use self::encoder::encode_stateless;
 
 mod prefix_int;
 mod prefix_string;
