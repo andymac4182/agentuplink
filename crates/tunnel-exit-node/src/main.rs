@@ -7,6 +7,7 @@ use std::{
     time::SystemTime,
 };
 
+mod apps_command;
 mod connector_command;
 #[cfg(unix)]
 mod demo_enroll;
@@ -47,6 +48,7 @@ enum Command {
     /// Run for another program, which reads JSON events.
     Connector(connector_command::Action),
     Join(join_command::Action),
+    Apps(apps_command::Action),
     #[cfg(unix)]
     Demo(demo_enroll::Action),
     CreateCredentials {
@@ -261,6 +263,7 @@ async fn run(command: Command) -> Result<(), CliError> {
         } => run_connect(path, json, no_reconnect).await,
         Command::Connector(action) => connector_command::execute(action).await,
         Command::Join(action) => join_command::execute(action).await,
+        Command::Apps(action) => apps_command::execute(action),
         #[cfg(unix)]
         Command::Demo(action) => demo_enroll::run(action).await,
         Command::CreateCredentials { config, csr_out } => {
@@ -1214,7 +1217,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         // and exits 0, wherever the flag sits among the subcommand's
         // arguments -- except as the value of a flag that takes a PATH.
         "check-config" | "config" | "connect" | "connector" | "credentials" | "doctor"
-        | "disconnect" | "demo" | "join" | "leave"
+        | "disconnect" | "demo" | "join" | "leave" | "apps"
             if asks_for_help(&args[1..]) =>
         {
             Ok(Command::Help)
@@ -1228,6 +1231,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "config" => parse_config_command(args),
         "connect" => parse_connect_command(args),
         "connector" => connector_command::parse(&args[1..]).map(Command::Connector),
+        "apps" => apps_command::parse(&args[1..]).map(Command::Apps),
         "join" | "leave" => join_command::parse(command, &args[1..]).map(Command::Join),
         #[cfg(unix)]
         "demo" => demo_enroll::parse(&args[1..]).map(Command::Demo),
@@ -1555,8 +1559,9 @@ POLICY is prefer-hardware (default), require-hardware, or software.\n\n",
         "tunnel-exit-node — Agent Uplink exit node\n\n\
 Usage:\n\
   tunnel-exit-node --help | --version\n\
-  tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME [--access WHO] [--webhooks BELOW]\n\
+  tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME [--access WHO] [--webhooks BELOW] [--sealed (off | on | only)]\n\
   tunnel-exit-node leave https://SERVER --name NAME\n\
+  tunnel-exit-node apps (invite | list | remove ID) (https://SERVER --name NAME | --state-dir DIRECTORY)\n\
   tunnel-exit-node check-config [PATH]\n\
   tunnel-exit-node config check --config PATH [--json]\n\
   tunnel-exit-node doctor --config PATH [--json]\n\

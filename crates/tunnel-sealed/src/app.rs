@@ -1,0 +1,308 @@
+//! The app's end, for programs.  What a web page or a phone needs beside it
+//! is not here yet.
+
+use std::{
+    io,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    task::{Context, Poll, ready},
+};
+
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
+use http::Request;
+use http_body_util::combinators::BoxBody;
+use hyper::client::conn::http2::SendRequest;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::{
+    DigitallySignedStruct, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::WebPkiSupportedAlgorithms,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio_rustls::{TlsConnector, client::TlsStream};
+
+use crate::{
+    ALPN, Answer, EXPORTER, Fingerprint, Hello, Invite, MAX_FRAME, Refusal, link::Io, provider,
+    to_sign, write_frame,
+};
+
+pub type Body = BoxBody<Bytes, io::Error>;
+
+/// An app's own key.
+pub struct AppKey(EcdsaKeyPair);
+
+impl std::fmt::Debug for AppKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "AppKey({})", self.id())
+    }
+}
+
+impl AppKey {
+    /// # Errors
+    /// No randomness.
+    pub fn generate() -> io::Result<Self> {
+        EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
+            .map(Self)
+            .map_err(io::Error::other)
+    }
+
+    #[must_use]
+    pub fn id(&self) -> Fingerprint {
+        Fingerprint::of(self.0.public_key().as_ref())
+    }
+
+    pub(crate) fn hello(
+        &self,
+        exported: &[u8; 32],
+        invite: Option<(&Invite, &str)>,
+    ) -> io::Result<Hello> {
+        let signature = self
+            .0
+            .sign(&SystemRandom::new(), &to_sign(exported))
+            .map_err(io::Error::other)?;
+        Ok(Hello {
+            key: URL_SAFE_NO_PAD.encode(self.0.public_key()),
+            signature: URL_SAFE_NO_PAD.encode(signature),
+            invite: invite.map(|(invite, _)| invite.secret()),
+            name: invite.map(|(_, name)| name.to_owned()),
+        })
+    }
+}
+
+/// Accepts the one key an app knows, and nothing a certificate says.
+#[derive(Debug)]
+struct Known {
+    machine: Fingerprint,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for Known {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let certificate = rustls::server::ParsedCertificate::try_from(end_entity)?;
+        if Fingerprint::of(&certificate.subject_public_key_info()) == self.machine {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::CertificateError::ApplicationVerificationFailure.into())
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+
+    /// That the far end holds the key, now.
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// An open connection.  Whether the machine lets the app in shows with its
+/// first answer, because asking first would cost a round trip.
+#[derive(Clone, Debug)]
+pub struct Connection {
+    pub http: SendRequest<Body>,
+    refused: Arc<OnceLock<Refusal>>,
+}
+
+impl Connection {
+    /// Why the machine let the app no further, once a request failed for it.
+    #[must_use]
+    pub fn refusal(&self) -> Option<Refusal> {
+        self.refused.get().copied()
+    }
+}
+
+/// Connect to `machine` over `io`, whoever carries it.
+///
+/// `invite` lets an app in that the machine does not know yet, with the name
+/// people will see.  `server_name` is what a relay routes by when it passes
+/// TLS through, and leaves this end unsaid otherwise.
+///
+/// # Errors
+/// A far end that does not hold the machine's key, before anything of the
+/// app's was sent.
+pub async fn connect<S: Io + 'static>(
+    io: S,
+    machine: Fingerprint,
+    key: &AppKey,
+    invite: Option<(&Invite, &str)>,
+    server_name: Option<&str>,
+) -> io::Result<Connection> {
+    connect_with(io, machine, server_name, |exported| {
+        key.hello(exported, invite)
+    })
+    .await
+}
+
+pub(crate) async fn connect_with<S: Io + 'static>(
+    io: S,
+    machine: Fingerprint,
+    server_name: Option<&str>,
+    hello: impl FnOnce(&[u8; 32]) -> io::Result<Hello>,
+) -> io::Result<Connection> {
+    let provider = provider();
+    let known = Known {
+        machine,
+        algorithms: provider.signature_verification_algorithms,
+    };
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(known))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.enable_sni = server_name.is_some();
+    config.resumption = rustls::client::Resumption::disabled();
+    let name = ServerName::try_from(server_name.unwrap_or("machine.invalid").to_owned())
+        .map_err(io::Error::other)?;
+    let mut tls = TlsConnector::from(Arc::new(config))
+        .connect(name, io)
+        .await?;
+    let exported = tls
+        .get_ref()
+        .1
+        .export_keying_material([0; 32], EXPORTER, None)
+        .map_err(io::Error::other)?;
+    write_frame(&mut tls, &hello(&exported)?).await?;
+    let refused = Arc::new(OnceLock::new());
+    let (http, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .initial_stream_window_size(8 << 20)
+        .initial_connection_window_size(16 << 20)
+        .handshake(TokioIo::new(Welcomed::new(tls, refused.clone())))
+        .await
+        .map_err(io::Error::other)?;
+    tokio::spawn(connection);
+    Ok(Connection { http, refused })
+}
+
+/// A request without a body.
+#[must_use]
+pub fn empty() -> Body {
+    use http_body_util::BodyExt;
+    http_body_util::Empty::new()
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+/// Ask for a WebSocket in the service.
+///
+/// # Errors
+/// A path that is none.
+pub fn websocket(uri: &str) -> http::Result<Request<Body>> {
+    Request::connect(uri)
+        .extension(hyper::ext::Protocol::from_static("websocket"))
+        .body(empty())
+}
+
+/// The connection after the hello.  The machine's answer comes before its
+/// first bytes of HTTP, and waiting for it would cost a round trip.
+struct Welcomed<S> {
+    tls: TlsStream<S>,
+    /// What has come of the answer, until it is whole.
+    answer: Option<Vec<u8>>,
+    refused: Arc<OnceLock<Refusal>>,
+}
+
+impl<S> Welcomed<S> {
+    const fn new(tls: TlsStream<S>, refused: Arc<OnceLock<Refusal>>) -> Self {
+        Self {
+            tls,
+            answer: Some(Vec::new()),
+            refused,
+        }
+    }
+}
+
+impl<S: Io> Welcomed<S> {
+    fn poll_answer(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while let Some(answer) = &mut self.answer {
+            let wanted = match answer.get(..2) {
+                Some(length) => {
+                    let length = u16::from_be_bytes([length[0], length[1]]);
+                    if length > MAX_FRAME {
+                        return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+                    }
+                    2 + usize::from(length)
+                }
+                None => 2,
+            };
+            if answer.len() == wanted && wanted > 2 {
+                let said = serde_json::from_slice(&answer[2..])?;
+                self.answer = None;
+                return Poll::Ready(match said {
+                    Answer::Welcome => Ok(()),
+                    Answer::Refused { why } => {
+                        let _ = self.refused.set(why);
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                });
+            }
+            let mut rest = vec![0; wanted - answer.len()];
+            let mut buffer = ReadBuf::new(&mut rest);
+            ready!(Pin::new(&mut self.tls).poll_read(cx, &mut buffer))?;
+            if buffer.filled().is_empty() {
+                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            }
+            answer.extend_from_slice(buffer.filled());
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: Io> AsyncRead for Welcomed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(self.poll_answer(cx))?;
+        Pin::new(&mut self.tls).poll_read(cx, buf)
+    }
+}
+
+impl<S: Io> AsyncWrite for Welcomed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.tls).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tls).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.tls).poll_shutdown(cx)
+    }
+}

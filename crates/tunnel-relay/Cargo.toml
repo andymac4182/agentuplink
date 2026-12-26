@@ -114,6 +114,7 @@ t3-connect = { path = "../t3-connect" }
 tunnel-public = { path = "../tunnel-public" }
 tunnel-connector = { path = "../tunnel-connector" }
 tunnel-exit-node = { path = "../tunnel-exit-node" }
+tunnel-sealed = { path = "../tunnel-sealed" }
 tunnel-identity = { path = "../tunnel-identity" }
 
 [lints]

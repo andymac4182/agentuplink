@@ -8,9 +8,9 @@ use std::{
 };
 
 use tokio_util::sync::CancellationToken;
-use tunnel_exit_node::connector::{ConnectorOptions, Event, Observer, PROTOCOL, run};
+use tunnel_exit_node::connector::{ConnectorOptions, Event, Observer, PROTOCOL, Sealing, run};
 
-use crate::{Cause, CliError};
+use crate::{Cause, CliError, join_command};
 
 /// Events a reader may leave unread, besides what its pipe holds.
 const EVENT_QUEUE: usize = 64;
@@ -91,6 +91,31 @@ pub(crate) fn text(name: &str) -> Result<Option<String>, CliError> {
         .map_err(|_| config_error(format!("{name} is not UTF-8")))
 }
 
+/// Whoever asked for this and wrote it wrong must not run without it.
+fn sealing(mode: Option<&str>, origin: Option<&str>) -> Result<Option<Sealing>, CliError> {
+    let Some(only) = sealed_mode(mode.unwrap_or("off"))
+        .ok_or_else(|| config_error("RELAY_CONNECTOR_SEALED is off, on or only"))?
+    else {
+        return Ok(None);
+    };
+    // From whoever starts this program, because the relay must not choose it.
+    let origin = origin
+        .and_then(join_command::origin)
+        .ok_or_else(|| config_error("RELAY_CONNECTOR_SEALED_ORIGIN is not a loopback address"))?;
+    Ok(Some(Sealing { origin, only }))
+}
+
+/// `off`, or whether nothing else is taken.
+#[allow(clippy::option_option)]
+pub(crate) fn sealed_mode(text: &str) -> Option<Option<bool>> {
+    match text {
+        "off" => Some(None),
+        "on" => Some(Some(false)),
+        "only" => Some(Some(true)),
+        _ => None,
+    }
+}
+
 pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
     let Action::Run {
         stop_on_stdin_close,
@@ -111,6 +136,10 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
             .into(),
         extra_ca_file: variable("NODE_EXTRA_CA_CERTS").map(Into::into),
         proxy: text("RELAY_CONNECTOR_PROXY")?,
+        sealing: sealing(
+            text("RELAY_CONNECTOR_SEALED")?.as_deref(),
+            text("RELAY_CONNECTOR_SEALED_ORIGIN")?.as_deref(),
+        )?,
     };
     let stop = CancellationToken::new();
     tokio::spawn(stop_on_signal(stop.clone()));
@@ -150,4 +179,31 @@ pub(crate) async fn stop_on_signal(stop: CancellationToken) {
 pub(crate) async fn stop_on_signal(stop: CancellationToken) {
     let _ = tokio::signal::ctrl_c().await;
     stop.cancel();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealing_is_off_unless_asked_for_and_never_by_mistake() {
+        let origin = Some("127.0.0.1:3773");
+        assert!(matches!(sealing(None, None), Ok(None)));
+        assert!(matches!(sealing(Some("off"), origin), Ok(None)));
+        for (mode, only) in [("on", false), ("only", true)] {
+            let Ok(Some(sealing)) = sealing(Some(mode), origin) else {
+                panic!("{mode}");
+            };
+            assert_eq!(sealing.only, only);
+            assert_eq!(sealing.origin.url(), "http://127.0.0.1:3773");
+        }
+        for (mode, origin) in [
+            ("Only", origin),
+            ("true", origin),
+            ("on", None),
+            ("only", Some("192.0.2.1:80")),
+        ] {
+            assert!(sealing(Some(mode), origin).is_err(), "{mode} {origin:?}");
+        }
+    }
 }

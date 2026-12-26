@@ -4356,6 +4356,7 @@ dependencies = [
  "tunnel-masque",
  "tunnel-mcp-export",
  "tunnel-protocol",
+ "tunnel-sealed",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4613,12 +4614,39 @@ dependencies = [
  "tunnel-mcp",
  "tunnel-protocol",
  "tunnel-public",
+ "tunnel-sealed",
  "tunnel-transport",
  "url",
  "uuid",
  "webpki-roots",
  "winapi-util",
  "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "tunnel-sealed"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tunnel-connector",
+ "uuid",
  "zeroize",
 ]
 

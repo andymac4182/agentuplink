@@ -33,6 +33,8 @@ mod races;
 #[cfg(unix)]
 #[path = "public/restart.rs"]
 mod restart;
+#[path = "public/sealed.rs"]
+mod sealed;
 #[path = "public/sealed_push.rs"]
 mod sealed_push;
 #[path = "public/sign_in.rs"]
