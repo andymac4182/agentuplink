@@ -2608,6 +2608,10 @@ struct PendingCriticalControl {
     bytes: usize,
 }
 
+/// How many more queued messages one turn of the session's loop handles. It
+/// bounds how long control, the deadlines and a stop wait for them.
+const READY_BATCH: usize = 16;
+
 mod admission;
 mod authorization_refresh;
 use authorization_refresh::{DueRefreshes, wait_for_refresh_capacity};
@@ -3010,10 +3014,16 @@ async fn run_m2_session(
                 if let Err(error) = actor.handle_http_request(request).await {
                     break Err(error);
                 }
+                if let Err(error) = actor.drain_ready(&mut http_requests_rx, &mut events_rx).await {
+                    break Err(error);
+                }
             }
             event = events_rx.recv() => {
                 let Some(event) = event else { break Err(ClientError::Transport { scope: "data actor", detail: "event channel closed".to_owned() }); };
                 if let Err(error) = actor.handle_event(event).await {
+                    break Err(error);
+                }
+                if let Err(error) = actor.drain_ready(&mut http_requests_rx, &mut events_rx).await {
                     break Err(error);
                 }
             }
@@ -3021,13 +3031,8 @@ async fn run_m2_session(
             // retries the queue below and cancels this capacity reservation.
             () = writer_wait.changed(&actor.active, &actor.data_budget), if writer_wait != WriterWait::Idle => {}
         }
-        if let Err(error) = actor.progress_http_openings().await {
+        if let Err(error) = actor.finish_step().await {
             break Err(error);
-        }
-        if actor.openings.retire_failed {
-            break Err(ClientError::Protocol(
-                "HTTP opening escrow could not be reset during admission freeze".to_owned(),
-            ));
         }
         if let Err(error) = actor.serve_due_readers().await {
             break Err(error);
@@ -5027,6 +5032,48 @@ impl M2Actor {
         };
         if let Some(reply) = reply {
             self.send_critical_control(reply, None)?;
+        }
+        Ok(())
+    }
+
+    /// What every handled message is followed by.
+    async fn finish_step(&mut self) -> Result<(), ClientError> {
+        self.progress_http_openings().await?;
+        if self.openings.retire_failed {
+            return Err(ClientError::Protocol(
+                "HTTP opening escrow could not be reset during admission freeze".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Handle what is queued already behind a request or an event, up to
+    /// [`READY_BATCH`] more, before the loop looks at its other sources
+    /// again. Looking costs more than most messages do. Requests go first,
+    /// as in the loop.
+    async fn drain_ready(
+        &mut self,
+        requests: &mut mpsc::Receiver<HttpActorRequest>,
+        events: &mut mpsc::Receiver<ActorEvent>,
+    ) -> Result<(), ClientError> {
+        for _ in 0..READY_BATCH {
+            if self.cancellation.is_cancelled() {
+                break;
+            }
+            let request = requests.try_recv();
+            let event = match &request {
+                Ok(_) => None,
+                Err(_) => events.try_recv().ok(),
+            };
+            if request.is_err() && event.is_none() {
+                break;
+            }
+            self.finish_step().await?;
+            if let Ok(request) = request {
+                self.handle_http_request(request).await?;
+            } else if let Some(event) = event {
+                self.handle_event(event).await?;
+            }
         }
         Ok(())
     }
