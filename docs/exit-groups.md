@@ -81,7 +81,8 @@ there. With an exit lost halfway through 6 s at 150 calls a second, no call
 failed, with a list or without. With a relay killed halfway, a list changed
 nothing either: taking turns, 128 of 923 calls failed with one and 128 of 895
 without, and 2 of 840 with a list and `"local-first"` (one run each; see the
-table of lost exits and relays below).
+table of lost exits and relays below). [When a call may go to another
+exit](exit-groups-lost-relay.md) is a proposal for that case.
 
 ## Which exit a call goes to
 
