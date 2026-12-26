@@ -587,9 +587,39 @@ pub(crate) struct ScopedAdmission {
     /// Relay-wide permits that calls which waited may hold. The rest stay
     /// free for calls that did not wait.
     after_wait: Arc<Semaphore>,
+    /// The relay-wide permits, which one exit may not use up.
+    relay: Arc<Semaphore>,
+    /// Places for calls whose caller has left and whose exit has not answered.
+    abandoned: Arc<Semaphore>,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
     signal: Arc<waiting::Signal>,
 }
+
+/// How many calls one exit may have open for each relay-wide permit that is
+/// still free.
+///
+/// Without this a few exits that answer nothing, or only slowly, hold every
+/// permit of the relay, and calls to all others are refused (LOSS-08). With it
+/// the last permits go to exits with few open calls, and an exit with nothing
+/// open needs only a free permit. It ends no call. One busy exit still reaches
+/// its limit when the relay has twice as many permits, as by default, and two
+/// at once reach 15/16 of it. This is the dynamic threshold of Choudhury and
+/// Hahne for shared buffers (IEEE/ACM Transactions on Networking 6(2), 1998).
+const OPEN_FOR_EACH_FREE_PERMIT: usize = 8;
+
+/// How soon a call that waits because permits are short is looked at again. A
+/// relay-wide permit can come back without the slot that wakes the registry.
+const SHORT_PERMITS_RECHECK: Duration = Duration::from_millis(10);
+
+/// Calls that may stay open to silent exits after their callers have left, for
+/// each relay-wide permit.
+///
+/// Such a call gives its relay-wide permit back, but it holds 35 to 70 KiB
+/// until its deadline (measured with empty and 64 KiB requests). This bounds
+/// that memory: 512 calls by default, about 35 MiB. A call that finds no place
+/// here keeps its relay-wide permit, as every call did before. One exit gets at
+/// most as many places as it has slots, by default an eighth of them.
+const ABANDONED_FOR_EACH_PERMIT: usize = 4;
 
 /// Requests queued for the registry task.  The task answers each request without
 /// waiting on anything, so the queue only absorbs a burst; a caller that
@@ -624,10 +654,10 @@ impl ScopedAdmission {
     /// first, so a configured per-owner allowance above the process bound
     /// could never be granted; clamping keeps the refusal attributable to the
     /// bound that actually applies.
-    pub(crate) fn for_limits(limits: &RelayLimits) -> Arc<Self> {
+    pub(crate) fn for_limits(limits: &RelayLimits, relay: Arc<Semaphore>) -> Arc<Self> {
         Self::build(
             limits.max_pending_operations_per_owner,
-            limits.max_pending_operations,
+            (limits.max_pending_operations, relay),
             limits.waiting_per_exit(),
             limits.permits_after_wait(),
         )
@@ -644,17 +674,33 @@ impl ScopedAdmission {
 
     #[cfg(test)]
     fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
-        Self::build(per_owner, global, per_exit, global)
+        // Nothing in these tests takes a relay-wide permit.
+        let relay = Arc::new(Semaphore::new(global));
+        Self::build(per_owner, (global, relay), per_exit, global)
     }
 
-    fn build(per_owner: usize, global: usize, per_exit: usize, after_wait: usize) -> Arc<Self> {
+    fn build(
+        per_owner: usize,
+        (global, relay): (usize, Arc<Semaphore>),
+        per_exit: usize,
+        after_wait: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            relay,
+            abandoned: Arc::new(Semaphore::new(
+                global.saturating_mul(ABANDONED_FOR_EACH_PERMIT),
+            )),
             permits: per_owner.min(global).max(1),
             waits: waiting::WaitLimits::new(per_exit),
             after_wait: Arc::new(Semaphore::new(after_wait.max(1))),
             requests: OnceLock::new(),
             signal: Arc::default(),
         })
+    }
+
+    /// Places for calls whose caller has left.
+    fn abandoned(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.abandoned)
     }
 
     /// The effective per-scope bound after clamping.
@@ -670,6 +716,7 @@ impl ScopedAdmission {
                 queued,
                 self.permits,
                 self.waits,
+                Arc::clone(&self.relay),
                 Arc::clone(&self.signal),
             ));
             requests
@@ -730,16 +777,20 @@ async fn run_scoped_admission(
     mut requests: mpsc::Receiver<ScopedAdmissionRequest>,
     permits: usize,
     waits: waiting::WaitLimits,
+    relay: Arc<Semaphore>,
     signal: Arc<waiting::Signal>,
 ) {
     let mut turns = exit_node_group::Turns::default();
     let mut waiters = waiting::Waiters::default();
     let mut scopes: HashMap<OwnerScope, Arc<Semaphore>> = HashMap::new();
+    // Set while a call may be waiting for a relay-wide permit to come free.
+    let short = std::cell::Cell::new(false);
     loop {
         // `Notify` keeps one wake-up, so a permit dropped at any point below
         // brings this task back for the calls that wait for it.
         let request = tokio::select! {
             () = signal.wake.notified() => None,
+            () = tokio::time::sleep(SHORT_PERMITS_RECHECK), if short.get() => None,
             request = requests.recv() => match request {
                 Some(request) => Some(request),
                 None => return,
@@ -760,10 +811,21 @@ async fn run_scoped_admission(
         if signal.departed.swap(false, Ordering::AcqRel) {
             waiters.prune();
         }
+        short.set(false);
         let mut acquire = |scope| {
             let semaphore = scopes
                 .entry(scope)
                 .or_insert_with(|| Arc::new(Semaphore::new(permits)));
+            let open = permits.saturating_sub(semaphore.available_permits());
+            if open < permits
+                && open
+                    > relay
+                        .available_permits()
+                        .saturating_mul(OPEN_FOR_EACH_FREE_PERMIT)
+            {
+                short.set(true);
+                return None;
+            }
             let permit = Arc::clone(semaphore).try_acquire_owned().ok()?;
             Some(ScopedAdmissionPermit {
                 signal: Arc::clone(&signal),
@@ -822,6 +884,14 @@ pub(crate) struct ScopedAdmissionPermit {
     permit: Option<OwnedSemaphorePermit>,
     /// Held for as long as a call that waited runs.
     after_wait: Option<OwnedSemaphorePermit>,
+}
+
+impl ScopedAdmissionPermit {
+    /// The relay-wide share, which a call gives back before the exit's slot
+    /// when its caller has left.
+    pub(super) fn take_share(&mut self) -> Option<OwnedSemaphorePermit> {
+        self.after_wait.take()
+    }
 }
 
 impl Drop for ScopedAdmissionPermit {
@@ -971,12 +1041,13 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
     http_forward: Option<crate::http::forward::HttpForwardExports>,
     readiness: crate::health::ReadinessChecks,
 ) -> Router {
+    let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
     let state = HttpState {
         handle,
         catalog: Some(catalog),
         oidc: Some(oidc),
-        admission: Arc::new(Semaphore::new(limits.max_pending_operations)),
-        scoped_admission: ScopedAdmission::for_limits(&limits),
+        scoped_admission: ScopedAdmission::for_limits(&limits, Arc::clone(&admission)),
+        admission,
         limits: limits.clone(),
         peer,
         consumer_upgrade_barrier,
@@ -1204,11 +1275,11 @@ fn device_routes_and_state(
         handle,
         catalog,
         oidc: None,
-        admission,
         // Device sockets authenticate with their own mTLS identity and are
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.
-        scoped_admission: ScopedAdmission::for_limits(&limits),
+        scoped_admission: ScopedAdmission::for_limits(&limits, Arc::clone(&admission)),
+        admission,
         limits,
         peer,
         consumer_upgrade_barrier: None,
@@ -7191,6 +7262,47 @@ mod tests {
     use tunnel_catalog::CatalogError;
     use tunnel_protocol::{CONTROL_OWNER_BUSY_CLOSE_CODE, CONTROL_OWNER_BUSY_CLOSE_REASON};
     use uuid::Uuid;
+
+    /// LOSS-08: however many exits hold all the calls that they can get, one
+    /// with nothing open gets a call through.
+    #[tokio::test]
+    async fn exits_full_of_calls_leave_room_for_the_others() {
+        let limits = crate::RelayLimits::default();
+        let device = |id: u128| OwnerScope::new(Uuid::from_u128(1), Uuid::from_u128(id));
+        // How many calls each of `exits` gets, and how many a last one after.
+        let run = async |exits: u128| {
+            let relay = Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+            let scoped = super::ScopedAdmission::for_limits(&limits, Arc::clone(&relay));
+            let mut held = Vec::new();
+            let mut call = async |exit| {
+                let permit = Arc::clone(&relay).try_acquire_owned().ok()?;
+                let slot = scoped.try_acquire(device(exit)).await?;
+                held.push((permit, slot));
+                Some(())
+            };
+            let mut got = vec![0; usize::try_from(exits).unwrap()];
+            for _ in 0..limits.max_pending_operations {
+                for (exit, got) in (0..exits).zip(&mut got) {
+                    *got += usize::from(call(exit).await.is_some());
+                }
+            }
+            let mut last = 0;
+            while call(1_000).await.is_some() {
+                last += 1;
+            }
+            (got, last)
+        };
+        let (one, last) = run(1).await;
+        assert_eq!(one, [64], "one busy exit has its limit");
+        assert!(last >= 50, "{last}");
+        let (two, last) = run(2).await;
+        assert!(two.iter().all(|got| (58..=61).contains(got)), "{two:?}");
+        assert!(last >= 5, "{last}");
+        for exits in [4, 16, 60] {
+            let (_, last) = run(exits).await;
+            assert!(last >= 1, "{exits} full exits leave {last}");
+        }
+    }
 
     #[tokio::test]
     async fn consumer_upgrade_barrier_is_one_shot_and_bounded() {
