@@ -2839,6 +2839,10 @@ const POOL_COMMAND_QUEUE: usize = 64;
 /// further one that was refused.
 const MOST_REDIALS: usize = 4;
 
+/// How long a request waits for a place on one full connection before it looks
+/// whether there is one on another.
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
 /// A request to the task that owns a client's connection pool.
 enum PoolCommand {
     /// Ask for a connection to `destination`: the pooled one, or the turn to
@@ -3189,7 +3193,7 @@ impl PeerPool {
             lanes::Lane::Use(lane, further) => (lane, further),
             lanes::Lane::Dial(lane) => (lane, None),
             lanes::Lane::Wait(lane) => {
-                // It waits for a permit of that connection.
+                // It waits for that connection a while, then asks again.
                 waiter.place = None;
                 (lane, None)
             }
@@ -3704,7 +3708,22 @@ impl PeerClient {
             let result = self
                 .checkout(destination.clone(), Some(place), deadline)
                 .await;
-            let Err(error) = result else { return result };
+            let error = match result {
+                Ok(handle) if handle.place.is_none() => {
+                    // All it could have is full. Another connection may be
+                    // had before this one has a place again, so the pool is
+                    // asked again. It keeps the place for this request then.
+                    let places = handle.inner.stream_permits.clone();
+                    let look_again = deadline.min(Instant::now() + LOOK_AGAIN);
+                    let _ = acquire_stream_permit_until(&self.cancel, look_again, places).await;
+                    if Instant::now() >= deadline {
+                        return Err(PeerTransportError::Capacity);
+                    }
+                    continue;
+                }
+                Ok(handle) => return Ok(handle),
+                Err(error) => error,
+            };
             // It had to dial a further connection, which the peer or this
             // client's own limit refused. Another one serves it, open or
             // about to be.

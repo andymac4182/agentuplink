@@ -65,10 +65,7 @@ fn certs(directory: &Path) -> Result<(), Error> {
         ];
         let certificate = params.signed_by(&key, &ca)?;
         let file = |kind: &str| directory.join(format!("{node}.{kind}"));
-        std::fs::write(
-            file("pem"),
-            format!("{}{}", certificate.pem(), ca.pem()),
-        )?;
+        std::fs::write(file("pem"), format!("{}{}", certificate.pem(), ca.pem()))?;
         std::fs::write(file("der"), certificate.der())?;
         std::fs::write(file("key"), key.serialize_pem())?;
     }
@@ -100,7 +97,10 @@ fn limits(connections: usize) -> PeerTransportLimits {
     limits
 }
 
-async fn answer(request: Request<()>, stream: PeerServerStream) -> Result<(), tunnel_transport::PeerTransportError> {
+async fn answer(
+    request: Request<()>,
+    stream: PeerServerStream,
+) -> Result<(), tunnel_transport::PeerTransportError> {
     let (mut send, mut recv) = stream.split();
     send.send_response(Response::new(())).await?;
     if request.uri().path() == "/pour" {
@@ -156,7 +156,9 @@ fn spread(mut times: Vec<Duration>) -> String {
     times.sort_unstable();
     let at = |part: f64| {
         let place = ((times.len() as f64 * part) as usize).min(times.len().saturating_sub(1));
-        times.get(place).map_or(0.0, |time| time.as_secs_f64() * 1e3)
+        times
+            .get(place)
+            .map_or(0.0, |time| time.as_secs_f64() * 1e3)
     };
     format!(
         "middle {:.2} ms, slowest 1% {:.2} ms, worst {:.2} ms",
@@ -263,7 +265,10 @@ impl Load {
     }
 
     /// Transfers that run until the flag falls. Counts their bytes.
-    async fn pour(self: &Arc<Self>, count: usize) -> Result<(Arc<AtomicBool>, Arc<AtomicU64>), Error> {
+    async fn pour(
+        self: &Arc<Self>,
+        count: usize,
+    ) -> Result<(Arc<AtomicBool>, Arc<AtomicU64>), Error> {
         let (on, bytes) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU64::new(0)));
         for _ in 0..count {
             let mut stream = self.open("/pour").await?;
@@ -271,7 +276,9 @@ impl Load {
             tokio::spawn(async move {
                 while on.load(Ordering::Acquire) {
                     match stream.recv_chunk().await {
-                        Ok(Some(chunk)) => bytes.fetch_add(chunk.as_bytes().len() as u64, Ordering::AcqRel),
+                        Ok(Some(chunk)) => {
+                            bytes.fetch_add(chunk.as_bytes().len() as u64, Ordering::AcqRel)
+                        }
                         _ => break,
                     };
                 }
@@ -282,7 +289,11 @@ impl Load {
     }
 }
 
-async fn load(directory: &Path, address: SocketAddr, options: &HashMap<String, String>) -> Result<(), Error> {
+async fn load(
+    directory: &Path,
+    address: SocketAddr,
+    options: &HashMap<String, String>,
+) -> Result<(), Error> {
     let number = |key: &str, default: usize| -> usize {
         options
             .get(key)
@@ -321,8 +332,14 @@ async fn load(directory: &Path, address: SocketAddr, options: &HashMap<String, S
         let (load, gate) = (load.clone(), gate.clone());
         opening.spawn(async move {
             let _turn = gate.acquire_owned().await?;
-            let mut stream = load.open("/echo").await?;
-            once(&mut stream).await?;
+            let patience = Duration::from_secs(10);
+            let opened = load.client.open(load.to.clone(), post("/echo"));
+            let opened = tokio::time::timeout(patience, opened).await;
+            let mut stream = opened.map_err(|_| "it was never sent")??;
+            let answered = tokio::time::timeout(patience, stream.recv_response()).await;
+            answered.map_err(|_| "it was never answered")??;
+            let echoed = tokio::time::timeout(patience, once(&mut stream)).await;
+            echoed.map_err(|_| "nothing came back")??;
             Ok::<_, Error>(stream)
         });
     }
@@ -410,7 +427,12 @@ async fn main() -> Result<(), Error> {
         ["load", directory, address, options @ ..] => {
             let options = options
                 .chunks_exact(2)
-                .map(|pair| (pair[0].trim_start_matches('-').to_owned(), pair[1].to_owned()))
+                .map(|pair| {
+                    (
+                        pair[0].trim_start_matches('-').to_owned(),
+                        pair[1].to_owned(),
+                    )
+                })
                 .collect();
             load(Path::new(directory), address.parse()?, &options).await
         }

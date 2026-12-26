@@ -1930,3 +1930,46 @@ async fn a_peer_that_takes_no_more_connections_still_serves_calls() -> TestResul
     }
     server.stop().await
 }
+
+/// A call that found every connection full, and could not have another, takes
+/// one as soon as it can. The calls before it may stay for days.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_call_takes_a_connection_that_comes_later() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let two = PeerTransportLimits {
+        max_connections: 2,
+        max_streams_per_connection: 8,
+        ..PeerTransportLimits::default()
+    };
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 8,
+        ..limits_for(16)
+    };
+    for carrier in [PeerCarrier::Http2, PeerCarrier::Http3] {
+        let server = Server::start(&pki, &b, pins(&[&a]), two.clone(), &TCP).await?;
+        let address = server.address(carrier);
+        let (other, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let mut taken = open_echo(&other, address).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let client = client.with_connections(16);
+        let mut open = Vec::new();
+        for _ in 0..8 {
+            open.push(open_echo(&client, address).await?);
+        }
+        let waiting = {
+            let client = client.clone();
+            tokio::spawn(async move { open_echo(&client, address).await })
+        };
+        sleep(Duration::from_millis(500)).await;
+        assert!(!waiting.is_finished(), "{carrier}");
+        echoes(&mut taken, b"in the way").await?;
+        drop(taken);
+        other.shutdown().await?;
+        let mut stream = timeout(Duration::from_secs(4), waiting).await???;
+        echoes(&mut stream, b"here at last").await?;
+        assert_eq!(open_connections(&client).await, 2, "{carrier}");
+        server.stop().await?;
+    }
+    Ok(())
+}
