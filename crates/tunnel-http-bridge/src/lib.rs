@@ -22,6 +22,9 @@
 //! metadata; failures after headers error the body stream and emit RESET,
 //! never a fabricated END.
 
+#[cfg(all(feature = "short-limits", not(debug_assertions)))]
+compile_error!("`short-limits` is for `scripts/t3-connect/accept.mjs limits`, not for a release");
+
 mod addressed;
 pub mod body;
 mod body_zstd;
