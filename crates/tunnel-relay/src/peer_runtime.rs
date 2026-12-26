@@ -52,7 +52,8 @@ use tunnel_cluster::{
 use tunnel_transport::{
     PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
     PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerServerRecv,
-    PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage, TlsIdentity,
+    PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportLimits,
+    PeerTransportOpenStage, TlsIdentity,
 };
 use uuid::Uuid;
 
@@ -890,25 +891,37 @@ struct BudgetCheckout {
 /// whole; clones of the runtime share the task.
 struct DestinationBudgets {
     owner: OwnerTask<BudgetCheckout>,
+    /// What the transport admits: destinations, and streams on each.
+    max_destinations: usize,
+    max_streams: usize,
 }
 
 impl DestinationBudgets {
-    const fn new() -> Self {
+    const fn new(limits: &PeerTransportLimits) -> Self {
         Self {
             owner: OwnerTask::new(),
+            max_destinations: limits.max_destinations,
+            max_streams: limits.max_streams_per_connection,
         }
     }
 
-    async fn run(mut checkouts: mpsc::Receiver<BudgetCheckout>) {
+    async fn run(
+        mut checkouts: mpsc::Receiver<BudgetCheckout>,
+        max_destinations: usize,
+        max_streams: usize,
+    ) {
         let mut budgets: HashMap<PeerDestination, ConnectionBudget> = HashMap::new();
         while let Some(BudgetCheckout { destination, reply }) = checkouts.recv().await {
-            if budgets.len() >= tunnel_transport::DEFAULT_PEER_DESTINATIONS
+            if budgets.len() >= max_destinations
                 && !budgets.contains_key(&destination)
                 && let Some(evicted) = budgets.keys().next().cloned()
             {
                 budgets.remove(&evicted);
             }
-            let budget = budgets.entry(destination).or_default().clone();
+            let budget = budgets
+                .entry(destination)
+                .or_insert_with(|| ConnectionBudget::with_max_streams(max_streams))
+                .clone();
             let _ = reply.send(budget);
         }
     }
@@ -919,10 +932,13 @@ impl DestinationBudgets {
         &self,
         destination: PeerDestination,
     ) -> Result<ConnectionBudget, PeerRuntimeError> {
+        let (destinations, streams) = (self.max_destinations, self.max_streams);
         self.owner
-            .request(DESTINATION_BUDGET_COMMANDS, Self::run, |reply| {
-                BudgetCheckout { destination, reply }
-            })
+            .request(
+                DESTINATION_BUDGET_COMMANDS,
+                move |checkouts| Self::run(checkouts, destinations, streams),
+                |reply| BudgetCheckout { destination, reply },
+            )
             .await
             .ok_or(PeerRuntimeError::Closed)
     }
@@ -1214,6 +1230,7 @@ impl PeerRuntime {
         source_boot_id: impl Into<String>,
         readiness: Option<Arc<PeerReadiness>>,
     ) -> Self {
+        let budgets = Arc::new(DestinationBudgets::new(client.limits()));
         Self {
             client,
             router,
@@ -1221,7 +1238,7 @@ impl PeerRuntime {
             source: PeerIdentity::new(source_node_id, source_boot_id),
             readiness,
             liveness: None,
-            budgets: Arc::new(DestinationBudgets::new()),
+            budgets,
         }
     }
 
