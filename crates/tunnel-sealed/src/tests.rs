@@ -425,6 +425,7 @@ async fn a_relay_cannot_let_itself_in() {
     let made_up = Invite::new(
         HOST.into(),
         home.machine.fingerprint(),
+        Vec::new(),
         &home.store.door().unwrap().door_key,
     )
     .unwrap();

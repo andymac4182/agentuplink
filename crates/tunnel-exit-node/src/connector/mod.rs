@@ -8,6 +8,7 @@
 mod allow;
 mod approval;
 mod connect;
+mod direct;
 mod event;
 mod forward;
 mod handler;
@@ -30,6 +31,7 @@ use tunnel_connector::{
 
 pub use allow::{Rule, Rules};
 pub use approval::{Asked, Request, ask, leave};
+pub use direct::{Direct, From};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
 pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder, SignIn};
 pub use sealed::Sealing;
@@ -149,7 +151,7 @@ pub async fn run(
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION"),
     });
-    let sealed = match options.sealing {
+    let sealed = match options.sealing.clone() {
         Some(sealing) => {
             Some(sealed::Sealed::open(sealing, &options.state_dir, observer.clone()).await?)
         }
@@ -170,10 +172,38 @@ pub async fn run(
         std::future::pending::<()>().await;
     };
     let serve = serve(&options, &shared, &stop);
+    let direct = async {
+        match &shared.sealed {
+            Some(sealed) => sealed.serve_directly(&*shared.observer).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
         served = serve => served,
+        () = direct => Ok(()),
         () = beat(&shared) => Ok(()),
         () = rules => Ok(()),
+    }
+}
+
+/// Serve only connections that come to this machine itself, with no relay at
+/// all, until `stop`.
+///
+/// # Errors
+/// A key or a directory that cannot be used, or no address to listen at.
+pub async fn run_directly(
+    sealing: Sealing,
+    state_dir: &Path,
+    observer: Arc<dyn Observer>,
+    stop: CancellationToken,
+) -> Result<(), String> {
+    if sealing.direct.is_none() {
+        return Err("there is no address to listen at".into());
+    }
+    let sealed = sealed::Sealed::open(sealing, state_dir, observer.clone()).await?;
+    tokio::select! {
+        () = stop.cancelled() => Ok(()),
+        () = sealed.serve_directly(&*observer) => Ok(()),
     }
 }
 

@@ -11,6 +11,10 @@ use crate::Fingerprint;
 /// so these go by their age ([`crate::machine::ASK`]).  This is only a bound on
 /// what they hold, far above the 48 streams that a relay carries to a machine.
 const ARRIVING: usize = 1024;
+/// The same, of those that came to the machine itself.  Each is a file that
+/// the whole program has open, and a Mac allows it 256.  What an app asks for
+/// is there as soon as its connection, so far fewer do.
+pub(crate) const ARRIVING_DIRECTLY: usize = 64;
 /// Those that nothing is known of.  An app that the machine knows says so with
 /// its request ([`crate::pass`]) and is none of them, so this is far fewer
 /// than the relay carries to one machine at once: a crowd of them never takes
@@ -22,6 +26,7 @@ pub(crate) const OF_ONE_APP: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Who {
     Arriving,
+    ArrivingDirectly,
     Stranger,
     /// Came with the pass of this app, or of this invite.  Whoever repeats a
     /// pass takes places here, and never one of an app that is in.
@@ -34,6 +39,7 @@ impl Who {
     const fn most(self) -> usize {
         match self {
             Self::Arriving => ARRIVING,
+            Self::ArrivingDirectly => ARRIVING_DIRECTLY,
             Self::Stranger => STRANGERS,
             Self::Expected(_) | Self::App(_) => OF_ONE_APP,
         }
@@ -74,12 +80,21 @@ pub(crate) struct Room(watch::Sender<Places>);
 
 impl Room {
     pub(crate) fn enter(&self) -> Guest<'_> {
+        self.enter_as(Who::Arriving)
+    }
+
+    /// Without a relay between.
+    pub(crate) fn enter_directly(&self) -> Guest<'_> {
+        self.enter_as(Who::ArrivingDirectly)
+    }
+
+    fn enter_as(&self, who: Who) -> Guest<'_> {
         let leave = CancellationToken::new();
         let mut number = 0;
         self.0.send_modify(|places| {
             number = places.next;
             places.next += 1;
-            places.put(number, Who::Arriving, leave.clone());
+            places.put(number, who, leave.clone());
         });
         Guest {
             room: self,

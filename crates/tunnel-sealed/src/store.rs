@@ -304,6 +304,11 @@ impl Store {
         self.write(&self.0.join("hostname"), hostname.as_bytes(), true)
     }
 
+    /// Where the machine itself takes connections, for the invites to come.
+    pub(crate) fn set_direct(&self, direct: &[String]) -> Result<()> {
+        self.write(&self.0.join("direct"), direct.join("\n").as_bytes(), true)
+    }
+
     /// Let one more app in, once, for as long as `valid`.  `None` when this
     /// machine has not served yet, so that it has no key or no address.
     ///
@@ -311,11 +316,21 @@ impl Store {
     /// Files that cannot be used.
     pub fn invite(&self, valid: Duration) -> Result<Option<Invite>> {
         let hostname = found(std::fs::read_to_string(self.0.join("hostname")))?;
-        let (Some(machine), Some(hostname)) = (self.machine()?, hostname) else {
+        let direct = found(std::fs::read_to_string(self.0.join("direct")))?;
+        let direct: Vec<_> = direct
+            .iter()
+            .flat_map(|direct| direct.lines().map(str::to_owned))
+            .collect();
+        let hostname = hostname.unwrap_or_default();
+        let machine = self
+            .machine()?
+            .filter(|_| !hostname.is_empty() || !direct.is_empty());
+        let Some(machine) = machine else {
             return Ok(None);
         };
         self.forget_old_invites();
-        let invite = Invite::new(hostname, machine, &self.kept_key(DOOR)?).map_err(Error::other)?;
+        let invite =
+            Invite::new(hostname, machine, direct, &self.kept_key(DOOR)?).map_err(Error::other)?;
         let waiting = Waiting {
             until: now() + valid.as_secs(),
         };

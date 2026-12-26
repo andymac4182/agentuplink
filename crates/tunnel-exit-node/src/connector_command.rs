@@ -8,7 +8,9 @@ use std::{
 };
 
 use tokio_util::sync::CancellationToken;
-use tunnel_exit_node::connector::{ConnectorOptions, Event, Observer, PROTOCOL, Sealing, run};
+use tunnel_exit_node::connector::{
+    ConnectorOptions, Direct, Event, Observer, PROTOCOL, Sealing, run,
+};
 
 use crate::{Cause, CliError, allow_command, join_command};
 
@@ -102,7 +104,31 @@ fn sealing(mode: Option<&str>, origin: Option<&str>) -> Result<Option<Sealing>, 
     let origin = origin
         .and_then(join_command::origin)
         .ok_or_else(|| config_error("RELAY_CONNECTOR_SEALED_ORIGIN is not a loopback address"))?;
-    Ok(Some(Sealing { origin, only }))
+    Ok(Some(Sealing {
+        origin,
+        only,
+        direct: None,
+    }))
+}
+
+/// `listen` as `ADDRESS:PORT`, `from` as `near` or `anywhere`, and `at` as
+/// addresses with commas between.
+fn direct(
+    listen: Option<&str>,
+    from: Option<&str>,
+    at: Option<&str>,
+) -> Result<Option<Direct>, CliError> {
+    let Some(listen) = listen else {
+        return match from.or(at) {
+            None => Ok(None),
+            Some(_) => Err(config_error("RELAY_CONNECTOR_DIRECT is not set")),
+        };
+    };
+    Direct::parse(listen, from, at).map(Some).ok_or_else(|| {
+        config_error(
+            "RELAY_CONNECTOR_DIRECT is an address and a port, RELAY_CONNECTOR_DIRECT_FROM near or anywhere, and RELAY_CONNECTOR_DIRECT_AT hosts and ports with commas between",
+        )
+    })
 }
 
 /// `off`, or whether nothing else is taken.
@@ -138,10 +164,27 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         proxy: text("RELAY_CONNECTOR_PROXY")?,
         // Whoever starts this may give it no home, and then nobody has rules.
         allow_file: allow_command::file().ok(),
-        sealing: sealing(
-            text("RELAY_CONNECTOR_SEALED")?.as_deref(),
-            text("RELAY_CONNECTOR_SEALED_ORIGIN")?.as_deref(),
-        )?,
+        sealing: {
+            let mut sealing = sealing(
+                text("RELAY_CONNECTOR_SEALED")?.as_deref(),
+                text("RELAY_CONNECTOR_SEALED_ORIGIN")?.as_deref(),
+            )?;
+            let direct = direct(
+                text("RELAY_CONNECTOR_DIRECT")?.as_deref(),
+                text("RELAY_CONNECTOR_DIRECT_FROM")?.as_deref(),
+                text("RELAY_CONNECTOR_DIRECT_AT")?.as_deref(),
+            )?;
+            match (&mut sealing, direct) {
+                (Some(sealing), direct) => sealing.direct = direct,
+                (None, Some(_)) => {
+                    return Err(config_error(
+                        "RELAY_CONNECTOR_DIRECT needs RELAY_CONNECTOR_SEALED on or only",
+                    ));
+                }
+                (None, None) => {}
+            }
+            sealing
+        },
     };
     let stop = CancellationToken::new();
     tokio::spawn(stop_on_signal(stop.clone()));
@@ -207,5 +250,12 @@ mod tests {
         ] {
             assert!(sealing(Some(mode), origin).is_err(), "{mode} {origin:?}");
         }
+        assert!(matches!(direct(None, None, None), Ok(None)));
+        assert!(matches!(
+            direct(Some("0.0.0.0:7443"), None, None),
+            Ok(Some(_))
+        ));
+        assert!(direct(Some("7443"), None, None).is_err());
+        assert!(direct(None, Some("anywhere"), None).is_err());
     }
 }

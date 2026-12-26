@@ -12,6 +12,7 @@ mod apps_command;
 mod connector_command;
 #[cfg(unix)]
 mod demo_enroll;
+mod direct_command;
 mod doctor;
 mod forward_command;
 mod join_command;
@@ -50,6 +51,7 @@ enum Command {
     /// Run for another program, which reads JSON events.
     Connector(connector_command::Action),
     Join(join_command::Action),
+    Direct(direct_command::Action),
     Allow(allow_command::Action),
     Forward(forward_command::Action),
     Apps(apps_command::Action),
@@ -276,6 +278,7 @@ async fn run(command: Command) -> Result<(), CliError> {
         } => run_connect(path, json, no_reconnect).await,
         Command::Connector(action) => connector_command::execute(action).await,
         Command::Join(action) => join_command::execute(action).await,
+        Command::Direct(action) => direct_command::execute(action).await,
         Command::Allow(action) => allow_command::execute(&action),
         Command::Forward(action) => forward_command::execute(action).await,
         Command::Apps(action) => apps_command::execute(action),
@@ -1235,7 +1238,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         // and exits 0, wherever the flag sits among the subcommand's
         // arguments -- except as the value of a flag that takes a PATH.
         "check-config" | "config" | "connect" | "connector" | "credentials" | "doctor"
-        | "disconnect" | "demo" | "join" | "leave" | "allow" | "forward" | "apps"
+        | "disconnect" | "demo" | "join" | "leave" | "allow" | "forward" | "apps" | "direct"
             if asks_for_help(&args[1..]) =>
         {
             Ok(Command::Help)
@@ -1251,6 +1254,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "connector" => connector_command::parse(&args[1..]).map(Command::Connector),
         "apps" => apps_command::parse(&args[1..]).map(Command::Apps),
         "join" | "leave" => join_command::parse(command, &args[1..]).map(Command::Join),
+        "direct" => direct_command::parse(&args[1..]).map(Command::Direct),
         "allow" => allow_command::parse(&args[1..]).map(Command::Allow),
         "forward" => forward_command::parse(&args[1..]).map(Command::Forward),
         #[cfg(unix)]
@@ -1580,12 +1584,14 @@ POLICY is prefer-hardware (default), require-hardware, or software.\n\n",
 Usage:\n\
   tunnel-exit-node --help | --version\n\
   tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME [--access WHO] [--webhooks BELOW] [--sealed SEALED]\n\
+  tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME --direct LISTEN [--direct-from FROM] [--direct-at PLACES]\n\
   tunnel-exit-node leave https://SERVER --name NAME\n\
   tunnel-exit-node allow [--remove] RULE\n\
   tunnel-exit-node forward ADDRESS --to TARGET [--listen PORT] [--udp]\n\
   tunnel-exit-node forward ADDRESS --to TARGET [--stdio] [--connect-to RELAY]\n\
   tunnel-exit-node forward ADDRESS --print-token\n\
   tunnel-exit-node forward ADDRESS --sign-out\n\
+  tunnel-exit-node direct LISTEN --to LOOPBACK --name NAME [--from FROM] [--at PLACES]\n\
   tunnel-exit-node apps invite https://SERVER --name NAME\n\
   tunnel-exit-node apps list https://SERVER --name NAME\n\
   tunnel-exit-node apps remove ID https://SERVER --name NAME\n\
@@ -1608,6 +1614,12 @@ where the service listens, such as 127.0.0.1:3000. By default only you can open\
 it. With --access members everyone who may sign in to the server can, and with\n\
 --access service anyone can. Anyone can send to paths below BELOW, such as\n\
 /hooks, and those requests wait while this machine is away.\n\n\
+direct takes encrypted connections of your own apps on this machine's network\n\
+and needs no server. With join and --sealed, --direct does it beside the\n\
+server's way. LISTEN is an address of this machine and a port, such as\n\
+0.0.0.0:7443. Only this machine's networks can connect, unless FROM is\n\
+anywhere. PLACES are more addresses that lead here, with commas between. For\n\
+apps invite, list and remove, leave out the server. This is an experiment.\n\n\
 allow says what you may open through this machine from elsewhere, which is\n\
 nothing until then. A RULE such as tcp:5900 is VNC on this machine, and\n\
 tcp:10.0.0.5:22 is another machine that this one reaches. Without a RULE it\n\
@@ -1839,6 +1851,9 @@ mod tests {
                         "PORT" => "5901",
                         "RELAY" => "relay.example.com:8445",
                         "SEALED" => "only",
+                        "LISTEN" => "0.0.0.0:7443",
+                        "FROM" => "near",
+                        "PLACES" => "home.example.com:7443",
                         _ => word,
                     })
                 })
@@ -1880,6 +1895,9 @@ mod tests {
                             | "PORT"
                             | "RELAY"
                             | "SEALED"
+                            | "LISTEN"
+                            | "FROM"
+                            | "PLACES"
                     )
                 );
                 let without: Vec<&str> = full

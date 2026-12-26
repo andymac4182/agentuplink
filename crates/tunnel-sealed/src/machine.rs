@@ -11,6 +11,7 @@ use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -19,6 +20,7 @@ use tunnel_connector::{Door, LoopbackOrigin};
 
 use crate::{
     ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Refusal, Store,
+    invite::MOST_DIRECT,
     link::{self, Io},
     pass::PASS,
     pass_on::Service,
@@ -77,6 +79,7 @@ pub struct Machine {
     fingerprint: Fingerprint,
     origin: LoopbackOrigin,
     pub(crate) room: Room,
+    direct: watch::Sender<Vec<String>>,
     let_in: Arc<dyn Fn(&Approved) + Send + Sync>,
 }
 
@@ -129,6 +132,7 @@ impl Machine {
             store,
             origin,
             room: Room::default(),
+            direct: watch::Sender::default(),
             let_in: Arc::new(let_in),
         })
     }
@@ -150,6 +154,20 @@ impl Machine {
     pub async fn at(&self, hostname: &str) -> io::Result<()> {
         let (store, hostname) = (self.store.clone(), hostname.to_owned());
         tokio::task::spawn_blocking(move || store.set_hostname(&hostname))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// Tell the apps that are let in from now on, and those with an invite,
+    /// where the machine itself takes connections.  The relay never hears it.
+    ///
+    /// # Errors
+    /// A directory that cannot be used.
+    pub async fn at_directly(&self, mut direct: Vec<String>) -> io::Result<()> {
+        direct.truncate(MOST_DIRECT);
+        self.direct.send_replace(direct.clone());
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.set_direct(&direct))
             .await
             .map_err(io::Error::other)?
     }
@@ -179,7 +197,16 @@ impl Machine {
     /// Serve one connection that begins with a request for the WebSocket at
     /// [`crate::PATH`].
     pub async fn serve_websocket(&self, io: impl Io + 'static, hostname: &str) -> Ended {
-        let guest = self.room.enter();
+        self.websocket(io, hostname, self.room.enter()).await
+    }
+
+    /// The same for one that came to this machine itself, at `address`.
+    pub async fn serve_directly(&self, io: impl Io + 'static, address: &str) -> Ended {
+        self.websocket(io, address, self.room.enter_directly())
+            .await
+    }
+
+    async fn websocket(&self, io: impl Io + 'static, hostname: &str, guest: Guest<'_>) -> Ended {
         let (mut first, mut pass) = (Vec::new(), None);
         let accepting = tokio_tungstenite::accept_hdr_async_with_config(
             io,
@@ -314,6 +341,7 @@ impl Machine {
             Ok(app) => Answer::Welcome {
                 zstd: true,
                 tickets: self.tickets(app).await,
+                direct: self.direct.borrow().clone(),
             },
             Err(why) => Answer::Refused { why },
         };

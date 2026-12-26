@@ -9,7 +9,7 @@ use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use tunnel_sealed::{Fingerprint, Store};
 
-use crate::{CliError, connector_command::config_error, join_command};
+use crate::{CliError, connector_command::config_error, direct_command, join_command};
 
 /// Long enough to pick up a phone.
 const INVITE_LASTS: Duration = Duration::from_secs(10 * 60);
@@ -25,6 +25,8 @@ pub(crate) enum What {
 pub(crate) enum Where {
     /// What a `join` serves.
     Address { server: String, name: String },
+    /// What `direct` serves.
+    Direct { name: String },
     /// What a program's `connector` serves.
     State(PathBuf),
 }
@@ -38,7 +40,7 @@ pub(crate) struct Action {
 pub(crate) fn parse(args: &[OsString]) -> Result<Action, CliError> {
     let usage = || {
         CliError::usage(
-            "apps takes invite, list or remove ID, and then https://SERVER --name NAME or --state-dir DIRECTORY",
+            "apps takes invite, list or remove ID, and then https://SERVER --name NAME, --name NAME alone for one without a relay, or --state-dir DIRECTORY",
         )
     };
     let word = |at: usize| args.get(at).and_then(|word| word.to_str());
@@ -50,6 +52,9 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Action, CliError> {
     };
     let place = match &args[rest.min(args.len())..] {
         [flag, directory] if flag == "--state-dir" => Where::State(directory.into()),
+        [flag, name] if flag == "--name" => Where::Direct {
+            name: join_command::plain_name(name.to_str().ok_or_else(usage)?)?,
+        },
         [server, flag, name] if flag == "--name" => {
             let (server, name) = (server.to_str(), name.to_str());
             let (server, name) = server.zip(name).ok_or_else(usage)?;
@@ -64,6 +69,7 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Action, CliError> {
 pub(crate) fn execute(action: Action) -> Result<(), CliError> {
     let directory = match &action.place {
         Where::Address { server, name } => join_command::directory(server, name)?,
+        Where::Direct { name } => direct_command::directory(name)?,
         Where::State(directory) => directory.clone(),
     };
     let store = Store::in_state(&directory);
@@ -72,7 +78,7 @@ pub(crate) fn execute(action: Action) -> Result<(), CliError> {
         What::Invite => {
             let invite = store.invite(INVITE_LASTS).map_err(failed)?.ok_or_else(|| {
                 config_error(
-                    "this machine has not served sealed connections yet; start it with --sealed first",
+                    "this machine has not served sealed connections yet; start it first, with --sealed on or as direct",
                 )
             })?;
             eprintln!(
@@ -119,6 +125,13 @@ mod tests {
                 "invite https://home.example.com --name app",
                 What::Invite,
                 address.clone(),
+            ),
+            (
+                "invite --name desk",
+                What::Invite,
+                Where::Direct {
+                    name: "desk".into(),
+                },
             ),
             (
                 "list --state-dir /tmp/x",
