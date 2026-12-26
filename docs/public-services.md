@@ -126,7 +126,7 @@ And this is one with an identity provider, and what else can be set:
 ```toml
 label = "home"                  # https://home.example.com; never changes
 name = "Our machines"           # what people see when they sign in
-# max_tunnels_per_user = 16      # addresses an account may have
+# max_tunnels_per_user = 16      # addresses an account may have, up to 1000000
 # session_days = 90
 
 [provider]
@@ -690,7 +690,9 @@ counts against several shares, and one over any of them gets 503:
 What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A socket that
 says it is a connector and has not proved a key counts against its network's
 share when a connector has enrolled from there, and against one small share for
-all other networks when none has.
+all other networks when none has. Once it has proved its key it counts as a
+connector and no longer as one of its network's connections, so any number of
+machines can share one address.
 
 Connectors are devices of the relay and count against its `max_devices`. On a
 relay with other devices they can have three quarters of it.
@@ -714,7 +716,7 @@ own ML-DSA-65 authority, one for each session.
 - A person cannot add a second passkey alone, or get back in without one: an
   operator invites them again.
 - A WebSocket or other stream closes after 24 hours.
-- The numbers under [Shares](#shares), and at most 64 addresses for an account.
+- The numbers under [Shares](#shares).
 - Clients reach the edge over HTTP/1.1.
 - Each relay of a cluster counts its own clients and streams, so a cluster of
   two allows twice as many. Every relay needs `[public]` with the same `domain`

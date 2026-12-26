@@ -1,0 +1,198 @@
+/** A provider that exists only in memory, and fails when it is told to. */
+
+import {
+  type CreateRequest, type DriverDescription, DriverError, type DriverErrorCode, type Machine, type MachineDriver,
+  type MachinePage, checkCreate,
+} from '../driver.ts';
+
+interface Held {
+  machine: Machine;
+  owner: string;
+  request: CreateRequest;
+  endsAt: number;
+  /** Survives a pause. */
+  files: Map<string, string>;
+}
+
+type Call = 'create' | 'get' | 'list' | 'delete' | 'pause' | 'resume' | 'renew';
+
+interface Fault {
+  code: DriverErrorCode;
+  /** It is done all the same, and only the answer is lost. */
+  isDone: boolean;
+}
+
+/** What goes on at the provider, whoever asks and whether anyone does. */
+export class FakeProvider {
+  readonly held = new Map<string, Held>();
+  readonly faults = new Map<Call, Fault[]>();
+  readonly calls: Call[] = [];
+  now: () => number = Date.now;
+  /** The plan's limit. */
+  running = Infinity;
+  pageSize = 2;
+  description: Partial<DriverDescription> = {};
+  #made = 0;
+
+  fail(call: Call, code: DriverErrorCode, { isDone = false, times = 1 } = {}): void {
+    const faults = this.faults.get(call) ?? [];
+    this.faults.set(call, [...faults, ...Array.from({ length: times }, () => ({ code, isDone }))]);
+  }
+
+  /** What the provider itself does as time goes by. */
+  settle(): void {
+    for (const held of this.held.values()) {
+      if (held.machine.state === 'running' && this.now() >= held.endsAt) {
+        held.machine = { ...held.machine, state: 'paused', reason: 'time' };
+      }
+    }
+  }
+
+  countRunning(): number {
+    this.settle();
+    return [...this.held.values()].filter(({ machine }) => machine.state === 'running').length;
+  }
+
+  make(request: CreateRequest): Held {
+    this.#made += 1;
+    const id = `fake-${this.#made}`;
+    const held: Held = {
+      machine: { id, operationId: request.operationId, state: 'running', createdAt: new Date(this.now()) },
+      owner: request.owner,
+      request,
+      endsAt: request.runUntil.getTime(),
+      files: new Map(),
+    };
+    this.held.set(id, held);
+    return held;
+  }
+}
+
+export class FakeDriver implements MachineDriver {
+  readonly #provider: FakeProvider;
+  readonly #isKeyGood: boolean;
+
+  constructor(provider: FakeProvider, key = 'good') {
+    this.#provider = provider;
+    this.#isKeyGood = key.startsWith('good');
+  }
+
+  describe(): DriverDescription {
+    return {
+      apiVersion: 1,
+      images: ['oci'],
+      repeatSafeCreate: 'key',
+      findOurs: 'labels',
+      longestRunSeconds: null,
+      runUntil: 'provider',
+      pause: { keeps: 'memory' },
+      idleStop: 'none',
+      outboundUdp: 'unknown',
+      machineIdentity: false,
+      limits: {},
+      price: { currency: 'USD', perHour: ({ cpus }) => cpus * 0.1, checkedOn: '2026-12-26' },
+      ...this.#provider.description,
+    };
+  }
+
+  async create(request: CreateRequest): Promise<Machine> {
+    checkCreate(request);
+    return this.#call('create', () => {
+      const known = [...this.#provider.held.values()].find((it) => it.request.operationId === request.operationId);
+      if (known !== undefined) {
+        return this.#shown(known);
+      }
+      if (request.image.ref === 'no-such-image') {
+        throw new DriverError('rejected', 'there is no such image');
+      }
+      this.#checkRoom();
+      return this.#shown(this.#provider.make(request));
+    });
+  }
+
+  async get(id: string): Promise<Machine> {
+    return this.#call('get', () => this.#shown(this.#held(id)));
+  }
+
+  async list({ owner, cursor }: { owner: string; cursor?: string }): Promise<MachinePage> {
+    return this.#call('list', () => {
+      const ours = [...this.#provider.held.values()].filter((it) => it.owner === owner);
+      const from = cursor === undefined ? 0 : Number(cursor);
+      const to = from + this.#provider.pageSize;
+      return {
+        machines: ours.slice(from, to).map((it) => this.#shown(it)),
+        ...(to < ours.length ? { cursor: String(to) } : {}),
+      };
+    });
+  }
+
+  async delete(id: string): Promise<void> {
+    return this.#call('delete', () => {
+      this.#provider.held.delete(id);
+    });
+  }
+
+  async pause(id: string): Promise<Machine> {
+    return this.#call('pause', () => {
+      const held = this.#held(id);
+      held.machine = { ...held.machine, state: 'paused' };
+      return this.#shown(held);
+    });
+  }
+
+  async resume(id: string, until: Date): Promise<Machine> {
+    return this.#call('resume', () => {
+      const held = this.#held(id);
+      if (held.machine.state !== 'running') {
+        this.#checkRoom();
+      }
+      held.machine = { ...held.machine, state: 'running' };
+      held.endsAt = until.getTime();
+      return this.#shown(held);
+    });
+  }
+
+  async renew(id: string, until: Date): Promise<Machine> {
+    return this.#call('renew', () => {
+      const held = this.#held(id);
+      held.endsAt = until.getTime();
+      return this.#shown(held);
+    });
+  }
+
+  #checkRoom(): void {
+    if (this.#provider.countRunning() >= this.#provider.running) {
+      throw new DriverError('quota', 'the plan allows no more');
+    }
+  }
+
+  #held(id: string): Held {
+    this.#provider.settle();
+    const held = this.#provider.held.get(id);
+    if (held === undefined) {
+      throw new DriverError('not_found', 'there is no such machine');
+    }
+    return held;
+  }
+
+  #shown({ machine, endsAt }: Held): Machine {
+    this.#provider.settle();
+    return { ...machine, endsAt: new Date(endsAt) };
+  }
+
+  async #call<T>(name: Call, work: () => T): Promise<T> {
+    this.#provider.calls.push(name);
+    if (!this.#isKeyGood) {
+      throw new DriverError('unauthorized', 'the key is refused');
+    }
+    const fault = this.#provider.faults.get(name)?.shift();
+    if (fault !== undefined && !fault.isDone) {
+      throw new DriverError(fault.code, 'told to fail');
+    }
+    const answer = work();
+    if (fault !== undefined) {
+      throw new DriverError(fault.code, 'told to lose the answer');
+    }
+    return answer;
+  }
+}

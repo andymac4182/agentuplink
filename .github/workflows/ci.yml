@@ -84,6 +84,30 @@ jobs:
           npm ci --ignore-scripts
           npm audit --audit-level=high
 
+  machine-manager:
+    name: Machine manager with real containers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TEST_REDIS_URL: redis://127.0.0.1:6379/
+      MACHINES_TEST_DOCKER: "1"
+    defaults:
+      run:
+        working-directory: packages/machine-manager
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: packages/machine-manager/package-lock.json
+      - uses: ./.github/actions/start-redis
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm audit --audit-level=high
+
   role-sdk:
     name: Node relay, exit node and caller SDK
     runs-on: ubuntu-24.04
