@@ -92,6 +92,12 @@ range set. A drained stream can reuse four empty segment descriptors
 without retaining any payload. A larger deque shrinks at most once
 per ACK. Reset and discard still release the queue.
 
+## Empty writes
+
+Writing nothing only tells whether a stream was stopped or closed. Upstream
+puts the stream on the blocked or the pending list even then. The relays ask
+this way whether the caller of a waiting request has given up its answer.
+
 Re-run `connection::send_buffer::tests` and the peer stall and loss
 tests when updating either vendored copy.
 

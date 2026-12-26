@@ -298,7 +298,8 @@ impl<B: Buf> BidiStream<B> {
     /// Whether the peer has sent STOP_SENDING: it wants nothing more from this
     /// side.
     ///
-    /// This asks by writing nothing. Waiting with `quinn::SendStream::stopped`
+    /// This asks by writing nothing, which the vendored `quinn-proto` answers
+    /// without touching any flow-control or send state. Waiting with `quinn::SendStream::stopped`
     /// would leave a waiter behind in the connection for every stream that is
     /// reset later on.
     pub fn is_stopped(&mut self) -> bool {

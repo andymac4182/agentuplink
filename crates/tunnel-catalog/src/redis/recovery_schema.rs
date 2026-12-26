@@ -361,6 +361,8 @@ enum EphemeralStringClass {
     /// A relay node's boot fence (task row M6-C40): the boot identifier of
     /// the one process of the node that may write an owner record.
     NodeFence { incarnation: String, node: String },
+    /// The count beside [`EphemeralZsetClass::DeviceChanges`].
+    DeviceChangesKept,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,6 +372,9 @@ enum EphemeralZsetClass {
         tenant: String,
         device: String,
     },
+    /// Which devices changed (M6-C900): a hint for the relays, that a recovery
+    /// needs nothing of.  It can name a device that is gone.
+    DeviceChanges,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -583,7 +588,9 @@ pub(super) fn validate_observed_catalog_with_limits(
                     }
                 }
             }
-            ParsedClass::EphemeralHash(_) | ParsedClass::EphemeralString(_) => {}
+            ParsedClass::EphemeralHash(_)
+            | ParsedClass::EphemeralString(_)
+            | ParsedClass::EphemeralZset(EphemeralZsetClass::DeviceChanges) => {}
             ParsedClass::EphemeralZset(EphemeralZsetClass::Tickets { .. }) => {
                 let members = zset_value(parsed_key.observed)?;
                 let mut set = HashSet::with_capacity(members.len());
@@ -915,6 +922,19 @@ fn classify_key(prefix: &str, key: &str) -> Result<ParsedClass, SnapshotSchemaEr
             },
         ));
     }
+    match rest {
+        "coord:device_changes" => {
+            return Ok(ParsedClass::EphemeralZset(
+                EphemeralZsetClass::DeviceChanges,
+            ));
+        }
+        "coord:device_changes:kept" => {
+            return Ok(ParsedClass::EphemeralString(
+                EphemeralStringClass::DeviceChangesKept,
+            ));
+        }
+        _ => {}
+    }
     if let Some(tail) = rest.strip_prefix("coord:fence:") {
         let parts = exact_parts(tail, 2)?;
         return Ok(ParsedClass::EphemeralString(
@@ -1140,6 +1160,9 @@ fn validate_class_value(
             device,
             digest,
         }) => validate_ticket_fields(incarnation, tenant, device, digest, hash_value(observed)?),
+        ParsedClass::EphemeralString(EphemeralStringClass::DeviceChangesKept) => {
+            parse_u64(string_value(observed)?).map(drop)
+        }
         ParsedClass::EphemeralString(
             EphemeralStringClass::RelayBeacon { .. }
             | EphemeralStringClass::RelayDeparture { .. }
@@ -1154,7 +1177,17 @@ fn validate_class_value(
                 Ok(())
             }
         }
-        ParsedClass::EphemeralZset(_) => {
+        ParsedClass::EphemeralZset(EphemeralZsetClass::DeviceChanges) => {
+            for (member, score) in zset_value(observed)? {
+                let number = parse_i64(score)?;
+                match super::device_changes::parse_entry(member) {
+                    Ok((noted, _)) if i64::try_from(noted) == Ok(number) => {}
+                    _ => return Err(SnapshotSchemaError::InvalidValue),
+                }
+            }
+            Ok(())
+        }
+        ParsedClass::EphemeralZset(EphemeralZsetClass::Tickets { .. }) => {
             for (member, score) in zset_value(observed)? {
                 if !is_lower_hex(member, 64) || parse_i64(score)? < 0 {
                     return Err(SnapshotSchemaError::InvalidValue);
@@ -2956,5 +2989,40 @@ mod tests {
             validate_value_shape(&too_many, &mut input_bytes, PREFIX, &FLEET_SNAPSHOT_LIMITS,),
             Err(SnapshotSchemaError::ValueBound)
         );
+    }
+
+    /// The device change number is known, lapses, and is outside the durable
+    /// catalog. The device that it names may be gone.
+    #[test]
+    fn device_changes_are_ephemeral_and_outside_the_durable_snapshot() {
+        let baseline = validate_observed_catalog(PREFIX, &base_catalog()).expect("baseline");
+        let gone = "00000000-0000-4000-8000-000000000099";
+        let with = |ttl_ms: i64, kept: &str, member: String, score: &str| {
+            let mut catalog = base_catalog();
+            catalog.push(ObservedRedisKey {
+                key: format!("{PREFIX}coord:device_changes"),
+                redis_type: ObservedRedisType::Zset,
+                ttl_ms,
+                value: ObservedRedisValue::Zset(vec![(member, score.to_owned())]),
+            });
+            catalog.push(ObservedRedisKey {
+                key: format!("{PREFIX}coord:device_changes:kept"),
+                redis_type: ObservedRedisType::String,
+                ttl_ms,
+                value: ObservedRedisValue::String(kept.to_owned()),
+            });
+            validate_observed_catalog(PREFIX, &catalog)
+        };
+        let member = || format!("7:{TENANT_A}:{gone}");
+        let snapshot = with(600_000, "3", member(), "7").expect("known keys");
+        assert_eq!(snapshot.durable_key_count(), baseline.durable_key_count());
+        assert_eq!(snapshot.canonical_bytes(), baseline.canonical_bytes());
+        assert_eq!(
+            with(-1, "3", member(), "7"),
+            Err(SnapshotSchemaError::TtlMismatch)
+        );
+        assert!(with(600_000, "x", member(), "7").is_err());
+        assert!(with(600_000, "3", member(), "8").is_err());
+        assert!(with(600_000, "3", gone.to_owned(), "7").is_err());
     }
 }

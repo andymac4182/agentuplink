@@ -1,0 +1,16 @@
+[package]
+name = "redis-contract-probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[features]
+transport = ["dep:transport"]
+
+[dependencies]
+transport = { package = "redis-transport", path = "../../crates/redis-transport", optional = true }
+fixture = { package = "redis-twin", path = "../../crates/redis-twin" }
+tokio = { version = "=1.54.2", features = ["io-util", "time", "macros", "rt", "sync", "test-util"] }
+
+[workspace]

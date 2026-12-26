@@ -6,8 +6,9 @@
 
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
+use redis_transport::{Dial, Error};
 use redis_transport_measure::{
-    Case, Client, Ours, Plain, Today,
+    Alone, Case, Client, Ours, Plain, Today,
     canned::Canned,
     live::{BYTES, CALLS, Counting},
     multiplexed,
@@ -79,6 +80,21 @@ async fn run(
             )
             .await
         }
+        "kept" | "leased" => {
+            struct Door(Case);
+            impl Dial for Door {
+                type Stream = Canned;
+                async fn dial(&self, _: tokio::time::Instant) -> Result<Canned, Error> {
+                    Ok(Canned::new(self.0.command().len(), self.0.wire.as_slice()))
+                }
+            }
+            let door = Door(Case::clone(case));
+            if client == "kept" {
+                count(Alone::<_, true>::new(door), case, callers, rounds, burst).await
+            } else {
+                count(Alone::<_, false>::new(door), case, callers, rounds, burst).await
+            }
+        }
         "plain" => {
             count(
                 Plain(multiplexed(stream).await),
@@ -134,6 +150,18 @@ async fn main() {
             }
             println!("{row}");
         }
+    }
+    println!("\n| Case | Leased once | Leased for each |\n|---|---:|---:|");
+    for case in &cases {
+        let mut row = format!("| {} |", case.name);
+        for client in ["kept", "leased"] {
+            let [calls, bytes] = run(client, case, 1, 640, false).await;
+            row += &format!(" {calls:.2} ({bytes:.0}) |");
+            if calls > if client == "kept" { 0.05 } else { 6.0 } {
+                over.push(format!("{} {client}: {calls:.2}", case.name));
+            }
+        }
+        println!("{row}");
     }
     assert!(over.is_empty(), "over budget: {over:?}");
 }
