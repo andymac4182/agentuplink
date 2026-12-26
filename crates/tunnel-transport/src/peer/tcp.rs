@@ -56,7 +56,7 @@ use super::{
     PeerServerStream, PeerShutdownMode, PeerTransportError, PeerTransportLimits,
     PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, StreamLease, VerifyPinSnapshot,
     body_budget, drain_peer_tasks_without_recording_task_errors, join_handle_until,
-    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
+    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher, wait_for_place,
     wire::{H2Body, H2Reply, ServerRx, ServerTx},
 };
 use crate::tls::{TlsIdentity, parse_leaf_identity};
@@ -1100,32 +1100,44 @@ where
                 if let Some(diagnostics) = &diagnostics {
                     diagnostics.requests.record_accepted();
                 }
-                let Ok(permit) = stream_permits.clone().try_acquire_owned() else {
-                    if let Some(diagnostics) = &diagnostics {
-                        diagnostics.requests.record_refused();
+                let place = wait_for_place(stream_permits.clone(), stream_cancel.clone());
+                let serve = {
+                    let (identity, pin_provider) = (identity.clone(), pin_provider.clone());
+                    let (policy, handler) = (policy.clone(), handler.clone());
+                    let (diagnostics, planned) = (diagnostics.clone(), planned.clone());
+                    let (cancel, limits) = (stream_cancel.child_token(), limits.clone());
+                    let connection_bytes = connection_bytes.clone();
+                    async move {
+                        let Some(permit) = place.await else {
+                            if let Some(diagnostics) = &diagnostics {
+                                diagnostics.requests.record_refused();
+                            }
+                            reply.send_reset(super::wire::BUSY);
+                            return Ok(());
+                        };
+                        let (head, body) = request.into_parts();
+                        let stream = PeerServerStream::new(
+                            ServerTx::H2(H2Reply::Head(reply)),
+                            ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
+                            body_budget(&limits, connection_bytes),
+                            Arc::new(StreamLease { _permit: permit }),
+                            limits.idle_timeout,
+                        );
+                        serve_stream(
+                            Request::from_parts(head, ()),
+                            stream,
+                            identity,
+                            pin_provider,
+                            policy,
+                            handler,
+                            diagnostics,
+                            cancel,
+                            planned,
+                        )
+                        .await
                     }
-                    reply.send_reset(super::wire::BUSY);
-                    continue;
                 };
-                let (head, body) = request.into_parts();
-                let stream = PeerServerStream::new(
-                    ServerTx::H2(H2Reply::Head(reply)),
-                    ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
-                    body_budget(limits, connection_bytes.clone()),
-                    Arc::new(StreamLease { _permit: permit }),
-                    limits.idle_timeout,
-                );
-                streams.spawn(serve_stream(
-                    Request::from_parts(head, ()),
-                    stream,
-                    identity.clone(),
-                    pin_provider.clone(),
-                    policy.clone(),
-                    handler.clone(),
-                    diagnostics.clone(),
-                    stream_cancel.child_token(),
-                    planned.clone(),
-                ));
+                streams.spawn(serve);
             }
             Some(result) = streams.join_next() => match result {
                 Ok(Ok(())) => {}

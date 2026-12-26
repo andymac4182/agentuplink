@@ -867,6 +867,35 @@ async fn a_request_that_finds_no_place_leaves_the_connection_good() -> TestResul
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_that_follow_each_other_on_a_full_connection_all_succeed() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 4,
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    for carrier in PeerCarrier::ALL {
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let address = server.address(carrier);
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let client = client.clone();
+            callers.spawn(async move {
+                for _ in 0..100 {
+                    exchange(&client, address, "/echo", b"x").await?;
+                }
+                Ok::<_, PeerTransportError>(())
+            });
+        }
+        while let Some(done) = timeout(PATIENCE, callers.join_next()).await? {
+            assert!(matches!(done, Ok(Ok(()))), "{carrier}: {done:?}");
+        }
+    }
+    server.stop().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clients_of_different_carriers_do_not_share_connections() -> TestResult {
     let pki = Pki::new();

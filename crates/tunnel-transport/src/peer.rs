@@ -5273,16 +5273,7 @@ where
                 if let Some(connection_diagnostics) = &connection_diagnostics {
                     connection_diagnostics.requests.record_accepted();
                 }
-                let permit = match stream_permits.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        if let Some(connection_diagnostics) = &connection_diagnostics {
-                            connection_diagnostics.requests.record_refused();
-                        }
-                        resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
-                        continue;
-                    }
-                };
+                let place = wait_for_place(stream_permits.clone(), stream_cancel.clone());
                 let identity = identity.clone();
                 let policy = policy.clone();
                 let handler = handler.clone();
@@ -5293,6 +5284,13 @@ where
                 let connection_diagnostics = connection_diagnostics.clone();
                 let planned = planned.clone();
                 stream_tasks.spawn(async move {
+                    let Some(permit) = place.await else {
+                        if let Some(connection_diagnostics) = &connection_diagnostics {
+                            connection_diagnostics.requests.record_refused();
+                        }
+                        resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
+                        return Ok(());
+                    };
                     handle_incoming_stream(
                         resolver,
                         identity,
@@ -5532,6 +5530,25 @@ where
         return Err(error);
     }
     Ok(())
+}
+
+/// How long a request waits for the place of one that has just ended. The peer
+/// can know of that end, and send the next request, before this side has let go
+/// of the place.
+const PLACE_GRACE: Duration = Duration::from_millis(250);
+
+async fn wait_for_place(
+    places: Arc<Semaphore>,
+    cancel: CancellationToken,
+) -> Option<OwnedSemaphorePermit> {
+    if let Ok(place) = places.clone().try_acquire_owned() {
+        return Some(place);
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        place = tokio::time::timeout(PLACE_GRACE, places.acquire_owned()) => place.ok()?.ok(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
