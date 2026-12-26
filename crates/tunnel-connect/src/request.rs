@@ -2,10 +2,11 @@
 
 use http::{HeaderMap, Method, header, request::Parts};
 use hyper::ext::Protocol as Extended;
-use tunnel_connector::{Protocol, TEMPLATE, Target, TargetHost};
+use tunnel_connector::{Protocol, Target, TargetHost};
 
+/// How a client asks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Form {
+pub enum Form {
     /// `CONNECT host:port`.  Nothing in it but the name in TLS says which
     /// proxy it is for.
     Classic,
@@ -18,6 +19,7 @@ pub(crate) enum Form {
 }
 
 impl Form {
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Classic => "connect",
@@ -27,43 +29,17 @@ impl Form {
     }
 }
 
-pub(crate) struct Asked {
+/// What a request to connect says.
+pub struct Asked {
     pub form: Form,
     /// `None` if it cannot be read.
     pub target: Option<Target>,
 }
 
 /// Whether a request is a CONNECT that names its target and nothing else.
-pub(crate) fn is_connect(parts: &Parts) -> bool {
+#[must_use]
+pub fn is_connect(parts: &Parts) -> bool {
     parts.method == Method::CONNECT && parts.extensions.get::<Extended>().is_none()
-}
-
-/// The `protocol/host/port` after the template.  Hosts are percent-encoded.
-fn template(path: &str) -> Option<(Protocol, Option<Target>)> {
-    let (protocol, rest) = path.strip_prefix(TEMPLATE)?.split_once('/')?;
-    let protocol = Protocol::parse(protocol)?;
-    let target = || {
-        let (host, port) = rest.strip_suffix('/').unwrap_or(rest).split_once('/')?;
-        let host = percent_decoded(host)?;
-        // A zone is no part of an address that means the same elsewhere.
-        Target::new(protocol, &host, port.parse().ok()?).ok()
-    };
-    Some((protocol, target()))
-}
-
-fn percent_decoded(text: &str) -> Option<String> {
-    let mut decoded = Vec::with_capacity(text.len());
-    let mut bytes = text.bytes();
-    while let Some(byte) = bytes.next() {
-        decoded.push(if byte == b'%' {
-            let digits = [bytes.next()?, bytes.next()?];
-            let digits = std::str::from_utf8(&digits).ok()?;
-            u8::from_str_radix(digits, 16).ok()?
-        } else {
-            byte
-        });
-    }
-    String::from_utf8(decoded).ok()
 }
 
 fn has_token(headers: &HeaderMap, name: header::HeaderName, wanted: &str) -> bool {
@@ -76,7 +52,8 @@ fn has_token(headers: &HeaderMap, name: header::HeaderName, wanted: &str) -> boo
 }
 
 /// What a request asks for, if it asks to connect at all.
-pub(crate) fn asked(parts: &Parts) -> Option<Asked> {
+#[must_use]
+pub fn asked(parts: &Parts) -> Option<Asked> {
     if is_connect(parts) {
         let target = parts.uri.authority().and_then(|authority| {
             Target::new(Protocol::Tcp, authority.host(), authority.port_u16()?).ok()
@@ -91,7 +68,7 @@ pub(crate) fn asked(parts: &Parts) -> Option<Asked> {
             target: target.filter(|_| plain),
         });
     }
-    let (protocol, target) = template(parts.uri.path())?;
+    let (protocol, target) = Target::in_path(parts.uri.path())?;
     let is = |token: &str| match parts.extensions.get::<Extended>() {
         Some(extended) => parts.method == Method::CONNECT && extended.as_str() == token,
         None => {
@@ -111,7 +88,7 @@ pub(crate) fn asked(parts: &Parts) -> Option<Asked> {
 }
 
 /// The device's public name means the device, as `localhost` does.
-pub(super) fn name_device(target: &mut Target, own: &str) {
+pub fn name_device(target: &mut Target, own: &str) {
     if matches!(&target.host, TargetHost::Name(name) if name == own) {
         target.host = TargetHost::this_device();
     }

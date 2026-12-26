@@ -172,6 +172,8 @@ pub(crate) struct WelcomeM2Params<'a> {
     /// only then.
     pub warm_candidate: bool,
     pub http_open_reservations: bool,
+    /// The exit can send offers of its own for a while after a call.
+    pub http_open_renew: bool,
     /// The explicit owner-local 256-stream HTTP profile was selected. This
     /// capability is listed only with the base reservation capability so an
     /// older exit cannot accidentally enlarge its session.
@@ -224,6 +226,11 @@ pub fn welcome_m2(params: WelcomeM2Params<'_>) -> ControlMessage {
         welcome
             .supported_features
             .push(tunnel_protocol::http_open::FEATURE.to_owned());
+        if params.http_open_renew {
+            welcome
+                .supported_features
+                .push(tunnel_protocol::http_open::RENEW_FEATURE.to_owned());
+        }
         if params.http_open_256 {
             welcome
                 .supported_features

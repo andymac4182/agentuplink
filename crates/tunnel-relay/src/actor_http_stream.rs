@@ -135,6 +135,8 @@ enum StatusGrace {
 pub(crate) struct HttpStreamState {
     /// Peer reserved the start of this stream before the owner sent OPEN.
     pub(super) reserved_open: Option<tunnel_protocol::http_open::InitialRequest>,
+    /// Such a stream's OPENED has yet to come.
+    pub(super) undecided: Option<super::UndecidedOpen>,
     chunks: VecDeque<Vec<u8>>,
     /// Fixed by OPEN. Credit advances by the bytes the reader consumes.
     receive_window: usize,
@@ -239,7 +241,7 @@ pub(super) const MAX_WRITE_CHARGE: usize =
 
 /// A piece of an upload waits at its own call while this much is queued for
 /// the exit's data socket, so that a frame of another call has little ahead
-/// of it: at 300 Mbit/s this is 7 ms (M6-C931). The exit does the same.
+/// of it: at 300 Mbit/s this is 7 ms (M6-C948). The exit does the same.
 pub(super) const BULK_QUEUE_BYTES: usize = 256 * 1024;
 /// A larger piece than this is part of an upload.
 const SMALL_WRITE_BYTES: usize = 4 * 1024;
@@ -738,6 +740,8 @@ pub(crate) struct HttpResetOutcome {
 pub(crate) struct HttpMaintenance {
     /// Earliest outstanding data-before-control deadline per session.
     pub(super) status_wakes: deadline_wake::DeadlineWakes,
+    /// Exits asked to keep an opening offer fresh.
+    pub(super) warm_exits: super::WarmExits<SessionKey>,
     /// Sessions whose required HTTP `CANCEL` could not be queued, collected
     /// where the send was refused and fenced after the command.
     cancel_undeliverable: Vec<(SessionKey, CancelRefusal)>,
@@ -752,7 +756,7 @@ pub(crate) struct HttpMaintenance {
     /// after every command and on the tick.  At most one entry per stream,
     /// so it is bounded by the stream tables; lookups are O(1) per session
     /// and O(log n) per stream.
-    pub(crate) writer_held: HashMap<SessionKey, std::collections::BTreeSet<u64>>,
+    pub(crate) writer_held: IssuedMap<SessionKey, std::collections::BTreeSet<u64>>,
     /// M6-C190: chunks a full writer queue parked (each chunk counted once,
     /// however many retries it took), for the relay snapshot and metrics.
     pub(crate) writer_parks_total: u64,
@@ -974,6 +978,7 @@ impl HttpStreamState {
         (
             Self {
                 reserved_open: None,
+                undecided: None,
                 chunks: VecDeque::new(),
                 receive_window,
                 wide_credit: None,

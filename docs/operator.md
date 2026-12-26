@@ -556,6 +556,12 @@ which check failed. The relay's log does: one `consumer request refused` line
 per refusal, naming the route and the stage (section 5, M6-C52). The project
 ships no issuer and no token tool.
 
+The relay checks a token's signature, issuer, audience and expiry before the
+request takes one of its places (M6-C944). So on a full relay a request without a
+valid token still gets `401`, and only a valid one gets `429 ADMISSION_LIMIT`.
+Whether the user is known and the token has the route's scope needs the catalog,
+so that is said only to a request with a place.
+
 Keep private keys owner-only and outside source control. Use separate CAs for
 server identity, device clients and cluster peers
 ([runtime.md](runtime.md#device-authentication-contract)).
@@ -852,9 +858,9 @@ tested; the Redis durability settings the design needs are in
 When `serve`, `activate-first-incarnation`, `provision-catalog`,
 `recovery-observe` or `recover` cannot open Redis, the error names where and
 how it failed, in fixed words only (M6-C72): `Redis catalog connection failed;
-stage=STAGE [lane=N/6] class=CLASS`. It never prints the URL, a host name, a
-password or text from Redis. The relay opens one connection and then six lane
-connections; `lane=` appears only when a lane failed, so `lane=3/6` means the
+stage=STAGE [lane=N/10] class=CLASS`. It never prints the URL, a host name, a
+password or text from Redis. The relay opens one connection and then ten lane
+connections; `lane=` appears only when a lane failed, so `lane=3/10` means the
 first connection and two lanes worked. `stage` is one of `tls_setup`,
 `connection_establishment` (DNS, TCP, TLS handshake and `AUTH`), `ping`,
 `primary_identity` (`INFO server`), `authority_profile` or
@@ -1401,8 +1407,9 @@ a saturated host (M6-C182) and raised other users' latency about 17×
 client must wait at least the refusal's `retry_after_ms` (or `Retry-After`,
 in seconds) before its next attempt. The shipped clients: `tunnel-exit-node
 connect` treats a `CONNECTION_LIMIT` refusal of its WebSocket upgrade as a
-retryable transport failure and never retries sooner than the hint (it floors
-its own backoff at `retry_after_ms`, capped at 300 s; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
+retryable transport failure and never retries sooner than the hint (it adds
+its own backoff to `retry_after_ms`, which it caps at 300 s, so that everyone
+who was refused at once comes back spread out; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
 (`mcp-demo-client`, `acp-demo-client`) have no retry loop of their own: a
 refusal ends the demo with an error. The TypeScript
 client (`packages/client`) retries nothing itself; since M6-C200 it reports
@@ -1438,6 +1445,13 @@ late client is shut out, not each user's share: see
 The consumer listener also resumes TLS 1.3 sessions (stateless tickets, no
 early data) unless `consumer_tls_client_ca` is set, so these reconnects are
 cheaper for clients that resume.
+
+A connection without work is closed too while the listener is full, once it had
+none for `listener_turnover_max_age_seconds` (M6-C945). Work is a request that is
+being answered, an answer that waits for its own source, such as a quiet event
+stream, or an answer of which the client takes at least 16 KiB in that time. So a
+transfer that its client has paused can end early while the listener is full.
+Raise `listener_max_connections` if that listener is often full.
 
 **Open-file limit (M6-C155).** The two public TCP listeners can hold
 `2 x (listener_max_connections + listener_refusal_margin)` sockets
@@ -1771,7 +1785,9 @@ Every setting follows from how the binaries stop and reconnect
   (measured by the M6-C23 review: exit `7` after 60.7 s). A relay with the
   M6-C68 fix ends such a session within 30 s of the device's last frame
   (section 3.1), inside the client's 60 s `OWNER_BUSY` window, so the client
-  reconnects without exiting. The unit settings stay, because they are what
+  reconnects without exiting. Since LOSS-09 a client that has served in this
+  process does not exit over `OWNER_BUSY` at all; it asks less often after
+  60 s of refusals. The unit settings stay, because they are what
   keeps the state visible and self-healing wherever the relay does not let
   go in time -- an older relay, or a device attached through a non-owner
   cluster relay (not yet covered): a restart cannot help while the relay
@@ -1811,6 +1827,16 @@ listener now requires ML-DSA-65 for every certificate in its chain, where a
 relay built before that accepted RSA and ECDSA. Without this check the first
 sign is a relay that exits on every start. `check-serve-config` does not
 cover it, because it reads no credential.
+
+**Save the settings for cloud machines once more (T3C-61).** This is only for a
+tenant whose admin set up [cloud machines](cloud-machines.md) before providers
+described their own sizes. After the machine manager's upgrade nobody of that
+tenant can start a new machine until an admin opens **Machines and limits** in
+T3 Code's settings, looks at the sizes and presses **Save**, or sends the
+settings again with `PUT /v1/machine-settings`. Until then the apps say so, and
+the call that starts a machine answers `settings_outdated`. Machines that exist
+go on, and can be paused, resumed and deleted. Upgrade the apps too: an older
+one that asks for a size of a name that is gone gets `size_gone`.
 
 **Look for settings that no longer load (M6-C899).** A relay or an exit node
 whose file still has one of these refuses to start. Before step 1 run the
@@ -1920,6 +1946,13 @@ end.
 | An open request or download | Goes on through a gap of about a second. In a longer one it ends, at the latest about 3 seconds after Redis last confirmed it. The device stays |
 | A device that joins, or lost its own connection | Waits until Redis answers |
 | A device with an echo under way, one that is just resuming a lost data connection, or one that is taking over from another session | May end, and joins again |
+
+How long a gap may be, and how soon the next may come, was measured with 20,000
+devices and a Redis 2 ms away: three gaps of 8 and 10 seconds in a row, with
+Redis answering for 12 seconds after each, ended none. A Redis that falls silent
+for 3 seconds again and again, and answers for a third of a second in between,
+leaves no time to renew that many leases: most of the devices end 21 to 30
+seconds after it began.
 
 A device that you revoke while the relay hears nothing gets nothing new. What it
 has open ends within those 3 seconds, and its connection with the first answer,

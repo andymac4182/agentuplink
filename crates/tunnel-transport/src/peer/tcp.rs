@@ -59,7 +59,10 @@ use super::{
     join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
     wire::{H2Body, H2Reply, ServerRx, ServerTx},
 };
-use crate::tls::{TlsIdentity, parse_leaf_identity};
+use crate::{
+    peer_silence::{self, LastLook, PeerSilence, Unanswered},
+    tls::{TlsIdentity, parse_leaf_identity},
+};
 
 /// Where a plain or HTTP/1.1 carrier opens its tunnel.
 const TUNNEL_PATH: &str = "/internal/v1/peer/tunnel";
@@ -454,24 +457,30 @@ enum Ending {
     Done,
 }
 
-/// When anything last arrived, in milliseconds since the connection began.
+/// When anything last arrived, in milliseconds since the connection began, and
+/// how often something was read and written.
 #[derive(Clone)]
 struct Heard {
     began: Instant,
     last: Arc<AtomicU64>,
+    reads: Arc<AtomicU64>,
+    writes: Arc<AtomicU64>,
 }
 
 impl Heard {
     fn new() -> Self {
         Self {
             began: Instant::now(),
-            last: Arc::new(AtomicU64::new(0)),
+            last: Arc::default(),
+            reads: Arc::default(),
+            writes: Arc::default(),
         }
     }
 
     fn note(&self) {
         let now = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last.store(now, Ordering::Relaxed);
+        self.reads.fetch_add(1, Ordering::Relaxed);
     }
 
     fn last(&self) -> Instant {
@@ -521,6 +530,7 @@ impl AsyncWrite for Watched {
         context: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        self.heard.writes.fetch_add(1, Ordering::Relaxed);
         Pin::new(&mut self.io).poll_write(context, bytes)
     }
 
@@ -529,6 +539,7 @@ impl AsyncWrite for Watched {
         context: &mut Context<'_>,
         parts: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
+        self.heard.writes.fetch_add(1, Ordering::Relaxed);
         Pin::new(&mut self.io).poll_write_vectored(context, parts)
     }
 
@@ -615,8 +626,14 @@ struct WebSocketIo<S> {
     unread: Unread,
 }
 
+/// One TLS record. The library fills the whole buffer with zeros before every
+/// read and keeps it for as long as the connection lasts. Its default of
+/// 128 KiB carries large bodies no faster; 4 KiB costs them speed without TLS.
+const READ_BYTES: usize = 16 * 1024;
+
 fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
+        .read_buffer_size(READ_BYTES)
         .max_message_size(Some(2 * MESSAGE_BYTES))
         .max_frame_size(Some(2 * MESSAGE_BYTES))
         .write_buffer_size(0)
@@ -909,14 +926,21 @@ async fn accept_plain_h2(stream: TcpStream) -> Result<BoxIo, PeerTransportError>
 pub(super) struct TcpLink {
     close: CancellationToken,
     ended: CancellationToken,
+    heard: Heard,
 }
 
 impl TcpLink {
-    fn new() -> Self {
+    fn new(heard: Heard) -> Self {
         Self {
             close: CancellationToken::new(),
             ended: CancellationToken::new(),
+            heard,
         }
+    }
+
+    /// How often something has arrived.
+    pub(super) fn received(&self) -> u64 {
+        self.heard.reads.load(Ordering::Relaxed)
     }
 
     pub(super) fn close(&self) {
@@ -928,31 +952,106 @@ impl TcpLink {
     }
 }
 
+/// The questions this side asks its peer: one HTTP/2 PING at a time.
+///
+/// TCP acknowledges for a peer that hangs, so only an answer from the relay
+/// itself shows that it is there.
+struct Questions {
+    pings: h2::PingPong,
+    waiting: bool,
+}
+
+impl Questions {
+    /// Whether a question waits for its answer.
+    fn waits(&mut self) -> bool {
+        if self.waiting {
+            let answered = futures_util::FutureExt::now_or_never(std::future::poll_fn(|context| {
+                self.pings.poll_pong(context)
+            }));
+            self.waiting = answered.is_none();
+        }
+        self.waiting
+    }
+
+    fn ask(&mut self) {
+        if !self.waits() {
+            self.waiting = self.pings.send_ping(h2::Ping::opaque()).is_ok();
+        }
+    }
+}
+
 /// Resolve once nothing at all has arrived for the liveness timeout, asking
-/// the peer for a sign of life in every quiet interval before that.
+/// the peer for a sign of life in every quiet interval before that.  With
+/// [`PeerSilence`] it is asked as soon as something was sent and nothing came
+/// back, and given up as over HTTP/3 ([`crate::peer_silence`]).
 async fn peer_vanished(
     pings: Option<h2::PingPong>,
     heard: Heard,
     interval: Duration,
     limit: Duration,
+    silence: Option<(PeerSilence, LastLook)>,
 ) {
-    let Some(mut pings) = pings else {
+    let Some(pings) = pings else {
         return std::future::pending().await;
     };
-    let mut asked = false;
+    let mut questions = Questions {
+        pings,
+        waiting: false,
+    };
+    let Some((silence, last_look)) = silence else {
+        loop {
+            sleep_until((Instant::now() + interval).min(heard.last() + limit)).await;
+            if heard.last().elapsed() >= limit {
+                return;
+            }
+            questions.ask();
+        }
+    };
+    let mut unanswered = Unanswered::default();
+    let mut steps = tokio::time::interval(peer_silence::STEP);
+    steps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // One question is out at a time, and TCP sends it again by itself. When it
+    // has waited for as long as a peer may be held up, that counts as asking
+    // once more, for the last time.
+    let (mut asked, mut held) = (0, 0_u32);
+    // The shortest way there and back, because one that was held up once would
+    // otherwise be waited for that long again.
+    let (mut asked_at, mut trip) = (Instant::now(), None);
+    // The writes up to the last answered question need no other answer. The
+    // question itself takes one or a few, the fewest seen so far.
+    let (mut before, mut answered, mut cost) = (0, 0, u64::MAX);
     loop {
-        sleep_until((Instant::now() + interval).min(heard.last() + limit)).await;
-        if heard.last().elapsed() >= limit {
+        steps.tick().await;
+        let reads = heard.reads.load(Ordering::Relaxed);
+        let writes = heard.writes.load(Ordering::Relaxed);
+        let waited = questions.waiting;
+        if questions.waits() {
+            held += 1;
+            let far = trip.unwrap_or_default() * peer_silence::ROUND_TRIPS * 3;
+            let last = silence.close.max(far) + peer_silence::STEP * 2;
+            let waited = peer_silence::STEP * held;
+            if held == 1 || (waited >= last && waited < last + peer_silence::STEP) {
+                asked += 1;
+            }
+        } else {
+            held = 0;
+            if waited {
+                let took = asked_at.elapsed().saturating_sub(peer_silence::STEP);
+                trip = Some(trip.map_or(took, |trip: Duration| trip.min(took)));
+                cost = cost.min(writes - before);
+                answered = before + cost;
+            }
+            let quiet = heard.last().elapsed();
+            if quiet >= interval || (quiet >= peer_silence::STEP && writes != answered) {
+                questions.ask();
+                asked_at = Instant::now();
+                before = writes;
+            }
+        }
+        let heard = unanswered.look(reads, asked, trip.unwrap_or_default(), &silence);
+        last_look.publish(heard, reads);
+        if heard == peer_silence::Heard::Gone {
             return;
-        }
-        if asked {
-            let answered = futures_util::FutureExt::now_or_never(std::future::poll_fn(|context| {
-                pings.poll_pong(context)
-            }));
-            asked = answered.is_none();
-        }
-        if !asked {
-            asked = pings.send_ping(h2::Ping::opaque()).is_ok();
         }
     }
 }
@@ -969,6 +1068,7 @@ pub(super) async fn start_client(
     mut io: Watched,
     limits: &PeerTransportLimits,
     answered: bool,
+    last_look: LastLook,
 ) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
     io.patience = limits.effective_liveness_timeout();
     let heard = io.heard.clone();
@@ -1002,13 +1102,14 @@ pub(super) async fn start_client(
         })
         .await?;
     }
+    let link = TcpLink::new(heard.clone());
     let vanished = peer_vanished(
         pings,
         heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
+        limits.silence.map(|silence| (silence, last_look)),
     );
-    let link = TcpLink::new();
     let driven = link.clone();
     let driver = Box::pin(async move {
         let _ended = driven.ended.clone().drop_guard();
@@ -1016,7 +1117,10 @@ pub(super) async fn start_client(
             biased;
             () = driven.close.cancelled() => Ok(()),
             result = connection => result.map_err(connection_error),
-            () = vanished => Err(PeerTransportError::Timeout),
+            () = vanished => {
+                tracing::warn!("closed a connection to a peer that stopped answering");
+                Err(PeerTransportError::Timeout)
+            }
         }
     });
     Ok((sender, link, driver))
@@ -1086,7 +1190,12 @@ where
         .max_frame_size(frame_bytes(limits))
         .max_concurrent_streams(
             u32::try_from(limits.max_streams_per_connection).unwrap_or(u32::MAX),
-        );
+        )
+        // The peer is a relay we approved, and many of its callers can leave at
+        // once.  h2's own bound of 20 ended the whole connection for that.
+        // Each may hold its header, so this grows with the streams: see
+        // docs/cluster.md.
+        .max_pending_accept_reset_streams(8 * limits.max_streams_per_connection);
     // The same deadline as for everything before it, and a relay that stops
     // does not wait for a peer that says nothing.
     let mut connection = tokio::select! {
@@ -1097,7 +1206,7 @@ where
             .map_err(|_| PeerTransportError::Timeout)?
             .map_err(connection_error)?,
     };
-    let link = TcpLink::new();
+    let link = TcpLink::new(heard.clone());
     let _ended = link.ended.clone().drop_guard();
     let shared = super::PeerLink::Tcp(link.clone());
     let pin_watcher = spawn_pin_watcher(
@@ -1107,7 +1216,7 @@ where
         cancel.clone(),
         None,
         None,
-        crate::peer_silence::LastLook::default(),
+        LastLook::default(),
     );
     let places = Places::new(limits);
     let diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
@@ -1126,6 +1235,7 @@ where
         heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
+        limits.silence.map(|silence| (silence, LastLook::default())),
     );
     tokio::pin!(vanished);
     let connection_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1146,6 +1256,16 @@ where
                 failure = Some(PeerTransportError::Timeout);
                 break;
             }
+            // Before the next one: it holds its memory until then, and there may
+            // always be a next one.
+            Some(result) = streams.join_next() => match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::debug!(?error, "TCP peer stream closed"),
+                Err(error) => {
+                    failure = Some(PeerTransportError::Task(error));
+                    break;
+                }
+            },
             request = connection.accept() => {
                 let (request, mut reply) = match request {
                     Some(Ok(request)) => request,
@@ -1205,14 +1325,6 @@ where
                     }
                 };
                 streams.spawn(serve);
-            }
-            Some(result) = streams.join_next() => match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::debug!(?error, "TCP peer stream closed"),
-                Err(error) => {
-                    failure = Some(PeerTransportError::Task(error));
-                    break;
-                }
             }
         }
     }
@@ -1386,4 +1498,312 @@ where
         &result,
     ));
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::super::{ApprovedPeerPins, PeerServerStream};
+    use super::*;
+
+    const REQUESTS: usize = 2_000;
+    const AT_ONCE: usize = 64;
+
+    /// A peer that always has another request, sent before it is asked for.
+    struct Eager {
+        unread: Vec<u8>,
+        asked: usize,
+        answered: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for Eager {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let count = self.unread.len().min(buffer.remaining());
+            if count > 0 {
+                let rest = self.unread.split_off(count);
+                buffer.put_slice(&self.unread);
+                self.unread = rest;
+                return Poll::Ready(Ok(()));
+            }
+            // HTTP/2 reads until nothing is left, so it has to end, and the
+            // next requests are there when it comes back.
+            while self.asked < REQUESTS
+                && self.asked < self.answered.load(Ordering::SeqCst) + AT_ONCE
+            {
+                self.asked += 1;
+                let stream = u32::try_from(self.asked * 2 - 1).expect("a stream id");
+                // GET https://r/ in HPACK, whole.
+                let head = [0x82, 0x87, 0x84, 0x01, 0x01, b'r'];
+                self.unread.extend([0, 0, 6, 1, 5]);
+                self.unread.extend(stream.to_be_bytes());
+                self.unread.extend(head);
+            }
+            context.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Eager {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Counts what the server says of the requests it lets go of.
+    struct LetGo(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for LetGo {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Closed(bool);
+            impl tracing::field::Visit for Closed {
+                fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn fmt::Debug) {
+                    self.0 |= format!("{value:?}") == "TCP peer stream closed";
+                }
+            }
+            let mut closed = Closed(false);
+            event.record(&mut closed);
+            self.0.fetch_add(usize::from(closed.0), Ordering::SeqCst);
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn peer() -> (TlsIdentity, SharedPeerPins) {
+        let key = rcgen::KeyPair::generate().expect("key");
+        let mut params = rcgen::CertificateParams::default();
+        params.subject_alt_names.push(rcgen::SanType::URI(
+            "urn:agent-tunnel:peer:relay-one".try_into().expect("role"),
+        ));
+        let certificate = params.self_signed(&key).expect("certificate");
+        let identity =
+            parse_leaf_identity(std::slice::from_ref(certificate.der())).expect("identity");
+        let pin = identity.spki_sha256();
+        let pins = SharedPeerPins::new(ApprovedPeerPins::new([pin]).expect("pins")).expect("pins");
+        (identity, pins)
+    }
+
+    /// Each ended request holds a few KiB until the connection lets go of it,
+    /// so it has to do that while others keep coming.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ended_requests_are_let_go_while_others_keep_coming() {
+        let (identity, pins) = peer();
+
+        let answered = Arc::new(AtomicUsize::new(0));
+        let let_go = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let peer = Eager {
+            unread: [
+                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_slice(),
+                &[0, 0, 0, 4, 0, 0, 0, 0, 0],
+            ]
+            .concat(),
+            asked: 0,
+            answered: answered.clone(),
+        };
+        let handler = {
+            let (answered, let_go, most) = (answered.clone(), let_go.clone(), most.clone());
+            move |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| {
+                let ended = answered.fetch_add(1, Ordering::SeqCst) + 1;
+                let held = ended.saturating_sub(let_go.load(Ordering::SeqCst));
+                most.fetch_max(held, Ordering::SeqCst);
+                async move {
+                    stream.cancel();
+                    // The only end that the connection says anything about.
+                    Err(PeerTransportError::PolicyRejected)
+                }
+            }
+        };
+        let cancel = CancellationToken::new();
+        // With one subscriber alive, a log line that another test's thread
+        // reaches first is switched off for this one too. With two it isn't.
+        let _second = tracing::Dispatch::new(LetGo(Arc::default()));
+        let connection = {
+            let cancel = cancel.clone();
+            // Of this task alone, which is the one that lets go.
+            let let_go = tracing::Dispatch::new(LetGo(let_go.clone()));
+            let established = Established {
+                io: Watched::new(Box::new(peer)),
+                identity,
+                server_name: None,
+                carrier: PeerCarrier::Http2,
+            };
+            tokio::spawn(async move {
+                let limits = PeerTransportLimits::default();
+                let serving = serve_connection(
+                    established,
+                    &pins,
+                    &limits,
+                    Arc::new(|_: &TlsIdentity, _: &Request<()>| true),
+                    Arc::new(handler),
+                    None,
+                    cancel,
+                    PeerShutdownMode::Emergency,
+                    PlannedDrainSignal::new(),
+                    Instant::now() + Duration::from_secs(10),
+                );
+                tokio::pin!(serving);
+                std::future::poll_fn(|context| {
+                    tracing::dispatcher::with_default(&let_go, || serving.as_mut().poll(context))
+                })
+                .await
+            })
+        };
+        let all = async {
+            while let_go.load(Ordering::SeqCst) < REQUESTS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout_at(Instant::now() + Duration::from_secs(60), all)
+            .await
+            .expect("every request ends");
+        cancel.cancel();
+        connection.await.expect("connection").expect("served");
+        let most = most.load(Ordering::SeqCst);
+        assert!(most <= 2 * AT_ONCE, "{most} ended requests were held");
+    }
+    /// Many callers of a peer that leave at once, before their requests are
+    /// looked at, end their own streams and no other.
+    #[tokio::test]
+    async fn requests_given_up_together_leave_the_connection() {
+        const GIVEN_UP: u32 = 100;
+        let (identity, pins) = peer();
+        let (near, mut far) = tokio::io::duplex(1 << 20);
+        let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        sent.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        for number in 0..=GIVEN_UP {
+            let stream = (2 * number + 1).to_be_bytes();
+            sent.extend([0, 0, 6, 1, 5]);
+            sent.extend(stream);
+            sent.extend([0x82, 0x87, 0x84, 0x01, 0x01, b'r']);
+            if number < GIVEN_UP {
+                sent.extend([0, 0, 4, 3, 0]);
+                sent.extend(stream);
+                sent.extend(u32::from(h2::Reason::CANCEL).to_be_bytes());
+            }
+        }
+        // All of it is there when the server first reads.
+        far.write_all(&sent).await.expect("sent");
+        let served = Arc::new(tokio::sync::Notify::new());
+        let handler = {
+            let served = served.clone();
+            move |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| {
+                let served = served.clone();
+                async move {
+                    stream.send_response(http::Response::new(())).await?;
+                    served.notify_one();
+                    stream.finish().await
+                }
+            }
+        };
+        let cancel = CancellationToken::new();
+        let limits = PeerTransportLimits::default();
+        let established = Established {
+            io: Watched::new(Box::new(near)),
+            identity,
+            server_name: None,
+            carrier: PeerCarrier::Http2,
+        };
+        let serving = serve_connection(
+            established,
+            &pins,
+            &limits,
+            Arc::new(|_: &TlsIdentity, _: &Request<()>| true),
+            Arc::new(handler),
+            None,
+            cancel.clone(),
+            PeerShutdownMode::Emergency,
+            PlannedDrainSignal::new(),
+            Instant::now() + Duration::from_secs(10),
+        );
+        let last = async {
+            let answer = tokio::time::timeout(Duration::from_secs(10), served.notified());
+            answer.await.expect("the last one is answered");
+            cancel.cancel();
+        };
+        let (ended, ()) = tokio::join!(serving, last);
+        ended.expect("served to its end");
+    }
+
+    /// **M7-C240.** As over HTTP/3, a request that begins to wait just after a
+    /// silent peer was heard again does not fail for what the last look found.
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_has_just_been_heard_again_is_not_silent() {
+        let limits = PeerTransportLimits::default().noticing_silence(PeerSilence::default());
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let hangs = tokio::sync::watch::Sender::new(false);
+        let mut hang = hangs.subscribe();
+        let peer = tokio::spawn(async move {
+            let mut peer = h2::server::handshake(far).await.expect("handshake");
+            loop {
+                hang.wait_for(|hangs| !*hangs).await.expect("the test runs");
+                tokio::select! {
+                    biased;
+                    _ = hang.wait_for(|hangs| *hangs) => {}
+                    request = peer.accept() => if request.is_none() {
+                        return;
+                    },
+                }
+            }
+        });
+        let last_look = LastLook::default();
+        let (sender, link, driver) = start_client(
+            Watched::new(Box::new(near)),
+            &limits,
+            true,
+            last_look.clone(),
+        )
+        .await
+        .expect("the peer answers");
+        let driver = tokio::spawn(driver);
+        let mut sender = sender.ready().await.expect("room");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!last_look.is_silent(link.received()));
+
+        hangs.send_replace(true);
+        let request = Request::post("https://peer/").body(()).expect("request");
+        let _waits = sender.send_request(request, false).expect("sent");
+        last_look.silence(|| link.received()).await;
+        assert!(last_look.is_silent(link.received()));
+
+        // No time passes from here, so no other look comes.
+        let (before, now) = (link.received(), Instant::now());
+        hangs.send_replace(false);
+        while link.received() == before {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(now.elapsed(), Duration::ZERO);
+        assert!(!last_look.is_silent(link.received()));
+        driver.abort();
+        peer.abort();
+    }
 }

@@ -56,10 +56,21 @@ impl State {
     }
 }
 
+/// What a congestion event changes
+#[derive(Debug, Clone)]
+struct Saved {
+    window: u64,
+    ssthresh: u64,
+    recovery_start_time: Option<Instant>,
+    cubic_state: State,
+}
+
 /// The RFC8312 congestion controller, as widely used for TCP
 #[derive(Debug, Clone)]
 pub struct Cubic {
     config: Arc<CubicConfig>,
+    /// The state before the first of the congestion events that may still turn out to be a mistake
+    before_congestion: Option<Saved>,
     /// Maximum number of bytes in flight that may be sent.
     window: u64,
     /// Slow start threshold in bytes. When the congestion window is below ssthresh, the mode is
@@ -79,6 +90,7 @@ impl Cubic {
             window: config.initial_window,
             ssthresh: u64::MAX,
             recovery_start_time: None,
+            before_congestion: None,
             config,
             cubic_state: Default::default(),
             current_mtu: current_mtu as u64,
@@ -179,6 +191,15 @@ impl Controller for Cubic {
             return;
         }
 
+        if self.before_congestion.is_none() {
+            self.before_congestion = Some(Saved {
+                window: self.window,
+                ssthresh: self.ssthresh,
+                recovery_start_time: self.recovery_start_time,
+                cubic_state: self.cubic_state.clone(),
+            });
+        }
+
         self.recovery_start_time = Some(now);
         let window = self.window as f64;
 
@@ -212,6 +233,22 @@ impl Controller for Cubic {
 
             self.window = self.minimum_window();
         }
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        // https://www.rfc-editor.org/rfc/rfc9438.html#section-4.9
+        if let Some(before) = self.before_congestion.take() {
+            if self.window < before.window {
+                self.window = before.window;
+                self.ssthresh = before.ssthresh;
+                self.recovery_start_time = before.recovery_start_time;
+                self.cubic_state = before.cubic_state;
+            }
+        }
+    }
+
+    fn on_congestion_confirmed(&mut self) {
+        self.before_congestion = None;
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -297,6 +334,41 @@ mod tests {
         );
         assert_eq!(cubic.ssthresh, (window as f64 * BETA_CUBIC) as u64);
         assert_eq!(cubic.window, cubic.ssthresh);
+    }
+
+    #[test]
+    fn a_mistaken_congestion_event_is_taken_back_and_a_confirmed_one_is_not() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let config = Arc::new(CubicConfig::default());
+        let mut cubic = Cubic::new(config, now, BASE_DATAGRAM_SIZE as u16);
+        cubic.window = 100 * BASE_DATAGRAM_SIZE;
+        let window = cubic.window;
+
+        // Two events, and both were mistakes: back to before the first, in slow start.
+        cubic.on_congestion_event(at(10), at(1), false, 0);
+        cubic.on_congestion_event(at(20), at(11), false, 0);
+        assert!(cubic.window < window / 2);
+        cubic.on_spurious_congestion_event();
+        assert_eq!((cubic.window, cubic.ssthresh), (window, u64::MAX));
+        assert_eq!(cubic.recovery_start_time, None);
+
+        // Nothing left to take back.
+        cubic.on_spurious_congestion_event();
+        assert_eq!(cubic.window, window);
+
+        // The first was right. What comes later cannot take it back.
+        cubic.on_congestion_event(at(30), at(21), false, 0);
+        let reduced = cubic.window;
+        cubic.on_congestion_confirmed();
+        cubic.on_spurious_congestion_event();
+        assert_eq!(cubic.window, reduced);
+
+        // The next is a mistake again, and only that one is taken back.
+        cubic.on_congestion_event(at(40), at(31), false, 0);
+        assert!(cubic.window < reduced);
+        cubic.on_spurious_congestion_event();
+        assert_eq!(cubic.window, reduced);
     }
 
     #[test]

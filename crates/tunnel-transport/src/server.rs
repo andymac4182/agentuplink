@@ -178,6 +178,9 @@ pub struct AcceptedSocketOptions {
     /// accepted is served until the listener's own cancellation.  `None`,
     /// the default, accepts until that cancellation.
     pub stop_accepting: Option<CancellationToken>,
+    /// The kernel's name of the congestion controller for this listener's
+    /// replies. Linux only. A refusal leaves the host's own choice in place.
+    pub congestion: Option<&'static str>,
     /// How each served socket starts, for the listener of long device links.
     /// The default leaves every socket alone. Connections over the limit are
     /// never touched.
@@ -892,11 +895,27 @@ fn configure_accepted_socket(
         // This is a hint. A refused option must never stop the listener.
         tracing::debug!(%error, "loopback caller send buffer hint was declined");
     }
+    let socket = SockRef::from(stream);
+    if options.listener == Some("consumer") {
+        // A caller's CONNECT can be silent for a day, and nothing else tells of
+        // one whose machine went to sleep: it would keep its place all along.
+        let asks = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10));
+        if let Err(error) = socket.set_tcp_keepalive(&asks) {
+            tracing::debug!(%remote_addr, %error, "keepalive could not be set for a caller");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(name) = options.congestion
+        && let Err(error) = SockRef::from(stream).set_tcp_congestion(name.as_bytes())
+    {
+        tracing::debug!(%remote_addr, %error, "the host refused this congestion controller");
+    }
     if options.send_buffer_bytes.is_none() && options.diagnostics.is_none() {
         return Ok(());
     }
 
-    let socket = SockRef::from(stream);
     if let Some(requested_bytes) = options.send_buffer_bytes {
         socket
             .set_send_buffer_size(requested_bytes as usize)
@@ -972,19 +991,24 @@ where
     S: hyper::service::Service<http::Request<B>, Response = http::Response<ResBody>>,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
-    ResBody: Send + 'static,
+    ResBody: hyper::body::Body + Unpin + Send + 'static,
 {
-    type Response = http::Response<ResBody>;
+    type Response = http::Response<crate::fairness::WatchedBody<ResBody>>;
     type Error = S::Error;
     type Future = std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
     >;
 
     fn call(&self, request: http::Request<B>) -> Self::Future {
+        use crate::fairness::WatchedBody;
         let Some(turnover) = self.turnover.clone() else {
-            return Box::pin(self.inner.call(request));
+            let response = self.inner.call(request);
+            return Box::pin(async move {
+                Ok(response.await?.map(|body| WatchedBody::new(body, None)))
+            });
         };
         turnover.on_request();
+        let work = turnover.work();
         let version = request.version();
         let response = self.inner.call(request);
         Box::pin(async move {
@@ -1000,7 +1024,8 @@ where
                     turnover.goaway.cancel();
                 }
             }
-            Ok(response)
+            drop(work);
+            Ok(response.map(|body| WatchedBody::new(body, Some(turnover))))
         })
     }
 }
@@ -1056,7 +1081,10 @@ const LISTEN_BACKLOG: u32 = 4_096;
 
 /// How long a connection may wait for its handshake to start. A device gives
 /// up after ten seconds, and the handshake has to fit in too.
-const HANDSHAKE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+///
+/// The public listener's is the same. In a crowd all times up to the longest
+/// patience are taken, and whoever has less would find none.
+const HANDSHAKE_PATIENCE: std::time::Duration = tunnel_rush::PATIENCE;
 
 /// Open a public listener.
 ///
@@ -1318,6 +1346,7 @@ where
     let goaway = turnover
         .as_ref()
         .map_or_else(CancellationToken::new, |turnover| turnover.goaway.clone());
+    let watched = turnover.clone();
     let service = TurnoverService {
         inner: ObserveFirstRequest {
             inner: TowerToHyperService::new(router.into_service()),
@@ -1359,6 +1388,7 @@ where
             |connection| connection.graceful_shutdown(),
             cancel,
             goaway,
+            watched,
             first_request,
             timeouts,
         )
@@ -1370,6 +1400,7 @@ where
         |connection| connection.graceful_shutdown(),
         cancel,
         goaway,
+        watched,
         first_request,
         timeouts,
     )
@@ -1396,6 +1427,7 @@ async fn drive_connection<C, E>(
     graceful: impl Fn(std::pin::Pin<&mut C>),
     cancel: CancellationToken,
     goaway: CancellationToken,
+    turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
     first_request: CancellationToken,
     timeouts: ListenerTimeouts,
 ) -> Result<(), TransportError>
@@ -1444,6 +1476,19 @@ where
                     graceful(connection.as_mut());
                 }
             }
+            () = without_work(turnover.as_deref(), !phase.awaits_goaway()) => {
+                // To be asked is all that a connection without an open answer
+                // needs. One that was asked and is still here without work is
+                // not waited for.
+                let Ok(next) = phase.on_event(ServedConnectionEvent::Turnover) else {
+                    return Ok(());
+                };
+                phase = next;
+                if let Some(turnover) = &turnover {
+                    turnover.closes_idle();
+                }
+                graceful(connection.as_mut());
+            }
             _ = first_request.cancelled(), if phase == ServedConnectionPhase::PreRequest => {
                 if let Ok(next) = phase.on_event(ServedConnectionEvent::FirstRequest) {
                     phase = next;
@@ -1457,6 +1502,15 @@ where
                 return Ok(());
             }
         }
+    }
+}
+
+/// Never resolves on a listener without turnover.
+async fn without_work(turnover: Option<&crate::fairness::ConnectionTurnover>, asked: bool) {
+    match turnover {
+        Some(turnover) if asked => turnover.still_idle().await,
+        Some(turnover) => turnover.idle_under_pressure().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1508,7 +1562,7 @@ enum ServedConnectionPhase {
     /// At least one request was dispatched: the deadline is disarmed for good.
     Serving,
     /// Turnover asked for a graceful close (HTTP/2 GOAWAY); accepted streams
-    /// run to their end.
+    /// run to their end, as long as there is work on them.
     GoingAway,
 }
 
@@ -2098,6 +2152,51 @@ mod tests {
         }
     }
 
+    /// Every Linux kernel offers Reno to every process.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn accepted_sockets_use_the_chosen_congestion_controller() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let _caller = TcpStream::connect(address).await.expect("connect");
+        let (accepted, peer) = listener.accept().await.expect("accept");
+        let current = || {
+            let name = SockRef::from(&accepted).tcp_congestion().expect("name");
+            String::from_utf8_lossy(&name)
+                .trim_end_matches('\0')
+                .to_owned()
+        };
+        let choose = |congestion| {
+            let options = AcceptedSocketOptions {
+                congestion,
+                ..Default::default()
+            };
+            configure_accepted_socket(&accepted, &options, peer).expect("still served");
+        };
+        choose(Some("reno"));
+        assert_eq!(current(), "reno");
+        for kept in [Some("no-such-control"), None] {
+            choose(kept);
+            assert_eq!(current(), "reno", "a refusal changes nothing");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_caller_is_asked_whether_it_is_still_there() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        for (name, asked) in [("consumer", true), ("device", false)] {
+            let _client = TcpStream::connect(address).await.expect("connect");
+            let (stream, peer) = listener.accept().await.expect("accept");
+            let options = AcceptedSocketOptions {
+                listener: Some(name),
+                ..AcceptedSocketOptions::default()
+            };
+            configure_accepted_socket(&stream, &options, peer).expect("configured");
+            assert_eq!(SockRef::from(&stream).keepalive().expect("read"), asked);
+        }
+    }
+
     #[tokio::test]
     async fn accepted_socket_send_buffer_option_is_observed_after_accept() {
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -2118,6 +2217,7 @@ mod tests {
                 capacity: ListenerCapacity::default(),
                 turnover: None,
                 stop_accepting: None,
+                congestion: None,
                 tcp_start: TcpStart::default(),
             },
         ));
@@ -2172,6 +2272,7 @@ mod tests {
                 capacity: ListenerCapacity::default(),
                 turnover: None,
                 stop_accepting: None,
+                congestion: None,
                 tcp_start: TcpStart::default(),
             },
         ));
@@ -2238,6 +2339,7 @@ mod tests {
                 },
                 turnover: None,
                 stop_accepting: None,
+                congestion: None,
                 tcp_start: TcpStart::default(),
             },
         ));
@@ -2305,6 +2407,7 @@ mod tests {
                 capacity: ListenerCapacity::default(),
                 turnover: None,
                 stop_accepting: None,
+                congestion: None,
                 tcp_start: TcpStart::default(),
             },
         ));

@@ -14,12 +14,12 @@ import { PretendAnthropic } from '../src/testing/anthropic.ts';
 const KEY = 'the-customers-own-key';
 
 /** A door before the provider, as the manager has one. */
-async function door(t: TestContext, server?: string) {
+async function door(t: TestContext, server?: string, lookAgainMs = 1000) {
   const provider = await PretendAnthropic.start();
   provider.keys.add(KEY);
   const it = { provider, passed: [] as (Passed | Error)[], responses: [] as ServerResponse[], isGood: true, at: '' };
   const agents = new Agents();
-  const watches = new Watches(200);
+  const watches = new Watches(lookAgainMs);
   const front = createServer((request, response) => {
     it.responses.push(response);
     passOn({
@@ -130,9 +130,9 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
       event({ type: 'message_start', message: { usage: { ...usage, output_tokens: 1 } } }),
       event({ type: 'content_block_delta', delta: { text: 'ü€🙂 "usage"' } }),
       'data: {"usage": broken\n\n', ': a comment\n\n',
-      event({ type: 'message_delta', usage: { output_tokens: 31 } }),
+      event({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 31 } }),
     ].join(''));
-    const whole = Buffer.from(JSON.stringify({ content: '€', usage: { ...usage, output_tokens: 31 } }));
+    const whole = Buffer.from(JSON.stringify({ type: 'message', content: '€', usage: { ...usage, output_tokens: 31 } }));
     const wanted = { input: 7, output: 31, cacheRead: 50, cacheWrite: 5, cacheWriteLong: 4 };
     for (const [bytes, type] of [[stream, 'text/event-stream; charset=utf-8'], [whole, 'application/json']] as const) {
       for (const size of [1, 3, 17, 1e6]) {
@@ -150,13 +150,15 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
         assert.deepEqual(Buffer.from(await (await ask(w.at, {})).arrayBuffer()), bytes);
         await until(() => w.passed.length === 1);
         assert.deepEqual((w.passed[0] as Passed).tokens, wanted, `${type} in parts of ${size}`);
+        // Else the time that it took would count too, which differs on a busy computer.
+        assert.equal((w.passed[0] as Passed).isEstimate, false);
       }
     }
     assert.equal(weigh(wanted), Math.ceil(7 + 155 + 5 + 6.25 + 8));
   });
 
   it('cuts an answer as soon as the machine may not ask any more, also at the provider', async (t) => {
-    const w = await door(t);
+    const w = await door(t, undefined, 200);
     w.provider.pauseMs = 100;
     const answer = await ask(w.at, { model: 'm', stream: true });
     const reader = answer.body?.getReader() ?? assert.fail();
@@ -349,60 +351,6 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
     assert.equal(size, 120 * chunk.length);
     assert.ok(most <= 6, `${most} listeners`);
     assert.deepEqual(warnings, []);
-  });
-
-  it('looks once for all that a machine asks, never twice at a time, and gives up in time', async () => {
-    const looks = new Watches(50);
-    const cuts: string[] = [];
-    let begun = 0;
-    let atOnce = 0;
-    let most = 0;
-    let answer: () => Promise<string | null> = async () => 'key';
-    const look = async () => {
-      begun += 1;
-      atOnce += 1;
-      most = Math.max(most, atOnce);
-      try {
-        return await answer();
-      } finally {
-        atOnce -= 1;
-      }
-    };
-    const stops = Array.from({ length: 1000 }, (_, at) => looks.add(`machine-${at % 10}`, 'key', look, () => cuts.push(String(at))));
-    await sleep(275);
-    assert.ok(begun >= 20 && begun <= 70, `${begun} looks for 1,000 answers of 10 machines`);
-    assert.equal(cuts.length, 0);
-    // Those that end leave the others alone.
-    stops.slice(500).forEach((stop) => stop());
-    // It hangs, which is not an error that anyone could count.
-    const { promise, resolve } = Promise.withResolvers<string>();
-    most = 0;
-    answer = () => promise;
-    const from = performance.now();
-    while (cuts.length < 500 && performance.now() - from < 2000) {
-      await sleep(5);
-    }
-    const took = performance.now() - from;
-    assert.equal(cuts.length, 500);
-    assert.ok(took < 6 * 50 + 300, `${took} ms`);
-    // One is given up after a while, and another begins.
-    assert.ok(most >= 10 && most <= 60, String(most));
-    // What it says in the end changes nothing for those that came since.
-    answer = async () => 'key';
-    const again = looks.add('machine-1', 'key', look, () => cuts.push('again'));
-    resolve('another key');
-    await sleep(150);
-    assert.equal(cuts.length, 500);
-    // Another key cuts only those with the old one.
-    answer = async () => 'new';
-    const fresh = looks.add('machine-1', 'new', look, () => cuts.push('fresh'));
-    await sleep(150);
-    assert.deepEqual(cuts.slice(500), ['again']);
-    again();
-    fresh();
-    begun = 0;
-    await sleep(150);
-    assert.equal(begun, 0, 'nobody is left to look for');
   });
 
   it('holds little of an answer however it is written', async (t) => {

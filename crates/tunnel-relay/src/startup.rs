@@ -242,13 +242,11 @@ fn peer_endpoint(
 ) -> Result<quinn::Endpoint, StartupError> {
     let socket = bind_peer_socket(address)?;
     tunnel_masque::grow_udp_buffers(&socket);
-    let runtime = quinn::default_runtime()
-        .ok_or("no async runtime is available for the cluster peer listener")?;
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         config,
         socket,
-        runtime,
+        tunnel_masque::quic_runtime(),
     )?)
 }
 
@@ -742,7 +740,8 @@ pub async fn start_cluster(
     // Private health requests can be served before outbound probes succeed.
     // Public admission remains unready until the first authenticated pass,
     // avoiding a startup dependency cycle between otherwise trusted relays.
-    let peer_task = tokio::spawn(peer_refresh_loop(
+    let retrying = Arc::clone(&peer_runtime).retry_lost_routes(shutdown.clone());
+    let refreshing = peer_refresh_loop(
         Arc::clone(&membership),
         pins,
         Arc::clone(&peer_runtime),
@@ -750,7 +749,10 @@ pub async fn start_cluster(
         peer_capacity,
         Duration::from_secs(cluster.membership_reconcile_seconds),
         shutdown.clone(),
-    ));
+    );
+    let peer_task = tokio::spawn(async move {
+        tokio::join!(refreshing, retrying);
+    });
 
     // A relay whose membership no longer entitles it to serve surrenders the
     // device ownership it holds, once confirmed: its served key retired
@@ -938,10 +940,6 @@ fn required_peer_routes(
         .collect()
 }
 
-/// How often relays that do not answer are asked again between two passes,
-/// where the cluster goes on without them.
-const PEER_ANSWERS_AGAIN: Duration = Duration::from_secs(1);
-
 async fn peer_refresh_loop(
     membership: Arc<MembershipRuntime>,
     pins: SharedPeerPins,
@@ -953,8 +951,6 @@ async fn peer_refresh_loop(
 ) {
     let mut ticker = tokio::time::interval(interval.min(Duration::from_secs(5)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut again = tokio::time::interval(PEER_ANSWERS_AGAIN);
-    again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // E1-43: readiness is held false from the moment signed membership stops
     // matching the installed route evidence, so the pass that installs and
     // probes the new set runs on that publication and not up to a tick later.
@@ -976,20 +972,6 @@ async fn peer_refresh_loop(
                 }
             }
             _ = ticker.tick() => {}
-            // A relay that was cut off for a moment is not kept out until the
-            // next pass.  This records nothing: only a pass does, so a lost
-            // relay is found to be gone as slowly as before.
-            _ = again.tick(), if peer.misses_a_route() => {
-                let targets = required_peer_routes(&membership, &local_node_id);
-                let answers = tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    answers = peer.unreachable_route_answers(targets) => answers,
-                };
-                if !answers {
-                    continue;
-                }
-                ticker.reset();
-            }
         }
         // One refresh pass.
         {

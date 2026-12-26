@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Instant;
 
 use bytes::Bytes;
+use futures_util::{FutureExt as _, future::Either};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -53,15 +54,17 @@ use tunnel_http_bridge::{
     CarrierWriter, ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError,
     HANDOFF_CAPACITY, InboundEnd, Origin, OutboundEnd, Outcome, PauseController, PauseSignal,
     PendingHead, PlainBodies, Profile, QueueStats, ResetDetail, ResetNotifier, ResetSignal,
-    SignaledReset, begin_paused, channel, detail_from_reason, detail_from_status, gateway_status,
-    pump_inbound, pump_outbound, rejection_response, reset_reason_for, reset_signal_pair,
+    SignaledReset, begin_normalized, channel, detail_from_reason, detail_from_status,
+    gateway_status, normalize::IngressRequest, pump_inbound, pump_outbound, rejection_response,
+    reset_reason_for, reset_signal_pair,
 };
 use tunnel_http_forward::HttpErrorCode;
 use tunnel_protocol::{ResultDetail, reset_reason};
 
 use tunnel_http_forward::proxy;
 
-use super::exit_node_group::{Choice, Selection};
+use super::exit_load::{Behind, CallWatch};
+use super::exit_node_group::{Ask, Choice, GroupRead, Named, Prefetched, Selection, identify};
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
@@ -70,18 +73,21 @@ use crate::body_zstd::{AskBodyZstd, HopOutcome, RefusedCall, exchange_label, log
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
-use crate::peer_runtime::{OwnerReadAt, PeerBodyZstd, PeerExchange};
+use crate::peer_runtime::{ForwardHints, OwnerReadAt, PeerBodyZstd, PeerExchange};
 
 mod aggregate;
 pub(crate) mod authorization;
+mod connect;
 mod hold;
 mod open_retry;
 mod owner_relay;
 mod rewind;
 mod websocket;
 
+use aggregate::EarlyRoom;
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
+pub(crate) use connect::Places;
 pub use hold::{HttpRelayHoldPoint, HttpRelayInterposer};
 use open_retry::{
     Held, OpenRefusal, Opened, OpenedRemote, Refused, RemoteHop, RequestStart, Retry,
@@ -92,15 +98,6 @@ use owner_relay::{OwnerRequestWriter, OwnerResponseWriter, OwnerVerdict};
 /// The peer hop's per-direction window, in encoded record bytes: three
 /// maximum records, inside the 256 KiB per-stream peer budget.
 pub const PEER_HOP_WINDOW_BYTES: usize = 196_608;
-/// Encoded DATA that may go to an owner that has not admitted the stream yet
-/// (task row MPATH-02).  Nothing reads it there until then, so a full peer
-/// connection of such streams must leave its admitted streams room: 128 of
-/// them hold half of [`aggregate::HOP_AGGREGATE_BYTES`].
-const EARLY_HOP_BYTES: usize = 16 * 1024;
-const _: () = assert!(
-    EARLY_HOP_BYTES * tunnel_cluster::peer_frame::MAX_CONCURRENT_STREAMS
-        <= aggregate::HOP_AGGREGATE_BYTES / 2
-);
 /// The peer hop's per-direction window, in records.
 pub const PEER_HOP_WINDOW_RECORDS: usize = 64;
 /// How long a reader waits for the device's `RESULT_STATUS` after its RESET
@@ -125,10 +122,14 @@ const TAG_REFUSED: u8 = 6;
 /// by index: exactly the codes `connector_open_refusal_code` publishes.  An
 /// index outside this table does not decode, and the receiving relay treats
 /// the hop as lost, which answers its consumer `unknown` as before M6-C213.
-const HOP_REFUSAL_CODES: [&str; 3] = [
+///
+/// The last one goes only to an ingress that said it reopens such a call. Any
+/// other gets the `DEVICE_REJECTED` that it knows (task row WAIT-05).
+const HOP_REFUSAL_CODES: [&str; 4] = [
     crate::actor::ROTATION_FREEZE_ECHO_CODE,
     "RESOURCE_EXHAUSTED",
     "DEVICE_REJECTED",
+    crate::actor::OFFER_EXPIRED_CODE,
 ];
 
 /// One `http-forward/1` application profile a relay can serve: the
@@ -305,7 +306,25 @@ impl HttpForwardExports {
         self.interposer.is_some()
     }
 
-    /// The export selected by a service record's capabilities.
+    /// The export for connections, if a service record allows them.  It takes
+    /// a CONNECT and nothing else, so what was checked for one never lets an
+    /// HTTP request through.
+    #[must_use]
+    pub fn select_connect(&self, capabilities: &serde_json::Value) -> Option<HttpForwardExport> {
+        let export = self
+            .select(capabilities)
+            .filter(|_| connects(capabilities))?;
+        let config = tunnel_http_bridge::websocket::bridge_config(export.config).ok()?;
+        Some(HttpForwardExport {
+            profile: Arc::new(proxy::connect_policies().ok()?),
+            config,
+            interposer: export.interposer,
+            body_zstd: false,
+        })
+    }
+
+    /// The export selected by a service record's capabilities, for HTTP
+    /// requests.
     #[must_use]
     pub fn select(&self, capabilities: &serde_json::Value) -> Option<HttpForwardExport> {
         let id = capabilities
@@ -318,7 +337,9 @@ impl HttpForwardExports {
             if let Some(options) = capabilities.get(crate::provisioning::PROXY_OPTIONS_CAPABILITY) {
                 // The record is the operator's, and is refused whole when this
                 // relay does not know all of it.
-                let options: proxy::Options = serde::Deserialize::deserialize(options).ok()?;
+                let mut options: proxy::Options = serde::Deserialize::deserialize(options).ok()?;
+                // That takes another grant: see `select_connect`.
+                options.connect = false;
                 options.validate().ok()?;
                 options.widen(Arc::make_mut(&mut export.profile)).ok()?;
                 if options.pass_through {
@@ -518,6 +539,7 @@ pub(crate) struct ActorReader {
     stream_id: u64,
     operation_id: String,
     status: watch::Receiver<Option<ResultDetail>>,
+    open_refusal: crate::actor::StreamOpenRefusal,
     /// The actor's record of the connector RESET.  A read that finds the
     /// stream already released consults it, so an accepted RESET is never
     /// reported as a carrier loss (task row M8-C14).
@@ -591,15 +613,20 @@ async fn accepted_peer_reset(
 async fn detail_with_status(
     reason: u16,
     status: &mut watch::Receiver<Option<ResultDetail>>,
+    open_refusal: &crate::actor::StreamOpenRefusal,
 ) -> ResetDetail {
     let current = status.borrow().clone();
     let detail = match current {
         Some(detail) => Some(detail),
-        None => tokio::time::timeout(RESULT_STATUS_GRACE, status.wait_for(Option::is_some))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .and_then(|value| value.clone()),
+        // A refused OPEN has no status: its refusal is the explanation.
+        None => tokio::select! {
+            biased;
+            value = status.wait_for(Option::is_some) => {
+                value.ok().and_then(|value| value.clone())
+            }
+            () = open_refusal.refused() => None,
+            () = tokio::time::sleep_until(open_refusal.grace_ends()) => None,
+        },
     };
     detail
         .and_then(|detail| detail_from_status(&detail.code, &detail.execution))
@@ -616,7 +643,8 @@ impl CarrierReader for ActorReader {
         async move {
             loop {
                 if let Some(reason) = self.pending_reset {
-                    let detail = detail_with_status(reason, &mut self.status).await;
+                    let detail =
+                        detail_with_status(reason, &mut self.status, &self.open_refusal).await;
                     self.pending_reset = None;
                     self.last_reset_reason = Some(reason);
                     return CarrierEvent::Reset(detail);
@@ -716,11 +744,13 @@ fn carriers(
     let closed = base.closed.clone();
     let mut status = result_status.clone();
     let reader_peer_reset = peer_reset.clone();
+    let open_refusal = base.open_refusal_handle();
+    let reader_refusal = Arc::clone(&open_refusal);
     let task = tokio::spawn(async move {
         let Some(peer) = accepted_peer_reset(closed, peer_reset).await else {
             return;
         };
-        let detail = detail_with_status(peer.reason, &mut status).await;
+        let detail = detail_with_status(peer.reason, &mut status, &open_refusal).await;
         notifier.notify(SignaledReset {
             detail,
             after_fin: peer.after_fin,
@@ -740,6 +770,7 @@ fn carriers(
             stream_id: base.stream_id,
             operation_id: base.operation_id,
             status: result_status,
+            open_refusal: reader_refusal,
             peer_reset: reader_peer_reset,
             signal,
             pending: None,
@@ -972,20 +1003,10 @@ struct CreditState {
     peer_consumed_bytes: AtomicU64,
     peer_consumed_records: AtomicU64,
     in_flight_high_water: AtomicUsize,
-    /// The peer has yet to admit the stream: only [`EARLY_HOP_BYTES`] may go.
-    unanswered: AtomicBool,
     closed: AtomicBool,
 }
 
 impl CreditState {
-    fn window_bytes(&self) -> u64 {
-        if self.unanswered.load(Ordering::Acquire) {
-            EARLY_HOP_BYTES as u64
-        } else {
-            PEER_HOP_WINDOW_BYTES as u64
-        }
-    }
-
     /// Encoded bytes sent and not yet reported consumed.
     fn in_flight_bytes(&self) -> u64 {
         self.sent_bytes
@@ -1023,6 +1044,8 @@ const HOP_QUEUE_EVENTS: usize = PEER_HOP_WINDOW_RECORDS + 2;
 /// State shared by one peer hop's writer, reader and tasks.
 struct HopShared {
     credit: CreditState,
+    /// What may go before the peer admits the stream.
+    early: EarlyRoom,
     credit_changed: Notify,
     queue: QueueState,
     consumed_tx: watch::Sender<(u64, u64)>,
@@ -1138,6 +1161,8 @@ pub(crate) struct PeerHopWriter {
     /// On the owner, the stream's published OPEN refusal: a RESET of a
     /// refused stream is preceded by a `Refused` record (task row M6-C213).
     open_refusal: Option<crate::actor::StreamOpenRefusal>,
+    /// The ingress opens a call once more when the exit's offer had ended.
+    peer_reopens: bool,
 }
 
 /// Relays this relay's freeze state to the peer over one hop.
@@ -1177,6 +1202,11 @@ impl PeerHopWriter {
         self
     }
 
+    fn with_peer_reopens(mut self, reopens: bool) -> Self {
+        self.peer_reopens = reopens;
+        self
+    }
+
     pub(crate) fn pauser(&self) -> HopPauser {
         HopPauser {
             commands: self.commands.clone(),
@@ -1203,10 +1233,12 @@ impl CarrierWriter for PeerHopWriter {
                 if shared.credit.closed.load(Ordering::Acquire) {
                     return Err(CarrierClosed);
                 }
-                if shared.credit.in_flight_bytes().saturating_add(cost)
-                    <= shared.credit.window_bytes()
-                    && shared.credit.in_flight_records().saturating_add(records)
-                        <= PEER_HOP_WINDOW_RECORDS as u64
+                if shared.credit.in_flight_records().saturating_add(records)
+                    <= PEER_HOP_WINDOW_RECORDS as u64
+                    && shared.early.allows(
+                        shared.credit.in_flight_bytes().saturating_add(cost),
+                        PEER_HOP_WINDOW_BYTES as u64,
+                    )
                 {
                     break;
                 }
@@ -1284,12 +1316,21 @@ impl CarrierWriter for PeerHopWriter {
 
     fn reset(&mut self, detail: ResetDetail) -> impl Future<Output = ()> + Send {
         let commands = self.commands.clone();
-        let refused = self
-            .open_refusal
-            .as_ref()
-            .and_then(|refusal| refusal.get().copied());
+        let refusal = self.open_refusal.clone();
+        let peer_reopens = self.peer_reopens;
+        let uncertain = detail.code == HttpErrorCode::StreamInterrupted
+            && detail.execution == Execution::Unknown;
         async move {
+            let refused = match refusal {
+                Some(refusal) if uncertain => refusal.wait().await,
+                Some(refusal) => refusal.get().copied(),
+                None => None,
+            };
             if let Some(code) = refused {
+                let code = match code {
+                    crate::actor::OFFER_EXPIRED_CODE if !peer_reopens => "DEVICE_REJECTED",
+                    code => code,
+                };
                 let _ = commands
                     .send(HopCommand::Record(encode_hop(&HopRecord::Refused(code))))
                     .await;
@@ -1405,10 +1446,14 @@ impl PeerHop {
             reader_task,
         } = self;
         let mut writer_task = writer_task;
-        if tokio::time::timeout(grace, &mut writer_task).await.is_err() {
+        let ended = tokio::time::timeout(grace, &mut writer_task).await;
+        shared.stop.cancel();
+        // Told to stop, a writer that has sent its FIN still finishes its
+        // stream.  An abort resets it, and with it goes what the peer has not
+        // read yet.
+        if ended.is_err() && tokio::time::timeout(grace, &mut writer_task).await.is_err() {
             writer_task.abort();
         }
-        shared.stop.cancel();
         let _ = reader_task.await;
     }
 }
@@ -1685,10 +1730,8 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
 ) -> (PeerHopWriter, PeerHopReader, PeerHop) {
     let (consumed_tx, mut consumed_rx) = watch::channel((0u64, 0u64));
     let shared = Arc::new(HopShared {
-        credit: CreditState {
-            unanswered: AtomicBool::new(!recv.is_admitted()),
-            ..CreditState::default()
-        },
+        credit: CreditState::default(),
+        early: EarlyRoom::new(Arc::clone(&aggregate), recv.is_admitted()),
         credit_changed: Notify::new(),
         queue: QueueState::default(),
         consumed_tx,
@@ -1797,7 +1840,7 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                 () = recv.answered(deadline) => {}
             }
             if recv.is_admitted() {
-                shared.credit.unanswered.store(false, Ordering::Release);
+                shared.early.admitted();
                 shared.credit_changed.notify_waiters();
             }
         }
@@ -1925,6 +1968,7 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             shared: Arc::clone(&shared),
             commands,
             open_refusal: None,
+            peer_reopens: false,
         },
         PeerHopReader {
             shared: Arc::clone(&shared),
@@ -2385,6 +2429,18 @@ pub(super) fn forwards_workload(capabilities: &serde_json::Value) -> bool {
     )
 }
 
+/// Whether a service record allows connections.
+pub(super) fn connects(capabilities: &serde_json::Value) -> bool {
+    let is_proxy = capabilities
+        .get(HTTP_FORWARD_PROFILE_CAPABILITY)
+        .and_then(serde_json::Value::as_str)
+        == Some(proxy::PROFILE_ID);
+    let connect = capabilities
+        .get(crate::provisioning::PROXY_OPTIONS_CAPABILITY)
+        .and_then(|options| options.get("connect"));
+    is_proxy && connect == Some(&serde_json::Value::Bool(true))
+}
+
 fn proxy_target_error() -> Response {
     error_response(
         StatusCode::BAD_REQUEST,
@@ -2434,6 +2490,15 @@ fn parse_http_proxy_target(
     {
         return Err(HttpProxyTargetError::InvalidTarget);
     }
+    selected_target(version, uri, headers)
+}
+
+/// The service that a request's headers select.
+fn selected_target(
+    version: http::Version,
+    uri: &http::Uri,
+    headers: &http::HeaderMap,
+) -> Result<HttpProxyTarget, HttpProxyTargetError> {
     if [
         "x-destination-host",
         "x-destination-scheme",
@@ -2543,10 +2608,27 @@ pub(crate) async fn http_forward_route(
 
 /// `ANY /*path` in the HTTP-only proxy router.
 pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Request) -> Response {
+    let request = match connect::asked(request) {
+        Ok((asked, parts)) => return Box::pin(connect::serve(state, asked, parts)).await,
+        Err(request) => request,
+    };
     if websocket::is_opening(&request) {
-        return websocket::open(state, request).await;
+        return Box::pin(websocket::open(state, request)).await;
     }
     http_forward_route_inner(state, request, PublicForwardTarget::HttpProxy).await
+}
+
+/// Whether an answer says that its exit, or the service behind it, had better
+/// not get the next call.
+fn failed(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+/// Whether an exit's answer to a CONNECT says that it could not reach the
+/// target. Anyone who may connect can name one that is not there, and that must
+/// not take the exit away from the calls of others.
+fn missed(status: u16) -> bool {
+    matches!(status, 502 | 504)
 }
 
 /// One authenticated call and the exact device and service it names.
@@ -2556,7 +2638,7 @@ struct ForwardTarget<'a> {
     device_id: Uuid,
     service: &'a str,
     group: Option<Uuid>,
-    workload: bool,
+    ask: Ask,
     websocket: WebsocketAsk,
     /// This process named the service itself: see [`Addressed`].
     addressed: bool,
@@ -2592,7 +2674,7 @@ async fn authorize_forward(
         device_id,
         service,
         group,
-        workload,
+        ask,
         websocket,
         addressed: _,
     } = target;
@@ -2621,9 +2703,9 @@ async fn authorize_forward(
         &validated.consumer,
         device_id,
         service_id,
-        crate::HTTP_FORWARD_OPERATION,
+        ask.operation(),
         now,
-    ) || (workload && !forwards_workload(&capabilities))
+    ) || !ask.is_served(&capabilities)
         || validated.expires_at <= now
     {
         crate::http::log_consumer_grant_refusal(
@@ -2643,7 +2725,12 @@ async fn authorize_forward(
     // Gate 5: the authorized service's catalog record selects the profile.
     // A service naming no profile this relay serves is not an HTTP export
     // here; nothing is normalized, routed or opened for it.
-    let Some(export) = exports.select(&capabilities) else {
+    let export = if ask == Ask::Connect {
+        exports.select_connect(&capabilities)
+    } else {
+        exports.select(&capabilities)
+    };
+    let Some(export) = export else {
         state
             .handle
             .http_forward_diagnostics()
@@ -2726,6 +2813,7 @@ async fn wait_for_exit(
     relay_permit: OwnedSemaphorePermit,
     consumer: &tunnel_catalog::AuthenticatedConsumer,
     device: Uuid,
+    service: Uuid,
 ) -> Result<Waited, Response> {
     let tenant = consumer.tenant_id;
     drop(relay_permit);
@@ -2740,7 +2828,13 @@ async fn wait_for_exit(
     );
     let selection = state
         .scoped_admission
-        .wait(consumer.into(), vec![device], None, wait.deadline())
+        .wait(
+            consumer.into(),
+            vec![device],
+            service,
+            None,
+            wait.deadline(),
+        )
         .await
         .map_err(|refusal| wait_refused(&mut wait, refusal))?;
     wait.slot();
@@ -2771,7 +2865,13 @@ async fn wait_for_group(
     loop {
         let selection = state
             .scoped_admission
-            .wait(consumer.into(), exits, Some(scope), wait.deadline())
+            .wait(
+                consumer.into(),
+                exits,
+                scope.service,
+                Some(scope),
+                wait.deadline(),
+            )
             .await
             .map_err(|refusal| wait_refused(&mut wait, refusal))?;
         wait.slot();
@@ -2782,12 +2882,15 @@ async fn wait_for_group(
             return resume_after_wait(state, selection, wait).await;
         }
         drop(selection);
+        // The caller's share is judged here as for a new call, which has a
+        // relay-wide permit already. This one takes its own in `resume`, so its
+        // caller can have one more call than its share until then.
         let choice = select_device(
             state,
             consumer,
             scope.group,
             scope.service,
-            scope.workload,
+            scope.ask,
             None,
             None,
         )
@@ -2818,7 +2921,7 @@ async fn resume_after_wait(
 ) -> Result<Waited, Response> {
     let permit = state
         .scoped_admission
-        .resume(&mut selection, &state.admission, wait.deadline())
+        .resume(&mut selection, wait.deadline())
         .await
         .map_err(|refusal| wait_refused(&mut wait, refusal))?;
     // The relay may have lost its cluster membership during the wait.
@@ -2838,17 +2941,25 @@ struct PreparedForward {
     parts: http::request::Parts,
     scope: OwnerScope,
     service_id: Uuid,
+    ask: Ask,
     export: HttpForwardExport,
     config: BridgeConfig,
-    /// The body length the head declares.
-    declared: Option<u64>,
+    /// What the exit gets of `parts`, which stay as they are from here on.
+    ingress: IngressRequest,
     exchange_deadline: tokio::time::Instant,
 }
 
 impl PreparedForward {
+    /// The body length the head declares.
+    const fn declared(&self) -> Option<u64> {
+        self.ingress.head.body_length
+    }
+
     fn opening(&self, is_http_proxy: bool, body: &axum::body::Body) -> HttpOpening {
-        match (is_http_proxy, &self.parts.method, self.declared) {
+        match (is_http_proxy, &self.parts.method, self.declared()) {
             (false, _, _) => HttpOpening::Ordinary,
+            (true, &http::Method::CONNECT, _) => HttpOpening::Connect,
+            _ if self.parts.extensions.get::<WithoutOffer>().is_some() => HttpOpening::Proxy,
             (true, &http::Method::GET | &http::Method::HEAD, None | Some(0))
                 if http_body::Body::is_end_stream(body) =>
             {
@@ -2877,6 +2988,7 @@ fn prepare_forward(
         exports,
         validated,
         device_id,
+        ask,
         websocket,
         addressed,
         ..
@@ -2963,21 +3075,21 @@ fn prepare_forward(
     // A head the bridge would refuse is refused here, before any owner
     // route, peer stream or tunnel stream exists: a malformed or forbidden
     // head must not amplify into peer→owner→device admission work.
-    let declared =
-        match tunnel_http_bridge::normalize::request_head(&parts, &export.profile.request) {
-            Ok(normalized) => normalized.head.body_length,
-            Err(error) => {
-                state
-                    .handle
-                    .http_forward_diagnostics()
-                    .record_ingress_rejection();
-                return Err(ingress_head_rejection(
-                    error,
-                    &parts.headers,
-                    &export.profile.request.headers,
-                ));
-            }
-        };
+    let ingress = match tunnel_http_bridge::normalize::request_head(&parts, &export.profile.request)
+    {
+        Ok(ingress) => ingress,
+        Err(error) => {
+            state
+                .handle
+                .http_forward_diagnostics()
+                .record_ingress_rejection();
+            return Err(ingress_head_rejection(
+                error,
+                &parts.headers,
+                &export.profile.request.headers,
+            ));
+        }
+    };
 
     // The exchange never outlives the consumer's verified token.
     let token_remaining = (validated.expires_at - Utc::now())
@@ -3018,9 +3130,10 @@ fn prepare_forward(
         parts,
         scope: OwnerScope::new(grant.tenant_id, device_id),
         service_id,
+        ask,
         export,
         config,
-        declared,
+        ingress,
         exchange_deadline,
     };
     Ok((prepared, grant))
@@ -3042,12 +3155,81 @@ async fn owner_route(
     Ok(Some((peer, route)))
 }
 
-async fn http_forward_route_inner(
+/// M3-11: a refused credential names the protected-resource metadata, so a
+/// standard MCP client can discover how to authenticate. The refusal itself is
+/// the one every route gives.
+fn refused_credential(
+    error: &OidcError,
+    exports: &HttpForwardExports,
+    oidc: &tunnel_catalog::OidcVerifier,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> Response {
+    let mut response = consumer_authentication_response(error, "http-forward");
+    if let Some(challenge) = authorization::bearer_challenge(
+        authorization::resource_origin(exports, headers, uri).as_deref(),
+        &authorization::resource_path(exports, uri),
+        error,
+        &authorization::scopes_supported(oidc),
+    ) {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge);
+    }
+    response
+}
+
+/// On the answer of a call that the exit refused because its offer had ended.
+/// Nothing of the call ran.
+#[derive(Clone, Copy)]
+struct OfferExpired;
+
+/// On a call that is opened once more, now without an offer.
+#[derive(Clone, Copy)]
+struct WithoutOffer;
+
+/// Forward one call. A read whose offer reached the exit too late is opened
+/// once more in the ordinary way (task row WAIT-05). It has no body, and the
+/// exit said that it admitted nothing. The second time starts from the
+/// caller's own head, so the token, the grant and the owner are read again.
+///
+/// Not an `async fn`: a call that waits for its place is held in one, and
+/// that would keep room for the request twice.
+fn http_forward_route_inner(
+    state: HttpState,
+    request: Request,
+    target: PublicForwardTarget,
+) -> impl Future<Output = Response> {
+    let read = matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+        && matches!(target, PublicForwardTarget::HttpProxy)
+        && state.limits.http_open_reservations
+        && http_body::Body::is_end_stream(request.body());
+    let (request, again) = if read {
+        let (parts, body) = request.into_parts();
+        let mut again = Box::new((state.clone(), parts.clone()));
+        again.1.extensions.insert(WithoutOffer);
+        (Request::from_parts(parts, body), Some(again))
+    } else {
+        (request, None)
+    };
+    forward_once(state, request, target).then(move |response| match again {
+        Some(again) if response.extensions().get::<OfferExpired>().is_some() => {
+            tracing::debug!(phase = "http_forward_offer_expired_reopen");
+            let (state, parts) = *again;
+            let request = Request::from_parts(parts, axum::body::Body::empty());
+            let target = PublicForwardTarget::HttpProxy;
+            Either::Left(Box::pin(forward_once(state, request, target)))
+        }
+        _ => Either::Right(std::future::ready(response)),
+    })
+}
+
+async fn forward_once(
     state: HttpState,
     mut request: Request,
     target: PublicForwardTarget,
 ) -> Response {
-    let mut stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
+    let stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
@@ -3068,10 +3250,7 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     }
-    let Ok(mut permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
-    };
-    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    let (Some(_), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
         return gateway_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "AUTHORIZATION_UNAVAILABLE",
@@ -3080,25 +3259,110 @@ async fn http_forward_route_inner(
     };
     // Only this process can have attached one: see `Addressed`.
     let addressed = request.extensions_mut().remove::<Addressed>();
+    // Nor can a CONNECT come here from outside: `connect::serve` makes it.
+    let connects = request.method() == http::Method::CONNECT
+        && (addressed.is_some() || request.extensions().get::<connect::Opening>().is_some());
     let headers = request.headers();
     let authorization = match &addressed {
         Some(addressed) => Cow::Owned(format!("Bearer {}", addressed.bearer)),
         None => Cow::Borrowed(bearer(headers)),
     };
+    // The caller is known before the call takes a place here, so a request
+    // without a valid token never holds one.
+    let (claims, permit) = match state.enter(oidc, &authorization).await {
+        Ok(entered) => entered,
+        Err(NotEntered::Full) => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
+        Err(NotEntered::Unready) => return cluster_unready_error(),
+        Err(NotEntered::Refused(error)) => {
+            return refused_credential(&error, &exports, oidc, headers, request.uri());
+        }
+    };
+    drop(authorization);
+    // What a running call needs is large, and a waiting one does without it.
+    let known = KnownCall {
+        exports,
+        target,
+        addressed,
+        connects,
+        claims,
+        permit,
+        stage_start,
+    };
+    Box::pin(forward_with_place(state, request, known)).await
+}
+
+/// A call whose caller is known and which has one of the relay's places.
+struct KnownCall {
+    exports: Arc<HttpForwardExports>,
+    target: PublicForwardTarget,
+    addressed: Option<Addressed>,
+    connects: bool,
+    claims: tunnel_catalog::ValidatedClaims,
+    permit: OwnedSemaphorePermit,
+    stage_start: Option<Instant>,
+}
+
+/// Forward one call and tell its exit's counts, where calls are counted, how
+/// it was answered.
+async fn forward_with_place(state: HttpState, request: Request, known: KnownCall) -> Response {
+    let mut watch = None;
+    let connects = known.connects;
+    let response = forward_known_call(state, request, known, &mut watch).await;
+    if let Some(watch) = watch {
+        let status = response.status().as_u16();
+        let of_target = connects
+            && missed(status)
+            && response
+                .extensions()
+                .get::<tunnel_http_bridge::FromDevice>()
+                .is_some();
+        if of_target {
+            watch.answered_of_target();
+        } else {
+            watch.answered(failed(status));
+        }
+    }
+    response
+}
+
+async fn forward_known_call(
+    state: HttpState,
+    request: Request,
+    known: KnownCall,
+    watch: &mut Option<Arc<CallWatch>>,
+) -> Response {
+    let KnownCall {
+        exports,
+        target,
+        addressed,
+        connects,
+        claims,
+        mut permit,
+        mut stage_start,
+    } = known;
+    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+        return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched");
+    };
+    let proxy_only = is_http_proxy_only(&exports);
+    let headers = request.headers();
     // Parse the selector once. Keep malformed-target errors behind the
     // bearer challenge. Only a scoped and verified request can combine the
-    // identity and selection reads, and a group's only on a local-only relay.
+    // identity and selection reads.
     let proxy = if let Some(addressed) = &addressed {
         addressed_target(addressed, request.version(), request.uri())
             .ok()
-            .map(|target| (target, false))
+            .map(|target| (target, if connects { Ask::Connect } else { Ask::Http }))
+    } else if connects {
+        selected_target(request.version(), request.uri(), headers)
+            .ok()
+            .map(|target| (target, Ask::Connect))
     } else if proxy_only {
         validate_proxy_credentials(headers)
             .ok()
             .and_then(|workload| {
                 parse_http_proxy_target(request.method(), request.version(), request.uri(), headers)
                     .ok()
-                    .map(|target| (target, workload))
+                    .map(|target| (target, if workload { Ask::Workload } else { Ask::Http }))
             })
     } else {
         None
@@ -3119,94 +3383,77 @@ async fn http_forward_route_inner(
         }
         (None, PublicForwardTarget::HttpProxy) => None,
     };
-    let mut group_budget = None;
-    let read_start = crate::routing::AuthorityReadStart::here();
-    let authentication =
-        match (&proxy, pinned_target) {
-            (_, Some((device_id, service_id))) => {
-                let query = tunnel_catalog::ServiceQuery::Device {
-                    device_id,
-                    service_id,
-                    operation: crate::HTTP_FORWARD_OPERATION,
-                    owner: state.peer.is_some(),
-                };
-                oidc.authenticate_for_service(&**catalog, &authorization, None, query)
-                    .await
-            }
-            (
-                Some((
-                    HttpProxyTarget {
-                        selector: HttpProxySelector::Group(group),
-                        service_id,
-                        ..
-                    },
-                    workload,
-                )),
-                None,
-            ) if state.peer.is_none() => {
-                let budget =
-                    super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
-                group_budget = Some(budget);
-                let caps = super::exit_node_group::group_capabilities(*group);
-                let query = tunnel_catalog::ServiceQuery::Group(
-                    super::exit_node_group::group_query(*service_id, *group, *workload, &caps),
-                );
-                let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
-                match budget.run(verify).await {
-                    Ok(auth) => auth,
-                    Err(response) => return response,
-                }
-            }
-            _ => oidc
-                .authenticate_for_scope(
-                    &**catalog,
-                    &authorization,
-                    None,
-                    crate::HTTP_FORWARD_OPERATION,
-                )
+    let asked = match &proxy {
+        Some((_, ask)) => *ask,
+        None if connects => Ask::Connect,
+        None => Ask::Http,
+    };
+    // The time to choose begins with the read of the caller, also when that
+    // read brings no group. An exit from a kept list is chosen before it.
+    let (mut prefetched, mut chosen) = (None, None);
+    let mut read_start = crate::routing::AuthorityReadStart::here();
+    let authentication = match (&proxy, pinned_target) {
+        (_, Some((device_id, service_id))) => {
+            let query = tunnel_catalog::ServiceQuery::Device {
+                device_id,
+                service_id,
+                operation: asked.operation(),
+                owner: state.peer.is_some(),
+            };
+            oidc.resolve_for_service(&**catalog, claims, None, query)
                 .await
-                .map(|v| (v, None)),
-        };
+        }
+        (
+            Some((
+                HttpProxyTarget {
+                    selector: HttpProxySelector::Group(group),
+                    service_id,
+                    ..
+                },
+                ask,
+            )),
+            None,
+        ) => {
+            let budget =
+                super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
+            let named = Named {
+                group: *group,
+                service: *service_id,
+                ask: *ask,
+            };
+            let identify = identify(&state, oidc, &**catalog, claims, named);
+            match budget.run(identify).await {
+                Ok(admitted) => admitted.map(|it| {
+                    read_start = it.since;
+                    let read = match it.read {
+                        GroupRead::Exit(selection) => {
+                            chosen = Some(selection);
+                            None
+                        }
+                        GroupRead::All(read) => read.map(|read| (read, it.since)),
+                    };
+                    prefetched = Some(Prefetched { budget, read });
+                    (it.caller, None)
+                }),
+                Err(response) => return response,
+            }
+        }
+        _ => oidc
+            .resolve_for_scope(&**catalog, claims, None, asked.operation())
+            .await
+            .map(|v| (v, None)),
+    };
     let (validated, read) = match authentication {
         Ok(value) => value,
-        Err(error) => {
-            // M3-11: a refused credential names the protected-resource
-            // metadata, so a standard MCP client can discover how to
-            // authenticate.  The refusal itself is unchanged.
-            let mut response = consumer_authentication_response(&error, "http-forward");
-            let origin = authorization::resource_origin(&exports, headers, request.uri());
-            if let Some(challenge) = authorization::bearer_challenge(
-                origin.as_deref(),
-                &authorization::resource_path(&exports, request.uri()),
-                &error,
-                &authorization::scopes_supported(oidc),
-            ) {
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, challenge);
-            }
-            return response;
-        }
+        Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
     };
-    let (pinned, candidates) = match (proxy.as_ref().map(|(t, _)| t.selector), group_budget, read) {
-        (_, _, None) => (None, None),
-        (
-            Some(HttpProxySelector::Group(_)),
-            Some(budget),
-            Some(tunnel_catalog::ServiceRead::Group(snapshot)),
-        ) => (None, Some((budget, snapshot))),
-        (_, None, Some(tunnel_catalog::ServiceRead::Device(snapshot)))
-            if pinned_target.is_some() =>
-        {
-            (Some(snapshot), None)
+    let mut pinned = match read {
+        None => None,
+        Some(tunnel_catalog::ServiceRead::Device(snapshot)) if pinned_target.is_some() => {
+            Some(snapshot)
         }
-        _ => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
+        Some(_) => return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched"),
     };
-    // Read with the grant and used only once that grant is judged below.
-    let mut owner_read = pinned
-        .as_ref()
-        .and_then(|read| read.owner.clone())
-        .map(|owner| (owner, read_start));
     let identity_us = proxy_stage_us(&mut stage_start);
     let bearer_token = match &addressed {
         Some(addressed) => addressed.bearer.to_string(),
@@ -3214,7 +3461,7 @@ async fn http_forward_route_inner(
     };
     // Set for a call that waited. It ends once the owner answers the OPEN.
     let mut wait: Option<ExitWait> = None;
-    let (device_id, service, proxy_path, group, workload) = match target {
+    let (device_id, service, proxy_path, group, ask) = match target {
         PublicForwardTarget::ServicePath { device, service } => {
             let Ok(id) = parse_uuid(&device) else {
                 return error_response(
@@ -3224,26 +3471,31 @@ async fn http_forward_route_inner(
                     "not_dispatched",
                 );
             };
-            (id, service, None, None, false)
+            (id, service, None, None, Ask::Http)
         }
         PublicForwardTarget::HttpProxy => {
-            let Some((target, workload)) = proxy else {
+            let Some((target, ask)) = proxy else {
                 return proxy_target_error();
             };
             let (device_id, group) = match target.selector {
                 HttpProxySelector::ExitNode(id) => (id, None),
                 HttpProxySelector::Group(group_id) => {
-                    let choice = super::exit_node_group::select_device(
-                        &state,
-                        &validated.consumer,
-                        group_id,
-                        target.service_id,
-                        workload,
-                        None,
-                        candidates,
-                    )
-                    .await;
-                    let selection = match choice {
+                    let choice = match chosen.take() {
+                        Some(selection) => Ok(Choice::Selected(selection)),
+                        None => {
+                            super::exit_node_group::select_device(
+                                &state,
+                                &validated.consumer,
+                                group_id,
+                                target.service_id,
+                                ask,
+                                None,
+                                prefetched.take(),
+                            )
+                            .await
+                        }
+                    };
+                    let mut selection = match choice {
                         Ok(Choice::Selected(selection)) => selection,
                         // The exact service and grant are read after this wait.
                         Ok(Choice::Full { scope, exits }) => {
@@ -3260,6 +3512,7 @@ async fn http_forward_route_inner(
                         }
                         Err(response) => return response,
                     };
+                    pinned = selection.read.take();
                     (selection.device, Some((group_id, selection.permit)))
                 }
             };
@@ -3268,7 +3521,7 @@ async fn http_forward_route_inner(
                 target.service_id.to_string(),
                 Some(target.path_and_query),
                 group,
-                workload,
+                ask,
             )
         }
     };
@@ -3288,12 +3541,37 @@ async fn http_forward_route_inner(
         device_id,
         service: &service,
         group: group.as_ref().map(|(id, _)| *id),
-        workload,
+        ask,
         websocket,
         addressed: addressed.is_some(),
     };
+    // Read with the grant and used only once that grant is judged.
+    let mut owner_read = pinned
+        .as_mut()
+        .and_then(|read| read.owner.take())
+        .map(|owner| (owner, read_start));
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,
+        Err(response) => {
+            if let Some(wait) = &mut wait {
+                wait.refused(response.status());
+            }
+            return response;
+        }
+    };
+    // An address has its own count of them, by account.
+    let caller = (authorized.grant.tenant_id, validated.consumer.principal_id);
+    let place = |exit| {
+        if !connects || addressed.is_some() {
+            return Ok(None);
+        }
+        match state.connects.take(&state.limits, caller, exit) {
+            Some(place) => Ok(Some(Arc::new(place))),
+            None => Err(admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS)),
+        }
+    };
+    let mut held_place = match place(device_id) {
+        Ok(place) => place,
         Err(response) => {
             if let Some(wait) = &mut wait {
                 wait.refused(response.status());
@@ -3308,16 +3586,25 @@ async fn http_forward_route_inner(
             let tenant = authorized.grant.tenant_id;
             match state
                 .scoped_admission
-                .try_acquire(
-                    OwnerScope::new(tenant, device_id),
+                .try_call(
+                    Behind {
+                        exit: OwnerScope::new(tenant, device_id),
+                        service: authorized.service_id,
+                    },
                     validated.consumer.principal_id,
                 )
                 .await
             {
                 Some(permit) => permit,
                 None if proxy_path.is_some() => {
-                    let waited =
-                        wait_for_exit(&state, permit, &validated.consumer, device_id).await;
+                    let waited = wait_for_exit(
+                        &state,
+                        permit,
+                        &validated.consumer,
+                        device_id,
+                        authorized.service_id,
+                    )
+                    .await;
                     let Waited {
                         permit: relay,
                         selection,
@@ -3344,16 +3631,41 @@ async fn http_forward_route_inner(
             }
         }
     };
+    // The grant was read after the wait, and the token's key can have been
+    // withdrawn during it.
+    if let Some(wait) = &mut wait
+        && let Err(error) = oidc.identify(&format!("Bearer {bearer_token}"))
+    {
+        let headers = request.headers();
+        let response = refused_credential(&error, &exports, oidc, headers, request.uri());
+        wait.refused(response.status());
+        return response;
+    }
     let (mut parts, mut body) = request.into_parts();
     let is_http_proxy = proxy_path.is_some();
     let mut retry = Retry::default();
     let mut known_route = None;
     let mut admission_us = 0;
+    // For whoever carries the connection, to ask whether it may go on.
+    let admitted = |prepared: &PreparedForward, place| {
+        connects.then(|| connect::Admitted {
+            consumer: validated.consumer.clone(),
+            device_id: prepared.scope.device_id,
+            service_id: prepared.service_id,
+            place,
+        })
+    };
     // Nothing has left the caller's body until this loop ends. Only a call
     // that waited for its slot, or whose exit is on its way to another relay,
     // runs it more than once. The loop can end before a remote owner has
     // answered. Its refusal then comes further down.
     let (prepared, registration, opening) = loop {
+        // A call that moved to another exit leaves a refusal behind.
+        if let Some(left) = std::mem::replace(watch, scope_permit.watch.clone())
+            && !watch.as_ref().is_some_and(|now| Arc::ptr_eq(now, &left))
+        {
+            left.answered(true);
+        }
         let spare = (wait.is_some() || state.peer.is_some()).then(|| parts.clone());
         let (prepared, grant) =
             match prepare_forward(&state, &target, proxy_path.as_deref(), parts, authorized) {
@@ -3423,12 +3735,13 @@ async fn http_forward_route_inner(
                     } else {
                         RequestStart::AtOnce
                     },
+                    watch.as_ref(),
                 )
                 .await
             }
             Err(error) => Err(OpenRefusal::Peer(error)),
         };
-        let refusal = match opened {
+        let (refusal, unsent) = match opened {
             Ok(opened) => {
                 if let Some(wait) = &mut wait {
                     wait.end(WaitOutcome::Admitted);
@@ -3441,15 +3754,17 @@ async fn http_forward_route_inner(
                     Opened::Remote(remote) => remote,
                 };
                 let permits = (permit, scope_permit);
+                let admitted = admitted(&prepared, held_place.clone());
                 let sent = forward_remote(&state, remote, prepared, body, permits).await;
                 let unread = match sent {
-                    Ok(response) => return response,
+                    Ok(response) => return connect::admit(response, admitted),
                     Err(unread) => *unread,
                 };
                 (body, permit, scope_permit) = (unread.body, unread.relay, unread.slot);
-                unread.refusal
+                (unread.refusal, false)
             }
-            Err(refusal) => refusal,
+            // The request follows only an open that succeeded.
+            Err(refusal) => (refusal, true),
         };
         let Some(spare) = spare else {
             return refusal.into_response();
@@ -3458,6 +3773,7 @@ async fn http_forward_route_inner(
             scope,
             owner,
             refusal,
+            unsent,
         };
         let held = Held {
             relay: permit,
@@ -3469,12 +3785,21 @@ async fn http_forward_route_inner(
         {
             Ok(next) => {
                 permit = next.permit;
+                // A group's call can go on at another exit.
+                if target.device_id != scope.device_id {
+                    drop(held_place.take());
+                    held_place = match place(target.device_id) {
+                        Ok(place) => place,
+                        Err(response) => return response,
+                    };
+                }
                 (authorized, known_route) = (next.authorized, Some(next.route));
             }
             Err(response) => return response,
         }
         parts = spare;
     };
+    let admitted = admitted(&prepared, held_place);
     let (from_device_tx, from_device_rx, response_handoff) = channel(HANDOFF_CAPACITY);
 
     let PreparedForward {
@@ -3484,12 +3809,13 @@ async fn http_forward_route_inner(
             device_id: _,
         },
         service_id,
+        ask: _,
         export,
         config,
-        declared,
+        ingress,
         exchange_deadline: _,
     } = prepared;
-    let write_mode = ActorWriteMode::for_request(is_http_proxy, declared);
+    let write_mode = ActorWriteMode::for_request(is_http_proxy, ingress.head.body_length);
     let request = http::Request::from_parts(parts, body);
     let diagnostics = state.handle.http_forward_diagnostics().clone();
 
@@ -3524,7 +3850,8 @@ async fn http_forward_route_inner(
     let (writer, reader, signal_task, freeze) = carriers(&state.handle, registration, write_mode);
     let outbound = tokio::spawn(pump_outbound(to_device_rx, writer));
     let inbound = tokio::spawn(pump_inbound(reader, from_device_tx));
-    let (exchange, head) = begin_paused(
+    let (exchange, head) = begin_normalized(
+        ingress,
         request,
         export.profile,
         config.with_body_zstd(body_zstd),
@@ -3630,7 +3957,7 @@ async fn http_forward_route_inner(
                 proxy_stage_us(&mut stage_start),
             ]);
     }
-    response.map(axum::body::Body::new)
+    connect::admit(response.map(axum::body::Body::new), admitted)
 }
 
 /// A call that its remote owner refused before anything of it ran, with all
@@ -3679,9 +4006,10 @@ async fn forward_remote(
                 device_id,
             },
         service_id: _,
+        ask: _,
         export,
         config,
-        declared: _,
+        ingress,
         exchange_deadline,
     } = prepared;
     // Whatever goes to an owner before its answer can be taken back until then.
@@ -3727,6 +4055,7 @@ async fn forward_remote(
                 request_id: request_id.clone(),
                 body_zstd: body_zstd.clone(),
                 tell,
+                watch: slot.watch.clone(),
             }));
             let recv = OwnerRecv {
                 recv,
@@ -3751,7 +4080,8 @@ async fn forward_remote(
     let outbound = tokio::spawn(pump_outbound(to_device_rx, hop_writer));
     let inbound = tokio::spawn(pump_inbound(hop_reader, from_device_tx));
     request.extensions_mut().insert(body_zstd.clone());
-    let (exchange, mut head) = begin_paused(
+    let (exchange, mut head) = begin_normalized(
+        ingress,
         request,
         export.profile,
         config.with_body_zstd(body_zstd.get() != Some(false)),
@@ -3896,8 +4226,11 @@ async fn explain_interruption<B>(
     result_status: &watch::Receiver<Option<ResultDetail>>,
 ) -> Option<Response> {
     let uncertain = interrupted_with_unknown_outcome(response);
+    // Besides a refusal, this gives the proof that nothing ran time to come.
     let refusal = if uncertain && fixed_post {
-        open_refusal.wait(RESULT_STATUS_GRACE).await
+        let told = open_refusal.refused();
+        let _ = tokio::time::timeout_at(open_refusal.grace_ends(), told).await;
+        open_refusal.get().copied()
     } else {
         open_refusal.get().copied()
     };
@@ -3960,6 +4293,11 @@ pub(crate) fn open_refusal_response(open_refusal: Option<&str>) -> Option<Respon
         )),
         "RESOURCE_EXHAUSTED" => Some(echo_capacity_response()),
         "DEVICE_REJECTED" => Some(failure_outcome("DEVICE_REJECTED", "not_dispatched")),
+        crate::actor::OFFER_EXPIRED_CODE => {
+            let mut response = failure_outcome("DEVICE_REJECTED", "not_dispatched");
+            response.extensions_mut().insert(OfferExpired);
+            Some(response)
+        }
         _ => None,
     }
 }
@@ -4054,7 +4392,8 @@ async fn open_remote_http_exchange(
     bearer_token: &str,
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
-    ask_body_zstd: bool,
+    hints: ForwardHints,
+    operation: &str,
 ) -> Result<PeerExchange, PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
@@ -4067,13 +4406,13 @@ async fn open_remote_http_exchange(
         None,
         InternalRequest::ConsumerStreams(tunnel_cluster::envelope::ConsumerStreamsRequest {
             stream_id: request_id,
-            required_scope: crate::HTTP_FORWARD_OPERATION.to_owned(),
+            required_scope: operation.to_owned(),
             bearer,
             bytes: Vec::new(),
         }),
     );
     let exchange = peer
-        .open_with_diagnostics(route, envelope, diagnostic, ask_body_zstd)
+        .open_forwarded_http(route, envelope, diagnostic, hints)
         .await?;
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
     Ok(exchange)
@@ -4149,6 +4488,14 @@ struct PendingAnswer {
     /// Told before any response bytes are read.
     body_zstd: BodyZstdAnswer,
     tell: tokio::sync::oneshot::Sender<Option<EarlyRefusal>>,
+    watch: Option<Arc<CallWatch>>,
+}
+
+/// Keep what an owner says of its exit, where calls are counted.
+fn hear_exit(watch: Option<&Arc<CallWatch>>, accepted: &http::Response<()>) {
+    if let (Some(watch), Some(told)) = (watch, accepted.extensions().get()) {
+        watch.hear(*told);
+    }
 }
 
 /// Whether an ingress hop's owner has admitted the request.
@@ -4207,6 +4554,7 @@ impl PeerRecvHalf for OwnerRecv {
         let (next, unanswered) = match head {
             Ok(None) => (OwnerAnswer::GivenUp, None),
             Ok(Some(Ok(response))) => {
+                hear_exit(pending.watch.as_ref(), &response);
                 open_retry::tell_body_zstd(
                     &pending.handle,
                     pending.asked_body_zstd,
@@ -4363,6 +4711,8 @@ pub(crate) async fn handle_peer_http_stream(
     consumer_expires_at: chrono::DateTime<Utc>,
     fault: &PeerFaultObserver,
     export: Option<HttpForwardExport>,
+    connects: bool,
+    watch_exit: Option<Arc<CallWatch>>,
 ) -> Result<(), PeerRuntimeError> {
     let Some(export) = export else {
         tracing::debug!(phase = "http_forward_owner_without_profile");
@@ -4397,6 +4747,12 @@ pub(crate) async fn handle_peer_http_stream(
     };
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
     let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
+    let opening = if connects {
+        HttpOpening::Connect
+    } else {
+        ForwardHints::opening(request.request().headers())
+    };
+    let ingress_reopens = ForwardHints::reopens(request.request().headers());
     let mut registration = match handle
         .open_http_stream(
             consumer,
@@ -4404,7 +4760,7 @@ pub(crate) async fn handle_peer_http_stream(
             service_id,
             grant,
             consumer_expires_at,
-            HttpRoute::Forwarded(request_id.clone()),
+            HttpRoute::Forwarded(request_id.clone(), opening),
             asked_body_zstd == PeerBodyZstd::V1 && export.body_zstd,
         )
         .await
@@ -4467,7 +4823,10 @@ pub(crate) async fn handle_peer_http_stream(
         admission_context.clone(),
     );
     let (mut send, recv) = request.split();
-    if let Err(error) = send.accept_http_stream(body_zstd).await {
+    if let Err(error) = send
+        .accept_http_stream(body_zstd, watch_exit.as_ref().map(|watch| watch.tell()))
+        .await
+    {
         let _ = handle
             .close_echo_stream_with_cause(key, stream_id, operation_id, None)
             .await;
@@ -4483,7 +4842,9 @@ pub(crate) async fn handle_peer_http_stream(
     let (hop_writer, hop_reader, hop) = spawn_peer_hop(send, recv, deadline, aggregate);
     // A refused OPEN is told to the ingress before this direction's RESET
     // (task row M6-C213).
-    let hop_writer = hop_writer.with_open_refusal(registration.base.open_refusal_handle());
+    let hop_writer = hop_writer
+        .with_open_refusal(registration.base.open_refusal_handle())
+        .with_peer_reopens(ingress_reopens);
     // Publish the owner end of this hop's live pair for the duration of the
     // exchange, so simultaneity is observable before the record exists
     // (task row M8-C22).
@@ -4520,6 +4881,7 @@ pub(crate) async fn handle_peer_http_stream(
         Arc::clone(&verdict),
         up_tx.clone(),
     )
+    .with_watch(watch_exit)
     .with_body_zstd(body_zstd);
     let up_in = tokio::spawn(pump_inbound_shared(hop_reader, up_tx));
     let up_out = tokio::spawn(pump_outbound(
@@ -4629,6 +4991,7 @@ pub(crate) async fn handle_peer_http_stream(
 mod tests {
     use super::*;
     use tunnel_cluster::peer_frame::StreamBudget;
+    use tunnel_http_bridge::begin_paused;
 
     /// What the caller of a call to a silent exit leaves behind.
     #[derive(Clone, Copy, Debug)]
@@ -4836,18 +5199,23 @@ mod tests {
             code: HttpErrorCode::StreamInterrupted.as_str().to_owned(),
             execution: Execution::NotDispatched.as_str().to_owned(),
         };
+        let refusal = crate::actor::StreamOpenRefusal::default();
         let (tx, mut status) = watch::channel(None);
-        let (detail, ()) = tokio::join!(detail_with_status(stale, &mut status), async {
+        let (detail, ()) = tokio::join!(detail_with_status(stale, &mut status, &refusal), async {
             tokio::time::sleep(RESULT_STATUS_GRACE / 2).await;
             tx.send(Some(proof.clone())).expect("late control");
         });
         assert_eq!(detail.code, HttpErrorCode::StreamInterrupted);
         assert_eq!(detail.execution, Execution::NotDispatched);
         assert_eq!(reset_reason_for(detail), reset_reason::ADAPTER_FAILURE);
-        assert_eq!(detail_with_status(stale, &mut status).await, detail);
+        assert_eq!(
+            detail_with_status(stale, &mut status, &refusal).await,
+            detail
+        );
 
+        let refusal = crate::actor::StreamOpenRefusal::default();
         let (tx, mut status) = watch::channel(None);
-        let (missing, ()) = tokio::join!(detail_with_status(stale, &mut status), async {
+        let (missing, ()) = tokio::join!(detail_with_status(stale, &mut status, &refusal), async {
             tokio::time::sleep(RESULT_STATUS_GRACE * 2).await;
             tx.send(Some(proof)).expect("too late");
         });
@@ -4858,7 +5226,10 @@ mod tests {
             execution: Execution::NotDispatched.as_str().to_owned(),
         }))
         .expect("unknown status");
-        assert_eq!(detail_with_status(stale, &mut status).await, missing);
+        assert_eq!(
+            detail_with_status(stale, &mut status, &refusal).await,
+            missing
+        );
         // The owner translates a device reset into a peer hop record.
         // Preserve dispatch knowledge exactly in both directions.
         for verdict in [detail, missing] {
@@ -5496,6 +5867,56 @@ mod tests {
         assert!(!manifest.contains("test-fixtures"), "the feature is gone");
     }
 
+    /// A peer whose own terminal never comes, and a stream that says how it was
+    /// ended.
+    struct Unanswered {
+        ended: Arc<std::sync::OnceLock<HopWriterEnd>>,
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    impl PeerSendHalf for Unanswered {
+        fn send_record<'a>(
+            &'a mut self,
+            _: &'a [&'a [u8]],
+        ) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + 'a {
+            async { Ok(()) }
+        }
+
+        fn finish(&mut self) -> impl Future<Output = Result<(), PeerRuntimeError>> + Send + '_ {
+            async {
+                let _ = self.ended.set(HopWriterEnd::Finish);
+                Ok(())
+            }
+        }
+
+        fn cancel(&mut self) {
+            let _ = self.ended.set(HopWriterEnd::Cancel);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_whole_direction_is_finished_though_its_peer_never_ends_the_other() {
+        for whole in [true, false] {
+            let ended = Arc::default();
+            let send = Unanswered {
+                ended: Arc::clone(&ended),
+            };
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+            let (mut writer, _reader, hop) =
+                spawn_peer_hop(send, Stalled, deadline, unshared_aggregate());
+            if whole {
+                writer.finish().await.expect("fin");
+                drop(writer);
+            } else {
+                // Still held by whoever writes, and not done.
+                std::mem::forget(writer);
+            }
+            hop.finish(RELAY_TERMINAL_GRACE).await;
+            let expected = [HopWriterEnd::Cancel, HopWriterEnd::Finish][usize::from(whole)];
+            assert_eq!(ended.get(), Some(&expected));
+        }
+    }
+
     /// An in-memory peer request direction.  The "network" is unbounded:
     /// only the hop credit and the per-peer aggregate may bound it.
     struct FakeSend {
@@ -5720,7 +6141,7 @@ mod tests {
             assert_eq!(decode_hop(encode_hop(&record)), Some(record));
         }
         assert_eq!(decode_hop(vec![TAG_REFUSED]), None);
-        assert_eq!(decode_hop(vec![TAG_REFUSED, 3]), None);
+        assert_eq!(decode_hop(vec![TAG_REFUSED, 4]), None);
         assert_eq!(decode_hop(vec![TAG_REFUSED, 0, 0]), None);
         assert_eq!(
             decode_hop(encode_hop(&HopRecord::Refused("AUTHORIZATION_REVOKED"))),
@@ -5762,6 +6183,130 @@ mod tests {
                 "{refusal:?}"
             );
         }
+    }
+
+    /// An ingress of an older version, or one that does not open a call once
+    /// more, gets the refusal that it knows.
+    #[tokio::test]
+    async fn wait05_only_an_ingress_that_reopens_hears_of_a_late_offer() {
+        use crate::actor::OFFER_EXPIRED_CODE;
+        for (reopens, told) in [(true, OFFER_EXPIRED_CODE), (false, "DEVICE_REJECTED")] {
+            let (writer, mut pair) = refusal_hop_pair();
+            let published = crate::actor::StreamOpenRefusal::default();
+            published.set(OFFER_EXPIRED_CODE).expect("set once");
+            let writer = writer.with_open_refusal(published);
+            let mut writer = writer.with_peer_reopens(reopens);
+            writer
+                .reset(ResetDetail {
+                    code: HttpErrorCode::StreamInterrupted,
+                    execution: Execution::Unknown,
+                })
+                .await;
+            let _ = pair.receiver_reader.next().await;
+            let heard = pair._receiver.open_refusal_handle().get().copied();
+            assert_eq!(heard, Some(told));
+        }
+        // The consumer reads the same answer for both.
+        for code in [OFFER_EXPIRED_CODE, "DEVICE_REJECTED"] {
+            let answer = open_refusal_response(Some(code)).expect("an answer");
+            assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let late = answer.extensions().get::<OfferExpired>().is_some();
+            assert_eq!(late, code == OFFER_EXPIRED_CODE);
+            assert_eq!(
+                crate::http::open_refusal_close(Some(code)).map(|close| close.1),
+                Some("DEVICE_REJECTED")
+            );
+        }
+    }
+
+    /// A forwarded request can leave before its OPENED, so the exit's reset
+    /// of the early bytes can come before the refusal that explains it. The
+    /// owner waits for that refusal only while the OPENED has yet to come,
+    /// and with one deadline for all its waits.
+    #[tokio::test(start_paused = true)]
+    async fn wait02_only_an_undecided_early_request_waits_for_its_refusal() {
+        use crate::actor::{StreamOpenRefusal, UndecidedOpen};
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Refused,
+            Opened,
+            Nothing,
+        }
+        let half = RESULT_STATUS_GRACE / 2;
+        let told = Some("DEVICE_REJECTED");
+        for (early, status_wait, then, expected, waited) in [
+            // Reservations off, or no offer: no early bytes, so no wait.
+            (false, Duration::ZERO, Then::Nothing, None, Duration::ZERO),
+            // A real late refusal.
+            (true, Duration::ZERO, Then::Refused, told, half),
+            // The OPENED comes meanwhile: the reset had another cause.
+            (true, Duration::ZERO, Then::Opened, None, half),
+            (
+                true,
+                Duration::ZERO,
+                Then::Nothing,
+                None,
+                RESULT_STATUS_GRACE,
+            ),
+            // The wait for a status before it has used up some of the time.
+            (true, half, Then::Nothing, None, half),
+        ] {
+            let case = format!("early {early}, {status_wait:?} used, {then:?}");
+            let (writer, mut pair) = refusal_hop_pair();
+            let refusal = StreamOpenRefusal::default();
+            let undecided = early.then(|| UndecidedOpen::new(&refusal));
+            let _ = refusal.grace_ends();
+            tokio::time::sleep(status_wait).await;
+            let later = Arc::clone(&refusal);
+            let decision = tokio::spawn(async move {
+                tokio::time::sleep(half).await;
+                match then {
+                    Then::Refused => later.set("DEVICE_REJECTED").expect("set once"),
+                    Then::Opened => drop(undecided),
+                    // As when the session still knows nothing.
+                    Then::Nothing => std::mem::forget(undecided),
+                }
+            });
+            let started = tokio::time::Instant::now();
+            let mut writer = writer.with_open_refusal(refusal);
+            writer
+                .reset(ResetDetail {
+                    code: HttpErrorCode::StreamInterrupted,
+                    execution: Execution::Unknown,
+                })
+                .await;
+            assert!(
+                started.elapsed().abs_diff(waited) < Duration::from_millis(5),
+                "{case}"
+            );
+            assert!(matches!(
+                pair.receiver_reader.next().await,
+                CarrierEvent::Reset(_)
+            ));
+            let sent = pair._receiver.open_refusal_handle().get().copied();
+            assert_eq!(sent, expected, "{case}");
+            decision.await.expect("join");
+        }
+        // Already open when the reset comes.
+        let refusal = StreamOpenRefusal::default();
+        drop(UndecidedOpen::new(&refusal));
+        let started = tokio::time::Instant::now();
+        assert_eq!(refusal.wait().await, None);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// The refusal also ends the wait for a status that will not come.
+    #[tokio::test(start_paused = true)]
+    async fn wait02_a_refusal_ends_the_wait_for_a_status() {
+        let (_tx, mut status) = watch::channel(None);
+        let refusal = crate::actor::StreamOpenRefusal::default();
+        let started = tokio::time::Instant::now();
+        let reason = reset_reason::PROTOCOL;
+        let _ = tokio::join!(detail_with_status(reason, &mut status, &refusal), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            refusal.set("DEVICE_REJECTED").expect("set once");
+        });
+        assert!(started.elapsed() < Duration::from_millis(30));
     }
 
     /// M6-C213 control (Opus review of #237): DATA or FIN after a `Refused`
@@ -6932,5 +7477,46 @@ mod interruption_tests {
                 execution: Execution::NotDispatched,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod waiting_size_tests {
+    use super::*;
+
+    fn size2<A, B, R>(_: impl Fn(A, B) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    fn size3<A, B, C, R>(_: impl Fn(A, B, C) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    fn size4<A, B, C, D, R>(_: impl Fn(A, B, C, D) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    fn size5<A, B, C, D, E, R>(_: impl Fn(A, B, C, D, E) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    /// A handler is allocated whole when its request comes in, and a thousand
+    /// may wait for a place. What only a running call needs comes later.
+    #[test]
+    fn a_waiting_call_is_small() {
+        let sizes = [
+            ("proxy", size2(http_proxy_route)),
+            ("service", size3(http_forward_route)),
+            ("devices", size2(super::super::list_devices)),
+            ("services", size3(super::super::list_services)),
+            ("echo", size4(super::super::echo)),
+            ("stream", size4(super::super::echo_stream)),
+            ("descriptor", size4(super::super::fs::serve_descriptor)),
+            ("session", size5(super::super::fs::upgrade_session)),
+        ];
+        println!("{sizes:?}, running {}", size3(forward_with_place));
+        for (name, size) in sizes {
+            assert!(size <= 4_096, "{name} takes {size} bytes");
+        }
     }
 }

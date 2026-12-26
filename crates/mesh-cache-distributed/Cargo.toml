@@ -1,0 +1,37 @@
+[package]
+name = "mesh-cache-distributed"
+description = "Pluggable layered cache, peer lookup, placement, and optional Redis backing"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+redis = ["dep:redis-twin", "dep:bytes"]
+
+[dependencies]
+mesh-cache = { path = "../mesh-cache", features = ["store", "turn"] }
+redis-twin = { path = "../redis-twin", optional = true }
+bytes = { version = "1", optional = true }
+tokio = { version = "1.47", default-features = false, features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+bytes = "1"
+tokio = { version = "1.47", features = ["io-util", "net", "rt-multi-thread", "test-util"] }
+
+[[test]]
+name = "redis_commands"
+required-features = ["redis"]
+
+[[test]]
+name = "redis_live"
+required-features = ["redis"]
+
+[[example]]
+name = "redis"
+required-features = ["redis"]
+
+[lints.rust]
+unsafe_code = "forbid"

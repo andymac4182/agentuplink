@@ -67,7 +67,7 @@ small POST travel with its opening.
 | Becomes a setting | `pass_through` and `websockets` of a service of the HTTP proxy. For T3 Code that is all of `[http_proxy]` |
 | Stays, for T3 Code only | `crates/t3-connect`: its API, linking, activity and alerts. They are its contract, not proxying |
 | Stays, for every public address | Names, sign-in at the relay, joining, shares, held webhooks, `x-forwarded-*` |
-| Goes at the end | `io.rs` and most of `profile.rs` in `tunnel-connector`; the connection pool and `Line` in `tunnel-public/src/edge.rs`; `handler.rs` in the device's `connector`; `idle_timeout_seconds` and `idle_connections` |
+| Goes at the end | Most of `profile.rs` in `tunnel-connector`; the connection pool and `Line` in `tunnel-public/src/edge.rs`; `handler.rs` in the device's `connector`; `idle_timeout_seconds` and `idle_connections` |
 | Names left over | `t3-origin`, `t3md_` and two help texts in `tunnel-public`. The first two are in certificates, DNS and tokens in use, so new names have to be accepted beside them |
 
 Moving the origin of a device that is connected (`/origin`) still uses the

@@ -347,7 +347,7 @@ impl HttpFixture {
                     grant.service_id,
                     grant,
                     Utc::now() + Duration::seconds(30),
-                    super::HttpRoute::Forwarded("second".to_owned()),
+                    super::HttpRoute::Forwarded("second".to_owned(), super::HttpOpening::Ordinary),
                     true,
                 )
                 .await
@@ -910,7 +910,7 @@ async fn prepared_http_data_checks_a_full_replay_after_the_reader_consumes_it() 
     fixture
         .actor
         .handle(super::Command::InboundData {
-            carrier: fixture.carrier.clone(),
+            carrier: fixture.carrier.clone().into(),
             prepared: matching,
         })
         .await;
@@ -925,7 +925,7 @@ async fn prepared_http_data_checks_a_full_replay_after_the_reader_consumes_it() 
     fixture
         .actor
         .handle(super::Command::InboundData {
-            carrier: fixture.carrier.clone(),
+            carrier: fixture.carrier.clone().into(),
             prepared: conflicting,
         })
         .await;
@@ -2032,6 +2032,67 @@ async fn extended_http_keeps_excess_reserved_after_peer_reset_until_the_last_ack
     );
 }
 
+/// An exit's answer can carry the ACK of the request it answers. The relay
+/// holds that request's bytes until then, so with no other room left they
+/// make place for the answer, as they did when the ACK came in a frame of its
+/// own just before.
+#[tokio::test]
+async fn an_answer_finds_room_in_the_request_that_it_acknowledges() {
+    let mut fixture = HttpFixture::with_upload_replay().await;
+    let response = response_bytes();
+    let first = &response[..WINDOW / 2];
+    let second = &response[WINDOW / 2..];
+    for stream_id in 1..=SLOW_STREAMS as u64 {
+        fixture.response_data(stream_id, 1, first).await;
+        fixture.response_data(stream_id, 2, second).await;
+    }
+    fixture.assert_boundary();
+    let (_, data_limit) = fixture.session_budget();
+
+    let answered = SIBLING + 1;
+    let sent = fixture
+        .stream(answered)
+        .sequence
+        .direction(Direction::RelayToConnector)
+        .last_emitted();
+    fixture
+        .inbound(Frame::data(
+            fixture.key.epoch,
+            fixture.carrier.generation,
+            answered,
+            1,
+            sent,
+            first.to_vec(),
+        ))
+        .await;
+    assert!(
+        fixture
+            .drain_data()
+            .iter()
+            .all(|frame| frame.kind == FrameKind::Ack),
+        "the answer is taken"
+    );
+    let stream = fixture.stream(answered);
+    assert!(!stream.closed.is_cancelled());
+    assert_eq!(stream.budget_bytes, first.len(), "only the answer is left");
+    assert_eq!(
+        fixture.session_budget().0,
+        data_limit - WINDOW + first.len()
+    );
+
+    // An ACK that covers nothing new frees nothing: the lane is full again,
+    // and the answer that needs more is refused alone.
+    let (used, _) = fixture.session_budget();
+    assert!(
+        fixture.actor.sessions[&fixture.key.scope()]
+            .queue_budget
+            .reserve_data(data_limit - used)
+    );
+    let frames = fixture.response_data(TARGET, 1, first).await;
+    assert!(frames.iter().any(|frame| frame.kind == FrameKind::Reset));
+    assert!(fixture.actor.sessions.contains_key(&fixture.key.scope()));
+}
+
 #[tokio::test]
 async fn m4_47_exact_saturation_scopes_overload_and_forgets_only_target() {
     let mut fixture = HttpFixture::with_upload_replay().await;
@@ -2328,7 +2389,7 @@ async fn row_outcome(frames: &[Vec<u8>], cuts: &[usize], reading: bool) -> RowOu
         }
         f.actor
             .handle(super::Command::InboundFrames {
-                carrier: f.carrier.clone(),
+                carrier: f.carrier.clone().into(),
                 frames: batch.frames,
             })
             .await;
@@ -2522,7 +2583,7 @@ async fn an_answers_last_bytes_and_its_fin_reach_a_waiting_reader_in_one_go() {
     batch.push(&fin.encode().unwrap());
     f.actor
         .handle(super::Command::InboundFrames {
-            carrier: f.carrier.clone(),
+            carrier: f.carrier.clone().into(),
             frames: batch.frames,
         })
         .await;
@@ -2573,7 +2634,7 @@ async fn frames_behind_a_revoked_session_or_a_retired_carrier_do_nothing() {
     let carrier = f.carrier.clone();
     f.actor
         .handle(super::Command::InboundFrames {
-            carrier,
+            carrier: carrier.into(),
             frames: frames(),
         })
         .await;
@@ -2588,7 +2649,7 @@ async fn frames_behind_a_revoked_session_or_a_retired_carrier_do_nothing() {
     carrier.connection_id.push('x');
     f.actor
         .handle(super::Command::InboundFrames {
-            carrier,
+            carrier: carrier.into(),
             frames: frames(),
         })
         .await;

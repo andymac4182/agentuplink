@@ -920,6 +920,11 @@ async fn run_inner(
     let target_dispatch_baseline = target_before.lifetime_application_dispatches;
 
     // ---- Arm 1, part two: withdraw the old key with the hint dropped ----
+    // The next readiness pass finds that the route to the target has no
+    // approved key any more, and from then on this relay refuses all public
+    // work as `CLUSTER_UNREADY`.  That is right too, but what is asked here is
+    // how the withdrawn key itself is refused, so no pass may come first.
+    let no_readiness_pass = cluster.relay(AFFECTED_INGRESS)?.hold_peer_refresh().await?;
     filter.arm();
     let withdrawal_now = Utc::now();
     let withdrawal_record = sign_target_record(cluster, withdrawal_now, 3, &[INCOMING_SPKI])?;
@@ -1037,6 +1042,7 @@ async fn run_inner(
             require_request_identity: true,
         },
     )?;
+    drop(no_readiness_pass);
     if withdrawn_pool_connect_fault.node_id != AFFECTED_INGRESS {
         return Err(HarnessError::Process(format!(
             "hint-drop pool_connect fault was recorded by {} rather than the affected ingress {AFFECTED_INGRESS}",

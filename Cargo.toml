@@ -2,6 +2,8 @@
 # Run the patched protocol tests independently of the product feature graph.
 exclude = ["vendor/quinn-proto"]
 members = [
+    "crates/mesh-cache",
+    "crates/mesh-cache-distributed",
     "crates/mesh-http",
     "crates/mesh-redis",
     "crates/mesh-transport",
@@ -18,6 +20,7 @@ members = [
     "crates/tunnel-caller",
     "crates/tunnel-catalog",
     "crates/tunnel-cluster",
+    "crates/tunnel-connect",
     "crates/tunnel-connector",
     "crates/tunnel-core",
     "crates/tunnel-cua",

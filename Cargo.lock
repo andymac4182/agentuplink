@@ -2065,11 +2065,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "mesh-cache"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "crossbeam-queue",
+ "tokio",
+]
+
+[[package]]
+name = "mesh-cache-distributed"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "mesh-cache",
+ "redis-twin",
+ "tokio",
+]
+
+[[package]]
 name = "mesh-http"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "http",
+ "mesh-cache",
 ]
 
 [[package]]
@@ -4242,6 +4263,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mesh-cache",
  "rcgen",
  "rustls",
  "thiserror 2.0.21",
@@ -4281,6 +4303,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "event-listener",
  "ring",
  "serde",
  "serde_json",
@@ -4290,12 +4313,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-connect"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "h2",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "tokio",
+ "tokio-util",
+ "tunnel-connector",
+]
+
+[[package]]
 name = "tunnel-connector"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -4601,6 +4643,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "xxhash-rust",
 ]
 
@@ -4627,7 +4670,6 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2",
- "socket2",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -4636,6 +4678,7 @@ dependencies = [
  "tower",
  "tracing",
  "tunnel-catalog",
+ "tunnel-connect",
  "tunnel-connector",
  "tunnel-http-bridge",
  "tunnel-http-forward",
@@ -4658,6 +4701,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "foldhash",
  "futures-util",
  "h3",
  "h3-quinn",
@@ -4692,6 +4736,7 @@ dependencies = [
  "tunnel-acp",
  "tunnel-catalog",
  "tunnel-cluster",
+ "tunnel-connect",
  "tunnel-connector",
  "tunnel-core",
  "tunnel-cua",
@@ -4720,6 +4765,7 @@ dependencies = [
 name = "tunnel-rush"
 version = "0.1.0"
 dependencies = [
+ "mesh-cache",
  "tokio",
 ]
 
@@ -4851,6 +4897,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tunnel-identity",
+ "tunnel-masque",
  "tunnel-rush",
  "tunnel-tcp-start",
 ]

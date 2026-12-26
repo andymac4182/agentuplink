@@ -37,7 +37,8 @@ use tunnel_protocol::{ControlMessage, Hello};
 use uuid::Uuid;
 
 use super::{
-    ConsumerUpgradeBarrier, ECHO_STREAM_SUBPROTOCOL, HttpState, ScopedAdmission, echo_stream, wire,
+    ConsumerUpgradeBarrier, ECHO_STREAM_SUBPROTOCOL, HttpState, HttpStateFields, ScopedAdmission,
+    echo_stream, wire,
 };
 use crate::{
     actor::{ControlOutbound, DataOutbound, RelayHandle},
@@ -377,20 +378,21 @@ impl Stage {
 
         let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
         let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
-        let state = HttpState {
+        let state = HttpState::from(HttpStateFields {
             handle: Arc::new(handle.clone()),
             catalog: Some(catalog.clone()),
             oidc: Some(oidc),
             limits: limits.clone(),
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),
+            connects: Arc::default(),
             peer: None,
             consumer_upgrade_barrier: barrier.clone(),
             peer_admission_barrier: None,
             control_attach_barrier: None,
             http_forward: None,
             device_key_proof: None,
-        };
+        });
         let router = Router::new()
             .route(
                 "/v1/devices/{device}/services/{service}/stream",
