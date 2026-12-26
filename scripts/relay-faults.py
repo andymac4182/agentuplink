@@ -20,6 +20,12 @@ says of every call that an exit served whether the relay that brought it owned
 that exit in Redis, whether any call was served twice, and whether one that was
 served was reported as not sent.
 
+With --split, two relays that both live lose the link between them for 15 s
+while Redis stays up. Fails unless each serves its own exits throughout, refuses
+the other's at once from 2 s on, and serves all again 2 s after the link is back.
+With --owners or --split it also fails when an exit had two relays, or a call was
+served twice or wrongly reported as not sent.
+
 Prints how the calls went before, between and after the faults, apart
 for each relay's own exits, for the bad link and for the other links, and when
 each relay was ready. Needs Linux and root, for a network namespace of its own.
@@ -73,8 +79,13 @@ def arguments():
     parser.add_argument("--patience", type=int, default=15)
     parser.add_argument("--clocks", type=pathlib.Path)
     parser.add_argument("--owners", action="store_true")
+    parser.add_argument("--split", action="store_true")
     parser.add_argument("--held", type=int, default=0, help="exits only copies hold")
-    return parser.parse_args()
+    options = parser.parse_args()
+    if options.split:
+        options.owners, options.relays, options.seconds = True, 2, 25
+        options.fault = "0:1 2 cut=1; 0:2 1 cut=1; 15:* * cut=0"
+    return options
 
 
 def percentile(values, part):
@@ -138,6 +149,7 @@ class Run:
         self.ready = []
         self.over = threading.Event()
         self.copies = {}
+        self.wrong = []
         self.suspended = {}
         self.clocks = pathlib.Path(f"{self.directory}.clocks")
         self.group_process = None
@@ -336,6 +348,33 @@ class Run:
         print("ready", [(round(at - first, 1), now) for at, now in self.ready[:14]])
 
 
+    def split(self, calls, owner):
+        cut, healed = self.events[0][0], self.events[-1][0]
+        spans = [("cut", cut, healed), ("after", healed, float("inf"))]
+        for label, begin, until in spans:
+            for own in (True, False):
+                asked = [
+                    c for c in calls if begin <= c[0] < until and (owner.get(c[3]) == c[2]) == own
+                ]
+                failed = [c for c in asked if c[4] != 200]
+                late = [c for c in failed if c[0] > begin + 2]
+                waits = [c[1] - c[0] for c in late]
+                print(
+                    f"{label}: {'its own' if own else "the other relay's"} exits, asked"
+                    f" {len(asked)}, failed {len(failed)}, from 2 s on {len(late)}"
+                    f" within ms {percentile(waits, 1)}"
+                )
+                if not asked:
+                    self.wrong.append(f"{label}: nothing was asked")
+                if own and failed:
+                    self.wrong.append(f"{label}: a relay failed its own exits")
+                if label == "after" and late:
+                    self.wrong.append("calls failed 2 s after the link was back")
+                if label == "cut" and not own:
+                    unclear = [c for c in late if c[5] != "PEER_UNAVAILABLE not_dispatched"]
+                    if unclear or max(waits, default=9) > 0.25:
+                        self.wrong.append(f"a refusal was slow or unclear: {unclear[:3]}")
+
     def owners(self):
         """Compare what the exits served with who owned them in Redis."""
         with open(f"{self.directory}.witness") as lines:
@@ -385,6 +424,10 @@ class Run:
         print("served but reported as not sent", len(lies), lies[:3])
         unsure = sum(1 for c in calls if c[4] != 200 and times[c[6]] and c not in lies)
         print("served, and the caller got no answer", unsure)
+        if wrong or lies or any(n > 1 for n in times.values()):
+            self.wrong.append("an exit had two relays, or a call ran twice or was denied")
+        if self.options.split:
+            self.split(calls, {e: int(line[0][1][0][-1]) for e, line in owned.items() if line[0][1]})
         for copy, relay in copies.items():
             of_copy = [round(at - first, 2) for at, _, name in served if name == copy]
             span = f"{of_copy[0]} to {of_copy[-1]}" if of_copy else "never"
@@ -419,6 +462,8 @@ def main():
         print("ready", [(round(at - first, 1), now) for at, now in run.ready[:20]])
     else:
         run.report()
+    if run.wrong:
+        sys.exit("WRONG: " + "; ".join(run.wrong))
 
 
 if __name__ == "__main__":
