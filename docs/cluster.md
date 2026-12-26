@@ -721,7 +721,7 @@ A departed boot never writes its beacon again: the process stops refreshing befo
 
 - **First half:** the exits that have nothing open go, spread evenly, so the other relays are not asked for all of them at once.
 - **Third quarter:** an exit goes as soon as nothing is open on it.
-- **Last quarter:** the others go too, spread evenly. What is still open on them is cut, as it is without this setting.
+- **Last quarter:** the others go too, spread evenly. What is still open on them is cut, as it is without this setting. An exit on which only something from before the stop is open, a WebSocket as a rule, goes before one with a newer call.
 
 It ends early when no exit is left. A call that stays open does not make it longer. A second stop signal ends the process at once, as in any other step. The service manager has to allow for this time and about ten seconds more: `TimeoutStopSec` is 45 s for a cluster node in `deploy/aws` and `kill_timeout` 60 s on Fly.
 

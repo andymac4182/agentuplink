@@ -8,7 +8,8 @@
 //!    the relays that take them are not asked for all of them at once.
 //! 2. In the third quarter an exit goes as soon as nothing is open on it.
 //! 3. In the last quarter the others go too, spread evenly, and what is still
-//!    open on them is cut.
+//!    open on them is cut. Those go first that have only something open from
+//!    before the stop, a socket as a rule: nothing that is likely to end soon.
 //!
 //! However many calls stay open, the time is over when it is over: the actor
 //! closes whatever is left, as it always did.
@@ -35,6 +36,8 @@ pub(super) struct Leaving {
     cut: usize,
     /// How many were left when the last quarter began.
     late: Option<usize>,
+    /// The first stream of each exit that was opened after the stop began.
+    since: HashMap<DeviceScope, u64>,
     done: oneshot::Sender<ExitsLetGo>,
 }
 
@@ -60,17 +63,18 @@ impl Leaving {
     fn new(
         now: tokio::time::Instant,
         window: Duration,
-        all: usize,
+        since: HashMap<DeviceScope, u64>,
         done: oneshot::Sender<ExitsLetGo>,
     ) -> Self {
         Self {
             began: now,
             window,
             next: now,
-            all,
+            all: since.len(),
             idle: 0,
             cut: 0,
             late: None,
+            since,
             done,
         }
     }
@@ -107,7 +111,10 @@ impl RelayActor {
         // `close_all`.
         self.owner_backlog.lift_cap();
         let now = tokio::time::Instant::now();
-        self.leaving = Some(Leaving::new(now, window, self.sessions.len(), done));
+        let since = (self.sessions.iter())
+            .map(|(scope, session)| (scope.clone(), session.next_stream_id))
+            .collect();
+        self.leaving = Some(Leaving::new(now, window, since, done));
     }
 
     /// Whether an exit may no longer join this relay.
@@ -129,16 +136,19 @@ impl RelayActor {
         let (idle, cut) = leaving.room(now, left);
         leaving.next = now + STEP;
         let (mut going, mut busy) = (Vec::new(), Vec::new());
-        for session in self.sessions.values() {
-            let (room, group) = if session.has_nothing_open() {
-                (idle, &mut going)
-            } else {
-                (cut, &mut busy)
-            };
-            if group.len() < room {
-                group.push(session.key.clone());
+        for (scope, session) in &self.sessions {
+            if session.has_nothing_open() {
+                if going.len() < idle {
+                    going.push(session.key.clone());
+                }
+            } else if cut > 0 {
+                let since = leaving.since.get(scope).copied().unwrap_or(0);
+                busy.push((session.opened_since(since), session.key.clone()));
             }
         }
+        // The ones that lose least first.
+        busy.sort_unstable_by_key(|(recent, _)| *recent);
+        let mut busy: Vec<_> = busy.into_iter().map(|(_, key)| key).collect();
         // An exit that went by itself counts towards those that may go.
         busy.truncate(cut.saturating_sub(going.len()));
         for key in going.iter().chain(&busy) {
@@ -164,6 +174,12 @@ impl RelayActor {
 }
 
 impl DeviceSession {
+    /// How many calls are open that began with stream `since` or later.
+    fn opened_since(&self, since: u64) -> usize {
+        let recent = |stream: &&u64| **stream >= since;
+        self.streams.keys().filter(recent).count() + self.pending.keys().filter(recent).count()
+    }
+
     /// Whether no call, socket or queued answer goes through this exit.
     fn has_nothing_open(&self) -> bool {
         // A stream stays here until the exit is told to forget it, so the last
@@ -179,7 +195,9 @@ mod tests {
     fn leaving(seconds: u64, all: usize) -> (Leaving, tokio::time::Instant) {
         let now = tokio::time::Instant::now();
         let window = Duration::from_secs(seconds);
-        (Leaving::new(now, window, all, oneshot::channel().0), now)
+        let scope = |n| DeviceScope::new(Uuid::nil(), Uuid::from_u128(n as u128));
+        let since = (0..all).map(|n| (scope(n), 1)).collect();
+        (Leaving::new(now, window, since, oneshot::channel().0), now)
     }
 
     /// 20,000 quiet exits go evenly over half the time, never many at once.
