@@ -550,6 +550,8 @@ pub(crate) mod device_proof;
 mod exit_node_group;
 pub(crate) mod exit_wait;
 pub(crate) mod forward;
+/// The two pumps of a device data stream between two relays.
+mod forwarded_data;
 /// The filesystem endpoint: descriptor, WSS upgrade and byte pump.
 pub(crate) mod fs;
 /// The MASQUE carrier for authenticated device control/data sockets.
@@ -586,9 +588,39 @@ pub(crate) struct ScopedAdmission {
     /// Relay-wide permits that calls which waited may hold. The rest stay
     /// free for calls that did not wait.
     after_wait: Arc<Semaphore>,
+    /// The relay-wide permits, which one exit may not use up.
+    relay: Arc<Semaphore>,
+    /// Places for calls whose caller has left and whose exit has not answered.
+    abandoned: Arc<Semaphore>,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
     signal: Arc<waiting::Signal>,
 }
+
+/// How many calls one exit may have open for each relay-wide permit that is
+/// still free.
+///
+/// Without this a few exits that answer nothing, or only slowly, hold every
+/// permit of the relay, and calls to all others are refused (LOSS-08). With it
+/// the last permits go to exits with few open calls, and an exit with nothing
+/// open needs only a free permit. It ends no call. One busy exit still reaches
+/// its limit when the relay has twice as many permits, as by default, and two
+/// at once reach 15/16 of it. This is the dynamic threshold of Choudhury and
+/// Hahne for shared buffers (IEEE/ACM Transactions on Networking 6(2), 1998).
+const OPEN_FOR_EACH_FREE_PERMIT: usize = 8;
+
+/// How soon a call that waits because permits are short is looked at again. A
+/// relay-wide permit can come back without the slot that wakes the registry.
+const SHORT_PERMITS_RECHECK: Duration = Duration::from_millis(10);
+
+/// Calls that may stay open to silent exits after their callers have left, for
+/// each relay-wide permit.
+///
+/// Such a call gives its relay-wide permit back, but it holds 35 to 70 KiB
+/// until its deadline (measured with empty and 64 KiB requests). This bounds
+/// that memory: 512 calls by default, about 35 MiB. A call that finds no place
+/// here keeps its relay-wide permit, as every call did before. One exit gets at
+/// most as many places as it has slots, by default an eighth of them.
+const ABANDONED_FOR_EACH_PERMIT: usize = 4;
 
 /// Requests queued for the registry task.  The task answers each request without
 /// waiting on anything, so the queue only absorbs a burst; a caller that
@@ -623,10 +655,10 @@ impl ScopedAdmission {
     /// first, so a configured per-owner allowance above the process bound
     /// could never be granted; clamping keeps the refusal attributable to the
     /// bound that actually applies.
-    pub(crate) fn for_limits(limits: &RelayLimits) -> Arc<Self> {
+    pub(crate) fn for_limits(limits: &RelayLimits, relay: Arc<Semaphore>) -> Arc<Self> {
         Self::build(
             limits.max_pending_operations_per_owner,
-            limits.max_pending_operations,
+            (limits.max_pending_operations, relay),
             limits.waiting_per_exit(),
             limits.permits_after_wait(),
         )
@@ -643,17 +675,33 @@ impl ScopedAdmission {
 
     #[cfg(test)]
     fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
-        Self::build(per_owner, global, per_exit, global)
+        // Nothing in these tests takes a relay-wide permit.
+        let relay = Arc::new(Semaphore::new(global));
+        Self::build(per_owner, (global, relay), per_exit, global)
     }
 
-    fn build(per_owner: usize, global: usize, per_exit: usize, after_wait: usize) -> Arc<Self> {
+    fn build(
+        per_owner: usize,
+        (global, relay): (usize, Arc<Semaphore>),
+        per_exit: usize,
+        after_wait: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            relay,
+            abandoned: Arc::new(Semaphore::new(
+                global.saturating_mul(ABANDONED_FOR_EACH_PERMIT),
+            )),
             permits: per_owner.min(global).max(1),
             waits: waiting::WaitLimits::new(per_exit),
             after_wait: Arc::new(Semaphore::new(after_wait.max(1))),
             requests: OnceLock::new(),
             signal: Arc::default(),
         })
+    }
+
+    /// Places for calls whose caller has left.
+    fn abandoned(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.abandoned)
     }
 
     /// The effective per-scope bound after clamping.
@@ -669,6 +717,7 @@ impl ScopedAdmission {
                 queued,
                 self.permits,
                 self.waits,
+                Arc::clone(&self.relay),
                 Arc::clone(&self.signal),
             ));
             requests
@@ -729,16 +778,20 @@ async fn run_scoped_admission(
     mut requests: mpsc::Receiver<ScopedAdmissionRequest>,
     permits: usize,
     waits: waiting::WaitLimits,
+    relay: Arc<Semaphore>,
     signal: Arc<waiting::Signal>,
 ) {
     let mut turns = exit_node_group::Turns::default();
     let mut waiters = waiting::Waiters::default();
     let mut scopes: HashMap<OwnerScope, Arc<Semaphore>> = HashMap::new();
+    // Set while a call may be waiting for a relay-wide permit to come free.
+    let short = std::cell::Cell::new(false);
     loop {
         // `Notify` keeps one wake-up, so a permit dropped at any point below
         // brings this task back for the calls that wait for it.
         let request = tokio::select! {
             () = signal.wake.notified() => None,
+            () = tokio::time::sleep(SHORT_PERMITS_RECHECK), if short.get() => None,
             request = requests.recv() => match request {
                 Some(request) => Some(request),
                 None => return,
@@ -759,10 +812,21 @@ async fn run_scoped_admission(
         if signal.departed.swap(false, Ordering::AcqRel) {
             waiters.prune();
         }
+        short.set(false);
         let mut acquire = |scope| {
             let semaphore = scopes
                 .entry(scope)
                 .or_insert_with(|| Arc::new(Semaphore::new(permits)));
+            let open = permits.saturating_sub(semaphore.available_permits());
+            if open < permits
+                && open
+                    > relay
+                        .available_permits()
+                        .saturating_mul(OPEN_FOR_EACH_FREE_PERMIT)
+            {
+                short.set(true);
+                return None;
+            }
             let permit = Arc::clone(semaphore).try_acquire_owned().ok()?;
             Some(ScopedAdmissionPermit {
                 signal: Arc::clone(&signal),
@@ -821,6 +885,14 @@ pub(crate) struct ScopedAdmissionPermit {
     permit: Option<OwnedSemaphorePermit>,
     /// Held for as long as a call that waited runs.
     after_wait: Option<OwnedSemaphorePermit>,
+}
+
+impl ScopedAdmissionPermit {
+    /// The relay-wide share, which a call gives back before the exit's slot
+    /// when its caller has left.
+    pub(super) fn take_share(&mut self) -> Option<OwnedSemaphorePermit> {
+        self.after_wait.take()
+    }
 }
 
 impl Drop for ScopedAdmissionPermit {
@@ -970,12 +1042,13 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
     http_forward: Option<crate::http::forward::HttpForwardExports>,
     readiness: crate::health::ReadinessChecks,
 ) -> Router {
+    let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
     let state = HttpState {
         handle,
         catalog: Some(catalog),
         oidc: Some(oidc),
-        admission: Arc::new(Semaphore::new(limits.max_pending_operations)),
-        scoped_admission: ScopedAdmission::for_limits(&limits),
+        scoped_admission: ScopedAdmission::for_limits(&limits, Arc::clone(&admission)),
+        admission,
         limits: limits.clone(),
         peer,
         consumer_upgrade_barrier,
@@ -1203,11 +1276,11 @@ fn device_routes_and_state(
         handle,
         catalog,
         oidc: None,
-        admission,
         // Device sockets authenticate with their own mTLS identity and are
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.
-        scoped_admission: ScopedAdmission::for_limits(&limits),
+        scoped_admission: ScopedAdmission::for_limits(&limits, Arc::clone(&admission)),
+        admission,
         limits,
         peer,
         consumer_upgrade_barrier: None,
@@ -1420,7 +1493,7 @@ async fn echo(
             PeerFaultRole::Ingress,
             PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
         );
-        match peer.resolve(scope, Utc::now()).await {
+        match consumer_route(&state, &peer, scope).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -1769,10 +1842,8 @@ async fn echo_stream(
         PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
     );
     if let Some(peer) = state.peer.clone() {
-        match peer
-            .resolve(OwnerScope::new(grant.tenant_id, device_id), Utc::now())
-            .await
-        {
+        let scope = OwnerScope::new(grant.tenant_id, device_id);
+        match consumer_route(&state, &peer, scope).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -3770,6 +3841,17 @@ async fn handle_data_ingress(
     }
 }
 
+/// Where a consumer's request goes, now that it may be sent.  It waits for
+/// nothing.
+async fn consumer_route(
+    state: &HttpState,
+    peer: &PeerRuntime,
+    scope: OwnerScope,
+) -> Result<OwnerRoute, PeerRuntimeError> {
+    peer.locate(scope, |owner| state.handle.holds_session(owner))
+        .await
+}
+
 fn is_no_live_owner(error: &PeerRuntimeError) -> bool {
     matches!(
         error,
@@ -3904,7 +3986,7 @@ where
 }
 
 async fn handle_remote_device_data(
-    mut socket: masque::DeviceSocket,
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     peer: Arc<PeerRuntime>,
@@ -3944,65 +4026,7 @@ async fn handle_remote_device_data(
         ticket_record.as_bytes(),
     )
     .await?;
-    // E1-10: keep an idle data socket alive through a proxy's idle timeout.
-    let mut pings = data_keepalive_ticker();
-    // The device's Ping and Pong stop here, so an idle forwarded data socket
-    // would put nothing on the peer stream and the owner's read would reach
-    // the peer idle bound.  One empty Keepalive record per tick is this
-    // side's proof of life; the owner answers each with one of its own, which
-    // is the owner's.  The bound itself is unchanged: a side that hears
-    // nothing at all for `peer_idle_timeout` still resets the stream.
-    let peer_idle_timeout = recv.idle_timeout();
-    let mut keepalives = peer_keepalive_ticker(peer_idle_timeout);
-    let mut last_peer_inbound = tokio::time::Instant::now();
-    loop {
-        // One absolute deadline until an owner record arrives: a tick or a
-        // device frame must not restart the owner's idle bound.
-        let peer_deadline = last_peer_inbound + peer_idle_timeout;
-        tokio::select! {
-            _ = pings.tick() => {
-                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { break; }
-            }
-            _ = keepalives.tick() => {
-                // Bounded by the record send budget like a data record, so a
-                // stalled owner ends this carrier instead of parking the loop.
-                send.send_message(PeerRecordKind::Keepalive, &[]).await?;
-            }
-            inbound = socket.next() => {
-                let Some(inbound) = inbound else { break; };
-                let message = inbound.map_err(|_| PeerRuntimeError::Closed)?;
-                match message {
-                    Message::Binary(bytes) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
-                        send.send_message(PeerRecordKind::CompleteDeviceData, &bytes).await?;
-                    }
-                    Message::Ping(payload) => {
-                        if !send_device_socket(&mut socket, Message::Pong(payload)).await { break; }
-                    }
-                    Message::Close(_) => break,
-                    Message::Pong(_) => {}
-                    _ => break,
-                }
-            }
-            remote = recv.recv_message_until(peer_deadline) => {
-                let Some(record) = remote? else { break; };
-                last_peer_inbound = tokio::time::Instant::now();
-                match record.kind() {
-                    PeerRecordKind::CompleteDeviceData => {
-                        if !send_device_socket(&mut socket, Message::Binary(record.body().to_vec().into())).await { break; }
-                    }
-                    // The owner's answer: it refreshed the deadline above and
-                    // is never answered, so keepalives cannot echo.
-                    PeerRecordKind::Keepalive => {}
-                    PeerRecordKind::Close => break,
-                    _ => break,
-                }
-            }
-        }
-    }
-    send.cancel();
-    recv.cancel();
-    let _ = send_device_socket(&mut socket, Message::Close(None)).await;
-    Ok(())
+    forwarded_data::pump_ingress(socket, &mut send, &mut recv).await
 }
 
 /// Build the owner-side callback installed on the private HTTP/3 listener.
@@ -4766,10 +4790,8 @@ async fn handle_peer_device_data(
         }
     };
     let carrier = registration.carrier.clone();
-    let outbound = &mut registration.rx;
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
-    let peer_idle_timeout = recv.idle_timeout();
-    let mut last_peer_inbound = tokio::time::Instant::now();
+    let ended = registration.ended.clone();
     let result: Result<(), PeerRuntimeError> = async {
         if let Err(error) = send.respond(StatusCode::OK).await {
             handle.record_peer_transport_diagnostic(
@@ -4780,100 +4802,18 @@ async fn handle_peer_device_data(
             );
             return Err(error);
         }
-        loop {
-            // One absolute deadline until an ingress record arrives: owner
-            // output must not restart the ingress's idle bound.
-            let peer_deadline = last_peer_inbound + peer_idle_timeout;
-            tokio::select! {
-                inbound = recv.recv_message_until(peer_deadline) => {
-                    let record = match inbound {
-                        Ok(Some(record)) => record,
-                        Ok(None) => {
-                            handle.record_peer_transport_diagnostic(
-                                device_id,
-                                &carrier,
-                                PeerTransportDiagnosticRole::IngressReceive,
-                                PeerTransportDiagnosticOutcome::Closed,
-                            );
-                            break;
-                        }
-                        Err(error) => {
-                            handle.record_peer_transport_diagnostic(
-                                device_id,
-                                &carrier,
-                                PeerTransportDiagnosticRole::IngressReceive,
-                                peer_transport_diagnostic_outcome(&error),
-                            );
-                            Err(error)?
-                        }
-                    };
-                    last_peer_inbound = tokio::time::Instant::now();
-                    if record.kind() == PeerRecordKind::Keepalive {
-                        // The ingress's proof of life while its device is
-                        // idle.  It is not device data: it never reaches the
-                        // actor.  Answer one for one, so the ingress's own
-                        // idle bound on this stream is refreshed, and never
-                        // send one unprompted.
-                        if let Err(error) = send.send_message(PeerRecordKind::Keepalive, &[]).await {
-                            handle.record_peer_transport_diagnostic(
-                                device_id,
-                                &carrier,
-                                PeerTransportDiagnosticRole::OwnerSend,
-                                peer_transport_diagnostic_outcome(&error),
-                            );
-                            Err(error)?
-                        }
-                        continue;
-                    }
-                    if record.kind() == PeerRecordKind::Close {
-                        handle.record_peer_transport_diagnostic(
-                            device_id,
-                            &carrier,
-                            PeerTransportDiagnosticRole::IngressReceive,
-                            PeerTransportDiagnosticOutcome::Closed,
-                        );
-                        break;
-                    }
-                    if record.kind() != PeerRecordKind::CompleteDeviceData {
-                        handle.record_peer_transport_diagnostic(
-                            device_id,
-                            &carrier,
-                            PeerTransportDiagnosticRole::IngressReceive,
-                            PeerTransportDiagnosticOutcome::ProtocolError,
-                        );
-                        break;
-                    }
-                    handle.inbound_data(carrier.clone(), record.body()).await.map_err(|_| PeerRuntimeError::Closed)?;
-                }
-                item = outbound.recv() => {
-                    match item {
-                        Some(crate::actor::DataOutbound::Binary(mut bytes)) => {
-                            let sent = send.send_message(PeerRecordKind::CompleteDeviceData, bytes.as_slice()).await;
-                            if let Err(error) = &sent {
-                                handle.record_peer_transport_diagnostic(
-                                    device_id,
-                                    &carrier,
-                                    PeerTransportDiagnosticRole::OwnerSend,
-                                    peer_transport_diagnostic_outcome(error),
-                                );
-                            }
-                            bytes.release();
-                            sent?;
-                        }
-                        Some(crate::actor::DataOutbound::Barrier(done)) => {
-                            handle.complete_writer_barrier(&carrier, done);
-                        }
-                        Some(crate::actor::DataOutbound::Close) | None => break,
-                    }
-                }
-            }
-        }
-        Ok(())
+        forwarded_data::pump_owner(&handle, device_id, &mut registration, &mut send, &mut recv)
+            .await
     }
     .await;
     if let Err(error) = &result {
         // Recorded before the forwarded data carrier is disconnected.
         handle.record_peer_fault(fault, error);
+    }
+    // A reset takes back what the other relay has not read yet. Finishing the
+    // stream would have it all delivered to an exit whose session is over.
+    let reset = result.is_err() || ended.is_cancelled();
+    if reset {
         send.cancel();
         recv.cancel();
     }
@@ -4885,6 +4825,7 @@ async fn handle_peer_device_data(
         cleanup.disarm();
     }
     match result {
+        Ok(()) if reset => Ok(()),
         Ok(()) => match send.finish().await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -5617,7 +5558,7 @@ async fn finish_control_task(
 }
 
 async fn handle_data(
-    mut socket: masque::DeviceSocket,
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     handle: RelayHandle,
@@ -5626,10 +5567,18 @@ async fn handle_data(
         masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
         masque::DeviceSocket::Masque(_) => DataPath::Masque,
     };
-    let mut registration = match Box::pin(handle.attach_data(identity, ticket, path)).await {
-        Ok(value) => value,
-        Err(_) => return,
+    let Ok(registration) = Box::pin(handle.attach_data(identity, ticket, path)).await else {
+        return;
     };
+    Box::pin(serve_data(socket, registration, handle)).await;
+}
+
+/// Carry one attached data socket until either side ends it.
+async fn serve_data(
+    mut socket: masque::DeviceSocket,
+    mut registration: DataRegistration,
+    handle: RelayHandle,
+) {
     let carrier = registration.carrier.clone();
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let mut warm = registration
@@ -5650,6 +5599,8 @@ async fn handle_data(
         }
     };
     let rx = &mut registration.rx;
+    let ended = &registration.ended;
+    let draining = &registration.draining;
     // EC-061: see `handle_control`.  Every break below sets this first.
     // Deliberately uninitialised: every exit from the loop below assigns a
     // cause before it breaks, and leaving this without a default makes the
@@ -5662,7 +5613,19 @@ async fn handle_data(
     let mut write_abandoned = false;
     loop {
         tokio::select! {
-            inbound = socket.next() => {
+            // The session is gone. What is still queued was admitted under
+            // an ownership or a credential that may be gone with it.
+            () = ended.cancelled() => {
+                let close = send_device_socket(&mut socket, Message::Close(None));
+                write_abandoned = !warm::within_limit(close).await;
+                closure_cause = TaskClosureCause::ServerClose;
+                break;
+            }
+            inbound = socket.next(), if !draining.is_cancelled() => {
+                // Both can be ready at once.
+                if draining.is_cancelled() {
+                    continue;
+                }
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
                         let inbound = warm
@@ -5678,7 +5641,10 @@ async fn handle_data(
                                 write_abandoned = sent.is_err();
                                 sent
                             }
-                            None => socket.send_data(pong, &carrier, &handle).await,
+                            None => {
+                                let write = socket.send_data(pong, &carrier, &handle);
+                                unless_ended(ended, &mut write_abandoned, write).await
+                            }
                         };
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5695,14 +5661,24 @@ async fn handle_data(
                 }
             }
             outbound = rx.recv() => {
+                // Both can be ready at once. Nothing that was queued counts
+                // any more, a barrier least of all: it would vouch for frames
+                // that were never written.
+                if ended.is_cancelled() {
+                    let close = send_device_socket(&mut socket, Message::Close(None));
+                    write_abandoned = !warm::within_limit(close).await;
+                    closure_cause = TaskClosureCause::ServerClose;
+                    break;
+                }
                 match outbound {
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
                         let (bytes, mut charge) = bytes.into_parts();
-                        let sent = socket.send_data(
+                        let write = socket.send_data(
                             Message::Binary(bytes.into()),
                             &carrier,
                             &handle,
-                        ).await;
+                        );
+                        let sent = unless_ended(ended, &mut write_abandoned, write).await;
                         charge.release();
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5717,7 +5693,11 @@ async fn handle_data(
                         if warm.as_ref().is_some_and(warm::WarmSocket::limits_writes) {
                             write_abandoned = !warm::within_limit(close).await;
                         } else {
-                            let _ = close.await;
+                            tokio::select! {
+                                biased;
+                                _ = close => {}
+                                () = ended.cancelled() => write_abandoned = true,
+                            }
                         }
                         closure_cause = TaskClosureCause::ServerClose;
                         break;
@@ -5732,7 +5712,10 @@ async fn handle_data(
                         write_abandoned = sent.is_err();
                         sent
                     }
-                    None => socket.send_data(ping, &carrier, &handle).await,
+                    None => {
+                        let write = socket.send_data(ping, &carrier, &handle);
+                        unless_ended(ended, &mut write_abandoned, write).await
+                    }
                 };
                 if let Err(cause) = sent {
                     closure_cause = cause;
@@ -5763,6 +5746,23 @@ async fn handle_data(
         drop(socket);
     }
     finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
+}
+
+/// Wait for a write to an exit, but no longer than its session lasts. A write
+/// given up may have stopped half way, so nothing may follow it.
+async fn unless_ended(
+    ended: &tokio_util::sync::CancellationToken,
+    write_abandoned: &mut bool,
+    write: impl Future<Output = Result<(), TaskClosureCause>>,
+) -> Result<(), TaskClosureCause> {
+    tokio::select! {
+        biased;
+        sent = write => sent,
+        () = ended.cancelled() => {
+            *write_abandoned = true;
+            Err(TaskClosureCause::ServerClose)
+        }
+    }
 }
 
 /// EC-061: the single exit of the owner-local data carrier task.
@@ -6965,6 +6965,50 @@ mod tests {
     use tunnel_catalog::CatalogError;
     use tunnel_protocol::{CONTROL_OWNER_BUSY_CLOSE_CODE, CONTROL_OWNER_BUSY_CLOSE_REASON};
     use uuid::Uuid;
+
+    /// LOSS-08: however many exits hold all the calls that they can get, one
+    /// with nothing open gets a call through.
+    #[tokio::test]
+    async fn exits_full_of_calls_leave_room_for_the_others() {
+        let limits = crate::RelayLimits::default();
+        let device = |id: u128| OwnerScope::new(Uuid::from_u128(1), Uuid::from_u128(id));
+        // How many calls each of `exits` gets, and how many a last one after.
+        let run = async |exits: u128| {
+            let relay = Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+            let scoped = super::ScopedAdmission::for_limits(&limits, Arc::clone(&relay));
+            let mut held = Vec::new();
+            let mut call = async |exit| {
+                let permit = Arc::clone(&relay).try_acquire_owned().ok()?;
+                let slot = scoped.try_acquire(device(exit)).await?;
+                held.push((permit, slot));
+                Some(())
+            };
+            let mut got = vec![0; usize::try_from(exits).unwrap()];
+            for _ in 0..limits.max_pending_operations {
+                for (exit, got) in (0..exits).zip(&mut got) {
+                    *got += usize::from(call(exit).await.is_some());
+                }
+            }
+            let mut last = 0;
+            while call(1_000).await.is_some() {
+                last += 1;
+            }
+            (got, last)
+        };
+        let (one, last) = run(1).await;
+        assert_eq!(one, [64], "one busy exit has its limit");
+        assert!(last >= 50, "{last}");
+        let (two, last) = run(2).await;
+        assert!(two.iter().all(|got| (58..=61).contains(got)), "{two:?}");
+        assert!(last >= 5, "{last}");
+        for exits in [4, 16, 60] {
+            let (_, last) = run(exits).await;
+            assert!(last >= 1, "{exits} full exits leave {last}");
+        }
+        // Nothing is kept back from exits that have no call yet.
+        let (many, _) = run(200).await;
+        assert_eq!(many.iter().sum::<usize>(), limits.max_pending_operations);
+    }
 
     #[tokio::test]
     async fn consumer_upgrade_barrier_is_one_shot_and_bounded() {

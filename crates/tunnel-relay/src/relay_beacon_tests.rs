@@ -46,6 +46,10 @@ pub(crate) struct SwitchableBeacons {
     departure_hold: std::sync::atomic::AtomicBool,
     departure_held: tokio::sync::watch::Sender<bool>,
     departure_released: tokio::sync::watch::Sender<bool>,
+    /// Presence reads under way, the most at once, and all of them.
+    presence_reads: tokio::sync::watch::Sender<(usize, usize, usize)>,
+    /// Whether presence reads wait before they reach the catalog.
+    reads_gated: tokio::sync::watch::Sender<bool>,
 }
 
 impl SwitchableBeacons {
@@ -58,7 +62,18 @@ impl SwitchableBeacons {
             departure_hold: std::sync::atomic::AtomicBool::new(false),
             departure_held: tokio::sync::watch::Sender::new(false),
             departure_released: tokio::sync::watch::Sender::new(false),
+            presence_reads: tokio::sync::watch::Sender::new((0, 0, 0)),
+            reads_gated: tokio::sync::watch::Sender::new(false),
         })
+    }
+
+    /// Make presence reads wait until the gate is opened again.
+    pub(crate) fn gate_reads(&self, gated: bool) {
+        self.reads_gated.send_replace(gated);
+    }
+
+    pub(crate) fn reads_now_peak_and_all(&self) -> (usize, usize, usize) {
+        *self.presence_reads.borrow()
     }
 
     /// Resolves once a departure publication has begun (whatever becomes
@@ -144,6 +159,26 @@ impl SwitchableBeacons {
             2 => std::future::pending().await,
             _ => Err(CatalogError::Unauthorized),
         }
+    }
+}
+
+/// Counts a presence read as open until it ends or its reader gives up.
+struct OpenRead<'a>(&'a tokio::sync::watch::Sender<(usize, usize, usize)>);
+
+impl<'a> OpenRead<'a> {
+    fn begin(reads: &'a tokio::sync::watch::Sender<(usize, usize, usize)>) -> Self {
+        reads.send_modify(|(now, peak, all)| {
+            *now += 1;
+            *all += 1;
+            *peak = (*peak).max(*now);
+        });
+        Self(reads)
+    }
+}
+
+impl Drop for OpenRead<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|(now, _, _)| *now -= 1);
     }
 }
 
@@ -246,6 +281,8 @@ impl Catalog for SwitchableBeacons {
         deployment_incarnation: &str,
         node_id: &str,
     ) -> Result<tunnel_catalog::RelayPresence, CatalogError> {
+        let _open = OpenRead::begin(&self.presence_reads);
+        let _ = self.reads_gated.subscribe().wait_for(|gated| !gated).await;
         Self::fault(&self.reads).await?;
         self.inner
             .read_relay_presence(deployment_incarnation, node_id)

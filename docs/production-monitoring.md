@@ -214,6 +214,8 @@ as the relay exposes them.
 `tunnel_relay_public_edge_total{outcome}` counts what the relay did in a
 service's place. `device_offline`, `service_unreachable`, `device_timeout` and
 `busy` are answers visitors got, by the `agent-uplink-error` they carried.
+`client_stalled` counts clients that lost their place to another while the
+service waited for them; many of them mean a device whose places are all taken.
 `sent_again` is no failure: the service had closed the connection without an
 answer, and the relay repeated a request that is safe to repeat. A rise in
 `service_unreachable` with devices connected points at the service behind them.
