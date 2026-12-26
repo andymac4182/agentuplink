@@ -533,14 +533,6 @@ impl HttpHandlers {
         Ok(self)
     }
 
-    /// A shareable view of every registered CUA export's payload-free
-    /// counters.
-    #[cfg(feature = "cua")]
-    #[must_use]
-    pub fn cua_diagnostics_source(&self) -> BTreeMap<String, crate::cua_export::CuaExport> {
-        self.cua.clone()
-    }
-
     /// A shareable view of every registered ACP export's payload-free
     /// counters.  It stays valid after the handlers move into
     /// [`crate::connect_with_http_handlers`].

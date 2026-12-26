@@ -47,33 +47,44 @@ impl SendBuffer {
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
 
-        self.acks.insert(range);
-
-        while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
-            let prefix = self.acks.pop_min().unwrap();
-            let mut to_advance = (prefix.end - prefix.start) as usize;
-
-            self.unacked_len -= to_advance;
-            while to_advance > 0 {
-                let front = self
-                    .unacked_segments
-                    .front_mut()
-                    .expect("Expected buffered data");
-
-                if front.len() <= to_advance {
-                    to_advance -= front.len();
-                    self.unacked_segments.pop_front();
-                    self.front_trimmed = 0;
-
-                    if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-                        self.unacked_segments.shrink_to_fit();
-                    }
-                } else {
-                    front.advance(to_advance);
-                    self.front_trimmed += to_advance;
-                    to_advance = 0;
-                }
+        if range.is_empty() {
+            return;
+        }
+        // A contiguous ACK with no gaps needs no range-set insertion.
+        // For reordered ACKs, insert coalesces overlapping and adjacent
+        // ranges, so at most one merged prefix can reach the front.
+        if range.start != base_offset || !self.acks.is_empty() {
+            self.acks.insert(range);
+            if self.acks.min() != Some(base_offset) {
+                return;
             }
+            range = self.acks.pop_min().unwrap();
+        }
+        let mut to_advance = (range.end - base_offset) as usize;
+        self.unacked_len -= to_advance;
+        while to_advance > 0 {
+            let front = self
+                .unacked_segments
+                .front_mut()
+                .expect("Expected buffered data");
+
+            if front.len() <= to_advance {
+                to_advance -= front.len();
+                self.unacked_segments.pop_front();
+                self.front_trimmed = 0;
+            } else {
+                front.advance(to_advance);
+                self.front_trimmed += to_advance;
+                to_advance = 0;
+            }
+        }
+
+        // Keep a small descriptor array across ACKs, with no payload retained.
+        // A large ACK that drains many segments needs at most one shrink.
+        const KEEP: usize = 4;
+        let capacity = self.unacked_segments.capacity();
+        if capacity > KEEP && self.unacked_segments.len() * 4 < capacity {
+            self.unacked_segments.shrink_to(KEEP);
         }
     }
 
@@ -134,29 +145,54 @@ impl SendBuffer {
         (result, encode_length)
     }
 
-    /// Returns data which is associated with a range
-    ///
-    /// This function can return a subset of the range, if the data is stored
-    /// in noncontiguous fashion in the send buffer. In this case callers
-    /// should call the function again with an incremented start offset to
-    /// retrieve more data.
-    pub(super) fn get(&self, offsets: Range<u64>) -> &[u8] {
-        let base_offset = self.offset - self.unacked_len as u64;
-
-        let mut segment_offset = base_offset;
-        for segment in self.unacked_segments.iter() {
-            if offsets.start >= segment_offset
-                && offsets.start < segment_offset + segment.len() as u64
-            {
-                let start = (offsets.start - segment_offset) as usize;
-                let end = (offsets.end - segment_offset) as usize;
-
-                return &segment[start..end.min(segment.len())];
-            }
-            segment_offset += segment.len() as u64;
+    /// Append one complete STREAM payload to the packet. A write often
+    /// fits in the last segment, even with a long queue awaiting ACKs.
+    /// Seek once per frame even when writes are fragmented.
+    pub(super) fn append_range(&self, offsets: Range<u64>, packet: &mut Vec<u8>) {
+        if offsets.is_empty() {
+            return; // FIN-only frame
+        }
+        let last = self
+            .unacked_segments
+            .back()
+            .expect("expected buffered data");
+        let last_start = self.offset - last.len() as u64;
+        if offsets.start >= last_start {
+            let start = (offsets.start - last_start) as usize;
+            let end = (offsets.end - last_start) as usize;
+            packet.extend_from_slice(&last[start..end]);
+            return;
         }
 
-        &[]
+        let base = self.offset - self.unacked_len as u64;
+        let mut skip = (offsets.start - base) as usize;
+        let mut remaining = (offsets.end - offsets.start) as usize;
+        // A short write can span the newest few segments. Locate its
+        // start from the closer end by byte distance, then copy forwards.
+        let mut first = 0;
+        if skip > self.unacked_len / 2 {
+            first = self.unacked_segments.len();
+            let mut start = self.unacked_len;
+            while start > skip {
+                first -= 1;
+                start -= self.unacked_segments[first].len();
+            }
+            skip -= start;
+        }
+        for segment in self.unacked_segments.range(first..) {
+            if skip >= segment.len() {
+                skip -= segment.len();
+                continue;
+            }
+            let len = remaining.min(segment.len() - skip);
+            packet.extend_from_slice(&segment[skip..skip + len]);
+            remaining -= len;
+            if remaining == 0 {
+                return;
+            }
+            skip = 0;
+        }
+        unreachable!("STREAM range outside of buffered data");
     }
 
     /// Release abandoned data while preserving the final offset for RESET_STREAM
@@ -330,13 +366,13 @@ mod tests {
         assert_eq!(aggregate_unacked(&buf), MSG);
 
         assert_eq!(buf.poll_transmit(16), (0..8, true));
-        assert_eq!(buf.get(0..5), SEG1);
-        assert_eq!(buf.get(2..8), SEG2);
-        assert_eq!(buf.get(6..8), SEG3);
+        let mut packet = Vec::new();
+        buf.append_range(0..8, &mut packet);
+        assert_eq!(packet, &MSG[..8]);
 
         assert_eq!(buf.poll_transmit(16), (8..MSG_LEN, true));
-        assert_eq!(buf.get(8..MSG_LEN), SEG4);
-        assert_eq!(buf.get(9..MSG_LEN), SEG5);
+        buf.append_range(8..MSG_LEN, &mut packet);
+        assert_eq!(packet, MSG);
 
         assert_eq!(buf.poll_transmit(42), (MSG_LEN..MSG_LEN, true));
 
@@ -353,6 +389,43 @@ mod tests {
         assert_eq!(aggregate_unacked(&buf), &MSG[9..]);
         buf.ack(0..MSG_LEN);
         assert_eq!(aggregate_unacked(&buf), &[] as &[u8]);
+    }
+
+    #[test]
+    fn frame_across_trimmed_and_wrapped_segments() {
+        let mut buf = SendBuffer::new();
+        let mut packet = vec![42];
+        buf.append_range(0..0, &mut packet);
+        assert_eq!(packet, [42]);
+        for chunk in [b"abc", b"def", b"ghi", b"jkl"] {
+            buf.write(Bytes::from_static(chunk));
+        }
+        assert_eq!(buf.poll_transmit(64).0, 0..12);
+        buf.ack(0..7);
+        assert_eq!(buf.buffered(), 6); // 'g' still backs the first slice
+        buf.write(Bytes::from_static(b"mn"));
+        buf.write(Bytes::from_static(b"opqrst"));
+        assert_eq!(buf.poll_transmit(64).0, 12..20);
+
+        let data = b"abcdefghijklmnopqrst";
+        for start in 7..=data.len() {
+            for end in start..=data.len() {
+                packet.truncate(1);
+                buf.append_range(start as u64..end as u64, &mut packet);
+                assert_eq!(packet[0], 42);
+                assert_eq!(&packet[1..], &data[start..end]);
+            }
+        }
+        buf.retransmit(8..17);
+        let (range, _) = buf.poll_transmit(64);
+        assert_eq!(range, 8..17);
+        packet.clear();
+        buf.append_range(range, &mut packet);
+        assert_eq!(packet, &data[8..17]);
+        buf.ack(7..20);
+        assert_eq!(buf.buffered(), 0);
+        buf.append_range(20..20, &mut packet);
+        assert_eq!(packet, &data[8..17]);
     }
 
     #[test]
@@ -381,6 +454,59 @@ mod tests {
         assert_eq!(buf.poll_transmit(16), (0..8, true));
         buf.ack(0..8);
         assert_eq!(aggregate_unacked(&buf), &MSG[8..]);
+    }
+
+    #[test]
+    fn drained_queue_reuses_descriptors_but_releases_payloads() {
+        let mut buf = SendBuffer::new();
+        let data = Bytes::from(vec![42u8; 16]);
+        for _ in 0..64 {
+            buf.write(data.clone());
+        }
+        let peak = buf.unacked_segments.capacity();
+        assert_eq!(buf.poll_transmit(2048).0, 0..1024);
+        buf.ack(0..1024);
+        assert!(data.is_unique());
+        assert_eq!(buf.buffered(), 0);
+        let idle = buf.unacked_segments.capacity();
+        assert!((4..peak).contains(&idle));
+        for _ in 0..4 {
+            buf.write(data.clone());
+        }
+        assert_eq!(buf.unacked_segments.capacity(), idle);
+        assert_eq!(buf.poll_transmit(128).0, 1024..1088);
+        buf.ack(1024..1088);
+        assert!(data.is_unique());
+        assert_eq!(buf.buffered(), 0);
+        assert_eq!(buf.unacked_segments.capacity(), idle);
+    }
+
+    #[test]
+    fn ordered_ack_then_overlapping_gaps_and_duplicates() {
+        let mut buf = SendBuffer::new();
+        for chunk in [b"abcd", b"efgh", b"ijkl", b"mnop"] {
+            buf.write(Bytes::from_static(chunk));
+        }
+        assert_eq!(buf.poll_transmit(64).0, 0..16);
+        buf.ack(0..2);
+        buf.ack(0..1);
+        buf.ack(2..2);
+        assert_eq!(buf.buffered(), 16);
+        assert_eq!(aggregate_unacked(&buf), b"cdefghijklmnop");
+        buf.ack(10..13);
+        buf.ack(6..8);
+        buf.ack(7..9);
+        buf.ack(0..6);
+        assert_eq!(aggregate_unacked(&buf), b"jklmnop");
+        assert_eq!(buf.buffered(), 8);
+        buf.ack(9..11);
+        assert_eq!(aggregate_unacked(&buf), b"nop");
+        assert_eq!(buf.buffered(), 4);
+        assert!(buf.acks.is_empty());
+        buf.ack(12..16);
+        buf.ack(0..16);
+        assert!(buf.is_fully_acked());
+        assert_eq!(buf.buffered(), 0);
     }
 
     #[test]

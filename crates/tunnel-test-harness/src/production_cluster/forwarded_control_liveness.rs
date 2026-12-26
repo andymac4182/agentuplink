@@ -437,7 +437,6 @@ async fn run(
     let client = tunnel_exit_node::connect(tunnel_exit_node::ConnectOptions {
         config: profile.config,
         cancellation: CancellationToken::new(),
-        profile: tunnel_exit_node::TransportProfile::M2,
     })
     .await
     .map_err(|e| failure("fresh connector", e))?;

@@ -1,0 +1,20 @@
+[package]
+name = "redis-twin"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+description = "Bounded RESP2 sessions and full-duplex Redis lanes for Tokio"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+atomic-waker = "1.1.2"
+bytes = "1.10"
+crossbeam-queue = "0.3"
+tokio = { version = "1.53.3", features = ["rt", "sync", "io-util", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "test-util", "net"] }
+
+[lints]
+workspace = true

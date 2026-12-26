@@ -100,8 +100,7 @@ ordering, drain, replay and ambiguous-operation semantics.
 The M2 runtime advertises `ordered-rotation-v1`. Client and relay negotiate
 the componentwise minimum of their validated rotation policies; the resulting
 handshake deadline remains below overlap, and overlap below the interval.
-The explicit M1 library profile remains available for regression fixtures.
-The CLI defaults to M2 once that runtime is integrated.
+It is the only profile the connector library and the CLI have.
 
 Retained recovery has one absolute 30-second budget and at most three physical
 connection attempts, with 100 ms and 200 ms retry delays. Retries never restart

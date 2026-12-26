@@ -601,10 +601,9 @@ impl People {
 
     async fn end_addresses(&self, account: &str) -> Result<usize, CatalogError> {
         let mut ended = 0;
-        for device in self.catalog.public_addresses(self.tenant).await? {
-            let address = self.catalog.public_address(self.tenant, device).await?;
-            if address.is_some_and(|address| address.account == account) {
-                tunnels::revoke(&self.catalog, self.tenant, device).await?;
+        for address in self.catalog.public_address_records(self.tenant).await? {
+            if address.account == account {
+                tunnels::revoke(&self.catalog, self.tenant, address.device_id).await?;
                 ended += 1;
             }
         }

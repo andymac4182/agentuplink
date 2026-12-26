@@ -53,7 +53,7 @@ use tempfile::{TempDir, tempdir};
 use tokio::time::{sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OwnerToken, RedisMembershipPublisher};
-use tunnel_exit_node::{ConnectOptions, ConnectionHandle, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle};
 use tunnel_relay::{MembershipReadiness, RelaySnapshot};
 
 /// The identity whose peer key is rotated out.
@@ -1697,7 +1697,6 @@ async fn connect_client(config: tunnel_exit_node::ConnectConfig) -> Result<Conne
         tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await

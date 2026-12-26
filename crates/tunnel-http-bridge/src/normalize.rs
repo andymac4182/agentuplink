@@ -138,8 +138,9 @@ fn scan_headers(
         return Err(NormalizeError::DeclaredTrailers);
     }
     let mut fields = Vec::new();
-    let mut lengths: Vec<String> = Vec::new();
-    let mut codings: Vec<String> = Vec::new();
+    // Defer framing errors until all header values have been checked.
+    let mut length = None;
+    let mut chunked = None;
     for (name, value) in headers {
         let text = match value.to_str() {
             Ok(text) => Cow::Borrowed(text),
@@ -148,8 +149,16 @@ fn scan_headers(
         };
         let text = trim_ows(&text);
         match (side, name.as_str()) {
-            (_, "content-length") => lengths.push(text.to_owned()),
-            (_, "transfer-encoding") => codings.push(text.to_owned()),
+            (_, "content-length") => {
+                length = Some(if length.is_some() {
+                    Err(NormalizeError::DuplicateContentLength)
+                } else {
+                    parse_content_length(text)
+                });
+            }
+            (_, "transfer-encoding") => {
+                chunked = Some(chunked.is_none() && text.eq_ignore_ascii_case("chunked"));
+            }
             (_, "content-encoding") if !passes && !text.eq_ignore_ascii_case("identity") => {
                 return Err(NormalizeError::UnsupportedContentEncoding);
             }
@@ -179,19 +188,12 @@ fn scan_headers(
             _ => fields.push(HeaderField::new(name.as_str(), text)),
         }
     }
-    let length = match lengths.as_slice() {
-        [] => None,
-        [one] => Some(parse_content_length(one)?),
-        _ => return Err(NormalizeError::DuplicateContentLength),
-    };
-    if !codings.is_empty() {
+    let length = length.transpose()?;
+    if let Some(chunked) = chunked {
         if length.is_some() {
             return Err(NormalizeError::TransferEncodingWithContentLength);
         }
-        let decoded_chunked = side == Side::Ingress
-            && version == Version::HTTP_11
-            && matches!(codings.as_slice(), [one] if one.eq_ignore_ascii_case("chunked"));
-        if !decoded_chunked {
+        if side != Side::Ingress || version != Version::HTTP_11 || !chunked {
             return Err(NormalizeError::UnsupportedTransferEncoding);
         }
     }

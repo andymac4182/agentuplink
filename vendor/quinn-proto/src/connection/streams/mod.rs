@@ -225,8 +225,17 @@ impl<'a> SendStream<'a> {
 
     /// Send data on the given stream
     ///
-    /// Returns the number of bytes successfully written.
+    /// Returns the number of bytes successfully written. Writing nothing only
+    /// tells whether the stream was stopped or closed. It waits for no credit
+    /// and queues nothing.
     pub fn write(&mut self, data: &[u8]) -> Result<usize, WriteError> {
+        if data.is_empty() && !self.conn_state.is_closed() {
+            return match self.state.send.get(&self.id) {
+                None => Err(WriteError::ClosedStream),
+                Some(None) => Ok(0),
+                Some(Some(stream)) => stream.writable().map(|()| 0),
+            };
+        }
         Ok(self.write_source(&mut ByteSlice::from_slice(data))?.bytes)
     }
 
@@ -344,8 +353,11 @@ impl<'a> SendStream<'a> {
                             }
                         };
                         self.state.reserve_wake_at = self.state.reserve_wake_at.min(needed);
+                        stream.reserve_wake_at = needed;
+                    } else {
+                        // Only consumption by this reader can raise its ceiling.
+                        stream.reserve_wake_at = u64::MAX;
                     }
-                    stream.reserve_blocked = true;
                     return Err(WriteError::Blocked);
                 }
                 limit = limit
@@ -357,10 +369,10 @@ impl<'a> SendStream<'a> {
             }
             if limit == 0 && remaining > 0 {
                 self.state.reserve_wake_at = 1;
-                stream.reserve_blocked = true;
+                stream.reserve_wake_at = 1;
                 return Err(WriteError::Blocked);
             }
-            stream.reserve_blocked = false;
+            stream.reserve_wake_at = 0;
         }
 
         let was_pending = stream.is_pending();

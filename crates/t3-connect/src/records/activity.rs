@@ -27,6 +27,20 @@ pub struct Device {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The threads of one environment.
+fn threads(
+    fields: HashMap<String, String>,
+) -> Result<Vec<(String, AgentActivityState)>, StoreError> {
+    fields
+        .into_iter()
+        .map(|(thread, state)| {
+            serde_json::from_str(&state)
+                .map(|state| (thread, state))
+                .map_err(|_| StoreError::Corrupt("activity"))
+        })
+        .collect()
+}
+
 impl Records {
     pub(crate) fn activity_key(&self, identity_digest: &str) -> String {
         self.key("activity", &[identity_digest])
@@ -69,35 +83,30 @@ impl Records {
         Ok(true)
     }
 
+    /// What several environments may show, in one round trip.
     pub async fn activity(
         &self,
-        identity: EnvironmentIdentity<'_>,
+        identities: impl IntoIterator<Item = EnvironmentIdentity<'_>>,
     ) -> Result<Vec<AgentActivityState>, StoreError> {
-        Ok(self
-            .threads(&self.activity_key(&identity.digest()))
-            .await?
-            .into_iter()
-            .map(|(_, state)| state)
-            .collect())
-    }
-
-    async fn threads(&self, key: &str) -> Result<Vec<(String, AgentActivityState)>, StoreError> {
-        let fields: HashMap<String, String> = self.query(redis::cmd("HGETALL").arg(key)).await?;
-        fields
-            .into_iter()
-            .map(|(thread, state)| {
-                serde_json::from_str(&state)
-                    .map(|state| (thread, state))
-                    .map_err(|_| StoreError::Corrupt("activity"))
-            })
-            .collect()
+        let mut pipeline = redis::pipe();
+        for identity in identities {
+            pipeline.hgetall(self.activity_key(&identity.digest()));
+        }
+        if pipeline.is_empty() {
+            return Ok(Vec::new());
+        }
+        let environments: Vec<HashMap<String, String>> = self.query_all(&pipeline).await?;
+        let mut states = Vec::new();
+        for fields in environments {
+            states.extend(threads(fields)?.into_iter().map(|(_, state)| state));
+        }
+        Ok(states)
     }
 
     /// Drop what no screen would show, then the oldest above the limit.
     async fn drop_old_threads(&self, key: &str, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let mut threads: Vec<_> = self
-            .threads(key)
-            .await?
+        let fields = self.query(redis::cmd("HGETALL").arg(key)).await?;
+        let mut threads: Vec<_> = threads(fields)?
             .into_iter()
             .map(|(thread, state)| (parse_iso(&state.updated_at), thread))
             .collect();

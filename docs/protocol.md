@@ -1171,12 +1171,15 @@ For example, if the acknowledgement for frame 42 is lost and that frame
 arrives again during recovery, the sequence number prevents a second
 delivery. For the last 128 contiguous frames in each stream direction,
 the receiver also compares the kind, flags, ACK, window, original payload
-length and a 32-byte SHA-256 digest of the payload. A changed replay
+length and a 128-bit hash of the payload (XXH3, with a seed that each
+process picks for itself). A changed replay
 produces `DuplicateConflict`. Buffered out-of-order frames keep their
 own fingerprints until promotion. Older duplicates outside the retained
 history are still suppressed, but their contents can no longer be
 compared. This bounded history avoids retaining the delivered bodies for
-comparison. It is separate from TLS record protection and peer identity.
+comparison. The hash authenticates nothing, which is why it need not be a
+cryptographic one: neither a repeated nor a changed replay is ever
+delivered. It is separate from TLS record protection and peer identity.
 
 The sender transmits no digest. For DATA of 16 KiB or more, the reader
 at the [relay](../crates/tunnel-relay/src/actor.rs) or
@@ -1184,7 +1187,7 @@ at the [relay](../crates/tunnel-relay/src/actor.rs) or
 and [computes the fingerprint](../crates/tunnel-protocol/src/sequence.rs)
 before handing the immutable frame to the actor. Smaller DATA is hashed
 when the actor processes it.
-Both paths use the same SHA-256 check. The actor still validates the
+Both paths use the same hash. The actor still validates the
 session, generation, rotation fences, sequence and credit. Computing a
 digest cannot advance a cursor or issue an ACK. If memory pressure
 requires releasing a payload, its original digest and length stay bound
@@ -1299,7 +1302,7 @@ duplicate checks, control reservations, ACK, WINDOW_UPDATE and
 rotation or recovery fences are unchanged.
 
 If an exit cannot retain valid request DATA, it keeps the original wire
-length and SHA-256 fingerprint for the normal sequence checks. A matching
+length and fingerprint for the normal sequence checks. A matching
 duplicate consumes no additional credit. New, valid DATA that cannot be
 held cancels just its HTTP exchange. The receiver drops the payload,
 retains ordering evidence and issues no further credit for discarded

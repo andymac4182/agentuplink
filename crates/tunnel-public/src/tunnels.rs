@@ -40,7 +40,7 @@ use tunnel_connector::{
     LoopbackOrigin, ORIGIN_PATH, PROFILE_ID, STREAM_PATH, TARGET_HEADER, Target, TunnelIo,
     bridge_config, certificate_pem, profile, write_channel,
 };
-use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies};
+use tunnel_http_bridge::{Addressed, BridgeConfig, FromDevice, PlainBodies, Relays};
 use tunnel_http_forward::{Profile, proxy};
 use uuid::Uuid;
 
@@ -78,8 +78,9 @@ pub const CONTROL_PATH: &str = "/v1/tunnel/control";
 const TOKEN_HOURS: i64 = 25;
 const TOKEN_REFRESH_MINUTES: i64 = 30;
 const CREDENTIAL_YEARS: i64 = 30;
-/// The most the relay takes.
-pub const MAX_TUNNELS_PER_USER: usize = 64;
+/// The most that a tenant's settings can give one account: as many as the
+/// relay's `max_devices` can be.
+pub const MAX_TUNNELS_PER_USER: usize = 1_000_000;
 
 /// Why no stream to a host could be opened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -611,6 +612,7 @@ impl Tunnels {
             bearer: self.token().ok_or(TunnelError::Down)?,
             ended: ended.clone(),
             held,
+            relays: self.relay.cluster.clone().map(|it| it as Arc<dyn Relays>),
         });
         if !self.body_zstd {
             request.extensions_mut().insert(PlainBodies);
