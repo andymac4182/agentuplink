@@ -8663,10 +8663,8 @@ impl M2Actor {
             }
             self.handle_peer_reset(stream_id).await?;
         }
-        if http_stream && frame_kind == FrameKind::WindowUpdate {
+        if http_stream && matches!(frame_kind, FrameKind::WindowUpdate | FrameKind::Ack) {
             self.grow_response_limit(stream_id);
-        }
-        if http_stream && matches!(frame_kind, FrameKind::Ack | FrameKind::WindowUpdate) {
             self.retry_http_parked(stream_id).await?;
         }
         if acknowledge_frame {

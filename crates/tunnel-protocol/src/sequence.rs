@@ -891,13 +891,18 @@ impl DirectionState {
         } else {
             frame.payload.len()
         };
-        let is_terminal = matches!(frame.kind, FrameKind::Fin | FrameKind::Reset);
-        let frame_limit = limits
-            .max_reorder_frames
-            .saturating_add(if is_terminal { 2 } else { 0 });
-        let byte_limit = limits
-            .max_reorder_bytes
-            .saturating_add(if is_terminal { 2 } else { 0 });
+        // A FIN and a RESET have room of their own beyond the limits, as at
+        // the sender. A held one gives that room to a DATA frame that comes
+        // after it and belongs before it.
+        let is_terminal = |kind| matches!(kind, FrameKind::Fin | FrameKind::Reset);
+        let terminal_room = is_terminal(frame.kind)
+            || self
+                .reorder
+                .last_key_value()
+                .is_some_and(|(_, last)| is_terminal(last.frame.kind));
+        let spare = if terminal_room { 2 } else { 0 };
+        let frame_limit = limits.max_reorder_frames.saturating_add(spare);
+        let byte_limit = limits.max_reorder_bytes.saturating_add(spare);
         let projected_frames =
             current_frames
                 .checked_add(1)
@@ -2248,6 +2253,27 @@ mod tests {
 
     fn data(sequence: u64, byte: u8) -> Frame {
         Frame::data(EPOCH, GENERATION, 7, sequence, 0, vec![byte])
+    }
+
+    /// A sender may have as many DATA frames out as the limit says, and a
+    /// RESET besides. They fit whichever comes last.
+    #[test]
+    fn a_reset_that_came_early_leaves_room_for_the_data_before_it() {
+        for limits in [
+            SequenceLimits::default(),
+            SequenceLimits::default().for_flow(16 * 1024 * 1024),
+        ] {
+            let most = limits.max_reorder_frames as u64;
+            let direction = Direction::ConnectorToRelay;
+            let mut state = StreamState::with_limits(7, 1 << 20, limits).unwrap();
+            for sequence in (1..most - 1).chain([most]) {
+                state.receive_frame(direction, &data(sequence, 1)).unwrap();
+            }
+            let reset = Frame::reset(EPOCH, GENERATION, 7, most + 1, 0, 4_002);
+            state.receive_frame(direction, &reset).unwrap();
+            state.receive_frame(direction, &data(most - 1, 1)).unwrap();
+            assert_eq!(state.direction(direction).recv_contiguous(), most + 1);
+        }
     }
 
     /// 16 MiB granted, 12 sent, 8 acknowledged. A new carrier replays exactly

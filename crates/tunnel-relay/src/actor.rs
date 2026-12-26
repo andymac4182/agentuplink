@@ -136,7 +136,7 @@ use rotation_attempt_state::{AbortEvent, AbortExchange, PeerPhasePins, RotationF
 
 #[path = "actor_http_open.rs"]
 mod reserved_open;
-pub(crate) use reserved_open::{HttpOpening, HttpRoute};
+pub(crate) use reserved_open::{HttpOpening, HttpRoute, StreamTerms};
 use reserved_open::{ReclaimWindow, Reservations};
 
 #[path = "actor_http_stream.rs"]
@@ -3359,6 +3359,10 @@ struct QueueUsage {
     /// What grown HTTP windows of this session hold. It comes out of the
     /// relay's own budget, so it widens this one instead of filling it.
     flow: tunnel_protocol::flow::FlowCount,
+    /// Bytes above the ordinary data bound. A window that ends takes its room
+    /// away at once, but what other streams put there leaves only later.
+    /// Control frames keep their reserve above it until then.
+    above: AtomicUsize,
     waiting_http_bytes: AtomicUsize,
     room: Notify,
 }
@@ -3397,6 +3401,10 @@ impl QueueBudget {
     fn reserve_data(&self, bytes: usize) -> bool {
         match self.reserve_up_to(bytes, self.data_limit()) {
             Some(used) => {
+                let above = used.saturating_sub(self.ordinary_data_limit());
+                if above > 0 {
+                    self.usage.above.fetch_max(above, Ordering::AcqRel);
+                }
                 self.pressure.latch_bytes(used);
                 self.pressure.latch_data_bytes(used);
                 true
@@ -3409,12 +3417,30 @@ impl QueueBudget {
     /// control replies).  Refused only once the total charge would exceed the
     /// full `limit`.
     fn reserve_control(&self, bytes: usize) -> bool {
-        match self.reserve_up_to(bytes, self.limit.saturating_add(self.flow_bytes())) {
+        match self.reserve_up_to(bytes, self.control_limit()) {
             Some(used) => {
                 self.pressure.latch_bytes(used);
                 true
             }
             None => false,
+        }
+    }
+
+    fn control_limit(&self) -> usize {
+        let above = self.usage.above.load(Ordering::Acquire);
+        self.limit.saturating_add(self.flow_bytes().max(above))
+    }
+
+    /// Bytes that control frames may still take.
+    fn control_room(&self) -> usize {
+        self.control_limit().saturating_sub(self.used())
+    }
+
+    /// The grown windows held `before` until now. Wake writers that wait for
+    /// room when there is more of it; otherwise only a release would.
+    fn flow_changed(&self, before: usize) {
+        if self.flow_bytes() > before {
+            self.usage.room.notify_waiters();
         }
     }
 
@@ -3429,6 +3455,13 @@ impl QueueBudget {
 
     pub(crate) fn release(&self, bytes: usize) {
         let previous = self.usage.bytes.fetch_sub(bytes, Ordering::AcqRel);
+        if self.usage.above.load(Ordering::Acquire) > 0 {
+            self.usage
+                .above
+                .update(Ordering::AcqRel, Ordering::Acquire, |above| {
+                    above.min(self.used().saturating_sub(self.ordinary_data_limit()))
+                });
+        }
         // A raw write needs at most one retained payload and one encoded
         // frame. Outside this range there cannot be a blocked HTTP writer.
         if bytes != 0
@@ -3456,9 +3489,11 @@ impl QueueBudget {
 
     /// Greatest total charge at which a data-lane reservation is admitted.
     fn data_limit(&self) -> usize {
-        self.limit
-            .saturating_sub(self.control_reserved)
-            .saturating_add(self.flow_bytes())
+        self.ordinary_data_limit().saturating_add(self.flow_bytes())
+    }
+
+    fn ordinary_data_limit(&self) -> usize {
+        self.limit.saturating_sub(self.control_reserved)
     }
 
     /// No data-lane headroom remains: any further data reservation, however
@@ -4558,8 +4593,7 @@ enum StreamAdmissionReply {
     Http {
         response: oneshot::Sender<Result<HttpAdmission, RelayError>>,
         opening: HttpOpening,
-        /// The service, and any forwarding relay, allow BODY_ZSTD records.
-        allow_body_zstd: bool,
+        terms: StreamTerms,
     },
     /// A filesystem 9P stream.
     ///
@@ -5248,7 +5282,7 @@ enum Command {
         request_id: Option<String>,
         expected: Option<Box<SessionKey>>,
         opening: HttpOpening,
-        allow_body_zstd: bool,
+        terms: StreamTerms,
         response: oneshot::Sender<Result<HttpAdmission, RelayError>>,
     },
     OpenFsStream {
@@ -5869,7 +5903,8 @@ impl RelayHandle {
         let actor_completion_on_drop = CompletionOnDrop::actor(actor_completion.clone());
         let maintenance_completion_on_drop =
             CompletionOnDrop::maintenance(maintenance_completion.clone());
-        let wide_credit = http_stream::WideCredit::new(options.limits.http_wide_credit_mib);
+        let wide_credit =
+            http_stream::WideCredit::new(options.limits.http_wide_credit_mib, &options.peer_unread);
         let mut handle = Self {
             tx: tx.clone(),
             actor_load: actor_load.clone(),
@@ -5932,7 +5967,7 @@ impl RelayHandle {
             peer_fault_diagnostics: handle.peer_fault_diagnostics.clone(),
             http_forward_diagnostics: handle.http_forward_diagnostics.clone(),
             wide_credit,
-            flow_tenants: HashMap::new(),
+            flow_tenants: tunnel_protocol::flow::FlowHolders::default(),
             http_maintenance: HttpMaintenance::default(),
             cleanup: Some(cleanup),
             owner_backlog,
@@ -6339,7 +6374,7 @@ impl RelayHandle {
 
     /// Admit one `http-forward/1` logical stream.  `request_id` is the peer
     /// request identity when the consumer arrived through another relay.
-    /// `allow_body_zstd` only permits BODY_ZSTD records: the registration
+    /// `terms.body_zstd` only permits BODY_ZSTD records: the registration
     /// says whether this stream uses them.
     #[allow(
         clippy::too_many_arguments,
@@ -6353,12 +6388,13 @@ impl RelayHandle {
         mut grant: GrantSnapshot,
         consumer_expires_at: chrono::DateTime<Utc>,
         route: HttpRoute,
-        allow_body_zstd: bool,
+        terms: impl Into<StreamTerms>,
     ) -> Result<HttpStreamRegistration, RelayError> {
         let (mut request_id, opening) = match route {
             HttpRoute::Local(kind) => (None, kind),
             HttpRoute::Forwarded(id) => (Some(id), HttpOpening::Ordinary),
         };
+        let terms = terms.into();
         let mut expected = None;
         let mut wait_deadline = None;
         loop {
@@ -6373,7 +6409,7 @@ impl RelayHandle {
                     request_id,
                     expected,
                     opening,
-                    allow_body_zstd,
+                    terms,
                     response,
                 })
                 .await
@@ -6598,16 +6634,30 @@ impl RelayHandle {
         self.flow_window_mib
     }
 
+    /// What this customer's hops hold of the budget. Asked for before growth
+    /// is offered to the other relay or agreed with it, so that nothing can
+    /// come between an agreement and the hop that keeps it.
+    pub(crate) async fn hop_holder(
+        &self,
+        mib: u64,
+        tenant: Uuid,
+    ) -> Option<tunnel_protocol::flow::FlowCount> {
+        if mib == 0 {
+            return None;
+        }
+        self.http_hop_aggregates.flow_holder(tenant).await
+    }
+
     /// Growing windows for one hop to another relay.
-    pub(crate) async fn hop_flow(
+    pub(crate) fn hop_flow(
         &self,
         mib: Option<u64>,
-        tenant: Uuid,
+        holder: Option<tunnel_protocol::flow::FlowCount>,
     ) -> Option<crate::http::forward::HopFlow> {
         Some(crate::http::forward::HopFlow {
             maximum: mib? * 1024 * 1024,
             budget: self.flow_budget.clone(),
-            holder: self.http_hop_aggregates.flow_holder(tenant).await?,
+            holder: holder?,
         })
     }
 
@@ -7277,7 +7327,7 @@ struct RelayActor {
     /// What may still be promised to HTTP streams above the ordinary window.
     wide_credit: http_stream::WideCredit,
     /// What each customer's grown windows hold of it.
-    flow_tenants: HashMap<Uuid, tunnel_protocol::flow::FlowCount>,
+    flow_tenants: tunnel_protocol::flow::FlowHolders<Uuid>,
     http_maintenance: HttpMaintenance,
     /// The owner cleanup worker and its dispatcher, as one value: present
     /// until `close_all` takes the worker to shut it down, absent after.
@@ -7833,7 +7883,7 @@ impl RelayActor {
                 request_id,
                 expected,
                 opening,
-                allow_body_zstd,
+                terms,
                 response,
             } => {
                 if response.is_closed() {
@@ -7853,7 +7903,7 @@ impl RelayActor {
                     StreamAdmissionReply::Http {
                         response,
                         opening,
-                        allow_body_zstd,
+                        terms,
                     },
                 );
             }
@@ -10068,12 +10118,9 @@ impl RelayActor {
         // Decided before the opening slot below, whose nonce hashes all the
         // OPEN metadata.
         let body_zstd = match &response {
-            StreamAdmissionReply::Http {
-                allow_body_zstd, ..
-            } => Some(crate::body_zstd::StreamOutcome::decide(
-                *allow_body_zstd,
-                session.http_body_zstd,
-            )),
+            StreamAdmissionReply::Http { terms, .. } => Some(
+                crate::body_zstd::StreamOutcome::decide(terms.body_zstd, session.http_body_zstd),
+            ),
             StreamAdmissionReply::Echo(_) | StreamAdmissionReply::Fs { .. } => None,
         };
         let uses_body_zstd = body_zstd.is_some_and(crate::body_zstd::StreamOutcome::selected);
@@ -10182,8 +10229,18 @@ impl RelayActor {
             // The stream's own flow bounds what it keeps.
             limits = limits.for_flow(flow.maximum());
         }
-        let http_flow = http_flow
-            .map(|flow| flow.start(send_window, receive_window, session.queue_budget.flow()));
+        let most = match &response {
+            StreamAdmissionReply::Http { terms, .. } => terms.flow_mib,
+            StreamAdmissionReply::Echo(_) | StreamAdmissionReply::Fs { .. } => 0,
+        };
+        let http_flow = http_flow.map(|flow| {
+            flow.start(
+                send_window,
+                receive_window,
+                most,
+                session.queue_budget.flow(),
+            )
+        });
         let sequence = match StreamState::with_credits_and_limits(
             stream_id,
             send_window,
@@ -20417,7 +20474,7 @@ impl RelayActor {
         let mut queue: Option<(mpsc::Sender<DataOutbound>, QueueBudget, Vec<u8>)> = None;
         let mut window_queue: Option<(mpsc::Sender<DataOutbound>, QueueBudget, Vec<u8>)> = None;
         let mut reset_queue: Option<(mpsc::Sender<DataOutbound>, QueueBudget, Vec<u8>)> = None;
-        let mut reset_sequence: Option<StreamState> = None;
+        let mut reset_reply: Option<Frame> = None;
         // The carrier generation and cumulative sequence of `queue`'s ACK,
         // so a backpressure refusal can owe it (task row M6-C160).
         let mut ack_owed_as: Option<(u64, u64)> = None;
@@ -20674,6 +20731,12 @@ impl RelayActor {
                                 if !http.accept_data(ready_frame.payload) {
                                     invalid = true;
                                     break;
+                                }
+                                // What was on its way when this owner reset
+                                // the stream has no reader.
+                                if http.local_reset_sent() {
+                                    let discarded = http.release();
+                                    release_m2_bytes(&queue_budget, stream, discarded);
                                 }
                             }
                             FrameKind::Fin => {
@@ -20951,16 +21014,14 @@ impl RelayActor {
                         .recv_contiguous(),
                     reason,
                 );
-                let mut candidate_sequence = stream.sequence.clone();
-                if candidate_sequence
-                    .send_frame(Direction::RelayToConnector, &reset)
-                    .is_ok()
-                    && let Ok(bytes) = reset.encode()
-                {
-                    reset_sequence = Some(candidate_sequence);
-                    reset_queue = Some((data_tx.clone(), queue_budget.clone(), bytes));
-                } else {
-                    invalid = true;
+                // Sequenced once it is queued. Trying it on a copy first would
+                // copy every byte kept for a replay.
+                match reset.encode() {
+                    Ok(bytes) => {
+                        reset_reply = Some(reset);
+                        reset_queue = Some((data_tx.clone(), queue_budget.clone(), bytes));
+                    }
+                    Err(_) => invalid = true,
                 }
             }
             // A RESET behind a gap can supersede DATA or FIN in this
@@ -21096,14 +21157,21 @@ impl RelayActor {
                 // untouched so the peer-terminal path below sequences and
                 // retries it.
                 Err(QueueRefusal::Budget | QueueRefusal::Full | QueueRefusal::Closed) => {
-                    reset_sequence = None;
+                    reset_reply = None;
                 }
             }
-            if let Some(sequence) = reset_sequence.take()
+            // The next sequence of a direction without a terminal, which has
+            // room for one beyond its limits, is never refused.
+            if let Some(reset) = reset_reply.take()
                 && let Some(session) = self.session_mut(&key)
                 && let Some(stream) = session.streams.get_mut(&received_stream_id)
+                && stream
+                    .sequence
+                    .send_frame(Direction::RelayToConnector, &reset)
+                    .is_err()
             {
-                stream.sequence = sequence;
+                self.protocol_failure(&key, "INVALID_SEQUENCE").await;
+                return;
             }
         }
         if let Some(operation) = overloaded_operation {
@@ -21115,6 +21183,9 @@ impl RelayActor {
             );
         } else if let Some(terminal) = peer_terminal {
             let _ = self.queue_peer_terminal_reply(&key, received_stream_id, terminal);
+        }
+        if let Some(stream_id) = retry_http_stream {
+            self.follow_http_credit(&key, stream_id);
         }
         // An HTTP chunk may be parked for replay capacity rather than credit;
         // the connector's ACK is what releases that capacity.
@@ -26450,8 +26521,11 @@ mod stream_identity_tests {
             peer_consumer_diagnostics: super::PeerConsumerDiagnostics::default(),
             peer_fault_diagnostics: super::PeerFaultDiagnostics::default(),
             http_forward_diagnostics: super::HttpForwardDiagnostics::default(),
-            wide_credit: super::http_stream::WideCredit::new(2_048),
-            flow_tenants: HashMap::new(),
+            wide_credit: super::http_stream::WideCredit::new(
+                2_048,
+                &tunnel_transport::PeerUnread::default(),
+            ),
+            flow_tenants: tunnel_protocol::flow::FlowHolders::default(),
             http_maintenance: super::HttpMaintenance::default(),
             cleanup: None,
             owner_backlog,
@@ -37123,6 +37197,56 @@ mod cleanup_tests {
             64,
             "the latched byte high-water mark must survive release"
         );
+    }
+
+    #[tokio::test]
+    async fn control_frames_and_waiting_writers_follow_grown_windows() {
+        const KIB: usize = 1024;
+        let growth = tunnel_protocol::flow::FlowBudget::new(64 * 1024 * 1024);
+        let budget = QueueBudget::new(256 * KIB);
+        let ordinary = budget.data_limit();
+        assert!(budget.reserve_data(ordinary));
+        assert!(budget.control_room() > 0);
+
+        // A writer waits while there is no room, and goes on when a window
+        // grows, though nothing was released.
+        let super::HttpWrite::Waiting(waiting) = super::HttpWrite::wait(
+            session_key("waiting", 1),
+            "waiting".to_owned(),
+            vec![0; 16 * KIB],
+            budget.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap() else {
+            panic!("it waits");
+        };
+        let writable = waiting.writable();
+        tokio::pin!(writable);
+        assert!(futures_util::poll!(writable.as_mut()).is_pending());
+        let mut lease = growth.lease(Default::default(), budget.flow().clone());
+        let before = budget.flow_bytes();
+        assert!(lease.take_exactly(1024 * 1024));
+        budget.flow_changed(before);
+        assert!(matches!(
+            futures_util::poll!(writable),
+            std::task::Poll::Ready(true)
+        ));
+
+        // Another stream uses that room, above the ordinary bound. Control
+        // frames still have theirs, also once the window has ended.
+        assert!(budget.reserve_data(512 * KIB));
+        assert!(budget.used() > budget.limit());
+        assert!(budget.control_room() >= tunnel_protocol::HEADER_LEN);
+        drop(lease);
+        assert!(budget.reserve_control(64));
+        assert!(!budget.reserve_data(1));
+        // It is one reserve, not one for each frame.
+        assert!(!budget.reserve_control(budget.control_reserved()));
+        // When the bytes are gone, the bounds are the ordinary ones.
+        budget.release(512 * KIB);
+        budget.release(ordinary);
+        assert_eq!(budget.used(), 64);
+        assert_eq!(budget.control_room(), budget.limit() - 64);
     }
 
     /// M7-C49 regression: with the production 4 MiB session budget, 64

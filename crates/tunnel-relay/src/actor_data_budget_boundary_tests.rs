@@ -391,7 +391,7 @@ impl HttpFixture {
             StreamAdmissionReply::Http {
                 response: open_tx,
                 opening,
-                allow_body_zstd: self.allow_body_zstd,
+                terms: self.allow_body_zstd.into(),
             },
         );
         tokio::time::timeout(StdDuration::from_secs(1), open_rx)
@@ -1953,6 +1953,113 @@ async fn a_large_reply_grows_once_inside_the_pool_only_when_negotiated() {
         };
         assert_eq!(next, 1024 * 1024);
     }
+}
+
+impl HttpFixture {
+    /// A session whose windows may grow to 128 MiB.
+    async fn with_growing_windows() -> Self {
+        let mut fixture = Self::with_features(0, &[]).await;
+        let flow = fixture.actor.session_flow(fixture.key.tenant_id, 128);
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.http_flow = Some(flow);
+        fixture
+    }
+
+    fn grown(&self) -> u64 {
+        self.actor.wide_credit.budget().used()
+    }
+
+    /// Tell the relay how long this reply is. Returns the credit it announced.
+    fn announce_length(&mut self, stream_id: u64, length: u64) -> Option<u64> {
+        let operation = self.registration(stream_id).base.operation_id.clone();
+        let key = self.key.clone();
+        self.actor
+            .grow_http_response(&key, stream_id, &operation, length);
+        self.take_credit(stream_id)
+    }
+
+    fn take_credit(&mut self, stream_id: u64) -> Option<u64> {
+        let mut credit = None;
+        for frame in self.drain_data() {
+            if frame.kind == FrameKind::WindowUpdate && frame.stream_id == stream_id {
+                credit = Some(frame.window);
+                self.connectors[stream_id as usize - 1]
+                    .receive_frame(Direction::RelayToConnector, &frame)
+                    .expect("connector applies credit");
+            }
+        }
+        credit
+    }
+}
+
+/// A cancelled reply gives its grown window back at once, and what was on its
+/// way is dropped, although the stream itself cannot be forgotten yet.
+#[tokio::test]
+async fn a_cancelled_reply_keeps_nothing_until_its_stream_is_forgotten() {
+    const PIECE: usize = 4 * 1024;
+    let mut fixture = HttpFixture::with_growing_windows().await;
+    let registration = fixture.admit_http(0).await;
+    let operation = registration.base.operation_id.clone();
+    fixture.registrations.push(registration);
+    fixture.send_request(1).await;
+    let _ = fixture.drain_data();
+    let first = fixture.announce_length(1, 1 << 30).expect("credit");
+    let grown = fixture.grown();
+    assert!(grown > 0 && first >= grown, "{first} {grown}");
+    for sequence in 1..=8 {
+        fixture.send_response_chunk(1, sequence, &[7; PIECE]).await;
+    }
+    assert_eq!(fixture.stream(1).budget_bytes, 8 * PIECE);
+
+    let reset = fixture.actor.reset_http_stream(
+        &fixture.key,
+        1,
+        &operation,
+        tunnel_protocol::reset_reason::CANCELLED,
+    );
+    assert!(reset.accepted);
+    assert_eq!(fixture.grown(), 0);
+    // The RESET itself is kept until it is acknowledged.
+    assert!(fixture.stream(1).budget_bytes <= 2);
+    for sequence in 9..=24 {
+        fixture.send_response_chunk(1, sequence, &[7; PIECE]).await;
+        assert!(fixture.stream(1).budget_bytes <= 2);
+    }
+    assert_eq!(fixture.grown(), 0);
+
+    // The first stream is still there, and the next one gets as much.
+    let registration = fixture.admit_http(1).await;
+    fixture.registrations.push(registration);
+    let _ = fixture.drain_data();
+    assert_eq!(fixture.announce_length(2, 1 << 30), Some(first));
+    assert!(fixture.grown() >= grown);
+    assert!(
+        fixture.actor.sessions[&fixture.key.scope()]
+            .streams
+            .contains_key(&1)
+    );
+}
+
+/// The length of a reply is told once. Told while no data socket is up, it
+/// still raises the credit when the next one is.
+#[tokio::test]
+async fn a_length_told_between_two_carriers_is_not_lost() {
+    let mut fixture = HttpFixture::with_growing_windows().await;
+    let registration = fixture.admit_http(0).await;
+    fixture.registrations.push(registration);
+    let _ = fixture.drain_data();
+    let session = fixture.actor.session_mut(&fixture.key).unwrap();
+    let carrier = session.active_carrier.take();
+    assert_eq!(fixture.announce_length(1, 1 << 30), None);
+    let key = fixture.key.clone();
+    fixture.actor.redrive_owed_http_credit(&key);
+    assert_eq!(fixture.take_credit(1), None);
+    fixture.actor.session_mut(&key).unwrap().active_carrier = carrier;
+    fixture.actor.redrive_owed_http_credit(&key);
+    let credit = fixture.take_credit(1).expect("credit");
+    assert!(credit >= 1024 * 1024 && fixture.grown() > 0, "{credit}");
+    fixture.actor.redrive_owed_http_credit(&key);
+    assert_eq!(fixture.take_credit(1), None);
 }
 
 #[tokio::test]

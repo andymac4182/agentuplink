@@ -252,8 +252,11 @@ pub(super) enum LegacyBlock {
 pub(super) struct WideCredit(FlowBudget);
 
 impl WideCredit {
-    pub(super) fn new(mib: usize) -> Self {
-        Self(FlowBudget::new((mib as u64).saturating_mul(1024 * 1024)))
+    pub(super) fn new(mib: usize, peers: &tunnel_transport::PeerUnread) -> Self {
+        Self(FlowBudget::beside(
+            (mib as u64).saturating_mul(1024 * 1024),
+            peers.total(),
+        ))
     }
 
     pub(super) fn budget(&self) -> FlowBudget {
@@ -289,12 +292,19 @@ impl SessionFlow {
     }
 
     /// The state of one stream. `session` is what its session's grown
-    /// windows hold together.
-    pub(super) fn start(&self, send: u64, receive: u64, session: &FlowCount) -> StreamFlow {
+    /// windows hold together, and `most` what this stream may grow to in MiB.
+    pub(super) fn start(
+        &self,
+        send: u64,
+        receive: u64,
+        most: u64,
+        session: &FlowCount,
+    ) -> StreamFlow {
+        let maximum = self.maximum.min(most.saturating_mul(1024 * 1024));
         let lease = || self.budget.lease(self.tenant.clone(), session.clone());
         StreamFlow {
-            receive: ReceiveFlow::new(receive, self.maximum, lease(), self.hint),
-            send: SendFlow::new(send, self.maximum, lease()),
+            receive: ReceiveFlow::new(receive, maximum, lease(), self.hint),
+            send: SendFlow::new(send, maximum, lease()),
         }
     }
 
@@ -319,10 +329,15 @@ impl StreamFlow {
         )
     }
 
-    /// The exit raised its credit.
+    /// The exit raised its credit, or has some of the bytes. Behind a FIN or
+    /// RESET nothing more is sent, whatever the credit allows.
     pub(super) fn follow(&mut self, direction: &tunnel_protocol::DirectionState) {
-        self.send
-            .follow(direction.send_credit(), direction.acknowledged_bytes());
+        let credit = if direction.send_terminal().is_some() {
+            direction.sent_bytes()
+        } else {
+            direction.send_credit()
+        };
+        self.send.follow(credit, direction.acknowledged_bytes());
     }
 }
 
@@ -1062,7 +1077,18 @@ impl HttpStreamState {
     /// Record the owner's local RESET.  The first reason wins; returns
     /// whether this call recorded it.
     pub(crate) fn mark_local_reset(&mut self, reason: u16) -> bool {
-        self.send.apply(SendEvent::RequestReset(reason))
+        let marked = self.send.apply(SendEvent::RequestReset(reason));
+        if marked {
+            self.finish_reply_growth();
+        }
+        marked
+    }
+
+    /// Nobody reads this reply any more.
+    fn finish_reply_growth(&mut self) {
+        if let Some(flow) = self.flow.as_mut() {
+            flow.receive.finish();
+        }
     }
 
     pub(crate) fn note_parked(&mut self, parked_bytes: usize) {
@@ -1252,6 +1278,7 @@ impl HttpStreamState {
         let discarded = self.buffered;
         self.chunks.clear();
         self.buffered = 0;
+        self.finish_reply_growth();
         if let Some(reader) = self.reader.take() {
             let _ = reader.send(HttpRead::Reset(reason));
         }
@@ -1420,22 +1447,24 @@ const fn terminal_label(terminal: Option<Terminal>) -> Option<&'static str> {
 impl RelayActor {
     /// Let a request use the credit its exit has just raised.
     pub(super) fn follow_http_credit(&mut self, key: &SessionKey, stream_id: u64) {
-        if let Some(stream) = self
-            .session_mut(key)
-            .and_then(|session| session.streams.get_mut(&stream_id))
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        if let Some(stream) = session.streams.get_mut(&stream_id)
             && let Some(flow) = stream.http.as_mut().and_then(|http| http.flow.as_mut())
         {
+            let before = session.queue_budget.flow_bytes();
             flow.follow(stream.sequence.direction(Direction::RelayToConnector));
+            session.queue_budget.flow_changed(before);
         }
     }
 
     /// Growing windows for a new session of this customer.
     pub(super) fn session_flow(&mut self, tenant: Uuid, mib: u64) -> SessionFlow {
-        self.flow_tenants.retain(|_, held| held.is_shared());
         SessionFlow {
             maximum: mib * 1024 * 1024,
             budget: self.wide_credit.0.clone(),
-            tenant: self.flow_tenants.entry(tenant).or_default().clone(),
+            tenant: self.flow_tenants.get(tenant),
             hint: None,
         }
     }
@@ -1468,12 +1497,20 @@ impl RelayActor {
             return;
         };
         let terminal = stream.terminal || stream.closed.is_cancelled();
+        let grown = session.queue_budget.flow_bytes();
         let len = http.serve_read(terminal, response);
+        session.queue_budget.flow_changed(grown);
         if len == 0 {
             if let Some(session_flow) = session.http_flow.as_mut()
                 && let Some(flow) = stream.http.as_ref().and_then(|http| http.flow.as_ref())
             {
                 session_flow.learn(flow);
+            }
+            if let Some(http) = stream.http.as_mut()
+                && http.receive.ended()
+                && http.buffered == 0
+            {
+                http.finish_reply_growth();
             }
             return;
         }
@@ -1532,11 +1569,7 @@ impl RelayActor {
             || session
                 .data_tx()
                 .is_none_or(|tx| tx.is_closed() || tx.capacity() == 0)
-            || session
-                .queue_budget
-                .limit()
-                .saturating_sub(session.queue_budget.used())
-                < tunnel_protocol::HEADER_LEN
+            || session.queue_budget.control_room() < tunnel_protocol::HEADER_LEN
         {
             return;
         }
@@ -1663,23 +1696,28 @@ impl RelayActor {
             return;
         };
         if session.http_flow.is_some() {
-            // Any later read or tick announces what a full queue refuses.
-            if let (Some(carrier), Some(stream)) =
-                (&session.active_carrier, session.streams.get_mut(&stream_id))
+            // Owed even while no carrier is active: the length is told once.
+            // Any later read, tick or activation announces what could not be
+            // announced now.
+            if let Some(stream) = session.streams.get_mut(&stream_id)
                 && stream.operation_id == operation_id
                 && !stream.terminal
                 && let Some(http) = stream.http.as_mut()
                 && let Some(flow) = http.flow.as_mut()
             {
+                let grown = session.queue_budget.flow_bytes();
                 http.credit_owed += flow.receive.expect(declared);
-                let _ = Self::advertise_owed_http_credit(
-                    stream,
-                    stream_id,
-                    &carrier.tx,
-                    &session.queue_budget,
-                    session.key.epoch,
-                    session.generation,
-                );
+                session.queue_budget.flow_changed(grown);
+                if let Some(carrier) = &session.active_carrier {
+                    let _ = Self::advertise_owed_http_credit(
+                        stream,
+                        stream_id,
+                        &carrier.tx,
+                        &session.queue_budget,
+                        session.key.epoch,
+                        session.generation,
+                    );
+                }
             }
             return;
         }
@@ -2472,7 +2510,7 @@ mod tests {
         const MIB: usize = 1 << 20;
         assert_eq!(WideCredit::above_standard(WINDOW), 0);
         assert_eq!(WideCredit::above_standard(MIB), MIB - WINDOW);
-        let pool = WideCredit::new(2);
+        let pool = WideCredit::new(2, &tunnel_transport::PeerUnread::default());
         let (mut state, _watchers) = state();
         state.wide_credit = pool.take(MIB);
         assert!(state.wide_credit.is_some());

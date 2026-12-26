@@ -290,9 +290,10 @@ impl SessionFlow {
         usize::try_from(self.held.bytes()).unwrap_or(usize::MAX)
     }
 
-    /// One exit serves one customer, so its streams share the budget.
+    /// One exit serves one customer, so its streams share the budget, and
+    /// what they may promise before anything was read.
     fn start(&self, send: u64, receive: u64) -> StreamFlow {
-        let lease = || self.budget.lease(FlowCount::default(), self.held.clone());
+        let lease = || self.budget.lease(self.held.apart(), self.held.clone());
         StreamFlow {
             receive: ReceiveFlow::new(receive, self.maximum, lease(), self.hint),
             send: SendFlow::new(send, self.maximum, lease()),
@@ -527,6 +528,9 @@ impl DeviceHttpState {
         }
         self.chunks.clear();
         self.buffered = 0;
+        if let Some(flow) = self.flow.as_mut() {
+            flow.receive.finish();
+        }
         if let Some(reader) = self.reader.take() {
             let _ = reader.send(DeviceRead::Reset(reason));
         }
@@ -812,8 +816,13 @@ impl M2Actor {
                 && let Some(flow) = stream.http.as_mut().and_then(|http| http.flow.as_mut())
             {
                 let sent = stream.sequence.direction(Direction::ConnectorToRelay);
-                flow.send
-                    .follow(sent.send_credit(), sent.acknowledged_bytes());
+                // Behind a FIN or RESET nothing more is sent.
+                let credit = if sent.send_terminal().is_some() {
+                    sent.sent_bytes()
+                } else {
+                    sent.send_credit()
+                };
+                flow.send.follow(credit, sent.acknowledged_bytes());
             }
             return;
         }
@@ -1285,6 +1294,10 @@ impl M2Actor {
                     session.learn(flow);
                 }
                 usize::try_from(credit).unwrap_or(usize::MAX)
+            }
+            Some(flow) if matches!(http.request, RequestState::FinDelivered) => {
+                flow.receive.finish();
+                released
             }
             _ => released,
         };

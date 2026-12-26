@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Notify, mpsc, oneshot};
 use tunnel_cluster::peer_frame::CONNECTION_BYTE_BUDGET;
-use tunnel_protocol::flow::{FlowCount, FlowHint};
+use tunnel_protocol::flow::{FlowCount, FlowHint, FlowHolders};
 use uuid::Uuid;
 
 /// The aggregate bound per direction per peer, in encoded hop bytes.
@@ -172,9 +172,6 @@ fn saturating_release(level: &AtomicU64, bytes: u64) {
 /// finds it full waits for a slot rather than being refused.
 const HOP_AGGREGATE_LOOKUP_QUEUE: usize = 32;
 
-/// Customers remembered before those without a hop are forgotten.
-const HOLDERS_BEFORE_EVICTION: usize = 1_024;
-
 enum HopAggregateLookup {
     Peer(String, oneshot::Sender<Arc<HopAggregate>>),
     /// What one customer's hops hold of the relay's budget.
@@ -245,15 +242,12 @@ impl HopAggregates {
 
 async fn run_registry(mut lookups: mpsc::Receiver<HopAggregateLookup>) {
     let mut map: HashMap<String, Arc<HopAggregate>> = HashMap::new();
-    let mut holders: HashMap<Uuid, FlowCount> = HashMap::new();
+    let mut holders = FlowHolders::default();
     while let Some(lookup) = lookups.recv().await {
         let (peer_node, reply) = match lookup {
             HopAggregateLookup::Peer(peer_node, reply) => (peer_node, reply),
             HopAggregateLookup::Holder(tenant, reply) => {
-                if holders.len() >= HOLDERS_BEFORE_EVICTION {
-                    holders.retain(|_, held| held.is_shared());
-                }
-                let _ = reply.send(holders.entry(tenant).or_default().clone());
+                let _ = reply.send(holders.get(tenant));
                 continue;
             }
         };

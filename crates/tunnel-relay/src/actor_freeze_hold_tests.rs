@@ -836,7 +836,7 @@ fn hold_http_request(
             response: StreamAdmissionReply::Http {
                 response,
                 opening,
-                allow_body_zstd: false,
+                terms: false.into(),
             },
         },
         None,
@@ -867,7 +867,7 @@ async fn a_request_held_during_a_freeze_keeps_its_body_zstd_permission() {
             StreamAdmissionReply::Http {
                 response,
                 opening: HttpOpening::Proxy,
-                allow_body_zstd: allow,
+                terms: allow.into(),
             },
         );
         assert!(receiver.try_recv().is_err(), "held during the freeze");

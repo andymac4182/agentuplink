@@ -104,7 +104,10 @@ pub(super) async fn open_exchange(
             grant,
             validated.expires_at,
             HttpRoute::Local(opening),
-            prepared.export.body_zstd,
+            StreamTerms {
+                body_zstd: prepared.export.body_zstd,
+                flow_mib: prepared.flow_mib(tunnel_protocol::flow::MAX_FLOW_MIB),
+            },
         );
         return match timeout(state.limits.operation_timeout, open).await {
             Ok(Ok(registration)) => Ok(Opened::Local {
@@ -139,9 +142,12 @@ pub(super) async fn open_exchange(
         return Err(OpenRefusal::Peer(error));
     };
     let ask_body_zstd = prepared.export.body_zstd && state.limits.http_body_zstd;
+    let flow_mib = prepared.flow_mib(state.handle.flow_window_mib());
+    let tenant = prepared.scope.tenant_id;
+    let holder = state.handle.hop_holder(flow_mib, tenant).await;
     let offer = PeerHttpOffer {
         body_zstd: ask_body_zstd,
-        flow_mib: state.handle.flow_window_mib(),
+        flow_mib: holder.as_ref().map_or(0, |_| flow_mib),
     };
     let open = open_remote_http_admission(
         &peer,
@@ -159,8 +165,7 @@ pub(super) async fn open_exchange(
                 HopOutcome::at_ingress(ask_body_zstd, body_zstd),
                 &request_id,
             );
-            let tenant = prepared.scope.tenant_id;
-            let flow = state.handle.hop_flow(flow_mib, tenant).await;
+            let flow = state.handle.hop_flow(flow_mib, holder);
             Ok(Opened::Remote {
                 admission: Box::new(admission),
                 request_id,

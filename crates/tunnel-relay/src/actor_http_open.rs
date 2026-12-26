@@ -16,6 +16,24 @@ pub(crate) enum HttpRoute {
     Forwarded(String),
 }
 
+/// What whoever asks allows one stream, beside what its session offers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StreamTerms {
+    /// The service, and any forwarding relay, allow BODY_ZSTD records.
+    pub(crate) body_zstd: bool,
+    /// How large its windows may grow, in MiB.
+    pub(crate) flow_mib: u64,
+}
+
+impl From<bool> for StreamTerms {
+    fn from(body_zstd: bool) -> Self {
+        Self {
+            body_zstd,
+            flow_mib: tunnel_protocol::flow::MAX_FLOW_MIB,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HttpOpening {
     Ordinary,

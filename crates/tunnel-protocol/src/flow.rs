@@ -35,6 +35,10 @@ const SECOND_WINDOW: u64 = MIB;
 /// a few bytes then keeps little.
 const EARLY_PART: u64 = 8;
 
+/// The same for all customers together. However many of them have readers that
+/// stop, a transfer whose reader goes on still finds most of the budget.
+const EARLY_PART_OF_ALL: u64 = 4;
+
 /// A nearer peer than this gains nothing from a finer measurement.
 const SHORTEST_ROUND_TRIP: Duration = Duration::from_millis(1);
 
@@ -85,14 +89,27 @@ pub struct FlowBudget(Arc<Pool>);
 struct Pool {
     limit: u64,
     used: AtomicU64,
+    /// The part granted to anyone before the readers had taken as much.
+    early: AtomicU64,
+    /// What the process has to keep room for besides.
+    besides: Arc<AtomicU64>,
 }
 
 impl FlowBudget {
     #[must_use]
     pub fn new(limit: u64) -> Self {
+        Self::beside(limit, Arc::default())
+    }
+
+    /// A budget that shares its limit with bytes counted elsewhere. Those are
+    /// never refused here; growth stops when both together reach the limit.
+    #[must_use]
+    pub fn beside(limit: u64, besides: Arc<AtomicU64>) -> Self {
         Self(Arc::new(Pool {
             limit,
             used: AtomicU64::new(0),
+            early: AtomicU64::new(0),
+            besides,
         }))
     }
 
@@ -107,14 +124,20 @@ impl FlowBudget {
     }
 
     fn free(&self) -> u64 {
-        self.0.limit.saturating_sub(self.used())
+        self.room().saturating_sub(self.used())
+    }
+
+    fn room(&self) -> u64 {
+        let besides = self.0.besides.load(Ordering::Acquire);
+        self.0.limit.saturating_sub(besides)
     }
 
     fn take(&self, bytes: u64) -> bool {
+        let room = self.room();
         self.0
             .used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|next| *next <= self.0.limit)
+                used.checked_add(bytes).filter(|next| *next <= room)
             })
             .is_ok()
     }
@@ -140,7 +163,7 @@ pub struct FlowCount(Arc<Count>);
 struct Count {
     bytes: AtomicU64,
     /// The part granted before its readers had taken as much.
-    early: AtomicU64,
+    early: Arc<AtomicU64>,
 }
 
 impl FlowCount {
@@ -149,10 +172,51 @@ impl FlowCount {
         self.0.bytes.load(Ordering::Acquire)
     }
 
+    /// A count of its own that shares this one's limit on early credit. For a
+    /// process whose transfers all belong to one customer: none of them has
+    /// to leave room for the others, but together they may not promise much
+    /// before their readers have shown that they read.
+    #[must_use]
+    pub fn apart(&self) -> Self {
+        Self(Arc::new(Count {
+            bytes: AtomicU64::new(0),
+            early: self.0.early.clone(),
+        }))
+    }
+
     /// Whether any lease still counts here.
     #[must_use]
     pub fn is_shared(&self) -> bool {
         Arc::strong_count(&self.0) > 1
+    }
+}
+
+/// The counts of many customers. One is dropped some time after the last
+/// lease on it, without looking through all of them for each new one.
+#[derive(Debug)]
+pub struct FlowHolders<K> {
+    held: std::collections::HashMap<K, FlowCount>,
+    sweep_at: usize,
+}
+
+const FIRST_SWEEP: usize = 1_024;
+
+impl<K> Default for FlowHolders<K> {
+    fn default() -> Self {
+        Self {
+            held: std::collections::HashMap::new(),
+            sweep_at: FIRST_SWEEP,
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash> FlowHolders<K> {
+    pub fn get(&mut self, customer: K) -> FlowCount {
+        if self.held.len() >= self.sweep_at {
+            self.held.retain(|_, held| held.is_shared());
+            self.sweep_at = (self.held.len() * 2).max(FIRST_SWEEP);
+        }
+        self.held.entry(customer).or_default().clone()
     }
 }
 
@@ -169,14 +233,6 @@ impl FlowLease {
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
-    }
-
-    fn add(&mut self, bytes: u64) -> bool {
-        if !self.budget.take(bytes) {
-            return false;
-        }
-        self.count(bytes);
-        true
     }
 
     fn count(&mut self, bytes: u64) {
@@ -197,17 +253,27 @@ impl FlowLease {
     /// yet. They count against a small part of the budget until
     /// [`Self::earn`]. Returns how many count.
     fn grow_early(&mut self, target: u64) -> u64 {
-        let early = &self.holder.0.early;
-        let room = (self.budget.limit() / EARLY_PART).saturating_sub(early.load(Ordering::Acquire));
-        // Half of the room, so that the next transfer finds some too.
-        let more = target.saturating_sub(self.bytes).min(room / 2);
+        // Half of the room, so that the next transfer finds some too. Taken
+        // before it is used, because others do the same at this moment.
+        let take = |count: &AtomicU64, limit: u64, wanted: u64| {
+            let more = |early: u64| wanted.min(limit.saturating_sub(early) / 2);
+            more(count.update(Ordering::AcqRel, Ordering::Acquire, |early| {
+                early + more(early)
+            }))
+        };
+        let (limit, pool) = (self.budget.limit(), &self.budget.0);
+        let wanted = target.saturating_sub(self.bytes);
+        let of_all = take(&pool.early, limit / EARLY_PART_OF_ALL, wanted);
+        let more = take(&self.holder.0.early, limit / EARLY_PART, of_all);
+        pool.early.fetch_sub(of_all - more, Ordering::AcqRel);
         let before = self.bytes;
         let granted = self.grow_to(before + more) - before;
-        self.holder.0.early.fetch_add(granted, Ordering::AcqRel);
+        self.earn(more - granted);
         granted
     }
 
     fn earn(&self, early: u64) {
+        self.budget.0.early.fetch_sub(early, Ordering::AcqRel);
         self.holder.0.early.fetch_sub(early, Ordering::AcqRel);
     }
 
@@ -216,10 +282,33 @@ impl FlowLease {
     /// half of it and the next always finds room.
     pub fn grow_to(&mut self, target: u64) -> u64 {
         let wanted = target.saturating_sub(self.bytes);
-        let fair = self.budget.free().saturating_sub(self.holder.bytes()) / 2;
-        let more = wanted.min(fair);
+        if wanted == 0 {
+            return self.bytes;
+        }
+        // Counted before it is taken, so that two transfers of one customer
+        // never both use the room that was there for one. What is counted and
+        // not taken yet is not free either.
+        let room = self.budget.room();
+        let used = self.budget.used();
+        let more = |held: u64| {
+            let free = room.saturating_sub(used.max(held));
+            wanted.min(free.saturating_sub(held) / 2)
+        };
+        let held = self
+            .holder
+            .0
+            .bytes
+            .update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held + more(held)
+            });
+        let more = more(held);
         if more > 0 {
-            self.add(more);
+            if self.budget.take(more) {
+                self.scope.0.bytes.fetch_add(more, Ordering::AcqRel);
+                self.bytes += more;
+            } else {
+                self.holder.0.bytes.fetch_sub(more, Ordering::AcqRel);
+            }
         }
         self.bytes
     }
@@ -233,7 +322,11 @@ impl FlowLease {
 
     /// Hold exactly `bytes` more, or nothing more, whoever else needs them.
     pub fn take_exactly(&mut self, bytes: u64) -> bool {
-        self.add(bytes)
+        let taken = self.budget.take(bytes);
+        if taken {
+            self.count(bytes);
+        }
+        taken
     }
 
     /// Give back up to `bytes`, and say how many.
@@ -283,6 +376,9 @@ struct FlowMeter {
     limit: u64,
     probe: Option<(Instant, u64)>,
     round_trip: Option<Duration>,
+    /// The round trip is what an earlier transfer found. The path may have
+    /// changed since, so the first one measured here replaces it.
+    assumed: bool,
     round: Option<Round>,
     previous: u64,
     most: u64,
@@ -319,6 +415,7 @@ impl FlowMeter {
             limit: window,
             probe: None,
             round_trip,
+            assumed: true,
             round: None,
             previous: 0,
             most: 0,
@@ -342,7 +439,9 @@ impl FlowMeter {
             && self.received > needed
         {
             let sample = now.saturating_duration_since(sent).max(SHORTEST_ROUND_TRIP);
-            self.round_trip = Some(self.round_trip.map_or(sample, |least| least.min(sample)));
+            let least = self.round_trip.filter(|_| !self.assumed);
+            self.round_trip = Some(least.map_or(sample, |least| least.min(sample)));
+            self.assumed = false;
             self.probe = None;
         }
     }
@@ -445,6 +544,16 @@ impl ReceiveFlow {
     #[must_use]
     pub const fn has_grown(&self) -> bool {
         self.lease.bytes() > 0
+    }
+
+    /// Nothing more will be kept for this transfer's reader: it was cancelled,
+    /// or its end has been read. Its part of the budget is free for others
+    /// now, however long the stream itself has to be remembered.
+    pub fn finish(&mut self) {
+        self.lease.earn(std::mem::take(&mut self.early));
+        self.lease.give_back(self.lease.bytes());
+        self.maximum = self.first;
+        self.second = None;
     }
 
     /// The peer was told this absolute credit limit.
@@ -809,6 +918,192 @@ mod tests {
         drop((flow, first, other));
         assert_eq!((budget.used(), session.bytes()), (0, 0));
         assert_eq!((big.bytes(), small.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn bytes_counted_elsewhere_leave_less_to_grow_by() {
+        let besides = Arc::new(AtomicU64::new(60 * MIB));
+        let budget = FlowBudget::beside(100 * MIB, besides.clone());
+        let mut first = lease(&budget);
+        assert_eq!(first.grow_to(100 * MIB), 20 * MIB);
+        assert!(!lease(&budget).take_exactly(21 * MIB));
+        // More of them than the limit stops growth, and nothing fails.
+        besides.store(200 * MIB, Ordering::Release);
+        assert_eq!(first.grow_to(100 * MIB), 20 * MIB);
+        assert!(first.over_share());
+        besides.store(0, Ordering::Release);
+        assert!(!first.over_share());
+        assert_eq!(first.grow_to(40 * MIB), 40 * MIB);
+    }
+
+    #[test]
+    fn a_path_that_became_longer_is_measured_again() {
+        let budget = budget(1_024);
+        let near = FlowHint {
+            round_trip: Duration::from_millis(1),
+            delivered: 200 * KIB,
+        };
+        let far = Duration::from_millis(80);
+        let mut flow = ReceiveFlow::new(128 * KIB, 128 * MIB, lease(&budget), Some(near));
+        let moved = run(&mut flow, 125_000_000, far, 4);
+        assert!(moved > 300_000_000, "{moved}");
+        let hint = flow.learned(Some(near)).unwrap();
+        assert!(hint.round_trip >= far, "{hint:?}");
+        // And back: what is left of the far window comes down.
+        let mut flow = ReceiveFlow::new(128 * KIB, 128 * MIB, lease(&budget), Some(hint));
+        run(&mut flow, 125_000_000, near.round_trip, 2);
+        assert!(flow.window() <= 3 * MIB, "{}", flow.window());
+    }
+
+    #[test]
+    fn transfers_of_one_customer_that_start_together_share_its_part() {
+        for _ in 0..200 {
+            let budget = budget(512);
+            let customer = FlowCount::default();
+            let start = std::sync::Barrier::new(8);
+            let leases: Vec<_> = std::thread::scope(|scope| {
+                let grown: Vec<_> = (0..8)
+                    .map(|n| {
+                        let mut lease = budget.lease(customer.clone(), FlowCount::default());
+                        let start = &start;
+                        scope.spawn(move || {
+                            start.wait();
+                            if n % 2 == 0 {
+                                lease.grow_early(32 * MIB);
+                            } else {
+                                lease.grow_to(128 * MIB);
+                            }
+                            lease
+                        })
+                    })
+                    .collect();
+                grown.into_iter().map(|one| one.join().unwrap()).collect()
+            });
+            let held: u64 = leases.iter().map(FlowLease::bytes).sum();
+            assert_eq!((customer.bytes(), budget.used()), (held, held));
+            assert!(held <= 256 * MIB, "{held}");
+            assert!(customer.0.early.load(Ordering::Acquire) <= 64 * MIB);
+        }
+    }
+
+    #[test]
+    fn an_exit_promises_little_before_its_readers_have_read() {
+        let budget = budget(512);
+        let exit = FlowCount::default();
+        let mut leases: Vec<_> = (0..4)
+            .map(|_| budget.lease(exit.apart(), exit.clone()))
+            .collect();
+        for lease in &mut leases {
+            lease.grow_early(32 * MIB);
+        }
+        assert!(exit.bytes() <= 64 * MIB, "{}", exit.bytes());
+        // What they earned is theirs, and one of them may use most of it.
+        for lease in &mut leases {
+            lease.earn(lease.bytes());
+        }
+        assert!(leases[0].grow_to(200 * MIB) >= 200 * MIB);
+    }
+
+    #[test]
+    fn stopped_readers_of_many_customers_leave_most_of_the_budget() {
+        let budget = budget(2_048);
+        let hint = Some(FlowHint {
+            round_trip: Duration::from_millis(80),
+            delivered: 30 * MIB,
+        });
+        let customers: Vec<_> = (0..20).map(|_| FlowCount::default()).collect();
+        let stopped: Vec<_> = customers
+            .iter()
+            .cycle()
+            .take(200)
+            .map(|customer| {
+                let lease = budget.lease(customer.clone(), FlowCount::default());
+                let mut flow = ReceiveFlow::new(128 * KIB, 128 * MIB, lease, hint);
+                flow.expect(1_024 * MIB);
+                flow
+            })
+            .collect();
+        assert!(budget.used() <= 512 * MIB, "{}", budget.used());
+        // One of these customers now has a reader that goes on.
+        let lease = budget.lease(customers[0].clone(), FlowCount::default());
+        let mut flow = ReceiveFlow::new(128 * KIB, 128 * MIB, lease, hint);
+        let moved = run(&mut flow, 400_000_000, Duration::from_millis(80), 3);
+        assert!(moved > 800_000_000, "{moved}");
+        drop((flow, stopped));
+        assert_eq!(
+            (budget.used(), budget.0.early.load(Ordering::Acquire)),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn a_sender_keeps_what_it_may_still_have_to_repeat() {
+        let budget = budget(512);
+        let first = 128 * KIB;
+        let mut flow = SendFlow::new(first, 128 * MIB, lease(&budget));
+        flow.follow(16 * MIB, 0);
+        assert_eq!(flow.window(), 16 * MIB);
+        // All sent, half acknowledged, no new credit: half may be repeated.
+        flow.follow(16 * MIB, 8 * MIB);
+        assert!(flow.window() >= 8 * MIB);
+        // All acknowledged: nothing is left to send or to repeat.
+        flow.follow(16 * MIB, 16 * MIB);
+        assert_eq!((flow.window(), budget.used()), (first, 0));
+        // The reader goes on, and so does the sender.
+        flow.follow(32 * MIB, 16 * MIB);
+        assert_eq!(flow.window(), 16 * MIB);
+    }
+
+    #[test]
+    fn a_transfer_that_has_ended_holds_nothing_and_gets_nothing() {
+        let budget = budget(64);
+        let holder = FlowCount::default();
+        let lease = budget.lease(holder.clone(), FlowCount::default());
+        let mut flow = ReceiveFlow::new(128 * KIB, 128 * MIB, lease, None);
+        run(&mut flow, 125_000_000, Duration::from_millis(80), 2);
+        assert!(budget.used() > MIB);
+        flow.finish();
+        assert_eq!((budget.used(), holder.bytes()), (0, 0));
+        assert_eq!(holder.0.early.load(Ordering::Acquire), 0);
+        // What was on its way still arrives, and is only given back.
+        let now = Instant::now() + Duration::from_secs(120);
+        flow.arrived(now, 16 * 1024);
+        assert_eq!(flow.consumed(now, 16 * 1024), 16 * KIB);
+        assert_eq!((flow.expect(100 * MIB), budget.used()), (0, 0));
+    }
+
+    #[test]
+    fn customers_that_left_are_forgotten_now_and_then() {
+        let mut holders = FlowHolders::default();
+        let kept: Vec<_> = (0..3_000).map(|n| holders.get(n)).collect();
+        assert_eq!(holders.held.len(), 3_000);
+        drop(kept);
+        let one = holders.get(1);
+        for n in 10_000..20_000 {
+            holders.get(n);
+        }
+        assert!(
+            holders.held.len() <= FIRST_SWEEP * 4,
+            "{}",
+            holders.held.len()
+        );
+        assert!(Arc::ptr_eq(&one.0, &holders.get(1).0));
+    }
+
+    #[test]
+    fn a_stream_that_may_not_grow_keeps_its_first_window() {
+        let budget = budget(1_024);
+        let hint = Some(FlowHint {
+            round_trip: Duration::from_millis(80),
+            delivered: 20 * MIB,
+        });
+        let mut flow = ReceiveFlow::new(128 * KIB, 0, lease(&budget), hint);
+        run(&mut flow, 125_000_000, Duration::from_millis(80), 2);
+        assert_eq!(flow.expect(100 * MIB), 0);
+        assert_eq!(flow.window(), 128 * KIB);
+        let mut sender = SendFlow::new(128 * KIB, 0, lease(&budget));
+        sender.follow(8 * MIB, 0);
+        assert_eq!((sender.window(), budget.used()), (128 * KIB, 0));
     }
 
     #[test]

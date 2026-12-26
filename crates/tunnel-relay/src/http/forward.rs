@@ -64,7 +64,9 @@ use super::exit_node_group::{Choice, Selection};
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
-use crate::actor::{HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration};
+use crate::actor::{
+    HttpOpening, HttpPeerReset, HttpRead, HttpRoute, HttpStreamRegistration, StreamTerms,
+};
 use crate::body_zstd::{HopOutcome, RefusedCall, exchange_label, log_refused_call};
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
@@ -2846,7 +2848,31 @@ struct PreparedForward {
     exchange_deadline: tokio::time::Instant,
 }
 
+/// How large a window one connection through CONNECT may have, in MiB. It may
+/// stay open for a day and keep what it once used, and what is on the way
+/// goes ahead of the next keypress.
+const CONNECT_FLOW_MIB: u64 = 16;
+/// Where a CONNECT for UDP goes (RFC 9298).
+const CONNECT_UDP_PATH: &str = "/.well-known/masque/udp/";
+
+/// How large the windows of this request may grow, where the relay offers
+/// `offered`.
+fn flow_limit_mib(method: &http::Method, path: &str, offered: u64) -> u64 {
+    if *method != http::Method::CONNECT {
+        offered
+    } else if path.starts_with(CONNECT_UDP_PATH) {
+        // Late datagrams are worth nothing. A larger window only queues them.
+        0
+    } else {
+        offered.min(CONNECT_FLOW_MIB)
+    }
+}
+
 impl PreparedForward {
+    fn flow_mib(&self, offered: u64) -> u64 {
+        flow_limit_mib(&self.parts.method, self.parts.uri.path(), offered)
+    }
+
     fn opening(&self, is_http_proxy: bool, body: &axum::body::Body) -> HttpOpening {
         match (is_http_proxy, &self.parts.method, self.declared) {
             (false, _, _) => HttpOpening::Ordinary,
@@ -3931,6 +3957,8 @@ pub(crate) async fn handle_peer_http_stream(
     };
     let tenant_id = grant.tenant_id;
     let flow_mib = negotiated_peer_flow(handle.flow_window_mib(), request.request().headers());
+    let holder = handle.hop_holder(flow_mib.unwrap_or(0), tenant_id).await;
+    let flow_mib = flow_mib.filter(|_| holder.is_some());
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
     let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
     let registration = match handle
@@ -3941,7 +3969,11 @@ pub(crate) async fn handle_peer_http_stream(
             grant,
             consumer_expires_at,
             HttpRoute::Forwarded(request_id.clone()),
-            asked_body_zstd == PeerBodyZstd::V1 && export.body_zstd,
+            StreamTerms {
+                body_zstd: asked_body_zstd == PeerBodyZstd::V1 && export.body_zstd,
+                // The hop from the other relay is as narrow as this.
+                flow_mib: flow_mib.unwrap_or(0),
+            },
         )
         .await
     {
@@ -4013,7 +4045,7 @@ pub(crate) async fn handle_peer_http_stream(
         cleanup.disarm();
         return Err(error);
     }
-    let flow = handle.hop_flow(flow_mib, tenant_id).await;
+    let flow = handle.hop_flow(flow_mib, holder);
     fault.mark(PeerOpenDiagnosticStage::Body);
     let token_remaining = (consumer_expires_at - Utc::now())
         .to_std()
@@ -4999,6 +5031,42 @@ mod tests {
         assert_eq!((budget.used(), holder.bytes()), (0, 0));
     }
 
+    /// The hop's reader reports what it hands on, before the next stage has
+    /// taken it. That is three records: one fills the handoff queue, one waits
+    /// for room in it and one is read ahead. However far the window could
+    /// grow, a caller that takes nothing raises it once, by early credit.
+    #[tokio::test]
+    async fn a_hop_reads_little_ahead_of_a_stage_that_takes_nothing() {
+        const MIB: u64 = 1024 * 1024;
+        let budget = FlowBudget::new(1_024 * MIB);
+        let flow = || {
+            Some(HopFlow {
+                maximum: 128 * MIB,
+                budget: budget.clone(),
+                holder: FlowCount::default(),
+            })
+        };
+        let send = HopAggregate::new(HOP_AGGREGATE_BYTES);
+        let receive = HopAggregate::new(HOP_AGGREGATE_BYTES);
+        let (mut writer, pair) = growing_hop_pair(&send, &receive, flow);
+        let writing = tokio::spawn(async move {
+            while writer.data(Bytes::from(vec![7_u8; CHUNK])).await.is_ok() {}
+        });
+        let mut consumed = pair._receiver.shared.consumed_tx.subscribe();
+        let (to_bridge, from_carrier, handoff) = channel(HANDOFF_CAPACITY);
+        let pump = tokio::spawn(pump_inbound_shared(pair.receiver_reader, to_bridge));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(handoff.high_water() <= HANDOFF_CAPACITY);
+        let read = consumed.borrow_and_update().bytes;
+        assert!(read <= 3 * hop_cost(CHUNK), "{read}");
+        assert!(budget.used() < MIB, "{}", budget.used());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!consumed.has_changed().unwrap());
+        drop(from_carrier);
+        pump.abort();
+        writing.abort();
+    }
+
     /// A relay that did not offer growth is never told of it.
     #[tokio::test]
     async fn grown_credit_on_an_ordinary_hop_ends_it() {
@@ -5452,6 +5520,18 @@ mod tests {
             ),
             Err(HttpProxyTargetError::MalformedHeader)
         );
+    }
+
+    #[test]
+    fn a_connection_keeps_a_smaller_window_and_udp_the_ordinary_one() {
+        use http::Method;
+        let tcp = "/.well-known/masque/tcp/localhost/5900/";
+        let udp = "/.well-known/masque/udp/127.0.0.1/53/";
+        assert_eq!(flow_limit_mib(&Method::CONNECT, tcp, 128), CONNECT_FLOW_MIB);
+        assert_eq!(flow_limit_mib(&Method::CONNECT, tcp, 4), 4);
+        assert_eq!(flow_limit_mib(&Method::CONNECT, udp, 128), 0);
+        // An origin may have a page of its own there.
+        assert_eq!(flow_limit_mib(&Method::GET, udp, 128), 128);
     }
 
     #[test]
