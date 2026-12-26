@@ -64,7 +64,7 @@ use tunnel_protocol::{ResultDetail, reset_reason};
 use tunnel_http_forward::proxy;
 
 use super::exit_load::{Behind, CallWatch};
-use super::exit_node_group::{Choice, Prefetched, Selection};
+use super::exit_node_group::{Ask, Choice, Prefetched, Selection};
 use super::exit_wait::{ExitWait, Target, WaitOutcome};
 use super::waiting::WaitRefusal;
 use super::*;
@@ -77,6 +77,7 @@ use crate::peer_runtime::{ForwardHints, OwnerReadAt, PeerBodyZstd, PeerExchange}
 
 mod aggregate;
 pub(crate) mod authorization;
+mod connect;
 mod hold;
 mod open_retry;
 mod owner_relay;
@@ -86,6 +87,7 @@ mod websocket;
 use aggregate::EarlyRoom;
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
+pub(crate) use connect::Places;
 pub use hold::{HttpRelayHoldPoint, HttpRelayInterposer};
 use open_retry::{
     Held, OpenRefusal, Opened, OpenedRemote, Refused, RemoteHop, RequestStart, Retry,
@@ -304,7 +306,25 @@ impl HttpForwardExports {
         self.interposer.is_some()
     }
 
-    /// The export selected by a service record's capabilities.
+    /// The export for connections, if a service record allows them.  It takes
+    /// a CONNECT and nothing else, so what was checked for one never lets an
+    /// HTTP request through.
+    #[must_use]
+    pub fn select_connect(&self, capabilities: &serde_json::Value) -> Option<HttpForwardExport> {
+        let export = self
+            .select(capabilities)
+            .filter(|_| connects(capabilities))?;
+        let config = tunnel_http_bridge::websocket::bridge_config(export.config).ok()?;
+        Some(HttpForwardExport {
+            profile: Arc::new(proxy::connect_policies().ok()?),
+            config,
+            interposer: export.interposer,
+            body_zstd: false,
+        })
+    }
+
+    /// The export selected by a service record's capabilities, for HTTP
+    /// requests.
     #[must_use]
     pub fn select(&self, capabilities: &serde_json::Value) -> Option<HttpForwardExport> {
         let id = capabilities
@@ -317,7 +337,9 @@ impl HttpForwardExports {
             if let Some(options) = capabilities.get(crate::provisioning::PROXY_OPTIONS_CAPABILITY) {
                 // The record is the operator's, and is refused whole when this
                 // relay does not know all of it.
-                let options: proxy::Options = serde::Deserialize::deserialize(options).ok()?;
+                let mut options: proxy::Options = serde::Deserialize::deserialize(options).ok()?;
+                // That takes another grant: see `select_connect`.
+                options.connect = false;
                 options.validate().ok()?;
                 options.widen(Arc::make_mut(&mut export.profile)).ok()?;
                 if options.pass_through {
@@ -2397,6 +2419,18 @@ pub(super) fn forwards_workload(capabilities: &serde_json::Value) -> bool {
     )
 }
 
+/// Whether a service record allows connections.
+pub(super) fn connects(capabilities: &serde_json::Value) -> bool {
+    let is_proxy = capabilities
+        .get(HTTP_FORWARD_PROFILE_CAPABILITY)
+        .and_then(serde_json::Value::as_str)
+        == Some(proxy::PROFILE_ID);
+    let connect = capabilities
+        .get(crate::provisioning::PROXY_OPTIONS_CAPABILITY)
+        .and_then(|options| options.get("connect"));
+    is_proxy && connect == Some(&serde_json::Value::Bool(true))
+}
+
 fn proxy_target_error() -> Response {
     error_response(
         StatusCode::BAD_REQUEST,
@@ -2446,6 +2480,15 @@ fn parse_http_proxy_target(
     {
         return Err(HttpProxyTargetError::InvalidTarget);
     }
+    selected_target(version, uri, headers)
+}
+
+/// The service that a request's headers select.
+fn selected_target(
+    version: http::Version,
+    uri: &http::Uri,
+    headers: &http::HeaderMap,
+) -> Result<HttpProxyTarget, HttpProxyTargetError> {
     if [
         "x-destination-host",
         "x-destination-scheme",
@@ -2555,6 +2598,10 @@ pub(crate) async fn http_forward_route(
 
 /// `ANY /*path` in the HTTP-only proxy router.
 pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Request) -> Response {
+    let request = match connect::asked(request) {
+        Ok((asked, parts)) => return Box::pin(connect::serve(state, asked, parts)).await,
+        Err(request) => request,
+    };
     if websocket::is_opening(&request) {
         return Box::pin(websocket::open(state, request)).await;
     }
@@ -2567,6 +2614,13 @@ fn failed(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)
 }
 
+/// Whether an exit's answer to a CONNECT says that it could not reach the
+/// target. Anyone who may connect can name one that is not there, and that must
+/// not take the exit away from the calls of others.
+fn missed(status: u16) -> bool {
+    matches!(status, 502 | 504)
+}
+
 /// One authenticated call and the exact device and service it names.
 struct ForwardTarget<'a> {
     exports: &'a HttpForwardExports,
@@ -2574,7 +2628,7 @@ struct ForwardTarget<'a> {
     device_id: Uuid,
     service: &'a str,
     group: Option<Uuid>,
-    workload: bool,
+    ask: Ask,
     websocket: WebsocketAsk,
     /// This process named the service itself: see [`Addressed`].
     addressed: bool,
@@ -2610,7 +2664,7 @@ async fn authorize_forward(
         device_id,
         service,
         group,
-        workload,
+        ask,
         websocket,
         addressed: _,
     } = target;
@@ -2639,9 +2693,9 @@ async fn authorize_forward(
         &validated.consumer,
         device_id,
         service_id,
-        crate::HTTP_FORWARD_OPERATION,
+        ask.operation(),
         now,
-    ) || (workload && !forwards_workload(&capabilities))
+    ) || !ask.is_served(&capabilities)
         || validated.expires_at <= now
     {
         crate::http::log_consumer_grant_refusal(
@@ -2661,7 +2715,12 @@ async fn authorize_forward(
     // Gate 5: the authorized service's catalog record selects the profile.
     // A service naming no profile this relay serves is not an HTTP export
     // here; nothing is normalized, routed or opened for it.
-    let Some(export) = exports.select(&capabilities) else {
+    let export = if ask == Ask::Connect {
+        exports.select_connect(&capabilities)
+    } else {
+        exports.select(&capabilities)
+    };
+    let Some(export) = export else {
         state
             .handle
             .http_forward_diagnostics()
@@ -2821,7 +2880,7 @@ async fn wait_for_group(
             consumer,
             scope.group,
             scope.service,
-            scope.workload,
+            scope.ask,
             None,
             None,
         )
@@ -2872,6 +2931,7 @@ struct PreparedForward {
     parts: http::request::Parts,
     scope: OwnerScope,
     service_id: Uuid,
+    ask: Ask,
     export: HttpForwardExport,
     config: BridgeConfig,
     /// What the exit gets of `parts`, which stay as they are from here on.
@@ -2888,6 +2948,7 @@ impl PreparedForward {
     fn opening(&self, is_http_proxy: bool, body: &axum::body::Body) -> HttpOpening {
         match (is_http_proxy, &self.parts.method, self.declared()) {
             (false, _, _) => HttpOpening::Ordinary,
+            (true, &http::Method::CONNECT, _) => HttpOpening::Connect,
             _ if self.parts.extensions.get::<WithoutOffer>().is_some() => HttpOpening::Proxy,
             (true, &http::Method::GET | &http::Method::HEAD, None | Some(0))
                 if http_body::Body::is_end_stream(body) =>
@@ -2917,6 +2978,7 @@ fn prepare_forward(
         exports,
         validated,
         device_id,
+        ask,
         websocket,
         addressed,
         ..
@@ -3058,6 +3120,7 @@ fn prepare_forward(
         parts,
         scope: OwnerScope::new(grant.tenant_id, device_id),
         service_id,
+        ask,
         export,
         config,
         ingress,
@@ -3186,6 +3249,9 @@ async fn forward_once(
     };
     // Only this process can have attached one: see `Addressed`.
     let addressed = request.extensions_mut().remove::<Addressed>();
+    // Nor can a CONNECT come here from outside: `connect::serve` makes it.
+    let connects = request.method() == http::Method::CONNECT
+        && (addressed.is_some() || request.extensions().get::<connect::Opening>().is_some());
     let headers = request.headers();
     let authorization = match &addressed {
         Some(addressed) => Cow::Owned(format!("Bearer {}", addressed.bearer)),
@@ -3207,6 +3273,7 @@ async fn forward_once(
         exports,
         target,
         addressed,
+        connects,
         claims,
         permit,
         stage_start,
@@ -3219,6 +3286,7 @@ struct KnownCall {
     exports: Arc<HttpForwardExports>,
     target: PublicForwardTarget,
     addressed: Option<Addressed>,
+    connects: bool,
     claims: tunnel_catalog::ValidatedClaims,
     permit: OwnedSemaphorePermit,
     stage_start: Option<Instant>,
@@ -3228,9 +3296,21 @@ struct KnownCall {
 /// it was answered.
 async fn forward_with_place(state: HttpState, request: Request, known: KnownCall) -> Response {
     let mut watch = None;
+    let connects = known.connects;
     let response = forward_known_call(state, request, known, &mut watch).await;
     if let Some(watch) = watch {
-        watch.answered(failed(response.status().as_u16()));
+        let status = response.status().as_u16();
+        let of_target = connects
+            && missed(status)
+            && response
+                .extensions()
+                .get::<tunnel_http_bridge::FromDevice>()
+                .is_some();
+        if of_target {
+            watch.answered_of_target();
+        } else {
+            watch.answered(failed(status));
+        }
     }
     response
 }
@@ -3245,6 +3325,7 @@ async fn forward_known_call(
         exports,
         target,
         addressed,
+        connects,
         claims,
         mut permit,
         mut stage_start,
@@ -3260,14 +3341,18 @@ async fn forward_known_call(
     let proxy = if let Some(addressed) = &addressed {
         addressed_target(addressed, request.version(), request.uri())
             .ok()
-            .map(|target| (target, false))
+            .map(|target| (target, if connects { Ask::Connect } else { Ask::Http }))
+    } else if connects {
+        selected_target(request.version(), request.uri(), headers)
+            .ok()
+            .map(|target| (target, Ask::Connect))
     } else if proxy_only {
         validate_proxy_credentials(headers)
             .ok()
             .and_then(|workload| {
                 parse_http_proxy_target(request.method(), request.version(), request.uri(), headers)
                     .ok()
-                    .map(|target| (target, workload))
+                    .map(|target| (target, if workload { Ask::Workload } else { Ask::Http }))
             })
     } else {
         None
@@ -3288,48 +3373,53 @@ async fn forward_known_call(
         }
         (None, PublicForwardTarget::HttpProxy) => None,
     };
+    let asked = match &proxy {
+        Some((_, ask)) => *ask,
+        None if connects => Ask::Connect,
+        None => Ask::Http,
+    };
     let mut group_budget = None;
     let read_start = crate::routing::AuthorityReadStart::here();
-    let authentication = match (&proxy, pinned_target) {
-        (_, Some((device_id, service_id))) => {
-            let query = tunnel_catalog::ServiceQuery::Device {
-                device_id,
-                service_id,
-                operation: crate::HTTP_FORWARD_OPERATION,
-                owner: state.peer.is_some(),
-            };
-            oidc.resolve_for_service(&**catalog, claims, None, query)
-                .await
-        }
-        (
-            Some((
-                HttpProxyTarget {
-                    selector: HttpProxySelector::Group(group),
+    let authentication =
+        match (&proxy, pinned_target) {
+            (_, Some((device_id, service_id))) => {
+                let query = tunnel_catalog::ServiceQuery::Device {
+                    device_id,
                     service_id,
-                    ..
-                },
-                _,
-            )),
-            None,
-        ) => {
-            let budget =
-                super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
-            group_budget = Some(budget);
-            let query = tunnel_catalog::ServiceQuery::Group(super::exit_node_group::group_query(
-                *service_id,
-                *group,
-            ));
-            let verify = oidc.resolve_for_service(&**catalog, claims, None, query);
-            match budget.run(verify).await {
-                Ok(auth) => auth,
-                Err(response) => return response,
+                    operation: asked.operation(),
+                    owner: state.peer.is_some(),
+                };
+                oidc.resolve_for_service(&**catalog, claims, None, query)
+                    .await
             }
-        }
-        _ => oidc
-            .resolve_for_scope(&**catalog, claims, None, crate::HTTP_FORWARD_OPERATION)
-            .await
-            .map(|v| (v, None)),
-    };
+            (
+                Some((
+                    HttpProxyTarget {
+                        selector: HttpProxySelector::Group(group),
+                        service_id,
+                        ..
+                    },
+                    _,
+                )),
+                None,
+            ) => {
+                let budget =
+                    super::exit_node_group::SelectionBudget::new(state.limits.operation_timeout);
+                group_budget = Some(budget);
+                let query = tunnel_catalog::ServiceQuery::Group(
+                    super::exit_node_group::group_query(*service_id, *group, asked),
+                );
+                let verify = oidc.resolve_for_service(&**catalog, claims, None, query);
+                match budget.run(verify).await {
+                    Ok(auth) => auth,
+                    Err(response) => return response,
+                }
+            }
+            _ => oidc
+                .resolve_for_scope(&**catalog, claims, None, asked.operation())
+                .await
+                .map(|v| (v, None)),
+        };
     let (validated, read) = match authentication {
         Ok(value) => value,
         Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
@@ -3357,7 +3447,7 @@ async fn forward_known_call(
     };
     // Set for a call that waited. It ends once the owner answers the OPEN.
     let mut wait: Option<ExitWait> = None;
-    let (device_id, service, proxy_path, group, workload) = match target {
+    let (device_id, service, proxy_path, group, ask) = match target {
         PublicForwardTarget::ServicePath { device, service } => {
             let Ok(id) = parse_uuid(&device) else {
                 return error_response(
@@ -3367,10 +3457,10 @@ async fn forward_known_call(
                     "not_dispatched",
                 );
             };
-            (id, service, None, None, false)
+            (id, service, None, None, Ask::Http)
         }
         PublicForwardTarget::HttpProxy => {
-            let Some((target, workload)) = proxy else {
+            let Some((target, ask)) = proxy else {
                 return proxy_target_error();
             };
             let (device_id, group) = match target.selector {
@@ -3381,7 +3471,7 @@ async fn forward_known_call(
                         &validated.consumer,
                         group_id,
                         target.service_id,
-                        workload,
+                        ask,
                         None,
                         prefetched.take(),
                     )
@@ -3412,7 +3502,7 @@ async fn forward_known_call(
                 target.service_id.to_string(),
                 Some(target.path_and_query),
                 group,
-                workload,
+                ask,
             )
         }
     };
@@ -3432,7 +3522,7 @@ async fn forward_known_call(
         device_id,
         service: &service,
         group: group.as_ref().map(|(id, _)| *id),
-        workload,
+        ask,
         websocket,
         addressed: addressed.is_some(),
     };
@@ -3443,6 +3533,26 @@ async fn forward_known_call(
         .map(|owner| (owner, read_start));
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,
+        Err(response) => {
+            if let Some(wait) = &mut wait {
+                wait.refused(response.status());
+            }
+            return response;
+        }
+    };
+    // An address has its own count of them, by account.
+    let caller = (authorized.grant.tenant_id, validated.consumer.principal_id);
+    let place = |exit| {
+        if !connects || addressed.is_some() {
+            return Ok(None);
+        }
+        match state.connects.take(&state.limits, caller, exit) {
+            Some(place) => Ok(Some(Arc::new(place))),
+            None => Err(admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS)),
+        }
+    };
+    let mut held_place = match place(device_id) {
+        Ok(place) => place,
         Err(response) => {
             if let Some(wait) = &mut wait {
                 wait.refused(response.status());
@@ -3517,6 +3627,15 @@ async fn forward_known_call(
     let mut retry = Retry::default();
     let mut known_route = None;
     let mut admission_us = 0;
+    // For whoever carries the connection, to ask whether it may go on.
+    let admitted = |prepared: &PreparedForward, place| {
+        connects.then(|| connect::Admitted {
+            consumer: validated.consumer.clone(),
+            device_id: prepared.scope.device_id,
+            service_id: prepared.service_id,
+            place,
+        })
+    };
     // Nothing has left the caller's body until this loop ends. Only a call
     // that waited for its slot, or whose exit is on its way to another relay,
     // runs it more than once. The loop can end before a remote owner has
@@ -3616,9 +3735,10 @@ async fn forward_known_call(
                     Opened::Remote(remote) => remote,
                 };
                 let permits = (permit, scope_permit);
+                let admitted = admitted(&prepared, held_place.clone());
                 let sent = forward_remote(&state, remote, prepared, body, permits).await;
                 let unread = match sent {
-                    Ok(response) => return response,
+                    Ok(response) => return connect::admit(response, admitted),
                     Err(unread) => *unread,
                 };
                 (body, permit, scope_permit) = (unread.body, unread.relay, unread.slot);
@@ -3644,12 +3764,21 @@ async fn forward_known_call(
         {
             Ok(next) => {
                 permit = next.permit;
+                // A group's call can go on at another exit.
+                if target.device_id != scope.device_id {
+                    drop(held_place.take());
+                    held_place = match place(target.device_id) {
+                        Ok(place) => place,
+                        Err(response) => return response,
+                    };
+                }
                 (authorized, known_route) = (next.authorized, Some(next.route));
             }
             Err(response) => return response,
         }
         parts = spare;
     };
+    let admitted = admitted(&prepared, held_place);
     let (from_device_tx, from_device_rx, response_handoff) = channel(HANDOFF_CAPACITY);
 
     let PreparedForward {
@@ -3659,6 +3788,7 @@ async fn forward_known_call(
             device_id: _,
         },
         service_id,
+        ask: _,
         export,
         config,
         ingress,
@@ -3806,7 +3936,7 @@ async fn forward_known_call(
                 proxy_stage_us(&mut stage_start),
             ]);
     }
-    response.map(axum::body::Body::new)
+    connect::admit(response.map(axum::body::Body::new), admitted)
 }
 
 /// A call that its remote owner refused before anything of it ran, with all
@@ -3855,6 +3985,7 @@ async fn forward_remote(
                 device_id,
             },
         service_id: _,
+        ask: _,
         export,
         config,
         ingress,
@@ -4241,6 +4372,7 @@ async fn open_remote_http_exchange(
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
     hints: ForwardHints,
+    operation: &str,
 ) -> Result<PeerExchange, PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
@@ -4253,7 +4385,7 @@ async fn open_remote_http_exchange(
         None,
         InternalRequest::ConsumerStreams(tunnel_cluster::envelope::ConsumerStreamsRequest {
             stream_id: request_id,
-            required_scope: crate::HTTP_FORWARD_OPERATION.to_owned(),
+            required_scope: operation.to_owned(),
             bearer,
             bytes: Vec::new(),
         }),
@@ -4558,6 +4690,7 @@ pub(crate) async fn handle_peer_http_stream(
     consumer_expires_at: chrono::DateTime<Utc>,
     fault: &PeerFaultObserver,
     export: Option<HttpForwardExport>,
+    connects: bool,
     watch_exit: Option<Arc<CallWatch>>,
 ) -> Result<(), PeerRuntimeError> {
     let Some(export) = export else {
@@ -4593,7 +4726,11 @@ pub(crate) async fn handle_peer_http_stream(
     };
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
     let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
-    let opening = ForwardHints::opening(request.request().headers());
+    let opening = if connects {
+        HttpOpening::Connect
+    } else {
+        ForwardHints::opening(request.request().headers())
+    };
     let ingress_reopens = ForwardHints::reopens(request.request().headers());
     let mut registration = match handle
         .open_http_stream(

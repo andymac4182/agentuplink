@@ -59,6 +59,7 @@ fn build_request(
         Method::Patch => http::Method::PATCH,
         Method::Delete => http::Method::DELETE,
         Method::Options => http::Method::OPTIONS,
+        Method::Connect => http::Method::CONNECT,
     };
     let (sender, body) = ChannelBody::channel(queue, head.body_length, None);
     let mut request = Request::new(body);
@@ -523,11 +524,13 @@ async fn response_pump<P, R, H, F, B, E>(
         return;
     }
     // A WebSocket is not compressed: its messages are small and live, and may
-    // be compressed already.
-    let body_zstd = config.body_zstd() && !profile.response.opened_websocket(&prepared.head);
+    // be compressed already.  What a connection carries is mostly encrypted.
+    let body_zstd = config.body_zstd()
+        && !profile.response.opened_websocket(&prepared.head)
+        && !profile.response.connected(&prepared.head, method);
     let declared = prepared.head.body_length;
     let mut encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
-    let limit = profile.response.body_limit_for(&prepared.head);
+    let limit = profile.response.body_limit_for(&prepared.head, method);
     let result = async {
         let (lead, rest) = pump::Opening::gather(
             exchange,

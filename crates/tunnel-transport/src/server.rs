@@ -895,6 +895,17 @@ fn configure_accepted_socket(
         // This is a hint. A refused option must never stop the listener.
         tracing::debug!(%error, "loopback caller send buffer hint was declined");
     }
+    let socket = SockRef::from(stream);
+    if options.listener == Some("consumer") {
+        // A caller's CONNECT can be silent for a day, and nothing else tells of
+        // one whose machine went to sleep: it would keep its place all along.
+        let asks = socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(30))
+            .with_interval(Duration::from_secs(10));
+        if let Err(error) = socket.set_tcp_keepalive(&asks) {
+            tracing::debug!(%remote_addr, %error, "keepalive could not be set for a caller");
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Some(name) = options.congestion
         && let Err(error) = SockRef::from(stream).set_tcp_congestion(name.as_bytes())
@@ -905,7 +916,6 @@ fn configure_accepted_socket(
         return Ok(());
     }
 
-    let socket = SockRef::from(stream);
     if let Some(requested_bytes) = options.send_buffer_bytes {
         socket
             .set_send_buffer_size(requested_bytes as usize)
@@ -2168,6 +2178,22 @@ mod tests {
         for kept in [Some("no-such-control"), None] {
             choose(kept);
             assert_eq!(current(), "reno", "a refusal changes nothing");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_caller_is_asked_whether_it_is_still_there() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        for (name, asked) in [("consumer", true), ("device", false)] {
+            let _client = TcpStream::connect(address).await.expect("connect");
+            let (stream, peer) = listener.accept().await.expect("accept");
+            let options = AcceptedSocketOptions {
+                listener: Some(name),
+                ..AcceptedSocketOptions::default()
+            };
+            configure_accepted_socket(&stream, &options, peer).expect("configured");
+            assert_eq!(SockRef::from(&stream).keepalive().expect("read"), asked);
         }
     }
 

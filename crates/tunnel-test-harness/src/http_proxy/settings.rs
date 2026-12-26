@@ -59,6 +59,7 @@ fn options() -> Options {
     Options {
         pass_through: false,
         websockets: true,
+        connect: false,
         cookies: true,
         request_headers: vec!["x-app-build".to_owned()],
         response_headers: vec!["x-app-version".to_owned()],

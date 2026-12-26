@@ -363,7 +363,12 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
             match reader.read(&mut input) {
                 Ok(Some(ResponseEvent::Head(head))) => {
                     if let Some(watch) = &self.watch {
-                        watch.answered(super::failed(head.status));
+                        let connects = *self.method.borrow() == Some(Method::Connect);
+                        if connects && super::missed(head.status) {
+                            watch.answered_of_target();
+                        } else {
+                            watch.answered(super::failed(head.status));
+                        }
                     }
                 }
                 Ok(Some(_)) => {}
@@ -928,6 +933,46 @@ mod tests {
         response.data(Bytes::from(bytes.clone())).await.unwrap();
         response.finish().await.unwrap();
         assert_eq!(hop.bytes(), bytes);
+    }
+
+    /// A target that is not there is no fault of the exit.  One that has no
+    /// room left is not to get the next connection either.
+    #[tokio::test]
+    async fn a_target_that_cannot_be_reached_does_not_count_against_the_exit() {
+        let (_, policy) = policies();
+        for (method, status, failed, timed) in [
+            // Nor does it say how quick the exit is.
+            (Method::Connect, 502, false, false),
+            (Method::Connect, 504, false, false),
+            (Method::Connect, 503, true, false),
+            (Method::Connect, 200, false, true),
+            (Method::Get, 502, true, false),
+        ] {
+            let head = ResponseHead {
+                status,
+                headers: vec![],
+                body_length: None,
+            };
+            let mut bytes = Vec::new();
+            encode_response_head(&head, &policy, method, &mut bytes).unwrap();
+            let watch = CallWatch::alone();
+            let (to_device, _rx, _) = channel(1 << 16);
+            let mut response = OwnerResponseWriter::new(
+                Recorder::default(),
+                policy.clone(),
+                watch::channel(Some(method)).1,
+                Arc::new(OwnerVerdict::default()),
+                to_device,
+            )
+            .with_watch(Some(Arc::clone(&watch)));
+            response.data(Bytes::from(bytes)).await.unwrap();
+            assert_eq!(
+                watch.counted_as_failed(),
+                Some(failed),
+                "{method:?} {status}"
+            );
+            assert_eq!(watch.has_timed(), timed, "{method:?} {status}");
+        }
     }
 
     /// What the owner learns of its exit from a forwarded call, as from one

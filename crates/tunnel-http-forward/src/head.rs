@@ -7,8 +7,8 @@ use crate::error::CodecError;
 use crate::json::{self, Json};
 use crate::record::{MAX_HEAD_PAYLOAD_LEN, RecordKind, encode_record};
 use crate::validate::{
-    RequestPolicy, ResponsePolicy, header_error, validate_headers, validate_query,
-    validate_websocket_request, validate_websocket_response,
+    RequestPolicy, ResponsePolicy, header_error, validate_connect_request, validate_headers,
+    validate_query, validate_websocket_request, validate_websocket_response,
 };
 
 /// Methods representable in v1.  Routes restrict them further.
@@ -21,6 +21,10 @@ pub enum Method {
     Patch,
     Delete,
     Options,
+    /// Opens a connection that the two bodies then are.  Its path says where
+    /// to, as RFC 9298 has it for UDP.  Not among [`Self::ALL`]: only
+    /// [`RequestPolicy::allow_connect`] lets it through.
+    Connect,
 }
 
 impl Method {
@@ -44,12 +48,14 @@ impl Method {
             Self::Patch => "PATCH",
             Self::Delete => "DELETE",
             Self::Options => "OPTIONS",
+            Self::Connect => "CONNECT",
         }
     }
 
     fn parse(value: &str) -> Result<Self, CodecError> {
         Self::ALL
             .into_iter()
+            .chain([Self::Connect])
             .find(|method| method.as_str() == value)
             .ok_or(CodecError::InvalidMethod)
     }
@@ -268,6 +274,9 @@ pub fn parse_request_head(
 
 /// Everything a request head must satisfy beyond its JSON form.
 fn check_request_head(head: &RequestHead, policy: &RequestPolicy) -> Result<(), CodecError> {
+    if head.method == Method::Connect && !policy.connects() {
+        return Err(CodecError::InvalidMethod);
+    }
     policy
         .validate_request_path(&head.path)
         .map_err(CodecError::InvalidPath)?;
@@ -279,7 +288,8 @@ fn check_request_head(head: &RequestHead, policy: &RequestPolicy) -> Result<(), 
     }
     validate_query(&head.query, &policy.query).map_err(CodecError::InvalidQuery)?;
     validate_headers(&head.headers, &policy.headers).map_err(header_error)?;
-    validate_websocket_request(head, policy)
+    validate_websocket_request(head, policy)?;
+    validate_connect_request(head)
 }
 
 /// Parse and validate a response head payload against the response policy.
@@ -335,7 +345,11 @@ fn check_response_head(
     if requires_zero_body(request_method, *status) && *body_length != Some(0) {
         return Err(CodecError::ZeroBodyRequired);
     }
-    validate_websocket_response(head, policy)
+    validate_websocket_response(head, policy)?;
+    if policy.connected(head, request_method) && body_length.is_some() {
+        return Err(CodecError::InvalidBodyLength);
+    }
+    Ok(())
 }
 
 /// The statuses a response head can carry.

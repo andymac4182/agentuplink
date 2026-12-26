@@ -154,7 +154,7 @@ async fn an_exit_that_cannot_be_read_stops_only_the_calls_it_could_have_taken() 
     ingress.slots.clear();
     let group = selector.rsplit(' ').next().expect("a group");
     let group = Uuid::parse_str(group).expect("a group");
-    let [_, forwarding] = group_capabilities(group);
+    let [_, forwarding] = group_capabilities(group, crate::http::exit_node_group::Ask::Http);
     let other = ingress.second_exit(Uuid::new_v4(), Uuid::new_v4()).await;
     let other = other.key.device_id;
     ingress.gate.cannot_read(other);

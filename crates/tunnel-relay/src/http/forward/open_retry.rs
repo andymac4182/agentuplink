@@ -227,6 +227,7 @@ pub(super) async fn open_exchange(
             opening,
             reopens: opening == HttpOpening::BodylessRead && state.limits.http_open_reservations,
         },
+        prepared.ask.operation(),
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {
         Ok(Ok(exchange)) => exchange,
@@ -491,7 +492,7 @@ impl Retry {
             &target.validated.consumer,
             group,
             service,
-            target.workload,
+            target.ask,
             Some(target.device_id),
             None,
         );

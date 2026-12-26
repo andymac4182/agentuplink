@@ -308,6 +308,7 @@ impl AbandonedUpgradeStage {
             oidc: Some(oidc),
             limits: limits.clone(),
             admission: admission.clone(),
+            connects: Arc::default(),
             scoped_admission: ScopedAdmission::for_limits(&limits, admission.clone()),
             peer: None,
             consumer_upgrade_barrier: Some(barrier.clone()),

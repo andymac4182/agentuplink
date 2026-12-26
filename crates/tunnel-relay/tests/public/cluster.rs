@@ -49,7 +49,8 @@ use crate::{
     },
 };
 
-fn nodes(count: u8) -> Vec<String> {
+/// The names of a cluster's relays.
+pub fn nodes(count: u8) -> Vec<String> {
     let name = |n| format!("relay-{}", char::from(b'a' + n));
     (0..count).map(name).collect()
 }
@@ -61,7 +62,7 @@ struct Peer {
     endpoint: quinn::Endpoint,
 }
 
-fn boot(node: &str) -> String {
+pub fn boot(node: &str) -> String {
     format!("{node}-boot")
 }
 

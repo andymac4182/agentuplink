@@ -297,7 +297,7 @@ async fn the_librarys_open_answers_with_a_stream_or_its_refusal() {
         open_timeout: Duration::from_secs(5),
         cluster: None,
     };
-    let tunnels = Tunnels::new(Arc::new(relay), Uuid::new_v4(), None, false);
+    let tunnels = Tunnels::new(Arc::new(relay), Uuid::new_v4(), None, false, false);
 
     let refused = tunnels.open(Uuid::new_v4()).await;
     assert!(matches!(refused, Err(TunnelError::Down)), "{refused:?}");
