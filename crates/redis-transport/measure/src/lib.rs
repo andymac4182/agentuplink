@@ -1,8 +1,11 @@
 //! The same work for this crate and for today's client.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
-use redis_transport::{Request, Shared, SharedConfig, Value};
+use redis_transport::{
+    ConnectConfig, Dial, Error, Factory, Fresh, LeaseConfig, Leased, Leases, Login, Request,
+    Shared, SharedConfig, Value, Verify,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::Instant,
@@ -167,6 +170,76 @@ impl Ours {
     }
 }
 
+/// A connection of one's own, kept from command to command or, as each short
+/// use does it, leased anew for each.
+pub struct Alone<S, const KEPT: bool> {
+    leases: Leases<S, ()>,
+    mine: Option<Leased<S, ()>>,
+}
+
+impl<S, const KEPT: bool> Clone for Alone<S, KEPT> {
+    fn clone(&self) -> Self {
+        Self {
+            leases: self.leases.clone(),
+            mine: None,
+        }
+    }
+}
+
+/// Every server is the right one.
+pub struct Any;
+
+impl Verify for Any {
+    type Identity = ();
+
+    async fn verify(&self, _: &mut Fresh<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, const KEPT: bool> Alone<S, KEPT> {
+    pub fn new(dial: impl Dial<Stream = S>) -> Self {
+        let config = ConnectConfig::default();
+        let factory = Factory::new(dial, Login::default(), Any, config);
+        Self {
+            leases: Leases::new(Arc::new(factory), LeaseConfig::default()),
+            mine: None,
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, const KEPT: bool> Client
+    for Alone<S, KEPT>
+{
+    const NAME: &'static str = if KEPT {
+        "leased once"
+    } else {
+        "leased for each"
+    };
+
+    async fn run(&mut self, case: &Case) -> (usize, usize) {
+        let deadline = Instant::now() + WAIT;
+        let mine = match &mut self.mine {
+            Some(mine) => mine,
+            none => none.insert(self.leases.lease(deadline).await.unwrap()),
+        };
+        let reply = mine.run(request(case), deadline).await.unwrap();
+        if !KEPT {
+            self.mine = None;
+        }
+        reply.values().map(weigh).fold((0, 0), add)
+    }
+}
+
+fn request(case: &Case) -> Request {
+    let name = std::str::from_utf8(&case.words[0]).unwrap();
+    let mut request = Request::new(name).args(&case.words[1..]);
+    for _ in 1..case.times {
+        request = request.and(name).args(&case.words[1..]);
+    }
+    request
+}
+
 fn weigh(value: Value<'_>) -> (usize, usize) {
     match value {
         Value::Array(values) => values.map(weigh).fold((0, 0), add),
@@ -185,12 +258,8 @@ impl Client for Ours {
     const NAME: &'static str = "this crate";
 
     async fn run(&mut self, case: &Case) -> (usize, usize) {
-        let name = std::str::from_utf8(&case.words[0]).unwrap();
-        let mut request = Request::new(name).args(&case.words[1..]);
-        for _ in 1..case.times {
-            request = request.and(name).args(&case.words[1..]);
-        }
-        let reply = self.0.run(request, Instant::now() + WAIT).await.unwrap();
+        let deadline = Instant::now() + WAIT;
+        let reply = self.0.run(request(case), deadline).await.unwrap();
         reply.values().map(weigh).fold((0, 0), add)
     }
 }
