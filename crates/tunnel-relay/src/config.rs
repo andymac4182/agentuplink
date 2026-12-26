@@ -158,6 +158,10 @@ pub struct RelayLimits {
     pub http_window_large_pool: bool,
     /// Negotiate short-lived opening offers for eligible local proxy requests.
     pub http_open_reservations: bool,
+    /// Ask an exit in use to send a new offer each second, so that a call
+    /// after a short pause needs no challenge of its own either. At most
+    /// 1,024 exits at a time. Off by default.
+    pub http_open_renew: bool,
     /// Select the same profile explicitly in SDK and TOML deployments.
     pub http_open_profile: HttpOpenProfile,
     /// Compress HTTP bodies between this relay and an exit that offers it,
@@ -221,6 +225,7 @@ impl Default for RelayLimits {
             http_window_kib: HttpWindow::default(),
             http_window_large_pool: false,
             http_open_reservations: false,
+            http_open_renew: false,
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: true,
             http_body_zstd_min_rtt: DEFAULT_HTTP_BODY_ZSTD_MIN_RTT,
@@ -286,6 +291,11 @@ impl RelayLimits {
         }
         if self.max_control_bytes == 0 || self.max_control_bytes > 32 * 1024 {
             return Err(ConfigError::Invalid("max_control_bytes must be 1..=32768"));
+        }
+        if self.http_open_renew && !self.http_open_reservations {
+            return Err(ConfigError::Invalid(
+                "http_open_renew = true requires http_open_reservations = true",
+            ));
         }
         match self.http_open_profile {
             HttpOpenProfile::Standard => {
@@ -1273,6 +1283,9 @@ pub struct ServeConfig {
     /// Opt in on new sessions only. Old exits retain their ordinary challenge.
     #[serde(default)]
     pub http_open_reservations: bool,
+    /// Keep an offer fresh for the exits in use. Requires the line above.
+    #[serde(default)]
+    pub http_open_renew: bool,
     /// `standard` preserves the existing 64-stream session shape. `small-256`
     /// is an explicit owner-local profile and requires the matching 256/512
     /// stream and admission limits below.
@@ -1835,6 +1848,7 @@ impl ServeConfig {
         limits.http_window_large_pool = self.http_window_large_pool;
         limits.http_wide_credit_mib = self.http_wide_credit_mib;
         limits.http_open_reservations = self.http_open_reservations;
+        limits.http_open_renew = self.http_open_renew;
         limits.http_open_profile = self.http_open_profile;
         limits.http_body_zstd = self.http_body_zstd;
         limits.http_body_zstd_min_rtt = Duration::from_millis(self.http_body_zstd_min_rtt_ms);
