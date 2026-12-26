@@ -95,24 +95,25 @@ get the same share, for example to spread a cost.
 The same machine, three relays 0.5 ms apart there and back with one exit each,
 150 small calls a second at random moments. Each exit's service works 5 ms on
 a call and on eight at once unless the row says otherwise. Delays are the
-median and where the slowest 1% begins, in milliseconds.
+median and where the slowest 1% begins, in milliseconds. The rows for uneven
+and nearly full exits are the middle one of three runs.
 
 | Case | `even` | `local-first` | Crossed | Relays' processor time for a call |
 | --- | --- | --- | --- | --- |
-| Callers at all relays | 11.0, 13.8 | 10.2, 13.4 | 67% → 0% | 3.1 → 2.1 ms |
+| Callers at all relays | 11.2, 14.0 | 10.0, 12.3 | 67% → 0% | 3.4 → 2.0 ms |
 | 1 MB download, 60 a second, no work | 17.1, 48.1 | 9.0, 15.1 | 67% → 0% | 14.0 → 5.6 ms |
 | 90 open WebSockets beside 100 calls | 11.3, 14.8 | 10.1, 13.2 | 67% → 0% | 7.9 → 4.5 ms |
-| One exit takes 100 ms, four at once | 12.1, 1,613 | 10.1, 106 | 67% → 15% | 3.3 → 2.1 ms |
+| One exit takes 100 ms, four at once | 12.4, 1,615 | 10.9, 108 | 67% → 15% | 3.5 → 2.7 ms |
 | Two exits of one relay, 5 and 50 ms | 12.5, 75.5 | 10.7, 57.1 | none | 2.0 → 2.1 ms |
-| All callers at one relay, 50 ms, four at once: too much for one exit | 55.9, 66.1 | 57.5, 107.5 | 67% → 53% | 3.0 → 3.5 ms |
-| Callers 8:1:1, 20 ms, two at once | 26.3, 43.8 | 26.9, 58.2 | 67% → 25% | 3.0 → 2.6 ms |
-| 210 calls a second, 50 ms, four at once: all exits nearly full | 69.3, 119.2 | 79.6, 157.1 | 67% → 6% | 3.2 → 2.2 ms |
+| All callers at one relay, 50 ms, four at once: too much for one exit | 56.6, 69.0 | 57.6, 90.9 | 67% → 53% | 3.5 → 3.5 ms |
+| Callers 8:1:1, 20 ms, two at once | 27.1, 42.8 | 27.4, 58.8 | 67% → 26% | 3.8 → 2.7 ms |
+| 210 calls a second, 50 ms, four at once: all exits nearly full | 60.3, 107.2 | 74.6, 158.3 | 67% → 5% | 3.4 → 2.3 ms |
 
 | What goes wrong | Failed calls, `even` | `local-first` |
 | --- | --- | --- |
-| One service answers 500 at once, 4 s | 190 of 571 | 7 of 627 |
+| One service answers 500 at once, 4 s | 191 of 574 | 9 of 611 |
 | One service closes each connection, 4 s | 191 of 574 | 6 of 581 |
-| One service falls silent halfway through 8 s | 210 of 1,209 | 6 of 1,181 |
+| One service falls silent halfway through 8 s | 203 of 1,197 | 6 of 1,234 |
 | One exit is lost halfway through 6 s | 1 of 874 | 2 of 840 |
 | One relay is killed halfway through 6 s | 128 of 914 | 6 of 867 |
 
