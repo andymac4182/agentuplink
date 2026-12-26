@@ -7,7 +7,7 @@
 
 pub(crate) mod helpers;
 
-use crate::{Direction, FaultAction, FaultScript, ProxyConfig, ProxyHandle, TcpProxy};
+use crate::{ConnectionId, ProxyConfig, ProxyHandle, TcpProxy};
 use crate::{Harness, HarnessError, HarnessOptions, OidcTokenOptions, Result, RunningHarness};
 use futures_util::future::join_all;
 use helpers::{
@@ -75,21 +75,7 @@ async fn run_with_cleanup(
     let bind_budget = deadline.saturating_duration_since(Instant::now());
     let proxy = timeout(
         bind_budget,
-        TcpProxy::bind(
-            device_addr,
-            ProxyConfig {
-                fault_script: FaultScript::default()
-                    .with_rule(
-                        Direction::ClientToTarget,
-                        FaultAction::CloseAfterBytes(64 * 1024),
-                    )
-                    .with_rule(
-                        Direction::TargetToClient,
-                        FaultAction::CloseAfterBytes(64 * 1024),
-                    ),
-                ..ProxyConfig::default()
-            },
-        ),
+        TcpProxy::bind(device_addr, ProxyConfig::default()),
     )
     .await
     .map_err(|_| HarnessError::Timeout("binding acceptance proxy timed out".to_owned()))??;
@@ -905,34 +891,42 @@ async fn verify_proxy_drop_and_fresh_session(
     let path = format!("/v1/devices/{}/services/{service}/echo", device.id);
     let token = harness.oidc.issue(&harness.topology.consumers_a[0].name)?;
     let body = vec![0xC3; 63 * 1024];
-    let started = Instant::now();
-    let mut close_seen = false;
-    while started.elapsed() < Duration::from_secs(10) {
-        let _ = consumer_request(
-            consumer_addr,
-            &harness.pki.server_ca.certificate_der,
-            &token,
-            "POST",
-            &path,
-            body.clone(),
-        )
-        .await;
-        let stats = proxy.stats();
-        if stats.closes > 0 {
-            close_seen = true;
-            evidence.proxy_closes = stats.closes;
-            break;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    assert_named(
-        close_seen,
-        "TLS-pass-through proxy forced a transport close",
+    let response = consumer_request(
+        consumer_addr,
+        &harness.pki.server_ca.certificate_der,
+        &token,
+        "POST",
+        &path,
+        body.clone(),
+    )
+    .await?;
+    assert_echo(
+        &response,
+        &profiles[0].canary,
+        &body,
+        "large echo through the proxy",
     )?;
+    evidence.echo_requests += 1;
 
-    // The connector treats a data/control transport failure as a terminal
-    // session.  Stop the old handle even if its supervisor already observed
-    // the close, then prove the relay no longer dispatches to that session.
+    // Cut the control socket, and only that.  The connector can replace a
+    // data socket within its session, so a cut that might have hit either one
+    // would not say which rule ended the session.  The control socket is the
+    // proxy's first connection: the data socket needs the ticket that the
+    // relay's WELCOME carries on it.
+    let control = ConnectionId(1);
+    let before = proxy.stats();
+    let active = proxy.connections();
+    assert_named(
+        before.closes == 0
+            && active.len() >= 2
+            && active.iter().any(|connection| connection.id == control),
+        "control and data sockets were both open before the cut",
+    )?;
+    proxy.close(control).await?;
+
+    // The loss of the control socket is terminal for the session.  Stop the
+    // old handle even if its supervisor already observed the close, then prove
+    // the relay no longer dispatches to that session.
     let old = clients.remove(0);
     let mut readiness = old.readiness();
     let transport_closed = timeout(Duration::from_secs(5), async {
@@ -952,8 +946,14 @@ async fn verify_proxy_drop_and_fresh_session(
     .unwrap_or(false);
     assert_named(
         transport_closed,
-        "connector observed the proxy data/control transport closure",
+        "connector ended its session when the control socket was cut",
     )?;
+    let after = proxy.stats();
+    assert_named(
+        after.closes == 1 && after.accepted == before.accepted,
+        "one cut ended the session, and the connector opened no other socket",
+    )?;
+    evidence.proxy_closes = after.closes;
     let _ = timeout(Duration::from_secs(5), old.stop()).await;
     evidence.disconnects += 1;
     let small_body = b"proxy-after-close".to_vec();
