@@ -395,12 +395,15 @@ jobs:
       - name: Verify public addresses, sign-in and T3 Connect in the relay
         run: |
           cargo +1.100.1 test -p tunnel-catalog --test redis_addresses --locked -- --ignored
+          cargo +1.100.1 test -p tunnel-catalog --test redis_device_changes --locked -- --ignored
           cargo +1.100.1 test -p tunnel-public -p t3-connect --test redis_store --locked -- --ignored
           # The restart tests start and stop a Redis of their own.
           sudo systemctl mask redis-server.service
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends redis-server
           cargo +1.100.1 test -p tunnel-relay --test public --locked -- --ignored
+          cargo +1.100.1 test -p redis-transport --test real --locked -- --ignored
+          REDIS_TWIN_TEST_ADDRESS=127.0.0.1:6379 cargo +1.100.1 test -p redis-twin --test redis --locked -- --ignored
       - name: Verify concurrent credential replacement and the shipped CLI handoff
         shell: bash
         env:
@@ -683,6 +686,11 @@ jobs:
           fi
           grep -q "mnt must be a mount point on another device" "$base/unmounted.log"
           echo "control without a mount failed on its own positive control, as it must"
+          # APFS has no such names, so this one is ignored except here.
+          cargo +1.100.1 test -p tunnel-fs-host --locked --test metadata_and_enumeration \
+            an_entry_name_that_is_not_utf8_fails_the_whole_enumeration -- --ignored --exact \
+            | tee "$base/not-utf8.log"
+          grep -q "test result: ok. 1 passed" "$base/not-utf8.log"
       # Task row M4-54: the filesystem demo (docs/demo/filesystem.md) end to
       # end -- shipped relay and client, a real shared-client, just-bash,
       # Mastra and Files SDK consumer, live revocation -- in front of this
