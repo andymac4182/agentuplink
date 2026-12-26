@@ -91,6 +91,21 @@ def usage(pid):
     }
 
 
+def waited(pid):
+    """Seconds that a process's threads were ready to run and got no core."""
+    total = 0
+    for thread in Path(f"/proc/{pid}/task").iterdir():
+        with contextlib.suppress(OSError):
+            total += int((thread / "schedstat").read_text().split()[1])
+    return total / 1e9
+
+
+def busy():
+    """Seconds of CPU that the whole computer has used, and those that its host took."""
+    user, nice, system, _, _, irq, softirq, steal = map(int, Path("/proc/stat").read_text().split()[1:9])
+    return (user + nice + system + irq + softirq) / TICK, steal / TICK
+
+
 class Fleet:
     def __init__(self, options, directory):
         self.options = options
@@ -262,7 +277,8 @@ class Fleet:
         exits = [usage(child.pid) for child, _, _ in self.exits if child.poll() is None]
         return {
             "at": time.monotonic(),
-            "relay": usage(self.relay.pid),
+            "relay": {**usage(self.relay.pid), "waited": waited(self.relay.pid)},
+            "computer": busy(),
             "redis": usage(self.redis.pid),
             "counters": self.redis_counters(),
             "exits": {name: sum(one[name] for one in exits) for name in ("cpu", "mib", "files")},
@@ -279,6 +295,11 @@ class Fleet:
             "relay_mib": round(after["relay"]["mib"]),
             "relay_peak_mib": round(after["relay"]["peak_mib"]),
             "relay_cores": rate("relay"),
+            # Seconds in each second, all threads together. Much more than the
+            # relay's cores means that the computer is full, not the relay.
+            "relay_waited": round((after["relay"]["waited"] - before["relay"]["waited"]) / seconds, 2),
+            "computer_cores": round((after["computer"][0] - before["computer"][0]) / seconds, 2),
+            "stolen_cores": round((after["computer"][1] - before["computer"][1]) / seconds, 2),
             "relay_files": after["relay"]["files"],
             "redis_cores": rate("redis"),
             "redis_mib": round(after["counters"]["mib"]),
