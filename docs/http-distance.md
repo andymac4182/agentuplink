@@ -3816,7 +3816,7 @@ To repeat these, run the `far`, `far-rotate` and `far-bulk` suites with
 
 ### HTTP/3 with BBR
 
-**If you use HTTP/3 to a distant exit, try [BBR](device-transports.md#choose-the-http3-congestion-controller).**
+**If you use HTTP/3 to a distant exit, try [BBR](device-transports.md#choose-a-congestion-controller).**
 It was faster than CUBIC on every workload here. These are 24 paired trials
 of 18 seconds with 200 ms on the exit leg only and 1,500-byte packets. Rates
 are the median of three.
