@@ -35,6 +35,8 @@ export class PretendAnthropic {
   says: (body: Record<string, unknown>) => Said | Promise<Said> = () => 'Done.';
   /** Between two parts of an answer. */
   pauseMs = 0;
+  /** After this part of an answer nothing comes for a long time. */
+  stopsAfter: string | undefined;
   /** Instead of an answer. */
   fails: { status: number; type: string; headers?: Record<string, string> } | undefined;
   readonly #server: Server;
@@ -147,8 +149,9 @@ export class PretendAnthropic {
         return;
       }
       response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...more })}\n\n`);
-      if (this.pauseMs > 0) {
-        await sleep(this.pauseMs, undefined, { ref: false });
+      const pauseMs = type === this.stopsAfter ? 10_000 : this.pauseMs;
+      if (pauseMs > 0) {
+        await sleep(pauseMs, undefined, { ref: false });
       }
     }
     asked.isDone = true;
