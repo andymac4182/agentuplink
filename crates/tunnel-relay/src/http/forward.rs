@@ -3416,6 +3416,7 @@ async fn http_forward_route_inner(
                     let (tell, answer) = tokio::sync::oneshot::channel();
                     let pending = OwnerAnswer::Unanswered(Box::new(PendingAnswer {
                         answer_by,
+                        given_up: to_device_rx.reset_signal(),
                         handle: state.handle.clone(),
                         fault,
                         asked_body_zstd,
@@ -3948,6 +3949,8 @@ struct EarlyRefusal {
 /// What the wait for an owner's answer needs.
 struct PendingAnswer {
     answer_by: tokio::time::Instant,
+    /// The call's own RESET, whether or not its FIN went first.
+    given_up: ResetSignal,
     handle: RelayHandle,
     fault: PeerFaultObserver,
     asked_body_zstd: bool,
@@ -3963,13 +3966,16 @@ struct PendingAnswer {
 /// |--------------|--------------------------------|------------|
 /// | `Unanswered` | the owner admits               | `Admitted` |
 /// | `Unanswered` | refusal, failure or deadline   | `Refused`  |
+/// | `Unanswered` | the call ends here first       | `GivenUp`  |
 ///
-/// Leaving `Unanswered` records any fault and tells the call, once.  Only
+/// Leaving `Unanswered` records any fault and tells the call, once.  A call
+/// that ended here is no fault of the owner, and is told nothing.  Only
 /// `Admitted` reads records.
 enum OwnerAnswer {
     Unanswered(Box<PendingAnswer>),
     Admitted,
     Refused,
+    GivenUp,
 }
 
 /// The receive half of an ingress hop.
@@ -3984,13 +3990,32 @@ impl PeerRecvHalf for OwnerRecv {
     }
 
     async fn answered(&mut self, deadline: tokio::time::Instant) {
-        let OwnerAnswer::Unanswered(pending) = &self.answer else {
+        let OwnerAnswer::Unanswered(pending) = &mut self.answer else {
             return;
         };
         let answer_by = pending.answer_by.min(deadline);
-        let head = tokio::time::timeout_at(answer_by, self.recv.accept_response()).await;
+        let head = {
+            let mut head = pin!(self.recv.accept_response());
+            let head = tokio::time::timeout_at(answer_by, async {
+                let reset = tokio::select! {
+                    biased;
+                    head = &mut head => return Some(head),
+                    reset = pending.given_up.wait() => reset.detail,
+                };
+                // Nothing that waits here, its FIN and RESET included, can
+                // reach an owner that does not read.  But an owner that
+                // refuses interrupts the call too, and its answer may be
+                // just behind.
+                if reset.code != HttpErrorCode::StreamInterrupted {
+                    return None;
+                }
+                tokio::time::timeout(RELAY_TERMINAL_GRACE, head).await.ok()
+            });
+            head.await
+        };
         let (next, unanswered) = match head {
-            Ok(Ok(response)) => {
+            Ok(None) => (OwnerAnswer::GivenUp, None),
+            Ok(Some(Ok(response))) => {
                 open_retry::tell_body_zstd(
                     &pending.handle,
                     pending.asked_body_zstd,
@@ -4000,12 +4025,16 @@ impl PeerRecvHalf for OwnerRecv {
                 );
                 (OwnerAnswer::Admitted, None)
             }
-            Ok(Err(error)) => (OwnerAnswer::Refused, Some(Unanswered::Refused(error))),
+            Ok(Some(Err(error))) => (OwnerAnswer::Refused, Some(Unanswered::Refused(error))),
             Err(_) => (OwnerAnswer::Refused, Some(Unanswered::Late)),
         };
         let OwnerAnswer::Unanswered(pending) = std::mem::replace(&mut self.answer, next) else {
             return;
         };
+        if matches!(self.answer, OwnerAnswer::GivenUp) {
+            self.recv.cancel();
+            return;
+        }
         let refusal = unanswered.map(|unanswered| EarlyRefusal {
             not_dispatched: unanswered.not_dispatched(),
             answer: unanswered.refusal(&pending.handle, &pending.fault),

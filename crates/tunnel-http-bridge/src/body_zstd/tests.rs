@@ -416,12 +416,12 @@ async fn a_stop_is_seen_between_the_pieces_of_a_chunk() {
 /// Task row MPATH-05: a body starts plain while the far end has yet to agree,
 /// and waits before it sends more than a little that could be compressed.
 #[tokio::test]
-async fn a_body_waits_for_the_answer_after_its_first_16_kib() {
+async fn a_body_waits_for_the_answer_after_the_calls_first_16_kib() {
     let (exchange, _rx) = exchange(1024 * 1024);
     let chunk = json(0, 10_000);
     for agreed in [true, false] {
         let answer = BodyZstdAnswer::default();
-        let mut encoder = encoder(None).unwrap().after(Some(answer.clone()));
+        let mut encoder = encoder(None).unwrap().after(Some(answer.clone()), 300);
         assert_eq!(encoder.encode(&exchange, &chunk).await, Ok(None));
         let sent = {
             let mut second = std::pin::pin!(encoder.encode(&exchange, &chunk));
@@ -444,8 +444,9 @@ async fn a_body_waits_for_the_answer_after_its_first_16_kib() {
     // An owner that refuses the call never answers. The call's end is seen.
     let mut encoder = encoder(None)
         .unwrap()
-        .after(Some(BodyZstdAnswer::default()));
-    let large = json(0, 20_000);
+        .after(Some(BodyZstdAnswer::default()), 300);
+    // A chunk of 16 KiB does not fit beside the head and its own frame.
+    let large = json(0, 16_384);
     let (result, ()) = tokio::join!(biased; encoder.encode(&exchange, &large), async {
         exchange.abort(HttpErrorCode::Cancelled);
     });

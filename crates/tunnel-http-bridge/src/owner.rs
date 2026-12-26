@@ -337,7 +337,7 @@ where
     let private = private_path(&ingress.head.path);
     let answer = parts.extensions.get::<BodyZstdAnswer>().cloned();
     let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared)
-        .map(|encoder| encoder.after(answer.clone()));
+        .map(|encoder| encoder.after(answer.clone(), ingress.record.len()));
     let (head, mut head_rx) = HeadSlot::new();
     let consumer = CancellationToken::new();
     let owner = Arc::new(Owner {

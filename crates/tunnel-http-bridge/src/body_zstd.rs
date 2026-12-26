@@ -46,9 +46,15 @@ const EXPAND_YIELD_BYTES: usize = 65_536;
 #[derive(Clone, Copy, Debug)]
 pub struct PlainBodies;
 
-/// What a body that could be compressed may send plain while the far end has
-/// yet to say whether it takes BODY_ZSTD records. More than this waits.
-const PLAIN_BEFORE_ANSWER: usize = 16_384;
+/// What a call whose body could be compressed may send while the far end has
+/// yet to say whether it takes BODY_ZSTD records: its head, and plain body
+/// records. More than this waits. The relays let no more go before that
+/// answer either, so a larger allowance would only choose plain records for
+/// bytes that then leave after it.
+const SENT_BEFORE_ANSWER: usize = 16_384;
+/// What a frame may add to its record on the way there, the record's own
+/// header included.
+const FRAME_OVERHEAD: usize = 32;
 
 /// Request extension: the far end still has to say whether this stream uses
 /// BODY_ZSTD records. The head and a small body go out without waiting for
@@ -525,14 +531,16 @@ impl Encoder {
             small_body: declared.is_some_and(|length| length <= SMALL_BODY_BYTES),
             since_yield: 0,
             unanswered: None,
-            plain_left: PLAIN_BEFORE_ANSWER,
+            plain_left: SENT_BEFORE_ANSWER,
         })
     }
 
-    /// Compress only once `answer` says that the far end agrees.
-    pub(crate) fn after(self, answer: Option<BodyZstdAnswer>) -> Self {
+    /// Compress only once `answer` says that the far end agrees. The head
+    /// record goes first, and the end record last.
+    pub(crate) fn after(self, answer: Option<BodyZstdAnswer>, head: usize) -> Self {
         Self {
             unanswered: answer,
+            plain_left: SENT_BEFORE_ANSWER.saturating_sub(head + 2 * FRAME_OVERHEAD),
             ..self
         }
     }
@@ -546,7 +554,8 @@ impl Encoder {
         chunk: &[u8],
     ) -> Result<Option<Bytes>, PumpError> {
         if let Some(answer) = &self.unanswered {
-            let agreed = match (answer.get(), self.plain_left.checked_sub(chunk.len())) {
+            let left = self.plain_left.checked_sub(chunk.len() + FRAME_OVERHEAD);
+            let agreed = match (answer.get(), left) {
                 (Some(agreed), _) => agreed,
                 (None, Some(left)) => {
                     self.plain_left = left;
