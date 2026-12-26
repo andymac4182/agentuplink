@@ -43,12 +43,12 @@ export class World {
   }
 
   /** As after a restart: only Redis remembers. */
-  open(store: RedisStore = this.store): Manager {
+  open(store: RedisStore = this.store, wrap: (driver: FakeDriver) => FakeDriver = (it) => it): Manager {
     this.manager = new Manager({
       store,
       vault: this.vault,
       installation: 'test',
-      drivers: { fake: { needsKey: true, open: (key) => new FakeDriver(this.provider, key) } },
+      drivers: { fake: { needsKey: true, open: (key) => wrap(new FakeDriver(this.provider, key)) } },
       boot: ({ id }, git) => JSON.stringify({ machine: id, git }),
       gitTicket: ({ id, user }, ticket, expiresAt) => JSON.stringify({ id, user, ticket, expiresAt }),
       ...(this.github === undefined ? {} : { github: this.github }),
