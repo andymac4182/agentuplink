@@ -6088,7 +6088,7 @@ fn peer_transports_from_env() -> Result<Vec<Vec<PeerCarrier>>> {
 }
 
 /// Whether any of the cluster's relays uses TCP.
-fn peers_use_tcp() -> Result<bool> {
+pub(crate) fn peers_use_tcp() -> Result<bool> {
     let named = peer_transports_from_env()?;
     Ok(named
         .iter()
