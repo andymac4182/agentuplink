@@ -109,6 +109,10 @@ masque = ["dep:tunnel-masque"]
 # M6-06: rotation holds for the shutdown-phase gate only
 # (`src/rotation_hooks.rs`); never enabled in a shipped build.
 test-hooks = []
+# Minutes in place of hours and days, for `accept.mjs limits` alone
+# (docs/t3-connect-acceptance.md).
+# A build without debug assertions refuses it.
+short-limits = ["tunnel-connector/short-limits"]
 
 [lints]
 workspace = true
