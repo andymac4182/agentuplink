@@ -237,6 +237,8 @@ pub(super) struct Retry {
     moved: bool,
     delay: Duration,
     began: Instant,
+    /// When a further try has to be over, once there is one.
+    until: Option<Instant>,
 }
 
 impl Default for Retry {
@@ -245,11 +247,17 @@ impl Default for Retry {
             moved: false,
             delay: FIRST_DELAY,
             began: Instant::now(),
+            until: None,
         }
     }
 }
 
 impl Retry {
+    /// No further try is opened after this.
+    pub(super) fn until(&self) -> Option<Instant> {
+        self.until
+    }
+
     /// Wait until the call may try again, or answer it. Dropping this future,
     /// because the caller left, ends everything.
     pub(super) async fn again(
@@ -284,6 +292,7 @@ impl Retry {
         refusal: OpenRefusal,
     ) -> Result<NextTry, Response> {
         let deadline = wait.deadline();
+        self.until = Some(deadline);
         wait.pause();
         let ready = (reason == NotReady::Recovery
             && self
@@ -334,6 +343,7 @@ impl Retry {
         held.slot.after_wait = None;
         drop(held.relay);
         let deadline = self.began + MAX_MOVE_WAIT;
+        self.until = Some(deadline);
         let whereabouts = async {
             if let (true, Some(owner)) = (refusal.ends_owner(), &owner) {
                 peer.left(owner).await;

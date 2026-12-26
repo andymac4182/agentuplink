@@ -3209,6 +3209,36 @@ async fn http_forward_route_inner(
             Some(route) => route,
             None => owner_route(&state, prepared.scope).await,
         };
+        // The owner can have changed since the sender chose this way for it.
+        if let Ok(Some((_, route @ OwnerRoute::Remote { .. }))) = &route
+            && let Some(relays) = addressed.as_ref().and_then(|it| it.relays.as_ref())
+        {
+            let takes = relays.take_it(route.node_id(), route.boot_id());
+            // The answer can take longer than a call that waits has left, and
+            // no further try begins after that.
+            let tried = retry.until();
+            let until = tried.or_else(|| wait.as_ref().map(ExitWait::deadline));
+            let takes = match until {
+                Some(deadline) => tokio::time::timeout_at(deadline, takes)
+                    .await
+                    .ok()
+                    .filter(|_| tried.is_none() || tokio::time::Instant::now() < deadline),
+                None => Some(takes.await),
+            };
+            if takes != Some(true) {
+                let response = gateway_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PEER_UNAVAILABLE",
+                    "not_dispatched",
+                );
+                match (&mut wait, takes) {
+                    (Some(wait), None) => wait.end(WaitOutcome::ExitNotReady),
+                    (Some(wait), Some(_)) => wait.refused(response.status()),
+                    (None, _) => {}
+                }
+                return response;
+            }
+        }
         admission_us += proxy_stage_us(&mut stage_start);
         let owner = match &route {
             Ok(Some((_, route))) => Some(route.owner_token().clone()),

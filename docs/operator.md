@@ -1069,7 +1069,7 @@ again in turn. Use the commands above instead. If it has happened, or if you
 restored data into a Redis that kept running, have every relay read all its
 devices now (within about 2 s):
 
-```sh
+```sh shape-only
 tunnel-relay recheck-devices --config /etc/agent-tunnel/relay.toml
 ```
 
