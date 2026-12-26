@@ -471,6 +471,12 @@ impl AcceptedSocketDiagnostics {
 pub struct AcceptedSocketOptions {
     /// Requested accepted-socket send buffer size in bytes.
     pub send_buffer_bytes: Option<u32>,
+    /// The most the kernel takes that it can't send yet, on Linux. Its send
+    /// buffer still grows with what is on the way, so a far caller loses no
+    /// speed. But a caller that stops reading leaves this much in the kernel
+    /// instead of all the system allows, which every connection of the host
+    /// shares. It is a preference: a refusal changes nothing else.
+    pub unsent_bytes: Option<u32>,
     /// Optional bounded sample of the actual accepted-socket buffer size.
     pub diagnostics: Option<AcceptedSocketDiagnostics>,
     /// A fixed name for this listener (`consumer`, `device`) carried by its
@@ -1257,6 +1263,12 @@ fn configure_accepted_socket(
     {
         // This is a hint. A refused option must never stop the listener.
         tracing::debug!(%error, "loopback caller send buffer hint was declined");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(bytes) = options.unsent_bytes
+        && let Err(error) = SockRef::from(stream).set_tcp_notsent_lowat(bytes)
+    {
+        tracing::debug!(%error, "the limit on unsent bytes was declined");
     }
     if options.send_buffer_bytes.is_none() && options.diagnostics.is_none() {
         return Ok(());
@@ -2656,6 +2668,7 @@ mod tests {
             cancel.clone(),
             AcceptedSocketOptions {
                 send_buffer_bytes: Some(TEST_SEND_BUFFER_BYTES),
+                unsent_bytes: None,
                 diagnostics: Some(diagnostics.clone()),
                 listener: None,
                 capacity: ListenerCapacity::default(),
@@ -2709,6 +2722,7 @@ mod tests {
             cancel.clone(),
             AcceptedSocketOptions {
                 send_buffer_bytes: None,
+                unsent_bytes: None,
                 diagnostics: Some(diagnostics.clone()),
                 listener: None,
                 capacity: ListenerCapacity::default(),
@@ -2770,6 +2784,7 @@ mod tests {
             cancel.clone(),
             AcceptedSocketOptions {
                 send_buffer_bytes: None,
+                unsent_bytes: None,
                 diagnostics: Some(diagnostics.clone()),
                 listener: None,
                 capacity: ListenerCapacity {
@@ -2840,6 +2855,7 @@ mod tests {
             CancellationToken::new(),
             AcceptedSocketOptions {
                 send_buffer_bytes: Some(0),
+                unsent_bytes: None,
                 diagnostics: None,
                 listener: None,
                 capacity: ListenerCapacity::default(),

@@ -122,7 +122,7 @@ impl Options {
     }
 }
 
-fn shared(directory: &PathBuf) -> Outcome<Shared> {
+fn shared(directory: &std::path::Path) -> Outcome<Shared> {
     let text = |error: tunnel_test_harness::HarnessError| error.to_string();
     private_directory(directory)?;
     let shared = Shared {

@@ -6555,6 +6555,7 @@ async fn start_relay(
                 cloudfront: None,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,
+                    unsent_bytes: None,
                     diagnostics: consumer_socket_diagnostics.clone(),
                     listener: None,
                     capacity: Default::default(),
@@ -6563,6 +6564,7 @@ async fn start_relay(
                 },
                 device: AcceptedSocketOptions {
                     send_buffer_bytes: harness.device_send_buffer_bytes,
+                    unsent_bytes: None,
                     diagnostics: device_socket_diagnostics.clone(),
                     listener: None,
                     capacity: Default::default(),

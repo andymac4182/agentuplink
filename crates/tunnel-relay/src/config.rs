@@ -48,6 +48,9 @@ const NEW_CALL_RESERVE_PART: usize = 8;
 /// Records one stream may have in flight, or replies one session may await.
 /// These are per-stream bounds and do not follow the relay-wide permits.
 const STANDARD_RECORDS_PER_STREAM: usize = 128;
+/// [`tunnel_transport::AcceptedSocketOptions::unsent_bytes`] of a relay whose
+/// windows grow.
+const UNSENT_BYTES: u32 = 256 * 1024;
 /// The default of [`RelayLimits::http_wide_credit_mib`]: more than the streams
 /// a relay admits by default can be granted.
 pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
@@ -2098,6 +2101,9 @@ impl ServeConfig {
 
     fn base_listener_options(&self) -> Result<crate::ListenerSocketOptions, ConfigError> {
         let capacity = self.listener_capacity();
+        // A window that grows lets a stopped reader fill whatever the kernel
+        // gives its socket.
+        let unsent_bytes = (self.http_flow_window_mib > 0).then_some(UNSENT_BYTES);
         Ok(crate::ListenerSocketOptions {
             device_masque: self.device_masque,
             device_masque_congestion: self.device_masque_congestion,
@@ -2105,11 +2111,13 @@ impl ServeConfig {
             // control and data sockets never do.
             consumer: tunnel_transport::AcceptedSocketOptions {
                 capacity,
+                unsent_bytes,
                 turnover: Some(self.listener_turnover()),
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             device: tunnel_transport::AcceptedSocketOptions {
                 capacity,
+                unsent_bytes,
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             http_forward: self
