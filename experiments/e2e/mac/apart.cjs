@@ -1,0 +1,21 @@
+// Loaded into the T3 Code under test before its own code: keeps this copy apart from an installed
+// T3 Code, whose folder, keychain item and links it would otherwise share.
+"use strict";
+const os = require("node:os");
+const { app, safeStorage } = require("electron");
+
+const home = process.env.TRY_HOME;
+if (!home) throw new Error("TRY_HOME is not set");
+os.homedir = () => home;
+require("node:module").syncBuiltinESMExports();
+
+// macOS names the keychain item after the app: "<name> Safe Storage".
+app.setName(process.env.TRY_NAME);
+app.setName = () => {};
+// Links to t3code: must go on opening the installed app.
+app.setAsDefaultProtocolClient = () => false;
+
+if (process.platform === "linux") {
+  app.commandLine.appendSwitch("password-store", "basic");
+  safeStorage.setUsePlainTextEncryption(true);
+}
