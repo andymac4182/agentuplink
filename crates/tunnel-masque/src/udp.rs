@@ -560,6 +560,73 @@ pub(crate) mod tests {
         (listener, socket, client)
     }
 
+    /// A socket on a link that can be cut. What is sent then is lost.
+    #[derive(Debug)]
+    struct Cut {
+        socket: Arc<dyn quinn::AsyncUdpSocket>,
+        cut: AtomicBool,
+    }
+
+    impl quinn::AsyncUdpSocket for Cut {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+            self.socket.clone().create_io_poller()
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+            if self.cut.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.socket.try_send(transmit)
+        }
+
+        fn poll_recv(
+            &self,
+            context: &mut Context<'_>,
+            bufs: &mut [io::IoSliceMut<'_>],
+            meta: &mut [quinn::udp::RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            self.socket.poll_recv(context, bufs, meta)
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.socket.local_addr()
+        }
+    }
+
+    /// Nobody has acknowledged a full window of data when it closes, and more
+    /// data waits. The peer must hear of the close, not wait for its timeout.
+    #[tokio::test]
+    async fn a_close_is_told_while_the_window_is_full() {
+        let (server, client) = configs();
+        let bind = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener = endpoint(bind(), Some(server), None, Arc::new(quinn::TokioRuntime)).unwrap();
+        let socket = Arc::new(Cut {
+            socket: quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, bind()).unwrap(),
+            cut: AtomicBool::new(false),
+        });
+        let mut dialler = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            socket.clone(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        dialler.set_default_client_config(client);
+        let (served, dialled) = connect(&listener, &dialler).await;
+        socket.cut.store(true, Ordering::Release);
+        let mut stream = dialled.open_uni().await.unwrap();
+        stream.write_all(&[0; 256 * 1024]).await.unwrap();
+        sleep(Duration::from_millis(20)).await;
+        socket.cut.store(false, Ordering::Release);
+        dialled.close(7_u32.into(), b"done");
+        let why = timeout(LONG, served.closed()).await.expect("told");
+        assert!(
+            matches!(&why, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == 7_u32.into()),
+            "{why:?}"
+        );
+    }
+
     /// Has 64 KiB more at every turn, as under a flood.
     #[derive(Debug)]
     struct Flooded;
