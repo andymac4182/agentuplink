@@ -366,15 +366,23 @@ such calls at once. The line covers the HTTP proxy, MCP, the echo routes, the
 filesystem and the lists of devices and services.
 
 - The relay has read no body and asked Redis nothing for a waiting call. It
-  costs about 50 KiB of memory with a small head, so a full line of 1,024 costs
-  about 50 MiB. A head can be up to 32 KiB.
+  holds its head and at most 4 KiB of the relay's own. The rest of a full line's
+  memory is that of its connections: with small heads the relay grew by 27 MiB
+  while 1,024 calls waited. A head can be up to 32 KiB. The line itself takes no
+  memory while nobody waits.
 - When Redis answers again, the line empties at the relay's own pace, since only
   calls with a place ask Redis. At 1,000 calls a second and 1.2 seconds of
   silence that took 0.9 seconds, with 2.5 times the usual commands.
-- A caller is whoever signed the token. Free places go round the callers that
-  wait, one each in turn. In a full line
-  a caller with fewer waiting calls displaces the newest call of the caller with
-  the most, which gets the `429`.
+- A caller is one issuer and subject, so one person's or one program's sign-in.
+  It is not the customer: only Redis knows that, and a waiting call doesn't ask
+  it. A customer with many sign-ins gets a turn for each of them.
+- Free places go round the callers that wait, one each in turn. In a full line a
+  caller displaces the newest call of the caller with the most, unless it would
+  then have as many itself. The displaced call gets the same `429` as one that
+  finds the line full. It is marked `not_dispatched`, so it is safe to send again.
+- The relay checks the token again after the wait. If it expired meanwhile, or
+  its signing key was withdrawn, the call gets `401`. A call that waited for a
+  full exit is checked the same way.
 - Calls that waited for a full exit get every other place while both kinds wait.
 - A call leaves the line when its caller goes away.
 
