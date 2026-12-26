@@ -538,6 +538,7 @@ use crate::{
         forwarded_consumer_bearer,
     },
     peer_transport_diagnostics::{PeerTransportDiagnosticOutcome, PeerTransportDiagnosticRole},
+    round_trip::PingClock,
     routing::{OwnerRoute, OwnerRoutingError, OwnerScope, ServiceResolutionError, ServiceTarget},
     runtime::StreamTerminalCause,
     wire::{self, MAX_BODY_BYTES, MAX_CONTROL_BYTES},
@@ -5473,6 +5474,8 @@ async fn handle_control(
         return;
     }
     let mut rx = registration.rx;
+    let round_trip = registration.round_trip;
+    let mut ping_clock = PingClock::default();
     // EC-061: the closure cause for this task body.  Every exit from the loop
     // below sets it before breaking, so the tuple names the structural reason
     // the socket stopped rather than being reconstructed afterwards.  It is
@@ -5515,9 +5518,13 @@ async fn handle_control(
                         } else { closure_cause = TaskClosureCause::ProtocolError; break; }
                     }
                     Some(Ok(Message::Ping(payload))) => { if !send_device_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
-                    // The answer to the relay's own liveness Ping.  Its only
-                    // effect is the `observe_inbound` above.
-                    Some(Ok(Message::Pong(_))) => {}
+                    // The answer to the relay's own liveness Ping.  Beside the
+                    // `observe_inbound` above it only says how far the exit is.
+                    Some(Ok(Message::Pong(payload))) => {
+                        if let Some(sample) = ping_clock.pong(&payload, tokio::time::Instant::now()) {
+                            round_trip.observe(sample);
+                        }
+                    }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { closure_cause = TaskClosureCause::PeerClosed; break; }
                     // The guarded text arm above already took every in-window
                     // control frame, so this arm is exactly the over-window
@@ -5539,7 +5546,8 @@ async fn handle_control(
                 }
             }
             _ = pings.tick() => {
-                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
+                let ping = ping_clock.ping(tokio::time::Instant::now());
+                if !send_device_socket(&mut socket, Message::Ping(ping.to_vec().into())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
             }
             () = tokio::time::sleep_until(idle_deadline) => {
                 tracing::info!(

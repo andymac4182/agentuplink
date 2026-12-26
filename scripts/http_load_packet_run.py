@@ -11,7 +11,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from http_load_packet_plan import SOURCES, plan  # noqa: E402
+from http_load_packet_plan import CALLER_MODES, ONE_WAY_MS, SOURCES, plan  # noqa: E402
 from http_load_packet_probe import (  # noqa: E402
     CALLER_PORT, PORT, calibrate, check_tcp_defaults, clock_observer, counters, require, tcp_settings,
 )
@@ -26,7 +26,7 @@ def measure(mode, args, observed, digests, *, tcp=False):
             sys.executable, "-IB", "scripts/http-load.py", "local", "--bin-dir", "/usr/local/bin",
             "--out", str(path), "--connection", "h2", "--selector", "a", "--path-timing",
             "--device-port", str(PORT),
-            *(["--caller-port", str(CALLER_PORT)] if mode == "far" else []), *args,
+            *(["--caller-port", str(CALLER_PORT)] if mode in CALLER_MODES else []), *args,
         ]
         seconds = int(args[args.index("--seconds") + 1])
         monitor = observe_tcp() if tcp else nullcontext()
@@ -36,17 +36,19 @@ def measure(mode, args, observed, digests, *, tcp=False):
         row = json.loads((path / "report.json").read_bytes())
     require(row["target"] == "local" and row["selector"] == "a" and row["connection"] == "h2"
             and row["testDevicePort"] == PORT
-            and row.get("testCallerPort") == (CALLER_PORT if mode == "far" else None) and row["tunnelRttMs"] == 0 and "tunnelDelay" not in row,
+            and row.get("testCallerPort") == (CALLER_PORT if mode in CALLER_MODES else None) and row["tunnelRttMs"] == 0 and "tunnelDelay" not in row,
             "Unexpected local packet workload")
     require(row["status"] == ("fail" if result.returncode else "pass"), "Workload status mismatch")
     time.sleep(.6)  # Include late packets from connection shutdown.
     after = counters(mode)
     diff = {k: after[k] - v for k, v in before.items()}
-    require(diff["packets"] > 0 and diff["bytes"] > 0 and min(diff.values()) >= 0,
+    traffic = [diff["lo_tx_packets"]] if mode == "direct" else [diff["packets"], diff["bytes"]]
+    require(min(traffic) > 0 and min(diff.values()) >= 0,
             "Missing packet traffic or invalid counters")
     tcp_defaults = tcp_settings()
     check_tcp_defaults(mode, tcp_defaults)
-    delay = dict(kind="linux-netem", mode=mode, placement="ingress-veth", oneWayMs=100,
+    delay = dict(kind="linux-netem", mode=mode, placement="ingress-veth",
+                 oneWayMs=ONE_WAY_MS.get(mode, 100),
                  configuredRandomLossPercent=.1 if mode == "loss" else 0,
                  limitPackets=16384, calibration=observed, counters=diff, clockChecks=jumps,
                  tcpDefaults=tcp_defaults, sourceSha256=digests, os=platform.system(),
