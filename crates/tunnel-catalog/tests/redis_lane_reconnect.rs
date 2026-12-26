@@ -40,11 +40,13 @@ const INCARNATION: &str = "m7-lane-reconnect";
 const OPERATION_DEADLINE: StdDuration = StdDuration::from_secs(5);
 const SCENARIO_DEADLINE: StdDuration = StdDuration::from_secs(40);
 const MAX_PROXY_CONNECTIONS: usize = 16;
-/// The catalog opens one catalog lane, four authorization lanes and two
-/// maintenance lanes (`resolve_device`, `renew_owner`).
-const LANES: usize = 7;
 const AUTHORIZATION_LANES: usize = 4;
+/// For `resolve_device` and `renew_owner`.
 const MAINTENANCE_LANES: usize = 2;
+/// For claims and releases of owners (M6-C916).
+const OWNER_LANES: usize = 4;
+/// And one catalog lane.
+const LANES: usize = 1 + AUTHORIZATION_LANES + MAINTENANCE_LANES + OWNER_LANES;
 
 struct SeveringProxy {
     url: String,
@@ -340,7 +342,7 @@ async fn run_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
     assert_eq!(
         proxy.accepted(),
         LANES,
-        "startup opens exactly one catalog lane, four authorization lanes and two maintenance lanes"
+        "startup opens one connection for each lane"
     );
 
     proxy.sever_all().await;

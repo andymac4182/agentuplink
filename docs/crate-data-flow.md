@@ -250,4 +250,5 @@ evidence and does not establish a hosted deployment result.
 `tunnel-transport` owns QUIC and HTTP/3 I/O. `tunnel-fs-ninep` and
 `tunnel-fs-core` let the owner decode replies without linking the provider
 or host filesystem. `tunnel-identity` and `tunnel-authority-core` supply
-the shared credential and authority types. See the [crate guide](reusable-crates.md).
+the shared credential and authority types. `tunnel-rush` paces the TLS
+handshakes of all listeners of a relay. See the [crate guide](reusable-crates.md).

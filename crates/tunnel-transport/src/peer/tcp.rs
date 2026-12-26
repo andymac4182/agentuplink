@@ -1107,7 +1107,7 @@ where
         cancel.clone(),
         None,
         None,
-        tokio::sync::watch::Sender::new(false),
+        crate::peer_silence::LastLook::default(),
     );
     let places = Places::new(limits);
     let diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
