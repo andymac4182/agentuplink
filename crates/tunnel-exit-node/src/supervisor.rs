@@ -812,6 +812,13 @@ impl SupervisorError {
         self.cause.code()
     }
 
+    /// Whether the session ended because this host moved or slept
+    /// (`[connection] follow_network`).
+    fn host_moved(&self) -> bool {
+        self.cause == Cause::TransportError
+            && [crate::NETWORK_CHANGED, crate::HOST_SLEPT].contains(&self.message.as_str())
+    }
+
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         self.cause.exit_code()
@@ -2001,6 +2008,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
     let mut retry: Option<u32> = None;
     loop {
         publisher.advance(SupervisorEvent::ConnectStarted);
+        let before = tunnel_protocol::network::here();
         let end = run_one_session(
             &config,
             stop,
@@ -2027,6 +2035,11 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 (error, ready, retry_after)
             }
         };
+        if error.host_moved() {
+            // Neither the relay nor the path failed. On a train the wait would
+            // otherwise double with every network.
+            state.failures = 0;
+        }
         let decision = state.decide(
             &policy,
             error.cause,
@@ -2048,6 +2061,20 @@ async fn run_supervised<S: StopSource, O: Observer>(
             return Err(error);
         };
         let session_id = ready.as_ref().map(|(id, _)| id.as_str());
+        // A network that came while an attempt was failing has to be tried
+        // again. A session that ended has nothing to catch up on, and keeps
+        // its jitter.
+        let known = match ready {
+            None => before,
+            Some(_) => tunnel_protocol::network::here(),
+        };
+        let fresh = async {
+            if config.connection.follow_network {
+                tunnel_protocol::network::fresh(known).await;
+                reconnect_now.request();
+            }
+            std::future::pending::<std::convert::Infallible>().await
+        };
         let wait = wait_for_backoff(stop, reconnect_now, delay, || {
             publisher.advance_with(
                 SupervisorEvent::BackoffStarted {
@@ -2074,8 +2101,13 @@ async fn run_supervised<S: StopSource, O: Observer>(
                 message: &error.message,
                 delay_ms: millis(delay),
             });
-        })
-        .await?;
+        });
+        let wait = tokio::select! {
+            // First, so that it is registered when `fresh` wakes it.
+            biased;
+            wait = wait => wait?,
+            never = fresh => match never {},
+        };
         if let BackoffWait::Stop(signal) = wait {
             return offline_stop.end(
                 signal,
@@ -4176,6 +4208,20 @@ mod tests {
                 delay: std::time::Duration::from_secs(1)
             }
         );
+    }
+
+    #[test]
+    fn a_host_that_moved_is_told_from_a_path_that_failed() {
+        let ended = |scope: &'static str| {
+            let detail = scope.to_owned();
+            SupervisorError::from_client(ClientError::Transport { scope, detail })
+        };
+        for scope in [crate::NETWORK_CHANGED, crate::HOST_SLEPT] {
+            let error = ended(scope);
+            assert!(error.host_moved() && error.retryable, "{error}");
+        }
+        assert!(!ended("control read").host_moved());
+        assert!(!SupervisorError::from_client(ClientError::OwnerBusy).host_moved());
     }
 
     /// Everyone who is refused at once has to come back spread out.

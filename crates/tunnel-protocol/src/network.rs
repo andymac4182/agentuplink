@@ -98,6 +98,46 @@ fn other_family(remote: SocketAddr) -> bool {
     source((elsewhere, 9).into()).is_ok()
 }
 
+/// The addresses this host would use for the internet, one for each family.
+pub type Here = [Option<IpAddr>; 2];
+
+/// Where this host is right now.
+#[must_use]
+pub fn here() -> Here {
+    // For documentation, and nothing is sent to them.
+    let anywhere: [IpAddr; 2] = [
+        Ipv4Addr::new(192, 0, 2, 1).into(),
+        Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+    ];
+    anywhere.map(|there| source((there, 9).into()).ok())
+}
+
+/// Wait until this host has got another address than `known`, or has slept.
+/// An attempt that failed before may work now.
+pub async fn fresh(known: Here) {
+    const PAUSE: Duration = Duration::from_secs(5);
+    tokio::select! {
+        () = fresh_by(here, known) => {}
+        () = slept(PAUSE) => {}
+    }
+}
+
+async fn fresh_by(mut look: impl FnMut() -> Here, mut known: Here) {
+    let mut ticks = checks();
+    loop {
+        ticks.tick().await;
+        let now = look();
+        if now
+            .iter()
+            .zip(&known)
+            .any(|(now, was)| now.is_some() && now != was)
+        {
+            return;
+        }
+        known = now;
+    }
+}
+
 /// Wait until this host, or this process, stood still for longer than
 /// `longest`. Everything it was connected to may have given up on it.
 pub async fn slept(longest: Duration) {
@@ -174,6 +214,29 @@ mod tests {
             moves(&[Some(1), Some(2), Some(1), Some(2)], 0).await,
             [1, 2, 3]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_network_that_comes_is_fresh_and_one_that_goes_is_not() {
+        let after = async |answers: &[Option<u8>]| {
+            let began = tokio::time::Instant::now();
+            let mut answers = answers.iter().copied();
+            let mut last = None;
+            let mut look = || {
+                last = answers.next().unwrap_or(last);
+                [last.map(|end| Ipv4Addr::new(192, 0, 2, end).into()), None]
+            };
+            let known = look();
+            let fresh = tokio::time::timeout(CHECK * 20, fresh_by(look, known)).await;
+            fresh.is_ok().then(|| began.elapsed().as_secs())
+        };
+        assert_eq!(after(&[Some(1), None]).await, None);
+        // It came while the last attempt was still under way.
+        assert_eq!(after(&[None, Some(1)]).await, Some(0));
+        assert_eq!(after(&[None, None, Some(1)]).await, Some(1));
+        assert_eq!(after(&[Some(1), Some(1), Some(1), Some(2)]).await, Some(2));
+        // Seen from nothing, the same address is a network again.
+        assert_eq!(after(&[Some(1), None, Some(1)]).await, Some(1));
     }
 
     #[tokio::test(start_paused = true)]

@@ -296,8 +296,10 @@ follow_network = true
   let go by then. The exit reconnects as soon as it runs again. Without the
   setting a Mac can wait another 25 seconds, since its clock for such waits
   stands still while it sleeps.
-* **Moving again within a minute** counts as one more failure, so the exit
-  waits longer each time, as after any session that did not last.
+* **A move is not a failure.** Waits between attempts grow after a session that
+  did not last, but not after one that a move or a sleep ended. While the exit
+  waits, a new address makes it try again at once. A link that comes back with
+  the same address gives no such sign, and then a wait can take 60 seconds.
 * **From IPv6 to a network without it,** or the other way round, HTTP/3
   cannot keep its connection either. After three seconds the exit looks the
   relay's name up again and connects anew.

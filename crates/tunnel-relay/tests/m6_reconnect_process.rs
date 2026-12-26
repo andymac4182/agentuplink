@@ -1856,6 +1856,8 @@ async fn m6c23_a_rogue_device_ca_and_a_wrong_server_ca_exit_three_without_retryi
 /// vanishes without a FIN or RST reaching it.  Connections accepted after a
 /// cut are forwarded normally.
 struct CutPathProxy {
+    /// New connections are dropped as well.
+    shut: Arc<std::sync::atomic::AtomicBool>,
     address: SocketAddr,
     generation: tokio::sync::watch::Sender<u64>,
     /// The relay-side halves of cut connections, never read or written again
@@ -1875,12 +1877,17 @@ impl CutPathProxy {
         let (hold, held) = tokio::sync::mpsc::unbounded_channel();
         let held_count = Arc::new(AtomicUsize::new(0));
         let accept_generation = generation.clone();
+        let shut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accept_shut = Arc::clone(&shut);
         let accept_held = (hold, Arc::clone(&held_count));
         tokio::spawn(async move {
             loop {
                 let Ok((mut device, _)) = listener.accept().await else {
                     return;
                 };
+                if accept_shut.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let mut cut = accept_generation.subscribe();
                 let born = *cut.borrow_and_update();
                 let (hold, held_count) = accept_held.clone();
@@ -1902,6 +1909,7 @@ impl CutPathProxy {
             }
         });
         Self {
+            shut,
             address,
             generation,
             _held: held,
@@ -2064,18 +2072,20 @@ async fn loss02_a_device_that_answers_keeps_its_place_and_a_lost_one_gives_it_up
     assert!(first.states("lost").is_empty(), "{}", first.context());
     deployment.echo("echo beside the second", &mut first).await;
 
+    // The first sees the cut at once, and must not be back before the second.
+    proxy.shut.store(true, Ordering::SeqCst);
     let held = proxy.cut().await;
     let cut = Instant::now();
     assert!(held >= 2, "control and data relay halves held, got {held}");
     let ready = second.wait_for("the second takes the place", "ready", 1);
+    proxy.shut.store(false, Ordering::SeqCst);
     let taken_after = ready[0].0.duration_since(cut);
     assert!(
         taken_after < DEVICE_CONTROL_IDLE_TIMEOUT / 2,
         "{taken_after:?}"
     );
 
-    // The first notices the silence, comes back and is refused, and each
-    // refusal asks the second.
+    // The first comes back and is refused, and each refusal asks the second.
     first.wait_for("the first notices", "lost", 1);
     wait_for_refusals(&mut first, 4).await;
     tokio::time::sleep(Duration::from_secs(5)).await;

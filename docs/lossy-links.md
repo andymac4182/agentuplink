@@ -129,6 +129,40 @@ with its own computer. One run each, on `96003e7e` joined with
   and it took 117 seconds until all 15,000 were back. With the thread none did,
   and it took 58.
 
+### Where a tunnel breaks
+
+One relay and one exit for each transport, both ends with the setting, on a link
+with no delay. Each trial made the link bad for 40 seconds and then good again. Five
+calls a second, each given up after three seconds. One run each. The rows with
+another address were run after the last change below, the others just before it.
+
+| Link | WebSocket | HTTP/2 | HTTP/3 |
+| --- | ---: | ---: | ---: |
+| 20% loss | 71% of calls | 95% | 100% |
+| 40% loss | 3% | 18% | 16% |
+| 60% or 80% loss | none | none | none |
+| 3 s gone, 3 s there | 87% | 87% | 85% |
+| 5 s gone, 5 s there | 71% | 70% | 87% |
+| 10 s gone, 5 s there | 13% | 13% | 37% |
+| 20 s gone, 5 s there | none | 13% | 43% |
+| Another address every 10 s | 59% | 49% | 100% |
+| Another address every 2 s | 30% | 18% | 100% |
+| Another address every 5 s, with 20% loss | 5% | none | 98% |
+
+- **Every tunnel came back by itself, and none gave up.** After loss, after 40
+  seconds in which one direction was lost, and after up to 35 seconds without a link,
+  calls worked again within 10 seconds.
+- **After a longer time without a link it takes longer,** because the exit waits up
+  to 60 seconds between attempts. The exit cannot see that the link works again when
+  its own address stayed: after 60 to 150 seconds without a link the slowest was back
+  37 seconds later. If the address went for a minute and came back, all three were
+  back within a second, against 9 to 23 before.
+- **HTTP/3 is the one to use on a bad link.** It lost no call to a change of address,
+  and used short good moments that TCP slept through.
+- **A move no longer counts as a failure.** It did, and with another address every two
+  seconds the exit then waited up to 28 seconds. The longest gap fell from 25 to 7
+  seconds.
+
 ## What we did not build
 
 - **Repair data sent ahead of loss** (forward error correction, as in

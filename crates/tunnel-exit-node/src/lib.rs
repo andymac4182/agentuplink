@@ -3274,7 +3274,7 @@ pub const DEVICE_KEY_PROOF_UNEXPECTED_SCOPE: &str = "device key proof exchange";
 /// started on it.  Retryable: the path is dead, not the device.
 pub const DEVICE_SOCKET_SILENT_SCOPE: &str = "device socket receive deadline";
 
-/// The detail of the [`ClientError::Transport`] that ends a session on TCP
+/// The scope of the [`ClientError::Transport`] that ends a session on TCP
 /// because this host lost the address it connected from
 /// (`[connection] follow_network`). Retryable.
 pub const NETWORK_CHANGED: &str = "this host changed network";
@@ -3869,6 +3869,8 @@ impl ClientError {
                     || *scope == RELAY_CERTIFICATE_NOT_CURRENT_SCOPE
                     || *scope == DEVICE_KEY_PROOF_UNEXPECTED_SCOPE
                     || *scope == DEVICE_SOCKET_SILENT_SCOPE
+                    || *scope == NETWORK_CHANGED
+                    || *scope == HOST_SLEPT
                     || *scope == STREAM_FORGET_PROOF_SCOPE =>
             {
                 detail.clone()

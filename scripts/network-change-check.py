@@ -276,8 +276,8 @@ def main():
     parser.add_argument("--relay", required=True, help="host:port of the relay, reachable over TCP")
     parser.add_argument("--out", type=Path, required=True, help="a new directory for the results")
     parser.add_argument("--rounds", type=int, default=1)
-    parser.add_argument("--watch", type=int, default=75,
-                        help="seconds to watch after each step; a session of less than a minute makes the next wait longer")
+    parser.add_argument("--watch", type=int, default=45,
+                        help="seconds to watch after each step, enough for an exit without the setting to come back")
     parser.add_argument("--hotspot", action="store_true", help="ask for a phone's network and back")
     parser.add_argument("--sleep", action="store_true", help="ask for a sleep")
     parser.add_argument("--vpn", help="a VPN from System Settings, for scutil --nc")

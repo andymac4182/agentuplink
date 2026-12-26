@@ -3026,7 +3026,10 @@ async fn run_m2_session(
             // TCP cannot move, and no connection outlives a long sleep.
             // Reconnect now rather than after the silence.
             why = &mut network_lost => {
-                break Err(actor.control_lost_error(why.to_owned()));
+                break Err(ClientError::Transport {
+                    scope: why,
+                    detail: why.to_owned(),
+                });
             }
             // Critical control reads and the deadline tick stay ahead of
             // this optional continuation of the current HTTP refresh batch.

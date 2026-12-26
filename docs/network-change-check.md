@@ -90,8 +90,8 @@ that part needs nobody. Leave it out without one.
 ## Pass marks
 
 Time counts from the moment the relay can be reached again, because the calls
-come from the same Mac. The script waits 75 seconds after each step, since a
-session of less than a minute makes the exit wait longer before its next try.
+come from the same Mac. The script watches for 45 seconds after each step, long
+enough to see an exit without the setting come back too.
 
 | Step | Calls work again within | New sessions |
 | --- | ---: | ---: |
