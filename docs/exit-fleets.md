@@ -76,16 +76,22 @@ acknowledgement cannot prove that an origin completed an HTTP operation.
 | Upgraded socket budget including replacement slots | 40,157 | 50,196 |
 | Data replacements needed per second for a 300 s interval | 66.7 | 83.3 |
 | Approximate owner renewals per second with 30 s leases renewed at one third | 2,000 | 2,500 |
+| Additional identity checks a second while no device changes (M6-C900) | 330 | 420 |
 | Maximum additional identity checks selected per 500 ms tick | 5,000 | 6,250 |
 
-The relay checks an exit's identity during a normal lease renewal. It
+Each tick the relay asks Redis which devices changed since the last one and
+checks those ([the device change number](cluster.md#the-device-change-number-m6-c900)).
+It checks each exit again after 45 to 75 seconds. While it can't know what
+changed, it checks an exit's identity with each lease renewal and
 also selects up to one quarter of eligible sessions each tick, rounded
 up with a minimum target of 64 and capped by the remaining candidates.
 The cursor advances on dispatch. Renewals and uncertain writes take
 priority. The relay runs up to 64 maintenance rounds at once and refills
 free slots as replies arrive. Missed ticks coalesce.
 
-For 20,000 eligible sessions, budget for about 10,000 background identity
+That happens after a change by a relay or tool of a release before M6-C900, and
+in a mixed group with every join through such a relay. For 20,000 eligible
+sessions, budget for it: about 10,000 background identity
 lookups per second plus the 2,000 renewals and their identity lookups,
 before counting new connections and caller traffic. Measure actual
 dispatches, queue depth and lease age. A backlog can reduce throughput

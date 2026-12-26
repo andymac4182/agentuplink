@@ -179,6 +179,37 @@ impl Store {
         Ok(Loaded { value, raw })
     }
 
+    /// Several documents, each as [`Self::load`] gives it, in one round trip
+    /// for every hundred.
+    pub async fn load_all<T: DeserializeOwned>(
+        &self,
+        keys: &[String],
+        what: &'static str,
+    ) -> Result<Vec<Option<T>>, StoreError> {
+        let mut found = Vec::with_capacity(keys.len());
+        for keys in keys.chunks(100) {
+            // Not MGET, which takes a key of another type for a missing one.
+            let mut pipeline = redis::pipe();
+            for key in keys {
+                pipeline.get(key);
+            }
+            let raw: Vec<Option<String>> = self.query_all(&pipeline).await?;
+            for raw in raw {
+                let read = raw.map(|raw| serde_json::from_str(&raw));
+                found.push(read.transpose().map_err(|_| StoreError::Corrupt(what))?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Several commands at once. Others may run between two of them.
+    pub async fn query_all<T: redis::FromRedisValue>(
+        &self,
+        commands: &redis::Pipeline,
+    ) -> Result<T, StoreError> {
+        Ok(commands.query_async(&mut self.connection.clone()).await?)
+    }
+
     /// Write a batch.  `false` when a document it was computed from changed;
     /// nothing is written then.
     pub async fn commit(&self, batch: Batch) -> Result<bool, StoreError> {

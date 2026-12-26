@@ -593,6 +593,34 @@ During a rolling upgrade of a cluster, each node's first restart onto the new ve
 
 **Witnesses.** Scripts against real Redis (`crates/tunnel-catalog/tests/redis_cluster.rs`): `m6c40_only_the_fence_holder_reclaims_and_only_its_own_nodes_earlier_boot`, `m6c40_a_fenced_boot_cannot_renew_release_claim_or_retake_the_fence`, `m6c40_a_lapsed_fence_refuses_nothing_and_is_restored_by_a_refresh`, `m6c40_the_fence_swap_is_atomic_with_a_concurrent_claim_renew_and_release`, `m6c40_an_absent_fence_has_exactly_one_taker_and_only_its_holder_deletes_it`; the memory catalog's parity, `memory_node_fence_matches_the_redis_contract` and `memory_node_fence_release_and_take_match_the_redis_contract`. Relay (`crates/tunnel-relay/src/node_fence_tests.rs`): the transition table, the bounded establish, `m6c40_a_restarted_node_takes_its_device_at_once_and_the_earlier_process_fails_closed` (which ends with the holder's orderly stop and the fenced relay serving the device again), `m6c40_a_fenced_relay_stays_fenced_and_writes_nothing_while_another_boot_holds_the_fence`, `m6c40_a_fenced_relay_recovers_once_the_holders_fence_has_lapsed`, `m6c40_a_relay_that_takes_no_fence_recovers_by_reading_and_never_writes_one`, `m6c40_a_refused_renewal_fences_the_relay_and_ends_the_session`, `m6c40_a_refused_claim_fences_the_relay_and_claims_nothing`, `m6c40_a_fenced_release_is_settled_and_releases_nothing`; and on a started relay (`actor_lifecycle_tests.rs`): `m6c40_a_graceful_stop_gives_the_node_fence_back_but_never_a_successors`, `m6c40_a_start_that_fails_after_taking_the_node_fence_leaves_none` (through a test-only failure point right after the fence is taken; the production failure points after it, the peer listener and the device router, are read), `m6c40_a_start_whose_fence_write_landed_but_failed_leaves_no_fence`, `m6c40_a_stopping_relay_keeps_the_node_fence_until_its_owner_releases_have_run` (an owner release held in flight), `m6c40_a_stop_with_an_incomplete_owner_release_keeps_the_node_fence`, `m6c40_a_relay_that_takes_no_fence_is_not_ready_while_another_process_fences_it`. Shipped binaries (`scripts/m6-reconnect-verify.sh`): the SIGKILL and restart case of `m6c23_connect_reconnects_after_the_relay_is_killed_and_after_it_is_stopped`, bounded at 10 s with no `OWNER_BUSY`, and `m6c40_a_second_relay_of_the_node_takes_the_device_and_the_first_fails_closed`, which goes on to stop the second process in order and then to kill a third, with the first serving again each time. Not covered by a test: the mixed-version rows, which are read from the scripts (no old binary is built here), and the embedded addon's `ready()` on a fenced relay, which reads the same readiness decision the `/readyz` test covers.
 
+## The device change number (M6-C900)
+
+A relay has to end a session soon after its device was revoked or its key replaced. It used to read the record of every connected device each two seconds, nearly always to find what it knew: about 10,000 reads a second for 20,000 idle exits, and 2,000 more after their lease renewals. Now it asks one question for all of them each 500 ms.
+
+**What Redis holds.** `meta:catalog_generation` moves by one with every lasting change of the catalog and with every owner claim, as before. Beside it:
+
+- `coord:device_changes:kept` counts the moves that left every known device as it was: a claim, a grant, a new user, device, service or address.
+- `coord:device_changes` names the device of each other move, the latest 4,096.
+
+The generation less the count is the **change number**. The script that makes a change writes all of it in that script, so there is no message that could be lost and no save more than before. Both keys lapse ten minutes after their last write.
+
+**What a relay does.** It asks for what came after the number that it knows, together with the active incarnation and the Redis run, in one script (`Catalog::device_changes`).
+
+| Answer | What it reads |
+| --- | --- |
+| The same number, or every step has a name and none is connected here | Nothing |
+| Every step has a name (256 to an answer; it asks again at once for more) | Those devices, before lease renewals in their own time and after late ones |
+| A step without a name, more than 4,096 steps, a lower number, another Redis run, the count gone | Every device, a quarter each 500 ms as before this change, the first at once: all within 2 s of the change |
+| None for 1.25 s, counted from when the question was asked | The same, until there is an answer again |
+
+A device counts as read only under the number that was known when its read began, so one that changes meanwhile is read again. Each is also read every 45 to 75 s, when its credential runs out, and when its renewal is refused. Leases, claims and the authorization of calls do not use the number.
+
+**In doubt the number moves.** A writer that knows nothing of the count moves the generation alone. That is what an older relay or tool does, and the answer then has a step without a name. So a mixed group is safe, and an older relay's revocation is noticed as soon as it is today. Every join through an older relay also has the others read all their devices: until the last one is upgraded there is no saving. A test in `device_changes.rs` lists every script of the catalog that writes, and fails for a new one until someone says what it does to known devices.
+
+**What it cannot see** is a record that something other than the catalog's scripts changed, and data restored into a Redis that kept running. `tunnel-relay recheck-devices` is for that ([operator.md](operator.md)).
+
+**Older recovery tools** refuse keys that they do not know, these two as well, until they lapse.
+
 ## Relay liveness beacon and the absent-peer excuse
 
 Membership authority, the signed inventory, record signing and what is trusted are not part of this mechanism. It changes one thing: whether a required peer route that cannot be probed keeps this relay unready.
