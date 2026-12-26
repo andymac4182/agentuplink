@@ -14,12 +14,12 @@ import { PretendAnthropic } from '../src/testing/anthropic.ts';
 const KEY = 'the-customers-own-key';
 
 /** A door before the provider, as the manager has one. */
-async function door(t: TestContext, server?: string) {
+async function door(t: TestContext, server?: string, lookAgainMs = 1000) {
   const provider = await PretendAnthropic.start();
   provider.keys.add(KEY);
   const it = { provider, passed: [] as (Passed | Error)[], responses: [] as ServerResponse[], isGood: true, at: '' };
   const agents = new Agents();
-  const watches = new Watches(200);
+  const watches = new Watches(lookAgainMs);
   const front = createServer((request, response) => {
     it.responses.push(response);
     passOn({
@@ -130,9 +130,9 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
       event({ type: 'message_start', message: { usage: { ...usage, output_tokens: 1 } } }),
       event({ type: 'content_block_delta', delta: { text: 'ü€🙂 "usage"' } }),
       'data: {"usage": broken\n\n', ': a comment\n\n',
-      event({ type: 'message_delta', usage: { output_tokens: 31 } }),
+      event({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 31 } }),
     ].join(''));
-    const whole = Buffer.from(JSON.stringify({ content: '€', usage: { ...usage, output_tokens: 31 } }));
+    const whole = Buffer.from(JSON.stringify({ type: 'message', content: '€', usage: { ...usage, output_tokens: 31 } }));
     const wanted = { input: 7, output: 31, cacheRead: 50, cacheWrite: 5, cacheWriteLong: 4 };
     for (const [bytes, type] of [[stream, 'text/event-stream; charset=utf-8'], [whole, 'application/json']] as const) {
       for (const size of [1, 3, 17, 1e6]) {
@@ -150,13 +150,15 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
         assert.deepEqual(Buffer.from(await (await ask(w.at, {})).arrayBuffer()), bytes);
         await until(() => w.passed.length === 1);
         assert.deepEqual((w.passed[0] as Passed).tokens, wanted, `${type} in parts of ${size}`);
+        // Else the time that it took would count too, which differs on a busy computer.
+        assert.equal((w.passed[0] as Passed).isEstimate, false);
       }
     }
     assert.equal(weigh(wanted), Math.ceil(7 + 155 + 5 + 6.25 + 8));
   });
 
   it('cuts an answer as soon as the machine may not ask any more, also at the provider', async (t) => {
-    const w = await door(t);
+    const w = await door(t, undefined, 200);
     w.provider.pauseMs = 100;
     const answer = await ask(w.at, { model: 'm', stream: true });
     const reader = answer.body?.getReader() ?? assert.fail();
