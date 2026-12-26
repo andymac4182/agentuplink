@@ -36,8 +36,8 @@ use crate::{
     beside::{self, OWN_LISTENERS},
     links::{connector, hostname, link},
     support::{
-        Deployment, ENVIRONMENT_ID, Host, INCARNATION, by_byte_streams, free_port, start_proxy,
-        start_steered_proxy,
+        Answer, Deployment, ENVIRONMENT_ID, Host, INCARNATION, by_byte_streams, free_port,
+        start_proxy, start_steered_proxy,
     },
 };
 
@@ -414,6 +414,15 @@ async fn hosts_on_eight_relays_are_reached_through_each_and_survive_a_stop() {
     deployment.stop().await;
 }
 
+/// The status, and what a request that was not answered as asked got instead.
+fn seen_or_why(answer: Result<Answer, hyper::Error>) -> (StatusCode, String) {
+    match answer {
+        Ok(answer) if answer.status == StatusCode::OK => (answer.status, String::new()),
+        Ok(answer) => (answer.status, answer.text()),
+        Err(cut) => (StatusCode::BAD_GATEWAY, format!("cut off: {cut}")),
+    }
+}
+
 /// A host goes from relay to relay while requests for it arrive at each.  Once
 /// it is connected again, no relay goes by where it was before.
 #[tokio::test(flavor = "multi_thread")]
@@ -446,13 +455,9 @@ async fn a_host_that_moves_between_relays_is_reached_at_once() {
             while !stop.is_cancelled() {
                 let at = began.elapsed();
                 let request = Request::get("/seen").header(header::HOST, name);
-                let answer = deployment.send_to(*address, name, request, "").await;
-                let why = if answer.status == StatusCode::OK {
-                    String::new()
-                } else {
-                    answer.text()
-                };
-                answers.push((at, began.elapsed(), answer.status, why));
+                let answer = deployment.try_send_to(*address, name, request, "");
+                let (status, why) = seen_or_why(answer.await);
+                answers.push((at, began.elapsed(), status, why));
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             answers
@@ -657,8 +662,9 @@ async fn a_host_that_goes_back_and_forth_is_reached_at_once() {
             while !stop.is_cancelled() {
                 let at = began.elapsed();
                 let request = Request::get("/seen").header(header::HOST, name);
-                let answer = deployment.send_to(address, name, request, "").await;
-                answers.push((n % 3, at, began.elapsed(), answer.status, answer.text()));
+                let answer = deployment.try_send_to(address, name, request, "");
+                let (status, why) = seen_or_why(answer.await);
+                answers.push((n % 3, at, began.elapsed(), status, why));
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             answers

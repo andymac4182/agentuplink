@@ -560,6 +560,19 @@ web_origins = ["https://app.example.test"]
         request: http::request::Builder,
         body: &str,
     ) -> Answer {
+        let answer = self.try_send_to(address, name, request, body).await;
+        answer.expect("a whole response")
+    }
+
+    /// The same, for a request whose connection may be cut: the relay does
+    /// that when the service's answer ends too early.
+    pub async fn try_send_to(
+        &self,
+        address: SocketAddr,
+        name: &str,
+        request: http::request::Builder,
+        body: &str,
+    ) -> Result<Answer, hyper::Error> {
         // As browsers do, and CloudFront insists.
         let reads = request.method_ref() == Some(&http::Method::GET);
         let body = if reads { "" } else { body };
@@ -571,15 +584,17 @@ web_origins = ["https://app.example.test"]
         let request: Request<Full<Bytes>> = request
             .body(Full::new(Bytes::from(body.to_owned())))
             .expect("request");
-        let response = sender.send_request(request).await.expect("response");
-        let (parts, body) = response.into_parts();
-        let body = body.collect().await.expect("body").to_bytes();
-        driver.abort();
-        Answer {
-            status: parts.status,
-            headers: parts.headers,
-            body,
+        let answer = async {
+            let (parts, body) = sender.send_request(request).await?.into_parts();
+            Ok(Answer {
+                status: parts.status,
+                headers: parts.headers,
+                body: body.collect().await?.to_bytes(),
+            })
         }
+        .await;
+        driver.abort();
+        answer
     }
 
     /// Start the connector with a token the server gave out, on a machine
