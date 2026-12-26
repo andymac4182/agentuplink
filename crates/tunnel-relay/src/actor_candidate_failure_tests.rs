@@ -329,7 +329,10 @@ async fn a_report_during_a_recovery_episode_is_ignored() {
         .rotation
         .as_mut()
         .expect("rotation")
-        .recovery = Some(test_recovery_runtime(super::monotonic_millis(), 1));
+        .recovery = Some(Box::new(test_recovery_runtime(
+        super::monotonic_millis(),
+        1,
+    )));
 
     actor
         .inbound_control(key.clone(), report(&attempt, "report-recovering"))

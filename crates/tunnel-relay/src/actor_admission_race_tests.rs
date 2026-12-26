@@ -1138,14 +1138,14 @@ impl CandidateFixture {
             &attempt.new_connection_id,
             CANDIDATE_PURPOSE,
         );
-        rotation.pending_ticket = Some(PendingCatalogTicket {
+        rotation.pending_ticket = Some(Box::new(PendingCatalogTicket {
             attempt: attempt.clone(),
             purpose: DataAttachmentPurpose::RotationCandidate,
             catalog_purpose: CANDIDATE_PURPOSE.to_owned(),
             binding_digest: binding_digest.clone(),
             reply_to: String::new(),
             request: None,
-        });
+        }));
         let (data_tx, data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         {
             let session = actor.sessions.get_mut(&key.scope()).expect("session");
