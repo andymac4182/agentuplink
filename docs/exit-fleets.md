@@ -105,18 +105,23 @@ replacing its key, ending its session) writes the exit into the log in the same
 Redis script. A relay asks at once about each exit in the log that it holds, so a
 revoked one is closed sooner than by the sweep.
 
-With 1,500 idle exits on three relays on one 4-core Linux machine, over 15 seconds, with
-`appendfsync always`:
+Measured on one 4-core Linux machine with 20,000 real exits on one relay, over all
+transports (`scripts/relay-fleet.py`, 2,500 WebSocket, 2,500 HTTP/2, 11,000 HTTP/3 and
+4,000 T3 Connect):
 
-| `identity_checks` | Read-only scripts a second | Redis CPU, cores |
+| | `sweep` | `on-change` |
 | --- | ---: | ---: |
-| `sweep` | 907 | 0.028 |
-| `on-change` | 148 | 0.011 |
+| Redis CPU, idle, cores | 0.32 | 0.09 |
+| Relay CPU, idle, cores | 0.72 | 0.38 |
+| Redis CPU at 1,000 calls a second to all exits in turn | 0.45 | 0.35 |
+| Calls answered | 15,000 of 15,000 | 15,000 of 15,000 |
 
-20,000 idle exits on one relay took 0.36 of a core
-([measured](relay-capacity.md)). In proportion, 60,000 on one Redis, 20,000 on each of
-three relays, take 1.1 cores with the sweep, more than the one that Redis runs
-commands on, and about 0.4 with the log. Nobody has run that many.
+With 1,500 idle exits on three relays, read-only scripts went from 907 to 148 a second.
+
+**How many exits one Redis carries.** Redis runs commands on one core. In proportion,
+40,000 exits with 2,000 calls a second to all of them in turn take 0.7 of it with the
+log and 0.9 with the sweep. 60,000 with 3,000 calls take all of it even with the log.
+Both are worked out; one Redis has not been run with more than 20,000 exits.
 
 * **Nothing else rests on the log.** Every lease renewal, each ten seconds, still
   reads the exit's identity and compares its complete owner token.
