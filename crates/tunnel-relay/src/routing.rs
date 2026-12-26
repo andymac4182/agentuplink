@@ -442,8 +442,13 @@ enum RouteCacheCommand {
     },
     /// This owner no longer has the device, as it said itself.
     Leave(Box<OwnerToken>),
-    /// The device registers at the relay of this owner, or of the next one.
-    Come(Box<OwnerToken>),
+    /// The device registers here.  Answers whether this owner is known to be
+    /// the one it registers as: `read` just now, or a moment ago.
+    Come {
+        owner: Box<OwnerToken>,
+        read: bool,
+        reply: oneshot::Sender<bool>,
+    },
     /// A read that began at `asked` found the device at no relay.
     Unowned {
         scope: OwnerScope,
@@ -533,12 +538,18 @@ impl RouteCache {
                         entry.leave();
                     }
                 }
-                RouteCacheCommand::Come(owner) => {
+                RouteCacheCommand::Come { owner, read, reply } => {
                     let scope = OwnerScope::new(owner.tenant_id, owner.device_id);
                     let entry = cache.get_mut(&scope);
-                    if let Some(entry) = entry.filter(|it| it.owner.token == *owner) {
-                        entry.came = Some(Instant::now());
-                    }
+                    let entry = entry.filter(|it| it.owner.token == *owner);
+                    let known = entry.is_some_and(|entry| {
+                        let known = entry.came.is_some_and(moments_ago);
+                        if read && !known {
+                            entry.came = Some(Instant::now());
+                        }
+                        known
+                    });
+                    let _ = reply.send(read || known);
                 }
                 RouteCacheCommand::Unowned { scope, asked } => {
                     let entry = cache.get_mut(&scope);
@@ -607,6 +618,11 @@ impl RouteCache {
 /// that the device had.
 type Look = (watch::Sender<bool>, u64);
 
+/// Whether a device that left or came then may still be on its way.
+fn moments_ago(then: Instant) -> bool {
+    then.elapsed() < MAX_MOVE_WAIT
+}
+
 impl CachedOwner {
     /// Go by this route no more, and remember since when.
     fn leave(&mut self) {
@@ -616,12 +632,11 @@ impl CachedOwner {
     }
 
     fn whereabouts(&mut self) -> (Whereabouts, Option<Look>) {
-        let recent = |since: Instant| since.elapsed() < MAX_MOVE_WAIT;
         let Some(left) = self.left else {
-            let new = self.came.is_some_and(recent);
+            let new = self.came.is_some_and(moments_ago);
             return (Whereabouts::Here { new }, None);
         };
-        if !recent(left) {
+        if !moments_ago(left) {
             return (Whereabouts::Unknown, None);
         }
         let until = left + MAX_MOVE_WAIT;
@@ -892,11 +907,17 @@ where
             .offer(ROUTE_CACHE_COMMANDS, RouteCache::run, command);
     }
 
-    /// The device registers here, though this owner, the last one known, has
-    /// no session yet or no more.  Its new claim may not be written yet.
-    pub(crate) async fn come(&self, owner: &OwnerToken) {
+    /// The device registers here, and this owner has no session.  False if
+    /// that owner may be an earlier one, so its claim must be read again.
+    pub(crate) async fn comes_as(&self, owner: &OwnerToken, read: bool) -> bool {
         let owner = Box::new(owner.clone());
-        self.cache.send(RouteCacheCommand::Come(owner)).await;
+        self.cache
+            .owner
+            .request(ROUTE_CACHE_COMMANDS, RouteCache::run, |reply| {
+                RouteCacheCommand::Come { owner, read, reply }
+            })
+            .await
+            .unwrap_or(read)
     }
 
     /// A read that began at `asked` found the device at no relay.

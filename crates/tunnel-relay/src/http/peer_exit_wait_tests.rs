@@ -708,19 +708,25 @@ async fn an_exit_that_registers_here_is_waited_for() {
     let exit = Uuid::new_v4();
     let connected = ingress.second_exit(exit, Uuid::new_v4()).await;
     ingress.disconnect(connected, exit).await;
-    let claim = catalog
-        .claim_owner(&OwnerClaimRequest {
+    let claim = async |node: &str, boot: &str| {
+        let request = OwnerClaimRequest {
             deployment_incarnation: DEPLOYMENT_INCARNATION.to_owned(),
             tenant_id: tenant_id(),
             device_id: exit,
-            node_id: SOURCE_NODE.to_owned(),
-            boot_id: SOURCE_BOOT.to_owned(),
-            session_id: "peer-move-registers".to_owned(),
+            node_id: node.to_owned(),
+            boot_id: boot.to_owned(),
+            session_id: format!("peer-move-registers-{}", Uuid::new_v4()),
             lease_expires_at: Utc::now() + ChronoDuration::minutes(5),
-        })
-        .await
-        .expect("claim for the ingress");
+        };
+        let claim = catalog.claim_owner(&request).await;
+        claim.expect("claim").token
+    };
+    let release = async |token| {
+        let released = catalog.release_owner(&token).await;
+        assert!(released.expect("release"));
+    };
     let scope = OwnerScope::new(tenant_id(), exit);
+    let here = claim(SOURCE_NODE, SOURCE_BOOT).await;
     let coming = runtime.locate(scope, async |_| Custody::Coming).await;
     assert!(matches!(
         coming,
@@ -731,7 +737,19 @@ async fn an_exit_that_registers_here_is_waited_for() {
     let route = runtime.locate(scope, async |_| Custody::Held).await;
     let route = route.expect("a route");
     assert!(route.is_local());
-    assert_eq!(route.owner_token(), &claim.token);
+    assert_eq!(route.owner_token(), &here);
+
+    // Someone registers here under its id, but it is at the other relay now.
+    release(here).await;
+    let here = claim(SOURCE_NODE, SOURCE_BOOT).await;
+    runtime.invalidate_routes_for_test(scope).await;
+    let held = runtime.locate(scope, async |_| Custody::Held).await;
+    assert_eq!(held.expect("a route").owner_token(), &here);
+    release(here).await;
+    let there = claim(DESTINATION_NODE, DESTINATION_BOOT).await;
+    let route = runtime.locate(scope, async |_| Custody::Coming).await;
+    assert_eq!(route.expect("a route").owner_token(), &there);
+    release(there).await;
     ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }
 
