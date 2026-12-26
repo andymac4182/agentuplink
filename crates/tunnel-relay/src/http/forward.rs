@@ -1365,7 +1365,7 @@ impl PeerHop {
     }
 
     /// Let the writer flush its terminal record, then stop both tasks.
-    async fn finish(self, grace: Duration) {
+    pub(crate) async fn finish(self, grace: Duration) {
         let Self {
             shared,
             writer_task,
@@ -1628,6 +1628,11 @@ impl HopReaderState {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn unshared_aggregate() -> Arc<HopAggregate> {
+    HopAggregate::new(HOP_AGGREGATE_BYTES)
 }
 
 /// Start one credited peer hop over an established request stream.

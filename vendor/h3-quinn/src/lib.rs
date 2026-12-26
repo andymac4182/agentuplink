@@ -294,6 +294,23 @@ where
     recv: RecvStream,
 }
 
+impl<B: Buf> BidiStream<B> {
+    /// Whether the peer has sent STOP_SENDING: it wants nothing more from this
+    /// side.
+    ///
+    /// This asks by writing nothing, which the vendored `quinn-proto` answers
+    /// without touching any flow-control or send state. Waiting with `quinn::SendStream::stopped`
+    /// would leave a waiter behind in the connection for every stream that is
+    /// reset later on.
+    pub fn is_stopped(&mut self) -> bool {
+        let mut cx = task::Context::from_waker(task::Waker::noop());
+        matches!(
+            Pin::new(&mut self.send.stream).poll_write(&mut cx, &[]),
+            Poll::Ready(Err(quinn::WriteError::Stopped(_)))
+        )
+    }
+}
+
 impl<B> quic::BidiStream<B> for BidiStream<B>
 where
     B: Buf,

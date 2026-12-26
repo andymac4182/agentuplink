@@ -179,6 +179,15 @@ impl Deployment {
         Self::build(settings, "[public.connect]\n", false).await
     }
 
+    /// With a machine manager, and no tenant.
+    pub async fn with_machines(secret: &std::path::Path, manager: Option<SocketAddr>) -> Self {
+        let mut table = format!("[public.machines]\nsecret_file = \"{}\"", secret.display());
+        if let Some(manager) = manager {
+            table += &format!("\nmanager = \"{manager}\"");
+        }
+        Self::build("", &table, false).await
+    }
+
     async fn build(settings: &str, tables: &str, edge: bool) -> Self {
         let _ = tunnel_identity::install_process_crypto_provider();
         let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL")
@@ -456,8 +465,13 @@ web_origins = ["https://app.example.test"]
         address: SocketAddr,
         name: &str,
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        // Behind CloudFront the relay answers nobody else.
+        let tls = match &self.edge {
+            Some(edge) if address == self.origin() => &edge.cloudfront,
+            _ => &self.client_tls,
+        };
         let tcp = TcpStream::connect(address).await.expect("dial");
-        tokio_rustls::TlsConnector::from(self.client_tls.clone())
+        tokio_rustls::TlsConnector::from(tls.clone())
             .connect(name.to_owned().try_into().expect("name"), tcp)
             .await
             .expect("TLS")

@@ -78,19 +78,26 @@ fn unmark_error(headers: &mut HeaderMap) {
 }
 
 /// What the edge did other than pass on the service's answer, by fixed names.
-/// The first four are also what [`mark_error`] says.
-const OUTCOMES: [&str; 5] = [
+/// All but the last are also what [`mark_error`] says.
+const OUTCOMES: [&str; 6] = [
     "device_offline",
     "service_unreachable",
     "device_timeout",
     "busy",
+    STALLED,
     "sent_again",
 ];
-const SENT_AGAIN: usize = 4;
+/// A client that kept the service waiting lost its place to somebody else.
+pub const STALLED: &str = "client_stalled";
+const SENT_AGAIN: usize = 5;
 static COUNTS: [AtomicU64; OUTCOMES.len()] = [const { AtomicU64::new(0) }; OUTCOMES.len()];
 
 fn count(outcome: usize) {
     COUNTS[outcome].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn count_stalled() {
+    count(4);
 }
 
 /// How often each came about in this process, by a fixed label.
@@ -227,6 +234,26 @@ impl Edge {
     /// Forward a client's request, upgrades included.  `held` is given back
     /// when the exchange is over.
     pub async fn forward(
+        &self,
+        tunnel_id: Uuid,
+        public_host: &str,
+        mut request: Request<Body>,
+        client: IpAddr,
+        trace_id: &str,
+        mut held: Held,
+    ) -> Response {
+        let exchange = held.exchange(&mut request);
+        let answer = self
+            .forward_held(tunnel_id, public_host, request, client, trace_id, held)
+            .await;
+        match exchange.told() {
+            // Its request never ended, so nothing the service said is about it.
+            Some(told) if answer.headers().contains_key(ERROR[0]) => told,
+            _ => answer,
+        }
+    }
+
+    async fn forward_held(
         &self,
         tunnel_id: Uuid,
         public_host: &str,
