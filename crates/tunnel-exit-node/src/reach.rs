@@ -1,0 +1,233 @@
+//! The way to a relay up to the point where a request can be sent (task row
+//! M7-C260).
+//!
+//! A data connection that is opened again after its relay was lost can be led
+//! to that same relay for some seconds, until the load balancer drops it.
+//! Such a dial ends in the TCP connect or the TLS handshake, before the
+//! request and its single-use ticket were sent. So nothing attached, and the
+//! same ticket can be presented again. This stage is apart from the request
+//! so that a caller can tell the two.
+
+use std::{sync::Arc, time::Duration};
+
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio_tungstenite::{MaybeTlsStream, tungstenite::Error as WsError};
+use url::{Host, Url};
+
+use crate::{ClientError, device_transport::DeviceTransport, m2_runtime::NotOpened};
+
+/// What a dial may take to reach the relay, and what became of it.
+#[derive(Debug, Default)]
+pub(crate) struct Dial {
+    /// The longest the TCP connect and the TLS handshake may take together.
+    /// `None` leaves both to the limit of the whole handshake.
+    pub(crate) reach_within: Option<Duration>,
+    /// Why the socket did not open, when nothing can have attached.
+    pub(crate) not_opened: Option<NotOpened>,
+}
+
+/// Connect to the relay and finish TLS. Nothing of the request is sent.
+///
+/// The outer error is one that is already worded for the caller. The inner
+/// one is what the WebSocket library would have answered.
+pub(crate) async fn reach(
+    url: &Url,
+    transport: &DeviceTransport,
+    dial: &mut Dial,
+) -> Result<Result<MaybeTlsStream<TcpStream>, WsError>, ClientError> {
+    let connecting = connect(url, transport);
+    let reached = match dial.reach_within {
+        Some(limit) => tokio::time::timeout(limit, connecting)
+            .await
+            .unwrap_or(Err(ClientError::HandshakeTimeout)),
+        None => connecting.await,
+    };
+    let nothing_was_said = match &reached {
+        Ok(Ok(_)) | Err(ClientError::Invalid(_)) => false,
+        Ok(Err(error)) => is_silence(error),
+        Err(_) => true,
+    };
+    if nothing_was_said {
+        dial.not_opened = Some(NotOpened::Unreached);
+    }
+    reached
+}
+
+/// Whether the network failed, and not a TLS peer that answered. An alert or
+/// a certificate that is refused says something about the relay or this
+/// device, and asking again at once would not change it.
+fn is_silence(error: &WsError) -> bool {
+    match error {
+        WsError::Io(error) => !error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<rustls::Error>()),
+        _ => false,
+    }
+}
+
+async fn connect(
+    url: &Url,
+    transport: &DeviceTransport,
+) -> Result<Result<MaybeTlsStream<TcpStream>, WsError>, ClientError> {
+    let host = url
+        .host()
+        .ok_or(ClientError::Invalid("relay_url has no host"))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or(ClientError::Invalid("relay_url has no port"))?;
+    let tcp = match transport.dial_through_proxy(url).await? {
+        // Through a proxy the tunnel is already up, with TCP_NODELAY set.
+        Some(stream) => stream,
+        None => {
+            let connected = match &host {
+                Host::Domain(name) => TcpStream::connect((*name, port)).await,
+                Host::Ipv4(address) => TcpStream::connect((*address, port)).await,
+                Host::Ipv6(address) => TcpStream::connect((*address, port)).await,
+            };
+            // TCP_NODELAY on the control and data sockets, which carry small
+            // frames that wait for replies (task row M6-C124;
+            // `open_socket_sets_tcp_nodelay` is the gate).
+            match connected.and_then(|stream| stream.set_nodelay(true).map(|()| stream)) {
+                Ok(stream) => stream,
+                Err(error) => return Ok(Err(WsError::Io(error))),
+            }
+        }
+    };
+    match url.scheme() {
+        "ws" => return Ok(Ok(MaybeTlsStream::Plain(tcp))),
+        "wss" => {}
+        _ => return Err(ClientError::Invalid("relay_url is not a WebSocket URL")),
+    }
+    let name = match host {
+        Host::Domain(name) => ServerName::try_from(name.to_owned())
+            .map_err(|_| ClientError::Invalid("relay_url has no usable host name"))?,
+        Host::Ipv4(address) => ServerName::from(std::net::IpAddr::from(address)),
+        Host::Ipv6(address) => ServerName::from(std::net::IpAddr::from(address)),
+    };
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(&transport.tls()));
+    Ok(connector
+        .connect(name, tcp)
+        .await
+        .map(MaybeTlsStream::Rustls)
+        .map_err(WsError::Io))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    const WITHIN: Duration = Duration::from_millis(300);
+
+    /// What stands at the relay's address.
+    enum Relay {
+        /// Nothing listens.
+        Gone,
+        /// The balancer accepts, finds its relay dead and closes.
+        Closes,
+        /// The packets go nowhere.
+        Swallows,
+        /// The TLS handshake is refused with this alert.
+        Alerts(u8),
+        /// The request is read, and no answer comes.
+        TakesTheRequest,
+    }
+
+    fn client() -> Arc<rustls::ClientConfig> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        Arc::new(config)
+    }
+
+    /// Dial it once. Answers what was noted, and what the relay had read.
+    async fn dial_once(relay: Relay) -> (Option<NotOpened>, ClientError, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let address = listener.local_addr().expect("address");
+        let scheme = if matches!(relay, Relay::TakesTheRequest) {
+            "ws"
+        } else {
+            "wss"
+        };
+        let url = Url::parse(&format!("{scheme}://{address}/v1/tunnel/data")).expect("url");
+        let server = match relay {
+            Relay::Gone => {
+                drop(listener);
+                None
+            }
+            relay => Some(tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut read = vec![0; 4_096];
+                let length = match relay {
+                    Relay::Closes => 0,
+                    _ => stream.read(&mut read).await.expect("read"),
+                };
+                read.truncate(length);
+                match relay {
+                    Relay::Alerts(description) => {
+                        let fatal_alert = [21, 3, 3, 0, 2, 2, description];
+                        stream.write_all(&fatal_alert).await.expect("alert");
+                    }
+                    Relay::Swallows => tokio::time::sleep(WITHIN * 4).await,
+                    _ => {}
+                }
+                read
+            })),
+        };
+        let mut dial = Dial {
+            reach_within: Some(WITHIN),
+            not_opened: None,
+        };
+        let error = crate::open_socket_noting_refusal(
+            &url,
+            client(),
+            Some("synthetic-ticket"),
+            crate::DATA_SUBPROTOCOL,
+            tunnel_protocol::MAX_FRAME_LEN,
+            &CancellationToken::new(),
+            &mut dial,
+        )
+        .await
+        .expect_err("no relay answers here");
+        let read = match server {
+            Some(server) => server.await.expect("server"),
+            None => Vec::new(),
+        };
+        (dial.not_opened, error, read)
+    }
+
+    /// Task row M7-C260: the ticket can be used again only where it was never
+    /// sent.
+    #[tokio::test]
+    async fn a_lost_relay_is_told_from_one_that_answered() {
+        for relay in [Relay::Gone, Relay::Closes, Relay::Swallows] {
+            let (noted, error, read) = dial_once(relay).await;
+            assert_eq!(noted, Some(NotOpened::Unreached), "{error:?}");
+            assert!(error.retryable(), "{error:?}");
+            assert!(!String::from_utf8_lossy(&read).contains("synthetic-ticket"));
+        }
+
+        // The request was read, so a candidate may have attached.
+        let (noted, error, read) = dial_once(Relay::TakesTheRequest).await;
+        assert!(String::from_utf8_lossy(&read).contains("synthetic-ticket"));
+        assert_eq!(noted, None, "{error:?}");
+    }
+
+    /// A device whose certificate was revoked, has expired or isn't known is
+    /// told so, and doesn't dial again for this.
+    #[tokio::test]
+    async fn a_refused_certificate_is_not_a_lost_relay() {
+        for description in [42, 44, 45, 46, 48, 49] {
+            let (noted, error, _) = dial_once(Relay::Alerts(description)).await;
+            assert_eq!(noted, None, "alert {description}: {error:?}");
+        }
+    }
+}

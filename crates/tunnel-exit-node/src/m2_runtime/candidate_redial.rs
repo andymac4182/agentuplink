@@ -51,8 +51,28 @@
 //! already on the wire at that instant is refused where the ticket is
 //! presented -- after the upgrade -- and that close is not redialled.
 //!
-//! Anything else -- a connect failure, a TLS failure, any other status, a
-//! close after the upgrade -- is a candidate failure exactly as before.
+//! # A relay that is not reached
+//!
+//! When a relay is lost, its load balancer still leads some dials to it for
+//! some seconds.  Such a dial ends in the TCP connect or the TLS handshake
+//! (`crate::reach`), before the request that carries the ticket.  Nothing
+//! attached either, so it is dialled again under the same limits (task row
+//! M7-C260).  Before that, one such dial cost the owner's whole window for
+//! the attempt, 10 of the 30 seconds of a recovery, while other relays would
+//! have taken the socket at once.  Only a recovery candidate is dialled again
+//! for this.  A scheduled rotation still has its old carrier, and its failed
+//! dial is reported to the owner at once.
+//!
+//! A lost relay had thousands of connectors, and they all lose it in the same
+//! instant.  So this wait starts longer and is spread from nearly nothing to
+//! its ceiling.  A connect and a TLS handshake may take [`REACH`] in the first
+//! dial and twice as long in each one after, so a relay that swallows packets
+//! doesn't take the whole attempt and a slow way still gets its time.
+//!
+//! Anything else -- a TLS alert or a refused certificate, any other status, a
+//! close after the upgrade -- is a candidate failure exactly as before.  A
+//! device whose certificate was revoked is answered in one of those ways, or
+//! gets no ticket at all, so it never dials faster for this.
 
 use std::future::Future;
 use std::time::Duration;
@@ -69,6 +89,14 @@ pub(super) const MAX_REDIALS: u32 = 12;
 /// and the owner's answer: granted with a millisecond left it cannot
 /// complete, and only delays the report that the candidate failed.
 pub(super) const MIN_DIAL: Duration = Duration::from_millis(250);
+/// The first ceiling and the last of the waits after a relay that was not
+/// reached.
+pub(super) const UNREACHED_INITIAL: Duration = Duration::from_millis(500);
+pub(super) const UNREACHED_CEILING: Duration = Duration::from_secs(2);
+/// The shortest of those waits.
+pub(super) const UNREACHED_FLOOR: Duration = Duration::from_millis(50);
+/// What the first dial may take to connect and finish TLS.
+pub(super) const REACH: Duration = Duration::from_secs(2);
 
 /// A `429` or `503` answer to the upgrade request itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,6 +105,21 @@ pub(crate) struct UpgradeRefusal {
     pub(crate) status: u16,
     /// The delay the answer named, already capped by the caller.
     pub(crate) retry_after_ms: Option<u64>,
+}
+
+/// Why a dial opened nothing, when nothing can have attached.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NotOpened {
+    /// The relay, or something before it, answered `429` or `503`.
+    Refused(UpgradeRefusal),
+    /// The relay was not reached: the request was never sent.
+    Unreached,
+}
+
+impl From<UpgradeRefusal> for NotOpened {
+    fn from(refusal: UpgradeRefusal) -> Self {
+        Self::Refused(refusal)
+    }
 }
 
 /// What to do after one refused dial.
@@ -95,10 +138,11 @@ pub(super) enum Decision {
 /// together, and is never shorter than a delay the relay named.  A wait that
 /// would not leave [`MIN_DIAL`] to dial in before the budget ends gives up
 /// at once, so a refusal late in the window is reported promptly and not
-/// slept on, and no redial is started that could not finish.
+/// slept on, and no redial is started that could not finish.  After a relay
+/// that was not reached the wait is spread wider (see the module text).
 pub(super) fn decide(
     redials: u32,
-    refusal: UpgradeRefusal,
+    reason: impl Into<NotOpened>,
     elapsed: Duration,
     budget: Duration,
     random: u64,
@@ -106,13 +150,22 @@ pub(super) fn decide(
     if redials >= MAX_REDIALS {
         return Decision::GiveUp;
     }
-    let ceiling = INITIAL
+    let (initial, ceiling, hint) = match reason.into() {
+        NotOpened::Refused(refusal) => (INITIAL, CEILING, refusal.retry_after_ms),
+        NotOpened::Unreached => (UNREACHED_INITIAL, UNREACHED_CEILING, None),
+    };
+    let unreached = initial == UNREACHED_INITIAL;
+    let ceiling = initial
         .saturating_mul(1_u32.checked_shl(redials).unwrap_or(u32::MAX))
-        .min(CEILING);
+        .min(ceiling);
     let ceiling_ms = u64::try_from(ceiling.as_millis()).unwrap_or(u64::MAX);
-    let floor_ms = ceiling_ms / 2;
+    let floor_ms = if unreached {
+        u64::try_from(UNREACHED_FLOOR.as_millis()).unwrap_or(u64::MAX)
+    } else {
+        ceiling_ms / 2
+    };
     let jittered = floor_ms + random % (ceiling_ms - floor_ms + 1);
-    let wait = Duration::from_millis(jittered.max(refusal.retry_after_ms.unwrap_or(0)));
+    let wait = Duration::from_millis(jittered.max(hint.unwrap_or(0)));
     match elapsed
         .checked_add(wait)
         .and_then(|resume| resume.checked_add(MIN_DIAL))
@@ -157,8 +210,9 @@ pub(super) fn redial_budget(attempt_budget: Duration) -> Duration {
 /// Why a candidate dial produced no socket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DialFailure {
-    /// Every dial was answered `429` or `503` to the upgrade request itself
-    /// and there was no room for another.  Every request carried the ticket
+    /// Every dial was answered `429` or `503` to the upgrade request itself,
+    /// or ended before the request was sent ([`NotOpened`]), and there was no
+    /// room for another.  A request that was sent carried the ticket
     /// (`Authorization: Bearer`), but a relay gives each of those answers
     /// before it reads or redeems one: the cluster-readiness gate, device
     /// authentication and the socket limit of its data route all answer
@@ -179,10 +233,11 @@ pub(super) enum DialFailure {
     Lost,
 }
 
-/// Dial a candidate, redialling a `429` or `503` upgrade answer.
+/// Dial a candidate, redialling a `429` or `503` upgrade answer and a relay
+/// that was not reached.
 ///
-/// `dial_once` makes one dial and answers `Err(Some(_))` only for such a
-/// refusal.  The first dial may take the whole `attempt_budget`; a redial
+/// `dial_once` makes one dial and answers `Err(Some(_))` only for one of the
+/// two.  The first dial may take the whole `attempt_budget`; a redial
 /// and the wait before it must end inside [`redial_budget`].  Returns the
 /// socket, or why the candidate failed: [`DialFailure::RefusedBeforeUpgrade`]
 /// for a refusal with no room left, [`DialFailure::Lost`] for a failure that
@@ -196,7 +251,7 @@ pub(super) async fn dial_outcome<S, D, F>(
 ) -> Result<S, DialFailure>
 where
     D: FnMut() -> F,
-    F: Future<Output = Result<S, Option<UpgradeRefusal>>>,
+    F: Future<Output = Result<S, Option<NotOpened>>>,
 {
     let started = tokio::time::Instant::now();
     let redial_budget = redial_budget(attempt_budget);
@@ -236,7 +291,7 @@ async fn dial<S, D, F>(
 ) -> Option<S>
 where
     D: FnMut() -> F,
-    F: Future<Output = Result<S, Option<UpgradeRefusal>>>,
+    F: Future<Output = Result<S, Option<NotOpened>>>,
 {
     dial_outcome(dial_once, attempt_budget, cancellation, random)
         .await
@@ -351,6 +406,32 @@ mod tests {
         }
     }
 
+    /// Task row M7-C260.  Everyone who lost a relay lost it at once, so the
+    /// waits reach from nearly nothing to the ceiling.
+    #[test]
+    fn the_wait_after_a_relay_that_was_not_reached_is_spread_wide() {
+        let budget = Duration::from_secs(60);
+        for (redials, ceiling_ms) in [(0, 500), (1, 1_000), (2, 2_000), (3, 2_000), (11, 2_000)] {
+            let wait = |random| match decide(
+                redials,
+                NotOpened::Unreached,
+                Duration::ZERO,
+                budget,
+                random,
+            ) {
+                Decision::Redial(wait) => wait.as_millis(),
+                Decision::GiveUp => panic!("redial {redials} gave up inside the budget"),
+            };
+            assert_eq!(wait(0), 50);
+            assert_eq!(wait(ceiling_ms - 50), u128::from(ceiling_ms));
+            assert!((50..=u128::from(ceiling_ms)).contains(&wait(u64::MAX)));
+        }
+        assert_eq!(
+            decide(MAX_REDIALS, NotOpened::Unreached, Duration::ZERO, budget, 0),
+            Decision::GiveUp
+        );
+    }
+
     #[test]
     fn a_named_delay_is_a_floor_on_the_wait() {
         let hinted = UpgradeRefusal {
@@ -407,10 +488,14 @@ mod tests {
         use tokio::time::Instant;
         use tokio_util::sync::CancellationToken;
 
-        const REFUSED: UpgradeRefusal = UpgradeRefusal {
-            status: 503,
-            retry_after_ms: None,
-        };
+        const REFUSED: NotOpened = refused(503, None);
+
+        const fn refused(status: u16, retry_after_ms: Option<u64>) -> NotOpened {
+            NotOpened::Refused(UpgradeRefusal {
+                status,
+                retry_after_ms,
+            })
+        }
 
         fn no_jitter() -> u64 {
             0
@@ -426,10 +511,7 @@ mod tests {
                 || async {
                     match dials.fetch_add(1, Ordering::SeqCst) {
                         0 => Err(Some(REFUSED)),
-                        1 => Err(Some(UpgradeRefusal {
-                            status: 429,
-                            retry_after_ms: Some(1_000),
-                        })),
+                        1 => Err(Some(refused(429, Some(1_000)))),
                         _ => Ok("socket"),
                     }
                 },
@@ -443,8 +525,40 @@ mod tests {
             assert!(started.elapsed() >= Duration::from_millis(1_050));
         }
 
-        /// A connect failure, a TLS failure, another status or a close after
-        /// the upgrade is one prompt failure and no second dial.
+        /// A lost relay that the load balancer still leads to costs a short
+        /// wait and not the attempt, and with no room left nothing attached.
+        #[tokio::test(start_paused = true)]
+        async fn a_relay_that_was_not_reached_is_dialled_again() {
+            let dials = AtomicU32::new(0);
+            let started = Instant::now();
+            let socket = dial(
+                || async {
+                    match dials.fetch_add(1, Ordering::SeqCst) {
+                        0 | 1 => Err(Some(NotOpened::Unreached)),
+                        _ => Ok("socket"),
+                    }
+                },
+                Duration::from_secs(10),
+                &CancellationToken::new(),
+                || u64::MAX,
+            )
+            .await;
+            assert_eq!(socket, Some("socket"));
+            assert_eq!(dials.load(Ordering::SeqCst), 3);
+            assert!(started.elapsed() <= Duration::from_millis(1_500));
+
+            let never: Result<(), _> = dial_outcome(
+                || async { Err(Some(NotOpened::Unreached)) },
+                Duration::from_secs(10),
+                &CancellationToken::new(),
+                no_jitter,
+            )
+            .await;
+            assert_eq!(never, Err(DialFailure::RefusedBeforeUpgrade));
+        }
+
+        /// A TLS refusal, another status or a close after the upgrade is one
+        /// prompt failure and no second dial.
         #[tokio::test(start_paused = true)]
         async fn a_failure_that_is_not_a_refusal_is_never_redialled() {
             let dials = AtomicU32::new(0);
@@ -532,10 +646,7 @@ mod tests {
             let socket: Option<()> = dial(
                 || async {
                     dials.fetch_add(1, Ordering::SeqCst);
-                    Err(Some(UpgradeRefusal {
-                        status: 503,
-                        retry_after_ms: Some(6_000),
-                    }))
+                    Err(Some(refused(503, Some(6_000))))
                 },
                 Duration::from_secs(5),
                 &CancellationToken::new(),
@@ -607,10 +718,7 @@ mod tests {
                             started.elapsed() < ticket,
                             "a dial started after the ticket expired"
                         );
-                        Err(Some(UpgradeRefusal {
-                            status: 503,
-                            retry_after_ms: hint,
-                        }))
+                        Err(Some(refused(503, hint)))
                     },
                     Duration::from_secs(30),
                     &CancellationToken::new(),
@@ -664,10 +772,7 @@ mod tests {
                 || async {
                     dials.fetch_add(1, Ordering::SeqCst);
                     cancellation.cancel();
-                    Err(Some(UpgradeRefusal {
-                        status: 503,
-                        retry_after_ms: Some(2_000),
-                    }))
+                    Err(Some(refused(503, Some(2_000))))
                 },
                 Duration::from_secs(10),
                 &cancellation,
