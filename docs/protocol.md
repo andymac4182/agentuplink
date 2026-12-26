@@ -1302,7 +1302,7 @@ duplicate checks, control reservations, ACK, WINDOW_UPDATE and
 rotation or recovery fences are unchanged.
 
 If an exit cannot retain valid request DATA, it keeps the original wire
-length and SHA-256 fingerprint for the normal sequence checks. A matching
+length and fingerprint for the normal sequence checks. A matching
 duplicate consumes no additional credit. New, valid DATA that cannot be
 held cancels just its HTTP exchange. The receiver drops the payload,
 retains ordering evidence and issues no further credit for discarded
