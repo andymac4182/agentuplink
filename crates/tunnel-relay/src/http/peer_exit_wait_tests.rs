@@ -838,6 +838,7 @@ async fn calls_that_waited_for_a_slot_follow_an_exit_that_moves() {
 struct Ways {
     readiness: Arc<PeerReadiness>,
     owner: PeerRouteTarget,
+    other: PeerRouteTarget,
 }
 
 impl Ways {
@@ -853,8 +854,9 @@ impl Ways {
         let ways = Self {
             readiness: Arc::new(readiness),
             owner,
+            other,
         };
-        ways.found(&other, PeerProbeState::Reachable).await;
+        ways.found(&ways.other, PeerProbeState::Reachable).await;
         if owner_answered {
             ways.back().await;
         }
@@ -898,6 +900,69 @@ async fn calls_wait_for_a_way_that_broke_a_moment_ago() {
         ways.back().await;
         arrive_once(&mut connected, vec![call]).await;
     }
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+}
+
+/// Calls that wait, for a way or for an exit that moves, do not hold up a
+/// relay that stops.
+#[tokio::test]
+async fn calls_that_wait_end_when_the_relay_stops() {
+    for (way_broke, code) in [(true, "PEER_UNAVAILABLE"), (false, "DEVICE_OFFLINE")] {
+        let ways = Ways::new(true).await;
+        let ingress = ProxyIngress::with_ways("peer-way-stop", &ways.readiness).await;
+        let exit = Uuid::new_v4();
+        let mut connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+        ways.back().await;
+        let known = ingress.call(exit).await;
+        arrive_once(&mut connected, vec![known]).await;
+        if way_broke {
+            ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+        } else {
+            ingress.disconnect(connected, exit).await;
+        }
+        let call = ingress.call(exit).await;
+        ingress.until_moving(exit, 1).await;
+        let started = Instant::now();
+        ingress.relays.fixture.runtime.begin_ordered_stop();
+        let reply = call.await.expect("an answer");
+        assert_refused(&reply, 503, code, "");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        ingress.finish_all(WaitOutcome::Admitted, 0).await;
+    }
+}
+
+/// A relay that has just lost its way to all others keeps new calls for two
+/// seconds at most, and serves them when it is back in time.  One that has
+/// been alone for longer refuses them at once.
+#[tokio::test]
+async fn a_relay_that_was_just_cut_off_keeps_new_calls_for_a_moment() {
+    let ways = Ways::new(true).await;
+    let ingress = ProxyIngress::with_ways("peer-way-alone", &ways.readiness).await;
+    let exit = Uuid::new_v4();
+    let mut connected = ingress.second_exit(exit, Uuid::new_v4()).await;
+    ways.found(&ways.other, PeerProbeState::Unreachable).await;
+    assert!(!ways.readiness.is_ready());
+    let call = ingress.call(exit).await;
+    assert!(connected.open_within(QUIET).await.is_none());
+    assert!(!call.is_finished());
+    ways.back().await;
+    arrive_once(&mut connected, vec![call]).await;
+
+    ways.found(&ways.owner, PeerProbeState::Unreachable).await;
+    let started = Instant::now();
+    let reply = ingress.call(exit).await.await.expect("an answer");
+    assert_refused(&reply, 503, "CLUSTER_UNREADY", "");
+    let took = started.elapsed();
+    assert!((1_900..2_800).contains(&took.as_millis()), "{took:?}");
+    ingress.finish_all(WaitOutcome::Admitted, 0).await;
+
+    let ways = Ways::new(false).await;
+    let ingress = ProxyIngress::with_ways("peer-way-never", &ways.readiness).await;
+    ways.readiness.reset_route_probes().await;
+    let started = Instant::now();
+    let reply = ingress.call(exit).await.await.expect("an answer");
+    assert_refused(&reply, 503, "CLUSTER_UNREADY", "");
+    assert!(started.elapsed() < Duration::from_millis(900));
     ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }
 

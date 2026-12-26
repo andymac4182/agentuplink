@@ -879,6 +879,8 @@ pub struct PeerRuntime {
     /// more than one connection to each peer.
     records: Option<TotalBytes>,
     waiting_places: Arc<Semaphore>,
+    /// Ends every such wait when this relay stops.
+    stopping: CancellationToken,
 }
 
 /// The value of [`PeerRuntime::records`].  A record is held from its first
@@ -1442,6 +1444,7 @@ impl PeerRuntime {
             liveness: None,
             budgets,
             waiting_places: Arc::new(Semaphore::new(MOVE_WAITING_PLACES)),
+            stopping: CancellationToken::new(),
         }
     }
 
@@ -1668,6 +1671,7 @@ impl PeerRuntime {
     /// peer's probe is still answered until the private listener stops.
     /// See [`PeerReadiness::begin_ordered_stop`].
     pub fn begin_ordered_stop(&self) {
+        self.stopping.cancel();
         if let Some(readiness) = &self.readiness {
             readiness.begin_ordered_stop();
         }
@@ -2330,12 +2334,37 @@ impl PeerRuntime {
         Arc::clone(&self.waiting_places).try_acquire_owned().ok()
     }
 
+    /// Resolves once this relay stops.  A request that only waits must not
+    /// hold that up.
+    pub(crate) async fn stops(&self) {
+        self.stopping.cancelled().await;
+    }
+
     /// [`Self::waiting_place`] for a request whose way to the owner's relay
     /// broke.  Half of the places stay free for devices on their way.
     pub(crate) fn waiting_place_for_a_way(&self) -> Option<OwnedSemaphorePermit> {
         (self.waiting_places.available_permits() > MOVE_WAITING_PLACES / 2)
             .then(|| self.waiting_place())
             .flatten()
+    }
+
+    /// Whether this relay may serve again, once that is known: true when it
+    /// reaches enough peers, and false when it did not a moment ago either.
+    pub(crate) async fn ready_again(&self) -> bool {
+        let Some(readiness) = &self.readiness else {
+            return false;
+        };
+        let mut changes = readiness.route_changes();
+        loop {
+            changes.borrow_and_update();
+            if self.is_ready() {
+                return true;
+            }
+            let waits = self.bindings.is_ready() && readiness.lost_a_way_lately();
+            if !waits || changes.changed().await.is_err() {
+                return false;
+            }
+        }
     }
 
     /// What is known of the way to this relay, once it is not

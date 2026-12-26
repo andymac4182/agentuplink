@@ -3037,7 +3037,7 @@ async fn http_forward_route_inner(
     target: PublicForwardTarget,
 ) -> Response {
     let mut stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
-    if let Some(response) = cluster_unready_response(&state) {
+    if let Some(response) = open_retry::still_unready(&state).await {
         return response;
     }
     let Some(exports) = state.http_forward.clone() else {

@@ -1782,6 +1782,15 @@ impl PeerReadiness {
         self.shared.table.subscribe()
     }
 
+    /// Whether this relay serves and a peer that it misses answered a moment
+    /// ago.
+    pub(crate) fn lost_a_way_lately(&self) -> bool {
+        let table = self.current_table();
+        self.snapshot().listener == PeerListenerState::Bound
+            && (table.routes.values())
+                .any(|route| self.way_to(&route.target.node_id) == WayTo::LostLately)
+    }
+
     /// The way to `node_id`, for a request that was refused for want of one.
     pub(crate) fn way_to(&self, node_id: &str) -> WayTo {
         let table = self.current_table();

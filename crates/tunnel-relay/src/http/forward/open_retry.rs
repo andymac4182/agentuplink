@@ -20,9 +20,10 @@
 //!
 //! A call whose way to the owner's relay broke a moment ago waits in the same
 //! way for as long at most (task row M7-C263). Nothing was dialled for it.
-//! When the way is back, the owner is read again. A relay that has stopped, or
-//! is known to be gone, has let its devices go, so a call for one of those
-//! looks for where it went.
+//! When the way is back, the owner is read again. A call also waits like this
+//! at a relay that has just lost its way to most others and is not ready for
+//! that reason. A relay that has stopped, or is known to be gone, has let its
+//! devices go, so a call for one of those looks for where it went.
 
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -443,27 +444,33 @@ impl Retry {
             }
             peer.whereabouts(scope).await
         };
-        let ready = match timeout_at(deadline, whereabouts).await {
-            Err(_) | Ok(Whereabouts::Unknown) => false,
-            Ok(Whereabouts::Away { until, mut arrival }) => {
-                let until = deadline.min(until.into());
-                let came = timeout_at(until, arrival.wait_for(|came| *came)).await;
-                matches!(came, Ok(Ok(_)))
-            }
-            Ok(Whereabouts::Here { new }) => {
-                let delay = self.delay;
-                self.delay = (delay * 2).min(LONGEST_DELAY);
-                let until = if new {
-                    deadline
-                } else {
-                    self.began + LONGEST_LETTING_GO
-                };
-                let ready = Instant::now() + delay < until;
-                if ready {
-                    sleep(delay).await;
+        let ready = async {
+            match timeout_at(deadline, whereabouts).await {
+                Err(_) | Ok(Whereabouts::Unknown) => false,
+                Ok(Whereabouts::Away { until, mut arrival }) => {
+                    let until = deadline.min(until.into());
+                    let came = timeout_at(until, arrival.wait_for(|came| *came)).await;
+                    matches!(came, Ok(Ok(_)))
                 }
-                ready
+                Ok(Whereabouts::Here { new }) => {
+                    let delay = self.delay;
+                    self.delay = (delay * 2).min(LONGEST_DELAY);
+                    let until = if new {
+                        deadline
+                    } else {
+                        self.began + LONGEST_LETTING_GO
+                    };
+                    let ready = Instant::now() + delay < until;
+                    if ready {
+                        sleep(delay).await;
+                    }
+                    ready
+                }
             }
+        };
+        let ready = tokio::select! {
+            () = peer.stops() => false,
+            ready = ready => ready,
         };
         if !ready {
             return Err(refusal.into_response());
@@ -556,13 +563,36 @@ async fn relay_permit(state: &HttpState) -> OwnedSemaphorePermit {
     }
 }
 
+/// The answer of a relay that is cut off from most others.  When that began a
+/// moment ago, the call waits first, like one whose own way broke.  Nothing of
+/// it has been looked at yet.
+pub(super) async fn still_unready(state: &HttpState) -> Option<Response> {
+    let refused = cluster_unready_response(state)?;
+    let place = state.peer.as_ref()?.waiting_place_for_a_way();
+    let deadline = Instant::now() + MAX_MOVE_WAIT;
+    let ready = place.is_some() && timeout_at(deadline, ready_again(state)).await == Ok(true);
+    (!ready).then_some(refused)
+}
+
+async fn ready_again(state: &HttpState) -> bool {
+    let Some(peer) = &state.peer else {
+        return false;
+    };
+    tokio::select! {
+        () = peer.stops() => false,
+        ready = peer.ready_again() => ready,
+    }
+}
+
 /// Everything that can have changed during the delay: this relay's place in
 /// the cluster, the grant, the service, the token and the exit's owner.
 async fn check_again(
     state: &HttpState,
     target: &ForwardTarget<'_>,
 ) -> Result<(AuthorizedForward, Result<ForwardRoute, PeerRuntimeError>), Response> {
-    if let Some(response) = cluster_unready_response(state) {
+    if let Some(response) = cluster_unready_response(state)
+        && !ready_again(state).await
+    {
         return Err(response);
     }
     let authorized = authorize_forward(state, target, None).await?;
