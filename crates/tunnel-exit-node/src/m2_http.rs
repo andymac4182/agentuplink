@@ -330,11 +330,18 @@ impl std::fmt::Debug for DeviceHttpState {
     }
 }
 
-impl Drop for DeviceHttpState {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
+impl DeviceHttpState {
+    /// End the exchange, and with it a handler that has not answered yet.
+    pub(super) fn abort_task(&self) {
+        if let Some(task) = &self.task {
             task.abort();
         }
+    }
+}
+
+impl Drop for DeviceHttpState {
+    fn drop(&mut self) {
+        self.abort_task();
     }
 }
 

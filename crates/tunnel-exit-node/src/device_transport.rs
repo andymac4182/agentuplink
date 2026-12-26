@@ -609,4 +609,4 @@ mod close_tests;
 
 #[cfg(all(test, feature = "masque"))]
 #[path = "device_transport_masque_tests.rs"]
-mod masque_tests;
+pub(crate) mod masque_tests;

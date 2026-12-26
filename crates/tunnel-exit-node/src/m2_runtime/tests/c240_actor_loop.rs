@@ -20,6 +20,7 @@ macro_rules! require {
 mod candidate_warm;
 mod e1_34_candidate_redial;
 mod e1_41_candidate_failed;
+mod ended_connection;
 mod http_body_zstd;
 mod tcp_start;
 
@@ -208,6 +209,8 @@ struct Transcript {
 struct SendCommand(Message, oneshot::Sender<Proof>);
 struct Peer {
     send: mpsc::Sender<SendCommand>,
+    /// While true the peer reads nothing, like a relay behind a dead path.
+    stalled: watch::Sender<bool>,
     transcript: Arc<Transcript>,
     task: Option<JoinHandle<Proof>>,
 }
@@ -225,9 +228,12 @@ impl Peer {
         let (send, mut commands) = mpsc::channel::<SendCommand>(8);
         let transcript = Arc::new(Transcript::default());
         let observed = transcript.clone();
+        let (stalled, mut stall) = watch::channel(false);
         let task = tokio::spawn(async move {
             loop {
+                let reads = !*stall.borrow_and_update();
                 tokio::select! {
+                    Ok(()) = stall.changed() => {}
                     command = commands.recv() => {
                         let Some(SendCommand(message, done)) = command else {
                             return Err("fixture command owner dropped before socket closed".to_owned());
@@ -237,7 +243,7 @@ impl Peer {
                         let _ = done.send(result);
                         if failed { return Err("fixture socket write failed".to_owned()); }
                     }
-                    incoming = socket.next() => {
+                    incoming = socket.next(), if reads => {
                         let Some(incoming) = incoming else { return Ok(()); };
                         let message = incoming.map_err(|e| e.to_string())?;
                         let wire = match message {
@@ -265,6 +271,7 @@ impl Peer {
         });
         Self {
             send,
+            stalled,
             transcript,
             task: Some(task),
         }
@@ -753,6 +760,19 @@ impl Fixture {
         adjust: impl FnOnce(&mut RuntimeConfig, &mut tunnel_protocol::Welcome),
         http_handlers: HttpHandlers,
     ) -> Proof<Self> {
+        let (data, peer) = test_websocket_pair().await?;
+        let data = (data, Peer::spawn(peer));
+        Self::assemble_on(data, script, dropping, adjust, http_handlers).await
+    }
+
+    /// As [`Fixture::assemble`], over a data carrier of the test's own.
+    async fn assemble_on(
+        (data, data_peer): (ClientWebSocket, Peer),
+        script: Option<Script>,
+        dropping: bool,
+        adjust: impl FnOnce(&mut RuntimeConfig, &mut tunnel_protocol::Welcome),
+        http_handlers: HttpHandlers,
+    ) -> Proof<Self> {
         let mut config = RuntimeConfig::default();
         config.limits.max_streams = 2;
         config.limits.max_queue_bytes = LIMIT;
@@ -785,7 +805,6 @@ impl Fixture {
             "unexpected configured bulk ceiling"
         );
         let (control, control_peer) = test_websocket_pair().await?;
-        let (data, data_peer) = test_websocket_pair().await?;
         let candidate = prepared.map(|(listener, router, tls, candidate)| {
             if dropping {
                 candidate.serve_dropping(listener)
@@ -828,7 +847,7 @@ impl Fixture {
         ));
         Ok(Self {
             control: Peer::spawn(control_peer),
-            data: Peer::spawn(data_peer),
+            data: data_peer,
             candidate,
             actor: Some(actor),
             cancellation,

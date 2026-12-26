@@ -3052,6 +3052,9 @@ async fn run_m2_session(
     // Keep the last HTTP progress and socket identity even if shutdown
     // overtakes the next sample. Publish Closed only after both joins.
     let final_status = actor.connection_status();
+    // Closing can take seconds when the peer reads nothing. No call may reach
+    // its service in that time: nobody can read its answer any more.
+    actor.give_up_exchanges();
     actor.close_all_carriers().await;
     {
         // Preserve the original result-drop boundary before Closed publication.
@@ -12059,6 +12062,12 @@ impl M2Actor {
             reason: Some("data_loss".to_owned()),
         });
         self.send_critical_control(request, None)
+    }
+
+    /// Abort the task of every HTTP and filesystem exchange.
+    fn give_up_exchanges(&self) {
+        let exchanges = self.streams.values().filter_map(|s| s.http.as_ref());
+        exchanges.for_each(DeviceHttpState::abort_task);
     }
 
     async fn close_all_carriers(&mut self) {

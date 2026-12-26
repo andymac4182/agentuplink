@@ -2987,9 +2987,15 @@ fn socket_tcp(socket: &ClientWebSocket) -> Option<&StartStream> {
 async fn plain_test_socket(
     address: SocketAddr,
 ) -> Result<ClientWebSocket, tokio_tungstenite::tungstenite::Error> {
-    let stream = tokio::net::TcpStream::connect(address).await?;
+    plain_test_socket_on(tokio::net::TcpStream::connect(address).await?).await
+}
+
+#[cfg(test)]
+async fn plain_test_socket_on(
+    stream: tokio::net::TcpStream,
+) -> Result<ClientWebSocket, tokio_tungstenite::tungstenite::Error> {
     let stream = MaybeTlsStream::Plain(tunnel_tcp_start::TcpStart::default().wrap(stream));
-    let (socket, _) = tokio_tungstenite::client_async(format!("ws://{address}/"), stream).await?;
+    let (socket, _) = tokio_tungstenite::client_async("ws://localhost/", stream).await?;
     #[cfg(feature = "masque")]
     let socket = socket.into();
     Ok(socket)
