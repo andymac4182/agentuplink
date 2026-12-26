@@ -92,7 +92,13 @@ struct Caller {
 
 impl Caller {
     async fn ask(&mut self, load: &Load, target: &Target) -> Result<(), Failure> {
-        let request = Request::post(format!("/{}", load.down));
+        // A call with nothing to send is a read, as most are. Those alone can
+        // use an exit's offers in the standard profile.
+        let request = if load.up.is_empty() {
+            Request::get(format!("/{}", load.down))
+        } else {
+            Request::post(format!("/{}", load.down))
+        };
         let body = Full::new(load.up.clone());
         let response = match target {
             Target::Own(device, service) => {
