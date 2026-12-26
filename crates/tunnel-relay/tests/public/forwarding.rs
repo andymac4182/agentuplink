@@ -18,7 +18,7 @@ use tokio::{
 use crate::{
     addresses,
     beside::OWN_LISTENERS,
-    support::{Connector, Deployment, Host},
+    support::{Connector, Deployment, HTTP_PROXY, Host},
 };
 
 /// What the AWS script adds to a relay that has listeners of its own.
@@ -75,7 +75,10 @@ async fn service(listener: TcpListener, connections: Arc<AtomicUsize>) {
 
 async fn start(settings: &str) -> Deployment {
     let deployment = Deployment::forwarding(settings).await;
-    addresses::add_home(&deployment).await;
+    // The settings are for byte streams.
+    let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
+    let (native, _) = file.split_once("[adapter]").expect("an adapter");
+    deployment.add_file("home", native).await;
     deployment
 }
 

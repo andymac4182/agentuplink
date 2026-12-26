@@ -19,6 +19,8 @@ use std::{
 };
 
 use tunnel_catalog::{CatalogFixture, RedisCatalog, SharedCatalog};
+use tunnel_http_bridge::BridgeConfig;
+use tunnel_http_forward::Profile;
 use tunnel_protocol::HttpWindow;
 use tunnel_public::{
     Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls,
@@ -81,12 +83,18 @@ fn key_proof(config: &ServiceConfig, state: &State) -> Result<DeviceKeyProofConf
     )?)
 }
 
-fn edge_exports() -> Result<HttpForwardExports, StartupError> {
-    let (profile_id, profile, bridge) = tunnel_public::edge_profile()?;
-    Ok(HttpForwardExports::new().with_profile(
-        profile_id,
-        HttpForwardExport::new(Arc::new(profile), bridge),
-    )?)
+type EdgeProfile = (&'static str, Profile, BridgeConfig);
+
+fn exports(
+    profiles: impl IntoIterator<Item = Result<EdgeProfile, String>>,
+) -> Result<HttpForwardExports, StartupError> {
+    profiles
+        .into_iter()
+        .try_fold(HttpForwardExports::new(), |exports, profile| {
+            let (profile_id, profile, bridge) = profile?;
+            let export = HttpForwardExport::new(Arc::new(profile), bridge);
+            Ok(exports.with_profile(profile_id, export)?)
+        })
 }
 
 /// What a clustered relay must know of the edge that every relay has.
@@ -97,7 +105,10 @@ pub fn public_edge(config: &ServeConfig) -> Result<PublicEdge, StartupError> {
     let state = load_state(service_config(config)?)?;
     Ok(PublicEdge {
         verifier: Arc::new(tunnel_public::edge_verifier(&state)?),
-        exports: edge_exports()?,
+        exports: exports([
+            tunnel_public::edge_profile(),
+            tunnel_public::proxy_profile(),
+        ])?,
     })
 }
 
@@ -198,17 +209,24 @@ pub async fn start_with_store(
     // relay's own consumers wait for.
     limits.max_pending_operations = HTTP_OPEN_SMALL_256_PENDING_OPERATIONS;
     limits.max_pending_operations_per_owner = HTTP_OPEN_SMALL_256_PENDING_PER_OWNER;
-    let consumer = http::consumer_router_with_peer_and_barriers(
-        running.handle.clone(),
-        catalog.clone(),
-        Arc::new(tunnel_public::edge_verifier(&state)?),
-        limits.clone(),
-        peer.clone(),
-        None,
-        None,
-        Some(edge_exports()?),
-        ReadinessChecks::default(),
-    );
+    // The byte streams, and the same HTTP proxy that a relay's own consumers
+    // call when it serves nothing else.
+    let verifier = Arc::new(tunnel_public::edge_verifier(&state)?);
+    let routes = |profile| -> Result<_, StartupError> {
+        Ok(http::consumer_router_with_peer_and_barriers(
+            running.handle.clone(),
+            catalog.clone(),
+            verifier.clone(),
+            limits.clone(),
+            peer.clone(),
+            None,
+            None,
+            Some(exports([profile])?),
+            ReadinessChecks::default(),
+        ))
+    };
+    let consumer = routes(tunnel_public::edge_profile())?;
+    let proxy = routes(tunnel_public::proxy_profile())?;
     let devices = http::device_router_with_key_proof(
         running.handle.clone(),
         Some(catalog.clone()),
@@ -220,6 +238,7 @@ pub async fn start_with_store(
     let relay = RelayAccess {
         catalog,
         consumer,
+        proxy,
         devices,
         // A relay's other devices keep a quarter of the places.
         max_devices: if config.has_own_listeners() {
