@@ -31,6 +31,7 @@ tokio = { version = "1.54.2", features = ["macros", "rt", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["serde", "v4"] }
 
 [dev-dependencies]
+mesh-test-support = { path = "../mesh-test-support" }
 tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [lints.rust]

@@ -145,9 +145,10 @@ another address were run after the last change below, the others just before it.
 | 5 s gone, 5 s there | 71% | 70% | 87% |
 | 10 s gone, 5 s there | 13% | 13% | 37% |
 | 20 s gone, 5 s there | none | 13% | 43% |
-| Another address every 10 s | 59% | 49% | 100% |
-| Another address every 2 s | 30% | 18% | 100% |
-| Another address every 5 s, with 20% loss | 5% | none | 98% |
+| Another address every 10 s | 57% | 61% | 100% |
+| Another address every 5 s | 50% | 44% | 100% |
+| Another address every 2 s | 21% | 20% | 100% |
+| Another address every 5 s, with 20% loss | 4% | 8% | 80% |
 
 - **Every tunnel came back by itself, and none gave up.** After loss, after 40
   seconds in which one direction was lost, and after up to 35 seconds without a link,
@@ -157,10 +158,10 @@ another address were run after the last change below, the others just before it.
   its own address stayed: after 60 to 150 seconds without a link the slowest was back
   37 seconds later. If the address went for a minute and came back, all three were
   back within a second, against 9 to 23 before.
-- **HTTP/3 is the one to use on a bad link.** It lost no call to a change of address,
-  and used short good moments that TCP slept through.
+- **HTTP/3 is the one to use on a bad link.** It lost no call to a change of address
+  alone, and used short good moments that TCP slept through.
 - **A move no longer counts as a failure.** It did, and with another address every two
-  seconds the exit then waited up to 28 seconds. The longest gap fell from 25 to 7
+  seconds the exit then waited up to 28 seconds. The longest gap fell from 25 to 11
   seconds.
 
 ## What we did not build

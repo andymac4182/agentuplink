@@ -200,6 +200,15 @@ async fn proxy_connection(mut client: TcpStream, upstream: String, control: Prox
         let command = command_name(&request);
         let hold_exec =
             command.as_deref() == Some("EXEC") && control.hold_exec.swap(false, Ordering::AcqRel);
+        // A script that may be the one to hold comes by its source.
+        if command.as_deref() == Some("EVALSHA") && control.hold_publication.load(Ordering::Acquire)
+        {
+            let reply = b"-NOSCRIPT No matching script.\r\n";
+            if client.write_all(reply).await.is_err() {
+                return;
+            }
+            continue;
+        }
         // The derived group index publishes its marker in a single EVAL.
         // Pause *before* that script so an independent writer can advance
         // the generation after all source scans have already succeeded.
