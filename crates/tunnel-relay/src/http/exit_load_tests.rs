@@ -35,6 +35,12 @@ impl Relay {
         self.order()[0].0
     }
 
+    /// Where more than half of the calls would go now.
+    fn mostly(&mut self) -> Uuid {
+        let away = (0..99).filter(|_| self.first() == THERE).count();
+        if away > 49 { THERE } else { HERE }
+    }
+
     /// Choose and start a call, as the admission task does.
     fn call(&mut self) -> (Uuid, Arc<CallWatch>) {
         let (exit, tries) = self.order()[0];
@@ -84,7 +90,7 @@ async fn a_call_stays_here_until_the_exit_is_deep_in_work_and_the_other_is_not()
         held.push(relay.to(HERE));
     }
     assert_eq!(relay.first(), THERE);
-    // Not when the other has half as much to do.
+    // Not when the other has nearly as much to do.
     relay.told(THERE, 2);
     assert_eq!(relay.first(), HERE);
     relay.told(THERE, 0);
@@ -95,18 +101,25 @@ async fn a_call_stays_here_until_the_exit_is_deep_in_work_and_the_other_is_not()
 
 #[tokio::test(start_paused = true)]
 async fn a_call_does_not_leave_for_an_exit_that_takes_longer_all_the_same() {
-    let mut relay = Relay::new(64, &[HERE, THERE]);
-    let _ = relay.order();
-    for _ in 0..20 {
-        relay.answered(THERE, 40 * MS, false).await;
+    // Eight fit side by side here, for 20 ms. Of sixteen, eight wait as long.
+    for (there, held, expected) in [
+        (45, 8, HERE),
+        (45, 16, THERE),
+        (90, 16, HERE),
+        // Unless this one runs half of the calls that it may.
+        (90, 32, THERE),
+    ] {
+        let mut relay = Relay::new(64, &[HERE, THERE]);
+        let _ = relay.order();
+        relay.answered(THERE, there * MS, false).await;
+        relay.answered(HERE, 20 * MS, false).await;
+        let eight = relay.many(HERE, 8);
+        advance(20 * MS).await;
+        eight.iter().for_each(|call| call.answered(false));
+        relay.told(THERE, 0);
+        let _held = relay.many(HERE, held);
+        assert_eq!(relay.mostly(), expected, "{there} ms, {held} held");
     }
-    relay.answered(HERE, 20 * MS, false).await;
-    relay.told(THERE, 0);
-    let mut held = relay.many(HERE, 8);
-    assert_eq!(relay.first(), HERE);
-    // Unless this one runs half of the calls that it may.
-    held.extend(relay.many(HERE, 24));
-    assert_eq!(relay.first(), THERE);
 }
 
 /// The service here takes as long as it always does, however many calls it
@@ -118,26 +131,68 @@ async fn many_calls_that_do_not_wait_for_each_other_are_no_overload() {
     relay.answered(HERE, 20 * MS, false).await;
     relay.answered(THERE, 22 * MS, false).await;
     let mut running = std::collections::VecDeque::new();
-    for now in 0..500 {
+    let mut left = Vec::new();
+    for now in 0..3_000 {
         relay.told(THERE, 0);
         let (exit, call) = relay.call();
-        assert_eq!(exit, HERE, "call {now}");
-        running.push_back(call);
+        if exit == THERE {
+            left.push(now);
+        }
+        running.push_back((exit, call));
         if running.len() == 20 {
-            running.pop_front().unwrap().answered(false);
+            running.pop_front().unwrap().1.answered(false);
         }
         advance(MS).await;
     }
-    // Now each takes half as long again, and one more leaves for it.
-    for _ in 0..40 {
-        let call = running.pop_front().unwrap();
-        advance(MS).await;
-        call.answered(false);
-        running.push_back(relay.to(HERE));
-        advance(MS).await;
+    // Until enough of them have shown how many fit.
+    let late = left.iter().filter(|&&now| now >= 1_000).count();
+    assert!(late < 200, "{late} of {} after a second", left.len());
+    // Now each takes twice as long, and more and more calls leave.
+    let mut leave = 0;
+    for _ in 0..400 {
+        advance(2 * MS).await;
+        running.pop_front().unwrap().1.answered(false);
+        relay.told(THERE, 0);
+        let (exit, call) = relay.call();
+        leave += u32::from(exit == THERE);
+        running.push_back((exit, call));
     }
-    relay.told(THERE, 0);
-    assert_eq!(relay.first(), THERE);
+    assert!(leave > 60, "{leave} left");
+}
+
+/// Four fit side by side here, for 50 ms each. The others wait for them.
+#[tokio::test(start_paused = true)]
+async fn a_burst_leaves_once_it_is_more_than_the_exit_has_shown_to_fit() {
+    let mut relay = Relay::new(64, &[HERE, THERE]);
+    let _ = relay.order();
+    relay.answered(THERE, 50 * MS, false).await;
+    let bursts = async |relay: &mut Relay, side_by_side: usize| {
+        for _ in 0..12 {
+            let calls = relay.many(HERE, 8);
+            for some in calls.chunks(side_by_side) {
+                advance(50 * MS).await;
+                some.iter().for_each(|call| call.answered(false));
+            }
+        }
+    };
+    let stay = |relay: &mut Relay| {
+        relay.told(THERE, 0);
+        let mut held = Vec::new();
+        while relay.mostly() == HERE {
+            held.push(relay.to(HERE));
+        }
+        held.len()
+    };
+    relay.answered(HERE, 50 * MS, false).await;
+    bursts(&mut relay, 4).await;
+    let of_four = stay(&mut relay);
+    assert!((4..=5).contains(&of_four), "{of_four}");
+    // It has more workers now, and later fewer.
+    bursts(&mut relay, 8).await;
+    assert_eq!(stay(&mut relay), 8);
+    bursts(&mut relay, 3).await;
+    let of_three = stay(&mut relay);
+    assert!((3..=4).contains(&of_three), "{of_three}");
 }
 
 /// With few places the depth of three never comes, and long answered calls

@@ -37,6 +37,11 @@ const MEMORY: Duration = Duration::from_secs(10);
 const FORGET: Duration = Duration::from_secs(60);
 /// Shares are counted in parts of this.
 const WHOLE: u32 = 1_024;
+/// Calls that an exit runs side by side are counted in parts of this.
+const PART: u32 = 16;
+/// One call in this many stays although no more have been seen to fit. Else
+/// an exit whose calls all leave in time would never show that more do.
+const TRY_ONE_MORE: usize = 16;
 /// Never fewer entries than this before a walk over all of them.
 const SWEEP: usize = 256;
 
@@ -85,6 +90,11 @@ pub(crate) struct ExitLoad {
     /// The quickest of them lately, which is what a call takes that waits for
     /// no other.
     quickest: AtomicU32,
+    /// What a call takes that began beside at most two others.
+    alone: AtomicU32,
+    /// How many calls the exit runs side by side before they wait for each
+    /// other, as far as their times have shown, in parts of a call.
+    fits: AtomicU32,
     /// The share of calls that failed lately, of [`WHOLE`].
     failing: AtomicU32,
     /// The calls of others there, as the owner said, and when.
@@ -113,6 +123,8 @@ struct View {
     /// `None` when nothing recent is known.
     first_byte: Option<u64>,
     quickest: u64,
+    /// See [`ExitLoad::fits`].
+    fits: u32,
     /// It runs as many calls as it may.
     full: bool,
     standing: Standing,
@@ -142,6 +154,8 @@ impl ExitLoad {
             silent_from: AtomicU64::new(0),
             first_byte: AtomicU32::new(0),
             quickest: AtomicU32::new(0),
+            alone: AtomicU32::new(0),
+            fits: AtomicU32::new(0),
             failing: AtomicU32::new(0),
             others: AtomicU32::new(0),
             others_open: AtomicU32::new(0),
@@ -161,7 +175,8 @@ impl ExitLoad {
     fn begin(self: &Arc<Self>) -> Arc<CallWatch> {
         let now = self.now();
         self.open.fetch_add(1, Relaxed);
-        if self.unanswered.fetch_add(1, Relaxed) == 0 {
+        let before = self.unanswered.fetch_add(1, Relaxed);
+        if before == 0 {
             self.silent_from.store(now, Relaxed);
         }
         self.used_at.store(now, Relaxed);
@@ -169,9 +184,38 @@ impl ExitLoad {
             exit: Arc::clone(self),
             began: now,
             epoch: self.epoch.load(Relaxed),
+            depth: before.saturating_add(1),
             answered: AtomicBool::new(false),
             tries: AtomicBool::new(false),
         })
+    }
+
+    /// Learn from a call that began as the `depth`th how many fit side by
+    /// side. One that took no longer than usual shows that so many do. One
+    /// that did take longer may have waited, or be a long one: only several
+    /// of them bring the number down.
+    fn learn(&self, depth: u32, took: u32) {
+        if depth <= DEEP {
+            let _ = self.alone.try_update(Relaxed, Relaxed, |old| {
+                Some(match old {
+                    0 => took,
+                    old => old - old / 10 + took / 10,
+                })
+            });
+        }
+        let usual = self.alone.load(Relaxed);
+        if usual == 0 {
+            return;
+        }
+        let depth = depth.saturating_mul(PART);
+        if took <= usual.saturating_add(usual / 2) {
+            self.fits.fetch_max(depth, Relaxed);
+            return;
+        }
+        let less = depth - PART;
+        let _ = self.fits.try_update(Relaxed, Relaxed, |fits| {
+            (fits > less).then(|| fits - (fits - less).div_ceil(4))
+        });
     }
 
     /// How long without any answer makes the exit look dead: four times what
@@ -190,6 +234,8 @@ impl ExitLoad {
         if self.epoch.swap(epoch, Relaxed) != epoch {
             self.first_byte.store(0, Relaxed);
             self.quickest.store(0, Relaxed);
+            self.alone.store(0, Relaxed);
+            self.fits.store(0, Relaxed);
             self.failing.store(0, Relaxed);
             self.told_at.store(0, Relaxed);
             self.told_began.store(0, Relaxed);
@@ -248,6 +294,7 @@ impl ExitLoad {
             open,
             first_byte,
             quickest: u64::from(self.quickest.load(Relaxed)),
+            fits: self.fits.load(Relaxed),
             full: open >= places,
             standing,
         }
@@ -259,6 +306,8 @@ pub(crate) struct CallWatch {
     exit: Arc<ExitLoad>,
     began: u64,
     epoch: u64,
+    /// The unanswered calls when it began, with this one.
+    depth: u32,
     answered: AtomicBool,
     tries: AtomicBool,
 }
@@ -338,6 +387,7 @@ impl CallWatch {
                     old => took.min(old + usual.saturating_sub(old).div_ceil(100)),
                 })
             });
+            self.exit.learn(self.depth, took);
         }
         self.done_trying();
     }
@@ -495,8 +545,9 @@ impl Loads {
         fewest(&mut good_there);
         fewest(&mut unknown);
         fewest(&mut bad);
+        let more = self.throw(TRY_ONE_MORE) == 0;
         let crosses = match (good_here.first(), &other) {
-            (Some((_, here)), Some((_, there))) => overloaded(here, there, self.places),
+            (Some((_, here)), Some((_, there))) => overloaded(here, there, self.places, more),
             (None, _) => true,
             _ => false,
         };
@@ -527,25 +578,29 @@ impl Loads {
 }
 
 /// Whether a call should leave this relay's exit for the other one. This one
-/// must have no place left, or be deeper in work and show it: calls take
-/// longer than they need there, or longer than at the other, or fill half of
-/// its places. A queue here must still cost more than the other exit does
-/// when nothing waits there.
-fn overloaded(here: &View, there: &View, places: u32) -> bool {
+/// must have no place left, or have at least two unanswered calls more than
+/// the other and be likely to let this call wait: it has more than have been
+/// seen to fit side by side, or they fill half of its places. And that wait
+/// must cost more than the other exit takes when nothing waits there. `more`
+/// lets the call find out whether a few more fit.
+fn overloaded(here: &View, there: &View, places: u32, more: bool) -> bool {
     if here.full || there.full {
         return !there.full;
     }
     let deep = DEEP.min(places / 2).max(1);
-    let twice = |of: &View| of.unanswered.saturating_mul(2);
-    let deeper = here.unanswered >= deep && twice(here) > twice(there) + there.unanswered + 2;
-    if !deeper {
+    if here.unanswered < deep || here.unanswered <= there.unanswered.saturating_add(1) {
         return false;
     }
-    let (Some(takes), Some(other)) = (here.first_byte, there.first_byte) else {
+    if here.open >= places / 2 || here.first_byte.is_none() || there.first_byte.is_none() {
         return true;
-    };
-    let shows = 2 * takes > 3 * here.quickest || takes > other;
-    here.open >= places / 2 || (shows && there.quickest < takes)
+    }
+    let (fits, all) = (here.fits.max(PART), here.unanswered.saturating_mul(PART));
+    let slack = if more { PART + fits / 8 } else { 0 };
+    let waits = all.saturating_add(PART) > fits.saturating_add(slack);
+    let takes = here
+        .quickest
+        .saturating_mul(u64::from(fits.saturating_add(all)));
+    waits && there.quickest.saturating_mul(u64::from(fits)) < takes
 }
 
 /// The call finds out about an exit, see [`Loads::order`].
