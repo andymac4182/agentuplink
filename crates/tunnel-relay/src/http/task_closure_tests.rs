@@ -657,6 +657,11 @@ async fn the_ordering_predicate_can_fail() {
 enum End {
     Revoked,
     PlannedStop,
+    /// The relay stops by itself: a background task panicked, or if `false`
+    /// its list of cleanups overflowed.
+    Fault {
+        panic: bool,
+    },
 }
 
 /// How many of `frames` reach an exit that reads nothing until its session
@@ -715,7 +720,7 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
         waiting = now;
     }
     let written = handle.queue_barrier_for_test(key.clone()).await;
-    let forced = matches!(end, End::Revoked);
+    let forced = !matches!(end, End::PlannedStop);
     let stopping = match end {
         End::Revoked => {
             stage
@@ -723,6 +728,10 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
                 .revoke_device(tenant_id(), device_id(), Utc::now())
                 .await
                 .expect("revoke the device");
+            None
+        }
+        End::Fault { panic } => {
+            handle.fail_for_test(panic).await;
             None
         }
         End::PlannedStop => {
@@ -773,4 +782,20 @@ async fn a_planned_stop_still_sends_what_was_queued() {
     let (received, waiting, _) = frames_after(End::PlannedStop, FRAMES).await;
     assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
     assert_eq!(received, FRAMES, "{waiting} were queued at the stop");
+}
+
+/// Only a stop that was asked for may still write. A relay that is at fault
+/// closes with the same words, but its queue is not to be trusted.
+#[tokio::test]
+async fn a_relay_that_stops_because_of_a_fault_sends_nothing_queued() {
+    const FRAMES: usize = 40;
+    for panic in [true, false] {
+        let (received, waiting, ended) = frames_after(End::Fault { panic }, FRAMES).await;
+        assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+        assert!(
+            received <= FRAMES - waiting,
+            "panic {panic}: {waiting} of {FRAMES} frames were queued, and {received} arrived"
+        );
+        assert!(ended, "a blocked write must not outlive the session");
+    }
 }

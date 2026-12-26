@@ -298,8 +298,6 @@ const INITIAL_ATTACHMENT_PURPOSE: &str = "initial";
 const CLEANUP_QUEUE_CAPACITY: usize = 64;
 const CLEANUP_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 const CLEANUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-/// Why a planned stop of the relay closes its sessions.
-const SHUTDOWN_REASON: &str = "SHUTDOWN";
 /// Owner tokens released at once by a direct (post-worker) release: about
 /// 1024 tokens at 20 ms each against a remote Redis fit the 5 s shutdown
 /// budget only when released concurrently (task row M6-C187).
@@ -4920,8 +4918,8 @@ struct RecoveryRuntime {
 /// are other tasks, each with a queue of frames that were admitted before.
 /// They check this before each write, so an exit that is revoked, or whose
 /// owner lease is lost, gets no more than the frame already being written.
-/// Dropping the session ends it too, whatever dropped it. A planned stop of
-/// the relay is the one end that lets the queue out.
+/// Dropping the session ends it too, whatever dropped it. A stop of the relay
+/// that was asked for is the one end that lets the queue out.
 #[derive(Debug, Default)]
 struct SessionEnd(CancellationToken);
 
@@ -5855,6 +5853,23 @@ impl RelayHandle {
             session.queue_budget.clone()
         })
         .await
+    }
+
+    /// Make the actor stop because of a fault of its own.
+    pub(crate) async fn fail_for_test(&self, panic: bool) {
+        self.mutate_for_test(move |actor| {
+            if panic {
+                actor
+                    .background_tasks
+                    .spawn(async { panic!("a background task fails, as the test asks") });
+            } else {
+                actor
+                    .terminal_cleanup_overflowed
+                    .store(true, Ordering::Release);
+                actor.terminal_cleanup_notify.notify_one();
+            }
+        })
+        .await;
     }
 
     /// Ask to be told once everything queued before is written.
@@ -7613,6 +7628,14 @@ impl RelayActor {
             self.offer_owner_backlog();
         }
         self.close_all().await;
+    }
+
+    /// The relay is closing because it was asked to, and no fault showed up
+    /// meanwhile that its loop had not come to yet.
+    fn stops_as_planned(&self) -> bool {
+        self.lifecycle == ActorLifecycle::Closing(StopCause::Requested)
+            && !self.terminal_cleanup_overflowed.load(Ordering::Acquire)
+            && !self.background_failure.load(Ordering::Acquire)
     }
 
     /// The only place the actor's lifecycle changes.
@@ -22534,7 +22557,7 @@ impl RelayActor {
         };
         // Before anything else, the release of the owner above all: no data
         // socket of this session writes another queued frame.
-        if reason == SHUTDOWN_REASON {
+        if self.stops_as_planned() {
             session.end.after_the_queue();
         } else {
             session.end.now();
@@ -22830,7 +22853,7 @@ impl RelayActor {
         // or abort from here on does not drop it (task row M6-C187).
         self.owner_backlog.lift_cap();
         for key in keys {
-            self.close_session(&key, SHUTDOWN_REASON).await;
+            self.close_session(&key, "SHUTDOWN").await;
         }
         self.release_held_opens_at_shutdown();
         self.tickets.clear();
