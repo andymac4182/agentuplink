@@ -15,6 +15,7 @@ mod peer_identity;
 mod peer_probe;
 mod peer_silence;
 pub use tunnel_identity::pem;
+mod room;
 mod server;
 mod tls;
 
@@ -44,6 +45,7 @@ pub use peer_probe::{
     serve_peer_probe,
 };
 pub use peer_silence::PeerSilence;
+pub use room::{ConnectionStanding, MAX_WAITING};
 pub use server::{
     ACCEPT_ERROR_BACKOFF, AcceptedSocketDiagnostics, AcceptedSocketOptions, AuthenticatedH2,
     CONNECTION_LIMIT_BODY, CONNECTION_LIMIT_RETRY_AFTER_MS, DEFAULT_HANDSHAKE_TIMEOUT,

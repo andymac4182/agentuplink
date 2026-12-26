@@ -1101,6 +1101,13 @@ impl TwoRelays {
     }
 
     pub(super) fn token_for(&self, subject: &str) -> String {
+        self.token_naming(
+            subject,
+            &[crate::ECHO_OPERATION, crate::HTTP_FORWARD_OPERATION],
+        )
+    }
+
+    pub(super) fn token_naming(&self, subject: &str, operations: &[&str]) -> String {
         let mut header = Header::new(Algorithm::EdDSA);
         header.kid = Some("cleanup".to_owned());
         encode(
@@ -1110,11 +1117,7 @@ impl TwoRelays {
                 sub: subject.to_owned(),
                 aud: AUDIENCE.to_owned(),
                 exp: usize::try_from(Utc::now().timestamp() + 120).expect("exp"),
-                scope: format!(
-                    "{} {}",
-                    crate::ECHO_OPERATION,
-                    crate::HTTP_FORWARD_OPERATION
-                ),
+                scope: operations.join(" "),
             },
             &self.fixture.consumer_signer,
         )
