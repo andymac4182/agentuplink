@@ -151,19 +151,36 @@ async fn a_machine_in_use_outlives_a_redis_that_falls_silent() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_machine_revoked_in_the_gap_ends_with_the_first_answer() {
+    tokio::join!(
+        a_machine_revoked_in(Redis::Gone, 3),
+        a_machine_revoked_in(Redis::Silent, 1),
+        a_machine_revoked_in(Redis::Silent, 3),
+        a_machine_revoked_in(Redis::Silent, 10),
+    );
+}
+
+async fn a_machine_revoked_in(gap: Redis, seconds: u64) {
     let mut bed = Bed::new().await;
     assert!(!bed.lost());
-    bed.gate.set(Redis::Gone);
+    bed.gate.set(gap);
+    let gone = Instant::now();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let ended = bed.deployment.operator.end_address("home", "site").await;
     ended.expect("end the address");
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep_until((gone + Duration::from_secs(seconds)).into()).await;
     bed.gate.set(Redis::Answers);
     let since = Instant::now();
     while !bed.lost() {
-        assert!(since.elapsed() < Duration::from_millis(2_500));
+        assert!(
+            since.elapsed() < Duration::from_millis(2_500),
+            "{gap:?} for {seconds} s"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    println!(
+        "{gap:?} for {seconds} s: ended {:?} after it",
+        since.elapsed()
+    );
     assert_ne!(bed.ask().await, StatusCode::OK);
     bed.serving.abort();
     bed.host.stop();
