@@ -165,7 +165,9 @@ pub struct RelayLimits {
     /// Opt in to the separately negotiated 32 MiB aggregate HTTP pool.
     /// Without the peer capability, the existing 20 MiB pool remains active.
     pub http_window_large_pool: bool,
-    /// Negotiate short-lived opening offers for eligible local proxy requests.
+    /// Negotiate short-lived opening offers for eligible proxy requests. New
+    /// sessions only. On by default. `false` gives every request the ordinary
+    /// opening.
     pub http_open_reservations: bool,
     /// Ask an exit in use to send a new offer each second, so that a call
     /// after a short pause needs no challenge of its own either. At most
@@ -235,7 +237,7 @@ impl Default for RelayLimits {
             max_queue_bytes: 4 * 1024 * 1024,
             http_window_kib: HttpWindow::default(),
             http_window_large_pool: false,
-            http_open_reservations: false,
+            http_open_reservations: true,
             http_open_renew: false,
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: true,
@@ -1303,10 +1305,11 @@ pub struct ServeConfig {
     /// way, in MiB ([`RelayLimits::http_wide_credit_mib`]).
     #[serde(default = "default_http_wide_credit_mib")]
     pub http_wide_credit_mib: usize,
-    /// Opt in on new sessions only. Old exits retain their ordinary challenge.
-    #[serde(default)]
+    /// On by default, for new sessions only. Old exits retain their ordinary
+    /// challenge, and `false` gives it to every exit.
+    #[serde(default = "default_http_open_reservations")]
     pub http_open_reservations: bool,
-    /// Keep an offer fresh for the exits in use. Requires the line above.
+    /// Keep an offer fresh for the exits in use. Requires the setting above.
     #[serde(default)]
     pub http_open_renew: bool,
     /// `standard` preserves the existing 64-stream session shape. `small-256`
@@ -2609,6 +2612,10 @@ const fn default_http_body_zstd_min_rtt_ms() -> u64 {
 
 const fn default_http_body_zstd_max_busy_percent() -> u8 {
     DEFAULT_HTTP_BODY_ZSTD_MAX_BUSY_PERCENT
+}
+
+const fn default_http_open_reservations() -> bool {
+    true
 }
 
 const fn default_http_body_zstd() -> bool {
@@ -4094,7 +4101,17 @@ profiles = ["http-proxy-v1"]
         let unknown_spelling = format!("http_open_profile = \"small256\"\n{}", valid_toml());
         assert!(ServeConfig::parse(&unknown_spelling).is_err());
 
-        let without_reservations = input.replacen("http_open_reservations = true\n", "", 1);
+        let by_default = input.replacen("http_open_reservations = true\n", "", 1);
+        assert!(
+            ServeConfig::parse(&by_default)
+                .expect("reservations are on by default")
+                .http_open_reservations
+        );
+        let without_reservations = input.replacen(
+            "http_open_reservations = true",
+            "http_open_reservations = false",
+            1,
+        );
         let error = ServeConfig::parse(&without_reservations)
             .expect_err("small-256 must not be enabled without reservations");
         assert!(error.to_string().contains("http_open_reservations"));
@@ -4103,6 +4120,29 @@ profiles = ["http-proxy-v1"]
         assert_eq!(ordinary.http_open_profile, HttpOpenProfile::Standard);
         assert_eq!(ordinary.max_streams_per_device, 64);
         assert_eq!(ordinary.max_pending_operations, 128);
+    }
+
+    #[test]
+    fn wait06_opening_reservations_are_on_until_the_file_turns_them_off() {
+        for (line, on) in [
+            ("", true),
+            ("http_open_reservations = true\n", true),
+            ("http_open_reservations = false\n", false),
+        ] {
+            let config = ServeConfig::parse(&format!("{line}{}", valid_toml())).expect(line);
+            let mut limits = RelayLimits::default();
+            assert!(limits.http_open_reservations);
+            config.apply_limits(&mut limits);
+            assert_eq!(limits.http_open_reservations, on, "{line}");
+            // Fresh offers for exits in use stay a choice of their own.
+            assert!(!limits.http_open_renew);
+            limits.validate().expect(line);
+        }
+        let renew = format!(
+            "http_open_reservations = false\nhttp_open_renew = true\n{}",
+            valid_toml()
+        );
+        assert!(ServeConfig::parse(&renew).is_err());
     }
 
     #[test]

@@ -425,7 +425,7 @@ Rust applications using struct literals for `ServeConfig`, `RelayLimits`
 or `LimitsConfig` can use the type's defaults for the new fields.
 The ordinary choices are `http_window_kib: HttpWindow::Standard`,
 `http_window_large_pool: false` and `http_open_profile: HttpOpenProfile::Standard`.
-The relay also defaults `http_open_reservations` to `false`. Both
+The relay defaults `http_open_reservations` to `true`. Both
 libraries export `HttpWindow` and `HttpOpenProfile`.
 Use `HttpWindow::KiB512` or `HttpWindow::MiB1` with the matching
 `HttpWindow::RELAY_QUEUE_BYTES` or `HttpWindow::EXIT_QUEUE_BYTES`.
@@ -440,7 +440,7 @@ new connection negotiates its own transport credit separately.
 
 | Goal | Selection | What changes |
 | --- | --- | --- |
-| Reduce the wait for a small GET or HEAD | `http_open_reservations = true` on the relay | A matching exit offers slots on `OPENED`. The next eligible read can complete in one tunnel round trip. |
+| Reduce the wait for a small GET or HEAD | `http_open_reservations = true` on the relay, which is the default | A matching exit offers slots on `OPENED`. The next eligible read can complete in one tunnel round trip. |
 | Move more bytes on a long link | `http_window_large_pool = true` on both peers with the larger queues and `http_window_kib = 512` or `1024` | 32 MiB of shared credit in each direction. The ordinary 64 slots each have a 256 KiB floor. Up to 16 caller connections get 16 MiB of upload credit. |
 | Keep enough small calls in flight at 200 ms | `http_open_profile = "small-256"` on both peers with all settings below | Up to 256 simultaneous local proxy calls and a compact rotation roster. The same 32 MiB pool is split across more streams. |
 
@@ -461,7 +461,18 @@ nothing of it runs. The relay then opens it once more in the ordinary way,
 with the token, grant and owner read again. Any other refusal, a second one
 and any doubt about whether the call ran are the caller's answer.
 
-**Exits in use.** Set `http_open_renew = true` as well to also spare the
+**Turning it off.** Reservations are on by default. Set
+`http_open_reservations = false` at the top level of the relay's file and
+restart it to give every request the ordinary opening. Sessions that exits
+open from then on carry no offers. On a relay that serves only public names
+this also keeps the ordinary 64-stream profile, because the wide one needs
+reservations. In a cluster, set it on every relay: the relay that holds the
+exit decides whether there are offers, and the one that forwards decides
+whether it may use them. Versions before the setting's default changed know
+the same key and have it off, so going back to one needs no change to the
+file.
+
+**Exits in use.** Set `http_open_renew = true` to also spare the
 first request after a short pause that challenge. When a second eligible
 request reaches an exit within 30 seconds, the relay asks the exit to go
 on. The exit then sends one offer of about 200 bytes a second, until 30

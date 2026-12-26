@@ -172,12 +172,16 @@ assert.match(page, /falls back to ordinary admission/);
 
 const warmReservations = model.normalize({ demo: false, httpOpenReservations: true });
 assert.equal(model.validate(warmReservations).ok, true);
-assert.equal(model.relayHttpWindowToml(warmReservations), 'http_open_reservations = true\n');
+assert.equal(model.relayHttpWindowToml(warmReservations), '', 'the relay has them on by itself');
+const noReservations = model.normalize({ demo: false, httpOpenReservations: false });
+assert.equal(model.validate(noReservations).ok, true);
+assert.equal(model.relayHttpWindowToml(noReservations), 'http_open_reservations = false\n');
+assert.equal(model.normalize({ demo: false }).httpOpenReservations, true);
 assert.doesNotMatch(model.serializeClientToml(warmReservations), /http_open_reservations|http_open_profile/);
 
 const warmLargeWindow = model.normalize({ demo: false, httpOpenReservations: true, httpWindowKib: 512 });
 assert.equal(model.validate(warmLargeWindow).ok, true);
-assert.equal(model.relayHttpWindowToml(warmLargeWindow), 'http_open_reservations = true\nmax_queue_bytes = 67108864\nhttp_window_kib = 512\n');
+assert.equal(model.relayHttpWindowToml(warmLargeWindow), 'max_queue_bytes = 67108864\nhttp_window_kib = 512\n');
 assert.equal((model.serializeClientToml(warmLargeWindow).match(/^\[limits\]$/gm) || []).length, 1);
 
 const bulk64 = model.normalize({ demo: false, httpOpenProfile: 'bulk-64' });

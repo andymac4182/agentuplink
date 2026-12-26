@@ -1981,9 +1981,10 @@ def local(args, stages, report):
                     demo.prepare._write(config, f"limits.max_queue_bytes = {args.exit_queue_kib * 1024}\n" +
                                         config.read_text())
                 report["exitQueueKiB"] = args.exit_queue_kib
-            if args.http_open_reservations:
-                _apply_http_window_config(layout.root / "relay/relay.toml", {"http_open_reservations": True},
-                                          section=None, label="relay")
+            # The relay's default is on, so a run without the option says off.
+            _apply_http_window_config(layout.root / "relay/relay.toml",
+                                      {"http_open_reservations": bool(args.http_open_reservations)},
+                                      section=None, label="relay")
             if args.body_zstd in ("off", "on"):
                 configure_body_zstd(layout, args.body_zstd == "on")
             if args.interrupt_kib is not None:

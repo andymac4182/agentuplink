@@ -108,8 +108,9 @@ needs](operator.md#an-existing-server).
 A machine far from the relay needs wide windows, or one upload or download
 moves only 128 KiB for each round trip between the two: about 0.4 MB/s from
 Australia to the US East coast. A relay that serves nothing else has them by
-itself, unless its file sets one of these keys. A relay with listeners of its
-own needs all of them at the top of its file:
+itself, unless its file changes one of these keys. A relay with listeners of its
+own needs all of them at the top of its file, except `http_open_reservations`,
+which is on by default:
 
 ```toml
 http_open_profile = "small-256"
