@@ -403,18 +403,22 @@ impl Operator {
         }
         #[derive(Deserialize)]
         struct Machine {
-            state: String,
+            /// Those that only the provider knows have none.
+            state: Option<String>,
         }
-        let list = (Method::GET, "/v1/machines?everyone=1");
-        let Some(answer) = self.ask_manager(label, tenant, "operator", list).await? else {
-            return Ok(());
-        };
-        let List { machines } = serde_json::from_slice(&answer)
-            .map_err(|_| "the machine manager answered something unexpected".to_owned())?;
-        let left = machines
-            .iter()
-            .filter(|machine| !matches!(machine.state.as_str(), "deleted" | "failed"))
-            .count();
+        let mut left = 0;
+        for target in ["/v1/machines?everyone=1", "/v1/unknown-machines"] {
+            let list = (Method::GET, target);
+            let Some(answer) = self.ask_manager(label, tenant, "operator", list).await? else {
+                return Ok(());
+            };
+            let List { machines } = serde_json::from_slice(&answer)
+                .map_err(|_| "the machine manager answered something unexpected".to_owned())?;
+            left += machines
+                .iter()
+                .filter(|machine| !matches!(machine.state.as_deref(), Some("deleted" | "failed")))
+                .count();
+        }
         if left > 0 {
             return Err(format!(
                 "{label} still has {left} cloud machine(s). Resume it, let an admin of it delete them, and then suspend and remove it."
