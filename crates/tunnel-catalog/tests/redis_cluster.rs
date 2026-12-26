@@ -640,12 +640,16 @@ async fn m7_membership_publisher_is_separate_and_reads_opaque_bytes() {
     let publisher = RedisMembershipPublisher::connect(&url, &namespace)
         .await
         .expect("connect publisher");
-    let bytes = vec![0, 1, 2, 0xff, 4];
+    // Opaque but for the node id, which only chooses the directory entry.
+    let bytes = br#"{"node_id":"relay-a","signed":"any bytes"}"#.to_vec();
     publisher
-        .publish_signed_membership(&SignedMembershipRecord {
-            version: 1,
-            bytes: bytes.clone(),
-        })
+        .publish_signed_membership_for_node(
+            "relay-a",
+            &SignedMembershipRecord {
+                version: 1,
+                bytes: bytes.clone(),
+            },
+        )
         .await
         .expect("publish membership");
     assert_eq!(
@@ -657,15 +661,34 @@ async fn m7_membership_publisher_is_separate_and_reads_opaque_bytes() {
             .bytes,
         bytes
     );
+    assert!(matches!(
+        publisher
+            .publish_signed_membership_for_node(
+                "relay-a",
+                &SignedMembershipRecord {
+                    version: 1,
+                    bytes: br#"{"node_id":"relay-a","signed":"other bytes"}"#.to_vec(),
+                }
+            )
+            .await,
+        Err(tunnel_catalog::CatalogError::Conflict(
+            "signed membership contents"
+        ))
+    ));
+    // Bytes that name no node have no entry to go to: nothing is written.
     assert!(
         publisher
-            .publish_signed_membership(&SignedMembershipRecord {
-                version: 1,
-                bytes: vec![9],
-            })
+            .publish_signed_membership_for_node(
+                "relay-b",
+                &SignedMembershipRecord {
+                    version: 1,
+                    bytes: vec![0, 1, 2, 0xff, 4],
+                }
+            )
             .await
             .is_err()
     );
+    assert_eq!(catalog.read_signed_memberships().await.unwrap().len(), 1);
     catalog.cleanup_fixture_namespace().await.ok();
 }
 
@@ -683,10 +706,13 @@ async fn m7_membership_directory_reads_all_nodes_with_per_node_versions() {
         .expect("connect publisher");
     for (node_id, version) in [("relay-a", 4_u64), ("relay-b", 2_u64), ("relay-c", 9_u64)] {
         publisher
-            .publish_signed_membership(&SignedMembershipRecord {
-                version,
-                bytes: format!(r#"{{"node_id":"{node_id}"}}"#).into_bytes(),
-            })
+            .publish_signed_membership_for_node(
+                node_id,
+                &SignedMembershipRecord {
+                    version,
+                    bytes: format!(r#"{{"node_id":"{node_id}"}}"#).into_bytes(),
+                },
+            )
             .await
             .expect("publish directory record");
     }
@@ -715,10 +741,13 @@ async fn m7_membership_directory_reads_all_nodes_with_per_node_versions() {
     );
     assert!(matches!(
         publisher
-            .publish_signed_membership(&SignedMembershipRecord {
-                version: 3,
-                bytes: br#"{"node_id":"relay-a"}"#.to_vec(),
-            })
+            .publish_signed_membership_for_node(
+                "relay-a",
+                &SignedMembershipRecord {
+                    version: 3,
+                    bytes: br#"{"node_id":"relay-a"}"#.to_vec(),
+                }
+            )
             .await,
         Err(tunnel_catalog::CatalogError::Conflict(
             "signed membership version"
@@ -726,10 +755,13 @@ async fn m7_membership_directory_reads_all_nodes_with_per_node_versions() {
     ));
     assert!(matches!(
         publisher
-            .publish_signed_membership(&SignedMembershipRecord {
-                version: 4,
-                bytes: br#"{"node_id":"relay-a","changed":true}"#.to_vec(),
-            })
+            .publish_signed_membership_for_node(
+                "relay-a",
+                &SignedMembershipRecord {
+                    version: 4,
+                    bytes: br#"{"node_id":"relay-a","changed":true}"#.to_vec(),
+                }
+            )
             .await,
         Err(tunnel_catalog::CatalogError::Conflict(
             "signed membership contents"
@@ -751,19 +783,25 @@ async fn m7_membership_directory_reads_all_nodes_with_per_node_versions() {
     ));
     for index in 3..32 {
         publisher
-            .publish_signed_membership(&SignedMembershipRecord {
-                version: 1,
-                bytes: format!(r#"{{"node_id":"relay-{index}"}}"#).into_bytes(),
-            })
+            .publish_signed_membership_for_node(
+                &format!("relay-{index}"),
+                &SignedMembershipRecord {
+                    version: 1,
+                    bytes: format!(r#"{{"node_id":"relay-{index}"}}"#).into_bytes(),
+                },
+            )
             .await
             .expect("publish bounded directory record");
     }
     assert!(matches!(
         publisher
-            .publish_signed_membership(&SignedMembershipRecord {
-                version: 1,
-                bytes: br#"{"node_id":"relay-overflow"}"#.to_vec(),
-            })
+            .publish_signed_membership_for_node(
+                "relay-overflow",
+                &SignedMembershipRecord {
+                    version: 1,
+                    bytes: br#"{"node_id":"relay-overflow"}"#.to_vec(),
+                }
+            )
             .await,
         Err(tunnel_catalog::CatalogError::Conflict(
             "signed membership directory bound"
