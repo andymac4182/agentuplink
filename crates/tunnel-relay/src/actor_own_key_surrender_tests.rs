@@ -709,7 +709,9 @@ async fn a_clock_offset_not_ready_never_closes_sessions() {
 // minimum --------------------------------------------------------------------
 
 /// Bounds for the time-based tests: short enough to wait out, and each far
-/// from the other so only the rule under test can fire.
+/// from the other so only the rule under test can fire.  A sleep may take far
+/// longer than it was asked to, so a run that has to stay below a bound is
+/// made under [`LONG_BOUND`] and judged by what it took.
 const SHORT_BOUND: Duration = Duration::from_millis(400);
 const LONG_BOUND: Duration = Duration::from_secs(3_600);
 
@@ -1043,7 +1045,7 @@ async fn a_record_below_the_minimum_surrenders_once_it_outlasts_the_publish_race
 async fn a_different_conclusion_restarts_the_below_minimum_run() {
     let fixture = Fixture::new().await;
     let _control = fixture.register().await;
-    fixture.set_bounds(SHORT_BOUND, LONG_BOUND).await;
+    fixture.set_bounds(LONG_BOUND, LONG_BOUND).await;
     // Another relay's record stays fresh, so the gap is this node's alone
     // (M7-C186), and this relay's own v2 record stays in the catalog below
     // the new minimum, absent for this node only (M7-C185).
@@ -1053,11 +1055,15 @@ async fn a_different_conclusion_restarts_the_below_minimum_run() {
         .minimum_version
         .store(5, Ordering::Release);
     fixture.missing_membership_pass().await;
-    tokio::time::sleep(SHORT_BOUND * 3 / 4).await;
+    tokio::time::sleep(SHORT_BOUND).await;
+    fixture.missing_membership_pass().await;
     fixture.catalog_unavailable_pass().await;
+    let second = tokio::time::Instant::now();
     fixture.missing_membership_pass().await;
-    tokio::time::sleep(SHORT_BOUND * 3 / 4).await;
+    tokio::time::sleep(SHORT_BOUND).await;
     fixture.missing_membership_pass().await;
+    // Longer than the second run, and shorter than both.
+    fixture.set_bounds(second.elapsed(), LONG_BOUND).await;
     assert_eq!(fixture.membership.ownership_surrender_cause(), None);
     fixture
         .assert_kept("two broken runs were summed into one")
@@ -1076,14 +1082,15 @@ async fn a_different_conclusion_restarts_the_below_minimum_run() {
 async fn a_prolonged_unready_relay_with_redis_reachable_surrenders_after_the_bound() {
     let fixture = Fixture::new().await;
     let mut control = fixture.register().await;
-    fixture.set_bounds(LONG_BOUND, SHORT_BOUND).await;
+    fixture.set_bounds(LONG_BOUND, LONG_BOUND).await;
 
     fixture.rejected_pass().await;
-    tokio::time::sleep(SHORT_BOUND * 5 / 8).await;
+    tokio::time::sleep(SHORT_BOUND).await;
     fixture.rejected_pass().await;
     assert_eq!(fixture.membership.ownership_surrender_cause(), None);
     fixture.assert_kept("surrendered before the bound").await;
 
+    fixture.set_bounds(LONG_BOUND, SHORT_BOUND).await;
     fixture.rejected_pass().await;
     assert_eq!(
         fixture.membership.ownership_surrender_cause(),
@@ -1224,14 +1231,17 @@ async fn a_stopped_publisher_never_accrues_toward_surrender() {
 async fn a_ready_pass_resets_the_prolonged_unready_clock() {
     let fixture = Fixture::new().await;
     let _control = fixture.register().await;
-    fixture.set_bounds(LONG_BOUND, SHORT_BOUND).await;
+    fixture.set_bounds(LONG_BOUND, LONG_BOUND).await;
     fixture.rejected_pass().await;
-    tokio::time::sleep(SHORT_BOUND * 3 / 4).await;
+    tokio::time::sleep(SHORT_BOUND).await;
     fixture.rejected_pass().await;
     fixture.ready_pass().await;
+    let second = tokio::time::Instant::now();
     fixture.rejected_pass().await;
-    tokio::time::sleep(SHORT_BOUND * 3 / 4).await;
+    tokio::time::sleep(SHORT_BOUND).await;
     fixture.rejected_pass().await;
+    // Longer than the second episode, and shorter than both.
+    fixture.set_bounds(LONG_BOUND, second.elapsed()).await;
     assert_eq!(fixture.membership.ownership_surrender_cause(), None);
     fixture
         .assert_kept("two short episodes were summed across a Ready pass")
