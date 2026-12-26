@@ -6250,7 +6250,7 @@ where
 
 fn peer_transport_diagnostic_outcome(error: &PeerRuntimeError) -> PeerTransportDiagnosticOutcome {
     match error {
-        PeerRuntimeError::Transport(error) => match error {
+        PeerRuntimeError::Transport(error) | PeerRuntimeError::NotReached(error) => match error {
             PeerTransportError::Timeout | PeerTransportError::Silent => {
                 PeerTransportDiagnosticOutcome::TimedOut
             }
@@ -6402,7 +6402,8 @@ fn peer_failure_response(error: PeerRuntimeError) -> Response {
             "PEER_UNTRUSTED",
             "not_dispatched",
         ),
-        PeerRuntimeError::Transport(PeerTransportError::GoAway) => (
+        PeerRuntimeError::NotReached(_)
+        | PeerRuntimeError::Transport(PeerTransportError::GoAway) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "PEER_UNAVAILABLE",
             "not_dispatched",
@@ -8211,6 +8212,22 @@ mod tests {
                 .expect("transport capacity response JSON");
         assert_eq!(transport_capacity_body["code"], "PEER_UNAVAILABLE");
         assert_eq!(transport_capacity_body["execution"], "not_dispatched");
+
+        // Without a connection nothing was sent. The same errors on one that
+        // was open say nothing about what the owner did.
+        let refused = || tunnel_transport::PeerTransportError::Quic("refused".to_owned());
+        for (error, execution) in [
+            (PeerRuntimeError::NotReached(refused()), "not_dispatched"),
+            (PeerRuntimeError::Transport(refused()), "unknown"),
+        ] {
+            let answer = peer_failure_response(error);
+            assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = axum::body::to_bytes(answer.into_body(), 1024).await;
+            let body: serde_json::Value =
+                serde_json::from_slice(&body.expect("body")).expect("JSON");
+            assert_eq!(body["code"], "PEER_UNAVAILABLE");
+            assert_eq!(body["execution"], execution);
+        }
     }
 
     #[tokio::test]
