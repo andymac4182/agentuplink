@@ -1790,7 +1790,9 @@ def configure_body_zstd(layout, enabled):
     marker = 'http_forward_profile = "http-proxy-v1"\n'
     for path in (layout.records, layout.add_service):
         source = path.read_text(encoding="utf-8")
-        require(source.count(marker) == 1 and "http_body_zstd" not in source, "Unexpected local service record.")
+        # The example's own line is a comment.
+        require(source.count(marker) == 1 and not re.search(r"(?m)^\s*http_body_zstd", source),
+                "Unexpected local service record.")
         demo.prepare._write(path, source.replace(marker, f"{marker}http_body_zstd = {json.dumps(enabled)}\n"))
 
 

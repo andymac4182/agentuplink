@@ -892,7 +892,8 @@ async fn m6c31_day2_additions_are_atomic_refuse_duplicates_and_keep_the_authorit
     );
 
     // The authority records are untouched; the generation advanced once per
-    // accepted addition (user, device, service) and once for the grant.
+    // accepted addition (user, device, service), once for the changed service
+    // and once for the grant.
     assert_eq!(
         get(&namespace, "meta:active_incarnation").await,
         incarnation
@@ -904,7 +905,7 @@ async fn m6c31_day2_additions_are_atomic_refuse_duplicates_and_keep_the_authorit
     );
     assert_eq!(
         generation(get(&namespace, "meta:catalog_generation").await),
-        provisioned_generation + 5
+        provisioned_generation + 6
     );
     let epoch = get(
         &namespace,

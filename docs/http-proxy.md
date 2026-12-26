@@ -212,10 +212,11 @@ above. Use `set-grant` separately for each user, device and service. A group
 never grants access. An existing direct-only service can stay in place while
 you register a new shared service on each client.
 
-Give every service record in a group the same `proxy_options` and
-`http_body_zstd`. The relay does not compare them when it picks an exit, so a
-call that one member allows can be refused by another. Let callers use a new
-setting only once every member has it.
+Give every service record in a group the same `proxy_options`. The relay does
+not compare them when it picks an exit, so a call that one member allows can be
+refused by another. Let callers use a new setting only once every member has it.
+Give them the same `http_body_zstd` too: a call to a member that refuses it
+stays plain, and one to another member does not.
 
 To address the group, replace the direct exit-node selector with
 `X-Exit-Node-Group-ID`. Keep the same service ID and the same TLS settings.
@@ -412,17 +413,33 @@ Add the new service UUID and fixed origin to the device export. The caller chang
 
 ## Compress bodies inside the tunnel
 
-Bodies can cross the tunnel compressed with zstd. The origin and the caller still see the original bytes and headers. It is off until three switches agree:
+Bodies cross the tunnel compressed with zstd. The origin and the caller still see the original bytes and headers. It is on by default, and each of these switches can turn it off:
 
 | Where | Setting | Default |
 | --- | --- | --- |
-| Relay configuration, top level | `http_body_zstd = true` | off |
-| Catalog service record | `http_body_zstd = true` | off |
-| Exit configuration, `[limits]` | `http_body_zstd = true` | on |
+| Relay configuration, top level | `http_body_zstd = false` | on |
+| Catalog service record | `http_body_zstd = false` | on |
+| Exit configuration, `[limits]` | `http_body_zstd = false` | on |
 
-Only `http-proxy-v1` services can opt in. In a cluster, set the relay switch on every relay: a call stays plain if the relay it enters or the relay that owns the exit has it off. Restart the relay or exit after a change; the setting applies to new sessions.
+> **Turn it off for a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. An example is a page that shows a visitor's search text beside a session token. The tunnel cannot detect this.
 
-**Do not opt in a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. The tunnel cannot detect this.
+Turn it off for one service, while the relay runs:
+
+```sh
+tunnel-relay set-body-zstd --config /etc/agent-tunnel/relay.toml \
+  --tenant TENANT_UUID --device DEVICE_UUID --service SERVICE_UUID --state off
+```
+
+The next request follows it, with no restart. `--state on` turns it back on. A service that several devices share has a record for each of them, so run it once for each. For a new service, put `http_body_zstd = false` in its record.
+
+Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control, files and [public addresses](public-services.md) stay plain, whatever their record says. In a cluster, a call stays plain if the relay it enters or the relay that owns the exit has it off. Restart a relay or an exit after changing its own setting; it applies to new sessions.
+
+**When you upgrade a relay from a version where this was off by default:**
+
+- A service record without the setting now means **on**.
+- Earlier versions did not store `http_body_zstd = false`. They left the setting out, as if you had never written it. If you wrote `false` to protect a service, run `set-body-zstd --state off` for it. Do that before the last relay is upgraded: a call is compressed only if every relay on its way allows it.
+- To keep it off everywhere for now, put `http_body_zstd = false` in each relay's configuration as you upgrade it. A version without this feature refuses to start with that line.
+- Relays and exits from before this feature keep working. Their calls stay plain.
 
 What to expect:
 

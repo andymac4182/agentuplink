@@ -2483,16 +2483,16 @@ Three real relays, real exits with their configured HTTP proxy, and a real HTTP/
 
 | Phase | What it checks |
 | --- | --- |
-| `Main` | Local and forwarded calls compress in both directions, by the process counters **and** by the tap. A service that did not opt in, an ingress relay with its switch off, and an exit without the feature stay plain. Images and random data go plain. A reserved POST and a reserved upload carry the marker. A corrupt response, streaming request and reserved POST each fail as documented. The data connection is lost inside a record's header and payload, in each direction, and the frames sent again are identical |
+| `Main` | Local and forwarded calls compress in both directions, by the process counters **and** by the tap. A service whose record says nothing and one that asks for it both compress. A service whose record refuses it, an ingress relay with its switch off, and an exit without the feature stay plain. Images and random data go plain. A reserved POST and a reserved upload carry the marker. A corrupt response, streaming request and reserved POST each fail as documented. The data connection is lost inside a record's header and payload, in each direction, and the frames sent again are identical |
 | `OldOwner` | An owner with its switch off, behind an ingress with it on |
 | `ForwardedSocket` | The exit's data socket lands on relay-b, which forwards it to the owner; both directions, and the same lost connections |
 | `Rotation` | A scheduled rotation while a request record is half sent, in its header and in its payload, and while a response waits for a slow reader |
 
 - An old peer is one with its switch off. Set `TUNNEL_TEST_OLD_EXIT_BIN` to the `tunnel-exit-node` of an earlier release to use the real thing for the old exit. No old relay binary runs in this gate.
 - The exit sends each compressed response record in one DATA frame, so a rotation never falls inside one.
-- MCP, ACP, computer control and T3 are not driven here. Unit tests cover their opt-in rule.
+- MCP, ACP, computer control and T3 are not driven here. Unit tests check that they never compress.
 
-**Hostile input.** `hostile_payloads_never_break_the_expander` in `tunnel-http-bridge` feeds seeded random and damaged frames to the function that receives them. It runs with the normal tests. Set `TUNNEL_BODY_ZSTD_FUZZ_SECONDS` to run it longer. Before the relay default changes to on, run it for at least an hour with the C code built under AddressSanitizer. **That run has not been done.**
+**Hostile input.** `hostile_payloads_never_break_the_expander` in `tunnel-http-bridge` feeds seeded random and damaged frames to the function that receives them. It runs with the normal tests. `hostile_bodies_survive_the_round_trip` does the same for the compressor: any body has to come back as it was. Set `TUNNEL_BODY_ZSTD_FUZZ_SECONDS` to run both for a time, and `TUNNEL_BODY_ZSTD_FUZZ_SEED` for other random numbers. FUZZRESULT
 
 ## HTTP forwarding across rotation and faults (`verify-m3-http-forward-rotation`)
 
