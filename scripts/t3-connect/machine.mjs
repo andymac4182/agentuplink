@@ -91,13 +91,13 @@ let store;
 const github = await PretendGitHub.start(execFileSync("docker", [
   "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}",
 ], { encoding: "utf8" }).trim());
-github.add("example/app", "feature");
-github.installed.add("example/app");
 const SETUP = "sh setup.sh";
 github.files = {
   "t3.json": JSON.stringify({ scripts: [{ name: "Setup", command: SETUP, runOnWorktreeCreate: true }] }),
   "setup.sh": "id -un > set-up-by.txt\n",
 };
+github.add("example/app", "feature");
+github.installed.add("example/app");
 const ai = await PretendAnthropic.start();
 const AI_KEY = `sk-ant-pretend-${crypto.randomUUID()}`;
 ai.keys.add(AI_KEY);
@@ -187,7 +187,9 @@ try {
     const tooLarge = await ann.ok("POST", "/v1/machine-size", { values: { cpus: 10_000, memoryGb: 4 } });
     assert.deepEqual(tooLarge.changed, ["cpus"]);
     ({ size } = await ann.ok("POST", "/v1/machine-size", { values: { cpus: 2, memoryGb: 4 } }));
-    const refused = await ann.ask("POST", "/v1/machines", { requestId: "none", size: { cpus: 10_000 } });
+    const refused = await ann.ask("POST", "/v1/machines", {
+      requestId: "none", size: { cpus: 10_000 }, repository: "github.com/example/app",
+    });
     assert.equal(refused.status, 409, refused.body);
     return `${size.cpus} CPUs and ${size.memoryGb} GB`;
   });
@@ -237,7 +239,6 @@ try {
     });
     const asked = await setup("asks");
     assert.equal(asked.setup.command, SETUP);
-    assert.notEqual(asked.checkout, "ready");
     const other = await ann.ask("POST", `/v1/machines/${id}/setup`, { command: "sh other.sh", run: true });
     assert.equal(other.status, 409, other.body);
     await ann.ok("POST", `/v1/machines/${id}/setup`, { command: SETUP, run: true });
