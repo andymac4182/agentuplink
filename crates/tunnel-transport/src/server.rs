@@ -1,6 +1,7 @@
 //! Bounded TLS acceptor and Axum connection supervisor.
 
 use std::{sync::Arc, time::Duration};
+use tunnel_identity::rush::{Expected, HANDSHAKES};
 
 use axum::{Extension, Router};
 use hyper_util::{
@@ -425,6 +426,7 @@ async fn serve_with_listener_options_and_mode(
     let acceptor = TlsAcceptor::from(config);
     let permits = Arc::new(tokio::sync::Semaphore::new(capacity.max_connections));
     let refusals = Arc::new(tokio::sync::Semaphore::new(capacity.refusal_margin));
+    let second = Expected::default();
     let mut tasks = JoinSet::new();
     let child_cancel = cancel.child_token();
     let mut first_error = None;
@@ -529,7 +531,16 @@ async fn serve_with_listener_options_and_mode(
                 let turnover = turnover.map(|policy| {
                     crate::fairness::ConnectionTurnover::new(policy, pressure.clone())
                 });
+                let came = tokio::time::Instant::now();
+                let second = second.clone();
                 tasks.spawn(async move {
+                    let expected = second.is_expected(remote_addr.ip());
+                    if expected {
+                        HANDSHAKES.started();
+                    } else if !HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await {
+                        tracing::debug!(%remote_addr, "too busy for one more handshake");
+                        return Ok(());
+                    }
                     if let Err(error) = serve_connection(
                         (stream, remote_addr),
                         permit,
@@ -539,6 +550,7 @@ async fn serve_with_listener_options_and_mode(
                         timeouts,
                         listener_name,
                         turnover,
+                        (!expected).then_some(second),
                     )
                     .await
                     {
@@ -579,6 +591,7 @@ async fn serve_with_listener_options_and_mode(
                                 timeouts,
                                 listener_name,
                                 Some(turnover),
+                                None,
                             )
                             .await
                             {
@@ -995,7 +1008,10 @@ async fn accept_tls<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let handshake = timeout(timeouts.handshake_timeout, acceptor.accept(stream));
+    let handshake = timeout(
+        timeouts.handshake_timeout,
+        HANDSHAKES.run(acceptor.accept(stream)),
+    );
     match tokio::select! {
         _ = cancel.cancelled() => return None,
         result = handshake => result,
@@ -1025,6 +1041,10 @@ where
 /// `net.core.somaxconn`.
 const LISTEN_BACKLOG: u32 = 4_096;
 
+/// How long a connection may wait for its handshake to start. A device gives
+/// up after ten seconds, and the handshake has to fit in too.
+const HANDSHAKE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Open a public listener.
 ///
 /// # Errors
@@ -1052,6 +1072,8 @@ async fn serve_connection(
     timeouts: ListenerTimeouts,
     listener: &'static str,
     turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
+    // Where to say that a device's second connection is due.
+    second: Option<Expected>,
 ) -> Result<(), TransportError> {
     let AuthenticatedRoutes { router, route_mode } = routes;
     // Keep the authenticated H2 callback's concrete TcpStream and the
@@ -1112,6 +1134,13 @@ async fn serve_connection(
         }
         ListenerRouteMode::Direct(h2, credit) => {
             let identity = verified_identity(&tls_stream)?;
+            if let Some(second) = second
+                && identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.role().is_device())
+            {
+                second.expect(socket.1.ip());
+            }
             if tls_stream
                 .get_ref()
                 .1

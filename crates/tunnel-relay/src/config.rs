@@ -59,8 +59,8 @@ pub const DEFAULT_HTTP_WIDE_CREDIT_MIB: usize = 2_048;
 /// profile remains capped at 64 even when a relay process is configured to
 /// serve this profile.
 pub const HTTP_OPEN_SMALL_256_STREAMS: usize = 256;
-/// The fewest relay-wide permits for this profile. Two busy exits may each
-/// consume the full owner-local profile at once.
+/// The fewest relay-wide permits for this profile. One busy exit may consume the
+/// full owner-local profile, and two at once about 15/16 of it each.
 pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// One owner may consume one exit's full stream allowance; the process bound
 /// above still leaves the other busy exit room.
@@ -368,6 +368,10 @@ pub struct RelayOptions {
     pub owner_lease: Duration,
     pub rotation: RotationConfig,
     pub shutdown: CancellationToken,
+    /// Where the task that owns every session runs, and all that it starts.
+    /// `None` is where the relay is started; a relay that serves has
+    /// [`crate::session_threads`].
+    pub session_runtime: Option<tokio::runtime::Handle>,
 }
 
 /// The identity a relay's own public edge calls with, and what it may open.
@@ -395,6 +399,7 @@ impl RelayOptions {
             owner_lease: Duration::from_secs(30),
             rotation: RotationConfig::default(),
             shutdown: CancellationToken::new(),
+            session_runtime: None,
         }
     }
 
@@ -628,6 +633,22 @@ pub struct ClusterConfig {
     #[serde(default = "default_cluster_clock_skew_seconds")]
     pub max_clock_skew_seconds: u64,
 
+    /// How many peers may stop answering before this relay stops serving
+    /// (task row M7-C225).  0, the default, stops all public work while one
+    /// running peer cannot be reached.  Above 0, only requests for that
+    /// peer's devices are refused, as long as this relay reaches at least as
+    /// many peers as it misses.
+    #[serde(default)]
+    pub tolerated_unreachable_peers: usize,
+
+    /// Up to how many connections this relay opens to its peers, and how many
+    /// it takes from them (task row M7-C223).  Not set, there is one to each
+    /// peer and room for 16.  Set, a relay opens another one to a peer when
+    /// the 128 streams of the others are nearly used: every device whose data
+    /// socket arrived at another relay than its session holds one.
+    #[serde(default)]
+    pub peer_links: Option<usize>,
+
     /// Optional successor peer certificate chain and private key for a live
     /// peer-key rotation (task row M8-C46).  Both or neither.  The relay reads
     /// them only when the operator sends `SIGHUP`, validates them against
@@ -837,6 +858,17 @@ impl ClusterConfig {
             return Err(ConfigError::Invalid(
                 "cluster.max_clock_skew_seconds must be 0..=5",
             ));
+        }
+        if self.tolerated_unreachable_peers >= tunnel_cluster::membership::MAX_AUTHORIZED_NODES {
+            return Err(ConfigError::Invalid(
+                "cluster.tolerated_unreachable_peers must be 0..=31",
+            ));
+        }
+        if self
+            .peer_links
+            .is_some_and(|links| !PEER_LINKS.contains(&links))
+        {
+            return Err(ConfigError::Invalid("cluster.peer_links must be 16..=512"));
         }
         if self.membership_refresh_seconds > self.membership_record_lifetime_seconds {
             return Err(ConfigError::Invalid(
@@ -2110,6 +2142,25 @@ impl ServeConfig {
         })
     }
 
+    /// The startup warning for more places than the computer has MiB of memory
+    /// (`None`: unknown), or `None` when they fit.
+    ///
+    /// Strangers can fill the places with connections that prove nothing. One
+    /// takes up to 192 KiB over HTTP/3 and 32 KiB on each TCP listener
+    /// (measured with 4,096 of them, docs/relay-capacity.md), so a place for
+    /// each MiB gives them a quarter of the memory.
+    pub fn listener_memory_warning(&self, memory_mib: Option<u64>) -> Option<String> {
+        let places = self.listener_max_connections;
+        let memory = memory_mib?;
+        (self.has_own_listeners() && places as u64 > memory).then(|| {
+            format!(
+                "tunnel-relay warning: listener_max_connections {places} is more than this \
+                 computer's {memory} MiB of memory. Connections that prove nothing can then \
+                 take over a quarter of it. Lower it to {memory} or less.",
+            )
+        })
+    }
+
     /// The public listeners' connection limit and over-capacity refusal
     /// (task row M6-C153), applied to the consumer and device listeners
     /// separately.
@@ -2144,11 +2195,26 @@ impl ServeConfig {
         })
     }
 
+    /// From the listener's own key, which its successor has too, and what
+    /// tells relays apart that share that key.  A key that cannot be read
+    /// fails the start where it is needed.
+    fn device_masque_restart(&self) -> Option<tunnel_masque::RestartSecret> {
+        let key = self
+            .device_masque
+            .then(|| std::fs::read(&self.device_tls_private_key).ok())??;
+        let listener = format!("{}\0{}", self.node_id, self.device_bind);
+        Some(tunnel_masque::RestartSecret::derive(
+            &key,
+            listener.as_bytes(),
+        ))
+    }
+
     fn base_listener_options(&self) -> Result<crate::ListenerSocketOptions, ConfigError> {
         let capacity = self.listener_capacity();
         Ok(crate::ListenerSocketOptions {
             device_masque: self.device_masque,
             device_masque_congestion: self.device_masque_congestion,
+            device_masque_restart: self.device_masque_restart(),
             // M6-C193: only consumer HTTP connections turn over; device
             // control and data sockets never do.
             consumer: tunnel_transport::AcceptedSocketOptions {
@@ -2477,6 +2543,8 @@ const MAX_CLUSTER_RECONCILE_SECONDS: u64 = 5;
 const MAX_CLUSTER_IDLE_TIMEOUT_SECONDS: u64 = 60;
 const MAX_CLUSTER_DRAIN_SECONDS: u64 = 30;
 const MAX_CLUSTER_CHECKPOINT_TIMEOUT_SECONDS: u64 = 2;
+/// What `cluster.peer_links` may be.
+const PEER_LINKS: std::ops::RangeInclusive<usize> = 16..=512;
 /// The one cluster-internal skew bound (M7-C173); the refusal text above
 /// names it, so a change to it must change that text.
 const MAX_CLUSTER_CLOCK_SKEW_SECONDS: u64 = tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS;
@@ -3307,6 +3375,22 @@ consumer_tls_private_key = "consumer-key.pem"
                 "{warning}"
             );
         }
+    }
+
+    #[test]
+    fn listener_memory_warning_follows_the_places() {
+        let config = ServeConfig::parse(&format!(
+            "listener_max_connections = 1024\n{}",
+            valid_toml()
+        ))
+        .expect("valid");
+        assert!(config.listener_memory_warning(None).is_none());
+        assert!(config.listener_memory_warning(Some(1_024)).is_none());
+        let warning = config.listener_memory_warning(Some(961)).expect("warns");
+        assert!(warning.contains("961 MiB"), "{warning}");
+        // The default suits every computer.
+        let config = ServeConfig::parse(valid_toml()).expect("valid");
+        assert!(config.listener_memory_warning(Some(256)).is_none());
     }
 
     /// M6-C153: the listener limit and refusal margin are configurable,
@@ -4423,6 +4507,31 @@ profiles = ["http-proxy-v1"]
             MAX_CLUSTER_CLOCK_SKEW_SECONDS,
             tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS
         );
+    }
+
+    /// M7-C223 and M7-C225: both are as before unless they are set, and
+    /// neither takes a number that no cluster can use.
+    #[test]
+    fn a_cluster_tolerates_and_widens_nothing_unless_told_to() {
+        let with = |line: &str| {
+            let toml = valid_cluster_toml().replace("[cluster]\n", &format!("[cluster]\n{line}\n"));
+            ServeConfig::parse(&toml).map(|config| config.cluster.expect("cluster"))
+        };
+        let unset = with("").expect("neither");
+        assert_eq!(unset.tolerated_unreachable_peers, 0);
+        assert_eq!(unset.peer_links, None);
+        for links in [16, 96, 512] {
+            let set = with(&format!("peer_links = {links}")).expect("in bounds");
+            assert_eq!(set.peer_links, Some(links));
+        }
+        for refused in [
+            "peer_links = 0",
+            "peer_links = 15",
+            "peer_links = 513",
+            "tolerated_unreachable_peers = 32",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

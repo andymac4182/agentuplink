@@ -96,7 +96,7 @@ impl ProxyIngress {
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));
-        let scoped = ScopedAdmission::for_limits(&limits);
+        let scoped = ScopedAdmission::for_limits(&limits, Arc::clone(&admission));
         let gate = Arc::new(GatedCatalog::new(relays.fixture.catalog.clone()));
         let state = HttpState {
             handle: relays.ingress.clone(),
@@ -841,14 +841,14 @@ async fn an_exit_that_registers_here_is_waited_for() {
     };
     let scope = OwnerScope::new(tenant_id(), exit);
     let here = claim(SOURCE_NODE, SOURCE_BOOT).await;
-    let coming = runtime.locate(scope, async |_| Custody::Coming).await;
+    let coming = runtime.locate(scope, None, async |_| Custody::Coming).await;
     assert!(matches!(
         coming,
         Err(PeerRuntimeError::OwnerNotReady { .. })
     ));
     let found = runtime.whereabouts(scope).await;
     assert!(matches!(found, Whereabouts::Here { new: true }));
-    let route = runtime.locate(scope, async |_| Custody::Held).await;
+    let route = runtime.locate(scope, None, async |_| Custody::Held).await;
     let route = route.expect("a route");
     assert!(route.is_local());
     assert_eq!(route.owner_token(), &here);
@@ -857,11 +857,11 @@ async fn an_exit_that_registers_here_is_waited_for() {
     release(here).await;
     let here = claim(SOURCE_NODE, SOURCE_BOOT).await;
     runtime.invalidate_routes_for_test(scope).await;
-    let held = runtime.locate(scope, async |_| Custody::Held).await;
+    let held = runtime.locate(scope, None, async |_| Custody::Held).await;
     assert_eq!(held.expect("a route").owner_token(), &here);
     release(here).await;
     let there = claim(DESTINATION_NODE, DESTINATION_BOOT).await;
-    let route = runtime.locate(scope, async |_| Custody::Coming).await;
+    let route = runtime.locate(scope, None, async |_| Custody::Coming).await;
     assert_eq!(route.expect("a route").owner_token(), &there);
     release(there).await;
     ingress.finish_all(WaitOutcome::Admitted, 0).await;

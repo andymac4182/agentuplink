@@ -415,6 +415,7 @@ async fn prepared_lifecycle_catalog() -> (HeldCatalog, Uuid, Uuid, DeviceIdentit
 
 #[tokio::test]
 async fn listener_failure_cancels_shared_relay_and_sibling() {
+    let fault = CancellationToken::new();
     let cancel = CancellationToken::new();
     let sibling_cancelled = Arc::new(AtomicBool::new(false));
     let sibling_seen = Arc::clone(&sibling_cancelled);
@@ -427,39 +428,45 @@ async fn listener_failure_cancels_shared_relay_and_sibling() {
     let failure = tunnel_transport::TransportError::Accept(std::io::Error::other(
         "synthetic listener failure",
     ));
-    let listener = spawn_transport_listener(cancel.clone(), async move { Err(failure) });
+    let listener =
+        spawn_transport_listener(cancel.clone(), fault.clone(), async move { Err(failure) });
     assert!(listener.await.expect("listener task joined").is_err());
     timeout(Duration::from_secs(1), sibling)
         .await
         .expect("sibling observed cancellation")
         .expect("sibling task joined");
+    assert!(fault.is_cancelled(), "not a planned stop");
     assert!(cancel.is_cancelled());
     assert!(sibling_cancelled.load(Ordering::Acquire));
 }
 
 #[tokio::test]
 async fn listener_unexpected_exit_is_typed_and_cancels_shared_relay() {
+    let fault = CancellationToken::new();
     let cancel = CancellationToken::new();
-    let listener = spawn_transport_listener(cancel.clone(), async { Ok(()) });
+    let listener = spawn_transport_listener(cancel.clone(), fault.clone(), async { Ok(()) });
     let result = listener.await.expect("listener task joined");
     assert!(matches!(
         result,
         Err(tunnel_transport::TransportError::Http(message))
             if message == "listener stopped unexpectedly"
     ));
+    assert!(fault.is_cancelled(), "not a planned stop");
     assert!(cancel.is_cancelled());
 }
 
 #[tokio::test]
 async fn listener_panic_is_typed_and_cancels_shared_relay() {
+    let fault = CancellationToken::new();
     let cancel = CancellationToken::new();
-    let listener = spawn_transport_listener(cancel.clone(), panic_listener());
+    let listener = spawn_transport_listener(cancel.clone(), fault.clone(), panic_listener());
     let result = listener.await.expect("listener task joined");
     assert!(matches!(
         result,
         Err(tunnel_transport::TransportError::Http(message))
             if message == "listener task panicked"
     ));
+    assert!(fault.is_cancelled(), "not a planned stop");
     assert!(cancel.is_cancelled());
 }
 
