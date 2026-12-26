@@ -113,6 +113,14 @@ impl Scanner {
         self.values = self.limits.values;
     }
 
+    /// What the value that has begun still lacks, as far as it said.
+    pub(crate) fn body_left(&self) -> usize {
+        match self.state {
+            State::Body { left } => left + 2,
+            _ => 0,
+        }
+    }
+
     pub(crate) fn scan(&mut self, input: &[u8]) -> Result<Scan, Violation> {
         let mut state = self.state;
         let mut at = 0;

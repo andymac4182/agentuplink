@@ -25,10 +25,12 @@ use crate::{
 
 /// Room for `*<count>\r\n` with one digit, which most commands have.
 const HEAD: usize = 4;
-/// Parcels a thread keeps for its next commands.
-const KEPT: usize = 32;
-/// A buffer that has grown beyond this is not kept.
-pub(crate) const KEPT_BYTES: usize = 16 * 1024;
+/// Parcels a thread keeps for its next commands, and the most room that their
+/// buffers have together.
+const KEPT: usize = 128;
+const KEPT_BYTES: usize = 256 * 1024;
+/// A buffer with more room than this is not kept.
+const KEPT_BUFFER: usize = 128 * 1024;
 
 /// What goes to the connection's task and comes back.
 pub(crate) struct Parcel {
@@ -64,17 +66,37 @@ pub(crate) struct Caller {
     sent: Arc<AtomicBool>,
 }
 
+struct Kept {
+    callers: Vec<Caller>,
+    bytes: usize,
+}
+
 thread_local! {
-    static CALLERS: RefCell<Vec<Caller>> = const { RefCell::new(Vec::new()) };
+    static KEPT_HERE: RefCell<Kept> = const {
+        RefCell::new(Kept {
+            callers: Vec::new(),
+            bytes: 0,
+        })
+    };
 }
 
 impl Caller {
     fn take() -> Self {
-        CALLERS
-            .try_with(|kept| kept.borrow_mut().pop())
+        KEPT_HERE
+            .try_with(|kept| {
+                let mut kept = kept.borrow_mut();
+                let caller = kept.callers.pop()?;
+                kept.bytes -= caller.room();
+                Some(caller)
+            })
             .ok()
             .flatten()
             .unwrap_or_else(Self::new)
+    }
+
+    fn room(&self) -> usize {
+        let parcel = self.parcel.as_deref();
+        parcel.map_or(0, |parcel| parcel.bytes.capacity())
     }
 
     fn new() -> Self {
@@ -127,13 +149,15 @@ impl Caller {
             return;
         };
         parcel.bytes.clear();
-        if parcel.bytes.capacity() > KEPT_BYTES {
-            parcel.bytes = Vec::with_capacity(512);
+        if parcel.bytes.capacity() > KEPT_BUFFER {
+            parcel.bytes = Vec::new();
         }
-        let _ = CALLERS.try_with(|kept| {
+        let room = parcel.bytes.capacity();
+        let _ = KEPT_HERE.try_with(|kept| {
             let mut kept = kept.borrow_mut();
-            if kept.len() < KEPT {
-                kept.push(self);
+            if kept.callers.len() < KEPT && kept.bytes + room <= KEPT_BYTES {
+                kept.bytes += room;
+                kept.callers.push(self);
             }
         });
     }
@@ -252,9 +276,16 @@ impl Request {
             // One digit, always there.
             parcel.bytes[head + 1] = b'0' + arguments as u8;
         } else {
-            let mut count = Vec::new();
-            push_number(&mut count, arguments);
-            let _ = parcel.bytes.splice(head + 1..head + 2, count);
+            // Make room for the other digits.
+            let more = digits(arguments) - 1;
+            let end = parcel.bytes.len();
+            parcel.bytes.resize(end + more, 0);
+            parcel.bytes.copy_within(head + 2..end, head + 2 + more);
+            let mut rest = arguments;
+            for digit in parcel.bytes[head + 1..=head + 1 + more].iter_mut().rev() {
+                *digit = b'0' + (rest % 10) as u8;
+                rest /= 10;
+            }
         }
     }
 
@@ -579,12 +610,21 @@ mod tests {
         drop(Request::new("SET").arg("secret").arg(vec![b'x'; 1 << 20]));
         let mut caller = Caller::take();
         let parcel = caller.parcel_mut().unwrap();
-        assert!(parcel.bytes.is_empty() && parcel.bytes.capacity() <= KEPT_BYTES);
+        assert!(parcel.bytes.is_empty() && parcel.bytes.capacity() <= KEPT_BUFFER);
         caller.keep();
         assert_eq!(frame(Request::new("PING")), b"*1\r\n$4\r\nPING\r\n");
         let kept: Vec<_> = (0..KEPT * 2).map(|_| Request::new("PING")).collect();
         drop(kept);
-        CALLERS.with(|callers| assert_eq!(callers.borrow().len(), KEPT));
+        KEPT_HERE.with(|kept| assert_eq!(kept.borrow().callers.len(), KEPT));
+        let large: Vec<_> = (0..9)
+            .map(|_| Request::new("SET").arg(vec![b'x'; 100_000]))
+            .collect();
+        drop(large);
+        KEPT_HERE.with(|kept| {
+            let kept = kept.borrow();
+            let room: usize = kept.callers.iter().map(Caller::room).sum();
+            assert!(kept.bytes == room && room <= KEPT_BYTES, "{room}");
+        });
     }
 
     #[test]

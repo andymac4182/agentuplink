@@ -43,7 +43,7 @@ use tokio::{
 use crate::{
     error::{Error, Kind, Sent, Stage, Violation},
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
-    request::{KEPT_BYTES, Parcel, Place, Reply, Request},
+    request::{Parcel, Place, Reply, Request},
 };
 
 /// How a [`Shared`] connection groups and bounds its work.
@@ -432,6 +432,10 @@ struct Driver<S> {
 /// What a quiet connection reads into, and a busy one.
 const QUIET_INPUT: usize = 2 * 1024;
 const BUSY_INPUT: usize = 32 * 1024;
+/// A batch's buffer with more room than this is not kept.
+const KEPT_OUT: usize = 32 * 1024;
+/// Most room made for the rest of a value before that has come.
+const AHEAD: usize = 64 * 1024;
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     fn new(
@@ -595,7 +599,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         self.written = 0;
         self.out.clear();
-        if self.out.capacity() > 2 * KEPT_BYTES {
+        if self.out.capacity() > KEPT_OUT {
             self.out = Vec::new();
         }
         Ok(true)
@@ -642,6 +646,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let (part, after) = rest.split_at(here);
             rest = after;
             if let Some(parcel) = &mut owed.parcel {
+                if !whole {
+                    let rest = self.scanner.body_left().min(AHEAD);
+                    parcel.bytes.reserve(part.len() + rest);
+                }
                 parcel.bytes.extend_from_slice(part);
             }
             if !whole {

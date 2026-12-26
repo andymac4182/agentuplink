@@ -595,3 +595,52 @@ async fn a_storm_mixes_nothing_up() {
     drop(shared);
     server.await.unwrap();
 }
+
+/// Both sides have room for a few bytes only, and the peer answers one
+/// command before it reads the next.
+#[tokio::test(start_paused = true)]
+async fn a_burst_gets_through_the_narrowest_pipe() {
+    for room in [1, 2, 4, 8, 16] {
+        let (ours, theirs) = duplex(room);
+        let shared = share_verified(ours, SharedConfig::default());
+        let mut redis = Peer(theirs);
+        tokio::spawn(async move {
+            for n in 0..9 {
+                redis.expect(&[&format!("GET {n}")]).await;
+                redis.say(&format!("$1\r\n{n}\r\n")).await;
+            }
+            redis.quiet().await;
+        });
+        let start = Instant::now();
+        let all: Vec<_> = (0..9).map(|n| ask(&shared, &format!("GET {n}"))).collect();
+        for (n, asked) in all.into_iter().enumerate() {
+            let reply = asked.await.unwrap().unwrap();
+            assert!(matches!(reply.value(), Value::Bulk(got) if got == n.to_string().as_bytes()));
+        }
+        assert!(start.elapsed() < Duration::from_millis(100), "{room}");
+    }
+}
+
+/// The silence counts from when a command began to leave, also when the peer
+/// takes it late, takes a part of it or takes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_write_is_silence_too() {
+    for (first, rest) in [(0, false), (5, false), (5, true)] {
+        let (ours, mut theirs) = duplex(8);
+        let shared = share_verified(ours, SharedConfig::default());
+        let start = Instant::now();
+        let asked = ask(&shared, "SET something");
+        let command = "*2\r\n$3\r\nSET\r\n$9\r\nsomething\r\n".len();
+        theirs.read_exact(&mut vec![0; first]).await.unwrap();
+        sleep(Duration::from_millis(1_400)).await;
+        if rest {
+            theirs
+                .read_exact(&mut vec![0; command - first])
+                .await
+                .unwrap();
+        }
+        let error = error_of(asked).await;
+        assert_eq!((error.sent(), error.timed_out()), (Sent::Unknown, true));
+        assert!(start.elapsed() <= Duration::from_millis(2_010));
+    }
+}
