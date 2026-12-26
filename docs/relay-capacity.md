@@ -152,10 +152,7 @@ stayed at 372.
 MiB over WebSocket, 222 over T3 Connect, 768 over HTTP/2 and 462 over HTTP/3.
 Calls that woke all of them within five seconds were all answered. When the
 relay was killed, all came back: after 6 s over WebSocket and HTTP/2, and 31 s
-over the other two, where main at `caf26bc4` took as long. Nothing here waits for
-a quiet time before it frees memory, so an exit cannot hold it with a little
-traffic; an unfinished WebSocket frame holds what has arrived of it, up to the
-same limit as before.
+over the other two, where main at `caf26bc4` took as long.
 
 Where the memory went, for each exit (KiB of heap):
 
@@ -180,6 +177,34 @@ reports 29 KB for an idle connection. It has one connection for each client
 where a session here has two, each with a certificate of the exit, a journal
 and credit for every stream. Resuming a TLS session is off on purpose, since
 every connection of an exit has to prove its key.
+
+#### Exits that mean harm
+
+An exit with a valid certificate can try to cost the relay more. Each attack ran
+for about 25 seconds on a fresh relay with 100 other exits, against main at
+`2a979a55` and with the changes above. Memory is what the attackers added.
+
+| Attack | Attackers | Main (MiB) | Now (MiB) | Relay cores, main | Now |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None: they answer pings and nothing else | 1,000 | 86 | 54 | 0.02 | 0.02 |
+| Messages one byte short of the limit that never end | 1,000 | 277 | 225 | 0.02 | 0.02 |
+| The same, one more byte every 50 ms | 500 | 138 | 111 | 0.20 | 0.19 |
+| A ping every 20 ms | 500 | 42 | 25 | 0.54 | 0.52 |
+| Pings whose answers are never read | 1,000 | 124 | 106 | 0.02 | 0.03 |
+| Joins and leaves at once, about 400 joins a second | 200 | 12 | 5 | 0.88 | 0.88 |
+| New QUIC keys every 20 ms | 500 | 42 | 20 | 0.52 | 0.50 |
+
+No other exit lost its session, and every call to them was answered. While
+500 attackers pinged, those calls took 6 to 9 ms at the median where they took 3
+to 4, on both versions: the relay, Redis, the attackers and the callers share four
+cores here. Seven attacks one after the other on one relay did not make it grow.
+What an attacker can hold is bounded by the limits on a message, which are the
+same as before, and nothing waits for a quiet time before it frees memory. A
+frame's whole length is reserved when its head arrives.
+
+400 real exits of each kind were also stopped in the middle of 64 KiB uploads,
+so that they read nothing for 35 seconds. The relay took 79 MiB over WebSocket (main:
+99), 96 over HTTP/3 (132), 116 over HTTP/2 (126) and 321 over T3 Connect (352).
 
 #### What could still go
 
@@ -278,5 +303,6 @@ scripts/relay-fleet.py --ws 4400 --h2 1000 --h3 10200 --t3 4400 --rate 180 \
 `fleet.toml` holds the first block of this page. Each step prints a line of
 JSON: `slowest_second` is the least number of answers in a whole second, and
 `back_seconds` says when each part of the exits was back. 20,000 exits need
-16 GB of memory and 20,000 open files for a process. `--drop` ends one
+16 GB of memory and 20,000 open files for a process. `--hostile holds,deaf` adds
+attackers, one kind after the other. `--drop` ends one
 process with all its exits at once and checks the others.
