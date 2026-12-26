@@ -313,11 +313,11 @@ impl ScopedAdmission {
     pub(super) async fn resume(
         &self,
         selection: &mut Selection,
-        relay: &Arc<Semaphore>,
         deadline: Instant,
     ) -> Result<OwnedSemaphorePermit, WaitRefusal> {
         let share = permit_by(&self.after_wait, deadline).await?;
-        let permit = permit_by(relay, deadline).await?;
+        let permit = self.line.place_again(deadline).await;
+        let permit = permit.ok_or(WaitRefusal::RelayFull)?;
         selection.permit.after_wait = Some(share);
         Ok(permit)
     }

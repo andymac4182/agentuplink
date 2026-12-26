@@ -2536,7 +2536,7 @@ pub(crate) async fn http_forward_route(
 /// `ANY /*path` in the HTTP-only proxy router.
 pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Request) -> Response {
     if websocket::is_opening(&request) {
-        return websocket::open(state, request).await;
+        return Box::pin(websocket::open(state, request)).await;
     }
     http_forward_route_inner(state, request, PublicForwardTarget::HttpProxy).await
 }
@@ -2809,7 +2809,7 @@ async fn resume_after_wait(
 ) -> Result<Waited, Response> {
     let permit = state
         .scoped_admission
-        .resume(&mut selection, &state.admission, wait.deadline())
+        .resume(&mut selection, wait.deadline())
         .await
         .map_err(|refusal| wait_refused(&mut wait, refusal))?;
     // The relay may have lost its cluster membership during the wait.
@@ -3033,12 +3033,36 @@ async fn owner_route(
     Ok(Some((peer, route)))
 }
 
+/// M3-11: a refused credential names the protected-resource metadata, so a
+/// standard MCP client can discover how to authenticate. The refusal itself is
+/// the one every route gives.
+fn refused_credential(
+    error: &OidcError,
+    exports: &HttpForwardExports,
+    oidc: &tunnel_catalog::OidcVerifier,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> Response {
+    let mut response = consumer_authentication_response(error, "http-forward");
+    if let Some(challenge) = authorization::bearer_challenge(
+        authorization::resource_origin(exports, headers, uri).as_deref(),
+        &authorization::resource_path(exports, uri),
+        error,
+        &authorization::scopes_supported(oidc),
+    ) {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge);
+    }
+    response
+}
+
 async fn http_forward_route_inner(
     state: HttpState,
     mut request: Request,
     target: PublicForwardTarget,
 ) -> Response {
-    let mut stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
+    let stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
@@ -3059,10 +3083,7 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     }
-    let Ok(mut permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
-    };
-    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    let (Some(_), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
         return gateway_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "AUTHORIZATION_UNAVAILABLE",
@@ -3076,6 +3097,53 @@ async fn http_forward_route_inner(
         Some(addressed) => Cow::Owned(format!("Bearer {}", addressed.bearer)),
         None => Cow::Borrowed(bearer(headers)),
     };
+    // The caller is known before the call takes a place here, so a request
+    // without a valid token never holds one.
+    let (claims, permit) = match state.enter(oidc, &authorization).await {
+        Ok(entered) => entered,
+        Err(NotEntered::Full) => return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS),
+        Err(NotEntered::Unready) => return cluster_unready_error(),
+        Err(NotEntered::Refused(error)) => {
+            return refused_credential(&error, &exports, oidc, headers, request.uri());
+        }
+    };
+    drop(authorization);
+    // What a running call needs is large, and a waiting one does without it.
+    let known = KnownCall {
+        exports,
+        target,
+        addressed,
+        claims,
+        permit,
+        stage_start,
+    };
+    Box::pin(forward_with_place(state, request, known)).await
+}
+
+/// A call whose caller is known and which has one of the relay's places.
+struct KnownCall {
+    exports: HttpForwardExports,
+    target: PublicForwardTarget,
+    addressed: Option<Addressed>,
+    claims: tunnel_catalog::ValidatedClaims,
+    permit: OwnedSemaphorePermit,
+    stage_start: Option<Instant>,
+}
+
+async fn forward_with_place(state: HttpState, request: Request, known: KnownCall) -> Response {
+    let KnownCall {
+        exports,
+        target,
+        addressed,
+        claims,
+        mut permit,
+        mut stage_start,
+    } = known;
+    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+        return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched");
+    };
+    let proxy_only = is_http_proxy_only(&exports);
+    let headers = request.headers();
     // Parse the selector once. Keep malformed-target errors behind the
     // bearer challenge. Only a scoped and verified request can combine the
     // identity and selection reads, and a group's only on a local-only relay.
@@ -3121,7 +3189,7 @@ async fn http_forward_route_inner(
                     operation: crate::HTTP_FORWARD_OPERATION,
                     owner: state.peer.is_some(),
                 };
-                oidc.authenticate_for_service(&**catalog, &authorization, None, query)
+                oidc.resolve_for_service(&**catalog, claims, None, query)
                     .await
             }
             (
@@ -3142,42 +3210,20 @@ async fn http_forward_route_inner(
                 let query = tunnel_catalog::ServiceQuery::Group(
                     super::exit_node_group::group_query(*service_id, *group, *workload, &caps),
                 );
-                let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
+                let verify = oidc.resolve_for_service(&**catalog, claims, None, query);
                 match budget.run(verify).await {
                     Ok(auth) => auth,
                     Err(response) => return response,
                 }
             }
             _ => oidc
-                .authenticate_for_scope(
-                    &**catalog,
-                    &authorization,
-                    None,
-                    crate::HTTP_FORWARD_OPERATION,
-                )
+                .resolve_for_scope(&**catalog, claims, None, crate::HTTP_FORWARD_OPERATION)
                 .await
                 .map(|v| (v, None)),
         };
     let (validated, read) = match authentication {
         Ok(value) => value,
-        Err(error) => {
-            // M3-11: a refused credential names the protected-resource
-            // metadata, so a standard MCP client can discover how to
-            // authenticate.  The refusal itself is unchanged.
-            let mut response = consumer_authentication_response(&error, "http-forward");
-            let origin = authorization::resource_origin(&exports, headers, request.uri());
-            if let Some(challenge) = authorization::bearer_challenge(
-                origin.as_deref(),
-                &authorization::resource_path(&exports, request.uri()),
-                &error,
-                &authorization::scopes_supported(oidc),
-            ) {
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, challenge);
-            }
-            return response;
-        }
+        Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
     };
     let (pinned, candidates) = match (proxy.as_ref().map(|(t, _)| t.selector), group_budget, read) {
         (_, _, None) => (None, None),
@@ -3331,6 +3377,16 @@ async fn http_forward_route_inner(
             }
         }
     };
+    // The grant was read after the wait, and the token's key can have been
+    // withdrawn during it.
+    if let Some(wait) = &mut wait
+        && let Err(error) = oidc.identify(&format!("Bearer {bearer_token}"))
+    {
+        let headers = request.headers();
+        let response = refused_credential(&error, &exports, oidc, headers, request.uri());
+        wait.refused(response.status());
+        return response;
+    }
     let (mut parts, mut body) = request.into_parts();
     let is_http_proxy = proxy_path.is_some();
     let mut retry = Retry::default();
@@ -7071,5 +7127,46 @@ mod interruption_tests {
                 execution: Execution::NotDispatched,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod waiting_size_tests {
+    use super::*;
+
+    fn size2<A, B, R>(_: impl Fn(A, B) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    fn size3<A, B, C, R>(_: impl Fn(A, B, C) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    fn size4<A, B, C, D, R>(_: impl Fn(A, B, C, D) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    fn size5<A, B, C, D, E, R>(_: impl Fn(A, B, C, D, E) -> R) -> usize {
+        size_of::<R>()
+    }
+
+    /// A handler is allocated whole when its request comes in, and a thousand
+    /// may wait for a place. What only a running call needs comes later.
+    #[test]
+    fn a_waiting_call_is_small() {
+        let sizes = [
+            ("proxy", size2(http_proxy_route)),
+            ("service", size3(http_forward_route)),
+            ("devices", size2(super::super::list_devices)),
+            ("services", size3(super::super::list_services)),
+            ("echo", size4(super::super::echo)),
+            ("stream", size4(super::super::echo_stream)),
+            ("descriptor", size4(super::super::fs::serve_descriptor)),
+            ("session", size5(super::super::fs::upgrade_session)),
+        ];
+        println!("{sizes:?}, running {}", size3(forward_with_place));
+        for (name, size) in sizes {
+            assert!(size <= 4_096, "{name} takes {size} bytes");
+        }
     }
 }
