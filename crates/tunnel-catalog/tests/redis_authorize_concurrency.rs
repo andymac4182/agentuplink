@@ -36,7 +36,7 @@ use uuid::Uuid;
 const INCARNATION: &str = "m7-authorize-concurrency";
 const MAX_RESP_FRAME: usize = 8 * 1024 * 1024;
 const MAX_RESP_ITEMS: usize = 16_384;
-const MAX_PROXY_CONNECTIONS: usize = 16;
+const MAX_PROXY_CONNECTIONS: usize = 2 * (1 + tunnel_catalog::LANE_CONNECTIONS);
 const UNRELATED_AUTHORIZATION_DEADLINE: Duration = Duration::from_millis(250);
 const PROXY_IO_DEADLINE: Duration = Duration::from_secs(5);
 
