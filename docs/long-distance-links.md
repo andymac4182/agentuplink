@@ -101,10 +101,10 @@ connection then needed 15 to 18 seconds to reach full speed, and the relay
 refused calls until then ([M6-C824](tasks.md)).
 
 `until-loss` is an opt-in that keeps a long connection on Reno, which has no
-such test. After the first confirmed loss it returns to CUBIC. **We have not
-measured yet whether it stops the refusals, or what it does to other traffic on
-a narrow link.** It is off by default. Each end controls only what it sends,
-so set both:
+such test. After the first confirmed loss it returns to CUBIC. **In our trials it
+prevented the collapses, but it did not make every cold start fast**
+([results](#what-the-trials-showed)). It is off by default. Each end controls
+only what it sends, so set both:
 
 ```toml
 # relay.toml, top level: replies to the exits
@@ -157,6 +157,35 @@ ss -ti state established '( sport = :9443 or dport = :9443 )'
 A connection that it changed shows `reno` in place of `cubic`. Then read the
 counters: [`tcp_start` in the exit's status](runtime.md#reconnecting-connect)
 and [`tunnel_relay_tcp_start` on the relay](production-monitoring.md#how-tcp-device-sockets-started).
+
+### What the trials showed
+
+46 pairs of 20-second cold starts on 26 December 2026, over WebSocket. The delay
+was 200 ms on the caller leg and on the exit leg, with no loss. Callers asked
+for 1,050 calls/s with 64 KiB each way.
+
+| | `system` | `until-loss` |
+| --- | ---: | ---: |
+| Calls answered, median | 18,300 | 18,340 |
+| Calls answered, worst trial | 2,038 | 13,617 |
+| Trials with under 5,000 answered | 8 | 0 |
+| Calls refused, all trials | 5,494 | 9 |
+| Trials that failed our rule | 13 | 9 |
+
+**It did not pass the rule we set beforehand.** A trial failed if it refused
+more than 1,000 calls or needed more than 10 seconds to reach 95% of the rate.
+The 9 failures with `until-loss` were slow starts that still answered at least
+13,617 calls. In some of them the caller's own connection, which the setting
+does not cover, had left slow start early. We chose the 5,000 line after seeing
+the results, so treat it as a description and not as a test. The run was stopped
+after 92 of 120 planned trials.
+
+One pair on each of six harder 200 ms links showed no large harm. They had a
+short queue at 100 Mbit/s and 1 Gbit/s, 0.1% and 1% loss, varying delay, and
+another CUBIC flow at 100 Mbit/s. On both 100 Mbit/s links `until-loss` refused more calls: 139
+against 91, and 118 against 36 beside the other flow. The host was busy and one
+pair cannot show a small difference. **It does not help a link that loses
+packets.** There, try [HTTP/3 with BBR](device-transports.md#choose-the-http3-congestion-controller).
 
 ## Choose a size
 
