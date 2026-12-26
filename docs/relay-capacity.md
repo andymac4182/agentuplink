@@ -108,6 +108,40 @@ at once.
 When 1,000 or 2,000 exits of one kind dropped at the same moment, the
 others kept their sessions.
 
+### What one join costs
+
+Processor time for one exit that joins, in milliseconds, on the machine above on December 26, 2026.
+Each kind joined alone, slowly enough that no attempt was wasted.
+
+| | Relay | Redis | The exit itself |
+| --- | ---: | ---: | ---: |
+| WebSocket, HTTP/2 | 2.1 | 0.2 to 0.6 | 2.3 to 6.9 |
+| T3 Connect | 2.7 | the same | the same |
+| HTTP/3 | 3 to 3.4 | the same | the same |
+
+About 41% of the relay's part of a WebSocket join is certificates, signatures,
+key exchange and hashing, and 19% is the network in the system. Over HTTP/3
+these are 29% and 16%, and QUIC itself takes 17%. Redis calls are 2% to 3% and
+the task that owns the sessions needs 0.08 ms. So 1,000 joins a second over HTTP/3 take
+about three cores of the relay. A fleet of 20,000 in the mix above takes about
+145 s of processor time with its exits, more than 30 s on four cores that
+they share with the relay.
+
+### Why a returning exit does a whole handshake
+
+TLS session tickets would let an exit that comes back skip the certificates.
+They stay off:
+
+* They save about a fifth to a quarter of the relay's part, by estimate. The
+  key exchange stays, and so does all that is not TLS.
+* After a crash they only help if their key outlives the relay. Whoever takes
+  that key and a ticket can pose as the exit that the ticket was given to. Today nobody can
+  without the exit's own private key.
+* Every connection of an exit has to prove its key. A ticket proves that it once did.
+
+An exit has two HTTP/3 connections. Carrying both sessions in one
+would save a whole handshake for each join. It needs a new protocol feature (M6-C918).
+
 ### Memory for an exit
 
 The relay's whole memory with 1,000 idle exits of one kind, for each exit:
