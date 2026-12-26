@@ -84,6 +84,34 @@ jobs:
           npm ci --ignore-scripts
           npm audit --audit-level=high
 
+  machine-manager:
+    name: Machine manager (Redis, Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: packages/machine-manager
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/start-redis
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: packages/machine-manager/package-lock.json
+      - run: npm ci --ignore-scripts
+      # Without a Redis nearly every test is skipped and the run still passes.
+      - name: Check types and run every test
+        shell: bash
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:6379/
+          MACHINES_TEST_DOCKER: "1"
+        run: |
+          npm run check | tee "$RUNNER_TEMP/machine-manager.log"
+          grep -E "^(ℹ|#) skipped 0$" "$RUNNER_TEMP/machine-manager.log"
+
   role-sdk:
     name: Node relay, exit node and caller SDK
     runs-on: ubuntu-24.04
