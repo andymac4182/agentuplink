@@ -59,10 +59,13 @@ async fn connect_with(mode: Mode) {
     let router = router.route("/v1/device/control", axum::routing::get(control));
     let mut candidate = candidate.serve(listener, router, tls);
     let options = crate::ConnectOptions::new(config.clone());
-    timeout(WITHIN, connect_m2(options, HttpHandlers::default()))
-        .await
-        .expect("connect is bounded")
-        .expect_err("the data socket is refused");
+    timeout(
+        WITHIN,
+        connect_m2(options, HttpHandlers::default(), &AtomicBool::new(false)),
+    )
+    .await
+    .expect("connect is bounded")
+    .expect_err("the data socket is refused");
     let dials = candidate.script.dials.load(Ordering::SeqCst) as u64;
     assert!(dials > 0);
     let expected = (mode == Mode::UntilLoss).then_some(1 + dials);
