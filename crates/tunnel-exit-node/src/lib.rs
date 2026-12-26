@@ -1145,12 +1145,6 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
         result = send_control_direct(&mut control, &hello) => result?,
     }
     let welcome = receive_welcome(&mut control, hello.message_id(), &options.cancellation).await?;
-    if welcome.protocol_major != PROTOCOL_MAJOR {
-        return Err(ClientError::Protocol(format!(
-            "relay selected unsupported protocol major {}",
-            welcome.protocol_major
-        )));
-    }
     let session = SessionInfo {
         session_id: welcome.session_id.clone(),
         epoch: welcome.epoch,
@@ -1588,6 +1582,14 @@ async fn receive_welcome(
                             return Err(ClientError::Protocol(
                                 "WELCOME reply_to does not match HELLO".to_owned(),
                             ));
+                        }
+                        // As final as the close that refuses this client's
+                        // version: the next attempt meets the same relay.
+                        if welcome.protocol_major != PROTOCOL_MAJOR {
+                            return Err(ClientError::ProtocolUnsupported(format!(
+                                "relay selected unsupported protocol major {}",
+                                welcome.protocol_major
+                            )));
                         }
                         return Ok(welcome);
                     }

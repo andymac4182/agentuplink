@@ -3851,6 +3851,83 @@ mod tests {
         }
     }
 
+    /// M6-C895: a relay of another version, met after a good session, says so
+    /// in its WELCOME or in its close.  Both end the exit.  A WELCOME had been
+    /// taken for a violation, which a device that has served retries for good.
+    #[tokio::test]
+    async fn a_relay_of_another_version_ends_a_reconnect_both_ways() {
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::{
+            Message,
+            protocol::{CloseFrame, frame::coding::CloseCode},
+        };
+        let welcome = |major: u16| {
+            let text = serde_json::json!({
+                "type": "WELCOME",
+                "message_id": "welcome",
+                "reply_to": "hello",
+                "session_id": "session",
+                "epoch": "1",
+                "protocol_major": major,
+                "protocol_minor": 0,
+                "generation": "1",
+                "connection_id": "connection",
+                "attachment_ticket": "ticket",
+                "max_frame_payload": 65_536,
+                "max_control_message": 32_768,
+                "heartbeat_interval_ms": "15000",
+                "heartbeat_timeout_ms": "45000",
+            });
+            Message::Text(text.to_string().into())
+        };
+        let close = Message::Close(Some(CloseFrame {
+            code: CloseCode::from(tunnel_protocol::CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE),
+            reason: tunnel_protocol::CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON.into(),
+        }));
+        let answer = async |answer: Message| {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (relay, exit) = tokio::join!(
+                async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut relay = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    relay.send(answer).await.unwrap();
+                    relay
+                },
+                async { tokio_tungstenite::connect_async(url).await.unwrap().0 }
+            );
+            let mut exit = crate::ClientWebSocket::from(exit);
+            let result =
+                crate::receive_welcome(&mut exit, "hello", &CancellationToken::new()).await;
+            drop(relay);
+            result
+        };
+        // The control: the same WELCOME of this version is taken.
+        let taken = answer(welcome(crate::PROTOCOL_MAJOR)).await;
+        assert!(taken.is_ok(), "{taken:?}");
+
+        let mut unattended = policy(1_000, 60_000, 0);
+        unattended.tolerance.resilience = Resilience::Unattended;
+        let now = tokio::time::Instant::now();
+        for refusal in [welcome(crate::PROTOCOL_MAJOR + 1), close] {
+            let error = answer(refusal).await.expect_err("another version");
+            let error = SupervisorError::from_client(error);
+            assert_eq!(error.cause, Cause::ProtocolUnsupported);
+            assert_eq!(error.code(), "PROTOCOL_ERROR");
+            assert!(!error.retryable);
+            for policy in [&policy(1_000, 60_000, 0), &unattended] {
+                let mut state = ReconnectState::default();
+                let ready = Some(std::time::Duration::from_secs(60));
+                let lost = state.decide(policy, Cause::TransportError, ready, now, 0);
+                assert!(matches!(lost, ReconnectDecision::Retry { .. }), "{lost:?}");
+                assert_eq!(
+                    state.decide(policy, error.cause, None, now, 0),
+                    ReconnectDecision::Exit
+                );
+            }
+        }
+    }
+
     /// Review round 2, item 2: an endpoint whose certificate this client
     /// cannot validate, and a key-proof terminator without TLS 1.3, say
     /// nothing about the device. For an unattended host they are retried
