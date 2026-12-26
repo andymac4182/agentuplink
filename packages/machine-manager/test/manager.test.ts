@@ -1060,15 +1060,17 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     await Promise.all(crowd);
     assert.equal(Object.keys(await w.store.customer('acme')).filter((it) => /^x\d/u.test(it)).length, 10);
 
-    // Someone is always faster.
+    // Someone is always faster, or so it looks: what is there never reads the same twice.
+    const settled = await redis.get(key);
+    await redis.set(key, Buffer.from([...Buffer.from('{"odd":"'), 0xff, ...Buffer.from('"}')]));
     let tries = 0;
     await assert.rejects(w.store.changeCustomer('acme', (found) => {
       tries += 1;
-      void redis.set(key, JSON.stringify({ ...found, faster: tries }));
       return { ...found, slower: 1 } as Customer;
     }), refused('unavailable'));
     assert.ok(tries > 10 && tries < 500, String(tries));
     assert.equal('slower' in await w.store.customer('acme'), false);
+    await redis.set(key, settled ?? '');
 
     // It breaks off right after the first step, and whoever has settings is on the list by then.
     await redis.rPush(`{machines:${w.namespace}:new}:customer`, 'no text');
