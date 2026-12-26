@@ -355,6 +355,26 @@ relay to itself, set the reserve to `0`, or raise `max_pending_operations`.
 The reserve is not a limit for each tenant. One tenant can still fill the relay
 with calls to many exits that are not full.
 
+### When the relay itself is full
+
+A relay runs `max_pending_operations` calls at once and refuses the next one
+with `429 ADMISSION_LIMIT`. Every running call may be waiting for Redis. At
+1,000 calls a second, a silence of 1.2 seconds therefore refuses about 1,000
+calls with the default of 128.
+
+`max_waiting_calls` lets such calls wait instead, up to 2 seconds, in a line of
+that length. It can be 0 to 8,192. The default is 0, which refuses at once. It
+covers the HTTP proxy, MCP, the echo routes, the filesystem and the lists of
+devices and services.
+
+- A waiting call holds its request head, at most 32 KiB. The relay has read no
+  body and asked Redis nothing for it.
+- Free places go round the callers that wait, one each in turn. In a full line
+  a caller with fewer waiting calls displaces the newest call of the caller with
+  the most, which gets the `429`.
+- Calls that waited for a full exit get every other place while both kinds wait.
+- A call leaves the line when its caller goes away.
+
 When permits run short, the last ones go to exits with few open calls. An exit
 gets another call only while it has at most eight open for each permit that is
 still free, and one with no open call needs only a free permit. Without this,
