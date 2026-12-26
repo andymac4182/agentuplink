@@ -35,9 +35,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 TRANSPORTS = {"ws": "websocket", "h2": "masque-h2", "h3": "masque"}
-# What an exit says when it was caught in the moment that this is about. The
-# second is the end of its own wait, where the relay said nothing.
-CAUGHT = ("DATA_READY", "handshake deadline exceeded")
+# What an exit says when it was caught in the moment that this is about: the
+# relay closed its control socket, sent another word, or said nothing in time.
+CAUGHT = ("data attachment failed", "expected DATA_READY", "handshake deadline exceeded")
 # Redis is a slow way off, so that a join takes about a second and a silence
 # finds exits in each of its steps. The relay waits 2 s for an answer.
 REDIS_MS, SILENT, BETWEEN = 100, 2.2, 1.0

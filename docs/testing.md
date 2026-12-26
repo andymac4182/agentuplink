@@ -151,6 +151,24 @@ on an Apple M1 Pro one lookup had a median of 3.2 to 3.3 µs and a mean of
 3.5 to 4.7 µs, with and without those sockets. The limit of 2,000 samples a second
 is then about 1% of one CPU.
 
+## Published exits against today's relay
+
+People run the exit they once downloaded, and a relay can end it for good with
+one word that it doesn't know. `scripts/published-exits-verify.py` runs the
+programs of published versions against today's relay, 20 of each version over
+WebSocket, HTTP/2 and HTTP/3. While they join, Redis falls silent four times,
+and the relay stops, dies or loses six devices. Afterwards each exit has to
+answer a call and none may have ended. It takes about three minutes, and its
+first lines say how to build what it needs.
+
+Run it before a release, and for any change to what the relay says to an exit
+or to when it closes a socket. Take the versions of the running servers, which
+[the run sheet](t3-connect-run-sheet.md) names, and the newest release. T3
+Connect machines join in another way and are not part of it.
+
+On December 27, 2026 it found that a planned stop ended 21 of 120 joining exits
+of `4642aa7a` and `634a94ff` for good, on main `e68a99de` (task row M6-C939).
+
 ## Repeatable M7 harness commands
 
 Build the workspace binaries with `cargo build --workspace --locked` before
