@@ -33,6 +33,10 @@ const PER_CLIENT: usize = 96;
 /// One client leaves a host's other clients some room.
 const PER_CLIENT_AND_TUNNEL: usize = 32;
 const CONNECTIONS_PER_CLIENT: usize = 256;
+/// Of these, what CONNECT may hold.  Such a connection can last a day, and a
+/// host's service needs streams too.
+const CONNECTS_PER_ACCOUNT: usize = 64;
+const CONNECTS_PER_TUNNEL: usize = 24;
 
 /// Sockets that have not proved a key yet, of the relay's 32: a network a
 /// connector enrolled from, and every other network together.
@@ -80,6 +84,8 @@ enum Share {
     Client(Network),
     ClientOfTunnel(Network, Uuid),
     Connections(Network),
+    ConnectsOfAccount(Uuid, Arc<str>),
+    ConnectsOfTunnel(Uuid),
     /// `None` is every network no connector enrolled from.
     Sockets(Option<Network>),
     /// A connector's socket for as long as it lasts.
@@ -174,18 +180,49 @@ impl Shares {
         account: &str,
         tunnel: Uuid,
     ) -> Option<Held> {
+        self.stream_and(client, tenant, account, tunnel, &[])
+    }
+
+    /// One connection that an account makes through a host of its own.
+    pub fn connect(
+        &self,
+        client: IpAddr,
+        tenant: Uuid,
+        account: &str,
+        tunnel: Uuid,
+    ) -> Option<Held> {
+        let more = [
+            (
+                Share::ConnectsOfAccount(tenant, account.into()),
+                CONNECTS_PER_ACCOUNT,
+            ),
+            (Share::ConnectsOfTunnel(tunnel), CONNECTS_PER_TUNNEL),
+        ];
+        self.stream_and(client, tenant, account, tunnel, &more)
+    }
+
+    fn stream_and(
+        &self,
+        client: IpAddr,
+        tenant: Uuid,
+        account: &str,
+        tunnel: Uuid,
+        more: &[(Share, usize)],
+    ) -> Option<Held> {
         let client = Network::of(client);
         let tenants = *self.tenants.borrow();
         let reserved = (RESERVED / tenants).min(RESERVED_PER_TENANT);
         let common = PUBLIC - reserved * tenants;
         let place = |place| {
-            self.take(vec![
+            let mut wanted = vec![
                 place,
                 (Share::Account(tenant, account.into()), PER_ACCOUNT),
                 (Share::Tunnel(tunnel), PER_TUNNEL),
                 (Share::Client(client), PER_CLIENT),
                 (Share::ClientOfTunnel(client, tunnel), PER_CLIENT_AND_TUNNEL),
-            ])
+            ];
+            wanted.extend_from_slice(more);
+            self.take(wanted)
         };
         place((Share::Reserved(tenant), reserved)).or_else(|| place((Share::Common, common)))
     }
@@ -266,6 +303,20 @@ mod tests {
         drop(held);
         assert!(shares.counts.0.borrow().is_empty());
         assert!(take("203.0.113.9", "ann", one).is_some());
+    }
+
+    #[test]
+    fn connections_leave_a_hosts_service_room() {
+        let shares = Shares::new(100);
+        let (tenant, tunnel) = (Uuid::new_v4(), Uuid::new_v4());
+        let client = ip("203.0.113.9");
+        let held: Vec<_> = (0..PER_TUNNEL)
+            .filter_map(|_| shares.connect(client, tenant, "ann", tunnel))
+            .collect();
+        assert_eq!(held.len(), CONNECTS_PER_TUNNEL);
+        assert!(shares.stream(client, tenant, "ann", tunnel).is_some());
+        drop(held);
+        assert!(shares.connect(client, tenant, "ann", tunnel).is_some());
     }
 
     #[test]
