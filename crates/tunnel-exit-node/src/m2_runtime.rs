@@ -162,7 +162,7 @@ const M2_EVENT_CAPACITY: usize = 256;
 const M2_CARRIER_QUEUE_FRAMES: usize = 128;
 /// Large DATA waits with its own stream while this much is queued for the
 /// writer, so that a frame of another stream has little ahead of it: at
-/// 300 Mbit/s this is 7 ms (M6-C931). The writer sends it in less time than
+/// 300 Mbit/s this is 7 ms (M6-C948). The writer sends it in less time than
 /// the actor may need to queue more, so it doesn't slow a transfer down.
 const M2_BULK_QUEUE_BYTES: usize = 256 * 1024;
 /// DATA with a larger payload than this is part of a transfer.

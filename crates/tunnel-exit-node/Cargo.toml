@@ -71,7 +71,7 @@ tunnel-fs-provider = { path = "../tunnel-fs-provider" }
 # exports are declared unsupported on Windows, where `tunnel-fs-host`
 # compiles to that declaration alone and this connector serves no session.
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
-# Limits what the kernel keeps unsent of a device socket (M6-C931).
+# Limits what the kernel keeps unsent of a device socket (M6-C948).
 socket2 = { version = "0.6.7", features = ["all"] }
 
 [target.'cfg(unix)'.dependencies]
