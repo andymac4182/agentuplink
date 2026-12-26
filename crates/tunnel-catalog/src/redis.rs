@@ -1626,6 +1626,55 @@ impl RedisCatalog {
         ))
     }
 
+    /// Replace the capabilities of an existing service of an active device
+    /// (M6-C867), and return its new version. `read` is the record the new
+    /// capabilities were made from; if another writer changed it since,
+    /// nothing is written. The exit group is indexed, so it cannot change
+    /// here.
+    pub async fn replace_service_capabilities(
+        &self,
+        read: &ServiceSpec,
+        capabilities: &serde_json::Value,
+    ) -> Result<u64, CatalogError> {
+        if !capabilities.is_object()
+            || capabilities.get("exit_node_group_id") != read.capabilities.get("exit_node_group_id")
+        {
+            return Err(CatalogError::InvalidInput("service capabilities"));
+        }
+        let reply: Vec<String> = self
+            .eval(
+                &format!(
+                    "{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_REPLACE_SERVICE_CAPABILITIES_BODY}"
+                ),
+                &[
+                    self.fixture_seed_guard_key(),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                    self.catalog_generation_key(),
+                    self.tenant_key(read.tenant_id),
+                    self.device_key(read.tenant_id, read.device_id),
+                    self.service_key(read.tenant_id, read.device_id, read.service_id),
+                ],
+                &[
+                    self.configured_incarnation()?.to_owned(),
+                    bound_run_id().to_owned(),
+                    read.version.to_string(),
+                    serde_json::to_string(capabilities)?,
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("none") => Err(CatalogError::NotFound),
+            Some("changed") => Err(CatalogError::Conflict(
+                "the service changed while this command ran; run it again",
+            )),
+            Some("ok") if reply.len() == 2 => parse_u64_decimal(&reply[1]),
+            _ => Err(day2_reply(&reply).err().unwrap_or_else(|| {
+                CatalogError::Serialization("invalid Redis service change reply".into())
+            })),
+        }
+    }
+
     /// Whether a device record exists and is active (M6-C31): `None` when it
     /// does not exist.  `set-grant` refuses a device that is not active,
     /// because `upsert_grant` requires only that the device exists and a
@@ -5688,6 +5737,20 @@ redis.call('HSET', KEYS[7], 'tenant_id', ARGV[3], 'device_id', ARGV[4], 'service
 redis.call('SADD', KEYS[8], ARGV[5])
 commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
+"#;
+
+/// KEYS[5] tenant, [6] device, [7] service. ARGV[3] the version that was
+/// read, [4] capabilities JSON.
+const SCRIPT_REPLACE_SERVICE_CAPABILITIES_BODY: &str = r#"
+if h(KEYS[5], 'active') ~= '1' then return {'tenant'} end
+if h(KEYS[6], 'active') ~= '1' then return {'device'} end
+if h(KEYS[7], 'active') ~= '1' then return {'none'} end
+if decimal_compare(h(KEYS[7], 'version'), ARGV[3]) ~= 0 then return {'changed'} end
+local version = decimal_increment(ARGV[3])
+if not version then return {'overflow'} end
+redis.call('HSET', KEYS[7], 'capabilities', ARGV[4], 'version', version)
+commit_generation(KEYS[4], next_generation, group_index)
+return {'ok', version}
 "#;
 
 /// The record rules of [`RedisCatalog::add_user`], applied before any Redis
