@@ -1812,6 +1812,38 @@ relay built before that accepted RSA and ECDSA. Without this check the first
 sign is a relay that exits on every start. `check-serve-config` does not
 cover it, because it reads no credential.
 
+**Look for settings that no longer load (M6-C899).** A relay or an exit node
+whose file still has one of these refuses to start. Before step 1 run the
+**new** binaries' `tunnel-relay check-serve-config --config PATH` on the relay
+host and `tunnel-exit-node config check --config PATH` on each device host;
+both refuse such a file and change nothing.
+
+- `subscribe_ms`, in an exit node's `[exports.ID.acp.deadlines]`: set
+  `connection_subscribe_ms` and `session_subscribe_ms` to its value. The error
+  gives the line and not the name.
+- The commands `tunnel-relay check-config` and `tunnel-exit-node check-config`
+  are gone from both programs. The two commands above check the files that are
+  used; `tunnel-authority check-config` stays.
+- 23 second names in a relay's `[cluster]`. The error gives the name:
+
+| Set this | It no longer loads as |
+|---|---|
+| `peer_bind` | `peer_udp_bind`, `private_peer_bind` |
+| `peer_tls_cert_chain` | `peer_cert_chain` |
+| `peer_tls_private_key` | `peer_private_key` |
+| `peer_tls_client_ca` | `peer_client_ca` |
+| `membership_signer_public_key_path` | `membership_signer_public_key`, `membership_public_key_path` |
+| `membership_signer_key_id` | `membership_signer_public_key_id`, `membership_publisher_key_id` |
+| `membership_signer_trust_path` | `membership_signer_trust_bundle`, `membership_signer_trust_bundle_path`, `membership_trust_bundle_path` |
+| `checkpoint_authority_endpoint` | `checkpoint_authority_url` |
+| `checkpoint_authority_trust_path` | `checkpoint_authority_trust_bundle`, `checkpoint_authority_trust_bundle_path` |
+| `membership_version_state_path` | `membership_state_path`, `membership_version_state_file` |
+| `endpoint_policy` | `private_endpoint_policy`, `signed_endpoint_policy` |
+| `node_id` | `node_identity` |
+| `membership_refresh_seconds` | `membership_refresh_interval_seconds` |
+| `membership_reconcile_seconds` | `membership_revalidation_seconds` |
+| `checkpoint_timeout_seconds` | `checkpoint_request_timeout_seconds` |
+
 1. Stop the service (`systemctl stop`, or `launchctl bootout`). Stopping a
    relay ends the device sessions it owns; the devices back off and
    reconnect by themselves when it returns (measured: under a second after
