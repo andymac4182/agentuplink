@@ -298,6 +298,8 @@ const INITIAL_ATTACHMENT_PURPOSE: &str = "initial";
 const CLEANUP_QUEUE_CAPACITY: usize = 64;
 const CLEANUP_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 const CLEANUP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Why a planned stop of the relay closes its sessions.
+const SHUTDOWN_REASON: &str = "SHUTDOWN";
 /// Owner tokens released at once by a direct (post-worker) release: about
 /// 1024 tokens at 20 ms each against a remote Redis fit the 5 s shutdown
 /// budget only when released concurrently (task row M6-C187).
@@ -3384,6 +3386,11 @@ struct QueueUsage {
 }
 
 impl QueueBudget {
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> usize {
+        self.usage.bytes.load(Ordering::Acquire)
+    }
+
     fn new(limit: usize) -> Self {
         Self::with_control_reserve(limit, RESERVED_CONTROL_BYTES.min(limit / 2))
     }
@@ -4913,7 +4920,8 @@ struct RecoveryRuntime {
 /// are other tasks, each with a queue of frames that were admitted before.
 /// They check this before each write, so an exit that is revoked, or whose
 /// owner lease is lost, gets no more than the frame already being written.
-/// Dropping the session ends it too, whatever dropped it.
+/// Dropping the session ends it too, whatever dropped it. A planned stop of
+/// the relay is the one end that lets the queue out.
 #[derive(Debug, Default)]
 struct SessionEnd(CancellationToken);
 
@@ -4924,6 +4932,12 @@ impl SessionEnd {
 
     fn now(&self) {
         self.0.cancel();
+    }
+
+    /// The relay is stopping as planned: the sockets still write what was
+    /// queued, the last frames of finished calls among it, and end after it.
+    fn after_the_queue(&mut self) {
+        self.0 = CancellationToken::new();
     }
 }
 
@@ -5832,6 +5846,27 @@ impl RelayHandle {
             session.active_carrier = Some(carrier.0);
         })
         .await;
+    }
+
+    /// The room that the queued messages of a session take.
+    pub(crate) async fn queue_budget_for_test(&self, key: SessionKey) -> QueueBudget {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get(&key.scope()).expect("session");
+            session.queue_budget.clone()
+        })
+        .await
+    }
+
+    /// Ask to be told once everything queued before is written.
+    pub(crate) async fn queue_barrier_for_test(&self, key: SessionKey) -> oneshot::Receiver<()> {
+        self.mutate_for_test(move |actor| {
+            let session = actor.sessions.get(&key.scope()).expect("session");
+            let tx = session.data_tx().expect("an active carrier");
+            let (done, written) = oneshot::channel();
+            tx.try_send(DataOutbound::Barrier(done)).expect("room");
+            written
+        })
+        .await
     }
 
     /// Queue data frames for the session's exit as an admitted call would.
@@ -22499,7 +22534,11 @@ impl RelayActor {
         };
         // Before anything else, the release of the owner above all: no data
         // socket of this session writes another queued frame.
-        session.end.now();
+        if reason == SHUTDOWN_REASON {
+            session.end.after_the_queue();
+        } else {
+            session.end.now();
+        }
         self.deadline_wakes.remove(key);
         self.http_maintenance.status_wakes.remove(key);
         self.http_maintenance.writer_held.remove(key);
@@ -22791,7 +22830,7 @@ impl RelayActor {
         // or abort from here on does not drop it (task row M6-C187).
         self.owner_backlog.lift_cap();
         for key in keys {
-            self.close_session(&key, "SHUTDOWN").await;
+            self.close_session(&key, SHUTDOWN_REASON).await;
         }
         self.release_held_opens_at_shutdown();
         self.tickets.clear();

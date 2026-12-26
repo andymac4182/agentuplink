@@ -3954,13 +3954,17 @@ async fn handle_remote_device_data(
     let peer_idle_timeout = recv.idle_timeout();
     let mut keepalives = peer_keepalive_ticker(peer_idle_timeout);
     let mut last_peer_inbound = tokio::time::Instant::now();
+    // The owner gives up on this stream when nothing of it is taken for that
+    // long, so a device that takes nothing is not worth waiting for either.
+    let write_limit = peer_idle_timeout;
+    let mut taken = true;
     loop {
         // One absolute deadline until an owner record arrives: a tick or a
         // device frame must not restart the owner's idle bound.
         let peer_deadline = last_peer_inbound + peer_idle_timeout;
         tokio::select! {
             _ = pings.tick() => {
-                if !send_device_socket(&mut socket, Message::Ping(Default::default())).await { break; }
+                if !send_device_within(&mut socket, Message::Ping(Default::default()), write_limit).await { taken = false; break; }
             }
             _ = keepalives.tick() => {
                 // Bounded by the record send budget like a data record, so a
@@ -3975,7 +3979,7 @@ async fn handle_remote_device_data(
                         send.send_message(PeerRecordKind::CompleteDeviceData, &bytes).await?;
                     }
                     Message::Ping(payload) => {
-                        if !send_device_socket(&mut socket, Message::Pong(payload)).await { break; }
+                        if !send_device_within(&mut socket, Message::Pong(payload), write_limit).await { taken = false; break; }
                     }
                     Message::Close(_) => break,
                     Message::Pong(_) => {}
@@ -3983,11 +3987,22 @@ async fn handle_remote_device_data(
                 }
             }
             remote = recv.recv_message_until(peer_deadline) => {
-                let Some(record) = remote? else { break; };
+                let record = match remote {
+                    Ok(Some(record)) => record,
+                    Ok(None) => break,
+                    Err(error) => {
+                        // A reset is also how the owner ends a session that
+                        // is revoked. The device gets a close, not a cut.
+                        let close = send_device_socket(&mut socket, Message::Close(None));
+                        let _ = warm::within_limit(close).await;
+                        Err(error)?
+                    }
+                };
                 last_peer_inbound = tokio::time::Instant::now();
                 match record.kind() {
                     PeerRecordKind::CompleteDeviceData => {
-                        if !send_device_socket(&mut socket, Message::Binary(record.body().to_vec().into())).await { break; }
+                        let message = Message::Binary(record.body().to_vec().into());
+                        if !send_device_within(&mut socket, message, write_limit).await { taken = false; break; }
                     }
                     // The owner's answer: it refreshed the deadline above and
                     // is never answered, so keepalives cannot echo.
@@ -4000,7 +4015,11 @@ async fn handle_remote_device_data(
     }
     send.cancel();
     recv.cancel();
-    let _ = send_device_socket(&mut socket, Message::Close(None)).await;
+    // Not behind a message that was given up, perhaps half way.
+    if taken {
+        let close = send_device_socket(&mut socket, Message::Close(None));
+        let _ = warm::within_limit(close).await;
+    }
     Ok(())
 }
 
@@ -4792,7 +4811,13 @@ async fn handle_peer_device_data(
                         // actor.  Answer one for one, so the ingress's own
                         // idle bound on this stream is refreshed, and never
                         // send one unprompted.
-                        if let Err(error) = send.send_message(PeerRecordKind::Keepalive, &[]).await {
+                        let answer = send.send_message(PeerRecordKind::Keepalive, &[]);
+                        let answered = tokio::select! {
+                            biased;
+                            answered = answer => answered,
+                            () = ended.cancelled() => break,
+                        };
+                        if let Err(error) = answered {
                             handle.record_peer_transport_diagnostic(
                                 device_id,
                                 &carrier,
@@ -4824,10 +4849,24 @@ async fn handle_peer_device_data(
                     handle.inbound_data(carrier.clone(), record.body()).await.map_err(|_| PeerRuntimeError::Closed)?;
                 }
                 item = outbound.recv() => {
+                    // Both can be ready at once. Nothing that was queued
+                    // counts any more, a barrier included.
+                    if ended.is_cancelled() {
+                        break;
+                    }
                     match item {
-                        Some(crate::actor::DataOutbound::Binary(_)) if ended.is_cancelled() => {}
                         Some(crate::actor::DataOutbound::Binary(mut bytes)) => {
-                            let sent = send.send_message(PeerRecordKind::CompleteDeviceData, bytes.as_slice()).await;
+                            let write = send.send_message(PeerRecordKind::CompleteDeviceData, bytes.as_slice());
+                            let sent = tokio::select! {
+                                biased;
+                                sent = write => sent,
+                                // Blocked, perhaps half way. The dropped write
+                                // resets this stream and no other of the link.
+                                () = ended.cancelled() => {
+                                    bytes.release();
+                                    break;
+                                }
+                            };
                             if let Err(error) = &sent {
                                 handle.record_peer_transport_diagnostic(
                                     device_id,
@@ -4853,6 +4892,11 @@ async fn handle_peer_device_data(
     if let Err(error) = &result {
         // Recorded before the forwarded data carrier is disconnected.
         handle.record_peer_fault(fault, error);
+    }
+    // A reset takes back what the other relay has not read yet. Finishing the
+    // stream would have it all delivered to an exit whose session is over.
+    let reset = result.is_err() || ended.is_cancelled();
+    if reset {
         send.cancel();
         recv.cancel();
     }
@@ -4864,6 +4908,7 @@ async fn handle_peer_device_data(
         cleanup.disarm();
     }
     match result {
+        Ok(()) if reset => Ok(()),
         Ok(()) => match send.finish().await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -5659,7 +5704,10 @@ async fn serve_data(
                                 write_abandoned = sent.is_err();
                                 sent
                             }
-                            None => socket.send_data(pong, &carrier, &handle).await,
+                            None => {
+                                let write = socket.send_data(pong, &carrier, &handle);
+                                unless_ended(ended, &mut write_abandoned, write).await
+                            }
                         };
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5676,9 +5724,16 @@ async fn serve_data(
                 }
             }
             outbound = rx.recv() => {
+                // Both can be ready at once. Nothing that was queued counts
+                // any more, a barrier least of all: it would vouch for frames
+                // that were never written.
+                if ended.is_cancelled() {
+                    let close = send_device_socket(&mut socket, Message::Close(None));
+                    write_abandoned = !warm::within_limit(close).await;
+                    closure_cause = TaskClosureCause::ServerClose;
+                    break;
+                }
                 match outbound {
-                    // The branch above ends this loop on the next turn.
-                    Some(crate::actor::DataOutbound::Binary(_)) if ended.is_cancelled() => {}
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
                         let (bytes, mut charge) = bytes.into_parts();
                         let write = socket.send_data(
@@ -5686,15 +5741,7 @@ async fn serve_data(
                             &carrier,
                             &handle,
                         );
-                        let sent = tokio::select! {
-                            biased;
-                            sent = write => sent,
-                            // Blocked, perhaps half way. Nothing may follow it.
-                            () = ended.cancelled() => {
-                                write_abandoned = true;
-                                Err(TaskClosureCause::ServerClose)
-                            }
-                        };
+                        let sent = unless_ended(ended, &mut write_abandoned, write).await;
                         charge.release();
                         if let Err(cause) = sent {
                             closure_cause = cause;
@@ -5709,7 +5756,11 @@ async fn serve_data(
                         if warm.as_ref().is_some_and(warm::WarmSocket::limits_writes) {
                             write_abandoned = !warm::within_limit(close).await;
                         } else {
-                            let _ = close.await;
+                            tokio::select! {
+                                biased;
+                                _ = close => {}
+                                () = ended.cancelled() => write_abandoned = true,
+                            }
                         }
                         closure_cause = TaskClosureCause::ServerClose;
                         break;
@@ -5724,7 +5775,10 @@ async fn serve_data(
                         write_abandoned = sent.is_err();
                         sent
                     }
-                    None => socket.send_data(ping, &carrier, &handle).await,
+                    None => {
+                        let write = socket.send_data(ping, &carrier, &handle);
+                        unless_ended(ended, &mut write_abandoned, write).await
+                    }
                 };
                 if let Err(cause) = sent {
                     closure_cause = cause;
@@ -5755,6 +5809,23 @@ async fn serve_data(
         drop(socket);
     }
     finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
+}
+
+/// Wait for a write to an exit, but no longer than its session lasts. A write
+/// given up may have stopped half way, so nothing may follow it.
+async fn unless_ended(
+    ended: &tokio_util::sync::CancellationToken,
+    write_abandoned: &mut bool,
+    write: impl Future<Output = Result<(), TaskClosureCause>>,
+) -> Result<(), TaskClosureCause> {
+    tokio::select! {
+        biased;
+        sent = write => sent,
+        () = ended.cancelled() => {
+            *write_abandoned = true;
+            Err(TaskClosureCause::ServerClose)
+        }
+    }
 }
 
 /// EC-061: the single exit of the owner-local data carrier task.
@@ -5895,6 +5966,17 @@ async fn send_socket(socket: &mut WebSocket, message: Message) -> bool {
 
 async fn send_device_socket(socket: &mut masque::DeviceSocket, message: Message) -> bool {
     socket.send(message).await
+}
+
+/// `false` if the write failed or the device took nothing for `limit`.
+async fn send_device_within(
+    socket: &mut masque::DeviceSocket,
+    message: Message,
+    limit: Duration,
+) -> bool {
+    timeout(limit, send_device_socket(socket, message))
+        .await
+        .unwrap_or(false)
 }
 
 async fn send_socket_until(

@@ -654,10 +654,15 @@ async fn the_ordering_predicate_can_fail() {
     stage.shutdown().await;
 }
 
-/// How many of `frames` reach an exit that reads nothing until its device is
-/// revoked, how many its socket had not taken by then, and whether the socket
+enum End {
+    Revoked,
+    PlannedStop,
+}
+
+/// How many of `frames` reach an exit that reads nothing until its session
+/// ends, how many its socket had not taken by then, and whether the socket
 /// task ended by itself while the exit still read nothing.
-async fn frames_after_revocation(frames: usize) -> (usize, usize, bool) {
+async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
     use axum::{Router, extract::ws::WebSocketUpgrade, routing::any};
     use futures_util::StreamExt as _;
     use tokio::net::TcpSocket;
@@ -709,16 +714,27 @@ async fn frames_after_revocation(frames: usize) -> (usize, usize, bool) {
         }
         waiting = now;
     }
-    stage
-        .catalog
-        .revoke_device(tenant_id(), device_id(), Utc::now())
-        .await
-        .expect("revoke the device");
+    let written = handle.queue_barrier_for_test(key.clone()).await;
+    let forced = matches!(end, End::Revoked);
+    let stopping = match end {
+        End::Revoked => {
+            stage
+                .catalog
+                .revoke_device(tenant_id(), device_id(), Utc::now())
+                .await
+                .expect("revoke the device");
+            None
+        }
+        End::PlannedStop => {
+            let handle = handle.clone();
+            Some(tokio::spawn(async move { handle.shutdown().await }))
+        }
+    };
     timeout(BUDGET, async {
         while stage._control_rx.recv().await.is_some() {}
     })
     .await
-    .expect("the relay ends the session of a revoked exit");
+    .expect("the relay ends the session");
     let ended = timeout(Duration::from_secs(2), &mut served).await.is_ok();
 
     let mut received = 0;
@@ -729,18 +745,32 @@ async fn frames_after_revocation(frames: usize) -> (usize, usize, bool) {
     })
     .await;
     server.abort();
-    let _ = handle.shutdown().await;
+    match stopping {
+        Some(stopping) => drop(stopping.await),
+        None => drop(handle.shutdown().await),
+    }
+    // Nobody is told that frames were written that never were.
+    assert_eq!(written.await.is_err(), forced);
     (received, waiting, ended)
 }
 
 #[tokio::test]
 async fn a_revoked_exit_gets_none_of_the_frames_still_queued() {
     const FRAMES: usize = 40;
-    let (received, waiting, ended) = frames_after_revocation(FRAMES).await;
+    let (received, waiting, ended) = frames_after(End::Revoked, FRAMES).await;
     assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
     assert!(
         received <= FRAMES - waiting,
         "{waiting} of {FRAMES} frames were queued when the exit was revoked, and it got {received}"
     );
     assert!(ended, "a blocked write must not outlive the session");
+}
+
+/// What was queued then can be the last frames of calls that are done.
+#[tokio::test]
+async fn a_planned_stop_still_sends_what_was_queued() {
+    const FRAMES: usize = 40;
+    let (received, waiting, _) = frames_after(End::PlannedStop, FRAMES).await;
+    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+    assert_eq!(received, FRAMES, "{waiting} were queued at the stop");
 }

@@ -96,7 +96,7 @@ Planned authorization snapshots have a five-second maximum lifetime measured fro
 
 Before dispatch, the device's effective permission is the intersection of the bound grant, an unexpired catalog snapshot, current ownership confirmation, and local allowlists. Transport replay does not bypass a revoked grant. Already executing operations follow adapter-specific cancellation/outcome semantics. Durable catalog availability does not renew a failed ephemeral owner lease, and an ephemeral lease does not authorize work when the catalog policy snapshot expires.
 
-When a session ends, because its device was revoked, its lease was lost or for any other reason, its data sockets write nothing more: not the frames that were queued for the exit before, only the one whose write had begun. The relay releases the owner in Redis after that. Records already sent to another relay that holds the exit's socket can still reach the exit.
+When a session ends, because its device was revoked, its lease was lost or for any other reason, its data sockets write nothing more: not the frames that were queued for the exit before, only the one whose write had begun. The relay releases the owner in Redis after that. If another relay holds the exit's socket, the stream between the two is reset, and what that relay has not read yet is dropped with it. A planned stop of the relay is different: what is queued is still sent.
 
 For a stream addressed to one device, the ingress and the owner each
 read that device's visible services from the authenticated principal's
