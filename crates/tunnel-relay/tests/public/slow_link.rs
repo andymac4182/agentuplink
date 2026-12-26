@@ -135,18 +135,39 @@ async fn measure(table: &str) -> Vec<(&'static str, f64)> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn the_proxy_costs_no_more_round_trips_than_a_byte_stream() {
-    let (streams, proxied) = tokio::join!(measure(""), measure(HTTP_PROXY));
-    println!(
-        "{:<32}{:>12}{:>12}",
-        "round trips", "byte stream", "HTTP proxy"
-    );
-    for ((kind, stream), (_, proxied)) in streams.iter().zip(&proxied) {
-        println!("{kind:<32}{stream:>12.1}{proxied:>12.1}");
+    // A busy machine only ever adds to a time, and a round trip too many is
+    // there every time. So keep the least of each, and measure again while
+    // one is too much.
+    const ROUNDS: usize = 4;
+    let mut least: Option<[Vec<(&str, f64)>; 2]> = None;
+    let mut too_much = Vec::new();
+    for _ in 0..ROUNDS {
+        let (streams, proxied) = tokio::join!(measure(""), measure(HTTP_PROXY));
+        let mut now = [streams, proxied];
+        for (now, before) in now.iter_mut().zip(least.iter().flatten()) {
+            for ((_, now), (_, before)) in now.iter_mut().zip(before) {
+                *now = now.min(*before);
+            }
+        }
+        let [streams, proxied] = &now;
+        println!(
+            "{:<32}{:>12}{:>12}",
+            "round trips", "byte stream", "HTTP proxy"
+        );
+        too_much.clear();
+        for ((kind, stream), (_, proxied)) in streams.iter().zip(proxied) {
+            println!("{kind:<32}{stream:>12.1}{proxied:>12.1}");
+            // Less than one round trip more, or a quarter of what a large
+            // body takes.
+            let most = stream + f64::max(0.9, stream / 4.0);
+            if *proxied > most {
+                too_much.push(format!("{kind}: {proxied:.1}, not {stream:.1}"));
+            }
+        }
+        if too_much.is_empty() {
+            return;
+        }
+        least = Some(now);
     }
-    for ((kind, stream), (_, proxied)) in streams.iter().zip(&proxied) {
-        // Less than one round trip more, or a quarter of what a large body
-        // takes: a busy machine adds some of its own.
-        let most = stream + f64::max(0.9, stream / 4.0);
-        assert!(*proxied <= most, "{kind}: {proxied:.1}, not {stream:.1}");
-    }
+    panic!("{too_much:?}");
 }
