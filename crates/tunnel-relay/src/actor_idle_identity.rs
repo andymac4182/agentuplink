@@ -1,15 +1,20 @@
 //! An idle device whose lookup timed out is checked again, with all admission
-//! stopped, until Redis answers or its confirmed lease is about to end. The
-//! same actor slot covers all reads and their callback. There is no write or
-//! lease extension here.
+//! stopped, until Redis answers or its confirmed lease is about to end. It has
+//! given its maintenance slot back by then, so that renewals of busy devices
+//! have all of them; the checks of all held devices share a few turns of their
+//! own. There is no write or lease extension here.
 //!
 //! Such a session has no stream and gets none, so that it stays connected
 //! gives a revoked device nothing. Ending it made it join again, which costs
 //! a slow Redis more than the check (M6-C894).
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
+use tokio::sync::Semaphore;
 use tunnel_catalog::{DeviceIdentity, OwnerClaim, SharedCatalog};
 
 use super::{
@@ -21,8 +26,12 @@ use super::{
 
 /// The limit of one check.
 const RECHECK_LIMIT: Duration = Duration::from_secs(2);
-/// Between two checks.
+/// Between two checks of a device: at first, and at most. It doubles, and a
+/// quarter of it is up to chance.
 const RECHECK_PAUSE: Duration = Duration::from_millis(250);
+const LONGEST_PAUSE: Duration = Duration::from_secs(2);
+/// Checks under way at once, of all held devices.
+pub(super) const RECHECKS_IN_FLIGHT: usize = 16;
 
 pub(super) struct Confirmation {
     identity: DeviceIdentity,
@@ -43,19 +52,26 @@ async fn read_until(
     key: &SessionKey,
     spki: &str,
     deadline: Instant,
+    turns: &Semaphore,
 ) -> ReadResult {
+    let mut pause = RECHECK_PAUSE;
     loop {
+        let turn = tokio::time::timeout_at(deadline.into(), turns.acquire()).await;
         let limit = deadline.min(Instant::now() + RECHECK_LIMIT);
         let result = read(catalog, key, spki, limit).await;
+        drop(turn);
         let timed_out = matches!(
             &result,
             Err(Refusal::Unavailable(failure))
                 if failure.category == MaintenanceAuthorityCategory::Timeout
         );
-        if !timed_out || Instant::now() + RECHECK_PAUSE >= deadline {
+        let chance = f64::from(uuid::Uuid::new_v4().as_bytes()[0]) / 1_024.0;
+        let next = pause.mul_f64(0.75 + chance);
+        if !timed_out || Instant::now() + next >= deadline {
             return result;
         }
-        tokio::time::sleep(RECHECK_PAUSE).await;
+        tokio::time::sleep(next).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
@@ -156,9 +172,8 @@ impl RelayActor {
             .max(now)
     }
 
-    /// Called for an ordinary round without an unknown renewal. Keep the
-    /// occupied slot until the one matching callback arrives, even if the original
-    /// session is removed or replaced in the meantime.
+    /// Called for an ordinary round without an unknown renewal, which has
+    /// returned its slot already. The checks end with the session.
     pub(super) fn start_idle_identity_recheck(
         &mut self,
         key: &SessionKey,
@@ -185,25 +200,30 @@ impl RelayActor {
             return false;
         }
         let spki = session.identity.spki_fingerprint.clone();
-        if self
-            .session_mut(key)
-            .expect("checked session")
+        let ends = self.options.shutdown.child_token();
+        let session = self.session_mut(key).expect("checked session");
+        if session
             .lease_maintenance
             .on_event(LeaseEvent::RecheckIdentity { deadline })
             .is_err()
         {
             return false;
         }
+        session.identity_recheck = Some(ends.clone().drop_guard());
         self.actor_load
             .record_maintenance_identity_lookup_error(true);
         let key = key.clone();
         let catalog = self.catalog.clone();
         let command_tx = self.command_tx.clone();
-        let cancel = self.options.shutdown.clone();
+        let turns = Arc::clone(&self.idle_rechecks);
         self.spawn_background(async move {
-            let read = Box::new(read_until(&catalog, &key, &spki, deadline).await);
+            let checks = read_until(&catalog, &key, &spki, deadline, &turns);
+            let Some(read) = ends.run_until_cancelled(checks).await else {
+                return;
+            };
+            let read = Box::new(read);
             send_background_command(
-                &cancel,
+                &ends,
                 &command_tx,
                 Command::IdentityRechecked {
                     key,
@@ -222,7 +242,6 @@ impl RelayActor {
         deadline: Instant,
         read: ReadResult,
     ) {
-        self.maintenance_round_returned();
         if let Some(session) = self.session_for(&key)
             && session.lease_maintenance.identity_recheck_deadline() == Some(deadline)
         {
@@ -254,6 +273,7 @@ impl RelayActor {
                             .is_ok()
                     {
                         session.last_lease_renewal = session.last_lease_renewal.min(anchor);
+                        session.identity_recheck = None;
                         None
                     } else {
                         Some(AUTHORITY_UNAVAILABLE)
@@ -433,7 +453,6 @@ mod tests {
         let deadline = Instant::now() + RECHECK_LIMIT;
         actor.session_mut(&key).unwrap().lease_maintenance =
             LeaseMaintenance::RecheckingIdentity { deadline };
-        actor.maintenance_in_flight = 1;
         let current = fresh(actor.session_for(&key).unwrap(), Utc::now());
         assert_eq!(
             actor.http_group_availability(&owner),
@@ -444,7 +463,7 @@ mod tests {
             RotationStart::Failed(AUTHORITY_UNAVAILABLE)
         ));
         actor.tick().await;
-        assert_eq!(actor.maintenance_in_flight, 1);
+        assert_eq!(actor.maintenance_in_flight, 0);
         assert!(actor.maintenance_backlog.is_empty());
         actor
             .finish_idle_identity_recheck(key.clone(), deadline, Ok(current))
@@ -467,11 +486,10 @@ mod tests {
             session.attach_data_for_test(tx);
             let current = fresh(session, Utc::now());
             session.lease_maintenance = LeaseMaintenance::RecheckingIdentity { deadline };
-            actor.maintenance_in_flight = 1;
             if tick {
                 actor.tick().await;
                 assert!(actor.session_for(&key).is_none());
-                assert_eq!(actor.maintenance_in_flight, 1);
+                assert_eq!(actor.maintenance_in_flight, 0);
             }
             actor
                 .finish_idle_identity_recheck(key.clone(), deadline, Ok(current))

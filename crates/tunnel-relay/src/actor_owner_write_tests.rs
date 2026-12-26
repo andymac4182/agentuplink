@@ -76,6 +76,11 @@ struct LostReplyCatalog {
     /// The authority is away for owner releases: each one fails.
     release_away: AtomicBool,
     release_calls: AtomicUsize,
+    /// Device lookups get no answer.
+    lookups_hang: AtomicBool,
+    lookup_calls: AtomicUsize,
+    /// Those that wait now.
+    lookups_waiting: AtomicUsize,
 }
 
 impl LostReplyCatalog {
@@ -90,6 +95,9 @@ impl LostReplyCatalog {
             owner_read: AtomicU8::new(OwnerReadMode::Authoritative as u8),
             release_away: AtomicBool::new(false),
             release_calls: AtomicUsize::new(0),
+            lookups_hang: AtomicBool::new(false),
+            lookup_calls: AtomicUsize::new(0),
+            lookups_waiting: AtomicUsize::new(0),
         }
     }
 
@@ -136,6 +144,18 @@ impl Catalog for LostReplyCatalog {
         spki_fingerprint: &str,
         at: DateTime<Utc>,
     ) -> Result<Option<DeviceIdentity>, CatalogError> {
+        self.lookup_calls.fetch_add(1, Ordering::AcqRel);
+        if self.lookups_hang.load(Ordering::Acquire) {
+            struct Gone<'a>(&'a AtomicUsize);
+            impl Drop for Gone<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            self.lookups_waiting.fetch_add(1, Ordering::AcqRel);
+            let _gone = Gone(&self.lookups_waiting);
+            std::future::pending::<()>().await;
+        }
         self.inner.resolve_device(spki_fingerprint, at).await
     }
 
@@ -777,7 +797,7 @@ async fn identity_timeout_blocks_admission_and_rechecks_exact_owner_without_exte
     assert!(session.lease_maintenance.blocks_admission());
     assert_eq!(session.owner, fixture.claim.token);
     assert_eq!(session.last_lease_renewal, anchor);
-    assert_eq!(fixture.actor.maintenance_in_flight, 1);
+    assert_eq!(fixture.actor.maintenance_in_flight, 0);
     assert!(matches!(
         dispatch_outcome(&mut fixture).await,
         Some(EchoOutcome::Failure {
@@ -790,7 +810,7 @@ async fn identity_timeout_blocks_admission_and_rechecks_exact_owner_without_exte
     assert_eq!(fixture.catalog.release_calls.load(Ordering::Acquire), 0);
 
     let command = identity_recheck_command(&mut fixture.actor, &key).await;
-    assert_eq!(fixture.actor.maintenance_in_flight, 1);
+    assert_eq!(fixture.actor.maintenance_in_flight, 0);
     fixture.actor.handle(command).await;
 
     let session = fixture
@@ -1507,4 +1527,48 @@ async fn a_claim_whose_answer_was_lost_costs_one_admission_and_one_release() {
     assert_eq!(owner.token.session_id, back.key.session_id);
     assert_eq!(catalog.claim_calls.load(Ordering::Acquire), 2);
     let _ = handle.shutdown().await;
+}
+
+/// The checks of a held device share a few turns with those of all others,
+/// and end when its session does (M6-C894).
+#[tokio::test]
+async fn checks_of_held_devices_share_turns_and_end_with_the_session() {
+    let mut fixture = owned_session_fixture("held-checks").await;
+    let key = fixture.key.clone();
+    let catalog = Arc::clone(&fixture.catalog);
+    catalog.lookups_hang.store(true, Ordering::Release);
+
+    // Every turn but one is taken by other devices.
+    let turns = Arc::clone(&fixture.actor.idle_rechecks);
+    let others = u32::try_from(super::idle_identity::RECHECKS_IN_FLIGHT - 1).unwrap();
+    let _others = turns.acquire_many(others).await.unwrap();
+    let timed_out = authority_failure(
+        MaintenanceAuthorityOperation::ResolveDevice,
+        MaintenanceAuthorityCategory::Timeout,
+    );
+    eligible_identity_round(&mut fixture);
+    let actor = &mut fixture.actor;
+    actor
+        .finish_maintenance(key.clone(), None, Err(timed_out))
+        .await;
+    assert_eq!(actor.maintenance_in_flight, 0, "its slot is free again");
+    let waits = async |count| {
+        while catalog.lookups_waiting.load(Ordering::Acquire) != count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), waits(1))
+        .await
+        .expect("the last turn is its own");
+    assert_eq!(turns.available_permits(), 0);
+
+    actor.close_session(&key, "TEST").await;
+    tokio::time::timeout(Duration::from_secs(1), waits(0))
+        .await
+        .expect("the check ends with the session");
+    assert_eq!(turns.available_permits(), 1);
+    let calls = catalog.lookup_calls.load(Ordering::Acquire);
+    tokio::time::sleep(2 * Duration::from_millis(250)).await;
+    assert_eq!(catalog.lookup_calls.load(Ordering::Acquire), calls);
+    assert_eq!(actor.maintenance_in_flight, 0);
 }

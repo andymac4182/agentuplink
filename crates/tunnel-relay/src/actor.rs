@@ -5012,6 +5012,8 @@ struct DeviceSession {
     last_activated_recovery_reason: Option<&'static str>,
     queued_bytes: usize,
     queue_budget: QueueBudget,
+    /// Ends the checks of a held idle session with the session itself.
+    identity_recheck: Option<tokio_util::sync::DropGuard>,
     last_lease_renewal: Instant,
     /// Whether a maintenance round is in flight and whether the last lease
     /// renewal has an unknown outcome (see [`UnknownOwnerWrite`]).  Changed
@@ -5959,6 +5961,9 @@ impl RelayHandle {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
+            idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
+                idle_identity::RECHECKS_IN_FLIGHT,
+            )),
             admission_turns: Arc::new(tokio::sync::Semaphore::new(MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
@@ -7319,6 +7324,8 @@ struct RelayActor {
     /// includes a round whose session was closed or replaced before its stale
     /// result arrives, so the hard cap cannot be exceeded during churn.
     maintenance_in_flight: usize,
+    /// [`idle_identity::RECHECKS_IN_FLIGHT`] turns.
+    idle_rechecks: Arc<tokio::sync::Semaphore>,
     /// [`MAX_ADMISSIONS_IN_FLIGHT`] turns.
     admission_turns: Arc<tokio::sync::Semaphore>,
     /// Bounded relay-local latches for rotation deadlines that caused a
@@ -9025,6 +9032,7 @@ impl RelayActor {
                 last_activated_recovery_reason: None,
                 queued_bytes: 0,
                 queue_budget: queue_budget.clone(),
+                identity_recheck: None,
                 last_lease_renewal: Instant::now(),
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                 closed: false,
@@ -21943,6 +21951,7 @@ impl RelayActor {
         renewed: Option<Result<bool, MaintenanceAuthorityFailure>>,
         identity: Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>,
     ) {
+        self.maintenance_round_returned();
         // A renewal that timed out before it was sent changed nothing, and the
         // lease of the last one stands (M6-C894).  One whose reply was lost
         // has its own state, and a refusal ends the session below.
@@ -21962,6 +21971,7 @@ impl RelayActor {
                 if renewal_not_sent {
                     self.actor_load.record_maintenance_renew_error();
                 }
+                self.pump_maintenance();
                 return;
             }
         }
@@ -21969,7 +21979,6 @@ impl RelayActor {
             .options
             .owner_lease
             .saturating_sub(OWNER_LEASE_SAFETY_MARGIN);
-        self.maintenance_round_returned();
         let mut close_reason = None;
         let mut authority_failure = None;
         let mut identity_lookup_timeout = None;
@@ -26470,6 +26479,7 @@ mod stream_identity_tests {
             last_activated_recovery_reason: None,
             queued_bytes: 0,
             queue_budget: queue_budget.clone(),
+            identity_recheck: None,
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
@@ -26523,6 +26533,9 @@ mod stream_identity_tests {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
+            idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
+                super::idle_identity::RECHECKS_IN_FLIGHT,
+            )),
             admission_turns: Arc::new(tokio::sync::Semaphore::new(super::MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
@@ -28612,6 +28625,7 @@ mod stream_identity_tests {
                     last_activated_recovery_reason: None,
                     queued_bytes: 0,
                     queue_budget: queue_budget.clone(),
+                    identity_recheck: None,
                     last_lease_renewal: std::time::Instant::now(),
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
                     closed: false,
@@ -32964,6 +32978,7 @@ mod stream_identity_tests {
             last_activated_recovery_reason: None,
             queued_bytes: 0,
             queue_budget,
+            identity_recheck: None,
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
             closed: false,
