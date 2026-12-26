@@ -322,6 +322,7 @@ async fn only_large_answers_that_say_no_store_are_compressed() {
         ("/reports/2026", &[STORE], true, true),
         ("/reports/2026", &[STORE], false, true),
         ("/reports/2026", &[STORE, EVENTS], false, false),
+        ("/reports/2026", &[STORE, EVENTS], true, false),
         ("/reports/2026", &[STORE, COOKIE], true, false),
         ("/reports/2026", &[STORE, COOKIE], false, false),
         ("/reports/2026", &[COOKIE], true, false),
@@ -336,14 +337,18 @@ async fn only_large_answers_that_say_no_store_are_compressed() {
         for (size, config) in [
             (65_535, on()),
             (65_536, on()),
+            (66_047, on()),
+            (66_048, on()),
+            (80_511, on()),
             (300_000, on()),
             (300_000, BridgeConfig::default()),
         ] {
             let mut body = json(0, size);
             body.truncate(size);
-            // A body of unknown length is counted before it is compressed.
-            let expected =
-                config.body_zstd() && large && size >= if known { 65_536 } else { 80_000 };
+            // A body of unknown length is counted before it is compressed,
+            // and what is left of it must be worth a try.
+            let least = if known { 65_536 } else { 65_536 + 512 };
+            let expected = config.body_zstd() && large && size >= least;
             let (link, _, responses) = tapped(STREAM_CREDIT, vec![]);
             let answer = body.clone();
             let device = tokio::spawn(serve(
@@ -353,7 +358,9 @@ async fn only_large_answers_that_say_no_store_are_compressed() {
                 link.to_owner,
                 move |request: Request<ChannelBody>| async move {
                     collect(request.into_body()).await.map_err(|_| TestError)?;
-                    let pieces: Vec<_> = answer.chunks(16_000).map(<[u8]>::to_vec).collect();
+                    // The last size also comes as one large piece.
+                    let cut = if size == 300_000 { size } else { 16_000 };
+                    let pieces: Vec<_> = answer.chunks(cut).map(<[u8]>::to_vec).collect();
                     let body = if known {
                         full(&answer)
                     } else {

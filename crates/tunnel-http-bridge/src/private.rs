@@ -109,11 +109,13 @@ pub(crate) fn private_head(headers: &HeaderMap, declared: Option<u64>) -> Privat
     if !no_store(headers) {
         return PrivateHead::No;
     }
+    // However long it runs, each event is a short answer of its own.
+    if is_event_stream(headers) {
+        return PrivateHead::Always;
+    }
     match declared {
         Some(length) if length >= LARGE_BODY_BYTES => PrivateHead::No,
         Some(_) => PrivateHead::Always,
-        // However long it runs, each event is a short answer of its own.
-        None if is_event_stream(headers) => PrivateHead::Always,
         None => PrivateHead::Until(LARGE_BODY_BYTES),
     }
 }
@@ -272,7 +274,13 @@ mod tests {
                 None,
                 Always,
             ),
+            (
+                &[store, ("content-type", "text/event-stream")],
+                Some(65_536),
+                Always,
+            ),
             (&[("content-type", "text/event-stream")], None, No),
+            (&[("content-type", "text/event-stream")], Some(65_536), No),
             (&[("set-cookie", "a=1")], None, Always),
             (&[("set-cookie", "a=1")], Some(1 << 30), Always),
             (&[("set-cookie", "a=1"), store], Some(1 << 30), Always),

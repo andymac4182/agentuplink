@@ -497,8 +497,12 @@ impl Encoder {
         exchange: &Exchange,
         chunk: &[u8],
     ) -> Result<Option<Bytes>, PumpError> {
-        if self.plain_first > 0 {
-            self.plain_first = self.plain_first.saturating_sub(chunk.len() as u64);
+        // The chunk that holds the end of the plain part goes out as a plain
+        // record and compressed ones.
+        let plain = usize::try_from(self.plain_first).map_or(chunk.len(), |at| at.min(chunk.len()));
+        self.plain_first -= plain as u64;
+        let (plain, chunk) = chunk.split_at(plain);
+        if !plain.is_empty() && chunk.len() < MIN_ZSTD_RAW_LEN {
             return Ok(None);
         }
         if !matches!(self.attempt, Attempt::Try { .. }) {
@@ -510,6 +514,10 @@ impl Encoder {
             return Ok(None);
         }
         let mut records = Vec::new();
+        if !plain.is_empty() {
+            encode_record(RecordKind::Body, plain, &mut records)
+                .map_err(|_| PumpError::Source(HttpErrorCode::BadRecord))?;
+        }
         for (index, piece) in chunk.chunks(MAX_ZSTD_RAW_LEN).enumerate() {
             if self.since_yield >= COMPRESS_YIELD_BYTES {
                 self.since_yield = 0;
