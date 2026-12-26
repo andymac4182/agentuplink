@@ -136,7 +136,8 @@ two thirds lost their session before this, and none after it (one run each
 on one Linux machine, with changes that are not on main yet). The thread
 reads at most 32 MiB before the relay's other tasks have had a turn, then it
 waits, and the kernel drops what does not fit. That does not limit the queue
-of one slow connection. The [open-file warning](operator.md)
+of one slow connection. How packets leave is the same as
+[between relays](relay-mesh-http.md#how-they-are-built). The [open-file warning](operator.md)
 includes room for upgraded WebSockets as well. With the defaults the
 warning threshold is 2,216 descriptors, or 2,217 with MASQUE enabled.
 

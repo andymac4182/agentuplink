@@ -1,4 +1,4 @@
-//! How many threads a relay runs on (M6-C953).
+//! How many threads a relay runs on (M6-C970).
 //!
 //! A small call passes about 25 times between the task that owns every
 //! session and the tasks of its two connections. On threads of different

@@ -1,4 +1,4 @@
-//! Threads for handshakes alone (M6-C954).
+//! Threads for handshakes alone (M6-C971).
 //!
 //! A handshake holds its thread for a millisecond. On the threads that also
 //! carry calls, every call waits for each handshake in front of it. On threads

@@ -133,6 +133,36 @@ at once.
 When 1,000 or 2,000 exits of one kind dropped at the same moment, the
 others kept their sessions.
 
+### Threads
+
+A relay has one runtime with a thread for each processor it may use, and one
+thread without a scheduler if that is a single one. A container's limit and the
+process's affinity count. `TOKIO_WORKER_THREADS` sets another number.
+
+TLS and QUIC handshakes have as many threads of their own, because each holds
+its thread for about a millisecond. On Linux these have a `nice` of 5: on a
+processor that is full they get about a quarter of it, so calls go first and
+handshakes still go on. Every process may lower its own priority; where a
+sandbox refuses even that, as on macOS and Windows, the threads are equal to
+the others. A program that embeds the relay keeps its own runtime for both.
+
+Two threads for the sessions' owner and Redis alone, as before (M6-C926), made
+a small call wake a sleeping thread for each of its 25 steps. Processor time of
+the relay for a call with 100 bytes up and 1 KiB down, the middle of three
+runs, on December 27, 2026:
+
+| Processors, exits | Calls a second | Before (µs) | Now (µs) | Slowest 1% before (ms) | Now (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1, WebSocket | 500 | 1,052 | 869 | 4.7 | 3.8 |
+| 1, WebSocket | as many as it can | 386 (2,556 a second) | 352 (2,788) | 41.7 | 34.3 |
+| 2, WebSocket | 500 | 1,742 | 1,301 | 5.7 | 5.2 |
+| 2, WebSocket | as many as it can | 613 (3,068 a second) | 623 (2,910) | 34.2 | 36.3 |
+| 2, all four kinds | 500 | 1,823 | 1,350 | 4.9 | 5.6 |
+| 2, all four kinds | as many as it can | 688 (2,794 a second) | 643 (2,857) | 36.3 | 36.5 |
+
+At full load on two processors the differences are within what one run differs
+from the next.
+
 ### What one join costs
 
 Processor time for one exit that joins, in milliseconds, on the machine above on December 26, 2026.
