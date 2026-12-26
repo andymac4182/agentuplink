@@ -1078,64 +1078,67 @@ where
 
     loop {
         tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            () = planned.draining(), if mode == PeerShutdownMode::PlannedDrain => {
-                drain.on_event(DrainEvent::PlannedRequested);
-                break;
-            }
-            () = &mut vanished => {
-                failure = Some(PeerTransportError::Timeout);
-                break;
-            }
-            request = connection.accept() => {
-                let (request, mut reply) = match request {
-                    Some(Ok(request)) => request,
-                    Some(Err(error)) => {
-                        failure = Some(connection_error(error));
-                        break;
-                    }
-                    None => break,
-                };
-                if let Some(diagnostics) = &diagnostics {
-                    diagnostics.requests.record_accepted();
-                }
-                let Ok(permit) = stream_permits.clone().try_acquire_owned() else {
-                    if let Some(diagnostics) = &diagnostics {
-                        diagnostics.requests.record_refused();
-                    }
-                    reply.send_reset(super::wire::BUSY);
-                    continue;
-                };
-                let (head, body) = request.into_parts();
-                let stream = PeerServerStream::new(
-                    ServerTx::H2(H2Reply::Head(reply)),
-                    ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
-                    body_budget(limits, connection_bytes.clone()),
-                    Arc::new(StreamLease { _permit: permit }),
-                    limits.idle_timeout,
-                );
-                streams.spawn(serve_stream(
-                    Request::from_parts(head, ()),
-                    stream,
-                    identity.clone(),
-                    pin_provider.clone(),
-                    policy.clone(),
-                    handler.clone(),
-                    diagnostics.clone(),
-                    stream_cancel.child_token(),
-                    planned.clone(),
-                ));
-            }
-            Some(result) = streams.join_next() => match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::debug!(?error, "TCP peer stream closed"),
-                Err(error) => {
-                    failure = Some(PeerTransportError::Task(error));
-                    break;
-                }
-            }
-        }
+                   biased;
+                   () = cancel.cancelled() => break,
+                   () = planned.draining(), if mode == PeerShutdownMode::PlannedDrain => {
+                       drain.on_event(DrainEvent::PlannedRequested);
+                       break;
+                   }
+                   () = &mut vanished => {
+                       failure = Some(PeerTransportError::Timeout);
+                       break;
+                   }
+                   request = connection.accept() => {
+                       let (request, mut reply) = match request {
+                           Some(Ok(request)) => request,
+                           Some(Err(error)) => {
+                               failure = Some(connection_error(error));
+                               break;
+                           }
+                           None => break,
+                       };
+                       if let Some(diagnostics) = &diagnostics {
+                           diagnostics.requests.record_accepted();
+                       }
+                       let Ok(permit) = stream_permits.clone().try_acquire_owned() else {
+                           if let Some(diagnostics) = &diagnostics {
+                               diagnostics.requests.record_refused();
+                           }
+                           reply.send_reset(super::wire::BUSY);
+                           continue;
+                       };
+                       let (head, body) = request.into_parts();
+                       let stream = PeerServerStream::new(
+                           ServerTx::H2(H2Reply::Head(reply)),
+                           ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
+                           body_budget(limits, connection_bytes.clone()),
+                           Arc::new(StreamLease {
+        _permit: permit,
+        _place: None,
+        }),
+                           limits.idle_timeout,
+                       );
+                       streams.spawn(serve_stream(
+                           Request::from_parts(head, ()),
+                           stream,
+                           identity.clone(),
+                           pin_provider.clone(),
+                           policy.clone(),
+                           handler.clone(),
+                           diagnostics.clone(),
+                           stream_cancel.child_token(),
+                           planned.clone(),
+                       ));
+                   }
+                   Some(result) = streams.join_next() => match result {
+                       Ok(Ok(())) => {}
+                       Ok(Err(error)) => tracing::debug!(?error, "TCP peer stream closed"),
+                       Err(error) => {
+                           failure = Some(PeerTransportError::Task(error));
+                           break;
+                       }
+                   }
+               }
     }
 
     let planned_deadline = match mode {

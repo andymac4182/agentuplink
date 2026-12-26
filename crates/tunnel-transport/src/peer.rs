@@ -38,8 +38,11 @@ use crate::{
 };
 
 mod choice;
+mod lanes;
 mod tcp;
 mod wire;
+
+pub use lanes::MAX_PEER_LANES;
 
 pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
 use wire::{ClientRx, ClientTx, H2Response, ServerRx, ServerTx};
@@ -502,6 +505,9 @@ pub struct PeerDestination {
     pub address: SocketAddr,
     /// TLS server name expected for the peer certificate.
     pub server_name: String,
+    /// Which of a client's connections to it is meant; see [`lanes`]. A caller
+    /// only ever has the first.
+    lane: u16,
 }
 
 impl PeerDestination {
@@ -511,6 +517,14 @@ impl PeerDestination {
         Self {
             address,
             server_name: server_name.into(),
+            lane: 0,
+        }
+    }
+
+    fn on_lane(&self, lane: u16) -> Self {
+        Self {
+            lane,
+            ..self.clone()
         }
     }
 }
@@ -941,6 +955,7 @@ impl PeerLink {
 
 struct StreamLease {
     _permit: OwnedSemaphorePermit,
+    _place: Option<Arc<lanes::Place>>,
 }
 
 impl From<LimitExceeded> for PeerTransportError {
@@ -1649,6 +1664,7 @@ pub struct PeerClientSend {
 impl PeerClientSend {
     /// Send one bounded request body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
+        self._connection.load.moved(chunk.len());
         let result =
             send_client_chunk(&mut self.inner, &self.budget, self.idle_timeout, chunk).await;
         self._connection.observe_stream_result(result)
@@ -1689,6 +1705,10 @@ impl PeerClientSend {
         body: Body<'_>,
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
+        self._connection.load.moved(match &body {
+            Body::Borrowed(bytes) => bytes.len(),
+            Body::Owned(bytes) => bytes.len(),
+        });
         let result = send_client_chunks_until(&mut self.inner, &self.budget, deadline, body).await;
         self._connection.observe_stream_result(result)
     }
@@ -1750,7 +1770,7 @@ impl PeerClientRecv {
     /// Receive one bounded response body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         let result = recv_client_chunk(&mut self.inner, &self.budget, self.idle_timeout).await;
-        self._connection.observe_stream_result(result)
+        self._connection.observe_received(result)
     }
 
     /// Receive one bounded response body chunk under an absolute deadline
@@ -1769,7 +1789,7 @@ impl PeerClientRecv {
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         let result = recv_client_chunk_until(&mut self.inner, &self.budget, deadline).await;
-        self._connection.observe_stream_result(result)
+        self._connection.observe_received(result)
     }
 
     /// Ask the peer to stop sending the response body.
@@ -1869,7 +1889,9 @@ async fn recv_client_chunk_until(
 }
 
 struct ClientConnection {
+    /// The peer and the lane. `origin` is the peer as the caller named it.
     destination: PeerDestination,
+    origin: PeerDestination,
     identity: TlsIdentity,
     pin_provider: SharedPeerPins,
     connection: PeerLink,
@@ -1904,6 +1926,10 @@ struct ClientConnection {
     /// Which of the client's carriers it runs over, by its place in the list.
     carrier: usize,
     runs_over: PeerCarrier,
+    /// What it carries; see [`lanes`].
+    load: Arc<lanes::Load>,
+    /// It is being replaced by one over a better carrier.
+    moving: AtomicBool,
     _connection_permit: OwnedSemaphorePermit,
 }
 
@@ -2253,6 +2279,16 @@ impl ClientConnection {
     /// gated pre-dispatch here exactly as they are after a GOAWAY observed at
     /// request open; the existing driver still owns the bounded
     /// acknowledgement and lease drain.  Every other result passes through.
+    fn observe_received(
+        &self,
+        result: Result<Option<PeerBodyChunk>, PeerTransportError>,
+    ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
+        if let Ok(Some(chunk)) = &result {
+            self.load.moved(chunk.len());
+        }
+        self.observe_stream_result(result)
+    }
+
     fn observe_stream_result<T>(
         &self,
         result: Result<T, PeerTransportError>,
@@ -2283,14 +2319,6 @@ impl ClientConnection {
         let _ = self.shutdown_until(deadline).await;
     }
 
-    async fn open(
-        self: &Arc<Self>,
-        request: Request<()>,
-    ) -> Result<PeerClientStream, PeerTransportError> {
-        self.open_until(request, Instant::now() + self.limits.stream_timeout)
-            .await
-    }
-
     /// Open a request stream before an absolute caller-owned deadline.
     ///
     /// The permit wait has its own configured stream checkout bound, clipped
@@ -2302,15 +2330,8 @@ impl ClientConnection {
         self: &Arc<Self>,
         request: Request<()>,
         deadline: Instant,
-    ) -> Result<PeerClientStream, PeerTransportError> {
-        self.open_until_with_progress(request, deadline, None).await
-    }
-
-    async fn open_until_with_progress(
-        self: &Arc<Self>,
-        request: Request<()>,
-        deadline: Instant,
         progress: Option<&PeerOpenProgress>,
+        place: Option<&Arc<lanes::Place>>,
     ) -> Result<PeerClientStream, PeerTransportError> {
         self.pin_provider
             .snapshot()
@@ -2337,6 +2358,9 @@ impl ClientConnection {
         let permit =
             acquire_stream_permit_until(&self.cancel, permit_deadline, self.stream_permits.clone())
                 .await?;
+        if let Some(place) = place {
+            place.used();
+        }
         // `SenderLock` is never recorded: dispatch is no longer serialised
         // per connection, so no open waits for a sender.
         if let Some(progress) = progress {
@@ -2364,7 +2388,10 @@ impl ClientConnection {
             send,
             recv,
             budget,
-            Arc::new(StreamLease { _permit: permit }),
+            Arc::new(StreamLease {
+                _permit: permit,
+                _place: place.cloned(),
+            }),
             self.clone(),
             self.limits.idle_timeout,
         ))
@@ -2634,13 +2661,15 @@ impl Drop for ConnectionHandleLease {
 pub struct PeerConnectionHandle {
     inner: Arc<ClientConnection>,
     _lease: Arc<ConnectionHandleLease>,
+    /// Kept for the first request, where the client has several lanes.
+    place: Option<Arc<lanes::Place>>,
 }
 
 impl PeerConnectionHandle {
     /// Return the destination selected by the caller's membership snapshot.
     #[must_use]
     pub fn destination(&self) -> &PeerDestination {
-        &self.inner.destination
+        &self.inner.origin
     }
 
     /// Return the verified peer identity obtained from the TLS connection.
@@ -2660,7 +2689,8 @@ impl PeerConnectionHandle {
 
     /// Open one request stream on this reusable connection.
     pub async fn open(&self, request: Request<()>) -> Result<PeerClientStream, PeerTransportError> {
-        self.inner.open(request).await
+        self.open_until(request, Instant::now() + self.inner.limits.stream_timeout)
+            .await
     }
 
     /// Open one request stream before an absolute transport deadline.
@@ -2674,7 +2704,9 @@ impl PeerConnectionHandle {
         request: Request<()>,
         deadline: Instant,
     ) -> Result<PeerClientStream, PeerTransportError> {
-        self.inner.open_until(request, deadline).await
+        self.inner
+            .open_until(request, deadline, None, self.place.as_ref())
+            .await
     }
 
     /// Open one request stream while recording the bounded transport stage.
@@ -2687,10 +2719,11 @@ impl PeerConnectionHandle {
         progress: &PeerOpenProgress,
     ) -> Result<PeerClientStream, PeerTransportError> {
         self.inner
-            .open_until_with_progress(
+            .open_until(
                 request,
                 Instant::now() + self.inner.limits.stream_timeout,
                 Some(progress),
+                self.place.as_ref(),
             )
             .await
     }
@@ -2710,7 +2743,7 @@ impl PeerConnectionHandle {
         if !policy.authorize(&self.inner.identity, &request) {
             return Err(PeerTransportError::PolicyRejected);
         }
-        self.inner.open(request).await
+        self.open(request).await
     }
 
     /// Cancel and join the connection's HTTP/3 driver task.
@@ -2771,6 +2804,10 @@ pub const MAX_ROTATION_DRAINING_CONNECTIONS: usize = 4;
 /// and reports their expiry as it did when it waited for the pool.
 const POOL_COMMAND_QUEUE: usize = 64;
 
+/// How often one request looks for another connection after it had to dial a
+/// further one that was refused.
+const MOST_REDIALS: usize = 4;
+
 /// A request to the task that owns a client's connection pool.
 enum PoolCommand {
     /// Ask for a connection to `destination`: the pooled one, or the turn to
@@ -2778,12 +2815,24 @@ enum PoolCommand {
     /// checkout that arrives meanwhile is answered when that turn ends.
     Checkout {
         destination: PeerDestination,
+        /// Let the pool choose the lane ([`lanes`]), and keep a place on it.
+        place: Option<OwnedSemaphorePermit>,
         /// The caller's pin snapshot, taken when its checkout began.
         pins: PeerPinSnapshot,
         /// Read by the pool task when it answers, so a caller that waited
         /// for a turn decides with the identity current at that moment.
         local_identity: Option<Arc<crate::RotatingPeerIdentity>>,
         reply: oneshot::Sender<Result<Checkout, PeerTransportError>>,
+    },
+    /// The places on all lanes to `destination`.
+    Places {
+        destination: PeerDestination,
+        reply: oneshot::Sender<Arc<Semaphore>>,
+    },
+    /// Whether a lane to `destination` is open or being dialed.
+    Reaches {
+        destination: PeerDestination,
+        reply: oneshot::Sender<bool>,
     },
     /// The pooled connection for `destination`, left in the pool.
     Get {
@@ -2794,10 +2843,11 @@ enum PoolCommand {
     List {
         reply: oneshot::Sender<Vec<Arc<ClientConnection>>>,
     },
-    /// Remove and return the pooled connection for `destination`.
+    /// Remove and return the pooled connections to `destination`, on every
+    /// lane.
     Take {
         destination: PeerDestination,
-        reply: oneshot::Sender<Option<Arc<ClientConnection>>>,
+        reply: oneshot::Sender<Vec<Arc<ClientConnection>>>,
     },
     /// Remove and return every pooled connection whose pin `pins` no longer
     /// approves.
@@ -2837,6 +2887,8 @@ enum Checkout {
         /// It is time to see whether a carrier that comes earlier in the list
         /// works again. Told to one caller each time.
         try_earlier: bool,
+        /// A lane to dial now for the requests that come next.
+        further: Option<u16>,
     },
     /// The caller holds the destination's dial turn.
     Dial {
@@ -2848,6 +2900,10 @@ enum Checkout {
         local_generation: u64,
         /// The carrier to begin with: what worked last.
         begin_with: usize,
+        /// The lane to dial.
+        lane: u16,
+        /// The caller's own, back to it.
+        place: Option<OwnedSemaphorePermit>,
         turn: DialTurn,
     },
 }
@@ -2883,6 +2939,8 @@ struct DialOutcome {
 
 /// A checkout waiting for its destination's dial turn to end.
 struct CheckoutWaiter {
+    /// Set for a request that may go on any lane.
+    place: Option<OwnedSemaphorePermit>,
     pins: PeerPinSnapshot,
     local_identity: Option<Arc<crate::RotatingPeerIdentity>>,
     reply: oneshot::Sender<Result<Checkout, PeerTransportError>>,
@@ -2938,6 +2996,8 @@ struct PeerPool {
     /// Which carrier works for each destination. Empty for a client that has
     /// only one.
     choices: choice::Choices,
+    /// The lanes to each peer, for a client that has several.
+    groups: lanes::Groups,
 }
 
 impl PeerPool {
@@ -2946,9 +3006,11 @@ impl PeerPool {
         cancel: CancellationToken,
         draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
         choices: choice::Choices,
+        groups: lanes::Groups,
     ) -> Self {
         Self {
             choices,
+            groups,
             limits,
             cancel,
             connections: HashMap::new(),
@@ -2972,17 +3034,29 @@ impl PeerPool {
         match command {
             PoolCommand::Checkout {
                 destination,
+                place,
                 pins,
                 local_identity,
                 reply,
-            } => self.checkout(
-                destination,
-                CheckoutWaiter {
+            } => {
+                let waiter = CheckoutWaiter {
+                    place,
                     pins,
                     local_identity,
                     reply,
-                },
-            ),
+                };
+                if waiter.place.is_some() {
+                    self.checkout_a_lane(&destination, waiter);
+                } else {
+                    self.checkout(destination, waiter, None);
+                }
+            }
+            PoolCommand::Reaches { destination, reply } => {
+                let _ = reply.send(self.groups.reaches(&destination));
+            }
+            PoolCommand::Places { destination, reply } => {
+                let _ = reply.send(self.groups.places(&destination));
+            }
             PoolCommand::Get { destination, reply } => {
                 let _ = reply.send(self.connections.get(&destination).cloned());
             }
@@ -2990,7 +3064,14 @@ impl PeerPool {
                 let _ = reply.send(self.connections.values().cloned().collect());
             }
             PoolCommand::Take { destination, reply } => {
-                let _ = reply.send(self.connections.remove(&destination));
+                let lanes: Vec<PeerDestination> = if self.groups.most() == 1 {
+                    vec![destination]
+                } else {
+                    let to_it = |lane: &&PeerDestination| lane.on_lane(0) == destination;
+                    self.connections.keys().filter(to_it).cloned().collect()
+                };
+                let taken = lanes.iter().filter_map(|lane| self.remove(lane)).collect();
+                let _ = reply.send(taken);
             }
             PoolCommand::TakeUnpinned { pins, reply } => {
                 let stale: Vec<PeerDestination> = self
@@ -3002,7 +3083,7 @@ impl PeerPool {
                 let _ = reply.send(
                     stale
                         .into_iter()
-                        .filter_map(|destination| self.connections.remove(&destination))
+                        .filter_map(|destination| self.remove(&destination))
                         .collect(),
                 );
             }
@@ -3017,7 +3098,10 @@ impl PeerPool {
                 let _ = reply.send(self.connections.values().cloned().collect());
             }
             PoolCommand::Clear { reply } => {
-                self.connections.clear();
+                let all: Vec<PeerDestination> = self.connections.keys().cloned().collect();
+                for destination in all {
+                    self.remove(&destination);
+                }
                 let _ = reply.send(());
             }
             PoolCommand::Prefer { connection, reply } => {
@@ -3029,15 +3113,22 @@ impl PeerPool {
     /// Admit one checkout: answer it now when its destination has no dial in
     /// flight, queue it behind the turn that is, or refuse a destination
     /// beyond the pool bound.
-    fn checkout(&mut self, destination: PeerDestination, waiter: CheckoutWaiter) {
+    fn checkout(
+        &mut self,
+        destination: PeerDestination,
+        waiter: CheckoutWaiter,
+        further: Option<u16>,
+    ) {
         match self.dials.get_mut(&destination) {
             Some(DialSlot::Dialing { waiters, .. }) => {
                 waiters.push_back(waiter);
+                let waiting = waiters.len();
+                self.groups.dialing(&destination, Some(waiting));
                 return;
             }
             Some(DialSlot::Idle) => {}
             None => {
-                if self.dials.len() >= self.limits.max_destinations {
+                if self.dials.len() >= self.limits.max_destinations * self.groups.most() {
                     let _ = waiter.reply.send(Err(PeerTransportError::Capacity));
                     return;
                 }
@@ -3048,7 +3139,35 @@ impl PeerPool {
         // and the ones that queue behind it.
         let mut queue = std::collections::VecDeque::new();
         queue.push_back(waiter);
-        self.settle(destination, queue, false);
+        self.settle(destination, queue, false, further);
+    }
+
+    /// Admit one checkout of a request that may go on any lane.
+    fn checkout_a_lane(&mut self, destination: &PeerDestination, mut waiter: CheckoutWaiter) {
+        let (lane, further) = match self.groups.choose(destination) {
+            lanes::Lane::Use(lane, further) => (lane, further),
+            lanes::Lane::Dial(lane) => (lane, None),
+            lanes::Lane::Wait(lane) => {
+                // It waits for a permit of that connection.
+                waiter.place = None;
+                (lane, None)
+            }
+        };
+        self.checkout(destination.on_lane(lane), waiter, further);
+    }
+
+    fn remove(&mut self, destination: &PeerDestination) -> Option<Arc<ClientConnection>> {
+        let connection = self.connections.remove(destination)?;
+        self.groups.closed(&connection);
+        Some(connection)
+    }
+
+    fn insert(&mut self, connection: Arc<ClientConnection>) {
+        let destination = connection.destination.clone();
+        if let Some(before) = self.connections.insert(destination, connection.clone()) {
+            self.groups.closed(&before);
+        }
+        self.groups.opened(&connection);
     }
 
     /// A dial turn ended: pool what it dialed, then answer the waiters.
@@ -3069,12 +3188,25 @@ impl PeerPool {
                 connection.close_for_shutdown();
             } else {
                 self.choices.connected(&connection);
-                self.connections.insert(destination.clone(), connection);
+                self.insert(connection);
                 connected = true;
             }
             let _ = pooled.send(connected);
         }
-        self.settle(destination, waiters, connected);
+        self.groups.dialing(&destination, None);
+        if !connected {
+            self.groups.refused(&destination);
+        }
+        if self.groups.most() > 1 {
+            // Those that waited for this lane may do better on another one:
+            // it was refused, or takes fewer than there are.
+            self.retain_slot(destination.clone(), connected);
+            for waiter in waiters {
+                self.checkout_a_lane(&destination, waiter);
+            }
+        } else {
+            self.settle(destination, waiters, connected, None);
+        }
     }
 
     /// Answer `waiters` in arrival order until one of them takes the dial
@@ -3089,19 +3221,25 @@ impl PeerPool {
         destination: PeerDestination,
         mut waiters: std::collections::VecDeque<CheckoutWaiter>,
         mut retain: bool,
+        further: Option<u16>,
     ) {
         while let Some(waiter) = waiters.pop_front() {
-            match self.serve(&destination, waiter) {
+            match self.serve(&destination, waiter, further) {
                 Served::Gone => {}
                 Served::Reused => retain = true,
                 Served::TurnAbandoned => retain = false,
                 Served::TurnGranted(outcome) => {
+                    self.groups.dialing(&destination, Some(waiters.len()));
                     self.dials
                         .insert(destination, DialSlot::Dialing { outcome, waiters });
                     return;
                 }
             }
         }
+        self.retain_slot(destination, retain);
+    }
+
+    fn retain_slot(&mut self, destination: PeerDestination, retain: bool) {
         if retain {
             self.dials.insert(destination, DialSlot::Idle);
         } else {
@@ -3110,8 +3248,14 @@ impl PeerPool {
     }
 
     /// Decide one checkout against the pooled connection for its destination.
-    fn serve(&mut self, destination: &PeerDestination, waiter: CheckoutWaiter) -> Served {
+    fn serve(
+        &mut self,
+        destination: &PeerDestination,
+        waiter: CheckoutWaiter,
+        further: Option<u16>,
+    ) -> Served {
         let CheckoutWaiter {
+            place,
             pins,
             local_identity,
             reply,
@@ -3149,28 +3293,35 @@ impl PeerPool {
                     || !self.begin_drain(&connection, false)
                 {
                     let try_earlier = self.choices.try_earlier(&connection);
+                    let place = place
+                        .filter(|_| connection.free() > 0)
+                        .map(|of_all| lanes::Place::keep(&connection.load, of_all));
                     let handle = PeerConnectionHandle {
                         inner: connection,
                         _lease: lease,
+                        place,
                     };
                     let _ = reply.send(Ok(Checkout::Reuse {
                         handle,
                         try_earlier,
+                        further,
                     }));
                     return Served::Reused;
                 }
-                self.connections.remove(destination);
+                self.remove(destination);
                 None
             }
             // An unusable pooled connection is replaced: the turn holder
             // shuts it down before it dials.
-            None => self.connections.remove(destination),
+            None => self.remove(destination),
         };
         let (outcome, turn_ended) = oneshot::channel();
         match reply.send(Ok(Checkout::Dial {
             previous,
             local_generation,
             begin_with: self.choices.begin_with(destination),
+            lane: destination.lane,
+            place,
             turn: DialTurn { outcome },
         })) {
             Ok(()) => Served::TurnGranted(turn_ended),
@@ -3194,7 +3345,7 @@ impl PeerPool {
             _ => return false,
         }
         self.choices.connected(&connection);
-        self.connections.insert(destination, connection);
+        self.insert(connection);
         true
     }
 
@@ -3215,7 +3366,7 @@ impl PeerPool {
             return true;
         }
         let of_its_kind = self.draining.iter().filter(|entry| entry.left == left);
-        if of_its_kind.count() >= MAX_ROTATION_DRAINING_CONNECTIONS {
+        if of_its_kind.count() >= MAX_ROTATION_DRAINING_CONNECTIONS * self.groups.most() {
             self.publish_draining();
             return false;
         }
@@ -3274,7 +3425,7 @@ impl PeerPool {
             .map(|(destination, _)| destination.clone())
             .collect();
         for destination in stale {
-            if let Some(connection) = self.connections.remove(&destination) {
+            if let Some(connection) = self.remove(&destination) {
                 retired.push(connection);
             }
         }
@@ -3343,6 +3494,8 @@ pub struct PeerClient {
     local_identity: Option<Arc<crate::RotatingPeerIdentity>>,
     /// What this client dials over, the preferred one first.
     dialers: Arc<[choice::Dialer]>,
+    /// The most connections to one peer; see [`lanes`].
+    lanes: usize,
 }
 
 impl PeerClient {
@@ -3375,6 +3528,7 @@ impl PeerClient {
             limits,
             local_identity: None,
             dialers: Arc::new([choice::Dialer::Quic]),
+            lanes: 1,
         })
     }
 
@@ -3403,6 +3557,7 @@ impl PeerClient {
                     self.cancel.clone(),
                     self.state.draining.clone(),
                     choice::Choices::new(&self.dialers, &self.limits),
+                    lanes::Groups::new(self.lanes, &self.limits),
                 ),
             ));
             commands
@@ -3448,11 +3603,79 @@ impl PeerClient {
             .count()
     }
 
+    /// Keep up to `connections` to each peer instead of one, as many as its
+    /// requests need ([`lanes`]).
+    ///
+    /// All of them count against [`PeerTransportLimits::max_connections`],
+    /// here and at the peer.
+    #[must_use]
+    pub fn with_connections(mut self, connections: usize) -> Self {
+        self.lanes = connections.clamp(1, MAX_PEER_LANES);
+        self.state = PeerPoolShared::new();
+        self
+    }
+
+    /// The most connections this client keeps to one peer.
+    #[must_use]
+    pub const fn connections(&self) -> usize {
+        self.lanes
+    }
+
     /// Return a pooled connection, dialing at most once concurrently for this
-    /// destination.
+    /// destination, and for each further connection to it.
     pub async fn connect(
         &self,
         destination: PeerDestination,
+    ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        let deadline = Instant::now() + self.limits.handshake_timeout;
+        if self.lanes == 1 {
+            return self.checkout(destination, None, deadline).await;
+        }
+        let place = || async {
+            let places = destination.clone();
+            let places = self
+                .ask_pool(|reply| PoolCommand::Places {
+                    destination: places,
+                    reply,
+                })
+                .await
+                .ok_or(PeerTransportError::Cancelled)?;
+            // With every lane full, whoever came first is next.
+            acquire_stream_permit_until(&self.cancel, deadline, places).await
+        };
+        let mut tries = 0;
+        loop {
+            let place = place().await?;
+            let result = self
+                .checkout(destination.clone(), Some(place), deadline)
+                .await;
+            let Err(error) = result else { return result };
+            // It had to dial a further connection, which the peer or this
+            // client's own limit refused. Another one serves it, open or
+            // about to be.
+            tries += 1;
+            if tries > MOST_REDIALS || !self.reaches(&destination).await {
+                return Err(error);
+            }
+            tracing::debug!(%error, "a request looks for another connection");
+        }
+    }
+
+    /// Whether any connection to `destination` is open or being dialed.
+    async fn reaches(&self, destination: &PeerDestination) -> bool {
+        let destination = destination.clone();
+        self.ask_pool(|reply| PoolCommand::Reaches { destination, reply })
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Get a connection to this destination and lane, or with `place`, to
+    /// the lane that the pool chooses.
+    async fn checkout(
+        &self,
+        destination: PeerDestination,
+        place: Option<OwnedSemaphorePermit>,
+        deadline: Instant,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
         if self.cancel.is_cancelled() {
             return Err(PeerTransportError::Cancelled);
@@ -3461,13 +3684,13 @@ impl PeerClient {
         if current_pins.is_empty() {
             return Err(PeerTransportError::PinsUnavailable);
         }
-        let deadline = Instant::now() + self.limits.handshake_timeout;
         let (reply, checkout) = oneshot::channel();
         with_checkout_deadline(
             &self.cancel,
             deadline,
             self.pool().send(PoolCommand::Checkout {
                 destination: destination.clone(),
+                place,
                 pins: current_pins,
                 local_identity: self.local_identity.clone(),
                 reply,
@@ -3480,13 +3703,17 @@ impl PeerClient {
         let checkout = with_checkout_deadline(&self.cancel, deadline, checkout)
             .await?
             .map_err(|_| PeerTransportError::Cancelled)??;
-        let (previous, local_generation, begin_with, turn) = match checkout {
+        let (previous, local_generation, begin_with, lane, place, turn) = match checkout {
             Checkout::Reuse {
                 handle,
                 try_earlier,
+                further,
             } => {
                 if try_earlier {
                     self.try_earlier_carriers(&handle.inner);
+                }
+                if let Some(lane) = further {
+                    self.dial_ahead(destination.on_lane(lane));
                 }
                 return Ok(handle);
             }
@@ -3494,8 +3721,10 @@ impl PeerClient {
                 previous,
                 local_generation,
                 begin_with,
+                lane,
+                place,
                 turn,
-            } => (previous, local_generation, begin_with, turn),
+            } => (previous, local_generation, begin_with, lane, place, turn),
         };
         // An error below drops `turn`, which ends it as a failed dial.
         if let Some(previous) = previous {
@@ -3503,11 +3732,33 @@ impl PeerClient {
         }
         let order = choice::order(self.dialers.len(), begin_with);
         let dialed = self
-            .dial(destination, local_generation, deadline, &order)
+            .dial(
+                destination.on_lane(lane),
+                local_generation,
+                deadline,
+                &order,
+            )
             .await?;
-        self.finish_dial(turn, dialed).await
+        self.finish_dial(turn, dialed, place).await
     }
 
+    /// Dial a lane that nobody waits for yet.
+    fn dial_ahead(&self, lane: PeerDestination) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            let cancel = client.cancel.clone();
+            let deadline = Instant::now() + client.limits.handshake_timeout;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                dialed = client.checkout(lane, None, deadline) => {
+                    if let Err(error) = dialed {
+                        tracing::debug!(%error, "no further connection to this relay");
+                    }
+                }
+            }
+        });
+    }
     /// End a dial turn with the connection it dialed.
     ///
     /// A dial that finishes after [`Self::shutdown`] began is not pooled:
@@ -3518,16 +3769,19 @@ impl PeerClient {
         &self,
         turn: DialTurn,
         dialed: Arc<ClientConnection>,
+        place: Option<OwnedSemaphorePermit>,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
         // Held before the connection is pooled, so it is never pooled
         // without its dialler's handle counted.
         let lease = ConnectionHandleLease::dialed(&dialed.uses, &dialed.handles);
+        let place = place.map(|of_all| lanes::Place::keep(&dialed.load, of_all));
         match turn.connected(dialed.clone()).await {
             // No pool task is left to refuse it, which only a stopped
             // runtime causes.
             Ok(true) | Err(_) => Ok(PeerConnectionHandle {
                 _lease: lease,
                 inner: dialed,
+                place,
             }),
             Ok(false) => {
                 let _ = dialed
@@ -3569,6 +3823,12 @@ impl PeerClient {
         // free permit immediately, otherwise wait a short bounded grace
         // that stays well inside a probe's budget, and report exhaustion as
         // typed capacity either way.
+        if destination.lane > 0
+            && self.connections.available_permits() <= self.limits.max_destinations
+        {
+            // The rest is for first connections, to other peers.
+            return Err(PeerTransportError::Capacity);
+        }
         let connection_permit = match self.connections.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
@@ -3619,7 +3879,9 @@ impl PeerClient {
             pin_watcher,
         ));
 
+        let load = lanes::Load::new(self.lanes > 1, driver_stream_permits.clone());
         let pooled = Arc::new(ClientConnection {
+            origin: destination.on_lane(0),
             destination,
             identity,
             pin_provider: self.pin_provider.clone(),
@@ -3636,6 +3898,8 @@ impl PeerClient {
             local_generation,
             carrier,
             runs_over: self.dialers[carrier].carrier(),
+            load,
+            moving: AtomicBool::new(false),
             _connection_permit: connection_permit,
         });
         Ok(pooled)
@@ -4001,16 +4265,16 @@ impl PeerClient {
         destination: &PeerDestination,
     ) -> Result<(), PeerTransportError> {
         let destination = destination.clone();
-        let connection = self
+        let taken = self
             .ask_pool(|reply| PoolCommand::Take { destination, reply })
             .await
-            .flatten();
-        if let Some(connection) = connection {
-            connection
-                .shutdown_until(Instant::now() + self.limits.drain_timeout)
-                .await?;
+            .unwrap_or_default();
+        let deadline = Instant::now() + self.limits.drain_timeout;
+        let mut result = Ok(());
+        for connection in taken {
+            result = result.and(connection.shutdown_until(deadline).await);
         }
-        Ok(())
+        result
     }
 
     /// Close and join every pooled connection whose SPKI pin is absent from
@@ -5605,7 +5869,10 @@ where
             ServerTx::H3(send),
             ServerRx::H3(recv),
             budget,
-            Arc::new(StreamLease { _permit: permit }),
+            Arc::new(StreamLease {
+                _permit: permit,
+                _place: None,
+            }),
             limits.idle_timeout,
         );
         let handler_future = handler.handle(identity, request, stream);
@@ -5835,6 +6102,7 @@ mod tests {
             CancellationToken::new(),
             watch::Sender::new(Vec::new()),
             choice::Choices::new(&[choice::Dialer::Quic], &PeerTransportLimits::default()),
+            lanes::Groups::new(1, &PeerTransportLimits::default()),
         )
     }
 
@@ -5844,6 +6112,7 @@ mod tests {
     ) -> oneshot::Receiver<Result<Checkout, PeerTransportError>> {
         let (reply, answer) = oneshot::channel();
         pool.handle(PoolCommand::Checkout {
+            place: None,
             destination: destination.clone(),
             pins: SharedPeerPins::empty().snapshot(),
             local_identity: None,
@@ -6120,6 +6389,7 @@ mod tests {
         let (reply, answer) = oneshot::channel();
         drop(answer);
         pool.handle(PoolCommand::Checkout {
+            place: None,
             destination: dropped_destination,
             pins: SharedPeerPins::empty().snapshot(),
             local_identity: None,

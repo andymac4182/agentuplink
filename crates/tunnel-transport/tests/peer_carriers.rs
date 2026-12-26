@@ -1372,3 +1372,152 @@ fn carriers_are_named_in_configuration() {
     assert!("h2c".parse::<PeerCarrier>().is_err());
     assert_eq!(PeerCarrier::default(), PeerCarrier::Http3);
 }
+
+/// Room for `lanes` connections beside the first ones to other peers.
+fn limits_for(lanes: usize) -> PeerTransportLimits {
+    let limits = PeerTransportLimits::default();
+    PeerTransportLimits {
+        max_connections: limits.max_destinations + lanes,
+        ..limits
+    }
+}
+
+async fn open_echo(client: &PeerClient, address: SocketAddr) -> TestResult<PeerClientStream> {
+    let destination = PeerDestination::new(address, SERVER_NAME);
+    let mut stream = client.open(destination, post("/echo")).await?;
+    timeout(PATIENCE, stream.recv_response()).await??;
+    Ok(stream)
+}
+
+async fn open_connections(client: &PeerClient) -> usize {
+    let stats = client.pool_stats().await;
+    let open = |stats: &&tunnel_transport::PeerPoolConnectionStats| !stats.closed;
+    stats.pooled_connections.iter().filter(open).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_are_added_as_calls_need_them() -> TestResult {
+    const CALLS: usize = 5_000;
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        idle_timeout: Duration::from_secs(4),
+        ..limits_for(64)
+    };
+    for carrier in [PeerCarrier::Http2, PeerCarrier::Http3] {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let client = client.with_connections(64);
+        let address = server.address(carrier);
+        // One call needs one connection.
+        assert_eq!(exchange(&client, address, "/echo", b"x").await?, b"x");
+        assert_eq!(open_connections(&client).await, 1, "{carrier}");
+
+        let began = Instant::now();
+        let mut opening = tokio::task::JoinSet::new();
+        for _ in 0..CALLS {
+            let client = client.clone();
+            opening.spawn(async move { open_echo(&client, address).await });
+        }
+        let mut open = Vec::new();
+        while let Some(stream) = opening.join_next().await {
+            open.push(stream??);
+        }
+        let took = began.elapsed();
+        let connections = open_connections(&client).await;
+        println!("{carrier}: {CALLS} open calls in {took:?} on {connections} connections");
+        assert!(connections >= CALLS.div_ceil(128), "{connections}");
+        assert!(connections <= CALLS.div_ceil(128) + 8, "{connections}");
+        // They all work, and one more finds its way.
+        for stream in open.iter_mut().step_by(97) {
+            echoes(stream, b"one of many").await?;
+        }
+        assert_eq!(exchange(&client, address, "/echo", b"x").await?, b"x");
+
+        // Connections nobody uses are closed again.
+        drop(open);
+        timeout(PATIENCE * 2, async {
+            while open_connections(&client).await > 0 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?;
+        server.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_wait_in_turn_when_every_connection_is_full() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 8,
+        ..limits_for(3)
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http2)?;
+    let client = client.with_connections(3);
+    let mut open = Vec::new();
+    for _ in 0..24 {
+        open.push(open_echo(&client, server.tcp).await?);
+    }
+    assert_eq!(open_connections(&client).await, 3);
+    let (served, mut order) = tokio::sync::mpsc::unbounded_channel();
+    for turn in 0..3 {
+        let (client, served, address) = (client.clone(), served.clone(), server.tcp);
+        tokio::spawn(async move {
+            let stream = open_echo(&client, address).await;
+            let _ = served.send((turn, stream));
+        });
+        sleep(Duration::from_millis(50)).await;
+    }
+    // Whichever connection has room first takes the one that came first.
+    let mut kept = Vec::new();
+    for (turn, freed) in [20, 3, 11].into_iter().enumerate() {
+        assert!(order.try_recv().is_err());
+        // Ended on both sides, so that the peer has a place as well.
+        let mut ended = open.remove(freed);
+        ended.finish().await?;
+        assert!(timeout(PATIENCE, ended.recv_chunk()).await??.is_none());
+        drop(ended);
+        let (served, stream) = timeout(PATIENCE, order.recv()).await?.expect("a call");
+        assert_eq!(served, turn);
+        kept.push(stream?);
+    }
+    for stream in open.iter_mut().chain(&mut kept) {
+        echoes(stream, b"still here").await?;
+    }
+    client
+        .close_peer(&PeerDestination::new(server.tcp, SERVER_NAME))
+        .await?;
+    assert_eq!(open_connections(&client).await, 0);
+    server.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_takes_no_more_connections_still_serves_calls() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let few = PeerTransportLimits {
+        max_connections: 2,
+        max_streams_per_connection: 8,
+        ..PeerTransportLimits::default()
+    };
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 8,
+        ..limits_for(16)
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), few, &TCP).await?;
+    let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http2)?;
+    let client = client.with_connections(16);
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..200 {
+        let (client, address) = (client.clone(), server.tcp);
+        calls.spawn(async move { exchange(&client, address, "/echo", b"x").await });
+    }
+    while let Some(answer) = timeout(PATIENCE, calls.join_next()).await? {
+        assert_eq!(answer??, b"x");
+    }
+    server.stop().await
+}

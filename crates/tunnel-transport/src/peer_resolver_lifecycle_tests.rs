@@ -752,6 +752,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
     client
         .pool()
         .send(PoolCommand::Checkout {
+            place: None,
             destination: destination.clone(),
             pins: client.pin_provider.snapshot(),
             local_identity: None,
@@ -763,6 +764,8 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
         previous: None,
         local_generation,
         begin_with: 0,
+        lane: 0,
+        place: None,
         turn,
     } = timeout(BOUND, checkout).await???
     else {
@@ -787,7 +790,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
 
     let quic = dialed.connection.quic().clone();
     let retained = Arc::downgrade(&dialed);
-    let result = timeout(BOUND, client.finish_dial(turn, dialed)).await?;
+    let result = timeout(BOUND, client.finish_dial(turn, dialed, None)).await?;
     assert!(
         matches!(result, Err(PeerTransportError::Cancelled)),
         "a dial finished after shutdown was returned as usable"

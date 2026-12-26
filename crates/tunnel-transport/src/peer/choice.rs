@@ -15,7 +15,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -175,14 +175,14 @@ impl Choices {
 
     pub(super) fn begin_with(&self, destination: &PeerDestination) -> usize {
         self.known
-            .get(destination)
+            .get(&destination.on_lane(0))
             .map_or(0, |choice| choice.carrier)
     }
 
     /// `connection` is the one to use from now on.
     pub(super) fn connected(&mut self, connection: &ClientConnection) {
         let carrier = connection.carrier;
-        let Some(previous) = self.note(&connection.destination, carrier, Instant::now()) else {
+        let Some(previous) = self.note(&connection.origin, carrier, Instant::now()) else {
             return;
         };
         tracing::info!(
@@ -244,7 +244,15 @@ impl Choices {
     /// Whether whoever asks should now try the carriers that come before the
     /// one that `connection` uses.
     pub(super) fn try_earlier(&mut self, connection: &ClientConnection) -> bool {
-        connection.carrier > 0 && self.is_time(&connection.destination, Instant::now())
+        let known = self.known.get(&connection.origin);
+        // Another connection to this peer runs over a better one already.
+        let behind = known.is_some_and(|choice| choice.carrier < connection.carrier);
+        connection.carrier > 0
+            && if behind {
+                !connection.moving.swap(true, Ordering::AcqRel)
+            } else {
+                self.is_time(&connection.origin, Instant::now())
+            }
     }
 
     fn is_time(&mut self, destination: &PeerDestination, now: Instant) -> bool {
@@ -307,11 +315,21 @@ impl PeerClient {
     pub(super) fn try_earlier_carriers(&self, connection: &Arc<ClientConnection>) {
         let earlier: Vec<usize> = (0..connection.carrier).collect();
         let destination = connection.destination.clone();
+        let (connection, wait) = (
+            Arc::downgrade(connection),
+            self.limits.preferred_carrier_retry,
+        );
         // It must not keep the pool alive after the last client is gone.
         let client = self.clone();
         tokio::spawn(async move {
             let cancel = client.cancel.clone();
-            let attempt = client.reconnect_earlier(destination, &earlier);
+            let attempt = async {
+                client.reconnect_earlier(destination, &earlier).await;
+                sleep(wait).await;
+                if let Some(connection) = connection.upgrade() {
+                    connection.moving.store(false, Ordering::Release);
+                }
+            };
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {}
