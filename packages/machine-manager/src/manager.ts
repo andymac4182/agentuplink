@@ -912,7 +912,7 @@ export class Manager {
       activeAt: Math.max(record.activeAt, now),
       booking: { month: booking.month, micros, from: now },
       tries: 0,
-      git: { nextAt: now, tries: 0 },
+      git: { nextAt: now, tries: 0, plan: (record.git?.plan ?? 0) + 1 },
     });
     // Someone left while it was on its way.
     const leaves = record.cause === 'person_left';
@@ -1150,13 +1150,14 @@ export class Manager {
     const access = this.#accessOf(record, customer);
     const { git = { tries: 0 } } = record;
     const isTokenDue = access !== null && now >= (git.gotAt ?? -Infinity) + TOKEN_USED_FOR;
+    let { plan = 0 } = git;
     let ticket: string | undefined;
     if (driver.run !== undefined && isTokenDue) {
       ticket = randomBytes(16).toString('hex');
       const ticketUntil = now + TICKET_FOR;
       // Written first: the machine shows it while it is still being asked.
       const asks = this.#scheduled({
-        ...record, git: { ...git, ticket, ticketUntil, nextAt: ticketUntil },
+        ...record, git: { ...git, ticket, ticketUntil, nextAt: ticketUntil, plan: (plan += 1) },
       }, settings);
       if (await this.#saveAt(record, asks, undefined, false) === null) {
         return;
@@ -1165,7 +1166,7 @@ export class Manager {
     }
     const said = await this.#askGit(record, driver, 'give', ...(ticket === undefined ? [] : [ticket]));
     await this.#change(record.tenant, record.id, ({ record: found }, at) => {
-      if (found.state !== 'running' || found.git === undefined) {
+      if (found.state !== 'running' || found.git === undefined || (found.git.plan ?? 0) !== plan) {
         return null;
       }
       const { ticket: _, ticketUntil: __, nextAt: ___, ...rest } = found.git;
@@ -1191,7 +1192,7 @@ export class Manager {
           ...found,
           ...(said.checkout === undefined ? {} : { checkout: said.checkout }),
           git: {
-            ...rest, tries,
+            ...rest, tries, plan: plan + 1,
             ...(times.length === 0 || driver.run === undefined ? {} : { nextAt: Math.min(...times) }),
           },
         }, settings),
@@ -1294,7 +1295,7 @@ export class Manager {
     const { machines } = await this.#store.machines(caller.tenant, null);
     for (const { record } of machines.filter((it) => it.record.state === 'running')) {
       await this.#change(caller.tenant, record.id, ({ record: found }, now) => (found.state === 'running'
-        ? { record: this.#scheduled({ ...found, git: { tries: 0, nextAt: now } }, customer.settings) }
+        ? { record: this.#scheduled({ ...found, git: { tries: 0, nextAt: now, plan: (found.git?.plan ?? 0) + 1 } }, customer.settings) }
         : null));
     }
     return this.customer(caller);

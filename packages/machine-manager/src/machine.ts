@@ -62,6 +62,8 @@ export interface Say {
 export interface GitAccess {
   /** When the machine is asked again.  Absent: it needs nothing more. */
   nextAt?: number;
+  /** Grows whenever someone decides anew when that is.  A look that began before does not have the last word. */
+  plan?: number;
   tries: number;
   /** What the machine can swap for a token, once, until `ticketUntil`. */
   ticket?: string;

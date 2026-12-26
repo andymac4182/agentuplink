@@ -225,6 +225,59 @@ describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TES
     assert.ok(machine.token !== undefined);
   });
 
+  it('looks again at once when something changed during a look that takes long', async (t) => {
+    const { w, github, app, machine, ann } = await begin(t);
+    const whole = w.provider.answers ?? assert.fail();
+    machine.checkout = 'waiting';
+    await w.running(ann);
+    await w.pass(MINUTE, 5000);
+    const [slow, isAsked] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    w.provider.answers = async (command, id) => {
+      const answer = await whole(command, id);
+      if (command[2] === 'give') {
+        isAsked.resolve();
+        await slow.promise;
+      }
+      return answer;
+    };
+    machine.checkout = 'ready';
+    const looking = w.after(30_000);
+    await isAsked.promise;
+    // All tokens so far are of the old App.
+    await w.manager.changeGitHub(w.admin(), { ...app, write: false });
+    const { length } = machine.tickets;
+    slow.resolve();
+    await looking;
+    await w.pass(MINUTE / 2, 5000);
+    assert.equal(machine.tickets.length, length + 1);
+    assert.equal(github.tokens.size > 0, true);
+  });
+
+  it('gives one token too many, and no trouble, when a machine has it and only its word is lost', async (t) => {
+    const { w, github, machine, ann } = await begin(t);
+    const whole = w.provider.answers ?? assert.fail();
+    let lost = 0;
+    w.provider.answers = async (command, id) => {
+      const before = machine.token;
+      const answer = await whole(command, id);
+      if (command[2] === 'give' && command[3] !== undefined) {
+        // As access.mjs does with the one before.
+        github.tokens.delete(before ?? '');
+        lost += 1;
+        if (lost <= 2) {
+          throw new Error('the word was lost');
+        }
+      }
+      return answer;
+    };
+    await w.running(ann);
+    await w.pass(2 * MINUTE, 5000);
+    assert.equal(machine.tickets.length, 3);
+    assert.deepEqual([...github.tokens.keys()], [machine.token]);
+    await w.pass(20 * MINUTE);
+    assert.equal(machine.tickets.length, 3);
+  });
+
   it('renews the time of a machine in use whose looks take longer than they are apart', async (t) => {
     const { w, machine, ann } = await begin(t);
     const whole = w.provider.answers ?? assert.fail();
