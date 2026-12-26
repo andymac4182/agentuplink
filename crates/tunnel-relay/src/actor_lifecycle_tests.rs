@@ -1098,7 +1098,7 @@ async fn more_sockets_than_one_batch_can_end_together() {
     let stays = registrations.pop().expect("one that stays");
     let guards: Vec<_> = registrations
         .iter()
-        .map(|lost| handle.control_cleanup_guard(lost.key.clone()))
+        .map(|lost| handle.control_cleanup_guard(lost.key.clone(), None))
         .collect();
     drop(guards);
 
@@ -1114,6 +1114,119 @@ async fn more_sockets_than_one_batch_can_end_together() {
         "the relay still serves the others"
     );
     cancel.cancel();
+}
+
+/// The queue is as long as it can be when a command comes.  The command has
+/// its answer after one batch of it, not after all.
+#[tokio::test]
+async fn a_command_goes_before_the_second_batch_of_ended_sockets() {
+    let handle = test_handle_with_catalog(
+        CancellationToken::new(),
+        Arc::new(HeldCatalog::new()),
+        Duration::from_secs(30),
+    );
+    let stale = super::SessionKey {
+        tenant_id: Uuid::from_u128(1),
+        device_id: Uuid::from_u128(2),
+        session_id: "stale".to_owned(),
+        epoch: 1,
+    };
+    handle.snapshot().await.expect("the relay runs");
+    let guards: Vec<_> = std::iter::from_fn(|| handle.terminal_cleanup.place())
+        .map(|place| handle.control_cleanup_guard(stale.clone(), Some(place)))
+        .collect();
+    let queued = guards.len();
+    assert!(queued > 4 * super::TERMINAL_CLEANUP_BATCH, "only {queued}");
+    drop(guards);
+    // The actor has not run since: this test and it share one thread.
+    assert_eq!(handle.terminal_cleanup.tx.capacity(), 0);
+    timeout(Duration::from_secs(10), handle.snapshot())
+        .await
+        .expect("a command is answered")
+        .expect("snapshot");
+    let read = handle.terminal_cleanup.tx.capacity();
+    println!("{read} of {queued} before the answer");
+    assert!(
+        read <= 2 * super::TERMINAL_CLEANUP_BATCH,
+        "{read} of {queued} went first"
+    );
+    // The rest follow, with nothing else to wake the actor.
+    timeout(Duration::from_secs(10), async {
+        while handle.terminal_cleanup.tx.capacity() < queued {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("every one is read");
+    let _ = handle.shutdown().await;
+}
+
+/// Sockets end without a pause, as fast as four tasks can end them, and
+/// ordinary commands are answered all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_does_not_wait_for_an_endless_row_of_ended_sockets() {
+    const COMMANDS: usize = 200;
+    let cancel = CancellationToken::new();
+    let handle = test_handle_with_catalog(
+        cancel.clone(),
+        Arc::new(HeldCatalog::new()),
+        Duration::from_secs(30),
+    );
+    let stop = CancellationToken::new();
+    let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let churn: Vec<_> = (0..4)
+        .map(|_| {
+            let (handle, stop, ended) = (handle.clone(), stop.clone(), ended.clone());
+            tokio::spawn(async move {
+                let stale = super::SessionKey {
+                    tenant_id: Uuid::from_u128(1),
+                    device_id: Uuid::from_u128(2),
+                    session_id: "stale".to_owned(),
+                    epoch: 1,
+                };
+                while !stop.is_cancelled() {
+                    for _ in 0..super::TERMINAL_CLEANUP_BATCH {
+                        let Some(place) = handle.terminal_cleanup.place() else {
+                            break;
+                        };
+                        drop(handle.control_cleanup_guard(stale.clone(), Some(place)));
+                        ended.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+
+    let mut waits = Vec::with_capacity(COMMANDS);
+    for _ in 0..COMMANDS {
+        let asked = std::time::Instant::now();
+        timeout(Duration::from_secs(10), handle.snapshot())
+            .await
+            .expect("a command is answered")
+            .expect("snapshot");
+        waits.push(asked.elapsed());
+    }
+    waits.sort_unstable();
+    let p99 = waits[COMMANDS * 99 / 100 - 1];
+    let ended = ended.load(Ordering::Relaxed);
+    println!(
+        "p99 {p99:?}, longest {:?}, {ended} ended",
+        waits[COMMANDS - 1]
+    );
+    assert!(ended > 10_000, "only {ended} ended meanwhile");
+    assert!(p99 < Duration::from_millis(250), "p99 {p99:?}");
+
+    // And it stops, with the row still growing.
+    let stopped = timeout(Duration::from_secs(10), handle.shutdown()).await;
+    assert!(matches!(
+        stopped.expect("the relay stops"),
+        Ok(()) | Err(RelayError::Shutdown)
+    ));
+    stop.cancel();
+    for task in churn {
+        task.await.expect("churn");
+    }
 }
 
 /// **Task row M6-C185, shutdown budget.** The live-session owners past the

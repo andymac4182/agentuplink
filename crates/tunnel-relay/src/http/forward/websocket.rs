@@ -10,7 +10,7 @@ use axum::body::Body;
 use http::{HeaderMap, Method, StatusCode, Version, header};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
-use tunnel_http_bridge::{ChannelBody, DEFAULT_BODY_QUEUE, websocket};
+use tunnel_http_bridge::{Addressed, ChannelBody, DEFAULT_BODY_QUEUE, websocket};
 
 use super::{HttpState, PublicForwardTarget, Request, Response, http_forward_route_inner};
 
@@ -44,6 +44,7 @@ pub(super) async fn open(state: HttpState, mut request: Request) -> Response {
         parts.headers.remove(field);
     }
     parts.extensions.insert(Opening);
+    let addressed = parts.extensions.get::<Addressed>().cloned();
     let (to_device, body) = ChannelBody::channel(DEFAULT_BODY_QUEUE, None, None);
     let request = Request::from_parts(parts, Body::new(body));
     let target = PublicForwardTarget::HttpProxy;
@@ -57,8 +58,17 @@ pub(super) async fn open(state: HttpState, mut request: Request) -> Response {
     tokio::spawn(async move {
         // Without the connection both bodies are dropped, which ends the
         // exchange and with it the origin's connection.
-        if let Ok(connection) = connection.await {
-            let _ = websocket::splice(TokioIo::new(connection), to_device, from_device).await;
+        let spliced = async {
+            if let Ok(connection) = connection.await {
+                let _ = websocket::splice(TokioIo::new(connection), to_device, from_device).await;
+            }
+        };
+        match &addressed {
+            Some(addressed) => tokio::select! {
+                () = spliced => {}
+                () = addressed.ended.cancelled() => {}
+            },
+            None => spliced.await,
         }
     });
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;

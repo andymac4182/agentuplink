@@ -513,10 +513,13 @@ async fn connect_checks_the_selection_before_it_dials_the_data_socket() {
         let router = router.route("/v1/device/control", axum::routing::get(control));
         let mut candidate = candidate.serve(listener, router, tls);
         let options = crate::ConnectOptions::new(config);
-        let error = timeout(WITHIN, connect_m2(options, HttpHandlers::default()))
-            .await
-            .expect("connect is bounded")
-            .expect_err("no attempt can succeed");
+        let error = timeout(
+            WITHIN,
+            connect_m2(options, HttpHandlers::default(), &AtomicBool::new(false)),
+        )
+        .await
+        .expect("connect is bounded")
+        .expect_err("no attempt can succeed");
         let dials = candidate.script.dials.load(Ordering::SeqCst);
         match refusal {
             Some(part) => {
