@@ -491,20 +491,36 @@ where
     let head_at = config.response_head_deadline().map(|bound| started + bound);
     let discard_until = started + config.discard_bound();
     let request = async {
+        let mut encoder = encoder;
+        let mut body = std::pin::pin!(body);
+        let opening = pump::Opening::gather(
+            exchange,
+            head_record,
+            body.as_mut(),
+            declared,
+            limit,
+            &mut encoder,
+        );
+        let (lead, rest) = match opening.await {
+            Ok(opening) => opening.into_parts(),
+            Err(error) => {
+                owner.pump_failed(error);
+                return;
+            }
+        };
         // A head no larger than the credit capacity is one queue item: it is
         // either wholly queued or not queued at all.  Only once it is queued
         // can the request reach the device.  A larger head could be partly
         // queued before a failure, so it is `unknown` from the start.
-        if head_record.len() > exchange.peer.capacity() {
+        if lead.len() > exchange.peer.capacity() {
             exchange.set_execution(Execution::Unknown);
         }
-        if let Err(error) = pump::send(exchange, head_record).await {
+        if let Err(error) = pump::send(exchange, lead).await {
             owner.pump_failed(error);
             return;
         }
         exchange.set_execution(Execution::Unknown);
-        let body = std::pin::pin!(body);
-        match pump::pump_body(exchange, body, declared, limit, encoder).await {
+        match pump::pump_body(exchange, body, declared, limit, encoder, rest).await {
             Ok(()) => exchange.complete(Dir::Request),
             Err(error) => owner.pump_failed(error),
         }

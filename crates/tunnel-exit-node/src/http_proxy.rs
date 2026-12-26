@@ -74,6 +74,11 @@ pub struct HttpProxyConfig {
     /// upstream `Authorization` field.
     #[serde(default, skip_serializing_if = "is_false")]
     pub forward_authorization: bool,
+    /// How many seconds an unused connection to the service is kept for the
+    /// same caller, at most 60; 0 keeps none.  Without it the exit follows
+    /// what the service says in `Keep-Alive`, or keeps it for two seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_idle_seconds: Option<u8>,
     /// What this service lets through beyond the defaults: WebSockets,
     /// cookies, more headers, larger bodies, longer exchanges.  The service's
     /// catalog record at the relay has to allow the same.
@@ -96,7 +101,17 @@ impl HttpProxyConfig {
     /// Returns a stable, payload-free configuration error.
     pub fn validate(&self) -> Result<(), &'static str> {
         self.options.validate()?;
+        self.validate_keep()?;
         destination::validate(self)
+    }
+
+    fn validate_keep(&self) -> Result<(), &'static str> {
+        match self.keep_idle_seconds {
+            Some(seconds) if seconds > idle::MAX_KEEP_SECONDS => {
+                Err("http proxy keep_idle_seconds is above 60")
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Build the authenticated `http-forward/1` export.
@@ -110,6 +125,7 @@ impl HttpProxyConfig {
         let origins = destination::pool(self)?;
         let mut profile = policies(DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES)?;
         self.options.validate()?;
+        self.validate_keep()?;
         self.options.widen(&mut profile)?;
         let copied = profile.clone();
         if self.forward_authorization {
@@ -318,6 +334,7 @@ async fn serve_request(
                     response,
                     connection,
                     destination,
+                    config.keep_idle_seconds,
                     cancellation,
                     policy,
                     head,
@@ -604,6 +621,7 @@ fn response_to_handler(
     response: Response<Incoming>,
     connection: idle::Connection,
     destination: Option<(Arc<idle::Pool>, idle::Key)>,
+    keep_idle_seconds: Option<u8>,
     cancellation: CancellationToken,
     policy: &HeaderPolicy,
     head: bool,
@@ -646,6 +664,7 @@ fn response_to_handler(
         body,
         connection,
         destination.filter(|_| persistent),
+        idle::keep_for(keep_idle_seconds, &parts.headers),
         cancellation,
     )
     .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)

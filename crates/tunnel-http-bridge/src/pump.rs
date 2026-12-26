@@ -3,6 +3,7 @@
 //! decoded direction to its local body ([`Delivery`]).
 
 use std::pin::Pin;
+use std::task::Poll;
 
 use bytes::Bytes;
 use http_body::Body;
@@ -110,6 +111,122 @@ async fn send_body_records(
     Ok(())
 }
 
+/// The longest head and body that leave together. A body still waiting for
+/// the answer to a compression offer never waits this early.
+const TOGETHER_LEN: usize = 8 * 1024;
+
+/// What a direction sends first, and where [`pump_body`] goes on from there.
+pub(crate) struct Opening {
+    /// The head record, and behind it whatever part of a small message was
+    /// there already: its whole body, and END.
+    pub(crate) lead: Bytes,
+    rest: Rest,
+}
+
+/// The state of a body behind its [`Opening`].
+#[derive(Default)]
+pub(crate) struct Rest {
+    /// Read from the body, but not part of the lead.
+    next: Option<Option<Result<http_body::Frame<Bytes>, ()>>>,
+    sent: u64,
+    ended: bool,
+}
+
+impl Opening {
+    pub(crate) fn into_parts(self) -> (Bytes, Rest) {
+        (self.lead, self.rest)
+    }
+
+    /// A short message is one DATA frame this way instead of three. Nothing
+    /// waits for a body: one that is not there yet gets a single turn of the
+    /// scheduler, in which hyper hands over what it has already read. A body
+    /// that fails, or breaks its length, still fails behind its head.
+    pub(crate) async fn gather<B>(
+        exchange: &Exchange,
+        head: Bytes,
+        mut body: Pin<&mut B>,
+        declared: Option<u64>,
+        limit: u64,
+        encoder: &mut Option<Encoder>,
+    ) -> Result<Self, PumpError>
+    where
+        B: Body<Data = Bytes>,
+    {
+        let mut rest = Rest::default();
+        let room = TOGETHER_LEN.min(exchange.peer.capacity());
+        let whole =
+            |len: usize| head.len() + len + 2 * RECORD_HEADER_LEN <= room && len as u64 <= limit;
+        let short = declared
+            .and_then(|declared| usize::try_from(declared).ok())
+            .is_some_and(whole);
+        if !short {
+            return Ok(Self { lead: head, rest });
+        }
+        let mut lead;
+        if !body.is_end_stream() {
+            rest.next = match ready_frame(body.as_mut()).await {
+                None => {
+                    tokio::task::yield_now().await;
+                    ready_frame(body.as_mut()).await
+                }
+                there => there,
+            };
+            let data = match &rest.next {
+                Some(Some(Ok(frame))) => frame.data_ref(),
+                _ => None,
+            };
+            let Some(data) = data.filter(|data| Some(data.len() as u64) == declared) else {
+                return Ok(Self { lead: head, rest });
+            };
+            lead = Vec::from(head);
+            let records = match encoder {
+                Some(encoder) if !data.is_empty() => encoder.encode(exchange, data).await?,
+                _ => None,
+            };
+            match records {
+                // An empty frame is no record.
+                _ if data.is_empty() => {}
+                Some(records) => lead.extend_from_slice(&records),
+                None => encode_record(RecordKind::Body, data, &mut lead)
+                    .map_err(|_| PumpError::Source(HttpErrorCode::BadRecord))?,
+            }
+            rest.sent = data.len() as u64;
+            rest.next = None;
+        } else if declared == Some(0) {
+            lead = Vec::from(head);
+        } else {
+            // It ends short of its length.
+            return Ok(Self { lead: head, rest });
+        }
+        // Without this the body may yet turn out to have trailers.
+        if body.is_end_stream() {
+            lead.extend_from_slice(&END_RECORD);
+            rest.ended = true;
+        }
+        Ok(Self {
+            lead: Bytes::from(lead),
+            rest,
+        })
+    }
+}
+
+/// The next frame, if the body has it now.
+async fn ready_frame<B>(
+    mut body: Pin<&mut B>,
+) -> Option<Option<Result<http_body::Frame<Bytes>, ()>>>
+where
+    B: Body<Data = Bytes>,
+{
+    let mut next = std::pin::pin!(next_frame(body.as_mut()));
+    std::future::poll_fn(|cx| {
+        Poll::Ready(match next.as_mut().poll(cx) {
+            Poll::Ready(frame) => Some(frame),
+            Poll::Pending => None,
+        })
+    })
+    .await
+}
+
 /// Pump a local body to END and FIN.  One body frame is held at a time, and
 /// the next is polled only after the previous one fit the outbound credit.
 /// The declared length is checked on every chunk (long) and at the end
@@ -120,16 +237,23 @@ pub(crate) async fn pump_body<B>(
     declared: Option<u64>,
     limit: u64,
     mut encoder: Option<Encoder>,
+    Rest {
+        mut next,
+        mut sent,
+        ended,
+    }: Rest,
 ) -> Result<(), PumpError>
 where
     B: Body<Data = Bytes>,
 {
-    let mut sent = 0u64;
     loop {
-        let next = tokio::select! {
-            biased;
-            () = exchange.stopped() => return Err(PumpError::Stopped),
-            next = next_frame(body.as_mut()) => next,
+        let next = match next.take() {
+            Some(read) => read,
+            None => tokio::select! {
+                biased;
+                () = exchange.stopped() => return Err(PumpError::Stopped),
+                next = next_frame(body.as_mut()) => next,
+            },
         };
         let frame = match next {
             None => break,
@@ -166,7 +290,9 @@ where
     if declared.is_some_and(|declared| declared != sent) {
         return Err(PumpError::Source(HttpErrorCode::LengthMismatch));
     }
-    send(exchange, Bytes::from_static(&END_RECORD)).await?;
+    if !ended {
+        send(exchange, Bytes::from_static(&END_RECORD)).await?;
+    }
     exchange.peer.finish().map_err(|error| match error {
         SendError::Terminated => PumpError::Stopped,
         SendError::Closed => PumpError::Sink(HttpErrorCode::StreamInterrupted),
@@ -413,6 +539,165 @@ mod tests {
         let frame = WireFrame::data(1, 1, 1, 1, 0, record).encode().unwrap();
         assert!(u16::try_from(frame.len()).is_ok());
         assert_eq!(WEBSOCKET_HEADER_LEN + frame.len(), 4 * TLS_RECORD_LEN);
+    }
+
+    struct Frames(std::collections::VecDeque<Result<http_body::Frame<Bytes>, ()>>);
+
+    impl Body for Frames {
+        type Data = Bytes;
+        type Error = ();
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, ()>>> {
+            Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    /// What reaches the carrier for a body in these frames, one item each.
+    async fn sent(
+        declared: Option<u64>,
+        frames: Vec<Result<http_body::Frame<Bytes>, ()>>,
+        capacity: usize,
+    ) -> (Result<(), PumpError>, Vec<crate::stream::Frame>) {
+        let (peer, mut rx, _) = crate::stream::channel(capacity);
+        let exchange = Exchange::new(
+            peer,
+            crate::status::Execution::Dispatched,
+            crate::progress::PauseSignal::never(),
+            crate::BridgeConfig::default().progress(),
+        );
+        let items = tokio::spawn(async move {
+            let mut items = Vec::new();
+            while let Some(frame) = rx.recv().await {
+                items.push(frame);
+            }
+            items
+        });
+        let mut body = std::pin::pin!(Frames(frames.into()));
+        let head = Bytes::from_static(b"head");
+        let opening =
+            Opening::gather(&exchange, head, body.as_mut(), declared, 1 << 20, &mut None).await;
+        let (lead, rest) = opening.unwrap().into_parts();
+        super::send(&exchange, lead).await.unwrap();
+        let result = pump_body(&exchange, body, declared, 1 << 20, None, rest).await;
+        drop(exchange);
+        let items = items.await.unwrap();
+        (result, items)
+    }
+
+    fn data_frame(len: usize) -> Result<http_body::Frame<Bytes>, ()> {
+        Ok(http_body::Frame::data(Bytes::from(vec![7; len])))
+    }
+
+    fn body_record(len: usize) -> Vec<u8> {
+        let mut record = Vec::new();
+        encode_record(RecordKind::Body, &vec![7; len], &mut record).unwrap();
+        record
+    }
+
+    #[tokio::test]
+    async fn a_short_body_leaves_with_its_head() {
+        use crate::stream::Frame::{Data, Fin};
+        let lead = |rest: &[u8]| Data([b"head", rest].concat().into());
+        // This body only says that it has ended when it is read again.
+        let (result, items) = sent(Some(100), vec![data_frame(100)], 1 << 20).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            items,
+            [
+                lead(&body_record(100)),
+                Data(Bytes::from_static(&END_RECORD)),
+                Fin
+            ]
+        );
+        for frames in [vec![], vec![data_frame(0)]] {
+            let (result, items) = sent(Some(0), frames, 1 << 20).await;
+            assert_eq!(result, Ok(()));
+            let bytes: Vec<u8> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Data(data) => Some(data.to_vec()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(bytes, [&b"head"[..], &END_RECORD].concat());
+            assert_eq!(items.last(), Some(&Fin));
+        }
+    }
+
+    /// Everything that isn't one whole short body goes out as it did before,
+    /// and a body that breaks its promise fails behind its head.
+    #[tokio::test]
+    async fn any_other_body_follows_its_head() {
+        use crate::stream::Frame::Data;
+        let trailers = || {
+            let mut fields = http::HeaderMap::new();
+            fields.insert("x-late", http::HeaderValue::from_static("1"));
+            Ok(http_body::Frame::trailers(fields))
+        };
+        let mismatch = Err(PumpError::Source(HttpErrorCode::LengthMismatch));
+        for (label, declared, frames, capacity, expected) in [
+            ("no length", None, vec![data_frame(5)], 1 << 20, Ok(())),
+            (
+                "in two pieces",
+                Some(10),
+                vec![data_frame(5), data_frame(5)],
+                1 << 20,
+                Ok(()),
+            ),
+            (
+                "long",
+                Some(9_000),
+                vec![data_frame(9_000)],
+                1 << 20,
+                Ok(()),
+            ),
+            (
+                "more than the credit",
+                Some(100),
+                vec![data_frame(100)],
+                64,
+                Ok(()),
+            ),
+            ("too short", Some(6), vec![data_frame(5)], 1 << 20, mismatch),
+            ("too long", Some(4), vec![data_frame(5)], 1 << 20, mismatch),
+            ("nothing of it", Some(4), vec![], 1 << 20, mismatch),
+            (
+                "failed",
+                Some(4),
+                vec![Err(())],
+                1 << 20,
+                Err(PumpError::Source(HttpErrorCode::StreamInterrupted)),
+            ),
+            (
+                "only trailers",
+                Some(4),
+                vec![trailers()],
+                1 << 20,
+                Err(PumpError::Source(HttpErrorCode::UnsupportedFeature)),
+            ),
+        ] {
+            let (result, items) = sent(declared, frames, capacity).await;
+            assert_eq!(result, expected, "{label}");
+            assert_eq!(
+                items.first(),
+                Some(&Data(Bytes::from_static(b"head"))),
+                "{label}"
+            );
+        }
+        // Trailers behind a whole body are found before END is promised.
+        let (result, items) = sent(Some(5), vec![data_frame(5), trailers()], 1 << 20).await;
+        assert_eq!(
+            result,
+            Err(PumpError::Source(HttpErrorCode::UnsupportedFeature))
+        );
+        assert_eq!(
+            items,
+            [Data([b"head", &body_record(5)[..]].concat().into())]
+        );
     }
 
     #[tokio::test]
