@@ -5876,6 +5876,23 @@ impl RelayHandle {
         .await;
     }
 
+    /// Queue one message for the session's data carrier, as the actor does,
+    /// and wait for its place in the queue.
+    pub(crate) async fn queue_data_for_test(&self, key: SessionKey, bytes: Vec<u8>) {
+        let (writer, budget) = self
+            .mutate_for_test(move |actor| {
+                let session = actor.sessions.get(&key.scope()).expect("session");
+                let carrier = session.active_carrier.as_ref().expect("an active carrier");
+                (carrier.tx.clone(), session.queue_budget.clone())
+            })
+            .await;
+        let place = writer.reserve().await.expect("the carrier's writer");
+        while !budget.reserve_data(bytes.len()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        place.send(DataOutbound::Binary(QueuedBytes::new(bytes, budget)));
+    }
+
     /// Take the session's data carrier away. Until it is back, each OPEN is
     /// refused `OwnerNotReady`, as in a data recovery.
     pub(crate) async fn take_carrier_for_test(&self, key: SessionKey) -> CarrierForTest {
