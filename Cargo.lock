@@ -4499,6 +4499,7 @@ dependencies = [
  "rustls-webpki",
  "sha2",
  "thiserror 2.0.21",
+ "tokio",
  "x509-parser",
 ]
 
@@ -4506,6 +4507,7 @@ dependencies = [
 name = "tunnel-masque"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "futures-util",
  "h2",
@@ -4513,6 +4515,7 @@ dependencies = [
  "h3-quinn",
  "http",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "socket2",
