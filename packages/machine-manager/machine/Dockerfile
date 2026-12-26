@@ -7,12 +7,15 @@ FROM node:24-trixie AS machine
 
 COPY t3 /opt/t3
 COPY tunnel-exit-node /usr/local/bin/tunnel-exit-node
-COPY start.mjs access.mjs /opt/agentuplink/
+COPY start.mjs access.mjs setup.mjs /opt/agentuplink/
 RUN ln -s /opt/t3/t3 /usr/local/bin/t3 && install -d -o node -g node /workspace /etc/claude-code \
   && chmod 755 /opt/agentuplink/access.mjs \
+  && useradd --create-home --shell /bin/bash --groups node setup && chmod 700 /home/node /home/setup \
+  && git config --file /home/setup/.gitconfig safe.directory '*' && chown setup: /home/setup/.gitconfig \
   && git config --system credential.helper /opt/agentuplink/access.mjs \
   && git config --system credential.useHttpPath true
 
+# `setup` runs what a repository wants on a new machine, and reads nothing of `node`.
 # The agents' user.  The manager's look for unsaved work runs as the same one.
 USER node
 WORKDIR /workspace
