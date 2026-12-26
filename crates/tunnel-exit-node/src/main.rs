@@ -7,6 +7,7 @@ use std::{
 };
 
 mod allow_command;
+mod apps_command;
 mod connector_command;
 #[cfg(unix)]
 mod demo_enroll;
@@ -48,6 +49,7 @@ enum Command {
     Join(join_command::Action),
     Allow(allow_command::Action),
     Forward(forward_command::Action),
+    Apps(apps_command::Action),
     #[cfg(unix)]
     Demo(demo_enroll::Action),
     CreateCredentials {
@@ -272,6 +274,7 @@ async fn run(command: Command) -> Result<(), CliError> {
         Command::Join(action) => join_command::execute(action).await,
         Command::Allow(action) => allow_command::execute(&action),
         Command::Forward(action) => forward_command::execute(action).await,
+        Command::Apps(action) => apps_command::execute(action),
         #[cfg(unix)]
         Command::Demo(action) => demo_enroll::run(action).await,
         Command::CreateCredentials { config, csr_out } => {
@@ -1199,7 +1202,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         // and exits 0, wherever the flag sits among the subcommand's
         // arguments -- except as the value of a flag that takes a PATH.
         "config" | "connect" | "connector" | "credentials" | "doctor" | "disconnect" | "demo"
-        | "join" | "leave" | "allow" | "forward"
+        | "join" | "leave" | "allow" | "forward" | "apps"
             if asks_for_help(&args[1..]) =>
         {
             Ok(Command::Help)
@@ -1207,6 +1210,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "config" => parse_config_command(args),
         "connect" => parse_connect_command(args),
         "connector" => connector_command::parse(&args[1..]).map(Command::Connector),
+        "apps" => apps_command::parse(&args[1..]).map(Command::Apps),
         "join" | "leave" => join_command::parse(command, &args[1..]).map(Command::Join),
         "allow" => allow_command::parse(&args[1..]).map(Command::Allow),
         "forward" => forward_command::parse(&args[1..]).map(Command::Forward),
@@ -1536,13 +1540,16 @@ POLICY is prefer-hardware (default), require-hardware, or software.\n\n",
         "tunnel-exit-node — Agent Uplink exit node\n\n\
 Usage:\n\
   tunnel-exit-node --help | --version\n\
-  tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME [--access WHO] [--webhooks BELOW]\n\
+  tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME [--access WHO] [--webhooks BELOW] [--sealed SEALED]\n\
   tunnel-exit-node leave https://SERVER --name NAME\n\
   tunnel-exit-node allow [--remove] RULE\n\
   tunnel-exit-node forward ADDRESS --to TARGET [--listen PORT] [--udp]\n\
   tunnel-exit-node forward ADDRESS --to TARGET [--stdio] [--connect-to RELAY]\n\
   tunnel-exit-node forward ADDRESS --print-token\n\
   tunnel-exit-node forward ADDRESS --sign-out\n\
+  tunnel-exit-node apps invite https://SERVER --name NAME\n\
+  tunnel-exit-node apps list https://SERVER --name NAME\n\
+  tunnel-exit-node apps remove ID https://SERVER --name NAME\n\
   tunnel-exit-node config check --config PATH [--json]\n\
   tunnel-exit-node doctor --config PATH [--json]\n\
   tunnel-exit-node status --config PATH [--json]\n\
@@ -1791,6 +1798,7 @@ mod tests {
                         "TARGET" => "localhost:5900",
                         "PORT" => "5901",
                         "RELAY" => "relay.example.com:8445",
+                        "SEALED" => "only",
                         _ => word,
                     })
                 })
@@ -1830,6 +1838,7 @@ mod tests {
                             | "TARGET"
                             | "PORT"
                             | "RELAY"
+                            | "SEALED"
                     )
                 );
                 let without: Vec<&str> = full
