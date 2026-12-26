@@ -200,7 +200,7 @@ describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TES
     w.ai = { aiToken: ({ id }) => `token-of-${id}` };
     w.open();
     await w.store.changeCustomer('acme', (it) => ({
-      ...it, ai: { anthropic: { sealedKey: '', keyHint: '', checkedAt: 0 } },
+      ...it, ai: { anthropic: { sealedKey: '', keyHint: '', by: '', checkedAt: 0 } },
     }));
     github.isDown = true;
     const { id } = await w.running(ann);

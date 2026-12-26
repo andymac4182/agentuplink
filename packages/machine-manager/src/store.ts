@@ -40,6 +40,8 @@ export interface GitHubAccount {
 export interface AiAccount {
   sealedKey: string;
   keyHint: string;
+  /** Which admin gave it. */
+  by: string;
   checkedAt: number;
 }
 

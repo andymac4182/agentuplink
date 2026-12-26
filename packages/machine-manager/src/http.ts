@@ -134,6 +134,14 @@ function routes(manager: Manager): [method: string, path: RegExp, handler: Handl
       return { status: 204 };
     }],
 
+    ['PUT', /^\/v1\/machine-ai-keys\/([a-z0-9-]{1,32})$/u, async ({ caller, request }, name) => ok(
+      await manager.changeAiKey(caller, name, await bodyOf(request)),
+    )],
+    ['DELETE', /^\/v1\/machine-ai-keys\/([a-z0-9-]{1,32})$/u, async ({ caller }, name) => {
+      await manager.removeAiKey(caller, name);
+      return { status: 204 };
+    }],
+
     // From the relay itself, which must not pass these on for anyone.
     ['POST', /^\/internal\/machines\/([0-9a-f]{20})\/report$/u, async ({ caller, request }, id) => {
       await manager.report(caller.tenant, id, await bodyOf(request));

@@ -37,6 +37,8 @@ export interface AiProvider {
   /** Where it is, without a slash at its end. */
   server: string;
   mayAsk(method: string, path: string): boolean;
+  /** Something to ask that costs nothing, to see whether a key is taken. */
+  free: string;
   /** How it takes a customer's key. */
   credentials(key: string): Record<string, string>;
   /** What a part of an answer says about tokens.  The last word on each counts. */
@@ -72,7 +74,8 @@ export function anthropic(server = 'https://api.anthropic.com'): AiProvider {
     title: 'Anthropic',
     server,
     mayAsk: (method, path) => ANTHROPIC_MAY.has(`${method} ${path}`),
-    credentials: (key) => ({ 'x-api-key': key }),
+    free: '/v1/models?limit=1',
+    credentials: (key) => ({ 'x-api-key': key, 'anthropic-version': '2023-06-01' }),
     tokensIn: (part) => {
       const { message, usage = (message as { usage?: unknown } | undefined)?.usage } = part as {
         message?: unknown; usage?: unknown;
@@ -156,6 +159,18 @@ class Counter {
       // What is no JSON says nothing.
     }
   }
+}
+
+/** Whether the provider takes a key, without anything that it charges for. */
+export async function isTaken(provider: AiProvider, key: string): Promise<boolean> {
+  const response = await fetch(`${provider.server}${provider.free}`, {
+    headers: provider.credentials(key), redirect: 'error', signal: AbortSignal.timeout(10 * SECOND),
+  });
+  await response.body?.cancel();
+  if (response.status !== 401 && response.status !== 403 && !response.ok) {
+    throw new Error(`the AI provider answered ${response.status}`);
+  }
+  return response.ok;
 }
 
 export interface Passing {
@@ -258,10 +273,10 @@ export async function passOn(
         protocol, hostname, port, path,
         method: request.method,
         headers: {
+          ...provider.credentials(key),
           ...chosen(request.headers, TO_PROVIDER),
           // Read here for its token counts, so not packed.
           'accept-encoding': 'identity',
-          ...provider.credentials(key),
         },
         timeout: SILENT_MS,
       }, resolve);

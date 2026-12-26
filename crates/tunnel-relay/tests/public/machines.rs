@@ -220,6 +220,8 @@ async fn an_apps_requests_go_to_the_manager_with_who_asks() {
         ("GET", "/v1/machine-github".to_owned()),
         ("PUT", "/v1/machine-github".to_owned()),
         ("DELETE", "/v1/machine-github".to_owned()),
+        ("PUT", "/v1/machine-ai-keys/anthropic".to_owned()),
+        ("DELETE", "/v1/machine-ai-keys/anthropic".to_owned()),
     ] {
         let answer = ann.call(&home, method, &path, json!({})).await;
         assert_eq!(answer.refused(409)["error"], "busy", "{method} {path}");

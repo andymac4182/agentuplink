@@ -32,8 +32,8 @@ async function begin(t: TestContext) {
   await w.setUp('bravo');
   const give = async (tenant: string, key: string) => {
     provider.keys.add(key);
-    const sealedKey = w.vault.seal(tenant, 'ai:anthropic', key);
-    await w.store.changeCustomer(tenant, (it) => ({ ...it, ai: { anthropic: { sealedKey, keyHint: '', checkedAt: 0 } } }));
+    await w.manager.changeAiKey(w.admin(tenant), 'anthropic', { key });
+    provider.asked.length = 0;
   };
   await give('acme', 'key-of-acme');
   await give('bravo', 'key-of-bravo');
@@ -170,7 +170,7 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
       pause: (id) => w.manager.pause(ann, id),
       delete: (id) => w.manager.remove(ann, id, { confirmed: ['unsaved_work'] }),
       replaced: () => give('acme', 'key-of-acme-2'),
-      'taken away': () => w.store.changeCustomer('acme', ({ ai: _, ...it }) => it),
+      'taken away': () => w.manager.removeAiKey(w.admin(), 'anthropic'),
       left: () => w.manager.personLeft('acme', 'ann'),
     };
     for (const [name, end] of Object.entries(ways)) {
@@ -199,7 +199,7 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
     // Not 401, which would have Claude Code ask for another token and try for ever.
     assert.equal(refused.status, 403);
     assert.match(await refused.text(), /An admin has to give a new one/u);
-    await w.store.changeCustomer('acme', ({ ai: _, ...it }) => it);
+    await w.manager.removeAiKey(w.admin(), 'anthropic');
     assert.equal(await kind(await ask(tokens.get(id))), '403 permission_error');
     // The machine hears that it is over, so its person can sign in themselves.
     await w.manager.report('acme', id, { busy: true });
@@ -316,5 +316,81 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
     assert.equal(all.size, 4);
     w.now += DAY;
     assert.deepEqual(await Promise.all([...all].map(async (it) => (await ask(it)).status)), [401, 401, 401, 401]);
+  });
+
+  it('takes a key from an admin only, when the provider takes it, and shows it to nobody', async (t) => {
+    const { w, provider, give, ann } = await begin(t);
+    const put = (caller: Caller, body: unknown, name = 'anthropic') => w.manager.changeAiKey(caller, name, body);
+    const refused = (code: string) => (error: unknown) => (error as { code?: string }).code === code;
+    const good = 'sk-ant-api03-something-long-4242';
+    provider.keys.add(good);
+    await assert.rejects(put(ann, { key: good }), refused('forbidden'));
+    await assert.rejects(w.manager.removeAiKey(ann, 'anthropic'), refused('forbidden'));
+    for (const name of ['openai', 'constructor', '__proto__', 'toString']) {
+      await assert.rejects(put(w.admin(), { key: good }, name), refused('invalid'), name);
+      await w.manager.removeAiKey(w.admin(), name);
+    }
+    for (const key of [undefined, '', 7, `${good}\r\nx-evil: 1`, `${good} `, 'schlüssel', 'x'.repeat(600)]) {
+      await assert.rejects(put(w.admin(), { key }), refused('invalid'), String(key));
+    }
+    assert.equal(provider.asked.length, 0);
+    await assert.rejects(put(w.admin(), { key: 'sk-ant-api03-that-nobody-knows-9999' }), refused('ai_refused'));
+    provider.fails = { status: 500, type: 'api_error' };
+    await assert.rejects(put(w.admin(), { key: good }), refused('ai_unavailable'));
+    provider.fails = undefined;
+    const shown = await put(w.admin(), { key: good }) as { ai: object };
+    assert.deepEqual(shown.ai, { anthropic: { keyHint: '4242', by: 'admin', checkedAt: new Date(w.now).toISOString() } });
+    // Nothing that it asked costs anything.
+    assert.ok(provider.asked.every(({ path }) => path === '/v1/models?limit=1'));
+    const everything = `${w.logs.join()}${JSON.stringify([await w.store.customer('acme'), shown])}`;
+    assert.ok(!everything.includes('something-long') && !everything.includes('that-nobody-knows'));
+
+    // One that is taken away while another is tried does not come back.
+    await give('acme', good);
+    const slow = Promise.withResolvers<void>();
+    const { fetch: real } = globalThis;
+    t.mock.method(globalThis, 'fetch', async (...about: Parameters<typeof fetch>) => {
+      await slow.promise;
+      return real(...about);
+    });
+    const late = put(w.admin(), { key: good });
+    late.catch(() => {});
+    await sleep(20);
+    await w.manager.removeAiKey(w.admin(), 'anthropic');
+    slow.resolve();
+    await assert.rejects(late, refused('changed'));
+    assert.equal((await w.store.customer('acme')).ai, undefined);
+  });
+
+  it('lets nobody use the sealed key of another customer, or of another provider', async (t) => {
+    const { w, provider, tokens, ask, running } = await begin(t);
+    const stolen = (await w.store.customer('acme')).ai?.anthropic?.sealedKey ?? assert.fail();
+    // Someone who can write to Redis puts it into their own record.
+    await w.store.changeCustomer('bravo', (it) => ({
+      ...it, ai: { anthropic: { sealedKey: stolen, keyHint: '', by: '', checkedAt: 0 } },
+    }));
+    const id = await running(w.person('zoe', 'bravo'));
+    const answer = await ask(tokens.get(id), { tenant: 'bravo' });
+    assert.equal(answer.status, 503);
+    assert.equal(provider.asked.length, 0);
+    assert.throws(() => w.vault.open('acme', 'ai:other', stolen));
+    assert.throws(() => w.vault.open('acme', 'github-app', stolen));
+    assert.equal(w.vault.open('acme', 'ai:anthropic', stolen), 'key-of-acme');
+  });
+
+  it('never lets what a provider or a machine says into a log', async (t) => {
+    const { w, provider, tokens, ask, running, ann } = await begin(t);
+    const id = await running(ann);
+    const secret = 'what-only-they-know';
+    provider.says = () => secret;
+    await (await ask(tokens.get(id), { body: { system: secret, messages: [{ role: 'user', content: secret }] } })).text();
+    provider.fails = { status: 400, type: secret };
+    await (await ask(tokens.get(id), { path: `/v1/messages?${secret}` })).text();
+    await (await ask(tokens.get(id), { path: `/v1/${secret}` })).text();
+    provider.stop();
+    assert.equal((await ask(tokens.get(id))).status, 503);
+    await until('it is all logged', () => w.logs.filter((it) => /ai_(asked|refused)/u.test(it)).length === 4);
+    const kept = `${w.logs.join()}${JSON.stringify(await w.store.machines('acme', null))}`;
+    assert.ok(!kept.includes(secret) && !kept.includes('key-of-acme') && !kept.includes(tokens.get(id) ?? 'x'));
   });
 });

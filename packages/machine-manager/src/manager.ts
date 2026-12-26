@@ -23,10 +23,10 @@ import { type AppAbout, GitHubApp, GitHubError, type Reach, fingerprintOf, isPri
 import {
   type Event, type MachineRecord, type MachineView, type Reason, type Say, type Stored, microsFor, next, usedSince, view,
 } from './machine.ts';
-import { type AiProvider, AiRefused, KeyRefused, answerInFull, anthropic, passOn, weigh } from './ai.ts';
+import { type AiProvider, AiRefused, KeyRefused, answerInFull, anthropic, isTaken, passOn, weigh } from './ai.ts';
 import type { Vault } from './secrets.ts';
 import { type Findings, LOOK, findingsOf } from './unsaved.ts';
-import { type Customer, type GitHubAccount, NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
+import { type AiAccount, type Customer, type GitHubAccount, NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -574,7 +574,8 @@ export class Manager {
 
   async customer(caller: Caller): Promise<unknown> {
     this.#adminOnly(caller);
-    const { settings, provider, github } = await this.#store.customer(caller.tenant);
+    const { settings, provider, github, ai = {} } = await this.#store.customer(caller.tenant);
+    const month = monthOf(this.#now());
     return {
       settings: settings ?? null,
       provider: provider === undefined ? null : {
@@ -590,9 +591,13 @@ export class Manager {
         write: github.write,
         checkedAt: new Date(github.checkedAt).toISOString(),
       },
+      ai: Object.fromEntries(Object.entries(ai).map(([name, { keyHint, by, checkedAt }]) => (
+        [name, { keyHint, by, checkedAt: new Date(checkedAt).toISOString() }]
+      ))),
+      aiTokensThisMonth: (await this.#store.aiTokens(caller.tenant, month, '')).all,
       // An admin has to look at these.
       unknownMachines: (await this.#store.unknown(caller.tenant)).filter(({ kept }) => kept !== true).length,
-      bookedThisMonthUsd: (await this.#store.bookedMicros(caller.tenant, monthOf(this.#now()))) / 1_000_000,
+      bookedThisMonthUsd: (await this.#store.bookedMicros(caller.tenant, month)) / 1_000_000,
     };
   }
 
@@ -1304,6 +1309,70 @@ export class Manager {
     return this.#options.aiToken !== undefined && Object.keys(ai).some((name) => Object.hasOwn(this.#ai, name));
   }
 
+  async changeAiKey(caller: Caller, name: string, body: unknown): Promise<unknown> {
+    this.#adminOnly(caller);
+    const provider = Object.hasOwn(this.#ai, name) ? this.#ai[name] : undefined;
+    if (provider === undefined || this.#options.aiToken === undefined) {
+      throw new MachinesError('invalid', 'This server has no AI provider of this name.');
+    }
+    const key = text(fields(body, 'the AI key', ['key'])['key'], 'key', 512);
+    if (!/^[\x21-\x7e]+$/u.test(key)) {
+      throw new MachinesError('invalid', 'The key has a character that no key has.');
+    }
+    const { ai: before = {} } = await this.#store.customer(caller.tenant);
+    const isGood = await isTaken(provider, key).catch(() => {
+      throw new MachinesError('ai_unavailable', `${provider.title} did not answer. The key was not saved.`);
+    });
+    if (!isGood) {
+      throw new MachinesError('ai_refused', `${provider.title} refused this key.`);
+    }
+    const account: AiAccount = {
+      sealedKey: this.#options.vault.seal(caller.tenant, aiKey(name), key),
+      keyHint: key.length >= 16 ? key.slice(-4) : '',
+      by: caller.user,
+      checkedAt: this.#now(),
+    };
+    await this.#store.changeCustomer(caller.tenant, (customer) => {
+      if (customer.ai?.[name]?.sealedKey !== before[name]?.sealedKey) {
+        throw new MachinesError('changed', 'Someone else has just changed this key. Look again.');
+      }
+      return { ...customer, ai: { ...customer.ai, [name]: account } };
+    });
+    this.#log('ai_key_changed', { tenant: caller.tenant, provider: name, by: caller.user });
+    await this.#tellAll(caller.tenant);
+    return this.customer(caller);
+  }
+
+  /** Nothing asks with it from here on, and what goes on is cut. */
+  async removeAiKey(caller: Caller, name: string): Promise<void> {
+    this.#adminOnly(caller);
+    await this.#store.changeCustomer(caller.tenant, ({ ai = {}, ...customer }) => {
+      const { [name]: _, ...others } = ai;
+      return { ...customer, ...(Object.keys(others).length === 0 ? {} : { ai: others }) };
+    });
+    this.#log('ai_key_removed', { tenant: caller.tenant, provider: name, by: caller.user });
+    await this.#tellAll(caller.tenant);
+  }
+
+  /** Machines that run hear now what they may reach, and others when they do. */
+  async #tellAll(tenant: string): Promise<void> {
+    const { settings } = await this.#store.customer(tenant);
+    const { machines } = await this.#store.machines(tenant, null);
+    for (const { record } of machines.filter((it) => it.record.state === 'running')) {
+      await this.#change(tenant, record.id, ({ record: { git, ...found } }, now) => (found.state === 'running' ? {
+        isNews: false,
+        record: this.#scheduled({
+          ...found, git: { tries: 0, nextAt: now, ...(git?.ai === undefined ? {} : { ai: git.ai }) },
+        }, settings),
+      } : null)).catch((error: unknown) => {
+        // It was forgotten meanwhile.
+        if (!(error instanceof MachinesError) || error.code !== 'not_found') {
+          throw error;
+        }
+      });
+    }
+  }
+
   /**
    * A machine's agent asks an AI provider something, with a token that the relay
    * has checked.  The customer's key is put to it here, and goes to nobody else.
@@ -1438,13 +1507,7 @@ export class Manager {
       }
       return { ...found, github };
     });
-    // Machines that run get access now, and others when they do.
-    const { machines } = await this.#store.machines(caller.tenant, null);
-    for (const { record } of machines.filter((it) => it.record.state === 'running')) {
-      await this.#change(caller.tenant, record.id, ({ record: found }, now) => (found.state === 'running'
-        ? { record: this.#scheduled({ ...found, git: { tries: 0, nextAt: now } }, customer.settings) }
-        : null));
-    }
+    await this.#tellAll(caller.tenant);
     return this.customer(caller);
   }
 

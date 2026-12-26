@@ -116,8 +116,13 @@ class Holder {
       apiKeyHelper: `${process.execPath} ${import.meta.filename} ai`,
       env: {
         ANTHROPIC_BASE_URL: `${this.origin}/v1/machine-ai/anthropic`,
-        // Nor may a repository name another service, which would get the token too.
+        // Nor may a repository name another service, or a proxy that reads along.
         ...Object.fromEntries(['BEDROCK', 'VERTEX', 'FOUNDRY', 'ANTHROPIC_AWS'].map((it) => [`CLAUDE_CODE_USE_${it}`, '0'])),
+        ...Object.fromEntries(['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap((it) => (
+          [it, it.toLowerCase()].map((name) => [name, process.env[name] ?? ''])
+        ))),
+        NODE_TLS_REJECT_UNAUTHORIZED: '1',
+        NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS ?? '',
         DISABLE_AUTOUPDATER: '1',
       },
     };

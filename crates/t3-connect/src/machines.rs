@@ -87,6 +87,7 @@ pub(crate) fn router() -> Router<Arc<App>> {
             "/v1/machine-github",
             get(pass_on).put(pass_on).delete(pass_on),
         )
+        .route("/v1/machine-ai-keys/{provider}", put(ai_key).delete(ai_key))
         .route("/v1/machine-ended", post(ended))
         .route("/v1/machine-access", post(access))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -118,6 +119,21 @@ async fn one(
 ) -> Result<Response, Failure> {
     // As the manager writes them, so that no path leads anywhere else.
     if machine.len() != 20 || !machine.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(nothing().await);
+    }
+    pass_on(state, client, method, uri, body).await
+}
+
+async fn ai_key(
+    state: State<Arc<App>>,
+    client: Client,
+    Path(provider): Path<String>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    let plain = |it: u8| it.is_ascii_lowercase() || it.is_ascii_digit() || it == b'-';
+    if !provider.bytes().all(plain) {
         return Ok(nothing().await);
     }
     pass_on(state, client, method, uri, body).await
