@@ -46,6 +46,10 @@ pub(crate) struct SwitchableBeacons {
     departure_hold: std::sync::atomic::AtomicBool,
     departure_held: tokio::sync::watch::Sender<bool>,
     departure_released: tokio::sync::watch::Sender<bool>,
+    /// Presence reads under way, the most at once, and all of them.
+    presence_reads: tokio::sync::watch::Sender<(usize, usize, usize)>,
+    /// Whether presence reads wait before they reach the catalog.
+    reads_gated: tokio::sync::watch::Sender<bool>,
 }
 
 impl SwitchableBeacons {
@@ -58,7 +62,18 @@ impl SwitchableBeacons {
             departure_hold: std::sync::atomic::AtomicBool::new(false),
             departure_held: tokio::sync::watch::Sender::new(false),
             departure_released: tokio::sync::watch::Sender::new(false),
+            presence_reads: tokio::sync::watch::Sender::new((0, 0, 0)),
+            reads_gated: tokio::sync::watch::Sender::new(false),
         })
+    }
+
+    /// Make presence reads wait until the gate is opened again.
+    pub(crate) fn gate_reads(&self, gated: bool) {
+        self.reads_gated.send_replace(gated);
+    }
+
+    pub(crate) fn reads_now_peak_and_all(&self) -> (usize, usize, usize) {
+        *self.presence_reads.borrow()
     }
 
     /// Resolves once a departure publication has begun (whatever becomes
@@ -246,10 +261,21 @@ impl Catalog for SwitchableBeacons {
         deployment_incarnation: &str,
         node_id: &str,
     ) -> Result<tunnel_catalog::RelayPresence, CatalogError> {
-        Self::fault(&self.reads).await?;
-        self.inner
-            .read_relay_presence(deployment_incarnation, node_id)
-            .await
+        self.presence_reads.send_modify(|(now, peak, all)| {
+            *now += 1;
+            *all += 1;
+            *peak = (*peak).max(*now);
+        });
+        let read = async {
+            let _ = self.reads_gated.subscribe().wait_for(|gated| !gated).await;
+            Self::fault(&self.reads).await?;
+            self.inner
+                .read_relay_presence(deployment_incarnation, node_id)
+                .await
+        };
+        let presence = read.await;
+        self.presence_reads.send_modify(|(now, _, _)| *now -= 1);
+        presence
     }
 
     async fn resolve_device(
