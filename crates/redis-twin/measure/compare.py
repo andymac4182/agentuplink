@@ -10,7 +10,11 @@ import sys
 WIDTHS = (1, 8, 64)
 DUAL = ("lane_get", "pipeline_get", "idle_warm")
 PROJECTED = ("lane_projected", "pipeline_projected")
+ADMISSION = ("admission_get", "admission_projected")
 CONTENDED = ("saturated_get", "saturated_projected")
+ARRAYS = {"evalsha_3x256_owned": WIDTHS, "mget_128x256_owned": (1, 8)}
+VIEWS = {name.replace("_owned", "_projected"): widths for name, widths in ARRAYS.items()}
+LEASES = ("lease_set_get_wait_owned", "lease_set_get_wait_projected")
 METRICS = {
     "alloc": ("alloc_op", "realloc_op", "bytes_op", "live_bytes_op"),
     "cpu": ("instructions_op", "ns_op"),
@@ -84,7 +88,7 @@ def duplex(args, writer):
     drivers = sorted({driver for driver, _, _, _ in data} - {"twin"})
     if not drivers:
         raise ValueError("no external batcher included")
-    # A regular run and a saturated run may be saved separately or together.
+    # Default, concurrent and constrained runs can be saved separately or together.
     # Infer the selected suites once, then require every mode and driver in each.
     names = {case for _, _, case, _ in data}
     cases = ()
@@ -94,15 +98,31 @@ def duplex(args, writer):
             cases += PROJECTED
     if names.intersection(CONTENDED):
         cases += CONTENDED if "saturated_projected" in names else ("saturated_get",)
-    if not cases:
+    suites = {case: ((256, 512) if case in CONTENDED else WIDTHS) for case in cases}
+    if names.intersection(ADMISSION):
+        suites.update({case: (512,) for case in ADMISSION})
+    if names.intersection(ARRAYS) or names.intersection(VIEWS) or names.intersection(LEASES):
+        suites.update(ARRAYS)
+        if names.intersection(VIEWS):
+            suites.update(VIEWS)
+        for mode in modes:
+            for case in LEASES:
+                if data["twin", mode, case, 1][0] != "sequence":
+                    raise ValueError(f"bad units for {case}")
+        if any(d == "transport" and case in LEASES for d, _, case, _ in data):
+            suites.update({case: (1,) for case in LEASES})
+    if not suites:
         raise ValueError("no duplex cases")
     for driver in drivers:
         for mode in modes:
-            for case in cases:
-                for width in ((256, 512) if case in CONTENDED else WIDTHS):
+            for case, widths in suites.items():
+                if case in LEASES and driver != "transport":
+                    continue
+                for width in widths:
                     old = data[driver, mode, case, width]
                     new = data["twin", mode, case, width]
-                    if old[0] != ("lane" if case == "idle_warm" else "request"):
+                    unit = "sequence" if case in LEASES else ("lane" if case == "idle_warm" else "request")
+                    if old[0] != unit:
                         raise ValueError(f"bad units for {case}")
                     for metric, before, after, delta in paired(old, new):
                         writer.writerow((case, width, old[0], metric, driver, before, after, delta))
