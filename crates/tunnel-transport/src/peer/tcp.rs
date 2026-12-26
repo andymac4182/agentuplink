@@ -1089,6 +1089,8 @@ where
         )
         // The peer is a relay we approved, and many of its callers can leave at
         // once.  h2's own bound of 20 ended the whole connection for that.
+        // Each may hold its header, so this grows with the streams: see
+        // docs/cluster.md.
         .max_pending_accept_reset_streams(8 * limits.max_streams_per_connection);
     // The same deadline as for everything before it, and a relay that stops
     // does not wait for a peer that says nothing.
