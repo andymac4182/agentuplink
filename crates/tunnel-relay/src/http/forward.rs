@@ -2580,7 +2580,7 @@ pub(crate) async fn http_forward_route(
 /// `ANY /*path` in the HTTP-only proxy router.
 pub(crate) async fn http_proxy_route(State(state): State<HttpState>, request: Request) -> Response {
     let request = match connect::asked(request) {
-        Ok((asked, parts)) => return connect::serve(state, asked, parts).await,
+        Ok((asked, parts)) => return Box::pin(connect::serve(state, asked, parts)).await,
         Err(request) => request,
     };
     if websocket::is_opening(&request) {
