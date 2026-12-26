@@ -150,6 +150,8 @@ struct View {
     rising: bool,
     /// It runs as many calls as it may.
     full: bool,
+    /// Connected to this relay.
+    here: bool,
     standing: Standing,
 }
 
@@ -360,6 +362,7 @@ impl ExitLoad {
             fits: self.fits.load(Relaxed),
             rising: self.rising.load(Relaxed),
             full: open >= places,
+            here,
             standing,
         }
     }
@@ -590,7 +593,7 @@ impl Loads {
     }
 
     /// The members in the order in which the call should ask for a place, and
-    /// whether the call then finds out about its exit. `members` are in turn.
+    /// what is known of each. `members` are in turn.
     ///
     /// 1. The members of this relay that are due for a new try, of which the
     ///    call gets the first with a free place.
@@ -606,7 +609,7 @@ impl Loads {
         tenant: Uuid,
         service: Uuid,
         members: &[Member],
-    ) -> Vec<(Uuid, bool)> {
+    ) -> Vec<(Uuid, Known)> {
         let mut good_here = Vec::new();
         let mut good_there = Vec::new();
         let mut unknown = Vec::new();
@@ -687,7 +690,16 @@ impl Loads {
         order.append(&mut bad);
         order
             .into_iter()
-            .map(|(device, view)| (device, !matches!(view.standing, Standing::Good)))
+            .map(|(device, view)| {
+                let known = match view.standing {
+                    Standing::Good => Known::Good,
+                    Standing::Unknown { .. } => Known::Unknown,
+                    // Another relay's exit is never due here.
+                    Standing::Bad { due: true } if view.here => Known::Due,
+                    Standing::Bad { .. } => Known::Silent,
+                };
+                (device, known)
+            })
             .collect()
     }
 }
@@ -733,6 +745,24 @@ fn overloaded(here: &View, there: &View, places: u32, more: bool) -> bool {
     let slack = if more { PART + fits / 8 } else { 0 };
     let waits = all.saturating_add(PART) > fits.saturating_add(slack);
     waits && dearer(fits, fits.saturating_add(all))
+}
+
+/// What this relay knows of an exit for a new call. The call finds out more,
+/// unless it is [`Known::Good`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Known {
+    Good,
+    Unknown,
+    /// It fails or is silent, and this call finds out whether it still does.
+    Due,
+    /// It fails or is silent, and it is not its time to be tried.
+    Silent,
+}
+
+impl Known {
+    pub(super) fn may_answer(self) -> bool {
+        matches!(self, Self::Good | Self::Unknown)
+    }
 }
 
 /// The call finds out about an exit, see [`Loads::order`].
