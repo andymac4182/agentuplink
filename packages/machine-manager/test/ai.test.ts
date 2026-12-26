@@ -278,7 +278,7 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
     };
     assert.equal(await whole(), 10, 'as the provider says');
     // All of the text, and gone before the last count.
-    w.provider.pauseMs = 150;
+    w.provider.stopsAfter = 'content_block_stop';
     const leaves = new AbortController();
     const answer = await ask(w.at, { model: 'm', stream: true }, {}, leaves.signal);
     let seen = '';
@@ -291,6 +291,7 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
       }
     });
     await until(() => w.passed.length === 1);
+    w.provider.stopsAfter = undefined;
     const left = w.passed.pop() as Passed;
     assert.equal(left.isEstimate, true);
     assert.ok(left.tokens.output >= 400 && left.tokens.output <= 700, String(left.tokens.output));
@@ -315,7 +316,6 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
     }
     // What costs nothing counts nothing.
     const free = new AbortController();
-    w.provider.pauseMs = 0;
     await fetch(`${w.at}/v1/models`, { signal: free.signal });
     await until(() => w.passed.length === 1);
     assert.deepEqual((w.passed.pop() as Passed).tokens, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0 });
