@@ -360,6 +360,22 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     await assert.rejects(w.manager.removeProvider(admin), refused('machines_exist', { machines: 1 }));
   });
 
+  it('lets no customer’s slow provider hold up another', async (t) => {
+    const w = await world(t);
+    await w.setUp('other');
+    const { promise, resolve } = Promise.withResolvers<void>();
+    w.provider.slow = { key: 'good-key-of-acme', until: promise };
+    await w.start(w.person('ann'));
+    const held = w.manager.tick();
+    const zoe = w.person('zoe', 'other');
+    const { id } = await w.start(zoe);
+    await w.manager.tick();
+    assert.equal((await w.one(zoe, id)).state, 'running');
+    resolve();
+    await held;
+    assert.equal(w.provider.countRunning(), 2);
+  });
+
   it('pauses the machines of someone who was taken off', async (t) => {
     const w = await world(t);
     await Promise.all([w.running(w.person('ann')), w.running(w.person('ann')), w.running(w.person('bob'))]);
