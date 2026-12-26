@@ -296,8 +296,9 @@ in-flight response.
   this relay, a new group request can go to B. When no permitted
   candidate has a free slot, the call [waits briefly](#when-an-exit-is-full).
   After that the relay returns HTTP 429 with `ADMISSION_LIMIT`
-  and `not_dispatched`. A full relay can also reject the request at its
-  global limit. Each relay tracks its own slots. This check cannot predict
+  and `not_dispatched`. A full relay lets the request [wait
+  too](#when-the-relay-itself-is-full), and rejects it when it finds no place. It checks the token's signature first, so a request without a
+  valid token gets `401` there too and takes no slot. Each relay tracks its own slots. This check cannot predict
   a later refusal at a remote owner, on the stream or at the destination.
 - Each relay keeps up to 1,024 independent round-robin positions. A restart
   or eviction resets the position. Sessions, grants and bearer tokens are
@@ -339,7 +340,7 @@ The relay's metrics [count how each wait ended](production-monitoring.md#calls-t
 and how long it took.
 
 To turn the wait off, set either setting to `0`. A full exit then refuses at
-once. Other routes, such as MCP, always refuse at once.
+once. Other routes, such as MCP, always refuse a call to a full exit at once.
 
 `max_pending_operations` limits the running calls on the whole relay. It can be
 1 to 8,192, and at least 512 with `small-256`. Its default stays 128. Raise it
@@ -354,6 +355,40 @@ relay to itself, set the reserve to `0`, or raise `max_pending_operations`.
 
 The reserve is not a limit for each tenant. One tenant can still fill the relay
 with calls to many exits that are not full.
+
+### When the relay itself is full
+
+A relay runs `max_pending_operations` calls at once. The next ones wait up to 2
+seconds in a line of `max_waiting_calls`, and get `429 ADMISSION_LIMIT` when the
+line is full or their time is over. It can be 0 to 8,192. The default is 1,024,
+which covers a second of silence from Redis at 1,000 calls a second. `0` refuses
+such calls at once. The line covers the HTTP proxy, MCP, the echo routes, the
+filesystem and the lists of devices and services.
+
+- The relay has read no body and asked Redis nothing for a waiting call. It
+  holds its head and at most 4 KiB of the relay's own. The rest of a full line's
+  memory is that of its connections: with small heads the relay grew by 27 MiB
+  while 1,024 calls waited. A head can be up to 32 KiB. The line itself takes no
+  memory while nobody waits.
+- When Redis answers again, the line empties at the relay's own pace, since only
+  calls with a place ask Redis. At 1,000 calls a second and 1.2 seconds of
+  silence that took 0.9 seconds, with 2.5 times the usual commands.
+- A caller is one issuer and subject, so one person's or one program's sign-in.
+  It is not the customer: only Redis knows that, and a waiting call doesn't ask
+  it. A customer with many sign-ins gets a turn for each of them.
+  One with 1,024 sign-ins can still fill the line with a call of each. The next
+  caller is then refused at once, as without a line.
+  Later the relay could remember the customer from a caller's last admitted
+  call, and share out the turns by that.
+- Free places go round the callers that wait, one each in turn. In a full line a
+  caller displaces the newest call of the caller with the most, unless it would
+  then have as many itself. The displaced call gets the same `429` as one that
+  finds the line full. It is marked `not_dispatched`, so it is safe to send again.
+- The relay checks the token again after the wait. If it expired meanwhile, or
+  its signing key was withdrawn, the call gets `401`. A call that waited for a
+  full exit is checked the same way.
+- Calls that waited for a full exit get every other place while both kinds wait.
+- A call leaves the line when its caller goes away.
 
 When permits run short, the last ones go to exits with few open calls. An exit
 gets another call only while it has at most eight open for each permit that is
