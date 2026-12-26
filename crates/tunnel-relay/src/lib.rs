@@ -47,8 +47,21 @@ mod round_trip;
 pub mod routing;
 mod runtime;
 pub mod session_threads;
+mod silence;
 pub mod startup;
 mod wire;
+
+/// Whether these calls come from the public addresses of this relay or of
+/// another one, where one catalog user stands for all clients of a tenant.
+#[cfg(feature = "public")]
+fn is_public_edge(consumer: &tunnel_catalog::AuthenticatedConsumer) -> bool {
+    consumer.principal_id == tunnel_public::edge_user(consumer.tenant_id)
+}
+
+#[cfg(not(feature = "public"))]
+const fn is_public_edge(_: &tunnel_catalog::AuthenticatedConsumer) -> bool {
+    false
+}
 
 pub use actor::{
     EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError, ListenerSocketOptions,
@@ -144,6 +157,9 @@ pub const HTTP_FORWARD_SERVICE_TYPE: &str = "http-forward";
 /// The grant operation (and consumer token scope) for an `http-forward/1`
 /// export.
 pub const HTTP_FORWARD_OPERATION: &str = "http:invoke";
+/// The grant operation (and consumer token scope) for opening connections
+/// through an `http-proxy-v1` export that allows it (docs/connect.md).
+pub const HTTP_CONNECT_OPERATION: &str = "http:connect";
 /// The catalog service type of a filesystem export.
 pub const FS_SERVICE_TYPE: &str = "fs";
 /// The grant operation and consumer token scope that admit a filesystem

@@ -226,6 +226,7 @@ pub(super) async fn open_exchange(
             body_zstd: ask_body_zstd.asks(),
             opening,
         },
+        prepared.ask.operation(),
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {
         Ok(Ok(exchange)) => exchange,
@@ -420,7 +421,7 @@ impl Retry {
         let Some(_place) = peer.waiting_place() else {
             return Err(refusal.into_response());
         };
-        held.slot.after_wait = None;
+        held.slot.relay.after_wait = None;
         drop(held.relay);
         let deadline = self.began + MAX_MOVE_WAIT;
         self.until = Some(deadline);
@@ -490,7 +491,7 @@ impl Retry {
             &target.validated.consumer,
             group,
             service,
-            target.workload,
+            target.ask,
             Some(target.device_id),
             None,
         );
@@ -498,7 +499,7 @@ impl Retry {
             return false;
         };
         // It still counts as a call that waited.
-        selection.permit.after_wait = permit.after_wait.take();
+        selection.permit.relay.after_wait = permit.relay.after_wait.take();
         *permit = selection.permit;
         target.device_id = selection.device;
         true

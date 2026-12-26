@@ -95,6 +95,8 @@ async fn connect(
             }
         }
     };
+    // First: `tcp_slow_start` acts only on a socket that uses `cubic`.
+    crate::choose_tcp_congestion(&tcp, transport.tcp_congestion);
     // Both ways, and before TLS (M6-C846).
     let tcp = transport.tcp_start.wrap(tcp);
     match url.scheme() {
@@ -254,6 +256,34 @@ mod tests {
         let revoked = Relay::Alerts(44);
         let (noted, error, _) = dial_with(over(ConnectionTransport::MasqueH2), revoked).await;
         assert_eq!(noted, None, "{error:?}");
+    }
+
+    /// Task row LOSS-01: the socket has its controller before anything is
+    /// written, because `tcp_slow_start` looks at it from the first write.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_way_to_a_relay_has_the_chosen_tcp_congestion() {
+        use tunnel_protocol::congestion::{TcpCongestion, tcp_warning};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let address = listener.local_addr().expect("address");
+        let url = Url::parse(&format!("ws://{address}/v1/tunnel/data")).expect("url");
+        for choice in [TcpCongestion::Cubic, TcpCongestion::Bbr] {
+            if tcp_warning("test", choice).is_some() {
+                continue; // this host doesn't offer it
+            }
+            let mut transport = DeviceTransport::from(client());
+            transport.tcp_congestion = choice;
+            let reached = reach(&url, &transport, &mut Dial::default()).await;
+            let Ok(Ok(MaybeTlsStream::Plain(stream))) = reached else {
+                panic!("a listener that accepts is reached");
+            };
+            let name = socket2::SockRef::from(stream.get_ref())
+                .tcp_congestion()
+                .expect("name");
+            let name = String::from_utf8_lossy(&name);
+            assert_eq!(Some(name.trim_end_matches('\0')), choice.kernel_name());
+        }
     }
 
     /// A device whose certificate was revoked, has expired or isn't known is

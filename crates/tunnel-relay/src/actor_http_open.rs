@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 
 use tunnel_protocol::{AuthorizationChallenge, Open, Opened, http_open};
 
-use super::{DeviceSession, M2Stream, RelayActor, wire};
+use super::{DeviceSession, M2Stream, RelayActor};
 
 /// The local proxy ingress has a validated HTTP head at admission. A
 /// forwarded admission arrives before its head, so its opening is what the
 /// ingress relay said the head will be. Neither is trusted to be true: the
 /// exit checks the actual method and body against the OPEN before it runs
-/// anything.
+/// anything. That a forwarded call is a CONNECT is never what the ingress said,
+/// but the operation its caller was authorized for here.
 pub(crate) enum HttpRoute {
     Local(HttpOpening),
     Forwarded(String, HttpOpening),
@@ -25,6 +26,8 @@ pub(crate) enum HttpOpening {
     Proxy,
     BodylessRead,
     FixedPost(u64),
+    /// A connection, which takes a grant of its own.
+    Connect,
 }
 
 impl HttpOpening {
@@ -34,7 +37,7 @@ impl HttpOpening {
         match self {
             Self::BodylessRead => Some("read".to_owned()),
             Self::FixedPost(len) => Some(format!("post={len}")),
-            Self::Ordinary | Self::Proxy => None,
+            Self::Ordinary | Self::Proxy | Self::Connect => None,
         }
     }
 
@@ -293,7 +296,7 @@ impl DeviceSession {
                 .offer(open.stream_id, self.generation, Instant::now())?;
         open.metadata
             .insert(http_open::RESERVATION.into(), anchor.into());
-        let nonce = http_open::nonce(open, &wire::owner_id(&self.owner), self.generation);
+        let nonce = http_open::nonce(open, self.owner_id(), self.generation);
         Some((
             AuthorizationChallenge::new(
                 anchor,

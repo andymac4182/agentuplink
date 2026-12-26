@@ -384,6 +384,7 @@ impl Stage {
             limits: limits.clone(),
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),
+            connects: Arc::default(),
             peer: None,
             consumer_upgrade_barrier: barrier.clone(),
             peer_admission_barrier: None,
@@ -729,7 +730,7 @@ async fn scoped_admission_releases_exactly_one_permit_per_cancelled_acquisition(
         let registry = Arc::clone(&scoped);
         let task = tokio::spawn(async move {
             let _permit = registry
-                .try_acquire(scope)
+                .try_acquire(scope, Uuid::nil())
                 .await
                 .expect("a cancelled round must not leak its permit");
             observed.notify_one();
@@ -750,15 +751,21 @@ async fn scoped_admission_releases_exactly_one_permit_per_cancelled_acquisition(
     }
 
     // A double release would let a third concurrent permit through.
-    let first = scoped.try_acquire(scope).await.expect("first permit");
-    let second = scoped.try_acquire(scope).await.expect("second permit");
+    let first = scoped
+        .try_acquire(scope, Uuid::nil())
+        .await
+        .expect("first permit");
+    let second = scoped
+        .try_acquire(scope, Uuid::nil())
+        .await
+        .expect("second permit");
     assert_eq!(scoped.in_flight(scope).await, 2);
     assert!(
-        scoped.try_acquire(scope).await.is_none(),
+        scoped.try_acquire(scope, Uuid::nil()).await.is_none(),
         "the bound must refuse a third permit for the same scope"
     );
     let sibling = scoped
-        .try_acquire(other)
+        .try_acquire(other, Uuid::nil())
         .await
         .expect("an unrelated scope keeps its own allowance");
     assert_eq!(scoped.tracked_scopes().await, 2);

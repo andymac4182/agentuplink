@@ -11,6 +11,7 @@ use super::{
         DynamicInsertionResult, DynamicLookupResult, DynamicTable, DynamicTableEncoder,
         Error as DynamicTableError,
     },
+    field::ESTIMATED_OVERHEAD_BYTES,
     parse_error::ParseError,
     prefix_int::Error as IntError,
     prefix_string::Error as StringError,
@@ -114,7 +115,7 @@ impl Encoder {
         encoder: &mut W,
         field: &HeaderField,
     ) -> Result<Option<usize>, EncoderError> {
-        if let Some(index) = StaticTable::find(field) {
+        if let Some(index) = StaticTable::find(&field.name, &field.value) {
             Indexed::Static(index).encode(block);
             return Ok(None);
         }
@@ -189,6 +190,20 @@ impl Default for Encoder {
     }
 }
 
+/// Encodes fields without the dynamic table. They are only borrowed.
+pub fn encode_fields<'a, W: BufMut>(
+    block: &mut W,
+    fields: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+) -> Result<u64, EncoderError> {
+    let mut size = 0;
+    HeaderPrefix::new(0, 0, 0, 0).encode(block);
+    for (name, value) in fields {
+        size += encode_field(block, name, value)?;
+    }
+    Ok(size)
+}
+
+#[cfg(test)]
 pub fn encode_stateless<W, T, H>(block: &mut W, fields: T) -> Result<u64, EncoderError>
 where
     W: BufMut,
@@ -196,22 +211,24 @@ where
     H: AsRef<HeaderField>,
 {
     let mut size = 0;
-
     HeaderPrefix::new(0, 0, 0, 0).encode(block);
     for field in fields {
         let field = field.as_ref();
-
-        if let Some(index) = StaticTable::find(field) {
-            Indexed::Static(index).encode(block);
-        } else if let Some(index) = StaticTable::find_name(&field.name) {
-            LiteralWithNameRef::encode_static(index, &field.value, block)?;
-        } else {
-            Literal::encode_parts(&field.name, &field.value, block)?;
-        }
-
-        size += field.mem_size() as u64;
+        size += encode_field(block, &field.name, &field.value)?;
     }
     Ok(size)
+}
+
+/// Returns what the field counts for in the peer's limit.
+fn encode_field<W: BufMut>(block: &mut W, name: &[u8], value: &[u8]) -> Result<u64, EncoderError> {
+    if let Some(index) = StaticTable::find(name, value) {
+        Indexed::Static(index).encode(block);
+    } else if let Some(index) = StaticTable::find_name(name) {
+        LiteralWithNameRef::encode_static(index, value, block)?;
+    } else {
+        Literal::encode_parts(name, value, block)?;
+    }
+    Ok((name.len() + value.len() + ESTIMATED_OVERHEAD_BYTES) as u64)
 }
 
 #[cfg(test)]

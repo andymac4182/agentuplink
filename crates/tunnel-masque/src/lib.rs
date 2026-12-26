@@ -8,7 +8,10 @@
 
 mod client;
 mod codec;
+#[cfg(test)]
+mod h3_frames_tests;
 mod handshake;
+mod quic_io;
 mod server;
 mod socket;
 mod target;
@@ -16,6 +19,8 @@ mod tcp;
 mod tls;
 mod udp;
 pub use udp::grow_udp_buffers;
+
+pub use quic_io::quic_runtime;
 
 pub use client::{connect, connect_with_profile};
 pub use server::{Handler, Incoming, Place, Server};
@@ -205,6 +210,9 @@ fn target(port: u16) -> String {
 pub struct QuicProfile {
     pub windows: WindowProfile,
     pub congestion: MasqueCongestion,
+    /// On a client, move the connection when this host changes network. On a
+    /// server, let a client move its connection. Both ends have to agree.
+    pub follow_network: bool,
 }
 
 impl From<WindowProfile> for QuicProfile {
@@ -212,6 +220,7 @@ impl From<WindowProfile> for QuicProfile {
         Self {
             windows,
             congestion: MasqueCongestion::default(),
+            follow_network: false,
         }
     }
 }

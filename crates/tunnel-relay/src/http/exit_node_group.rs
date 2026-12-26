@@ -21,11 +21,41 @@ use super::{
     ScopedAdmissionRequest, catalog_error, error_response,
     exit_load::{self, Behind, Loads, Member},
     failure_outcome,
-    forward::{forwards_workload, proxy_group_capability_matches},
+    forward::{connects, forwards_workload, proxy_group_capability_matches},
     is_no_live_owner, peer_failure_response,
 };
 use crate::actor::HttpGroupAvailability;
 use crate::{peer_runtime::peer_readiness::PeerRouteTarget, routing::AuthorityReadStart};
+
+/// What a caller wants of a proxy service.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(super) enum Ask {
+    #[default]
+    Http,
+    /// An HTTP request with a credential for the origin.
+    Workload,
+    /// A connection (docs/connect.md).
+    Connect,
+}
+
+impl Ask {
+    /// The operation that the grant and the token have to name.
+    pub(super) const fn operation(self) -> &'static str {
+        match self {
+            Self::Http | Self::Workload => crate::HTTP_FORWARD_OPERATION,
+            Self::Connect => crate::HTTP_CONNECT_OPERATION,
+        }
+    }
+
+    /// Whether a service with these capabilities does it.
+    pub(super) fn is_served(self, capabilities: &serde_json::Value) -> bool {
+        match self {
+            Self::Http => true,
+            Self::Workload => forwards_workload(capabilities),
+            Self::Connect => connects(capabilities),
+        }
+    }
+}
 
 /// Limit the authority work any one admitted request can cause. Never choose
 /// from a truncated group. The catalog also bounds its filtered list.
@@ -35,10 +65,10 @@ const MAX_CURSORS: usize = 1024;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Scope {
     pub(super) tenant: Uuid,
-    principal: Uuid,
+    pub(super) principal: Uuid,
     pub(super) group: Uuid,
     pub(super) service: Uuid,
-    pub(super) workload: bool,
+    pub(super) ask: Ask,
 }
 
 /// A selected exit always comes with the single owner permit for this call.
@@ -133,7 +163,7 @@ impl Turns {
             finds_out,
         }: Turn,
         arranged: bool,
-        mut acquire: impl FnMut(Behind) -> Option<ScopedAdmissionPermit>,
+        mut acquire: impl FnMut(Behind, Uuid) -> Option<ScopedAdmissionPermit>,
     ) {
         if reply.is_closed() {
             return;
@@ -142,10 +172,11 @@ impl Turns {
         // over one waiting for capacity or handover. Selection finishes before
         // any OPEN or request body, so this cannot retry a dispatched call.
         let mut take = |device| {
-            let permit = acquire(Behind {
+            let call = Behind {
                 exit: OwnerScope::new(scope.tenant, device),
                 service: scope.service,
-            })?;
+            };
+            let permit = acquire(call, scope.principal)?;
             if finds_out.contains(&device) {
                 exit_load::finds_out(permit.watch.as_ref());
             }
@@ -217,28 +248,38 @@ impl ScopedAdmission {
     }
 }
 
-pub(super) fn group_query(service_id: Uuid, group_id: Uuid) -> ServiceOwnerQuery<'static> {
+pub(super) fn group_query(
+    service_id: Uuid,
+    group_id: Uuid,
+    ask: Ask,
+) -> ServiceOwnerQuery<'static> {
     ServiceOwnerQuery {
         service_id,
         group_id: Some(group_id),
         service_type: crate::HTTP_FORWARD_SERVICE_TYPE,
-        operation: crate::HTTP_FORWARD_OPERATION,
+        operation: ask.operation(),
         // `is_member` judges them, so that a group whose service has more
         // options than a group needs is read together too.
         capabilities: &[],
     }
 }
 
+/// The usual records of members that serve `ask`, plainest first.
 #[cfg(test)]
-pub(super) fn group_capabilities(group: Uuid) -> [serde_json::Value; 2] {
+pub(super) fn group_capabilities(group: Uuid, ask: Ask) -> [serde_json::Value; 2] {
     let plain = serde_json::json!({
-        "operations": [crate::HTTP_FORWARD_OPERATION],
+        "operations": [ask.operation()],
         (super::forward::HTTP_FORWARD_PROFILE_CAPABILITY): tunnel_http_forward::proxy::PROFILE_ID,
         (crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY): group.to_string(),
     });
-    let mut forwarding = plain.clone();
-    forwarding[crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY] = true.into();
-    [plain, forwarding]
+    let mut other = plain.clone();
+    if ask == Ask::Connect {
+        other[crate::provisioning::PROXY_OPTIONS_CAPABILITY] =
+            serde_json::json!({ "connect": true });
+    } else {
+        other[crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY] = true.into();
+    }
+    [plain, other]
 }
 
 fn is_member(device: &DeviceSummary, scope: Scope) -> bool {
@@ -251,7 +292,7 @@ fn is_member(device: &DeviceSummary, scope: Scope) -> bool {
                 && service.service_id == scope.service
                 && service.service_type == crate::HTTP_FORWARD_SERVICE_TYPE
                 && proxy_group_capability_matches(&service.capabilities, scope.group)
-                && (!scope.workload || forwards_workload(&service.capabilities))
+                && scope.ask.is_served(&service.capabilities)
         })
 }
 
@@ -556,7 +597,7 @@ async fn inspect_member(
     // on the selected device before any stream can be opened.
     let since = AuthorityReadStart::here();
     let started = Utc::now();
-    let permission = crate::HTTP_FORWARD_OPERATION;
+    let permission = scope.ask.operation();
     if let Some((authorized, since)) = checked {
         let Some((grant, owner)) = authorized.get(&device) else {
             return Ok(None);
@@ -645,7 +686,7 @@ pub(super) async fn select_device(
     consumer: &AuthenticatedConsumer,
     group: Uuid,
     service: Uuid,
-    workload: bool,
+    ask: Ask,
     without: Option<Uuid>,
     prefetched: Option<Prefetched>,
 ) -> Result<Choice, Response> {
@@ -658,7 +699,7 @@ pub(super) async fn select_device(
         principal: consumer.principal_id,
         group,
         service,
-        workload,
+        ask,
     };
     budget
         .run(select(state, consumer, scope, without, candidates))
@@ -713,7 +754,7 @@ mod tests {
             principal: id(2),
             group: id(3),
             service: id(4),
-            workload: false,
+            ask: Ask::Http,
         }
     }
 
@@ -860,13 +901,60 @@ mod tests {
         assert_eq!(frozen.tiers(), [vec![id(1), id(2)], vec![]]);
     }
 
+    /// Both rules together: a busy caller leaves places on every exit of the
+    /// group, and another one still gets the exit that is connected here.
+    #[tokio::test]
+    async fn local_first_leaves_each_caller_a_share_of_every_exit() {
+        let limits = crate::RelayLimits {
+            exit_groups: crate::config::ExitGroups::LocalFirst,
+            share_exit_between_callers: Some(true),
+            max_pending_operations: 1_024,
+            max_pending_operations_per_owner: 16,
+            ..crate::RelayLimits::default()
+        };
+        let relay = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+        let registry = ScopedAdmission::for_limits(&limits, relay);
+        let [here, there] = [id(11), id(12)];
+        let owner = |device| OwnerScope::new(scope().tenant, device);
+        let choose = |principal| {
+            let place = |device| Member {
+                device,
+                here: device == here,
+                epoch: 1,
+            };
+            let group = Scope {
+                principal,
+                ..scope()
+            };
+            registry.reserve_member(
+                group,
+                [vec![here, there], vec![]],
+                vec![place(here), place(there)],
+            )
+        };
+        let mut busy = Vec::new();
+        while let Choice::Selected(call) = choose(id(1)).await.unwrap() {
+            busy.push(call);
+            assert!(busy.len() <= 24, "one caller took the last places");
+        }
+        assert_eq!(registry.in_flight(owner(here)).await, 12);
+        assert_eq!(registry.in_flight(owner(there)).await, 12);
+        let Choice::Selected(other) = choose(id(2)).await.unwrap() else {
+            panic!("another caller found no place");
+        };
+        assert_eq!(other.device, here);
+        // The busy one goes on once a call of its own has ended.
+        busy.pop();
+        assert!(matches!(choose(id(1)).await.unwrap(), Choice::Selected(_)));
+    }
+
     #[tokio::test]
     async fn turns_skip_a_full_scope_and_charge_only_the_winner() {
         let registry = ScopedAdmission::new(1, 128);
         let group = scope();
         let [a, b, c] = [id(11), id(12), id(13)];
         let owner = |device| OwnerScope::new(group.tenant, device);
-        let pinned = registry.try_acquire(owner(a)).await.unwrap();
+        let pinned = registry.try_acquire(owner(a), Uuid::nil()).await.unwrap();
         for expected in [b, c, b, c] {
             let selected = registry
                 .reserve_now(group, [vec![a, b, c], vec![]])
@@ -882,7 +970,12 @@ mod tests {
                 registry.in_flight(owner(c)).await,
                 usize::from(expected == c)
             );
-            assert!(registry.try_acquire(owner(expected)).await.is_none());
+            assert!(
+                registry
+                    .try_acquire(owner(expected), Uuid::nil())
+                    .await
+                    .is_none()
+            );
         }
         // A different tenant can use the same UUID. A second principal in
         // this tenant cannot multiply the occupied owner's allowance.
@@ -915,7 +1008,7 @@ mod tests {
             .unwrap();
         assert_eq!(selected.device, id(11));
         let pinned = registry
-            .try_acquire(OwnerScope::new(group.tenant, id(12)))
+            .try_acquire(OwnerScope::new(group.tenant, id(12)), Uuid::nil())
             .await
             .unwrap();
         assert!(
@@ -977,7 +1070,11 @@ mod tests {
                 ..scope()
             },
             Scope {
-                workload: true,
+                ask: Ask::Workload,
+                ..scope()
+            },
+            Scope {
+                ask: Ask::Connect,
                 ..scope()
             },
             Scope {

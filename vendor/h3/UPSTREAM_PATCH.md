@@ -30,3 +30,7 @@ Only externally supplied frame streams need their state reassigned. Both
 paths share the same connection-wide budget for ignored frames.
 
 Re-run the M7 GOAWAY and request-cancellation tests whenever this changes.
+
+A header block is written from borrowed fields (`Header::iter`, `encode_fields`)
+into a buffer with room for a usual message. Upstream copies the name and the
+value of every field into buffers of their own first.

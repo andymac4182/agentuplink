@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 use crate::{Harness, HarnessError, HarnessOptions, OidcTokenOptions, Result, RunningHarness};
 
+pub(crate) mod connect;
 pub(crate) mod settings;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -85,7 +86,7 @@ pub async fn verify() -> Result<()> {
         (Ok(()), Ok(())) => {
             crate::production_cluster::verify_http_proxy_settings().await?;
             println!(
-                "HTTP proxy acceptance passed: fixed_upstreams=true two_devices=true authorization=true identity_isolation=true request_shape=true header_stripping=true no_redirects=true unavailable_upstream=true cloudfront_origin=true group_routing=true service_settings=true"
+                "HTTP proxy acceptance passed: fixed_upstreams=true two_devices=true authorization=true identity_isolation=true request_shape=true header_stripping=true no_redirects=true unavailable_upstream=true cloudfront_origin=true group_routing=true service_settings=true connect=true"
             );
             Ok(())
         }

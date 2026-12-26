@@ -34,6 +34,16 @@ pub use profile::{
 pub use ticket::{Door, DoorKey, MOST_REFUSED, TICKET_DAYS, TICKET_HEADER, TICKET_LEN, Ticket};
 pub use token::{ConnectorToken, ConnectorTokenError, LoopbackOrigin, OriginError, SECRET_LEN};
 
+/// Have the system ask whether whoever is at the other end is still there.  A
+/// connection can be silent for a day, and nothing else tells of a machine that
+/// went to sleep or was unplugged in the middle of one.
+pub fn keep_asking(socket: &tokio::net::TcpStream) {
+    let asks = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(30))
+        .with_interval(std::time::Duration::from_secs(10));
+    let _ = socket2::SockRef::from(socket).set_tcp_keepalive(&asks);
+}
+
 /// Bind a UDP socket for either end of a CONNECT-UDP forwarding path.
 /// On Apple platforms the default send buffer can be smaller than one
 /// legal datagram. Keep any larger caller or system default intact.
@@ -91,6 +101,9 @@ pub struct EnrollRequest {
     /// ignores it.
     #[serde(default, skip_serializing_if = "is_none")]
     pub http_proxy: u32,
+    /// Whether the device can export a service that connects through it.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub connect: bool,
 }
 
 /// The kind of [`HttpProxyService`] that this version knows.
@@ -120,6 +133,11 @@ pub struct ConnectorConfiguration {
     /// device that offered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_proxy: Option<HttpProxyService>,
+    /// Export a service of its own that opens connections, as far as the
+    /// device's owner allows (docs/connect.md).  Only for a device that
+    /// offered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<HttpProxyService>,
 }
 
 /// An `http-proxy-v1` service for the origin of a device that joined, with
@@ -180,13 +198,17 @@ mod tests {
     #[test]
     fn programs_from_before_the_proxy_service_still_understand_each_other() {
         let old: EnrollRequest = serde_json::from_str(r#"{"csr":"pem"}"#).expect("request");
-        assert_eq!(old.http_proxy, 0);
+        assert_eq!((old.http_proxy, old.connect), (0, false));
         let new = EnrollRequest {
             http_proxy: HTTP_PROXY,
+            connect: true,
             ..old
         };
         let sent = serde_json::to_value(&new).expect("JSON");
-        assert_eq!(sent, serde_json::json!({"csr": "pem", "httpProxy": 1}));
+        assert_eq!(
+            sent,
+            serde_json::json!({"csr": "pem", "httpProxy": 1, "connect": true})
+        );
 
         let id = uuid::Uuid::nil();
         let answer = serde_json::json!({
@@ -194,7 +216,7 @@ mod tests {
             "hostname": "", "origin": LoopbackOrigin::new("127.0.0.1", 1).unwrap(),
         });
         let read: ConnectorConfiguration = serde_json::from_value(answer.clone()).expect("answer");
-        assert_eq!(read.http_proxy, None);
+        assert_eq!((&read.http_proxy, &read.connect), (&None, &None));
         // What an older device gets is what it always got.
         assert_eq!(serde_json::to_value(&read).expect("JSON"), answer);
     }

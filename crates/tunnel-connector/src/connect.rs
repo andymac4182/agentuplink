@@ -9,16 +9,24 @@ use std::{
     str::FromStr,
 };
 
-/// `POST` opens one stream to the [`Target`] in [`TARGET_HEADER`].  `200`
-/// means that the device opened it, `403` that its owner does not allow it,
-/// `502` that nothing answers there and `504` that it took too long.
+/// `POST` opens one stream to the [`Target`] in [`TARGET_HEADER`], among the
+/// byte streams of a public address.  Devices and relays from before the
+/// connections went through the HTTP proxy know only this way, so each side
+/// uses it with such a one.  `200` means that the device opened it, `403` that
+/// its owner does not allow it, `502` that nothing answers there and `504` that
+/// it took too long.
 pub const CONNECT_PATH: &str = "/connect";
 
 /// Names the [`Target`], as `tcp:127.0.0.1:5900`.
 pub const TARGET_HEADER: &str = "uplink-target";
 
-/// Where a client asks for a target at a device's address, before the
-/// protocol, the host and the port (RFC 9298, section 2).
+/// Where a client asks for a target at a device's address, and where the
+/// relay asks the device for it, before the protocol, the host and the port
+/// (RFC 9298, section 2).
+///
+/// A device answers `200` once it has the connection, `403` if its owner does
+/// not allow it, `502` if nothing answers there, `503` if it has too many and
+/// `504` if it took too long.
 pub const TEMPLATE: &str = "/.well-known/masque/";
 
 /// The app that people sign in to for connecting through their devices.
@@ -184,6 +192,21 @@ impl Target {
         };
         format!("{TEMPLATE}{}/{host}/{}/", self.protocol.name(), self.port)
     }
+
+    /// What a path at a device's address asks for: nothing without a
+    /// protocol, and no target if the rest cannot be read.
+    #[must_use]
+    pub fn in_path(path: &str) -> Option<(Protocol, Option<Self>)> {
+        let (protocol, rest) = path.strip_prefix(TEMPLATE)?.split_once('/')?;
+        let protocol = Protocol::parse(protocol)?;
+        let target = || {
+            let (host, port) = rest.strip_suffix('/').unwrap_or(rest).split_once('/')?;
+            let host = percent_decoded(host)?;
+            // A zone is no part of an address that means the same elsewhere.
+            Self::new(protocol, &host, port.parse().ok()?).ok()
+        };
+        Some((protocol, target()))
+    }
 }
 
 impl FromStr for Target {
@@ -207,6 +230,30 @@ impl fmt::Display for Target {
     }
 }
 
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let digits = [bytes.next()?, bytes.next()?];
+            let digits = std::str::from_utf8(&digits).ok()?;
+            u8::from_str_radix(digits, 16).ok()?
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// Whether a cloud machine may get its credentials there.
+fn has_credentials(address: Ipv4Addr) -> bool {
+    address.is_link_local()
+        // Alibaba's, Oracle's and Azure's.
+        || address == Ipv4Addr::new(100, 100, 100, 200)
+        || address == Ipv4Addr::new(192, 0, 0, 192)
+        || address == Ipv4Addr::new(168, 63, 129, 16)
+}
+
 /// Addresses that no device opens for anyone, whatever its owner allows.
 /// Cloud machines get their credentials from some, and the others are no
 /// single machine, or are the device under a name its owner did not write.
@@ -214,16 +261,12 @@ impl fmt::Display for Target {
 pub fn is_never_opened(address: IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(address) => {
-            address.is_link_local()
+            has_credentials(address)
                 || address.is_unspecified()
                 || address.octets()[0] == 0
                 || address.is_broadcast()
                 || address.is_multicast()
                 || address.octets()[0] >= 240
-                // Alibaba's, Oracle's and Azure's.
-                || address == Ipv4Addr::new(100, 100, 100, 200)
-                || address == Ipv4Addr::new(192, 0, 0, 192)
-                || address == Ipv4Addr::new(168, 63, 129, 16)
         }
         IpAddr::V6(address) => {
             let parts = address.segments();
@@ -231,8 +274,19 @@ pub fn is_never_opened(address: IpAddr) -> bool {
                 let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
                 IpAddr::V4(Ipv4Addr::new(a, b, c, d))
             };
+            // The NAT64 of a network's own (RFC 8215) has the IPv4 address in one
+            // of these places (RFC 6052, section 2.2).
+            let octets = address.octets();
+            let places = [
+                [6, 7, 9, 10],
+                [7, 9, 10, 11],
+                [9, 10, 11, 12],
+                [12, 13, 14, 15],
+            ];
+            let translated = |place: [usize; 4]| has_credentials(place.map(|at| octets[at]).into());
             address.is_unspecified()
                 || address.is_multicast()
+                || (parts[..3] == [0x64, 0xff9b, 1] && places.into_iter().any(translated))
                 || parts[0] & 0xffc0 == 0xfe80
                 // AWS's, for every service of theirs, Scaleway's and Google's.
                 || parts[..2] == [0xfd00, 0x0ec2]
@@ -266,6 +320,8 @@ mod tests {
         assert!("tcp:5900".parse::<Target>().unwrap().host.is_this_device());
         let path = "udp:[::1]:53".parse::<Target>().unwrap().path();
         assert_eq!(path, "/.well-known/masque/udp/%3A%3A1/53/");
+        let (_, read) = Target::in_path(&path).unwrap();
+        assert_eq!(read.unwrap().to_string(), "udp:[::1]:53");
     }
 
     #[test]
@@ -303,6 +359,10 @@ mod tests {
             "::a9fe:a9fe",
             "64:ff9b::a9fe:a9fe",
             "2002:a9fe:a9fe::1",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1:a9fe:a9:fe00::",
+            "64:ff9b:1:fa9:fe:a9fe::",
+            "64:ff9b:1:ffff:a9:fea9:fe00:0",
             "fd00:ec2::254",
             "fe80::1",
             "100.100.100.200",
@@ -315,7 +375,14 @@ mod tests {
         ] {
             assert!(is_never_opened(address.parse().unwrap()), "{address}");
         }
-        for address in ["127.0.0.1", "::1", "10.0.0.5", "192.168.1.9", "fd12::5"] {
+        for address in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.5",
+            "192.168.1.9",
+            "fd12::5",
+            "64:ff9b:1::a00:5",
+        ] {
             assert!(!is_never_opened(address.parse().unwrap()), "{address}");
         }
     }

@@ -103,6 +103,13 @@ Each stream may have 384 KiB under way over TCP. Over HTTP/3 it is 258 KiB, and
 less while many are unread. A stream that nobody reads holds no more than that,
 and never holds up another.
 
+On Linux, QUIC packets leave after the lock on their connection is free, and
+packets that follow each other share a send. Quinn's own way holds the lock
+while the kernel takes them, and every call on the connection waits. This holds
+for MASQUE as well, in relays and exits. `AGENT_TUNNEL_QUIC_BATCHING=0` in the
+process's environment gives Quinn's own way back. The switch stays for one
+release. macOS and Windows have Quinn's own way.
+
 A relay reads the first byte of a TCP connection to tell them apart. It closes
 a connection for one that it does not accept. A TCP peer that stops answering
 is noticed in the same 15 seconds as an HTTP/3 one.

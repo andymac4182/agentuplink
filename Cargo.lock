@@ -4312,6 +4312,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-connect"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "h2",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "tokio",
+ "tokio-util",
+ "tunnel-connector",
+]
+
+[[package]]
 name = "tunnel-connector"
 version = "0.1.0"
 dependencies = [
@@ -4430,6 +4448,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -4623,6 +4642,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "xxhash-rust",
 ]
 
@@ -4636,7 +4656,6 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-util",
- "h2",
  "http",
  "http-body-util",
  "hyper",
@@ -4650,7 +4669,6 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2",
- "socket2",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -4659,6 +4677,7 @@ dependencies = [
  "tower",
  "tracing",
  "tunnel-catalog",
+ "tunnel-connect",
  "tunnel-connector",
  "tunnel-http-bridge",
  "tunnel-http-forward",
@@ -4715,6 +4734,7 @@ dependencies = [
  "tunnel-acp",
  "tunnel-catalog",
  "tunnel-cluster",
+ "tunnel-connect",
  "tunnel-connector",
  "tunnel-core",
  "tunnel-cua",
@@ -4875,6 +4895,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tunnel-identity",
+ "tunnel-masque",
  "tunnel-rush",
  "tunnel-tcp-start",
 ]

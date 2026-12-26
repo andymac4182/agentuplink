@@ -1433,6 +1433,9 @@ mod tests {
     /// names and not the budget; chunks are still allocated only as used.
     const ROOMY: usize = 1 << 22;
 
+    /// What a commit to the small ledgers of the tests below unlinks.
+    const BLOCKS_PER_COMMIT: u64 = 2;
+
     fn state_of(ledger: &Ledger, arena: &Arena) -> LedgerView {
         ledger.read(arena).expect("a reader cell is free")
     }
@@ -1691,6 +1694,11 @@ mod tests {
     /// reader returns, the count is exactly the number of commits it
     /// reflects: the ring holds records `count - 2 ..= count` and nothing
     /// else, the breakdown sums to the total, and every record is whole.
+    ///
+    /// A busy computer can take the reader off its core in the middle of a
+    /// read, and every block unlinked until it is back stays allocated. So
+    /// the storage may grow with the commits during one read, and not with
+    /// all of them.
     #[test]
     fn parked_recorders_never_expose_a_count_without_its_records() {
         const WRITERS: u64 = 4;
@@ -1730,10 +1738,12 @@ mod tests {
             total
         };
         let mut last = 0;
+        let mut during_one_read = 0;
         let mut samples = 0_u64;
         while writers.iter().any(|writer| !writer.is_finished()) {
             let total = verify(state_of(&ledger, &arena));
             assert!(total >= last, "count went backwards");
+            during_one_read = during_one_read.max(total - last);
             last = total;
             samples += 1;
         }
@@ -1742,8 +1752,45 @@ mod tests {
         }
         assert!(samples > 0);
         assert_eq!(verify(state_of(&ledger, &arena)), WRITERS * PER_WRITER);
-        // Storage followed the recorders in flight, not the event count.
-        assert!(arena.allocated() < 4_096, "{}", arena.allocated());
+        // Two reads in a row can each hold back what ended during them.
+        let held_back = 2 * during_one_read * BLOCKS_PER_COMMIT;
+        assert!(
+            arena.allocated() < 512 + held_back,
+            "{} blocks, {during_one_read} commits during one read",
+            arena.allocated()
+        );
+    }
+
+    /// What a stalled reader holds back is used again once it is done.
+    #[test]
+    fn what_a_stalled_reader_held_back_is_used_again() {
+        const COMMITS: u64 = 1_000;
+        let arena = Arena::new(ROOMY);
+        let ledger = Ledger::new(3, &[3]);
+        let commit = || {
+            for _ in 0..COMMITS {
+                let entry = Entry {
+                    place: Place::Push(0),
+                    order: Order::Count(0),
+                    record: WordWriter::new(),
+                };
+                assert!(ledger.commit(&arena, None, &[0, 1], vec![entry]).is_some());
+            }
+        };
+        commit();
+        let before = arena.allocated();
+        assert!(before < 64, "{before}");
+        let stalled = arena.announce().expect("a reader cell is free");
+        commit();
+        let held = arena.allocated();
+        assert!(held > COMMITS, "{held}");
+        assert!(held <= before + COMMITS * BLOCKS_PER_COMMIT, "{held}");
+        drop(stalled);
+        for _ in 0..10 {
+            commit();
+        }
+        assert_eq!(arena.allocated(), held);
+        assert!(!arena.has_parked());
     }
 
     /// Records with real content committed concurrently are always read
