@@ -2909,7 +2909,7 @@ async fn owner_route(state: &HttpState, scope: OwnerScope) -> Result<ForwardRout
     let Some(peer) = state.peer.clone() else {
         return Ok(None);
     };
-    match peer.resolve(scope, Utc::now()).await {
+    match super::consumer_route(state, &peer, scope).await {
         Ok(route) => Ok(Some((peer, route))),
         Err(error) => Err(peer_failure_response(error)),
     }
@@ -3191,9 +3191,10 @@ async fn http_forward_route_inner(
     let mut known_route = None;
     let mut admission_us = 0;
     // Nothing has left the caller's body until this loop ends. Only a call
-    // that waited for its slot runs it more than once.
+    // that waited for its slot, or whose exit is on its way to another relay,
+    // runs it more than once.
     let (prepared, opened) = loop {
-        let spare = wait.is_some().then(|| parts.clone());
+        let spare = (wait.is_some() || state.peer.is_some()).then(|| parts.clone());
         let (prepared, grant) =
             match prepare_forward(&state, &target, proxy_path.as_deref(), parts, authorized) {
                 Ok(prepared) => prepared,
@@ -3236,13 +3237,22 @@ async fn http_forward_route_inner(
             }
             Err(refusal) => refusal,
         };
-        let (Some(wait), Some(spare)) = (&mut wait, spare) else {
+        let Some(spare) = spare else {
             return refusal.into_response();
         };
-        match retry
-            .again(&state, &mut target, &mut scope_permit, wait, refusal)
-            .await
-        {
+        let next = match &mut wait {
+            Some(wait) => {
+                retry
+                    .again(&state, &mut target, &mut scope_permit, wait, refusal)
+                    .await
+            }
+            None => {
+                retry
+                    .after_move(&state, &target, prepared.scope, refusal)
+                    .await
+            }
+        };
+        match next {
             Ok(next) => (authorized, known_route) = (next.authorized, Some(next.route)),
             Err(response) => return response,
         }

@@ -10,6 +10,10 @@
 //! It tries again only after the two typed refusals that prove nothing was
 //! sent, and only until the deadline of its wait. Nothing has read its body.
 //! Before each try the relay reads the grant and the owner again.
+//!
+//! Any call is tried again, for two seconds at most, while its exit moves from
+//! one relay to another (task row M7-C238).  The new relay has the claim a few
+//! milliseconds before it can take a call.
 
 use tokio::time::{Instant, sleep, timeout_at};
 
@@ -66,6 +70,18 @@ impl OpenRefusal {
             | Self::Peer(PeerRuntimeError::OwnerNotReady { .. }) => Some(NotReady::Recovery),
             Self::Local(_) | Self::LocalTimeout | Self::Peer(_) => None,
         }
+    }
+
+    /// Whether an exit on its way to another relay gives this answer. Nothing
+    /// was sent to it.
+    fn while_moving(&self) -> bool {
+        matches!(
+            self,
+            Self::Local(RelayError::OwnerNotReady | RelayError::DeviceOffline)
+                | Self::Peer(
+                    PeerRuntimeError::OwnerNotReady { .. } | PeerRuntimeError::OwnerChanged { .. }
+                )
+        )
     }
 
     pub(super) fn into_response(self) -> Response {
@@ -234,6 +250,27 @@ impl Retry {
         Err(refusal.into_response())
     }
 
+    /// The next try of a call whose exit is on its way to another relay.
+    pub(super) async fn after_move(
+        &mut self,
+        state: &HttpState,
+        target: &ForwardTarget<'_>,
+        scope: OwnerScope,
+        refusal: OpenRefusal,
+    ) -> Result<NextTry, Response> {
+        let until = match &state.peer {
+            Some(peer) if refusal.while_moving() => peer.moved_until(scope).await,
+            _ => None,
+        };
+        let delay = self.delay;
+        if until.is_none_or(|until| Instant::now() + delay >= until.into()) {
+            return Err(refusal.into_response());
+        }
+        self.delay = (delay * 2).min(LONGEST_DELAY);
+        sleep(delay).await;
+        check_again(state, target).await
+    }
+
     /// A recovering exit may take long. Let a group call use another exit
     /// that has a free slot now. It keeps its own slot until it has the other.
     async fn move_to_another_exit(
@@ -304,8 +341,7 @@ async fn check_again(state: &HttpState, target: &ForwardTarget<'_>) -> Result<Ne
         None => None,
         Some(peer) => {
             let scope = OwnerScope::new(authorized.grant.tenant_id, target.device_id);
-            // The remembered route may name an owner that has gone.
-            let route = peer.resolve_fresh(scope, Utc::now()).await;
+            let route = super::super::consumer_route(state, &peer, scope).await;
             Some((peer, route.map_err(peer_failure_response)?))
         }
     };

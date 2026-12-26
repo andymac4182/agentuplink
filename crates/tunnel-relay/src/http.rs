@@ -1419,7 +1419,7 @@ async fn echo(
             PeerFaultRole::Ingress,
             PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
         );
-        match peer.resolve(scope, Utc::now()).await {
+        match consumer_route(&state, &peer, scope).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -1768,10 +1768,8 @@ async fn echo_stream(
         PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
     );
     if let Some(peer) = state.peer.clone() {
-        match peer
-            .resolve(OwnerScope::new(grant.tenant_id, device_id), Utc::now())
-            .await
-        {
+        let scope = OwnerScope::new(grant.tenant_id, device_id);
+        match consumer_route(&state, &peer, scope).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -3777,6 +3775,16 @@ async fn handle_data_ingress(
             let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
+}
+
+/// Where a consumer's request goes, now that it may be sent.
+async fn consumer_route(
+    state: &HttpState,
+    peer: &PeerRuntime,
+    scope: OwnerScope,
+) -> Result<OwnerRoute, PeerRuntimeError> {
+    let holds = |owner| state.handle.holds_session(owner);
+    peer.resolve_for_request(scope, holds).await
 }
 
 fn is_no_live_owner(error: &PeerRuntimeError) -> bool {

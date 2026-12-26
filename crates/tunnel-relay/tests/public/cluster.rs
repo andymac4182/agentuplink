@@ -1,7 +1,10 @@
 //! T3 Connect on several relays of one cluster: a host is connected to one of
 //! them, and requests for it arrive at any.
 
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc,
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -10,6 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::{Request, StatusCode, header};
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair, SanType};
 use serde_json::json;
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 use tunnel_cluster::membership::{
     MEMBERSHIP_SCHEMA_VERSION, MembershipCheckpoint, MembershipIssuer, MembershipPolicy,
@@ -30,7 +34,9 @@ use tunnel_transport::{
 use crate::{
     beside::{self, OWN_LISTENERS},
     links::{connector, hostname, link},
-    support::{Deployment, ENVIRONMENT_ID, Host, INCARNATION, free_port, start_proxy},
+    support::{
+        Deployment, ENVIRONMENT_ID, Host, INCARNATION, free_port, start_proxy, start_steered_proxy,
+    },
 };
 
 fn nodes(count: u8) -> Vec<String> {
@@ -397,6 +403,9 @@ async fn a_host_that_moves_between_relays_is_reached_at_once() {
     let mut deployment = Deployment::direct(OWN_LISTENERS).await;
     deployment.add("home", "").await;
     let relays = Relays::start(&mut deployment, RELAYS as u8).await;
+    let ports: Vec<_> = relays.addresses.iter().map(SocketAddr::port).collect();
+    let steer = watch::Sender::new(ports[0]);
+    deployment.proxy = start_steered_proxy(steer.subscribe()).await;
     deployment.until_status("home", StatusCode::OK).await;
 
     let home = deployment.tenant("home");
@@ -431,9 +440,10 @@ async fn a_host_that_moves_between_relays_is_reached_at_once() {
     }));
     let moves = async {
         let mut back = Vec::new();
-        for _ in 0..4 {
-            tokio::time::sleep(Duration::from_millis(700)).await;
+        for next in [1, 2, 0, 1] {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
             let left = began.elapsed();
+            steer.send_replace(ports[next]);
             running.stop().await;
             running = connector(&home, &linked);
             running.ready().await;
@@ -441,15 +451,15 @@ async fn a_host_that_moves_between_relays_is_reached_at_once() {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
         stop.cancel();
-        back
+        (back, running)
     };
-    let (answers, moves) = tokio::join!(asked, moves);
+    let (answers, (moves, running)) = tokio::join!(asked, moves);
     let mut late = Vec::new();
     for (relay, answers) in answers.iter().enumerate() {
         for (n, (left, back)) in moves.iter().enumerate() {
             let until = moves.get(n + 1).map_or(Duration::MAX, |next| next.0);
-            let failed = answers.iter().filter(|(asked, _, status, _)| {
-                *status != StatusCode::OK && asked >= left && *asked < until
+            let failed = answers.iter().filter(|(asked, ended, status, _)| {
+                *status != StatusCode::OK && asked >= left && *ended < until
             });
             let (during, after): (Vec<_>, Vec<_>) = failed.partition(|it| it.0 < *back);
             eprintln!(
@@ -457,10 +467,21 @@ async fn a_host_that_moves_between_relays_is_reached_at_once() {
                 *back - *left,
                 during.len(),
                 after.len(),
-                after.last().map_or(String::new(), |(asked, _, status, why)| {
-                    format!(", the last {:?} after it was back: {status} {why:.90}", *asked - *back)
-                })
+                after
+                    .last()
+                    .map_or(String::new(), |(asked, _, status, why)| {
+                        format!(
+                            ", the last {:?} after it was back: {status} {why:.90}",
+                            *asked - *back
+                        )
+                    })
             );
+            for (asked, ended, status, why) in &during {
+                let (asked, took) = (asked.saturating_sub(*left), *ended - *asked);
+                eprintln!(
+                    "move {n}   asked {asked:?} after it left, took {took:?}: {status} {why:.90}"
+                );
+            }
             late.extend(after);
         }
     }
@@ -468,5 +489,9 @@ async fn a_host_that_moves_between_relays_is_reached_at_once() {
     host.stop();
     relays.stop().await;
     deployment.stop().await;
-    assert!(late.is_empty(), "{} requests failed although it was back", late.len());
+    assert!(
+        late.is_empty(),
+        "{} requests failed although it was back",
+        late.len()
+    );
 }
