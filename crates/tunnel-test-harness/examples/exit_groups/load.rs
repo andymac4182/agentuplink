@@ -3,7 +3,10 @@
 
 use std::{
     net::SocketAddr,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,6 +26,9 @@ use uuid::Uuid;
 
 use super::{exits::Exit, run::Outcome};
 
+/// The number of the next call, over all cases.
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
 /// What a call names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum To {
@@ -38,6 +44,8 @@ pub enum To {
 
 #[derive(Clone)]
 pub struct Sample {
+    /// Its own number, which the service is told.
+    pub call: usize,
     pub entry: usize,
     pub offered: Instant,
     pub micros: u64,
@@ -201,6 +209,7 @@ impl Callers {
         number: usize,
         offered: Instant,
     ) -> Option<Sender> {
+        let call = CALLS.fetch_add(1, Relaxed);
         let mut connection = match connection {
             Some(sender) => Some(sender),
             None => self.sender(entry).await,
@@ -208,7 +217,7 @@ impl Callers {
         let (status, exit, refusal) = match &mut connection {
             None => (0, None, "not connected".to_owned()),
             Some(sender) => {
-                let answer = self.ask(sender, entry, ask, number);
+                let answer = self.ask(sender, entry, ask, (number, call));
                 let answer = timeout(ask.patience, answer).await;
                 answer
                     .ok()
@@ -217,6 +226,7 @@ impl Callers {
             }
         };
         let _ = self.samples.send(Sample {
+            call,
             entry,
             offered,
             micros: u64::try_from(offered.elapsed().as_micros()).unwrap_or(0),
@@ -233,14 +243,14 @@ impl Callers {
         sender: &mut Sender,
         entry: usize,
         ask: Ask,
-        number: usize,
+        (number, call): (usize, usize),
     ) -> Option<(u16, Option<usize>, String)> {
         sender.ready().await.ok()?;
         let (name, target) = self.target(ask.to, entry, number);
         let method = if ask.up == 0 { "GET" } else { "POST" };
         let request = Request::builder()
             .method(method)
-            .uri(format!("/down/{}", ask.down))
+            .uri(format!("/down/{}/{call}/{}", ask.down, ask.up))
             .header("host", "localhost")
             .header("authorization", format!("Bearer {}", self.token))
             .header(

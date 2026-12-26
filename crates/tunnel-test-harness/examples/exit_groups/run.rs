@@ -16,7 +16,7 @@ use super::{
     exits::{self, Exit},
     group::{Group, Shared, metrics, private_directory, value},
     load::{Ask, Callers, Sample, To, exits_up},
-    origin::{Fault, Manner, Origin},
+    origin::{Fault, Manner, Origin, arrived},
 };
 
 pub type Outcome<T = ()> = Result<T, String>;
@@ -45,8 +45,9 @@ A case is name=value pairs with commas between them:
   sockets=0                   WebSockets to the group beside the calls
   renew=0                     lease renewals a second beside them, in bursts
                               of a tenth, which wait for Redis as calls do
-  lose=exit0|relay0|silent0|error0|again0
-                              what ends halfway, or how an exit's service then is";
+  lose=exit0|relay0|pause0|silent0|error0|again0
+                              what ends halfway, or how an exit's service then is
+  back=3000                   ms after which a paused relay goes on";
 
 pub struct Options {
     pub relays: usize,
@@ -553,7 +554,14 @@ impl Case<'_> {
             if let Some(exit) = lose.strip_prefix("exit") {
                 self.stops[exit.parse::<usize>().map_err(|_| bad("lose"))?].cancel();
             } else if let Some(relay) = lose.strip_prefix("relay") {
-                group.signal_relay(relay.parse().map_err(|_| bad("lose"))?, true)?;
+                group.signal_relay(relay.parse().map_err(|_| bad("lose"))?, "KILL")?;
+            } else if let Some(relay) = lose.strip_prefix("pause") {
+                // What was on its way to it arrives late, but it arrives.
+                let relay = relay.parse().map_err(|_| bad("lose"))?;
+                let back = Duration::from_millis(self.number("back", "3000")? as u64);
+                group.signal_relay(relay, "STOP")?;
+                sleep(back).await;
+                group.signal_relay(relay, "CONT")?;
             } else {
                 let (name, exit) = lose.split_at(lose.len() - 1);
                 let origin = exit.parse::<usize>().ok().and_then(|n| self.origins.get(n));
@@ -580,6 +588,8 @@ impl Case<'_> {
         while let Ok(delay) = messages.try_recv() {
             echoes.push(delay);
         }
+        // Whatever is still on its way to a service arrives before the count.
+        sleep(Duration::from_secs(1)).await;
         let mut calls = Vec::new();
         while let Ok(sample) = received.try_recv() {
             if sample.offered >= measured {
@@ -671,6 +681,13 @@ impl Case<'_> {
         json!({
             "case": self.case,
             "calls": calls.len(), "good": good.len(), "failed": failed,
+            // Never more than 0. A caller that heard of a failure may ask
+            // again, which is safe only for those that never arrived.
+            "arrived_twice": calls.iter().filter(|it| arrived(it.call) > 1).count(),
+            "failed_after_arriving": calls
+                .iter()
+                .filter(|it| it.status != 200 && arrived(it.call) > 0)
+                .count(),
             "per_second": round(good.len() as f64 / seconds as f64),
             "ms": spread(good.iter().map(|it| it.micros).collect()),
             "ms_of_other": spread(

@@ -5,7 +5,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -23,6 +23,15 @@ use tokio_tungstenite::{
 };
 
 use super::run::Outcome;
+
+/// How often each call has reached a service, at whichever exit, by the number
+/// that its caller gave it. No run has as many calls as this.
+static ARRIVED: [AtomicU8; 1 << 20] = [const { AtomicU8::new(0) }; 1 << 20];
+
+/// How often this call has reached a service.
+pub fn arrived(call: usize) -> u8 {
+    ARRIVED[call % ARRIVED.len()].load(Relaxed)
+}
 
 /// How a service behaves now.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -106,7 +115,6 @@ impl Origin {
             };
             let whole = String::from_utf8_lossy(&head[..end]).into_owned();
             let text = whole.to_ascii_lowercase();
-            let path = text.split(' ').nth(1).unwrap_or("/").to_owned();
             let field = |name: &str| {
                 let line = text.lines().find_map(|line| line.strip_prefix(name))?;
                 Some(line.trim().to_owned())
@@ -114,6 +122,21 @@ impl Origin {
             let length = field("content-length:").and_then(|it| it.parse::<usize>().ok());
             let chunked = field("transfer-encoding:").is_some();
             head.drain(..end + 4);
+            // As soon as it is there: a service may act on it before the body.
+            // The path is `/down/size/call/length`.
+            let mut path = text
+                .split(' ')
+                .nth(1)
+                .and_then(|it| it.strip_prefix("/down/"))
+                .unwrap_or_default()
+                .split('/')
+                .map(|it| it.parse::<usize>().ok());
+            let size = path.next().flatten().unwrap_or(0);
+            if let Some(call) = path.next().flatten() {
+                ARRIVED[call % ARRIVED.len()].fetch_add(1, Relaxed);
+            }
+            let sent = path.next().flatten();
+            let cut = !chunked && sent.is_some() && sent != length.or(Some(0));
             let (manner, places) = self.manner.borrow().clone();
             if field("upgrade:").is_some() {
                 let key = whole.lines().find_map(|line| {
@@ -154,6 +177,8 @@ impl Origin {
                 "500 Internal Server Error"
             } else if leaked {
                 "599 A Private Header"
+            } else if cut {
+                "598 A Body Cut Short"
             } else if manner.fault == Fault::Silent {
                 self.now.fetch_sub(1, Relaxed);
                 // The caller gives up, and the relays then close this.
@@ -167,10 +192,6 @@ impl Origin {
                 "200 OK"
             };
             self.now.fetch_sub(1, Relaxed);
-            let size: usize = path
-                .strip_prefix("/down/")
-                .and_then(|it| it.parse().ok())
-                .unwrap_or(0);
             let answer = format!(
                 "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\netag: \"{}\"\r\ncontent-length: {size}\r\n\r\n",
                 self.number
