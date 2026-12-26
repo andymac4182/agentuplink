@@ -229,16 +229,13 @@ impl Records {
         address_digests: &[String],
         now: DateTime<Utc>,
     ) -> Result<Vec<HostRequest>, StoreError> {
-        let mut requests = Vec::new();
-        for address in address_digests {
-            let mailbox = self.mailbox(address).await?.value.unwrap_or_default();
-            requests.extend(
-                mailbox
-                    .requests
-                    .into_iter()
-                    .filter(|request| request.status_at(now).is_active()),
-            );
-        }
+        let keys = address_digests.iter().map(|it| self.mailbox_key(it));
+        let keys: Vec<_> = keys.collect();
+        let mailboxes: Vec<Option<Mailbox>> = self.load_all(&keys, "host request").await?;
+        let requests = mailboxes.into_iter().flatten().flat_map(|it| it.requests);
+        let mut requests: Vec<_> = requests
+            .filter(|request| request.status_at(now).is_active())
+            .collect();
         requests.sort_by_key(|request| std::cmp::Reverse(request.created_at));
         requests.truncate(100);
         Ok(requests)
