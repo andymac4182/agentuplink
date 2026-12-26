@@ -24,6 +24,7 @@ tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt"
 tokio-rustls.workspace = true
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
+tower-service = "0.3.3"
 tunnel-connector = { path = "../tunnel-connector" }
 uuid = { version = "1.29.3", features = ["v4"] }
 zeroize = "1.9.2"

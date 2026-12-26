@@ -31,6 +31,7 @@ use crate::{
     pass_on::Service,
     provider, read_frame,
     room::{Guest, Room},
+    share::Shares,
     to_sign, write_frame,
 };
 
@@ -92,6 +93,7 @@ pub struct Machine {
     direct: watch::Sender<Vec<String>>,
     expected: Expected,
     bounds: Bounds,
+    shares: Shares,
     let_in: Arc<dyn Fn(&Approved) + Send + Sync>,
 }
 
@@ -147,6 +149,7 @@ impl Machine {
             direct: watch::Sender::default(),
             expected: Expected::new(),
             bounds: Bounds::new(),
+            shares: Shares::new(),
             let_in: Arc::new(let_in),
         })
     }
@@ -385,7 +388,7 @@ impl Machine {
         let Ok(host) = HeaderValue::try_from(hostname) else {
             return Ended::Failed(io::ErrorKind::InvalidInput.into());
         };
-        let service = Service::new(self.origin, host, unpacks);
+        let service = Service::new(self.origin, host, unpacks, self.shares.of(app));
         let _guard = service.guard();
         let mut http = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         http.timer(TokioTimer::new())

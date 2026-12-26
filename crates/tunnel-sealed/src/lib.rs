@@ -26,6 +26,7 @@ mod pass;
 mod pass_on;
 mod private;
 mod room;
+mod share;
 mod store;
 
 use std::fmt;
