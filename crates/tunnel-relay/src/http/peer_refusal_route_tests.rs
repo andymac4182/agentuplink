@@ -17,6 +17,7 @@ use crate::http::gated_catalog::GatedCatalog;
 use crate::{
     actor::SessionKey,
     http::{ECHO_STREAM_SUBPROTOCOL, consumer_router_with_peer_and_barriers},
+    http_forward_diagnostics::OwnerRecords,
 };
 use futures_util::StreamExt as _;
 use std::sync::OnceLock;
@@ -782,7 +783,10 @@ impl TwoRelays {
     async fn recorded(&self) -> crate::http_forward_diagnostics::HttpExchangeRecord {
         timeout(BUDGET, async {
             loop {
-                let snapshot = self.ingress.http_forward_diagnostics().snapshot();
+                let snapshot = self
+                    .ingress
+                    .http_forward_diagnostics()
+                    .snapshot(&OwnerRecords::default());
                 if let Some(record) = snapshot.exchanges.into_iter().next() {
                     return record;
                 }
@@ -891,7 +895,10 @@ async fn mpath05_a_caller_that_leaves_before_the_answer_ends_its_call() {
         let (relays, asked) = TwoRelays::with_a_silent_owner("mpath05-leaves").await;
         let live = || {
             let diagnostics = relays.ingress.http_forward_diagnostics();
-            diagnostics.snapshot().live_peer_hops.len()
+            diagnostics
+                .snapshot(&OwnerRecords::default())
+                .live_peer_hops
+                .len()
         };
         let caller = relays.ask_a_silent_owner(&asked, size).await;
         assert_eq!(live(), 1, "{size}");
@@ -928,7 +935,11 @@ async fn mpath02_the_record_agrees_with_the_answer_when_the_owner_resets_a_reque
         // The hop leaves the live list just before its exchange is recorded.
         timeout(BUDGET, async {
             let diagnostics = relays.ingress.http_forward_diagnostics();
-            while !diagnostics.snapshot().live_peer_hops.is_empty() {
+            while !diagnostics
+                .snapshot(&OwnerRecords::default())
+                .live_peer_hops
+                .is_empty()
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -942,7 +953,7 @@ async fn mpath02_the_record_agrees_with_the_answer_when_the_owner_resets_a_reque
             let exchanges = relays
                 .ingress
                 .http_forward_diagnostics()
-                .snapshot()
+                .snapshot(&OwnerRecords::default())
                 .exchanges;
             assert!(exchanges.is_empty(), "{exchanges:?}");
         }
