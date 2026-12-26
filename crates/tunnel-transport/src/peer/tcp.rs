@@ -1537,6 +1537,9 @@ mod tests {
             }
         };
         let cancel = CancellationToken::new();
+        // With one subscriber alive, a log line that another test's thread
+        // reaches first is switched off for this one too. With two it isn't.
+        let _second = tracing::Dispatch::new(LetGo(Arc::default()));
         let connection = {
             let cancel = cancel.clone();
             // Of this task alone, which is the one that lets go.
