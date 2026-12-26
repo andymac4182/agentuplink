@@ -626,7 +626,7 @@ pub async fn run() -> Outcome {
         }
         let registered = machines::register(&shared, group, options.machines, origin).await?;
         let public = group.relays.iter().map(|relay| relay.public).collect();
-        let public = Targets::new(public, options.shares.clone());
+        let public = Targets::new(public, options.shares.clone(), Witness::default());
         exits::balancer_at(public.clone(), None, group.public_port).await?;
         let (names, tokens): (Vec<_>, Vec<_>) = registered.into_iter().unzip();
         let mirrors: Vec<_> = names

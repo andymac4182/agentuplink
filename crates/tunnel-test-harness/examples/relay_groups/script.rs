@@ -138,8 +138,11 @@ pub async fn play(
                     directory: shared.path(&format!("g{}/exits", group.index)),
                     devices: vec![exit.device],
                     per_second: 1.0,
+                    websockets: false,
+                    machines: Vec::new(),
+                    public_ca: Default::default(),
                 };
-                let copy = Holder::start(&plan, vec![exit.clone()], Instant::now()).await?;
+                let copy = Holder::start(None, &plan, vec![exit.clone()], Instant::now()).await?;
                 witness.say(|| json!(["copy", number(1).ok(), relay, name]));
                 println!(
                     "{}",
