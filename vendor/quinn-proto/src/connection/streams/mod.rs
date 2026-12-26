@@ -270,6 +270,27 @@ impl<'a> SendStream<'a> {
             return Err(WriteError::Blocked);
         }
 
+        // Above the reserve the entire wire window is usable. Inside it each
+        // stream can still spend its guaranteed share plus all credit that its
+        // reader has explicitly returned. Keep this separate from the actual
+        // peer limit so a local pause never emits STREAM_DATA_BLOCKED.
+        let mut limit = limit;
+        if self.state.send_reserve != 0 && stream.is_writable() && stream.stop_reason.is_none() {
+            let initial = max_send_data.into_inner();
+            let share = initial / 8;
+            let surplus = (self.state.max_data - self.state.data_sent)
+                .saturating_sub(self.state.send_reserve);
+            let remaining = stream.max_data - stream.offset();
+            let protected = remaining.saturating_sub(initial - share);
+            limit = limit.min(surplus.max(protected));
+            if limit == 0 && remaining > 0 {
+                self.state.has_reserve_waiters = true;
+                stream.reserve_blocked = true;
+                return Err(WriteError::Blocked);
+            }
+            stream.reserve_blocked = false;
+        }
+
         let was_pending = stream.is_pending();
         let written = match stream.write(source, limit) {
             Ok(written) => written,

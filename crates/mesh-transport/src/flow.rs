@@ -15,9 +15,47 @@ pub fn stream_window(body_bytes: usize) -> Result<quinn::VarInt, quinn::VarIntBo
     quinn::VarInt::from_u64(body_bytes.max(1024) as u64)
 }
 
+/// Advertise room for framing on a default 256 KiB burst. Larger header
+/// sections still flow under ordinary QUIC credit updates. Leave custom
+/// per-stream limits, low connection budgets and denser profiles unchanged.
+pub fn peer_stream_window(
+    stream_bytes: usize,
+    connection_bytes: usize,
+    streams: usize,
+) -> Result<quinn::VarInt, quinn::VarIntBoundsExceeded> {
+    if stream_bytes == 256 * 1024 && connection_bytes >= 8 * 1024 * 1024 && streams <= 128 {
+        stream_window(stream_bytes + 2 * 1024)
+    } else {
+        stream_window(stream_bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_flight_framing_preserves_explicit_limits() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(
+            peer_stream_window(MIB / 4, 8 * MIB, 128)
+                .unwrap()
+                .into_inner(),
+            258 * 1024
+        );
+        for (bytes, connection, streams) in [
+            (1, 1, 128),
+            (65536, 65536, 128),
+            (MIB / 4, MIB / 4, 128),
+            (MIB, 8 * MIB, 128),
+            (MIB / 4, 8 * MIB, 256),
+        ] {
+            assert_eq!(
+                peer_stream_window(bytes, connection, streams).unwrap(),
+                stream_window(bytes).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn credit_adds_control_headroom_and_does_not_truncate_large_values() {

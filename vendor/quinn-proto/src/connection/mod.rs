@@ -364,6 +364,7 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        this.streams.shared_stream_credit = this.config.shared_stream_credit;
         if path_validated {
             this.on_path_validated();
         }

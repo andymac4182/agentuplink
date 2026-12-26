@@ -354,8 +354,12 @@ impl PeerTransportLimits {
         // on a live connection cannot retract credit already advertised.
         let window = self.connection_window()?;
         let mut transport = quinn::TransportConfig::default();
-        let stream_window = mesh_transport::flow::stream_window(self.max_stream_body_bytes)
-            .map_err(|_| PeerTransportError::InvalidLimits)?;
+        let stream_window = mesh_transport::flow::peer_stream_window(
+            self.max_stream_body_bytes,
+            self.max_connection_body_bytes,
+            self.max_streams_per_connection,
+        )
+        .map_err(|_| PeerTransportError::InvalidLimits)?;
         transport
             .stream_receive_window(stream_window)
             .receive_window(window)
@@ -368,6 +372,11 @@ impl PeerTransportLimits {
             .keep_alive_interval(Some(keep_alive))
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(uni_streams);
+        // A growing stream offer cannot spend credit priced for a fixed
+        // handshake count. Leave denser profiles on ordinary QUIC limits.
+        if self.max_streams_per_connection <= DEFAULT_PEER_STREAMS_PER_CONNECTION {
+            transport.share_stream_receive_window();
+        }
         Ok(Arc::new(transport))
     }
 }
