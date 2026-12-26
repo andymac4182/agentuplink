@@ -99,6 +99,8 @@ mod device_changes;
 mod fleet_rotation;
 #[path = "actor_freeze_hold.rs"]
 mod freeze_hold;
+#[path = "actor_grant_digests.rs"]
+mod grant_digests;
 #[path = "actor_idle_identity.rs"]
 mod idle_identity;
 #[path = "actor_late_resets.rs"]
@@ -6341,6 +6343,7 @@ impl RelayHandle {
             registering: IssuedSet::default(),
             pending_registering: BTreeSet::new(),
             tickets: HashMap::new(),
+            grant_digests: Default::default(),
             owner_forgets: IssuedMap::default(),
             principal_watches: IssuedMap::default(),
             lifetime_application_dispatches: 0,
@@ -7777,6 +7780,8 @@ struct RelayActor {
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
     http_owner_records: OwnerRecords,
+    /// Digests of the grants that calls came with last.
+    grant_digests: grant_digests::GrantDigests,
     /// What may still be promised to HTTP streams above the ordinary window.
     wide_credit: http_stream::WideCredit,
     http_maintenance: HttpMaintenance,
@@ -10256,7 +10261,7 @@ impl RelayActor {
         };
         let operation_id = Uuid::new_v4().to_string();
         let queued_len = body.len();
-        let digest = wire::permission_digest(&grant, &service_id.to_string());
+        let digest = self.grant_digests.permission(&grant);
         let service_name = service_id.to_string();
         let open = wire::open(wire::OpenRequest {
             session_id: &session.key.session_id,
@@ -10266,7 +10271,7 @@ impl RelayActor {
             service_id: &service_name,
             body_len: body.len(),
             grant_revision: grant.revision,
-            digest: &digest,
+            digest,
             operation: "echo",
             fs_capabilities: None,
             http_pool_scope: None,
@@ -10617,7 +10622,7 @@ impl RelayActor {
         };
         let operation_id = Uuid::new_v4().to_string();
         let service_name = service_id.to_string();
-        let digest = wire::permission_digest(&grant, &service_name);
+        let digest = self.grant_digests.permission(&grant).to_owned();
         let operation = if fs {
             FS_STREAM_OPERATION
         } else if http {
@@ -10625,8 +10630,11 @@ impl RelayActor {
         } else {
             "echo_stream"
         };
-        let http_pool_scope = (operation == HTTP_FORWARD_STREAM_OPERATION)
-            .then(|| wire::http_pool_scope(&grant, &session.key.session_id, session.key.epoch));
+        let http_pool_scope = (operation == HTTP_FORWARD_STREAM_OPERATION).then(|| {
+            let key = &session.key;
+            self.grant_digests
+                .pool_scope(&grant, &key.session_id, key.epoch)
+        });
         let mut open = wire::open(wire::OpenRequest {
             session_id: &session.key.session_id,
             epoch: session.key.epoch,
@@ -10638,7 +10646,7 @@ impl RelayActor {
             digest: &digest,
             operation,
             fs_capabilities: fs_capabilities.as_deref(),
-            http_pool_scope: http_pool_scope.as_deref(),
+            http_pool_scope,
         });
         let mut wide_credit = None;
         if operation == HTTP_FORWARD_STREAM_OPERATION {
@@ -19332,16 +19340,19 @@ impl RelayActor {
             self.advance_abandoned_unary(&key, message.stream_id);
             return;
         }
-        let Some(session) = self.session_mut(&key) else {
+        let digests = &mut self.grant_digests;
+        let Some(session) = self
+            .sessions
+            .get_mut(&key.scope())
+            .filter(|session| session.key == key)
+        else {
             return;
         };
         let resolved = if let Some(pending) = session.pending.get_mut(&message.stream_id) {
             if pending.exchange.dispatched() || pending.exchange.authorization_in_flight() {
                 return;
             }
-            let expected_digest =
-                wire::permission_digest(&pending.grant, &pending.service_id.to_string());
-            if challenge.permission_digest != expected_digest
+            if challenge.permission_digest != digests.permission(&pending.grant)
                 || challenge.grant_revision != pending.grant.revision
                 || challenge.service_id != pending.service_id.to_string()
             {
@@ -19379,9 +19390,8 @@ impl RelayActor {
             if let Some(http) = stream.http.as_mut() {
                 http.trace.challenges_started = http.trace.challenges_started.saturating_add(1);
             }
-            let expected_digest =
-                wire::permission_digest(&stream.grant, &stream.service_id.to_string());
-            let identity_mismatch = challenge.permission_digest != expected_digest
+            let identity_mismatch = challenge.permission_digest
+                != digests.permission(&stream.grant)
                 || challenge.grant_revision != stream.grant.revision
                 || challenge.service_id != stream.service_id.to_string();
             // E1-27: a stream the relay ended with its own clean FIN still
@@ -19645,6 +19655,11 @@ impl RelayActor {
         };
         let confirmed_at = Instant::now();
         let now_wall = Utc::now();
+        let digest_matches = self.grant_digests.matches(
+            &current,
+            &challenge.service_id,
+            &challenge.permission_digest,
+        );
         let Some(session) = self.session_for(&key) else {
             return;
         };
@@ -19661,8 +19676,7 @@ impl RelayActor {
             || current.tenant_id != key.tenant_id
             || current.device_id != key.device_id
             || current.revision != challenge.grant_revision
-            || wire::permission_digest(&current, &challenge.service_id)
-                != challenge.permission_digest
+            || !digest_matches
             || current.valid_until <= now_wall
         {
             self.invalidate_pending(
@@ -20052,6 +20066,11 @@ impl RelayActor {
         // at or after the retained deadline, never before it.
         let confirmed_at = Instant::now();
         let now_wall = Utc::now();
+        let digest_matches = self.grant_digests.matches(
+            &current,
+            &challenge.service_id,
+            &challenge.permission_digest,
+        );
         let valid = self.session_for(&key).is_some_and(|session| {
             owner.token == session.owner
                 && identity.tenant_id == key.tenant_id
@@ -20066,8 +20085,7 @@ impl RelayActor {
                 && current.tenant_id == key.tenant_id
                 && current.device_id == key.device_id
                 && current.revision == challenge.grant_revision
-                && wire::permission_digest(&current, &challenge.service_id)
-                    == challenge.permission_digest
+                && digest_matches
                 && current.valid_until > now_wall
                 && grant.tenant_id == current.tenant_id
                 && grant.principal_id == current.principal_id
@@ -24413,11 +24431,12 @@ fn retain_bounded_stream_terminal_event(
     // whose later cause could make a diagnostic reader reverse-search past the
     // first, authoritative transition.
     let duplicate = events.iter().any(|existing| {
-        existing.tenant_id == event.tenant_id
+        // The numbers first: they tell nearly all apart, without a text.
+        existing.stream_id == event.stream_id
+            && existing.epoch == event.epoch
+            && existing.tenant_id == event.tenant_id
             && existing.device_id == event.device_id
             && existing.session_id == event.session_id
-            && existing.epoch == event.epoch
-            && existing.stream_id == event.stream_id
             && existing.operation_id == event.operation_id
     });
     if duplicate {
@@ -24438,15 +24457,16 @@ fn retain_bounded_stream_terminal_receipt_event(
     // FIN/RESET cannot grow the bounded ring, while a genuinely distinct
     // carrier or request still records its own receipt.
     let duplicate = events.iter().any(|existing| {
-        existing.tenant_id == event.tenant_id
+        // The numbers first: they tell nearly all apart, without a text.
+        existing.stream_id == event.stream_id
+            && existing.epoch == event.epoch
+            && existing.tenant_id == event.tenant_id
             && existing.device_id == event.device_id
             && existing.session_id == event.session_id
-            && existing.epoch == event.epoch
             && existing.deployment_incarnation == event.deployment_incarnation
             && existing.node_id == event.node_id
             && existing.boot_id == event.boot_id
             && existing.owner_id == event.owner_id
-            && existing.stream_id == event.stream_id
             && existing.operation_id == event.operation_id
             && existing.request_id == event.request_id
             && existing.active_generation == event.active_generation
@@ -27234,6 +27254,7 @@ mod stream_identity_tests {
             peer_fault_diagnostics: super::PeerFaultDiagnostics::default(),
             http_forward_diagnostics: super::HttpForwardDiagnostics::default(),
             http_owner_records: super::OwnerRecords::default(),
+            grant_digests: Default::default(),
             wide_credit: super::http_stream::WideCredit::new(2_048),
             http_maintenance: super::HttpMaintenance::default(),
             cleanup: None,

@@ -1564,7 +1564,9 @@ pub fn encode_control_with_roster_limit(
     maximum: usize,
 ) -> Result<Vec<u8>, ControlError> {
     message.validate_with_roster_limit(maximum)?;
-    let encoded = serde_json::to_vec(message).map_err(ControlError::Json)?;
+    // Room for an ordinary message, which grew seven times on the way.
+    let mut encoded = Vec::with_capacity(512);
+    serde_json::to_writer(&mut encoded, message).map_err(ControlError::Json)?;
     if encoded.len() > message.encoded_limit() {
         return Err(ControlError::MessageTooLarge {
             length: encoded.len(),
