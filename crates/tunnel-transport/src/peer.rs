@@ -180,8 +180,8 @@ pub struct PeerTransportLimits {
     /// [`PEER_KEEP_ALIVE_INTERVAL`] by default.  The value in force is
     /// [`Self::effective_keep_alive_interval`].
     pub keep_alive_interval: Duration,
-    /// Receive window of one stream. The connection's own window,
-    /// [`Self::max_connection_body_bytes`], bounds all streams together.
+    /// Receive window of one stream. Streams do not share a smaller one: a few
+    /// that nobody reads would then hold back all the others.
     pub stream_window_bytes: usize,
     /// How this side's sending reacts to loss.
     pub congestion: PeerCongestion,

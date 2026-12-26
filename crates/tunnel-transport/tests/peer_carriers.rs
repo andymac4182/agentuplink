@@ -643,6 +643,49 @@ async fn two_relays_that_stop_together_both_stop() -> TestResult {
     Ok(())
 }
 
+/// Twenty device sockets that nobody reads must not hold back a call on the
+/// same connection, in either direction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
+    const UNREAD: usize = 20;
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    for carrier in PeerCarrier::ALL {
+        let server =
+            Server::start(&pki, &b, pins(&[&a]), limits.clone(), &PeerCarrier::ALL).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let address = server.address(carrier);
+        let mut stuck = tokio::task::JoinSet::new();
+        for index in 0..UNREAD {
+            // Half stop at the owner, half at the relay that asked.
+            let path = if index % 2 == 0 { "/hold" } else { "/echo" };
+            let destination = PeerDestination::new(address, SERVER_NAME);
+            let (mut send, recv) = client.open(destination, post(path)).await?.split();
+            stuck.spawn(async move {
+                let _unread = recv;
+                while send
+                    .send_chunk(Bytes::from(vec![7; 64 * 1024]))
+                    .await
+                    .is_ok()
+                {}
+            });
+        }
+        sleep(Duration::from_secs(1)).await;
+        let body = vec![5; 200 * 1024];
+        let answer = timeout(PATIENCE, exchange(&client, address, "/echo", &body)).await;
+        assert!(
+            matches!(&answer, Ok(Ok(answer)) if *answer == body),
+            "{carrier:?}: {:?}",
+            answer.map(|answer| answer.map(|answer| answer.len()))
+        );
+        stuck.abort_all();
+        drop(client);
+        server.stop().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_that_goes_silent_is_noticed() -> TestResult {
     let pki = Pki::new();

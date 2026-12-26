@@ -922,7 +922,7 @@ pub(super) async fn start_client(
     builder
         .enable_push(false)
         .initial_window_size(window(limits.stream_window_bytes))
-        .initial_connection_window_size(window(limits.max_connection_body_bytes))
+        .initial_connection_window_size(connection_window(limits))
         .max_send_buffer_size(limits.max_stream_body_bytes)
         .max_header_list_size(u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX))
         .max_frame_size(frame_bytes(limits))
@@ -953,6 +953,17 @@ pub(super) async fn start_client(
 
 fn window(bytes: usize) -> u32 {
     u32::try_from(bytes).map_or(PLAIN_H2_WINDOW, |bytes| bytes.min(PLAIN_H2_WINDOW))
+}
+
+/// Room for every stream to fill its own window. With less, a few streams that
+/// nobody reads would use it up and hold back all the others. HTTP/3 has no
+/// limit across its streams either.
+fn connection_window(limits: &PeerTransportLimits) -> u32 {
+    window(
+        limits
+            .stream_window_bytes
+            .saturating_mul(limits.max_streams_per_connection),
+    )
 }
 
 /// The largest DATA frame to receive: never more than one body chunk, which
@@ -996,7 +1007,7 @@ where
     let mut builder = h2::server::Builder::new();
     builder
         .initial_window_size(window(limits.stream_window_bytes))
-        .initial_connection_window_size(window(limits.max_connection_body_bytes))
+        .initial_connection_window_size(connection_window(limits))
         .max_send_buffer_size(limits.max_stream_body_bytes)
         .max_header_list_size(u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX))
         .max_frame_size(frame_bytes(limits))
