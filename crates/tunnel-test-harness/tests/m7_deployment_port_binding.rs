@@ -2,16 +2,17 @@
 //!
 //! The first case holds the exact approved peer UDP address while the real
 //! configured relay starts.  Startup must fail within the bounded process
-//! deadline; the relay cannot choose another address.  The same case seeds a
-//! departure marker for the node, as its previous boot's graceful stop would
-//! have left, and requires the marker gone after the refused start: the
-//! production start path deletes it before it binds the peer endpoint (task
-//! row E1-33), and the process that failed at that bind never wrote a beacon,
-//! so nothing else can have deleted it.  The second case signs a
+//! deadline; the relay cannot choose another address.  The second case signs a
 //! versioned membership update for a freshly reserved UDP address, publishes
 //! the matching checkpoint, and proves that the configured process reaches
 //! readiness on that approved address before its joined shutdown and fixture
 //! cleanup.
+//!
+//! Both seed a departure marker for the node, as its previous boot's graceful
+//! stop would have left (task row E1-33).  The refused start leaves it: the
+//! node is still gone, and its peers must not stop to serve for want of the
+//! note that says so (M7-C262).  The start that serves deletes it, and says
+//! so, which its beacon's writes do not.
 
 // The harness library is Unix-only (see `src/entry.rs`).
 #![cfg(unix)]
@@ -46,6 +47,10 @@ const PROCESS_DEADLINE: Duration = Duration::from_secs(8);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
 const DIAGNOSTIC_MAX: usize = 16 * 1024;
+/// The process whose departure both cases find.
+const PREVIOUS_BOOT: &str = "m7-port-binding-previous-boot";
+/// What a relay logs when it deletes that.
+const WITHDRAWN: &str = "the departure of this node's last process is withdrawn";
 /// Far longer than the test: the marker cannot lapse on its own inside it.
 const STALE_MARKER_TTL: Duration = Duration::from_secs(60);
 
@@ -251,27 +256,7 @@ async fn run_collision_process(fixture: &mut ConfiguredFixture) -> Result<()> {
         ));
     }
     initialize_state(&fixture.relay_binary, &fixture.config_path).await?;
-    // E1-33: the marker this node's previous boot would have left.
-    fixture
-        .catalog
-        .publish_relay_departure(
-            &RelayBeacon {
-                deployment_incarnation: fixture.deployment_incarnation.clone(),
-                node_id: fixture.node_id.clone(),
-                boot_id: "m7-port-binding-previous-boot".to_owned(),
-            },
-            STALE_MARKER_TTL,
-        )
-        .await
-        .map_err(|error| HarnessError::Redis(format!("seeding a departure marker: {error}")))?;
-    let seeded = relay_presence(fixture).await?;
-    if seeded.departed.as_deref() != Some("m7-port-binding-previous-boot")
-        || seeded.beacon.is_some()
-    {
-        return Err(HarnessError::Process(format!(
-            "control: the seeded departure marker is not what the authority holds: {seeded:?}"
-        )));
-    }
+    seed_departure(fixture).await?;
     let mut process = ManagedProcess::spawn(
         format!("m7-{}", PortScenario::Collision.label()),
         common::relay_serve_process_spec(&fixture.relay_binary)
@@ -292,29 +277,41 @@ async fn run_collision_process(fixture: &mut ConfiguredFixture) -> Result<()> {
     let diagnostic = process_diagnostic(&process);
     let joined_status = process.shutdown(SHUTDOWN_GRACE).await?;
     assert_addr_in_use_bind_failure(status, joined_status, &diagnostic)?;
-    // The process got as far as the peer endpoint bind and no further, so it
-    // wrote no beacon (the control below): only the startup clear, which runs
-    // just before that bind, can have deleted the seeded marker.
+    // The process got as far as the peer endpoint bind and no further.
     let after = relay_presence(fixture).await?;
-    if after.beacon.is_some() {
-        return Err(HarnessError::Process(
-            "control: a relay refused at its peer bind had written a beacon, so the beacon \
-             write could have deleted the marker instead of the startup clear"
-                .into(),
-        ));
-    }
-    if after.departed.is_some() {
-        return Err(HarnessError::Process(
-            "the production start path left its node's stale departure marker in place: a \
-             peer could read it beside the starting process"
-                .into(),
-        ));
+    if after.beacon.is_some() || after.departed.as_deref() != Some(PREVIOUS_BOOT) {
+        return Err(HarnessError::Process(format!(
+            "a start that was refused changed what the authority says of its node: {after:?}"
+        )));
     }
     if UdpSocket::bind(fixture.peer_bind).is_ok() {
         return Err(HarnessError::Process(
             "occupied approved peer address became available before the relay refusal was asserted"
                 .into(),
         ));
+    }
+    Ok(())
+}
+
+/// Leave the marker that this node's previous boot would have left.
+async fn seed_departure(fixture: &ConfiguredFixture) -> Result<()> {
+    fixture
+        .catalog
+        .publish_relay_departure(
+            &RelayBeacon {
+                deployment_incarnation: fixture.deployment_incarnation.clone(),
+                node_id: fixture.node_id.clone(),
+                boot_id: PREVIOUS_BOOT.to_owned(),
+            },
+            STALE_MARKER_TTL,
+        )
+        .await
+        .map_err(|error| HarnessError::Redis(format!("seeding a departure marker: {error}")))?;
+    let seeded = relay_presence(fixture).await?;
+    if seeded.departed.as_deref() != Some(PREVIOUS_BOOT) || seeded.beacon.is_some() {
+        return Err(HarnessError::Process(format!(
+            "control: the seeded departure marker is not what the authority holds: {seeded:?}"
+        )));
     }
     Ok(())
 }
@@ -366,6 +363,7 @@ async fn run_ready_process(fixture: &mut ConfiguredFixture) -> Result<()> {
         )));
     }
     initialize_state(&fixture.relay_binary, &fixture.config_path).await?;
+    seed_departure(fixture).await?;
     let mut process = ManagedProcess::spawn(
         format!("m7-{}", PortScenario::SignedEndpointUpdate.label()),
         common::relay_serve_process_spec(&fixture.relay_binary)
@@ -380,6 +378,17 @@ async fn run_ready_process(fixture: &mut ConfiguredFixture) -> Result<()> {
         let _ = process.shutdown(SHUTDOWN_GRACE).await;
         return Err(HarnessError::Process(format!(
             "signed endpoint update did not reach readiness: {error}; {diagnostic}"
+        )));
+    }
+    let after = relay_presence(fixture).await?;
+    let withdrew = [process.stdout(), process.stderr()]
+        .iter()
+        .any(|output| String::from_utf8_lossy(output).contains(WITHDRAWN));
+    if after.departed.is_some() || !withdrew {
+        let _ = process.shutdown(SHUTDOWN_GRACE).await;
+        return Err(HarnessError::Process(format!(
+            "a relay that serves left its node's departure to be read beside it: {after:?}, \
+             deleted at its start: {withdrew}"
         )));
     }
     let Some(pid) = process.id() else {

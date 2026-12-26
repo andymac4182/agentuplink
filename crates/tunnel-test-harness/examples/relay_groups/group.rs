@@ -23,12 +23,17 @@ use tunnel_catalog::{
 use tunnel_test_harness::{FixturePki, OidcFixture};
 use uuid::Uuid;
 
-use super::run::{Options, Outcome};
+use super::{
+    machines,
+    run::{Options, Outcome},
+};
 
 /// Below the ports Linux gives to outgoing connections.
 const FIRST_PORT: u16 = 10_000;
 /// Enough for the 32 relays a cluster may have.
 const PORTS_OF_A_GROUP: u16 = 200;
+/// After the four ports of each relay.
+const PUBLIC_PORTS: u16 = 140;
 const CALLER: &str = "relay-groups-caller";
 
 pub struct Relay {
@@ -36,7 +41,11 @@ pub struct Relay {
     pub consumer: SocketAddr,
     pub device: SocketAddr,
     metrics: SocketAddr,
+    /// Where it serves machines with T3 Code and their callers.
+    pub public: SocketAddr,
     config: PathBuf,
+    /// Where its program is.
+    pub binaries: PathBuf,
     process: Option<Child>,
 }
 
@@ -48,6 +57,9 @@ pub struct Group {
     pub caller: Uuid,
     pub service: Uuid,
     pub token: String,
+    /// The one port of all public names, for the stand-in load balancer.
+    pub public_port: u16,
+    namespace: String,
     directory: PathBuf,
     redis: Child,
     redis_port: u16,
@@ -149,6 +161,7 @@ impl Group {
         private_directory(&directory.join("state"))?;
         let first = FIRST_PORT
             + PORTS_OF_A_GROUP * u16::try_from(index).map_err(|error| error.to_string())?;
+        let public_port = first + PORTS_OF_A_GROUP - 1;
         let suffix = Uuid::new_v4().simple().to_string();
         let namespace = format!("test-http-fleet-{suffix}");
         let incarnation = format!("fleet-{suffix}");
@@ -210,8 +223,10 @@ impl Group {
             authority: Command::new("true")
                 .spawn()
                 .map_err(|error| error.to_string())?,
-            binaries: options.binaries.clone(),
+            binaries: options.first_binaries.clone(),
             directory,
+            public_port,
+            namespace: namespace.clone(),
         };
         let names = Names {
             namespace,
@@ -221,6 +236,9 @@ impl Group {
             run_id,
         };
         group.write_relays(shared, options, first, &names)?;
+        if options.machines > 0 {
+            machines::prepare(&group)?;
+        }
         group.start_authority()?;
         wait_for_port(local(first + 1)).await?;
         Ok(group)
@@ -268,6 +286,8 @@ impl Group {
                 consumer: local(port + 1),
                 device: local(port + 2),
                 metrics: local(port + 3),
+                public: local(first + PUBLIC_PORTS + n),
+                binaries: options.first_binaries.clone(),
                 config: self.directory.join(format!("{name}.toml")),
                 process: None,
                 name,
@@ -313,7 +333,13 @@ membership_version_state_path = "{state}/state/{name}-versions.json"
 allowed_hosts = [{hosts}]
 allowed_server_names = ["localhost"]
 allowed_ports = [{ports}]
-"#,
+{public}"#,
+                public = if options.machines > 0 {
+                    let state = self.public_state(usize::from(n));
+                    machines::table(shared, relay.public, self.public_port, &state)
+                } else {
+                    String::new()
+                },
                 consumer = relay.consumer,
                 device = relay.device,
                 metrics = relay.metrics,
@@ -527,9 +553,35 @@ allowed_ports = [{ports}]
         Ok(())
     }
 
+    pub fn config(&self, relay: usize) -> &Path {
+        &self.relays[relay].config
+    }
+
+    pub fn public_state(&self, relay: usize) -> PathBuf {
+        self.directory.join(format!("public-{relay}"))
+    }
+
+    pub fn redis_url(&self) -> String {
+        format!("rediss://localhost:{}/0", self.redis_port)
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// One of the relay's other commands, to its end.
+    pub fn run_relay(&self, index: usize, arguments: &[&str]) -> Outcome {
+        let relay = &self.relays[index];
+        let config = ["--config", text(&relay.config)];
+        command(
+            &relay.binaries.join("tunnel-relay"),
+            &[arguments, &config].concat(),
+        )
+    }
+
     pub fn start_relay(&mut self, index: usize) -> Outcome {
         let relay = &mut self.relays[index];
-        let binary = self.binaries.join("tunnel-relay");
+        let binary = relay.binaries.join("tunnel-relay");
         let state = self
             .directory
             .join(format!("state/{}-versions.json", relay.name));

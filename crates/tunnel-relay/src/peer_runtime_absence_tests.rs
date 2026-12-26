@@ -254,6 +254,57 @@ async fn e1_14_stopped_peer_is_excused_only_while_its_beacon_is_gone() {
     fixture.shutdown_stopped().await;
 }
 
+/// Task row M7-C262: a peer that was started again while a pass asked it is
+/// asked once more, and this relay stays ready.  One whose process had
+/// answered before is not: it runs, and does not answer.
+#[tokio::test]
+async fn m7_c262_a_peer_that_came_back_during_a_pass_is_asked_again() {
+    let fixture = AbsenceFixture::ready().await;
+    // One pass whose first question gets no answer; a later one would.
+    let ask = async || {
+        fixture.h3.set_mode(ProbeMode::Delayed);
+        let asked = fixture.h3.probe_started.notified();
+        let answers_again = async {
+            asked.await;
+            fixture.h3.set_mode(ProbeMode::Runtime);
+        };
+        let asked = tokio::join!(fixture.pass(), answers_again).0;
+        // It lets go of the question, which holds one of its two places.
+        fixture.h3.release_probe.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        asked
+    };
+    let silent = async |why: &str| {
+        ask().await.expect_err(why);
+        assert_eq!(fixture.state(), PeerProbeState::Unreachable, "{why}");
+        assert!(!fixture.is_ready(), "{why}");
+    };
+    // A beacon beside a peer that this relay never read one of is no sign
+    // that it was started again, and one that it read before is none either.
+    fixture.publish_destination_beacon().await;
+    silent("no process of this peer was heard before").await;
+    fixture.pass().await.expect("the peer answers");
+    silent("the process that answered before").await;
+    fixture.pass().await.expect("the peer answers");
+
+    // Another process: it is asked again, and once it answered it counts as
+    // heard.
+    fixture.withdraw_destination_beacon().await;
+    fixture
+        .beacons
+        .publish(
+            DESTINATION_NODE,
+            "its next process",
+            Duration::from_secs(60),
+        )
+        .await;
+    ask().await.expect("the second question is answered");
+    assert_eq!(fixture.state(), PeerProbeState::Reachable);
+    assert!(fixture.is_ready());
+    silent("the next process, heard by now").await;
+    fixture.shutdown().await;
+}
+
 /// A failed or hung beacon read is never absence.  It is counted, bounded,
 /// and contributes no confirmation.
 #[tokio::test]

@@ -20,7 +20,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tunnel_cluster::membership::{MAX_AUTHORIZED_NODES, MembershipVersionState};
+use tunnel_cluster::membership::{
+    MAX_AUTHORIZED_NODES, MembershipRecordDigests, MembershipVersionState,
+};
 
 /// Schema version for the local membership-fence envelope.
 pub const MEMBERSHIP_VERSION_STATE_SCHEMA_VERSION: u16 = 1;
@@ -183,6 +185,7 @@ pub struct MembershipVersionStateStore {
     file: MembershipFenceFile,
     _lock: Arc<File>,
     writer: mpsc::SyncSender<SaveRequest>,
+    digests: mpsc::SyncSender<MembershipRecordDigests>,
 }
 
 /// Saves queued for the writer thread.  The queue is bounded: a caller
@@ -230,6 +233,34 @@ fn run_writer(file: MembershipFenceFile, requests: mpsc::Receiver<SaveRequest>) 
     }
 }
 
+/// The thread that writes the digests (task row M7-C261).  Nobody waits for
+/// it, and no save of a fence waits behind it: without the digests a restarted
+/// relay only waits longer.
+fn run_digest_writer(file: MembershipFenceFile, requests: mpsc::Receiver<MembershipRecordDigests>) {
+    let mut saved = None;
+    let mut warned = false;
+    for digests in requests {
+        // Every pass sends them, and few passes find a new record.
+        if saved.as_ref() == Some(&digests) {
+            continue;
+        }
+        match file.save_digests(&digests) {
+            Ok(()) => (saved, warned) = (Some(digests), false),
+            // The next pass sends them again.
+            Err(error) => {
+                if !warned {
+                    tracing::warn!(
+                        %error,
+                        "the digests of the accepted membership records were not saved; \
+                         a relay that starts again waits for the next publication"
+                    );
+                }
+                warned = true;
+            }
+        }
+    }
+}
+
 impl MembershipVersionStateStore {
     /// Open an existing state file in persisted mode.
     ///
@@ -256,6 +287,10 @@ impl MembershipVersionStateStore {
         let store = Self::new(path, identity)?;
         let envelope = PersistedMembershipVersionState::empty(&store.file.identity);
         let bytes = encode_envelope(&envelope)?;
+        // The digests of earlier fences say nothing about these.
+        if !store.file.path.exists() {
+            store.file.remove_digests()?;
+        }
         store.file.create_initial(&bytes)?;
         Ok(store)
     }
@@ -313,6 +348,22 @@ impl MembershipVersionStateStore {
         response.result
     }
 
+    /// Store which records the saved versions stand for, in a file beside the
+    /// fences, whose format an older relay goes on reading.  It neither waits
+    /// nor fails: the file is only a help to the next start.  Call it after
+    /// the save of those versions.  While a write is under way it keeps one
+    /// more, and drops others: the next pass sends what is current then.
+    pub fn save_record_digests(&self, digests: MembershipRecordDigests) {
+        let _ = self.digests.try_send(digests);
+    }
+
+    /// The digests of the last save.  A file that is missing, damaged or not
+    /// this relay's counts as none.
+    #[must_use]
+    pub fn load_record_digests(&self) -> MembershipRecordDigests {
+        self.file.load_digests().unwrap_or_default()
+    }
+
     fn new(
         path: impl Into<PathBuf>,
         identity: MembershipVersionStateIdentity,
@@ -330,10 +381,17 @@ impl MembershipVersionStateStore {
             .name("membership-fence-writer".to_owned())
             .spawn(move || run_writer(writer_file, requests))
             .map_err(|_| MembershipVersionStateStoreError::Io)?;
+        let (digests, requests) = mpsc::sync_channel(1);
+        let digest_file = file.clone();
+        std::thread::Builder::new()
+            .name("membership-digest-writer".to_owned())
+            .spawn(move || run_digest_writer(digest_file, requests))
+            .map_err(|_| MembershipVersionStateStoreError::Io)?;
         Ok(Self {
             file,
             _lock: lock,
             writer,
+            digests,
         })
     }
 }
@@ -369,6 +427,59 @@ impl MembershipFenceFile {
         };
         let bytes = encode_envelope(&envelope)?;
         self.replace_atomically(&bytes, timing)
+    }
+
+    fn beside(&self) -> Result<Self, MembershipVersionStateStoreError> {
+        let name = self.path.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or(MembershipVersionStateStoreError::InvalidPath)?;
+        let path = self.path.with_file_name(format!("{name}.records"));
+        validate_path(&path)?;
+        Ok(Self {
+            path,
+            identity: self.identity.clone(),
+        })
+    }
+
+    fn remove_digests(&self) -> Result<(), MembershipVersionStateStoreError> {
+        match fs::remove_file(self.beside()?.path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(MembershipVersionStateStoreError::Io)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn save_digests(
+        &self,
+        digests: &MembershipRecordDigests,
+    ) -> Result<(), MembershipVersionStateStoreError> {
+        let identity = self.identity.clone();
+        let envelope = PersistedRecordDigests {
+            schema_version: MEMBERSHIP_VERSION_STATE_SCHEMA_VERSION,
+            deployment_id: identity.deployment_id,
+            deployment_incarnation: identity.deployment_incarnation,
+            node_id: identity.node_id,
+            digests: digests.clone(),
+        };
+        let bytes = serde_json::to_vec(&envelope)
+            .map_err(|_| MembershipVersionStateStoreError::Serialization)?;
+        self.beside()?
+            .replace_atomically(&bytes, &mut SaveTiming::default())
+    }
+
+    fn load_digests(&self) -> Result<MembershipRecordDigests, MembershipVersionStateStoreError> {
+        let bytes = read_bounded_file(&self.beside()?.path)?;
+        let envelope: PersistedRecordDigests = serde_json::from_slice(&bytes)
+            .map_err(|_| MembershipVersionStateStoreError::Corrupt)?;
+        if envelope.schema_version != MEMBERSHIP_VERSION_STATE_SCHEMA_VERSION
+            || envelope.deployment_id != self.identity.deployment_id
+            || envelope.deployment_incarnation != self.identity.deployment_incarnation
+            || envelope.node_id != self.identity.node_id
+            || envelope.digests.records.len() > MAX_AUTHORIZED_NODES
+        {
+            return Err(MembershipVersionStateStoreError::IdentityMismatch);
+        }
+        Ok(envelope.digests)
     }
 
     fn validate_envelope(
@@ -499,6 +610,17 @@ struct PersistedMembershipVersionState {
     deployment_incarnation: String,
     node_id: String,
     state: MembershipVersionState,
+}
+
+/// The file beside it, for the same relay of the same deployment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedRecordDigests {
+    schema_version: u16,
+    deployment_id: String,
+    deployment_incarnation: String,
+    node_id: String,
+    digests: MembershipRecordDigests,
 }
 
 impl PersistedMembershipVersionState {
@@ -914,6 +1036,78 @@ mod tests {
                 .map(|(node_id, version)| ((*node_id).to_owned(), *version))
                 .collect(),
         }
+    }
+
+    fn digests(version: u64) -> MembershipRecordDigests {
+        let digest = tunnel_cluster::membership::MembershipRecordDigest {
+            version,
+            sha256: [7; 32],
+        };
+        MembershipRecordDigests {
+            records: [("relay-b".to_owned(), digest)].into(),
+        }
+    }
+
+    /// Task row M7-C261.
+    #[test]
+    fn digests_are_kept_beside_fences_that_stay_as_they_were() {
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let store = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        assert_eq!(
+            store.load_record_digests(),
+            MembershipRecordDigests::default()
+        );
+        store.save(&state(1, &[("relay-b", 3)])).expect("fences");
+        let fences = fs::read(&path).expect("the file of the fences");
+        store.save_record_digests(digests(3));
+        let saved = || store.load_record_digests() == digests(3);
+        for _ in 0..500 {
+            if saved() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saved());
+        assert_eq!(fs::read(&path).expect("the same file"), fences);
+
+        let beside = directory.0.join("membership-state.json.records");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&beside).expect("a file").permissions().mode();
+            assert_eq!(mode & 0o777, MEMBERSHIP_VERSION_STATE_FILE_MODE);
+        }
+        // Another relay's, a damaged and a missing file say nothing, and none
+        // of them stops a start.
+        let whole = fs::read_to_string(&beside).expect("digests");
+        for text in [whole.replace("relay-a", "relay-z"), whole[..20].to_owned()] {
+            fs::write(&beside, text).expect("write");
+            assert_eq!(
+                store.load_record_digests(),
+                MembershipRecordDigests::default()
+            );
+        }
+        // They end with the fences that they are of.
+        fs::write(&beside, &whole).expect("write");
+        assert_eq!(store.load_record_digests(), digests(3));
+        drop(store);
+        assert_eq!(
+            MembershipVersionStateStore::bootstrap(&path, identity()).err(),
+            Some(MembershipVersionStateStoreError::AlreadyExists)
+        );
+        assert!(beside.exists());
+        fs::rename(&path, directory.0.join("earlier fences")).expect("rename");
+        let next = MembershipVersionStateStore::bootstrap(&path, identity()).expect("bootstrap");
+        assert!(!beside.exists());
+        drop(next);
+        fs::rename(directory.0.join("earlier fences"), &path).expect("rename");
+        let store = MembershipVersionStateStore::open(&path, identity()).expect("open");
+        assert_eq!(
+            store.load_record_digests(),
+            MembershipRecordDigests::default()
+        );
+        assert_eq!(store.load().expect("fences"), state(1, &[("relay-b", 3)]));
     }
 
     #[test]

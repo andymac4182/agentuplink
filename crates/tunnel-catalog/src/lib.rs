@@ -468,11 +468,11 @@ pub trait Catalog: Send + Sync {
     }
 
     /// Delete `node_id`'s departure marker, whatever boot wrote it (task row
-    /// E1-33).  A starting relay calls this before it binds its private
-    /// peer endpoint and before it serves anything, so a marker its
-    /// predecessor left cannot be read beside a process that answers a
-    /// probe.  The public TCP listeners are already bound by then (the
-    /// caller hands them in bound); none is served until after this call.
+    /// E1-33).  A starting relay calls this once its cluster membership is
+    /// accepted and before it serves anything, so a marker its predecessor
+    /// left cannot be read beside a process that answers a probe.  Its
+    /// listeners are already bound by then; none is served until after this
+    /// call.
     /// `Ok(true)` when a marker was there.
     async fn clear_relay_departure(
         &self,

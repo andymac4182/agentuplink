@@ -712,13 +712,34 @@ impl VerifiedCheckpoint {
 ///
 /// This value is intentionally data-only.  Persisting it is the caller's
 /// responsibility; this module performs no filesystem I/O.  A restored
-/// version without its signed bytes fences equal-version records until a
-/// strictly higher version is received.
+/// version fences equal-version records until a strictly higher version is
+/// received, unless [`MembershipRecordDigests`] says which bytes it was.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MembershipVersionState {
     pub checkpoint_version: Option<u64>,
     pub node_versions: BTreeMap<String, u64>,
+}
+
+/// Which signed bytes each retained version stands for, by node: the version
+/// and the SHA-256 of the record (task row M7-C261).
+///
+/// Persisted beside [`MembershipVersionState`], it lets a restarted verifier
+/// tell the record it had accepted from another one of the same version.  It
+/// holds no fence: without it, or for another version than the fence's, the
+/// version alone decides, as it always did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipRecordDigests {
+    pub records: BTreeMap<String, MembershipRecordDigest>,
+}
+
+/// One accepted record of [`MembershipRecordDigests`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipRecordDigest {
+    pub version: u64,
+    pub sha256: [u8; 32],
 }
 
 /// Bounded, pure verifier state for signed records and checkpoints.
@@ -735,6 +756,8 @@ pub struct MembershipVerifier {
 struct RetainedMembership {
     version: u64,
     signed_bytes: Option<Vec<u8>>,
+    /// Of the signed bytes, also when a restart left only this.
+    sha256: Option<[u8; 32]>,
     verified: Option<VerifiedMembership>,
 }
 
@@ -743,6 +766,10 @@ struct RetainedCheckpoint {
     version: u64,
     signed_bytes: Option<Vec<u8>>,
     verified: Option<VerifiedCheckpoint>,
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 impl MembershipVerifier {
@@ -899,10 +926,15 @@ impl MembershipVerifier {
                         },
                     );
                 }
-                return Err(MembershipError::EqualVersionConflict {
-                    node_id: record.node_id,
-                    version: record.record_version,
-                });
+                // After a restart only the digest is left of a record that this
+                // relay accepted.  The same bytes are the same record, and
+                // everything else about it was checked again above.
+                if previous.signed_bytes.is_some() || previous.sha256 != Some(sha256(bytes)) {
+                    return Err(MembershipError::EqualVersionConflict {
+                        node_id: record.node_id,
+                        version: record.record_version,
+                    });
+                }
             }
         } else if self.highest_memberships.len() >= MAX_AUTHORIZED_NODES {
             return Err(MembershipError::NodeLimit {
@@ -921,6 +953,7 @@ impl MembershipVerifier {
             RetainedMembership {
                 version: verified.record.record_version,
                 signed_bytes: Some(bytes.to_vec()),
+                sha256: Some(sha256(bytes)),
                 verified: Some(verified.clone()),
             },
         );
@@ -1012,8 +1045,40 @@ impl MembershipVerifier {
         }
     }
 
+    /// The digests of the retained records, to be stored beside
+    /// [`Self::version_state`].
+    #[must_use]
+    pub fn record_digests(&self) -> MembershipRecordDigests {
+        let records = self.highest_memberships.iter();
+        let records = records.filter_map(|(node_id, retained)| {
+            let digest = MembershipRecordDigest {
+                version: retained.version,
+                sha256: retained.sha256?,
+            };
+            Some((node_id.clone(), digest))
+        });
+        MembershipRecordDigests {
+            records: records.collect(),
+        }
+    }
+
+    /// After [`Self::restore_version_state`]: say which bytes the restored
+    /// versions stand for.  A digest of any other version than the fence's is
+    /// left out, and so is one for a node without a fence.
+    pub fn restore_record_digests(&mut self, digests: MembershipRecordDigests) {
+        for (node_id, digest) in digests.records {
+            if let Some(retained) = self.highest_memberships.get_mut(&node_id)
+                && retained.version == digest.version
+                && retained.signed_bytes.is_none()
+            {
+                retained.sha256 = Some(digest.sha256);
+            }
+        }
+    }
+
     /// Restore version fences after a process restart, without accepting any
-    /// record bytes.  Equal versions remain fenced until superseded.
+    /// record bytes.  Equal versions remain fenced until superseded, or until
+    /// [`Self::restore_record_digests`] names the record they stand for.
     pub fn restore_version_state(
         &mut self,
         state: MembershipVersionState,
@@ -1044,6 +1109,7 @@ impl MembershipVerifier {
                         RetainedMembership {
                             version,
                             signed_bytes: None,
+                            sha256: None,
                             verified: None,
                         },
                     );
@@ -1963,6 +2029,72 @@ mod tests {
             .expect("record bytes");
         assert!(matches!(
             verifier.verify_membership(&lower, now),
+            Err(MembershipError::VersionRollback { .. })
+        ));
+    }
+
+    /// Task row M7-C261: a restarted relay takes the record that it had
+    /// accepted, and no other of the same version.
+    #[test]
+    fn a_restarted_verifier_knows_the_record_it_had_accepted() {
+        let (issuer, _) = MembershipIssuer::generate("publisher-a").expect("issuer");
+        let now = now();
+        let signed = |version, name: &str| {
+            let mut record = record(now, "node-a", version);
+            record.server_name = name.to_owned();
+            record.peer_endpoint = format!("{name}:8443");
+            let record = issuer.sign_membership(record).expect("record");
+            record.encode().expect("record bytes")
+        };
+        let (accepted, another) = (signed(2, "10.0.0.1"), signed(2, "10.0.0.2"));
+        let started = |fences: Option<(MembershipVersionState, MembershipRecordDigests)>| {
+            let mut verifier = verifier(&issuer);
+            if let Some((versions, digests)) = fences {
+                verifier.restore_version_state(versions).expect("fences");
+                verifier.restore_record_digests(digests);
+            }
+            let version = verifier.version_state().checkpoint_version.unwrap_or(0) + 1;
+            let nonce = format!("0123456789abcde{version}");
+            let checkpoint = issuer
+                .sign_checkpoint(checkpoint(now, version, &nonce))
+                .expect("checkpoint");
+            let checkpoint = checkpoint.encode().expect("checkpoint bytes");
+            verifier
+                .verify_checkpoint(&checkpoint, &nonce, now)
+                .expect("checkpoint");
+            verifier
+        };
+        let conflicts = |verifier: &mut MembershipVerifier, record: &[u8]| {
+            matches!(
+                verifier.verify_membership(record, now),
+                Err(MembershipError::EqualVersionConflict { .. })
+            )
+        };
+        let mut before = started(None);
+        before.verify_membership(&accepted, now).expect("a record");
+        let (versions, digests) = (before.version_state(), before.record_digests());
+
+        let mut knows = started(Some((versions.clone(), digests.clone())));
+        assert!(conflicts(&mut knows, &another));
+        let again = knows.verify_membership(&accepted, now).expect("the same");
+        assert_eq!(again.signed_bytes(), accepted);
+        assert!(conflicts(&mut knows, &another));
+        assert_eq!(knows.record_digests(), digests);
+
+        // From an older relay there is no digest, and one of another version
+        // says nothing about this one.
+        let mut none = started(Some((versions.clone(), MembershipRecordDigests::default())));
+        assert!(conflicts(&mut none, &accepted));
+        let mut other = digests.clone();
+        other.records.get_mut("node-a").expect("a digest").version = 1;
+        let mut stale = started(Some((versions, other)));
+        assert!(conflicts(&mut stale, &accepted));
+        stale
+            .verify_membership(&signed(3, "10.0.0.1"), now)
+            .expect("a newer one");
+        let lower = signed(1, "10.0.0.1");
+        assert!(matches!(
+            knows.verify_membership(&lower, now),
             Err(MembershipError::VersionRollback { .. })
         ));
     }

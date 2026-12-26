@@ -33,8 +33,8 @@
 //!   (a marker from a boot this relay never saw is plain absence).  Every other combination keeps the
 //!   rule above: a live beacon always wins over a marker, so a stale marker
 //!   can never excuse a running relay, and a relay that starts deletes its
-//!   node's marker before it binds its peer endpoint and again with its
-//!   first beacon write.  A killed relay writes no
+//!   node's marker before it answers its peers and again with its first
+//!   beacon write.  A killed relay writes no
 //!   marker and is excused only by the confirmations.
 //!
 //! The beacon grants nothing.  It is never read for authorization, ownership,
@@ -267,9 +267,11 @@ pub const DEPARTURE_CLEAR_ATTEMPTS: u8 = 3;
 /// The wait before the second attempt; it doubles before each later one.
 pub const DEPARTURE_CLEAR_BACKOFF: Duration = Duration::from_millis(250);
 
-/// Delete `node_id`'s departure marker before a starting relay binds its
+/// Delete `node_id`'s departure marker before a starting relay answers its
 /// private peer endpoint or serves any listener (task row E1-33), so a marker
-/// its previous boot left can never be read beside this process.
+/// its previous boot left can never be read beside a process that serves.
+/// The caller has everything else its start can be refused for behind it: a
+/// start that ends leaves the marker, and its peers go on without the node.
 ///
 /// Bounded: at most [`DEPARTURE_CLEAR_ATTEMPTS`] attempts of
 /// [`RELAY_BEACON_OPERATION_DEADLINE`] each, with a doubling wait from
@@ -636,6 +638,19 @@ impl RelayLiveness {
     #[must_use]
     pub fn departing(&self) -> bool {
         self.departing.load(Ordering::Acquire)
+    }
+
+    /// [`clear_departure_marker_before_start`] for this relay's own node.
+    ///
+    /// # Errors
+    /// The same.
+    pub async fn clear_departure_before_serving(&self) -> Result<bool, RelayBeaconError> {
+        clear_departure_marker_before_start(
+            &self.catalog,
+            &self.beacon.deployment_incarnation,
+            &self.beacon.node_id,
+        )
+        .await
     }
 
     /// The verdict alone of [`Self::observe_peer_presence`].
