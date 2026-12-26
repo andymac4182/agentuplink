@@ -63,6 +63,7 @@ use self::peer_readiness::{
     PeerReadiness, PeerReadinessError, PeerRouteTarget,
 };
 use crate::actor::HttpOpening;
+use crate::http::exit_load::Told;
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
@@ -168,6 +169,10 @@ const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
 /// so the stream then stays plain.
 pub(crate) const PEER_BODY_ZSTD_HEADER: &str = "x-agent-tunnel-body-zstd";
 const PEER_BODY_ZSTD_V1: &str = "v1";
+/// On the owner's acceptance of a forwarded HTTP request: how many calls its
+/// exit has not answered yet, whichever relay they came through. A hint for
+/// the choice of an exit in a group, which an older relay ignores.
+pub(crate) const PEER_EXIT_LOAD_HEADER: &str = "x-agent-tunnel-exit-unanswered";
 /// On a forwarded HTTP request: what the request will be, so that the owner
 /// can open it on an exit's offer without waiting for the head
 /// ([`HttpOpening::peer_value`]). It grants nothing. An older relay ignores
@@ -3067,6 +3072,20 @@ impl ForwardHints {
     }
 }
 
+/// What an owner says of its exit in the head that accepts a forwarded call.
+/// Only that head is ever asked, which the relays' own link carries: the
+/// caller's and the exit's headers travel as records behind it.  `None` from
+/// an older owner, and for anything but one plain number.
+pub(crate) fn exit_load(accepted: &Response<()>) -> Option<Told> {
+    let mut values = accepted.headers().get_all(PEER_EXIT_LOAD_HEADER).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let digits = value.as_bytes().iter().all(u8::is_ascii_digit);
+    let unanswered = value.to_str().ok().filter(|_| digits)?.parse().ok()?;
+    Some(Told { unanswered })
+}
+
 fn set_body_zstd(headers: &mut axum::http::HeaderMap) {
     headers.insert(
         PEER_BODY_ZSTD_HEADER,
@@ -3094,6 +3113,7 @@ impl InboundPeerSend {
     pub(crate) async fn accept_http_stream(
         &mut self,
         body_zstd: bool,
+        exit: Option<Told>,
     ) -> Result<(), PeerRuntimeError> {
         let mut response = Response::builder()
             .status(StatusCode::OK)
@@ -3102,6 +3122,12 @@ impl InboundPeerSend {
             .map_err(|_| PeerRuntimeError::Closed)?;
         if body_zstd {
             set_body_zstd(response.headers_mut());
+        }
+        if let Some(told) = exit {
+            response.headers_mut().insert(
+                PEER_EXIT_LOAD_HEADER,
+                axum::http::HeaderValue::from(told.unanswered),
+            );
         }
         self.respond_with_headers(response).await
     }

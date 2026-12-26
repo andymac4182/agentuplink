@@ -1,5 +1,5 @@
-//! Small local groups can read visibility, permissions and presence in
-//! one bounded script. This uses the same indices, scripts, decoders and
+//! An exit group reads visibility, permissions and presence in one bounded
+//! script. This uses the same indices, scripts, decoders and
 //! clocks as the separate reads. The group index only narrows candidates.
 use super::{
     AUTHORIZED_OWNER_SOURCE, AuthenticatedConsumer, CachedReadOnlyScript, CatalogError, DateTime,
@@ -10,14 +10,14 @@ use crate::{Catalog, ServiceCandidates, ServiceOwnerQuery};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-// Keep at most the existing pair of member checks inside one Redis command.
+// Check at most the 32 members that a group may have inside one Redis command.
 // Larger or unfamiliar sets return the complete ordinary listing before
 // looking up any owner. One service filter means 8 device + 6 service fields.
 // ARGV[1..12] and KEYS[1..2] are exactly the normal visibility read.
 // ARGV[13..19] add read start, incarnation, run binding, owner key prefix,
-// operation, service type and one exact capability document. ARGV[20] is
-// an optional second document. ARGV[21] optionally narrows discovery to a
-// group. No policy decisions depend on Lua parsing the capability JSON.
+// operation, service type and one exact capability document, or nothing for
+// any. ARGV[20] is an optional second document. ARGV[21] optionally narrows
+// discovery to a group. No policy decisions depend on Lua parsing the capability JSON.
 static SOURCE: LazyLock<String> = LazyLock::new(|| {
     [
         "local function visible(KEYS, ARGV)\n",
@@ -32,14 +32,14 @@ if ARGV[21] and ARGV[21] ~= '' then
 end
 local list = visible(view, ARGV)
 local result = {{list}}
-if list[1] ~= 'ok' or (list[2] ~= '1' and list[2] ~= '2') then return result end
-local count = tonumber(list[2])
+local count = list[1] == 'ok' and tonumber(list[2]) or 0
+if count < 1 or count > 32 then return result end
 if #list ~= 2 + count * 14 then return result end
 local tenant, service = ARGV[2], ARGV[4]
 for i = 3, #list, 14 do
   if list[i] ~= tenant or list[i+7] ~= '1' or list[i+8] ~= service
      or list[i+9] ~= ARGV[18]
-     or (list[i+11] ~= ARGV[19] and list[i+11] ~= ARGV[20]) then return result end
+     or (ARGV[19] ~= '' and list[i+11] ~= ARGV[19] and list[i+11] ~= ARGV[20]) then return result end
 end
 local base = ARGV[1]
 local args = {ARGV[7], ARGV[13], ARGV[10], ARGV[11], ARGV[14], ARGV[15], ARGV[17]}
@@ -246,7 +246,7 @@ impl RedisCatalog {
                 .await?
                 .map(|consumer| (consumer, None)))
         };
-        if self.deployment_incarnation.is_none() || !(1..=2).contains(&query.capabilities.len()) {
+        if self.deployment_incarnation.is_none() || query.capabilities.len() > 2 {
             return identity_only().await;
         }
         let incarnation = self.configured_incarnation()?;
@@ -275,6 +275,8 @@ impl RedisCatalog {
             }
             args.push(encoded);
         }
+        // Nothing here accepts any capability document.
+        args.resize_with(args.len().max(19), String::new);
         if let Some(group) = query.group_id {
             args.resize_with(20, String::new);
             args.push(group.to_string());
@@ -343,7 +345,7 @@ fn parse_candidates(
     if checks.is_empty() {
         return Ok(ServiceCandidates::listed(visible));
     }
-    if checks.len() > 2 || checks.len() != visible.len() {
+    if checks.len() > crate::MAX_CHECKED_CANDIDATES || checks.len() != visible.len() {
         return Err(invalid());
     }
     let mut authorized = BTreeMap::new();
@@ -363,7 +365,8 @@ fn parse_candidates(
             || previous == Some(device.device_id)
             || !device.lists_service(principal.tenant_id, device.device_id, query.service_id)
             || service.service_type != query.service_type
-            || !query.capabilities.contains(&service.capabilities)
+            || !(query.capabilities.is_empty()
+                || query.capabilities.contains(&service.capabilities))
         {
             return Err(invalid());
         }

@@ -116,6 +116,7 @@ pub(super) async fn open_exchange(
     validated: &tunnel_catalog::ValidatedAccessToken,
     bearer_token: &str,
     start: RequestStart,
+    watch: Option<&Arc<CallWatch>>,
 ) -> Result<Opened, OpenRefusal> {
     let service_id = prepared.service_id;
     let Some((peer, route @ OwnerRoute::Remote { .. })) = route else {
@@ -200,6 +201,7 @@ pub(super) async fn open_exchange(
     let mut admission = RemoteConsumerAdmission::new(request_id.clone(), send, recv);
     match tokio::time::timeout_at(answer_by, admission.accept_response()).await {
         Ok(Ok(response)) => {
+            hear_exit(watch, &response);
             let body_zstd = PeerBodyZstd::read(response.headers());
             fault.mark(PeerOpenDiagnosticStage::Body);
             state.handle.http_forward_diagnostics().body_zstd().hop(

@@ -61,6 +61,19 @@ pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// above still leaves the other busy exit room.
 pub const HTTP_OPEN_SMALL_256_PENDING_PER_OWNER: usize = 256;
 
+/// How a relay picks an exit of a group.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExitGroups {
+    /// Every member in turn, wherever it is connected.
+    #[default]
+    Even,
+    /// The least busy member of this relay. A member of another relay takes
+    /// the call only when it is clearly less busy, and one that fails or
+    /// stays silent comes last.
+    LocalFirst,
+}
+
 /// The explicit relay configuration profile for one-RTT owner-local HTTP
 /// openings. Kept as a small enum so unknown spellings fail at the TOML
 /// boundary instead of silently selecting the standard profile.
@@ -109,6 +122,8 @@ pub struct RelayLimits {
     /// other tenants. Below `max_pending_operations`. `None` keeps one eighth
     /// of it. Zero turns this off.
     pub new_call_reserve: Option<usize>,
+    /// Which exit of a group a call goes to.
+    pub exit_groups: ExitGroups,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -146,6 +161,7 @@ impl Default for RelayLimits {
             max_waiting_per_exit: None,
             max_exit_wait: None,
             new_call_reserve: None,
+            exit_groups: ExitGroups::Even,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -1055,6 +1071,11 @@ pub struct ServeConfig {
     /// turns this off.
     #[serde(default)]
     pub new_call_reserve: Option<usize>,
+    /// Which exit of a group a call goes to: `"even"`, all in turn wherever
+    /// they are, or `"local-first"`, one of this relay unless it is
+    /// overloaded beside another. Default `"even"`.
+    #[serde(default)]
+    pub exit_groups: ExitGroups,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1606,6 +1627,7 @@ impl ServeConfig {
         );
         // Here the larger value is the stricter one.
         limits.new_call_reserve = limits.new_call_reserve.max(self.new_call_reserve);
+        limits.exit_groups = self.exit_groups;
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,

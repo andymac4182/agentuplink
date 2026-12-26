@@ -5689,6 +5689,9 @@ pub struct RelayHandle {
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
     http_hop_aggregates: crate::http::forward::HopAggregates,
+    /// Where the consumer routes count the calls of each exit, so that the
+    /// calls which other relays forward are counted with them.
+    exit_counts: Arc<std::sync::OnceLock<Arc<crate::http::ScopedAdmission>>>,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
     background_failure: Arc<AtomicBool>,
@@ -5959,6 +5962,7 @@ impl RelayHandle {
             peer_fault_diagnostics: PeerFaultDiagnostics::default(),
             http_forward_diagnostics: HttpForwardDiagnostics::default(),
             http_hop_aggregates: crate::http::forward::HopAggregates::default(),
+            exit_counts: Arc::default(),
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
@@ -6711,6 +6715,10 @@ impl RelayHandle {
     /// relay.
     pub(crate) fn http_forward_diagnostics(&self) -> &HttpForwardDiagnostics {
         &self.http_forward_diagnostics
+    }
+
+    pub(crate) fn exit_counts(&self) -> &std::sync::OnceLock<Arc<crate::http::ScopedAdmission>> {
+        &self.exit_counts
     }
 
     /// The per-peer aggregate bounds shared by this relay's HTTP peer hops.

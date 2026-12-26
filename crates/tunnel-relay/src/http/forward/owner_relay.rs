@@ -35,6 +35,7 @@ use tunnel_http_forward::{
 };
 
 use super::hold::{HttpRelayHoldPoint, HttpRelayInterposer};
+use crate::http::exit_load::CallWatch;
 
 /// The first owner-side validation failure of one relayed exchange.
 #[derive(Debug, Default)]
@@ -308,6 +309,8 @@ pub(crate) struct OwnerResponseWriter<W> {
     /// The owner→device direction, reset with the owner's detail.
     other: FrameSender,
     body_zstd: bool,
+    /// Told of the first byte, and dropped with the exchange.
+    watch: Option<Arc<CallWatch>>,
 }
 
 impl<W: CarrierWriter> OwnerResponseWriter<W> {
@@ -326,7 +329,15 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
             verdict,
             other,
             body_zstd: false,
+            watch: None,
         }
+    }
+
+    /// Count this call among those of its exit.
+    #[must_use]
+    pub(crate) fn with_watch(mut self, watch: Option<Arc<CallWatch>>) -> Self {
+        self.watch = watch;
+        self
     }
 
     /// As [`OwnerRequestWriter::with_body_zstd`], for the response.
@@ -380,6 +391,9 @@ impl<W: CarrierWriter> OwnerResponseWriter<W> {
 impl<W: CarrierWriter> CarrierWriter for OwnerResponseWriter<W> {
     fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
         async move {
+            if let Some(watch) = &self.watch {
+                watch.answered(false);
+            }
             if let Err(code) = self.validate(&data) {
                 self.fail(code).await;
                 return Err(CarrierClosed);

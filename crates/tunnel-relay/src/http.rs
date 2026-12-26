@@ -546,6 +546,7 @@ use crate::{
 pub(crate) mod cloudfront;
 /// Key proof in protocol on the device routes (task row E1-04).
 pub(crate) mod device_proof;
+pub(crate) mod exit_load;
 mod exit_node_group;
 pub(crate) mod exit_wait;
 pub(crate) mod forward;
@@ -587,6 +588,8 @@ pub(crate) struct ScopedAdmission {
     after_wait: Arc<Semaphore>,
     requests: OnceLock<mpsc::Sender<ScopedAdmissionRequest>>,
     signal: Arc<waiting::Signal>,
+    /// With `local-first` exit groups, the calls that one exit may run.
+    local_first: Option<usize>,
 }
 
 /// Requests queued for the registry task.  The task answers each request without
@@ -597,6 +600,11 @@ const SCOPED_ADMISSION_QUEUE: usize = 64;
 enum ScopedAdmissionRequest {
     Group(exit_node_group::Turn),
     Wait(waiting::Wait),
+    /// Count a call that another relay forwarded to an exit of this one.
+    Watch {
+        exit: OwnerScope,
+        reply: oneshot::Sender<Arc<exit_load::CallWatch>>,
+    },
     Acquire {
         scope: OwnerScope,
         reply: oneshot::Sender<Option<ScopedAdmissionPermit>>,
@@ -628,6 +636,8 @@ impl ScopedAdmission {
             limits.max_pending_operations,
             limits.waiting_per_exit(),
             limits.permits_after_wait(),
+            (limits.exit_groups == crate::config::ExitGroups::LocalFirst)
+                .then_some(limits.max_streams_per_device),
         )
     }
 
@@ -642,17 +652,36 @@ impl ScopedAdmission {
 
     #[cfg(test)]
     fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
-        Self::build(per_owner, global, per_exit, global)
+        Self::build(per_owner, global, per_exit, global, None)
     }
 
-    fn build(per_owner: usize, global: usize, per_exit: usize, after_wait: usize) -> Arc<Self> {
+    fn build(
+        per_owner: usize,
+        global: usize,
+        per_exit: usize,
+        after_wait: usize,
+        local_first: Option<usize>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             permits: per_owner.min(global).max(1),
             waits: waiting::WaitLimits::new(per_exit),
             after_wait: Arc::new(Semaphore::new(after_wait.max(1))),
             requests: OnceLock::new(),
             signal: Arc::default(),
+            local_first,
         })
+    }
+
+    /// Count a call that another relay forwarded to `exit`, with this relay's
+    /// own, for the choice in a group. `None` when calls take turns.
+    pub(crate) async fn watch(&self, exit: OwnerScope) -> Option<Arc<exit_load::CallWatch>> {
+        self.local_first?;
+        let (reply, answer) = oneshot::channel();
+        self.requests()
+            .send(ScopedAdmissionRequest::Watch { exit, reply })
+            .await
+            .ok()?;
+        answer.await.ok()
     }
 
     /// The effective per-scope bound after clamping.
@@ -669,6 +698,7 @@ impl ScopedAdmission {
                 self.permits,
                 self.waits,
                 Arc::clone(&self.signal),
+                self.local_first.map(exit_load::Loads::new),
             ));
             requests
         })
@@ -729,7 +759,9 @@ async fn run_scoped_admission(
     permits: usize,
     waits: waiting::WaitLimits,
     signal: Arc<waiting::Signal>,
+    mut loads: Option<exit_load::Loads>,
 ) {
+    let local_first = loads.is_some();
     let mut turns = exit_node_group::Turns::default();
     let mut waiters = waiting::Waiters::default();
     let mut scopes: HashMap<OwnerScope, Arc<Semaphore>> = HashMap::new();
@@ -758,6 +790,22 @@ async fn run_scoped_admission(
         if signal.departed.swap(false, Ordering::AcqRel) {
             waiters.prune();
         }
+        // Before the borrow of the loads below, which every permit needs.
+        let request = match request {
+            Some(ScopedAdmissionRequest::Watch { exit, reply }) => {
+                if let Some(loads) = &mut loads {
+                    let _ = reply.send(loads.begin_any(exit));
+                }
+                continue;
+            }
+            Some(ScopedAdmissionRequest::Group(mut turn)) => {
+                if let Some(loads) = &mut loads {
+                    turns.arrange(&mut turn, loads);
+                }
+                Some(ScopedAdmissionRequest::Group(turn))
+            }
+            request => request,
+        };
         let mut acquire = |scope| {
             let semaphore = scopes
                 .entry(scope)
@@ -767,19 +815,22 @@ async fn run_scoped_admission(
                 signal: Arc::clone(&signal),
                 permit: Some(permit),
                 after_wait: None,
+                watch: loads.as_ref().and_then(|loads| loads.begin(scope)),
             })
         };
         // Serve waiting calls first. A slot that none of them needs is then
         // free for the request below.
         waiters.serve(&mut turns, &mut acquire);
         match request {
-            None => continue,
+            None | Some(ScopedAdmissionRequest::Watch { .. }) => continue,
             // A new call never takes a slot ahead of one that is waiting.
-            Some(ScopedAdmissionRequest::Group(turn)) => turns.reserve(turn, |scope| {
-                (!waiters.waits_for(scope))
-                    .then(|| acquire(scope))
-                    .flatten()
-            }),
+            Some(ScopedAdmissionRequest::Group(turn)) => {
+                turns.reserve(turn, local_first, |scope| {
+                    (!waiters.waits_for(scope))
+                        .then(|| acquire(scope))
+                        .flatten()
+                });
+            }
             Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits),
             Some(ScopedAdmissionRequest::Acquire { scope, reply }) => {
                 let permit = (!waiters.waits_for(scope))
@@ -820,6 +871,8 @@ pub(crate) struct ScopedAdmissionPermit {
     permit: Option<OwnedSemaphorePermit>,
     /// Held for as long as a call that waited runs.
     after_wait: Option<OwnedSemaphorePermit>,
+    /// Counts the call for the choice in a group, with `local-first`.
+    watch: Option<Arc<exit_load::CallWatch>>,
 }
 
 impl Drop for ScopedAdmissionPermit {
@@ -969,12 +1022,14 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
     http_forward: Option<crate::http::forward::HttpForwardExports>,
     readiness: crate::health::ReadinessChecks,
 ) -> Router {
+    let scoped_admission = ScopedAdmission::for_limits(&limits);
+    let _ = handle.exit_counts().set(Arc::clone(&scoped_admission));
     let state = HttpState {
         handle,
         catalog: Some(catalog),
         oidc: Some(oidc),
         admission: Arc::new(Semaphore::new(limits.max_pending_operations)),
-        scoped_admission: ScopedAdmission::for_limits(&limits),
+        scoped_admission,
         limits: limits.clone(),
         peer,
         consumer_upgrade_barrier,
@@ -4332,6 +4387,13 @@ async fn handle_peer_ingress_inner(
                 access.expires_at,
                 fault,
                 export,
+                match handle.exit_counts().get() {
+                    Some(counts) => {
+                        let exit = OwnerScope::new(destination.tenant_id, destination.device_id);
+                        counts.watch(exit).await
+                    }
+                    None => None,
+                },
             )
             .await
         }

@@ -122,7 +122,11 @@ impl Options {
     }
 
     pub fn redis_port(&self, own: u16) -> u16 {
-        own + if self.redis_delay.is_zero() { 0 } else { LONGER }
+        own + if self.redis_delay.is_zero() {
+            0
+        } else {
+            LONGER
+        }
     }
 
     pub fn peer_port(&self, own: u16) -> u16 {
@@ -237,8 +241,7 @@ pub async fn run() -> Outcome {
     let ports: Vec<_> = origins.iter().map(|it| it.port).collect();
     // The nth exit connects straight to relay n mod relays, and stays there.
     let devices: Vec<_> = group.relays.iter().map(|it| it.device.port()).collect();
-    let exits =
-        exits::register(&shared, &group, &options, &ports, &devices, options.exits).await?;
+    let exits = exits::register(&shared, &group, &options, &ports, &devices, options.exits).await?;
     let stops: Vec<_> = exits.iter().map(|_| CancellationToken::new()).collect();
     for (exit, stop) in exits.iter().zip(&stops) {
         tokio::spawn(Arc::clone(exit).run(start, stop.clone()));
@@ -325,8 +328,7 @@ impl Case<'_> {
 
     fn number(&self, name: &str, usual: &str) -> Outcome<usize> {
         let text = self.get(name, usual);
-        text.parse()
-            .map_err(|_| format!("{name}={text}\n{USAGE}"))
+        text.parse().map_err(|_| format!("{name}={text}\n{USAGE}"))
     }
 
     /// One value for each of `count`, or one for all.
@@ -454,12 +456,14 @@ impl Case<'_> {
         }
         let mut result = self.summary(&calls, seconds, &before, &after);
         if !echoes.is_empty() {
-            result["sockets"] = json!({"at_exits": socket_exits, "kept": kept, "echo_ms": spread(echoes)});
+            result["sockets"] =
+                json!({"at_exits": socket_exits, "kept": kept, "echo_ms": spread(echoes)});
         }
         if !lose.is_empty() {
             let failed = |from: Instant, to: Instant| {
                 let of = calls.iter().filter(|it| it.status != 200);
-                of.filter(|it| it.offered >= from && it.offered < to).count()
+                of.filter(|it| it.offered >= from && it.offered < to)
+                    .count()
             };
             let step = Duration::from_millis(500);
             let steps = (until - middle).as_millis() / step.as_millis();
