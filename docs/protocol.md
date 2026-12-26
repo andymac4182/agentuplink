@@ -338,6 +338,36 @@ require at least 84 KiB of initial receive credit at the exit.
    their sequence and replay state. A new-generation request first uses
    ordinary admission to obtain a fresh offer.
 
+#### Offers after the last request
+
+An exit can also advertise `http-open-renew-v1`. The relay selects it
+only together with `http-open-v1`. It then can add
+`http_open_renew=v1` to the metadata of an eligible OPEN. An exit that
+admits such an OPEN sends `HTTP_OPEN_OFFER` on the control socket one
+second after its last eligible `OPENED`, and each second after that, for
+30 seconds on both its clocks.
+
+| Field | Meaning |
+| --- | --- |
+| `message_id` | Random. A later OPEN names it in `http_open_reservation`. |
+| `session_id`, `epoch` | The control session, as on every message. |
+| `generation` | The active data generation, as `http_open_generation`. |
+| `stream_id` | The highest stream ID that an OPEN has named. The offer covers the next 512. |
+
+Everything above about an offer holds for this one: its two seconds on
+the exit's clocks, the 512 offers kept, one use for each stream ID and
+the fresh catalog read. The exit sends none while its writes are frozen,
+during a handover or recovery, or when its control queue is full, and it
+never makes up for one that it left out. It also leaves out an offer that
+waited more than 200 ms for the socket, as after a pause of the computer,
+because its owner can't see that wait. An exit that gives a permission
+less than two seconds (`grant_timeout_ms`) doesn't advertise the feature.
+The relay drops an offer that
+names an old generation or a stream from before the last freeze, or that
+it did not ask for. It closes a session that sends one without the
+feature, or names a stream ID that was never allocated. The exit never
+receives this message.
+
 ### OPEN retry horizon and journal reclamation
 
 The owner may retry an `OPEN` message ID only while the connector still
