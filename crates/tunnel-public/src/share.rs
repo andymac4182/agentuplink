@@ -653,6 +653,9 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
+        if let Some((_, exchange)) = &self.exchange {
+            exchange.finish();
+        }
         self.counts.free(&self.shares, |state| {
             if let Some((number, _)) = &self.exchange {
                 state.exchanges.remove(number);
