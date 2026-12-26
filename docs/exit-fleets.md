@@ -288,27 +288,23 @@ window. Keep the cap at 32 and measure the primary under real traffic.
 
 ### Short Redis interruptions
 
-If an identity lookup times out on a settled idle exit, the relay can
-keep both sockets open during one fresh identity and owner check. It
-first removes that exit from group selection and refuses direct work.
-A second exit can still serve the group if it passes all its own
-checks. A Redis outage can affect both members.
+While Redis gives no answer the relay keeps its exits connected, idle or
+busy, and removes each that it can't confirm from group selection. When Redis
+answers, it reads them 64 at a time and takes them back. A second exit can
+still serve the group if it passes all its own checks. A Redis outage can
+affect both members.
 
-The two reads share a two-second deadline. A successful read cannot
-extend the existing lease. The relay closes the session on a denial,
-changed owner, second error, missed deadline or lost socket. Active
-streams, pending work, rotations and renewals do not qualify. See
+A read never extends the existing lease. The relay closes the session on a
+denial, a changed owner or a lost socket, and before the lease ends. See
+[what a gap looks like](operator.md#4-service-installation-upgrade-backup-and-recovery),
 [the exact conditions](cluster.md#idle-identity-confirmation) and
 [maintenance counters](production-monitoring.md).
 
-In a direct 32-exit test with local TLS Redis, we paused command
-processing after checking all owners. The relay kept all 32 sessions
-through a 2,650 ms pause, recorded 32 timeouts and verified all 36
-subsequent requests. The earlier build lost all 32 sessions. A 5,200 ms
-pause caused both builds to close all sessions. No requests ran during
-the pauses. The outcomes depend on when a pause falls relative to
-identity checks and renewals. These trials establish no outage tolerance
-for an active service.
+With 20,000 exits, 300 calls a second and Redis 0.2 ms or 2 ms away, a restart,
+3 s without Redis, a freeze of 3 s and 20 s of a Redis that is silent for 1 s
+and back for 0.3 s cost none its session, in six gaps of each kind at each
+distance. One relay ran them all; a group of relays has not been measured at
+this size.
 
 ## Upgrade an existing namespace
 

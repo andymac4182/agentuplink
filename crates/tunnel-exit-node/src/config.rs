@@ -1,9 +1,7 @@
 //! Configuration owned by the runnable client.
 //!
-//! `tunnel_core::ClientConfig` is retained for the bootstrap `check-config`
-//! compatibility command.  A live connector uses [`RuntimeConfig`] instead:
-//! it contains the endpoint and credential references that are required to
-//! establish both mutually authenticated WebSockets.  The validated rotation
+//! [`RuntimeConfig`] contains the endpoint and credential references that are
+//! required to establish both mutually authenticated WebSockets.  The validated rotation
 //! policy is carried for the pending M2 runtime integration; this module does
 //! not itself schedule or perform data-socket handover.
 
@@ -13,9 +11,11 @@ use std::{
     error::Error,
     fmt, fs,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_tcp_start::{Mode, TcpStart};
 use url::Url;
 
 const MAX_DEVICE_ID_LEN: usize = 128;
@@ -93,18 +93,6 @@ impl<'de> Deserialize<'de> for RuntimeConfig {
     }
 }
 
-/// Warn, once per process, that an ACP export uses the deprecated
-/// `[deadlines] subscribe_ms` alias (task row M8-C12).  Names the key only.
-fn warn_deprecated_acp_subscribe_ms() {
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        eprintln!(
-            "tunnel-exit-node: warning: acp.deadlines.subscribe_ms is deprecated and will be removed \
-             in v0.3.0; set connection_subscribe_ms and session_subscribe_ms instead"
-        );
-    }
-}
-
 impl RuntimeConfig {
     /// Parse and validate TOML without touching the filesystem.
     pub fn parse(input: &str) -> Result<Self, RuntimeConfigError> {
@@ -178,6 +166,13 @@ impl RuntimeConfig {
         {
             return Err(RuntimeConfigError::Invalid(
                 "connection.masque_congestion requires connection.transport = \"masque\" or \"auto\"",
+            ));
+        }
+        if self.connection.tcp_slow_start != Mode::System
+            && self.connection.transport == ConnectionTransport::Masque
+        {
+            return Err(RuntimeConfigError::Invalid(
+                "connection.tcp_slow_start needs a TCP transport, and connection.transport = \"masque\" uses only HTTP/3",
             ));
         }
         if self.connection.transport != ConnectionTransport::WebSocket {
@@ -302,9 +297,6 @@ impl RuntimeConfig {
                 }
                 acp.validate()
                     .map_err(|error| RuntimeConfigError::Invalid(error.0))?;
-                if acp.uses_deprecated_subscribe_ms() {
-                    warn_deprecated_acp_subscribe_ms();
-                }
             }
             if let Some(cua) = &export.cua {
                 if export.kind != ExportKind::HttpForward {
@@ -567,6 +559,15 @@ pub struct ConnectionConfig {
     /// (default) or the opt-in `"bbr"`.
     #[serde(skip_serializing_if = "is_cubic")]
     pub masque_congestion: MasqueCongestion,
+    /// How this exit's TCP sockets to the relay start: `"system"` (default)
+    /// or the opt-in `"until-loss"`, which keeps a socket of a long link on
+    /// Reno until its first confirmed loss. Linux only
+    /// (docs/long-distance-links.md).
+    #[serde(skip_serializing_if = "is_system")]
+    pub tcp_slow_start: Mode,
+    /// The state behind [`Self::tcp_start`]. Never part of a profile document.
+    #[serde(skip)]
+    pub tcp_start_state: TcpStartState,
     /// `"mtls"` (default) or `"key-proof"`.
     pub device_auth: DeviceAuth,
     /// An HTTP proxy to reach the relay through, `http://host:port`.  The
@@ -581,9 +582,47 @@ fn is_cubic(value: &MasqueCongestion) -> bool {
     *value == MasqueCongestion::Cubic
 }
 
+fn is_system(value: &Mode) -> bool {
+    *value == Mode::System
+}
+
+/// Lets the clones of one profile share one set of counters, so they last
+/// longer than a session. It is not a setting: any two values are equal.
+#[derive(Clone, Debug, Default)]
+pub struct TcpStartState(Arc<OnceLock<TcpStart>>);
+
+impl PartialEq for TcpStartState {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for TcpStartState {}
+
 impl ConnectionConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// What wraps this exit's TCP sockets to the relay. With `"until-loss"`
+    /// the first call checks the system, and later calls on this value and
+    /// its clones return the same [`TcpStart`].
+    #[must_use]
+    pub fn tcp_start(&self) -> TcpStart {
+        match self.tcp_slow_start {
+            Mode::System => TcpStart::default(),
+            mode => {
+                let start = self.tcp_start_state.0.get_or_init(|| TcpStart::new(mode));
+                start.clone()
+            }
+        }
+    }
+
+    /// The counters of [`Self::tcp_start`], or `None` with `"system"`.
+    #[must_use]
+    pub fn tcp_start_counts(&self) -> Option<crate::TcpStartCounts> {
+        let start = self.tcp_start();
+        start.is_configured().then(|| start.snapshot().into())
     }
 
     /// The proxy's host and port, when one is configured.
@@ -1545,6 +1584,81 @@ device_canary = "fixture-one"
     }
 
     #[test]
+    fn tcp_slow_start_is_opt_in_and_needs_tcp() {
+        let parse = |connection: &str| {
+            RuntimeConfig::parse(&format!("{}\n[connection]\n{connection}\n", valid_toml()))
+        };
+        for connection in ["", "tcp_slow_start = \"system\""] {
+            let connection = parse(connection).expect("the default").connection;
+            assert_eq!(connection, ConnectionConfig::default());
+            assert!(!connection.tcp_start().is_configured());
+            assert!(connection.tcp_start_state.0.get().is_none());
+            assert_eq!(connection.tcp_start_counts(), None);
+            assert_eq!(
+                toml::to_string(&connection).unwrap().find("slow_start"),
+                None
+            );
+        }
+        let connection = parse("tcp_slow_start = \"until-loss\"")
+            .expect("the opt-in")
+            .connection;
+        assert_eq!(connection.tcp_slow_start, Mode::UntilLoss);
+        assert!(
+            toml::to_string(&connection)
+                .unwrap()
+                .contains("tcp_slow_start = \"until-loss\"")
+        );
+        assert!(parse("tcp_slow_start = \"reno\"").is_err());
+        let transport = |name: &str| {
+            parse(&format!(
+                "transport = \"{name}\"\ntcp_slow_start = \"until-loss\""
+            ))
+        };
+        let error = transport("masque").expect_err("HTTP/3 has no TCP socket");
+        assert!(error.to_string().contains("tcp_slow_start"), "{error}");
+        for name in ["masque-h2", "auto"] {
+            assert_eq!(transport(name).is_ok(), cfg!(feature = "masque"), "{name}");
+        }
+    }
+
+    /// The status fields are the crate's names, in the crate's order.
+    #[test]
+    fn tcp_start_counts_keep_their_names() {
+        let mut snapshot = tunnel_tcp_start::Snapshot::default();
+        for (at, (_, count)) in snapshot.results.iter_mut().enumerate() {
+            *count = 10 + at as u64;
+        }
+        for (at, (_, count)) in snapshot.handovers.iter_mut().enumerate() {
+            *count = 20 + at as u64;
+        }
+        let status =
+            serde_json::to_value(crate::TcpStartCounts::from(snapshot.clone())).expect("status");
+        for (name, count) in snapshot.results {
+            assert_eq!(status[name], count, "{name}");
+        }
+        for (name, count) in snapshot.handovers {
+            assert_eq!(status[format!("handover_{name}")], count, "{name}");
+        }
+    }
+
+    #[test]
+    fn clones_of_a_profile_share_the_tcp_start_counters() {
+        let connection = ConnectionConfig {
+            tcp_slow_start: Mode::UntilLoss,
+            ..ConnectionConfig::default()
+        };
+        let clone = connection.clone();
+        assert_eq!(connection.tcp_start_counts(), Some(Default::default()));
+        assert!(clone.tcp_start_state.0.get().is_some());
+        // Another profile starts from zero.
+        let other = ConnectionConfig {
+            tcp_start_state: TcpStartState::default(),
+            ..connection
+        };
+        assert!(other.tcp_start_state.0.get().is_none());
+    }
+
+    #[test]
     fn masque_rejects_key_proof_and_http_proxy() {
         let key_proof = format!(
             "{}\n[connection]\ntransport = \"masque\"\ndevice_auth = \"key-proof\"\n",
@@ -2043,32 +2157,20 @@ env = { SYNTHETIC_SECRET = "synthetic-env-value" }
 
     const ACP_EXPORT: &str = "[exports.33333333-3333-4333-8333-333333333333]\ntype = \"http-forward\"\n\n[exports.33333333-3333-4333-8333-333333333333.acp]\nprofile = \"acp-http-v1\"\n\n[exports.33333333-3333-4333-8333-333333333333.acp.agent]\ncommand = \"/opt/synthetic/acp-agent\"\nargs = [\"agent\"]\nworkspace = \"/srv/synthetic-workspace\"\n";
 
-    /// M8-C12: a v0.1.0 configuration's `subscribe_ms` still parses, as a
-    /// deprecated alias; combined with a new key it is refused as ambiguous.
+    /// The single `subscribe_ms` of v0.1.0 is refused, with its line. The error
+    /// never copies a name out of the file.
     #[test]
-    fn a_v0_1_acp_subscribe_ms_is_accepted_as_a_deprecated_alias() {
-        let with_deadlines = |deadlines: &str| {
-            host(&valid_toml().replace(
-                "[exports.echo]\ntype = \"echo\"\ndevice_canary = \"fixture-one\"\n",
-                &format!(
-                    "{ACP_EXPORT}\n[exports.33333333-3333-4333-8333-333333333333.acp.deadlines]\n{deadlines}"
-                ),
-            ))
-        };
-        let config = RuntimeConfig::parse(&with_deadlines("subscribe_ms = 5000\n"))
-            .expect("the alias alone parses");
-        let acp = config.exports["33333333-3333-4333-8333-333333333333"]
-            .acp
-            .as_ref()
-            .expect("acp export");
-        assert!(acp.uses_deprecated_subscribe_ms());
-        assert!(
-            RuntimeConfig::parse(&with_deadlines(
-                "subscribe_ms = 5000\nsession_subscribe_ms = 300\n"
-            ))
-            .is_err(),
-            "the alias beside a new key is ambiguous"
-        );
+    fn a_v0_1_acp_subscribe_ms_is_refused_with_its_line() {
+        let error = RuntimeConfig::parse(&host(&valid_toml().replace(
+            "[exports.echo]\ntype = \"echo\"\ndevice_canary = \"fixture-one\"\n",
+            &format!(
+                "{ACP_EXPORT}\n[exports.33333333-3333-4333-8333-333333333333.acp.deadlines]\nsubscribe_ms = 5000\n"
+            ),
+        )))
+        .expect_err("the old name is refused")
+        .to_string();
+        assert!(error.contains("unknown field at line "), "{error}");
+        assert!(!error.contains("subscribe_ms"), "{error}");
     }
 
     #[test]

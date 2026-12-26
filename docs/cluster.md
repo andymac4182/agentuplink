@@ -119,6 +119,13 @@ session and the frozen stream context before confirming. A script cache
 miss keeps the original read start and deadline. Embedded catalogs that
 implement the individual reads can use the sequential trait default.
 
+A stream that renews its permission has that read repeated if Redis gives no
+answer: at most every 100 ms, and only until its present permission or the
+window of the challenge ends. Each repeat is a fresh read with the same
+checks. An error that is an answer, such as another Redis run, is final. A
+new stream's first read and a unary echo's are not repeated (T3C-67,
+[redis-gap.md](redis-gap.md)).
+
 On a negotiated [HTTP opening](protocol.md#reserved-http-openings), the exit
 can supply the random challenge seed on an earlier authenticated `OPENED`.
 The owner still executes this same atomic read for the new stream. It
@@ -496,18 +503,30 @@ Owner change is a different event: fresh ownership fencing and fresh sessions, w
 
 ### Idle identity confirmation
 
-A timeout on a background `resolve_device` lookup with no owner write
-can set a settled, empty session to `RecheckingIdentity`. Both current
-sockets must be live. No stream, opening request, recovery, scheduled
-rotation, pending writer or owner fence may require service during the
-check. The current credential and the safe part of the confirmed owner
+A background `resolve_device` lookup that gets no answer can set a
+settled, empty session to `RecheckingIdentity`. No answer is a reply that
+comes too late, a connection that is refused or lost, or a Redis that
+still loads its data (`LOADING`); any other failure ends the session
+(M6-C905). The round's lease renewal may have succeeded, may not have been
+sent for one of the same reasons, or may have lost its answer: the owner
+read below then tells which lease it left. Both current
+sockets must be live. No stream, opening request, recovery, rotation
+under way, pending writer or owner fence may require service during the
+check. A scheduled rotation that falls due meanwhile, or was put off
+before, starts after it.
+The current credential and the safe part of the confirmed owner
 lease must cover the entire check. The actor blocks echo, stream and
 HTTP admission, group selection, attachment and rotation for this
 session. A request already addressed to it can fail before dispatch.
 
-The same maintenance slot reads the device again and then the owner,
-in order, under one two-second absolute deadline. The actor checks the
-full session key and deadline again on receipt. A timely answer must
+The maintenance slot is free again by then. One script reads the device
+and its owner for up to 64 held sessions, all over one connection. While
+Redis is silent one such group asks for all of them, those whose hold ends
+first, each time for two seconds at most. Its first answer lets the others
+follow, eight groups at a time, so that a relay's 20,000 are confirmed well
+before their leases end, also with a Redis some milliseconds away. The
+actor checks the full session key and the deadline of the hold again on
+receipt, each session by itself. A timely answer must
 confirm the original credential, its validity duration, active device
 and identity, owner user, device version, epoch and exact owner token.
 Redis projects both credential timestamps onto the reader’s clock on
@@ -518,9 +537,37 @@ lease can only shorten. Traffic still requires normal per-request
 authorization. A failed confirmation ends the session, and a late
 result cannot unblock a successor.
 
+A session with open streams is held in the same way (M6-C906), with one
+rule more. While Redis is silent, the relay ends each stream 0.5 s after
+its permission ran out, and one that never had a permission as soon as the
+session is held. The caller gets the reset reason that lets it ask again,
+on the same session. So a device that only this relay can't check keeps an
+open stream for at most about 3 s after its last permission was given, or
+6 s with the longest `challenge_interval` (5 s). Redis counts as silent
+when the last answer about the [device change
+number](#the-device-change-number-m6-c900) was asked for more than 1.25 s
+ago; a catalog without that number holds no session with streams. A unary
+echo needs no permission for its answer, so a session with one is not held.
+
+Some sessions can't be held just then, mostly because their data connection is
+being replaced. Such a session goes on, and each tick asks for its device
+again while its lease lasts, under the same rule for streams: without a change
+number, one with streams ends. One with a unary echo, in a recovery or in an
+owner change ends with the first check that gets no answer, as before. No
+scheduled rotation starts while Redis is silent. If Redis gives no answer
+about the ticket of one that had started, only that attempt ends, which the
+connector has not heard of, and the data connection in use stays. At 20,000
+exits 67 rotations start each second, so a gap always meets some.
+
 Only an identity read gets this extra check. It never repeats a renewal
 or replays an application request. A lost renewal reply uses the
 separate owner reconciliation path below.
+
+No session outlives its lease, whatever is under way for it: 30 s after the
+last renewal that Redis confirmed, counted from when it was asked for, the next
+tick ends the session, and no renewal starts from then on. A device revoked
+while its relay hears nothing from Redis can stay connected that long, with no
+new request let through and its open streams ended with their permission.
 
 ## Atomic leases and device fencing
 
@@ -815,7 +862,7 @@ Each forwarding hop accounts for its own bounded buffers as well as the owner's 
 | Close message | 125 bytes, including close code and bounded reason | 133 bytes |
 | Keepalive | 0 bytes; any body is a frame error | 8 bytes |
 
-**Keepalive (kind 5)** is a record of the forwarded device-data stream only. The ingress relay sends one at the shorter of the 10-second device keepalive interval and one third of its configured peer idle timeout, whether or not the device is idle. The owner answers each one it receives with exactly one keepalive and never sends one unprompted; the ingress does not answer the answer, so the exchange cannot amplify. A keepalive is not device data: it does not enter the owner's session actor and touches no sequence, credit, or device-data counter. It is charged as an eight-byte record against the stream and connection budgets while in flight, and it is outside the control forwarding class, so idle data streams do not compete for the 16 control slots. Each send is bounded by the five-second record send budget like any other record; a peer that cannot take eight bytes in that time ends the carrier, as it would for a data record.
+**Keepalive (kind 5)** is a record of the forwarded device-data stream only. The ingress relay sends one at the shorter of the 10-second device keepalive interval and one third of its configured peer idle timeout, whether or not the device is idle. The owner answers each one it receives with exactly one keepalive and never sends one unprompted; the ingress does not answer the answer, so the exchange cannot amplify. A keepalive is not device data: it does not enter the owner's session actor and touches no sequence, credit, or device-data counter. It is charged as an eight-byte record against the stream and connection budgets while in flight, and it is outside the control forwarding class. Each send is bounded by the five-second record send budget like any other record; a peer that cannot take eight bytes in that time ends the carrier, as it would for a data record.
 
 Each relay reads a forwarded data stream while it waits to write to it, so two relays whose streams are full both ways never wait for each other (task row MPATH-10).
 
@@ -825,7 +872,9 @@ Compatibility: kind 5 is new. A relay that predates it rejects the record as an 
 
 Keep byte ceilings of 256 KiB (262,144 bytes) per peer stream and 8 MiB (8,388,608 bytes) per peer connection, with at most 128 concurrent request streams per peer. These budgets count encoded prefixes, queued bodies, and any in-progress reassembly reservation across both directions. A stream therefore holds at most three complete maximum-size data records (196,824 bytes); four would need 262,432 bytes and must block. A connection holds at most 127 such records (8,332,216 bytes); 128 would need 8,397,824 bytes and must block. The per-connection limit applies to the sum of all streams, not a full independent allocation for each stream.
 
-Reserve the complete record's charged size before reading/allocating its body, even when HTTP/3 splits it across many reads. Moving an owned buffer between parser and queue transfers its charge; any extra copy is charged separately. HTTP/3 implementation buffers, request-envelope allocations, task metadata, and socket windows need separate bounded budgets under the deployment-wide memory ceiling. Control forwarding has its own queue/admission class and may hold at most 16 queued records within a 64 KiB encoded-byte ceiling, whichever is reached first; two maximum control records already exceed that byte ceiling. Renewal messages retain their tighter 2 KiB limit and 32 KiB directional queue caps above.
+Over the TCP transports the HTTP/2 library also keeps the header of a request that its caller gave up before it was looked at. A connection may have eight times its streams of these before it ends (task row M7-C256): 1,024 at 128 streams, or about 16 MiB of headers in the worst case. That bound grows with the streams of a connection, so whoever raises their number checks it again.
+
+Reserve the complete record's charged size before reading/allocating its body, even when HTTP/3 splits it across many reads. Moving an owned buffer between parser and queue transfers its charge; any extra copy is charged separately. HTTP/3 implementation buffers, request-envelope allocations, task metadata, and socket windows need separate bounded budgets under the deployment-wide memory ceiling. Control forwarding has its own queue/admission class: each stream may hold at most 16 queued records within a 64 KiB encoded-byte ceiling, whichever is reached first; two maximum control records already exceed that byte ceiling. The class is counted for each stream and not for the connection, because every forwarded request begins with a control record, its envelope, and would otherwise be refused for what others hold (task row M7-C255). A request that finds no room for its envelope was not sent, and its caller is told so. Renewal messages retain their tighter 2 KiB limit and 32 KiB directional queue caps above.
 
 Read from an upstream body only when downstream credit and queue space exist. HTTP/3 flow control does not replace per-user/device limits or application credits. Reserve bounded room for terminal errors/cancellation; a saturated file transfer cannot prevent cancellation from being processed. Rate-limit rejected opens and authentication failures so they cannot exhaust tracing or CPU budgets.
 

@@ -63,7 +63,10 @@ async fn run_with_cleanup(
 ) -> Result<()> {
     let deadline = Instant::now() + budget;
     let limits = RelayLimits {
-        max_pending_operations: 8,
+        // One device may have eight requests open. The relay needs twice as
+        // many permits, or it keeps the last ones for other devices (LOSS-08).
+        max_pending_operations: 16,
+        max_pending_operations_per_owner: 8,
         ..RelayLimits::default()
     };
     let (consumer_addr, device_addr) =

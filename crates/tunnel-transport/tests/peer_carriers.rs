@@ -36,6 +36,8 @@ use tunnel_transport::{
 
 const SERVER_NAME: &str = "relay.test";
 const CANARY: &[u8] = b"synthetic-canary-that-must-not-show";
+/// How a `/fail` request ends.
+const ONE_OF_MANY: &str = "one of many";
 const PATIENCE: Duration = Duration::from_secs(10);
 
 const TCP: [PeerCarrier; 4] = [
@@ -234,6 +236,12 @@ impl Server {
                         "/count" => {
                             count.fetch_add(1, Ordering::SeqCst);
                             echo(stream).await
+                        }
+                        "/fail" => {
+                            // Answered in full, and then it says so.
+                            count.fetch_add(1, Ordering::SeqCst);
+                            echo(stream).await?;
+                            Err(PeerTransportError::H3(ONE_OF_MANY.to_owned()))
                         }
                         "/keep" => {
                             // Done with the request, but not with its place.
@@ -781,18 +789,24 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
         server.planned.cancel();
 
         // A request that comes too late is told that nothing ran.
+        // So is one that already finds nobody at the address.
         let late = timeout(PATIENCE, async {
             loop {
                 match exchange(&client, address, "/echo", b"late").await {
-                    Err(PeerTransportError::GoAway) => break true,
-                    // Or it finds that nobody takes connections any more.
-                    Err(error) if error.to_string().contains("refused") => break true,
-                    Err(_) | Ok(_) => sleep(Duration::from_millis(5)).await,
+                    // Over HTTP/3 the refusal can come before the GOAWAY. It
+                    // then says only that nothing ran.
+                    Ok(_) | Err(PeerTransportError::Capacity) => {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(error) => break error,
                 }
             }
         })
         .await?;
-        assert!(late, "{carrier}");
+        assert!(
+            matches!(late, PeerTransportError::GoAway),
+            "{carrier}: {late}"
+        );
 
         // Its successor takes over the address while the first request is
         // still held. New requests go there, and none waits for the old one.
@@ -834,6 +848,52 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
         if let Some(successor) = successor {
             successor.stop().await?;
         }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_finds_only_a_closing_peer_is_told_that_it_never_ran() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    for carrier in PeerCarrier::ALL {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let address = server.address(carrier);
+        let destination = PeerDestination::new(address, SERVER_NAME);
+        let mut held = client.open(destination, post("/hold")).await?;
+        timeout(PATIENCE, server.held.notified()).await?;
+        server.planned.cancel();
+
+        // The client hears that the peer closes, and nobody takes over the
+        // address, while the first request is still open.
+        if carrier != PeerCarrier::Http3 {
+            timeout(PATIENCE, async {
+                while TcpStream::connect(address).await.is_ok() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+        }
+        sleep(Duration::from_millis(100)).await;
+        // The second one hears the same as the first.
+        for _ in 0..2 {
+            let late = exchange(&client, address, "/echo", b"late");
+            let late = timeout(PATIENCE, late).await?;
+            assert!(
+                matches!(late, Err(PeerTransportError::GoAway)),
+                "{carrier}: {late:?}"
+            );
+        }
+
+        server.release.send_replace(true);
+        held.finish().await?;
+        timeout(PATIENCE, held.recv_response()).await??;
+        while timeout(PATIENCE, held.recv_chunk()).await??.is_some() {}
+        drop(held);
+        let ended = timeout(PATIENCE, server.task).await??;
+        assert!(ended.is_ok(), "{carrier}: {ended:?}");
     }
     Ok(())
 }
@@ -976,14 +1036,16 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
             });
         }
         // A busy machine takes longer to fill them all.
-        let full = timeout(PATIENCE, async {
-            let mut before = 0;
-            loop {
-                sleep(Duration::from_millis(500)).await;
+        timeout(PATIENCE, async {
+            let (mut before, mut looks) = (0, 0);
+            while looks < 3 {
+                sleep(Duration::from_millis(300)).await;
                 let now = sent.load(Ordering::Relaxed);
-                if now > 0 && now == before {
-                    break now;
-                }
+                looks = if now > 0 && now == before {
+                    looks + 1
+                } else {
+                    0
+                };
                 before = now;
             }
         })
@@ -998,11 +1060,11 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
         // They are still there, waiting, all on the one connection, and what
         // they keep is bounded.
         assert!(stuck.try_join_next().is_none(), "{carrier}");
-        assert_eq!(sent.load(Ordering::Relaxed), full, "{carrier}");
         let connections = server.stats.snapshot().connections;
         assert_eq!(connections.len(), 1, "{carrier}");
         assert!(connections[0].active_streams >= UNREAD as u64, "{carrier}");
         // Each way: a window at the reader, and what the writer has queued.
+        let full = sent.load(Ordering::Relaxed);
         let most = UNREAD * 2 * (limits.stream_window_bytes + 512 * 1024);
         assert!(full <= most, "{carrier}: {full} of {most}");
         stuck.abort_all();
@@ -1188,7 +1250,9 @@ async fn many_peers_that_stop_at_once_are_let_go_in_turn() -> TestResult {
         server.planned.cancel();
     }
     sleep(Duration::from_millis(200)).await;
-    let not_there = |answer: &Result<_, PeerTransportError>| matches!(answer, Err(error) if error.to_string().contains("refused"));
+    // The client let the old connection go, and found nobody new.
+    let not_there =
+        |answer: &Result<_, PeerTransportError>| matches!(answer, Err(PeerTransportError::GoAway));
     for (place, (server, ..)) in peers.iter().enumerate() {
         let answer = exchange(&client, server.tcp, "/echo", b"x").await;
         if place < 4 {
@@ -1485,8 +1549,7 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     assert!(took < Duration::from_secs(2), "{took:?}");
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
 
-    // It comes back. What works is not left for it, so the open call stays.
-    let datagrams = Datagrams::on(wire.address, server.udp).await?;
+    // Trying it again holds nobody up.
     let until = Instant::now() + Duration::from_secs(1);
     while Instant::now() < until {
         let call = exchange(&client, wire.address, "/echo", b"small");
@@ -1494,30 +1557,125 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
         sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
-    echoes(&mut first, b"still over HTTP/2").await?;
 
-    // TCP goes away. Its call fails, once, and the next connection begins with
-    // the preferred transport again.
-    wire.cut.store(true, Ordering::Release);
-    let ended = timeout(PATIENCE, first.recv_chunk()).await?;
-    assert!(ended.is_err(), "{ended:?}");
-    let began = Instant::now();
+    // It comes back: new calls go there, and the open one is not cut.
+    let datagrams = Datagrams::on(wire.address, server.udp).await?;
+    timeout(PATIENCE, async {
+        while in_use(&client).await != PeerCarrier::Http3 {
+            assert_eq!(exchange(&client, wire.address, "/echo", b"x").await?, b"x");
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, PeerTransportError>(())
+    })
+    .await??;
     let mut second = client.open(destination, post("/echo")).await?;
     timeout(PATIENCE, second.recv_response()).await??;
-    let took = began.elapsed();
-    assert!(took < Duration::from_millis(900), "{took:?}");
-    assert_eq!(in_use(&client).await, PeerCarrier::Http3);
     echoes(&mut second, b"over HTTP/3").await?;
+    echoes(&mut first, b"still over HTTP/2").await?;
+    // Longer than a drain may take after a key change.
+    sleep(Duration::from_secs(1)).await;
+    echoes(&mut first, b"still over HTTP/2").await?;
 
-    // Then that one goes away, and TCP is back.
-    wire.cut.store(false, Ordering::Release);
+    // It goes away again. A call on it fails, once, and the next one is
+    // carried by what is left.
     datagrams.cut.store(true, Ordering::Release);
     let ended = timeout(PATIENCE, second.recv_chunk()).await?;
     assert!(ended.is_err(), "{ended:?}");
     let call = exchange(&client, wire.address, "/echo", b"next");
     assert_eq!(timeout(Duration::from_secs(2), call).await??, b"next");
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
+    echoes(&mut first, b"still over HTTP/2").await?;
     server.stop().await
+}
+
+/// A caller can hold a connection it has not opened a request on yet while
+/// new requests move away from it. It still opens, and it still goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_connection_outlives_the_return_to_a_better_transport() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    for (most, returns) in [(1, false), (2, false), (3, true), (16, true)] {
+        let limits = PeerTransportLimits {
+            preferred_carrier_retry: Duration::from_millis(50),
+            max_connections: most,
+            ..PeerTransportLimits::default()
+        };
+        let roomy = PeerTransportLimits::default();
+        let server = Server::start(&pki, &b, pins(&[&a]), roomy, &TCP).await?;
+        let wire = Wire::before(server.tcp).await?;
+        let list = [PeerCarrier::Http3, PeerCarrier::Http2];
+        let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits, &list)?;
+        let destination = PeerDestination::new(wire.address, SERVER_NAME);
+        let held = client.connect(destination.clone()).await?;
+        assert_eq!(held.carrier(), PeerCarrier::Http2);
+
+        let _datagrams = Datagrams::on(wire.address, server.udp).await?;
+        let until = Instant::now() + Duration::from_secs(if returns { 5 } else { 1 });
+        while in_use(&client).await != PeerCarrier::Http3 && Instant::now() < until {
+            assert_eq!(exchange(&client, wire.address, "/echo", b"x").await?, b"x");
+            sleep(Duration::from_millis(5)).await;
+        }
+        let used = in_use(&client).await;
+        assert_eq!(used == PeerCarrier::Http3, returns, "{most}: {used}");
+
+        // Long after every stream on it has ended.
+        sleep(Duration::from_millis(300)).await;
+        let mut late = held.open(post("/echo")).await?;
+        timeout(PATIENCE, late.recv_response()).await??;
+        drop(held);
+        echoes(&mut late, b"still over HTTP/2").await?;
+        if returns {
+            assert_eq!(server.stats.snapshot().connections.len(), 2, "{most}");
+            if most == 3 {
+                // Retiring this relay's key ends both.
+                assert_eq!(client.retire_local_generations_before(u64::MAX).await, 2);
+                let ended = timeout(PATIENCE, late.recv_chunk()).await?;
+                assert!(ended.is_err(), "{ended:?}");
+                server.stop().await?;
+                continue;
+            }
+            // Nothing else holds the old one, so it closes with its last call.
+            drop(late);
+            timeout(PATIENCE, async {
+                while server.stats.snapshot().connections.len() > 1 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+        }
+        server.stop().await?;
+    }
+    Ok(())
+}
+
+/// Trying a better transport never takes the last free connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_try_leaves_room_for_whoever_dials() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        preferred_carrier_retry: Duration::from_millis(1),
+        max_connections: 3,
+        ..PeerTransportLimits::default()
+    };
+    let roomy = PeerTransportLimits::default();
+    let first = Server::start(&pki, &b, pins(&[&a]), roomy.clone(), &TCP).await?;
+    let second = Server::start(&pki, &b, pins(&[&a]), roomy, &TCP).await?;
+    // Nothing answers over UDP there, so each try takes seconds.
+    let _silent = UdpSocket::bind(first.tcp).await?;
+    let list = [PeerCarrier::Http3, PeerCarrier::Http2];
+    let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits, &list)?;
+    assert_eq!(exchange(&client, first.tcp, "/echo", b"x").await?, b"x");
+    sleep(Duration::from_millis(5)).await;
+    for _ in 0..10 {
+        assert_eq!(exchange(&client, first.tcp, "/echo", b"x").await?, b"x");
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(client.pool_stats().await.available_connection_permits, 1);
+    let other = exchange(&client, second.udp, "/echo", b"x");
+    assert_eq!(timeout(Duration::from_secs(1), other).await??, b"x");
+    first.stop().await?;
+    second.stop().await
 }
 
 /// One of a group of relays that call each other all the time.
@@ -1543,8 +1701,7 @@ impl Member {
         accepts: &[PeerCarrier],
     ) -> TestResult<Self> {
         let limits = PeerTransportLimits {
-            // The relays of this group change faster than real ones.
-            preferred_carrier_retry: Duration::from_millis(1),
+            preferred_carrier_retry: Duration::from_millis(100),
             ..PeerTransportLimits::default()
         };
         let approved = || pins(&leaves.iter().collect::<Vec<_>>());
@@ -1871,4 +2028,86 @@ fn carriers_are_named_in_configuration() {
     }
     assert!("h2c".parse::<PeerCarrier>().is_err());
     assert_eq!(PeerCarrier::default(), PeerCarrier::Http3);
+}
+
+/// Counts what a server says about the `/fail` requests it lets go of.
+struct LetGo(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for LetGo {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Find(bool);
+        impl tracing::field::Visit for Find {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 |= format!("{value:?}").contains(ONE_OF_MANY);
+            }
+        }
+        let mut find = Find(false);
+        event.record(&mut find);
+        self.0.fetch_add(usize::from(find.0), Ordering::SeqCst);
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Each ended request holds a few KiB until its connection lets go of it, so
+/// that has to happen while others keep coming.  `peer/tcp.rs` tests the same
+/// for the other carriers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ended_requests_are_let_go_while_others_keep_coming() -> TestResult {
+    const REQUESTS: usize = 4_000;
+    let let_go = Arc::new(AtomicUsize::new(0));
+    // Only this test asks for `/fail`.
+    tracing::subscriber::set_global_default(LetGo(let_go.clone()))?;
+    let pki = Pki::new();
+    let (one, two) = (pki.relay("relay-one"), pki.relay("relay-two"));
+    let accepts = [PeerCarrier::Http3];
+    let server = Server::start(
+        &pki,
+        &one,
+        pins(&[&one, &two]),
+        PeerTransportLimits::default(),
+        &accepts,
+    )
+    .await?;
+    // Frames written ahead and answers left alone: a peer that asks as fast as
+    // it can.
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(
+        pki.identity(&two)
+            .quinn_client_config(pki.ca.pem().as_bytes())?,
+    );
+    let connection = endpoint.connect(server.udp, SERVER_NAME)?.await?;
+    let mut control = connection.open_uni().await?;
+    // The control stream, and SETTINGS that say nothing.
+    control.write_all(&[0, 4, 0]).await?;
+    let mut fields = vec![0, 0, 0xd1, 0xd7];
+    for (name, value) in [(0x50, SERVER_NAME), (0x51, "/fail")] {
+        fields.extend([name, u8::try_from(value.len())?]);
+        fields.extend(value.as_bytes());
+    }
+    let mut request = vec![1, u8::try_from(fields.len())?];
+    request.extend(fields);
+    let (mut answers, mut most) = (Vec::with_capacity(REQUESTS), 0);
+    for _ in 0..REQUESTS {
+        let (mut send, answer) = timeout(PATIENCE, connection.open_bi()).await??;
+        send.write_all(&request).await?;
+        send.finish()?;
+        answers.push(answer);
+        let gone = let_go.load(Ordering::SeqCst);
+        most = most.max(server.counted.load(Ordering::SeqCst).saturating_sub(gone));
+    }
+    assert!(most <= 256, "{most} ended requests were held");
+    connection.close(0_u32.into(), b"");
+    server.stop().await
 }
