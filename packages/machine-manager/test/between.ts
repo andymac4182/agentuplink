@@ -145,26 +145,29 @@ async function happens(situation: string, name: string, step: number, isSlow: bo
   }
 }
 
-describe('between two steps', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is not set', concurrency: 16 }, () => {
-  for (const situation of Object.keys(SITUATIONS)) {
-    for (const name of events.keys()) {
-      for (const isSlow of [false, true]) {
-        it(`${situation}: ${name}${isSlow ? ', and another worker' : ''}`, async () => {
-          const wrong: string[] = [];
-          for (let step = 1; ; step += 1) {
-            try {
-              if (!(await happens(situation, name, step, isSlow))) {
-                break;
+/** One of `parts` that run at the same time, since there are thousands of cases. */
+export function betweenSteps(part: number, parts: number): void {
+  describe(`between two steps, ${part} of ${parts}`, { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is not set', concurrency: 16 }, () => {
+    for (const situation of Object.keys(SITUATIONS).filter((_, count) => count % parts === part - 1)) {
+      for (const name of events.keys()) {
+        for (const isSlow of [false, true]) {
+          it(`${situation}: ${name}${isSlow ? ', and another worker' : ''}`, async () => {
+            const wrong: string[] = [];
+            for (let step = 1; ; step += 1) {
+              try {
+                if (!(await happens(situation, name, step, isSlow))) {
+                  break;
+                }
+              } catch (error) {
+                wrong.push(error instanceof Error ? error.message : String(error));
               }
-            } catch (error) {
-              wrong.push(error instanceof Error ? error.message : String(error));
+              assert.ok(step < 200);
             }
-            assert.ok(step < 200);
-          }
-          assert.deepEqual(wrong, []);
-        });
+            assert.deepEqual(wrong, []);
+          });
+        }
       }
     }
-  }
-  after(() => console.log(`${cases} cases`));
-});
+    after(() => console.log(`${cases} cases`));
+  });
+}
