@@ -238,15 +238,49 @@ fn summary(samples: &[Sample], from: u64, to: u64, group: Option<usize>) -> serd
     })
 }
 
+/// Whom the loss of the first relay of the first group reached: requests for
+/// the exits it had, those for others that a caller sent to it, and the rest.
+fn by_whom(samples: &[Sample], exits: &[Arc<Exit>], from: u64, to: u64) -> serde_json::Value {
+    let lost: Vec<_> = exits.iter().map(|it| lost_its_session(it, from)).collect();
+    let whose = |it: &Sample| match lost.get(it.exit) {
+        Some(true) => 0,
+        _ if it.relay == 0 => 1,
+        _ => 2,
+    };
+    let of = |who: usize| {
+        let theirs = samples
+            .iter()
+            .filter(|it| it.group == 0 && whose(it) == who);
+        let theirs: Vec<_> = theirs.cloned().collect();
+        let mut failed = BTreeMap::new();
+        for it in &theirs {
+            if it.status != 200 && (from..to).contains(&it.at) {
+                let second = format!("{:03}", (it.at - from) / 1_000);
+                *failed.entry(second).or_insert(0) += 1;
+            }
+        }
+        json!({"failed_by_second": failed, "all": summary(&theirs, from, to, None)})
+    };
+    json!({
+        "exits_of_the_lost_relay": of(0),
+        "other_exits_asked_at_the_lost_relay": of(1),
+        "other_exits_asked_elsewhere": of(2),
+    })
+}
+
+/// Over TCP some notice before the end of the process is seen here.
+fn lost_its_session(exit: &Exit, stopped: u64) -> bool {
+    let lost = exit.lost_at.load(Relaxed);
+    lost > 0 && lost + 1_000 >= stopped
+}
+
 /// What the way back of each exit that lost its session was made of: until it
 /// noticed, while the lost relay's claim still refused it, and from then on.
 fn way_back(exits: &[Arc<Exit>], stopped: u64) -> serde_json::Value {
     let moved: Vec<_> = exits
         .iter()
-        // Over TCP some notice before the end of the process is seen here.
         .filter(|it| {
-            let lost = it.lost_at.load(Relaxed);
-            lost + 1_000 >= stopped && it.ready_at.load(Relaxed) > lost
+            lost_its_session(it, stopped) && it.ready_at.load(Relaxed) > it.lost_at.load(Relaxed)
         })
         .collect();
     let spread = |of: &dyn Fn(&Exit) -> u64| {
@@ -632,6 +666,7 @@ pub async fn run() -> Outcome {
         "after": summary(&samples, stopped, ended, None),
         "after_in_the_first_group": summary(&samples, stopped, ended, Some(0)),
         "after_in_the_others": summary(&samples, stopped, ended, Some(1)),
+        "after_by_whom": by_whom(&samples, &all_exits[0], stopped, ended),
         "last_10_seconds": summary(&samples, ended.saturating_sub(10_000), ended, None),
         "every_second_answered_failed_p50_p95_why": course(&samples, stopped, ended),
         "most_waiting_at_once": waiting.most.load(Relaxed),
