@@ -9,25 +9,54 @@
 //!
 //! [`DEVICE_CONTROL_IDLE_TIMEOUT`]: tunnel_protocol::DEVICE_CONTROL_IDLE_TIMEOUT
 
-use std::{sync::Arc, time::Duration};
-use tokio::{sync::Notify, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+
+use futures_util::task::AtomicWaker;
+use tokio::time::Instant;
 
 /// Several round trips on a far link, and time for one lost packet.
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
 /// Shared by a session and the task that owns its control socket.
+///
+/// Only that task waits for a question, so its waiting takes no room in it.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SilenceCheck(Arc<Notify>);
+pub(crate) struct SilenceCheck(Arc<Question>);
+
+#[derive(Debug, Default)]
+struct Question {
+    asked: AtomicBool,
+    task: AtomicWaker,
+}
 
 impl SilenceCheck {
     /// Another connection for this device has just been refused.
     pub(crate) fn ask(&self) {
-        self.0.notify_one();
+        self.0.asked.store(true, Ordering::Release);
+        self.0.task.wake();
     }
 
-    /// Resolves once for each time asked, or for several at once. Cancel-safe.
+    /// Ready once for each time asked, or for several at once.
+    pub(crate) fn poll_asked(&self, cx: &mut Context<'_>) -> Poll<()> {
+        // Registered before the look, so a question in between wakes the task.
+        self.0.task.register(cx.waker());
+        if self.0.asked.swap(false, Ordering::Acquire) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// As [`Self::poll_asked`]. Cancel-safe.
     pub(crate) async fn asked(&self) {
-        self.0.notified().await;
+        std::future::poll_fn(|cx| self.poll_asked(cx)).await;
     }
 }
 
