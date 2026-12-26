@@ -1052,7 +1052,10 @@ const LISTEN_BACKLOG: u32 = 4_096;
 
 /// How long a connection may wait for its handshake to start. A device gives
 /// up after ten seconds, and the handshake has to fit in too.
-const HANDSHAKE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+///
+/// The public listener's is the same. In a crowd all times up to the longest
+/// patience are taken, and whoever has less would find none.
+const HANDSHAKE_PATIENCE: std::time::Duration = tunnel_rush::PATIENCE;
 
 /// Open a public listener.
 ///
