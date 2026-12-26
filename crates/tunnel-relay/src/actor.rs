@@ -429,6 +429,30 @@ const CONNECTION_HISTORY_EXHAUSTED: &str = "CONNECTION_HISTORY_EXHAUSTED";
 /// lease first, while the cursor advances only when a recheck is dispatched.
 const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 64;
 
+/// Upper bound on devices whose admission is asking Redis at once.  The
+/// others wait, first come first served, so when more join than Redis can
+/// take each waits longer, and no command runs into its deadline behind
+/// theirs (M6-C893).  Every call of an admission waits for at most two disk
+/// syncs, so 64 of them are more than 1,000 admissions a second with a disk
+/// that takes 10 ms.
+const MAX_ADMISSIONS_IN_FLIGHT: usize = 64;
+
+/// Nothing has been claimed for such a device, so it finds no owner in its way
+/// when it comes back.
+const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it waited");
+
+/// A device's turn to be admitted, or an error if it leaves before that.
+async fn admission_turn<T>(
+    turns: Arc<tokio::sync::Semaphore>,
+    response: &mut oneshot::Sender<T>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, RelayError> {
+    tokio::select! {
+        biased;
+        () = response.closed() => Err(DEVICE_LEFT),
+        turn = turns.acquire_owned() => turn.map_err(|_| RelayError::Shutdown),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MaintenanceAuthorityOperation {
     RenewOwner,
@@ -5933,6 +5957,7 @@ impl RelayHandle {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
+            admission_turns: Arc::new(tokio::sync::Semaphore::new(MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
@@ -7292,6 +7317,8 @@ struct RelayActor {
     /// includes a round whose session was closed or replaced before its stale
     /// result arrives, so the hard cap cannot be exceeded during churn.
     maintenance_in_flight: usize,
+    /// [`MAX_ADMISSIONS_IN_FLIGHT`] turns.
+    admission_turns: Arc<tokio::sync::Semaphore>,
     /// Bounded relay-local latches for rotation deadlines that caused a
     /// fail-closed session removal.  These survive owner/session cleanup so a
     /// diagnostic reader cannot confuse an absent session with an unobserved
@@ -8104,7 +8131,7 @@ impl RelayActor {
         &mut self,
         identity: TlsIdentity,
         hello: ControlMessage,
-        response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
+        mut response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
     ) {
         if !matches!(identity.role(), CertificateRole::Device { .. }) {
             let _ = response.send(Err(RelayError::Unauthorized));
@@ -8184,8 +8211,10 @@ impl RelayActor {
                 .cloned()
                 .map(OwnerClaimCleanup::new),
         );
+        let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
+                let _turn = admission_turn(turns, &mut response).await?;
                 let at = Utc::now();
                 let device_identity = catalog
                     .resolve_device(&spki, at)
@@ -8213,6 +8242,9 @@ impl RelayActor {
                     session_id,
                     lease_expires_at,
                 };
+                if response.is_closed() {
+                    return Err(DEVICE_LEFT.into());
+                }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
                     Ok(claim) => {
@@ -8303,7 +8335,7 @@ impl RelayActor {
         device: DeviceIdentity,
         spki: String,
         hello: Hello,
-        response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
+        mut response: oneshot::Sender<Result<ControlRegistration, RelayError>>,
     ) {
         if device.spki_fingerprint != spki
             || !device.device_active
@@ -8366,8 +8398,10 @@ impl RelayActor {
                 .cloned()
                 .map(OwnerClaimCleanup::new),
         );
+        let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
+                let _turn = admission_turn(turns, &mut response).await?;
                 let at = Utc::now();
                 let session_id = wire::random_token();
                 let lease_expires_at = at
@@ -8382,6 +8416,9 @@ impl RelayActor {
                     session_id,
                     lease_expires_at,
                 };
+                if response.is_closed() {
+                    return Err(DEVICE_LEFT.into());
+                }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
                     Ok(claim) => {
@@ -26459,6 +26496,7 @@ mod stream_identity_tests {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
+            admission_turns: Arc::new(tokio::sync::Semaphore::new(super::MAX_ADMISSIONS_IN_FLIGHT)),
             maintenance_cursor: None,
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),

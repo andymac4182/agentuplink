@@ -1,0 +1,231 @@
+//! M6-C893: a device that closes its socket while it waits for admission is
+//! not admitted. Admitting it left an owner claim and a session that turned
+//! the same device away when it came back.
+
+use std::{sync::Arc, time::Duration};
+
+use axum::{Router, extract::WebSocketUpgrade, routing::any};
+use chrono::{Duration as ChronoDuration, Utc};
+use futures_util::{SinkExt, StreamExt};
+use tokio::{net::TcpListener, sync::watch, time::timeout};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tunnel_catalog::{
+    ApprovedJwk, Catalog, CatalogFixture, CredentialRecord, FixtureDevice, MembershipRecord,
+    MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, TenantRecord, UserRecord,
+};
+use tunnel_protocol::{ControlMessage, Hello};
+use uuid::Uuid;
+
+use super::{
+    gated_catalog::{DEVICES, GatedCatalog},
+    handle_control, masque, wire,
+};
+use crate::{RelayHandle, config::RelayOptions};
+
+const BUDGET: Duration = Duration::from_secs(20);
+const TENANT: Uuid = Uuid::from_u128(0x8930_0000_0000_0000_0000_0000_0000_0001);
+const USER: Uuid = Uuid::from_u128(0x8930_0000_0000_0000_0000_0000_0000_0002);
+const DEVICE: Uuid = Uuid::from_u128(0x8930_0000_0000_0000_0000_0000_0000_0003);
+
+fn oidc_verifier() -> Arc<OidcVerifier> {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC signing key");
+    let approved = ApprovedJwk::from_ed25519_der("leaving", key.public_key_raw())
+        .expect("OIDC verification key");
+    let config = OidcConfig::new(
+        "https://leaving-issuer.example",
+        ["leaving".to_owned()],
+        vec![approved],
+    )
+    .expect("OIDC config");
+    Arc::new(OidcVerifier::new(config).expect("OIDC verifier"))
+}
+
+fn identity() -> tunnel_transport::TlsIdentity {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("synthetic key");
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
+    params.subject_alt_names.push(rcgen::SanType::URI(
+        format!("urn:agent-tunnel:device:{DEVICE}")
+            .try_into()
+            .expect("URI"),
+    ));
+    let certificate = params.self_signed(&key).expect("synthetic certificate");
+    tunnel_transport::leaf_identity_from_der(certificate.der()).expect("device identity")
+}
+
+fn fixture(spki: &str) -> CatalogFixture {
+    let now = Utc::now();
+    CatalogFixture {
+        tenants: vec![TenantRecord {
+            tenant_id: TENANT,
+            display_name: "leaving".to_owned(),
+            active: true,
+        }],
+        users: vec![UserRecord {
+            user_id: USER,
+            display_name: "leaving".to_owned(),
+        }],
+        memberships: vec![MembershipRecord {
+            tenant_id: TENANT,
+            user_id: USER,
+            role: MembershipRole::Member,
+            active: true,
+        }],
+        devices: vec![FixtureDevice {
+            tenant_id: TENANT,
+            device_id: DEVICE,
+            owner_user_id: USER,
+            display_name: "leaving".to_owned(),
+            active: true,
+            last_seen_at: Some(now),
+        }],
+        credentials: vec![CredentialRecord {
+            tenant_id: TENANT,
+            device_id: DEVICE,
+            credential_id: Uuid::from_u128(0x8930_0000_0000_0000_0000_0000_0000_0004),
+            spki_fingerprint: spki.to_owned(),
+            serial: Some("leaving".to_owned()),
+            not_before: now - ChronoDuration::seconds(1),
+            expires_at: now + ChronoDuration::minutes(5),
+            revoked_at: None,
+            active: true,
+        }],
+        ..CatalogFixture::default()
+    }
+}
+
+struct Stage {
+    catalog: Arc<GatedCatalog>,
+    handle: RelayHandle,
+    url: String,
+    /// How many sockets the relay is done with.
+    ended: watch::Receiver<usize>,
+}
+
+impl Stage {
+    async fn start() -> Self {
+        let identity = identity();
+        let memory = Arc::new(MemoryCatalog::new());
+        memory
+            .seed_fixture(&fixture(&identity.spki_sha256().to_hex()))
+            .await
+            .expect("seed");
+        let catalog = Arc::new(GatedCatalog::new(memory));
+        let handle = RelayHandle::spawn(RelayOptions::new(oidc_verifier()), catalog.clone());
+        let (ended_tx, ended) = watch::channel(0);
+        let relay = handle.clone();
+        let router = Router::new().route(
+            "/",
+            any(move |upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(move |socket| async move {
+                    let socket = masque::DeviceSocket::WebSocket(Box::new(socket));
+                    handle_control(socket, identity, relay, None, BUDGET).await;
+                    ended_tx.send_modify(|ended| *ended += 1);
+                })
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("ws://{}/", listener.local_addr().expect("address"));
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Self {
+            catalog,
+            handle,
+            url,
+            ended,
+        }
+    }
+
+    async fn hello(
+        &self,
+        name: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let (mut socket, _) = connect_async(&self.url).await.expect("connect");
+        let mut hello = Hello::new(
+            name.to_owned(),
+            DEVICE.to_string(),
+            u16::from(crate::PROTOCOL_MAJOR),
+            0,
+        );
+        hello.features = vec![
+            wire::M1_PROFILE_FEATURE.to_owned(),
+            wire::ORDERED_ROTATION_FEATURE.to_owned(),
+            "echo".to_owned(),
+        ];
+        let hello = wire::encode_control_message(&ControlMessage::Hello(hello)).expect("HELLO");
+        socket
+            .send(Message::Text(hello.into()))
+            .await
+            .expect("send HELLO");
+        socket
+    }
+}
+
+#[tokio::test]
+async fn a_device_that_leaves_while_it_waits_is_not_admitted() {
+    let mut stage = Stage::start().await;
+    stage.catalog.hold(DEVICES);
+    let socket = stage.hello("leaves").await;
+    stage.catalog.until_held(1).await;
+    drop(socket);
+    timeout(BUDGET, stage.ended.wait_for(|ended| *ended == 1))
+        .await
+        .expect("the relay sees that the device left, though Redis is silent")
+        .expect("stage");
+    stage.catalog.release(DEVICES);
+
+    // It comes back and finds nothing in its way.
+    let mut back = None;
+    for _ in 0..100 {
+        let mut socket = stage.hello("returns").await;
+        let first = timeout(BUDGET, socket.next()).await.expect("an answer");
+        if let Some(Ok(Message::Text(text))) = first {
+            back = Some((socket, text));
+            break;
+        }
+        // Its first attempt is still being taken away.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_socket, text) = back.expect("admitted");
+    assert!(matches!(
+        wire::parse_control(text.as_bytes()),
+        Ok(ControlMessage::Welcome(_))
+    ));
+    assert_eq!(
+        stage.catalog.claims(),
+        1,
+        "only the device that stayed claimed"
+    );
+    stage.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn what_a_device_sends_before_it_is_admitted_is_kept() {
+    let stage = Stage::start().await;
+    stage.catalog.hold(DEVICES);
+    let mut socket = stage.hello("early").await;
+    stage.catalog.until_held(1).await;
+    socket
+        .send(Message::Ping("are you there".into()))
+        .await
+        .expect("ping");
+    let pong = timeout(BUDGET, socket.next()).await.expect("an answer");
+    assert!(matches!(pong, Some(Ok(Message::Pong(_)))), "{pong:?}");
+    // Not a control message, so the relay ends the socket once it reads it.
+    socket
+        .send(Message::Text("not a message".into()))
+        .await
+        .expect("early text");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stage.catalog.release(DEVICES);
+    let first = timeout(BUDGET, socket.next()).await.expect("an answer");
+    assert!(
+        matches!(first, Some(Ok(Message::Text(_)))),
+        "the WELCOME comes first: {first:?}"
+    );
+    let mut ended = stage.ended.clone();
+    timeout(BUDGET, ended.wait_for(|ended| *ended == 1))
+        .await
+        .expect("the early message is read after the WELCOME")
+        .expect("stage");
+    stage.handle.shutdown().await;
+}

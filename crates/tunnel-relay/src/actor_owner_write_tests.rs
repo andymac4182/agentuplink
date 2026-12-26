@@ -1223,3 +1223,40 @@ async fn a_release_waiting_on_the_authority_does_not_hold_relay_shutdown() {
         Some("retry-shutdown")
     );
 }
+
+#[tokio::test]
+async fn joining_devices_take_turns_and_one_that_leaves_gives_its_turn_up() {
+    let turns = Arc::new(tokio::sync::Semaphore::new(1));
+    let (mut first, _first_waits) = oneshot::channel::<()>();
+    let held = super::admission_turn(Arc::clone(&turns), &mut first)
+        .await
+        .expect("a free turn");
+
+    let (order_tx, mut order) = mpsc::channel(4);
+    let mut waiting = Vec::new();
+    let mut receivers = Vec::new();
+    for index in 0..4 {
+        let (mut response, receiver) = oneshot::channel::<()>();
+        receivers.push(Some(receiver));
+        let (turns, order) = (Arc::clone(&turns), order_tx.clone());
+        waiting.push(tokio::spawn(async move {
+            let turn = super::admission_turn(turns, &mut response).await;
+            if turn.is_ok() {
+                order.try_send(index).expect("room for each");
+            }
+            turn.is_ok()
+        }));
+        tokio::task::yield_now().await;
+    }
+    receivers[1] = None;
+    assert!(
+        !(&mut waiting[1]).await.expect("the one that left"),
+        "it doesn't wait for a turn it has no use for"
+    );
+    assert!(order.try_recv().is_err());
+    drop(held);
+    for index in [0, 2, 3] {
+        assert!((&mut waiting[index]).await.expect("a turn"));
+        assert_eq!(order.try_recv(), Ok(index), "first come, first served");
+    }
+}
