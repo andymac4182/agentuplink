@@ -160,6 +160,8 @@ pub enum ResourceLimit {
     StreamBytes,
     /// Per-connection encoded bytes.
     ConnectionBytes,
+    /// Encoded bytes of all connections with one [`TotalBytes`].
+    TotalBytes,
     /// Per-stream record metadata entries.
     StreamRecords,
     /// Per-connection record metadata entries.
@@ -181,6 +183,7 @@ impl fmt::Display for ResourceLimit {
         let name = match self {
             Self::StreamBytes => "stream bytes",
             Self::ConnectionBytes => "connection bytes",
+            Self::TotalBytes => "bytes of all connections",
             Self::StreamRecords => "stream records",
             Self::ConnectionRecords => "connection records",
             Self::StreamDataRecords => "stream data records",
@@ -261,10 +264,34 @@ pub struct ResourceUsage {
     pub active_streams: usize,
 }
 
+/// What all the budgets made with [`ConnectionBudget::within`] may hold
+/// together, so that many connections have one bound.
+#[derive(Clone, Debug)]
+pub struct TotalBytes {
+    held: Arc<AtomicUsize>,
+    maximum: usize,
+}
+
+impl TotalBytes {
+    /// A total with nothing charged to it.
+    #[must_use]
+    pub fn new(maximum: usize) -> Self {
+        Self {
+            held: Arc::default(),
+            maximum,
+        }
+    }
+
+    /// Bytes charged now.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Debug)]
 struct ConnectionState {
-    /// How many connections share this budget: each limit counts that often.
-    connections: usize,
+    total: Option<TotalBytes>,
     bytes: AtomicUsize,
     records: AtomicUsize,
     data_records: AtomicUsize,
@@ -274,15 +301,39 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
-    fn new(connections: usize) -> Self {
+    fn new(total: Option<TotalBytes>) -> Self {
         Self {
-            connections,
+            total,
             bytes: AtomicUsize::new(0),
             records: AtomicUsize::new(0),
             data_records: AtomicUsize::new(0),
             control_records: AtomicUsize::new(0),
             control_bytes: AtomicUsize::new(0),
             active_streams: AtomicUsize::new(0),
+        }
+    }
+
+    fn take_bytes(&self, charged: usize) -> Result<(), ResourceError> {
+        let limit = ResourceLimit::ConnectionBytes;
+        acquire(&self.bytes, CONNECTION_BYTE_BUDGET, charged, limit)?;
+        if let Some(total) = &self.total
+            && let Err(error) = acquire(
+                &total.held,
+                total.maximum,
+                charged,
+                ResourceLimit::TotalBytes,
+            )
+        {
+            self.bytes.fetch_sub(charged, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn give_bytes(&self, charged: usize) {
+        self.bytes.fetch_sub(charged, Ordering::AcqRel);
+        if let Some(total) = &self.total {
+            total.held.fetch_sub(charged, Ordering::AcqRel);
         }
     }
 
@@ -341,15 +392,16 @@ impl ConnectionBudget {
     /// Construct an empty peer-connection budget.
     #[must_use]
     pub fn new() -> Self {
-        Self::for_connections(1)
+        Self {
+            inner: Arc::new(ConnectionState::new(None)),
+        }
     }
 
-    /// One budget for all of several connections to the same peer. Each of
-    /// them brings the allowance of one.
+    /// An empty budget whose bytes also count for `total`.
     #[must_use]
-    pub fn for_connections(connections: usize) -> Self {
+    pub fn within(total: &TotalBytes) -> Self {
         Self {
-            inner: Arc::new(ConnectionState::new(connections.max(1))),
+            inner: Arc::new(ConnectionState::new(Some(total.clone()))),
         }
     }
 
@@ -357,7 +409,7 @@ impl ConnectionBudget {
     pub fn open_stream(&self) -> Result<StreamBudget, ResourceError> {
         acquire(
             &self.inner.active_streams,
-            MAX_CONCURRENT_STREAMS * self.inner.connections,
+            MAX_CONCURRENT_STREAMS,
             1,
             ResourceLimit::ConcurrentStreams,
         )?;
@@ -369,6 +421,13 @@ impl ConnectionBudget {
                 data_records: AtomicUsize::new(0),
             }),
         })
+    }
+
+    /// Whether anything else holds this budget: a stream, a record that was
+    /// kept, or whoever is about to open one.
+    #[must_use]
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.inner) > 1
     }
 
     /// Return the current connection-wide usage.
@@ -454,7 +513,7 @@ impl StreamBudget {
 
         acquire(
             &held.connection.records,
-            MAX_RECORDS_PER_CONNECTION * held.connection.connections,
+            MAX_RECORDS_PER_CONNECTION,
             1,
             ResourceLimit::ConnectionRecords,
         )?;
@@ -484,7 +543,7 @@ impl StreamBudget {
         if kind.is_control() {
             if let Err(error) = acquire(
                 &held.connection.control_records,
-                MAX_CONTROL_RECORDS * held.connection.connections,
+                MAX_CONTROL_RECORDS,
                 1,
                 ResourceLimit::ControlRecords,
             ) {
@@ -494,7 +553,7 @@ impl StreamBudget {
             held.control_records = true;
             if let Err(error) = acquire(
                 &held.connection.control_bytes,
-                MAX_CONTROL_BYTES * held.connection.connections,
+                MAX_CONTROL_BYTES,
                 charged,
                 ResourceLimit::ControlBytes,
             ) {
@@ -504,12 +563,7 @@ impl StreamBudget {
             held.control_bytes = true;
         }
 
-        if let Err(error) = acquire(
-            &held.connection.bytes,
-            CONNECTION_BYTE_BUDGET * held.connection.connections,
-            charged,
-            ResourceLimit::ConnectionBytes,
-        ) {
+        if let Err(error) = held.connection.take_bytes(charged) {
             held.release();
             return Err(error);
         }
@@ -559,20 +613,15 @@ impl StreamBudget {
             });
         }
         let connection = Arc::clone(&self.inner.connection);
-        acquire(
-            &connection.bytes,
-            CONNECTION_BYTE_BUDGET * connection.connections,
-            bytes,
-            ResourceLimit::ConnectionBytes,
-        )?;
+        connection.take_bytes(bytes)?;
         let control_bytes = if kind.is_some_and(PeerRecordKind::is_control) {
             if let Err(error) = acquire(
                 &connection.control_bytes,
-                MAX_CONTROL_BYTES * connection.connections,
+                MAX_CONTROL_BYTES,
                 bytes,
                 ResourceLimit::ControlBytes,
             ) {
-                connection.bytes.fetch_sub(bytes, Ordering::AcqRel);
+                connection.give_bytes(bytes);
                 return Err(error);
             }
             bytes
@@ -585,7 +634,7 @@ impl StreamBudget {
             bytes,
             ResourceLimit::StreamBytes,
         ) {
-            connection.bytes.fetch_sub(bytes, Ordering::AcqRel);
+            connection.give_bytes(bytes);
             if control_bytes != 0 {
                 connection
                     .control_bytes
@@ -686,9 +735,7 @@ impl HeldReservation {
             self.stream.bytes.fetch_sub(self.charged, Ordering::AcqRel);
         }
         if self.connection_bytes {
-            self.connection
-                .bytes
-                .fetch_sub(self.charged, Ordering::AcqRel);
+            self.connection.give_bytes(self.charged);
         }
         if self.stream_records {
             self.stream.records.fetch_sub(1, Ordering::AcqRel);
@@ -784,9 +831,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.stream.bytes.fetch_sub(self.charged, Ordering::AcqRel);
-        self.connection
-            .bytes
-            .fetch_sub(self.charged, Ordering::AcqRel);
+        self.connection.give_bytes(self.charged);
         self.stream.records.fetch_sub(1, Ordering::AcqRel);
         self.connection.records.fetch_sub(1, Ordering::AcqRel);
         if self.kind == PeerRecordKind::CompleteDeviceData {
@@ -835,8 +880,7 @@ impl Drop for CopyReservation {
         self.connection
             .as_ref()
             .expect("nonzero copy has connection")
-            .bytes
-            .fetch_sub(self.bytes, Ordering::AcqRel);
+            .give_bytes(self.bytes);
         if self.control_bytes != 0 {
             self.connection
                 .as_ref()
@@ -2200,6 +2244,102 @@ mod tests {
     }
 
     #[test]
+    fn many_connections_hold_no_more_than_their_total() {
+        let total = TotalBytes::new(3 * (PREFIX_LEN + MAX_DEVICE_DATA_BODY));
+        let kind = PeerRecordKind::CompleteDeviceData;
+        let budgets: Vec<_> = (0..4).map(|_| ConnectionBudget::within(&total)).collect();
+        let streams: Vec<_> = budgets.iter().map(|it| it.open_stream().unwrap()).collect();
+        let mut held: Vec<_> = streams[..3]
+            .iter()
+            .map(|it| it.reserve(kind, MAX_DEVICE_DATA_BODY).unwrap())
+            .collect();
+        assert_eq!(total.held(), 3 * (PREFIX_LEN + MAX_DEVICE_DATA_BODY));
+        assert!(matches!(
+            streams[3].reserve(kind, 1),
+            Err(ResourceError::Exhausted {
+                limit: ResourceLimit::TotalBytes,
+                ..
+            })
+        ));
+        // What was refused is charged nowhere, and what ends is given back.
+        assert_eq!(
+            budgets[3].usage(),
+            ResourceUsage {
+                active_streams: 1,
+                ..Default::default()
+            }
+        );
+        held.pop();
+        let last = streams[3].reserve(kind, MAX_DEVICE_DATA_BODY).unwrap();
+        drop((held, last));
+        assert_eq!(total.held(), 0);
+    }
+
+    /// A copy counts for the total as long as it is kept, also after the
+    /// record it was made of is gone, and one that is refused leaves nothing.
+    #[test]
+    fn a_copy_counts_for_the_total_of_all_connections() {
+        for (kind, body) in [
+            (PeerRecordKind::ConsumerChunk, vec![7; 1_000]),
+            (PeerRecordKind::CompleteControlText, vec![b'a'; 1_000]),
+        ] {
+            let size = PREFIX_LEN + body.len();
+            let total = TotalBytes::new(3 * size);
+            let budgets = [&total, &total].map(ConnectionBudget::within);
+            let streams = budgets.each_ref().map(|it| it.open_stream().unwrap());
+            let record = streams[0].record_from_slice(kind, &body).unwrap();
+            let copy = record.encode_charged(&streams[0]).unwrap();
+            assert_eq!(total.held(), 2 * size);
+            drop(record);
+            assert_eq!(total.held(), size);
+
+            // Another connection's record and copy fill it.
+            let other = streams[1].record_from_slice(kind, &body).unwrap();
+            let _other_copy = other.encode_charged(&streams[1]).unwrap();
+            let before = [budgets[0].usage(), budgets[1].usage()];
+            for stream in &streams {
+                assert!(matches!(
+                    other.encode_charged(stream),
+                    Err(ResourceError::Exhausted {
+                        limit: ResourceLimit::TotalBytes,
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(before, [budgets[0].usage(), budgets[1].usage()]);
+            assert_eq!(total.held(), 3 * size);
+            drop(copy);
+            other.encode_charged(&streams[1]).unwrap();
+            assert_eq!(total.held(), 2 * size);
+        }
+    }
+
+    /// A copy that its stream has no room for is given back to the connection
+    /// and to the total.
+    #[test]
+    fn a_copy_refused_by_its_stream_is_charged_nowhere() {
+        let total = TotalBytes::new(CONNECTION_BYTE_BUDGET);
+        let budget = ConnectionBudget::within(&total);
+        let stream = budget.open_stream().unwrap();
+        let kind = PeerRecordKind::ConsumerChunk;
+        let held: Vec<_> = (0..3)
+            .map(|_| stream.reserve(kind, MAX_CONSUMER_CHUNK_BODY).unwrap())
+            .collect();
+        let before = budget.usage();
+        assert!(matches!(
+            stream.charge_copy(STREAM_BYTE_BUDGET / 2),
+            Err(ResourceError::Exhausted {
+                limit: ResourceLimit::StreamBytes,
+                ..
+            })
+        ));
+        assert_eq!(budget.usage(), before);
+        assert_eq!(total.held(), before.bytes);
+        drop(held);
+        assert_eq!(total.held(), 0);
+    }
+
+    #[test]
     fn stream_holds_three_maximum_data_records_and_connection_holds_127() {
         let budget = ConnectionBudget::new();
         let stream = budget.open_stream().expect("stream");
@@ -2327,35 +2467,5 @@ mod tests {
             Err(PeerFrameError::OutputLimit { .. })
         ));
         assert_eq!(budget.reserved_bytes(), 0);
-    }
-
-    /// Several connections to one peer share a budget, and each brings what
-    /// one allows. Otherwise the second would add no room at all.
-    #[test]
-    fn each_connection_brings_its_own_allowance() {
-        for connections in [1, 4] {
-            let budget = ConnectionBudget::for_connections(connections);
-            let streams: Vec<_> = (0..MAX_CONCURRENT_STREAMS * connections)
-                .map(|_| budget.open_stream().expect("a place"))
-                .collect();
-            assert!(matches!(
-                budget.open_stream(),
-                Err(ResourceError::Exhausted {
-                    limit: ResourceLimit::ConcurrentStreams,
-                    maximum,
-                    ..
-                }) if maximum == MAX_CONCURRENT_STREAMS * connections
-            ));
-            let body = Bytes::from(vec![0; MAX_CONSUMER_CHUNK_BODY]);
-            let held: Vec<_> = streams
-                .iter()
-                .map_while(|stream| {
-                    let body = body.clone();
-                    stream.record(PeerRecordKind::ConsumerChunk, body).ok()
-                })
-                .collect();
-            // A whole chunk with its prefix is a little more than 64 KiB.
-            assert_eq!(held.len(), MAX_CONCURRENT_STREAMS * connections - 1);
-        }
     }
 }

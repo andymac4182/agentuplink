@@ -55,6 +55,13 @@ impl PeerLinks {
         Self { all, to_each }
     }
 
+    /// How many of its connections a relay takes only from relays that have
+    /// none yet. The other half of [`FIRST`] is for new keys.
+    #[must_use]
+    pub const fn for_first(self) -> usize {
+        FIRST / 2
+    }
+
     /// How many this relay takes from each of so many others.
     #[must_use]
     pub fn from_each(self, relays: usize) -> usize {

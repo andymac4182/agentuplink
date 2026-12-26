@@ -769,6 +769,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
         place: None,
         peer_closes: false,
         turn,
+        ..
     } = timeout(BOUND, checkout).await???
     else {
         return Err("the first checkout did not get the dial turn".into());

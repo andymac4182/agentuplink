@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     peer_probe::{ApprovedPeerPins, PeerProbeError, verified_peer_identity},
+    peer_silence::{self, PeerSilence},
     tls::TlsIdentity,
 };
 
@@ -189,6 +190,13 @@ pub struct PeerTransportLimits {
     /// [`PEER_KEEP_ALIVE_INTERVAL`] by default.  The value in force is
     /// [`Self::effective_keep_alive_interval`].
     pub keep_alive_interval: Duration,
+    /// Give a peer that acknowledges nothing up long before the liveness
+    /// timeout ([`PeerSilence`]).  `None`, the default, leaves it to QUIC.
+    pub silence: Option<PeerSilence>,
+    /// Of the connections that a server takes, those it keeps for clients
+    /// that have none yet. A client is known by its address here, because
+    /// this is decided before the handshake. 0, the default, keeps none.
+    pub kept_for_first: usize,
     /// Receive window of one stream over TCP. Streams do not share a smaller
     /// one: a few that nobody reads would then hold back all the others.
     pub stream_window_bytes: usize,
@@ -231,6 +239,8 @@ impl Default for PeerTransportLimits {
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
+            silence: None,
+            kept_for_first: 0,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
             congestion: PeerCongestion::default(),
             preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
@@ -255,6 +265,7 @@ impl PeerTransportLimits {
             || self.drain_timeout.is_zero()
             || self.preferred_carrier_retry.is_zero()
             || self.effective_keep_alive_interval().is_zero()
+            || self.silence.is_some_and(|silence| !silence.is_valid())
             || self.max_chunk_bytes > self.max_stream_body_bytes
             || self.max_stream_body_bytes > self.max_connection_body_bytes
         {
@@ -290,6 +301,8 @@ impl PeerTransportLimits {
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
+            silence: None,
+            kept_for_first: 0,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
             congestion: PeerCongestion::default(),
             preferred_carrier_retry: DEFAULT_PREFERRED_CARRIER_RETRY,
@@ -342,6 +355,14 @@ impl PeerTransportLimits {
         self.drain_timeout = drain_timeout;
         self.validate()?;
         Ok(self)
+    }
+
+    /// Return these limits with a peer given up once it is silent.
+    #[must_use]
+    pub fn noticing_silence(mut self, silence: PeerSilence) -> Self {
+        self.handshake_timeout = self.handshake_timeout.min(silence.connect);
+        self.silence = Some(silence);
+        self
     }
 
     /// Apply this peer policy to a QUIC server configuration before creating
@@ -427,6 +448,9 @@ impl PeerTransportLimits {
             // client's own idle eviction instead (`ConnectionIdleEviction`).
             .max_idle_timeout(Some(idle_timeout))
             .keep_alive_interval(Some(keep_alive))
+            // A path that was cut answers within a second of its mend, instead
+            // of after as long again as it was cut.
+            .max_probe_wait(self.silence.map(|silence| silence.notice))
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(uni_streams);
         // Match peer_stream_window's framing profile. Explicit stream
@@ -827,6 +851,12 @@ pub enum PeerTransportError {
     /// A bounded operation exceeded its deadline.
     #[error("peer transport operation timed out")]
     Timeout,
+    /// The peer acknowledged nothing for [`PeerSilence::notice`] while this
+    /// request waited for its response head, or for [`PeerSilence::close`],
+    /// which ended every request on the connection.  Like a timeout it
+    /// leaves open whether the peer received the request.
+    #[error("peer stopped answering")]
+    Silent,
     /// This relay retired the local peer identity the connection was
     /// established under (a completed key rotation, task row M8-C45), and
     /// closed it.  Nothing further is sent on the stream; whether the peer
@@ -1141,14 +1171,16 @@ impl ConnectionIdleEviction {
 }
 
 /// Watch one peer connection for the reasons this side closes it without
-/// being asked: its peer's pin is withdrawn, or (pooled client connections
-/// only) it has gone unused for the configured idle timeout.
+/// being asked: its peer's pin is withdrawn, its peer went silent, or (pooled
+/// client connections only) it has gone unused for the configured idle timeout.
 fn spawn_pin_watcher(
     identity: &TlsIdentity,
     pins: &SharedPeerPins,
     connection: &PeerLink,
     cancel: CancellationToken,
     idle: Option<ConnectionIdleEviction>,
+    silence: Option<PeerSilence>,
+    silent: watch::Sender<bool>,
 ) -> JoinHandle<()> {
     let pin = identity.spki_sha256();
     let mut updates = pins.subscribe();
@@ -1158,6 +1190,13 @@ fn spawn_pin_watcher(
         // must not be able to postpone the idle sample.
         let mut mark = None;
         let mut next_sample = idle.as_ref().map(|_| Instant::now());
+        // Over TCP nothing says yet whether the peer still acknowledges.
+        let quic = match &connection {
+            PeerLink::Quic(connection) => Some(connection),
+            PeerLink::Tcp(_) => None,
+        };
+        let gone = peer_silence::until_gone(quic, silence, &silent);
+        tokio::pin!(gone);
         loop {
             if !updates.borrow().contains(pin) {
                 cancel.cancel();
@@ -1170,6 +1209,18 @@ fn spawn_pin_watcher(
                     if changed.is_err() {
                         break;
                     }
+                }
+                () = &mut gone => {
+                    if let Some(idle) = &idle {
+                        publish_client_connection_event(
+                            &idle.phase,
+                            ClientConnectionEvent::Shutdown,
+                        );
+                    }
+                    cancel.cancel();
+                    connection.close(0, b"peer silent");
+                    tracing::warn!("closed a connection to a peer that stopped answering");
+                    break;
                 }
                 _ = idle_sample_due(next_sample) => {
                     let Some(idle) = &idle else { continue };
@@ -1637,7 +1688,10 @@ impl PeerClientStream {
     /// has been finished.
     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
         let result = self.recv.recv_response().await;
-        if matches!(result, Err(PeerTransportError::Timeout)) {
+        if matches!(
+            result,
+            Err(PeerTransportError::Timeout | PeerTransportError::Silent)
+        ) {
             self.send.cancel();
         }
         result
@@ -1759,11 +1813,12 @@ impl PeerClientRecv {
 
     /// Receive response headers before request-end.
     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
-        let result = match timeout(self.idle_timeout, self.inner.recv_response()).await {
-            Ok(result) => result,
-            Err(_) => {
+        let waiting = timeout(self.idle_timeout, self.inner.recv_response());
+        let result = match self._connection.unless_silent(waiting).await {
+            Some(Ok(result)) => result,
+            ended => {
                 self.inner.cancel();
-                Err(PeerTransportError::Timeout)
+                Err(ended.map_or(PeerTransportError::Silent, |_| PeerTransportError::Timeout))
             }
         };
         self._connection.observe_stream_result(result)
@@ -1892,6 +1947,8 @@ async fn recv_client_chunk_until(
 
 struct ClientConnection {
     /// The peer and the lane. `origin` is the peer as the caller named it.
+    /// See [`PeerConnectionHandle::incarnation`].
+    incarnation: u64,
     destination: PeerDestination,
     origin: PeerDestination,
     identity: TlsIdentity,
@@ -1919,6 +1976,9 @@ struct ClientConnection {
     /// A peer-observed GOAWAY is kept apart from `cancel` so existing
     /// streams stay alive until their leases are returned.
     phase: watch::Sender<ClientConnectionPhase>,
+    /// Whether the peer acknowledges nothing at the moment
+    /// ([`crate::peer_silence`]).
+    silent: watch::Sender<bool>,
     /// The local peer identity generation read immediately before this
     /// connection's handshake began (0 when the client has no rotating
     /// identity).  Read *before* the dial, so a rotation racing the handshake
@@ -2305,7 +2365,24 @@ impl ClientConnection {
             Err(_) if self.phase().identity_retired() => {
                 Err(PeerTransportError::LocalIdentityRetired)
             }
+            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_))
+                if *self.silent.borrow() =>
+            {
+                Err(PeerTransportError::Silent)
+            }
             other => other,
+        }
+    }
+
+    /// `waiting`, or `None` once the peer is silent.
+    async fn unless_silent<T>(&self, waiting: impl Future<Output = T>) -> Option<T> {
+        if self.limits.silence.is_none() {
+            return Some(waiting.await);
+        }
+        tokio::select! {
+            biased;
+            result = waiting => Some(result),
+            () = peer_silence::silence(self.silent.subscribe()) => None,
         }
     }
 
@@ -2705,6 +2782,13 @@ impl PeerConnectionHandle {
         &self.inner.origin
     }
 
+    /// A number that no other connection of this process has, also not a later
+    /// one to the same destination.
+    #[must_use]
+    pub fn incarnation(&self) -> u64 {
+        self.inner.incarnation
+    }
+
     /// Return the verified peer identity obtained from the TLS connection.
     #[must_use]
     pub fn peer_identity(&self) -> &TlsIdentity {
@@ -3062,6 +3146,8 @@ struct PeerPool {
     choices: choice::Choices,
     /// The lanes to each peer, for a client that has several.
     groups: lanes::Groups,
+    /// No connection has an older local identity than this.
+    moved_to: u64,
 }
 
 impl PeerPool {
@@ -3078,6 +3164,7 @@ impl PeerPool {
             permits,
             choices,
             groups,
+            moved_to: 0,
             limits,
             cancel,
             connections: HashMap::new(),
@@ -3105,6 +3192,9 @@ impl PeerPool {
                 local_identity,
                 reply,
             } => {
+                if let Some(identity) = &local_identity {
+                    self.drain_superseded(identity.generation());
+                }
                 let waiter = CheckoutWaiter {
                     place,
                     pins,
@@ -3233,11 +3323,72 @@ impl PeerPool {
     }
 
     fn insert(&mut self, connection: Arc<ClientConnection>) {
+        if connection.local_generation < self.moved_to {
+            // It was dialed while the identity changed.
+            self.moved_to = connection.local_generation;
+        }
         let destination = connection.destination.clone();
         if let Some(before) = self.connections.insert(destination, connection.clone()) {
             self.groups.closed(&before);
         }
         self.groups.opened(&connection);
+    }
+
+    /// Begin to drain connections that present a superseded local identity, a
+    /// few at a time. A full one is not asked for any more, so with several to
+    /// a peer the checkout that would drain it never comes: it would be kept
+    /// until the predecessor is retired, and then all would close together.
+    /// The relays' probe checks out every few seconds, so this goes on without
+    /// other requests.
+    fn drain_superseded(&mut self, generation: u64) {
+        if self.groups.single() || generation <= self.moved_to {
+            return;
+        }
+        let mut superseded: Vec<_> = self
+            .connections
+            .values()
+            .filter(|connection| connection.local_generation < generation)
+            .cloned()
+            .collect();
+        // The first to each peer, which the probe goes over, and then those
+        // with room, because new requests would go to them.
+        superseded.sort_by_key(|connection| {
+            let further = connection.destination.lane > 0;
+            (further, std::cmp::Reverse(connection.free()))
+        });
+        let most = (self.limits.max_connections / 16).max(MAX_ROTATION_DRAINING_CONNECTIONS);
+        let mut left = superseded.len();
+        for connection in superseded {
+            self.draining
+                .retain(|it| it.connection.upgrade().is_some_and(|it| !it.has_ended()));
+            // Each needs a permit for its successor.
+            if self.draining.len() >= most || !self.has_a_permit() {
+                break;
+            }
+            let destination = &connection.destination;
+            if matches!(self.dials.get(destination), Some(DialSlot::Dialing { .. })) {
+                continue;
+            }
+            if !self.begin_rotation_drain(&connection) {
+                break;
+            }
+            self.remove(destination);
+            self.dials.remove(destination);
+            left -= 1;
+        }
+        if left == 0 {
+            self.moved_to = generation;
+        }
+    }
+
+    /// Whether one more connection fits beside those there are, are being
+    /// dialed, or are draining.
+    fn has_a_permit(&self) -> bool {
+        let dialing = self
+            .dials
+            .values()
+            .filter(|slot| matches!(slot, DialSlot::Dialing { .. }));
+        self.permits.available_permits() > dialing.count()
     }
 
     /// A dial turn ended: pool what it dialed, then answer the waiters.
@@ -3361,6 +3512,8 @@ impl PeerPool {
                 ConnectionHandleLease::checkout(&connection.uses, &connection.handles)
                     .map(|lease| (connection.clone(), lease, peer_closes))
             });
+        // The successor needs a permit of its own.
+        let has_successor = self.groups.single() || self.has_a_permit();
         let previous = match usable {
             Some((connection, lease, peer_closes)) => {
                 // Same local identity: reuse.  A superseded local identity, or
@@ -3369,7 +3522,7 @@ impl PeerPool {
                 // is full, a superseded predecessor (still approved during the
                 // overlap) keeps serving.
                 let current = connection.local_generation >= local_generation && !peer_closes;
-                let draining = !current && self.begin_rotation_drain(&connection);
+                let draining = !current && has_successor && self.begin_rotation_drain(&connection);
                 if peer_closes && !draining {
                     // It would refuse the request, and there is no room for
                     // another connection beside it until one has drained.
@@ -3659,6 +3812,12 @@ impl PeerClient {
         self
     }
 
+    /// The bounds every connection of this client has.
+    #[must_use]
+    pub const fn limits(&self) -> &PeerTransportLimits {
+        &self.limits
+    }
+
     /// The way to this client's pool task, which the first use spawns.
     fn pool(&self) -> &mpsc::Sender<PoolCommand> {
         self.state.commands.get_or_init(|| {
@@ -3903,6 +4062,19 @@ impl PeerClient {
             }
             tracing::debug!(%error, "a request looks for another connection");
         }
+    }
+
+    /// Whether there may be several connections to this peer and the first of
+    /// them answers. Trouble on another one then says nothing of the peer.
+    pub async fn first_connection_answers(&self, destination: &PeerDestination) -> bool {
+        if self.lanes == 1 {
+            return false;
+        }
+        let destination = destination.clone();
+        self.ask_pool(|reply| PoolCommand::Get { destination, reply })
+            .await
+            .flatten()
+            .is_some_and(|first| !first.has_ended() && !*first.silent.borrow())
     }
 
     /// Whether any connection to `destination` is open or being dialed.
@@ -4156,6 +4328,7 @@ impl PeerClient {
         .await?;
         let uses = Arc::new(AtomicU64::new(0));
         let handles = Arc::new(AtomicUsize::new(0));
+        let silent = watch::Sender::new(false);
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
@@ -4169,6 +4342,8 @@ impl PeerClient {
                 idle_timeout: self.limits.idle_timeout,
                 phase: phase.clone(),
             }),
+            self.limits.silence,
+            silent.clone(),
         );
 
         let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
@@ -4185,7 +4360,9 @@ impl PeerClient {
         };
         let places = self.limits.max_streams_per_connection - own;
         let load = lanes::Load::new(self.lanes > 1, places, driver_stream_permits.clone());
+        static INCARNATIONS: AtomicU64 = AtomicU64::new(1);
         let pooled = Arc::new(ClientConnection {
+            incarnation: INCARNATIONS.fetch_add(1, Ordering::Relaxed),
             origin: destination.on_lane(0),
             destination,
             identity,
@@ -4200,6 +4377,7 @@ impl PeerClient {
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
+            silent,
             local_generation,
             carrier,
             runs_over: self.dialers[carrier].carrier(),
@@ -4303,7 +4481,16 @@ impl PeerClient {
             .map_err(|error| PeerTransportError::Quic(error.to_string()))?;
         let connection = with_checkout_deadline(&self.cancel, deadline, connecting)
             .await?
-            .map_err(|error| PeerTransportError::Quic(error.to_string()))?;
+            .map_err(|error| match error {
+                // The peer has no room for one more link from this relay.
+                quinn::ConnectionError::ConnectionClosed(close)
+                    if destination.lane > 0
+                        && close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED =>
+                {
+                    PeerTransportError::Capacity
+                }
+                error => PeerTransportError::Quic(error.to_string()),
+            })?;
         configure_quic_connection(&connection, &self.limits)?;
         let identity = verified_peer_identity(&connection).map_err(map_probe_error)?;
         if let Err(error) = self.pin_provider.snapshot().verify(&identity) {
@@ -5546,6 +5733,23 @@ enum Established {
 }
 
 impl Incoming {
+    /// The relay it comes from: the address of its one endpoint over QUIC,
+    /// and its host over TCP, where every connection has a port of its own.
+    fn peer(&self) -> SocketAddr {
+        match self {
+            Self::Quic(incoming) => incoming.remote_address(),
+            Self::Tcp(incoming) => SocketAddr::new(incoming.peer, 0),
+        }
+    }
+
+    /// Close it before its handshake.
+    fn refuse(self) {
+        match self {
+            Self::Quic(incoming) => incoming.refuse(),
+            Self::Tcp(incoming) => drop(incoming),
+        }
+    }
+
     async fn establish(
         self,
         limits: &PeerTransportLimits,
@@ -5601,6 +5805,10 @@ where
     H: PeerRequestHandler,
 {
     let permits = Arc::new(Semaphore::new(limits.max_connections));
+    // With places kept for clients that have none, those from each address: one client opens
+    // all of its own from one.  An entry has a clone for each connection.
+    let mut from_address: std::collections::HashMap<SocketAddr, Arc<()>> =
+        std::collections::HashMap::new();
     let mut tasks = JoinSet::new();
     let child_cancel = cancel.child_token();
     let planned = PlannedDrainSignal::new();
@@ -5643,6 +5851,20 @@ where
                     Ok(permit) => permit,
                     Err(_) => continue,
                 };
+                let link = if limits.kept_for_first > 0 {
+                    from_address.retain(|_, links| Arc::strong_count(links) > 1);
+                    let further = from_address.contains_key(&incoming.peer());
+                    // This one has its permit already.
+                    if further && permits.available_permits() < limits.kept_for_first {
+                        // Refused before the handshake, so nothing was sent
+                        // that could have been acted on.
+                        incoming.refuse();
+                        continue;
+                    }
+                    Some(from_address.entry(incoming.peer()).or_default().clone())
+                } else {
+                    None
+                };
                 let pin_provider = pin_provider.clone();
                 let limits = limits.clone();
                 let policy = policy.clone();
@@ -5680,6 +5902,7 @@ where
                 let handshake_deadline = Instant::now() + limits.handshake_timeout;
                 tasks.spawn(async move {
                     let _permit = permit;
+                    let _link = link;
                     let diagnostics_slot = diagnostics_slot;
                     let handshake_cancel = connection_cancel.clone();
                     let handshake_planned = planned.clone();
@@ -5818,10 +6041,20 @@ where
         .map_err(|_| PeerTransportError::Timeout)?
         .map_err(|error| PeerTransportError::H3(error.to_string()))?;
     // No idle eviction on the accepting side: the dialling side owns the
-    // pooled connection and closes it when unused, and a dialler that
-    // vanished is detected by the QUIC liveness timeout.
+    // pooled connection and closes it when unused.  A dialler that vanished
+    // is detected by its silence where that is noticed, and by the QUIC
+    // liveness timeout otherwise.  What it carried, the data sockets of this
+    // relay's devices for one, can only come back once that is known.
     let link = PeerLink::Quic(connection.clone());
-    let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &link, cancel.clone(), None);
+    let pin_watcher = spawn_pin_watcher(
+        &identity,
+        pin_provider,
+        &link,
+        cancel.clone(),
+        None,
+        limits.silence,
+        watch::Sender::new(false),
+    );
     let places = Places::new(limits);
     // The cell lease is held to the end of this connection: dropping it
     // removes the entry registered here.

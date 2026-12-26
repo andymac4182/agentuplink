@@ -300,8 +300,9 @@ impl PeerTcpListener {
     }
 
     pub(super) async fn accept(&self) -> std::io::Result<Incoming> {
-        let (stream, _) = self.listener.accept().await?;
+        let (stream, peer) = self.listener.accept().await?;
         Ok(Incoming {
+            peer: peer.ip(),
             stream,
             accepts: self.accepts.clone(),
             outer: self.outer.clone(),
@@ -312,6 +313,7 @@ impl PeerTcpListener {
 
 /// A TCP connection that has not proved anything yet.
 pub(super) struct Incoming {
+    pub(super) peer: std::net::IpAddr,
     stream: TcpStream,
     accepts: Arc<[PeerCarrier]>,
     outer: TlsAcceptor,
@@ -334,6 +336,7 @@ impl Incoming {
         limits: &PeerTransportLimits,
     ) -> Result<Established, PeerTransportError> {
         let Self {
+            peer: _,
             stream,
             accepts,
             outer,
@@ -1097,7 +1100,15 @@ where
     let link = TcpLink::new();
     let _ended = link.ended.clone().drop_guard();
     let shared = super::PeerLink::Tcp(link.clone());
-    let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &shared, cancel.clone(), None);
+    let pin_watcher = spawn_pin_watcher(
+        &identity,
+        pin_provider,
+        &shared,
+        cancel.clone(),
+        None,
+        None,
+        tokio::sync::watch::Sender::new(false),
+    );
     let places = Places::new(limits);
     let diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
         slot.diagnostics.register(

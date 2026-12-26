@@ -345,7 +345,7 @@ impl PeerFaultCause {
             PeerRuntimeError::PeerIdentityMismatch => Self::IdentityMismatch,
             PeerRuntimeError::Transport(error) | PeerRuntimeError::NotReached(error) => match error
             {
-                PeerTransportError::Timeout => Self::TransportTimeout,
+                PeerTransportError::Timeout | PeerTransportError::Silent => Self::TransportTimeout,
                 PeerTransportError::GoAway => Self::TransportGoAway,
                 PeerTransportError::Cancelled => Self::TransportCancelled,
                 PeerTransportError::H3(_) => Self::TransportH3,
