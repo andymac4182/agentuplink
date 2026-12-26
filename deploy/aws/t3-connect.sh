@@ -19,6 +19,7 @@ t3=$etc/t3
 port=${T3_PORT:-9444}
 renewal=agentuplink-t3-certificate
 state=/var/lib/agentuplink-relay
+wide='http_open_|http_window_|max_streams_|max_pending_|max_queue_'
 programs='tunnel-relay tunnel-exit-node tunnel-deadman source-sha'
 
 domains() {
@@ -165,6 +166,19 @@ EOF
             ! without_t3 "$config" | grep -q '^redis_restart_witness_path'; then
             echo "redis_restart_witness_path = \"$state/redis-restart-witness\""
         fi
+        # A machine far away moves 128 KiB a round trip without these.  A relay
+        # with nothing but public addresses has them by itself.
+        without_t3 "$config" | grep -Eq "^($wide)" || cat <<EOF
+http_open_profile = "small-256"
+http_open_reservations = true
+http_window_kib = 1024
+http_window_large_pool = true
+max_streams_per_device = 256
+max_pending_operations = 512
+max_pending_operations_per_owner = 256
+max_queue_messages = 512
+max_queue_bytes = 67108864
+EOF
         echo '# t3-connect end'
         without_t3 "$config"
         cat <<EOF

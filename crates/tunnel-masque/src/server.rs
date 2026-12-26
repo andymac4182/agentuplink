@@ -9,13 +9,40 @@ use bytes::Bytes;
 use http::Response;
 use quinn::{Endpoint, crypto::rustls::QuicServerConfig};
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
-use tokio::{task::JoinSet, time::timeout};
+use tokio::{
+    sync::{Semaphore, watch},
+    task::JoinSet,
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 use tunnel_identity::TlsIdentity;
 
 /// Invoked only after TLS and the fixed destination, method and profile have
 /// been checked. The application makes its own capacity and readiness checks.
 pub type Handler = Arc<dyn Fn(Incoming) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// What an association occupies in its listener until it is admitted.
+///
+/// The listener bounds connections that are still being set up.  Once the
+/// application has admitted one to its own bounded pool, [`Incoming`] gives
+/// the place back, so connected devices do not use up the listener.
+pub type Place = Box<dyn Send + Sync>;
+
+/// What one connection occupies now: its listener place, or after admission
+/// what the application gave to [`Incoming::hold`].  The connection owns it
+/// until it is closed, so one that lingers after its handler still counts.
+#[derive(Clone)]
+pub(crate) struct Occupied(Arc<watch::Sender<Option<Place>>>);
+
+impl Occupied {
+    pub(crate) fn new(place: Place) -> Self {
+        Self(Arc::new(watch::Sender::new(Some(place))))
+    }
+
+    fn admitted(&self, instead: Option<Place>) {
+        drop(self.0.send_replace(instead));
+    }
+}
 
 pub(crate) enum Pending {
     H3 {
@@ -37,6 +64,8 @@ pub struct Incoming {
     addr: SocketAddr,
     stream: Pending,
     large_windows: bool,
+    occupied: Occupied,
+    instead: Option<Place>,
 }
 
 impl Incoming {
@@ -47,6 +76,7 @@ impl Incoming {
         addr: SocketAddr,
         stream: Pending,
         large_windows: bool,
+        occupied: Occupied,
     ) -> Self {
         Self {
             role,
@@ -55,7 +85,17 @@ impl Incoming {
             addr,
             stream,
             large_windows,
+            occupied,
+            instead: None,
         }
+    }
+
+    /// What the connection occupies from its acceptance until it is closed,
+    /// in place of the listener's place.  A refused one keeps that place.
+    #[must_use]
+    pub fn hold(mut self, instead: Place) -> Self {
+        self.instead = Some(instead);
+        self
     }
 
     pub fn role(&self) -> Role {
@@ -105,6 +145,8 @@ impl Incoming {
             addr,
             stream,
             large_windows,
+            occupied,
+            instead,
             ..
         } = self;
         let large = profile.is_large() && large_windows;
@@ -135,6 +177,7 @@ impl Incoming {
                 if large {
                     socket.set_window_profile(profile);
                 }
+                occupied.admitted(instead);
                 Ok(socket)
             }
             Pending::H2 { stream, upgrade } => {
@@ -150,6 +193,7 @@ impl Incoming {
                 if large {
                     socket.set_window_profile(profile);
                 }
+                occupied.admitted(instead);
                 Ok(socket)
             }
         }
@@ -181,7 +225,7 @@ async fn respond(stream: &mut ServerStream, response: Response<()>) -> Result<()
 pub struct Server {
     endpoint: Endpoint,
     local: SocketAddr,
-    limit: usize,
+    places: Arc<Semaphore>,
     profile: WindowProfile,
 }
 
@@ -195,6 +239,10 @@ impl Server {
     }
 
     /// Bind an HTTP/3 MASQUE listener with an explicit QUIC stream profile.
+    ///
+    /// `limit` bounds the connections that no handler has accepted yet. The
+    /// handler bounds the rest: it must hold a permit of its own for as long
+    /// as it uses the [`Socket`].
     ///
     /// Connection-level credit remains at the standard value until an
     /// authenticated CONNECT is accepted with the large profile.
@@ -223,7 +271,7 @@ impl Server {
         Ok(Self {
             endpoint,
             local,
-            limit,
+            places: Arc::new(Semaphore::new(limit)),
             profile: quic.windows,
         })
     }
@@ -256,17 +304,17 @@ impl Server {
                 },
                 incoming=self.endpoint.accept(),if accepting=>{
                     let incoming=incoming.ok_or(Error::Closed)?;
-                    if tasks.len()>=self.limit {
+                    let Ok(place)=self.places.clone().try_acquire_owned() else {
                         incoming.refuse();
                         continue;
-                    }
+                    };
                     let handler=handler.clone();
                     let local=self.local;
                     let token=cancel.clone();
                     tasks.spawn(async move {
                         tokio::select!{
                             ()=token.cancelled()=>{},
-                            _=connection(incoming,local,handler,profile)=>{},
+                            _=connection(incoming,local,handler,profile,Box::new(place))=>{},
                         }
                     });
                 }
@@ -298,7 +346,9 @@ async fn connection(
     local: SocketAddr,
     handler: Handler,
     server_profile: WindowProfile,
+    place: Place,
 ) -> Result<(), Error> {
+    let occupied = Occupied::new(place);
     let setup = async {
         let quic = incoming.await.map_err(|_| Error::Transport)?;
         let chain = quic
@@ -350,6 +400,7 @@ async fn connection(
                     connection: quic.clone(),
                 },
                 server_profile.is_large() && handshake::large_flow_requested(request.headers()),
+                occupied.clone(),
             )),
             Err(error) => {
                 let status = match error {
@@ -362,7 +413,7 @@ async fn connection(
         };
         Ok::<_, Error>((quic, driver, pending))
     };
-    let (quic, mut driver, pending) = timeout(SETUP, setup)
+    let (quic, mut driver, pending) = timeout(SETUP, Box::pin(setup))
         .await
         .map_err(|_| Error::Transport)??;
     if let Some(request) = pending {

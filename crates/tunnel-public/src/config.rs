@@ -4,6 +4,8 @@ use std::{fmt, net::SocketAddr, ops::RangeInclusive, path::PathBuf, time::Durati
 
 use serde::Deserialize;
 
+use crate::share::DEFAULT_STREAMS;
+
 /// The name connectors open their sessions at, for every tenant: a device
 /// proves its key to a name the relay knows from its configuration.
 const RELAY_LABEL: &str = "relay";
@@ -14,6 +16,7 @@ const SEPARATOR: &str = "--";
 /// Leaves room for the longest name of an address in the same DNS label.
 const MAX_TENANT_LABEL: usize = 63 - SEPARATOR.len() - tunnel_catalog::MAX_ADDRESS_NAME;
 const HTTPS: u16 = 443;
+const MAX_STREAMS: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConfigError(pub &'static str);
@@ -51,6 +54,11 @@ pub struct ServiceConfig {
     pub http_forward: HttpForward,
     /// Lets owners connect through their devices.  Off without the table.
     pub connect: Option<Connect>,
+    /// How many streams all public addresses may have open at once.  A
+    /// WebSocket is one for as long as it lasts.  Left out, one for each
+    /// device the relay has room for, and never fewer than 512.
+    #[serde(default)]
+    pub max_streams: Option<usize>,
     /// Holds the root secret and the device authority.
     pub state_dir: PathBuf,
     /// Holds the files that tenants name.  Defaults to `secrets` in
@@ -237,6 +245,12 @@ impl ServiceConfig {
                 "public.connect.bind needs public.tls_cert_chain: the device is named in TLS",
             ));
         }
+        if self
+            .max_streams
+            .is_some_and(|streams| !(DEFAULT_STREAMS..=MAX_STREAMS).contains(&streams))
+        {
+            return Err(ConfigError("public.max_streams must be 512..=65536"));
+        }
         if let Some(header) = &self.client_ip_header {
             if self.tls_cert_chain.is_some() {
                 return Err(ConfigError(
@@ -250,6 +264,21 @@ impl ServiceConfig {
             }
         }
         Ok(())
+    }
+
+    /// The connections that the listeners hold at once, besides those of
+    /// connectors that have proved their key.
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        let to_connect = self.connect.is_some_and(|connect| connect.bind.is_some());
+        crate::service::MAX_CONNECTIONS * (1 + usize::from(to_connect))
+    }
+
+    /// The streams a relay with room for `max_devices` admits here.
+    #[must_use]
+    pub fn max_streams(&self, max_devices: usize) -> usize {
+        self.max_streams
+            .unwrap_or_else(|| max_devices.clamp(DEFAULT_STREAMS, MAX_STREAMS))
     }
 
     /// The header whose last value is the client's address, if a proxy stands

@@ -290,7 +290,7 @@ async fn associate(
     at: SocketAddr,
     target: Target,
 ) -> Result<(), CliError> {
-    let socket = UdpSocket::bind(at)
+    let socket = tunnel_connector::bind_udp(at)
         .await
         .map_err(|error| bound(at, &error))?;
     let socket = Arc::new(socket);
@@ -319,8 +319,15 @@ async fn associate(
                 entry.insert(sender)
             }
         };
-        // What does not fit is lost, as on any network.
-        let _ = exchange.try_send(buffer[..length].to_vec());
+        enqueue_datagram(exchange, &buffer[..length]);
+    }
+}
+
+// UDP is best-effort. A full or closed queue drops the datagram before
+// copying anything out of the reusable receive buffer.
+fn enqueue_datagram(exchange: &mpsc::Sender<Vec<u8>>, payload: &[u8]) {
+    if let Ok(slot) = exchange.try_reserve() {
+        slot.send(payload.to_vec());
     }
 }
 
@@ -364,6 +371,28 @@ async fn exchange_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn datagrams_keep_their_bytes_and_drop_only_while_full() {
+        let (sender, mut queue) = mpsc::channel(1);
+        let mut buffer = [0x63; 65_507];
+        enqueue_datagram(&sender, &buffer);
+        buffer.fill(0xa5);
+        enqueue_datagram(&sender, &buffer);
+        assert_eq!(queue.try_recv().unwrap(), vec![0x63; 65_507]);
+        assert!(matches!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        enqueue_datagram(&sender, &[]);
+        assert!(queue.try_recv().unwrap().is_empty());
+        queue.close();
+        enqueue_datagram(&sender, b"after close");
+        assert!(matches!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
 
     fn read(text: &str) -> Result<Action, CliError> {
         let words: Vec<OsString> = text.split_whitespace().map(OsString::from).collect();

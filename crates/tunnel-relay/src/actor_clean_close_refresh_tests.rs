@@ -946,7 +946,7 @@ async fn e1_27_a_raw_stream_is_never_offered() {
 async fn e1_27_the_cleanup_guard_reports_a_cancelled_admission() {
     for cancelled in [true, false] {
         let fixture = Fixture::new("guard-edge").await;
-        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_QUEUE_CAPACITY);
+        let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = super::TerminalCleanupDispatcher::new(cleanup_tx);
         let token = tokio_util::sync::CancellationToken::new();
         let admission = super::PeerAdmissionCancellation::from_token_with_deadline(
@@ -956,7 +956,7 @@ async fn e1_27_the_cleanup_guard_reports_a_cancelled_admission() {
         if cancelled {
             token.cancel();
         }
-        drop(dispatcher.guard_with_admission(
+        drop(dispatcher.guard(
             super::TerminalCleanup::EchoStream {
                 key: fixture.key.clone(),
                 stream_id: fixture.stream_id,
@@ -964,6 +964,7 @@ async fn e1_27_the_cleanup_guard_reports_a_cancelled_admission() {
                 cause: None,
                 peer_admission: PeerAdmissionAtClose::LiveOrLocal,
             },
+            None,
             Some(admission),
         ));
         assert_eq!(

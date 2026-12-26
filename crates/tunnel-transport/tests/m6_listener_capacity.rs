@@ -12,6 +12,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{Router, routing::get};
+use mesh_test_support::http1::{assert_connection_limit_refusal, read_response, write_get};
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -128,39 +129,6 @@ async fn write_request(stream: &mut TlsStream<TcpStream>, path: &str) -> std::io
     stream.flush().await
 }
 
-async fn write_get(stream: &mut TlsStream<TcpStream>, path: &str) -> std::io::Result<()> {
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: {SERVER_NAME}\r\nConnection: keep-alive\r\n\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await
-}
-
-/// Read one HTTP/1.1 response head plus its `content-length` body.
-async fn read_response(stream: &mut TlsStream<TcpStream>) -> std::io::Result<String> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0_u8; 1024];
-    loop {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        let text = String::from_utf8_lossy(&buffer).to_ascii_lowercase();
-        if let Some(head_end) = text.find("\r\n\r\n") {
-            let body_length = text
-                .split("\r\n")
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .and_then(|value| value.trim().parse::<usize>().ok());
-            if let Some(body_length) = body_length
-                && buffer.len() >= head_end + 4 + body_length
-            {
-                break;
-            }
-        }
-    }
-    Ok(String::from_utf8_lossy(&buffer).into_owned())
-}
-
 /// Open `count` connections that each complete one request and stay open, so
 /// each holds one listener permit.
 async fn hold_served(fixture: &Fixture, count: usize) -> TestResult<Vec<TlsStream<TcpStream>>> {
@@ -185,35 +153,6 @@ async fn hold_served(fixture: &Fixture, count: usize) -> TestResult<Vec<TlsStrea
         held.push(stream);
     }
     Ok(held)
-}
-
-/// The documented refusal: status, retry hint, stable code, not dispatched,
-/// and the connection closed after it.
-fn assert_connection_limit_refusal(response: &str) {
-    let lower = response.to_ascii_lowercase();
-    assert!(
-        response.starts_with("HTTP/1.1 503"),
-        "the over-limit connection did not get 503: {response}"
-    );
-    assert!(
-        lower.contains("\r\nretry-after: 1\r\n"),
-        "the refusal carries no Retry-After: {response}"
-    );
-    assert!(
-        lower.contains("\r\nconnection: close\r\n"),
-        "the refusal does not announce the close: {response}"
-    );
-    for field in [
-        "\"code\":\"CONNECTION_LIMIT\"",
-        "\"execution\":\"not_dispatched\"",
-        "\"retryable\":true",
-        "\"retry_after_ms\":1000",
-    ] {
-        assert!(
-            response.contains(field),
-            "the refusal body lacks {field}: {response}"
-        );
-    }
 }
 
 /// After the refusal the server closes with `close_notify`: end of stream,

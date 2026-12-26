@@ -5,6 +5,7 @@
 //! came by https.  What a client claims about that itself is removed.
 
 use std::{
+    any::Any,
     net::IpAddr,
     pin::Pin,
     sync::{
@@ -28,12 +29,13 @@ use hyper_util::{
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tunnel_connector::TunnelIo;
+use tunnel_http_bridge::PASSED_ERROR;
 use uuid::Uuid;
 
 use crate::{
     config::HttpForward,
     share::Held,
-    tunnels::{TunnelError, Tunnels},
+    tunnels::{HttpProxyTarget, TunnelError, Tunnels},
 };
 
 /// On every request that came through a public address, so that a service
@@ -64,6 +66,13 @@ pub fn mark_error(headers: &mut HeaderMap, code: &'static str) {
     }
 }
 
+/// A service's own answer never says so.
+fn unmark_error(headers: &mut HeaderMap) {
+    for name in ERROR {
+        headers.remove(name);
+    }
+}
+
 /// What the edge did other than pass on the service's answer, by fixed names.
 /// The first four are also what [`mark_error`] says.
 const OUTCOMES: [&str; 5] = [
@@ -88,6 +97,8 @@ pub fn outcomes() -> [(&'static str, u64); OUTCOMES.len()] {
 
 #[derive(Clone)]
 pub struct Edge {
+    tunnels: Arc<Tunnels>,
+    streams: CancellationToken,
     client: Client<TunnelConnector, Body>,
     /// Opens a connection for each request and keeps none.
     fresh: Client<TunnelConnector, Body>,
@@ -96,8 +107,13 @@ pub struct Edge {
 impl Edge {
     /// Every connection ends when `streams` is cancelled.
     pub fn new(tunnels: Arc<Tunnels>, streams: CancellationToken, settings: &HttpForward) -> Self {
-        let connector = TunnelConnector { tunnels, streams };
+        let connector = TunnelConnector {
+            tunnels: tunnels.clone(),
+            streams: streams.clone(),
+        };
         Self {
+            tunnels,
+            streams,
             client: Client::builder(TokioExecutor::new())
                 .pool_idle_timeout(settings.idle_timeout())
                 .pool_timer(hyper_util::rt::TokioTimer::new())
@@ -110,6 +126,45 @@ impl Edge {
     }
 
     /// Send a request to the service behind a tunnel as it stands.
+    pub async fn send(
+        &self,
+        tunnel_id: Uuid,
+        request: Request<Body>,
+    ) -> Result<Response, TunnelError> {
+        match self.tunnels.http_proxy(tunnel_id).await {
+            Some(target) => self.send_to_proxy(target, request, None).await,
+            None => self.send_on_stream(tunnel_id, request).await,
+        }
+    }
+
+    /// Send a request through the relay's HTTP proxy.
+    async fn send_to_proxy(
+        &self,
+        target: HttpProxyTarget,
+        mut request: Request<Body>,
+        held: Option<Arc<dyn Any + Send + Sync>>,
+    ) -> Result<Response, TunnelError> {
+        // Any scheme and authority of the client's are not the service's.
+        let path = request.uri().path_and_query().cloned();
+        *request.uri_mut() = path.map_or_else(|| Uri::from_static("/"), Uri::from);
+        *request.version_mut() = http::Version::HTTP_11;
+        let length = hyper::body::Body::size_hint(request.body()).exact();
+        let headers = request.headers_mut();
+        // This end answers it, as the relay does for its own consumers.
+        headers.remove(header::EXPECT);
+        if let Some(length) = length {
+            headers.insert(header::CONTENT_LENGTH, length.into());
+        }
+        let ended = self.streams.clone();
+        let answer = self.tunnels.proxy(target, request, ended, held).await?;
+        if answer.headers().contains_key(PASSED_ERROR) {
+            return Err(TunnelError::OriginUnreachable);
+        }
+        let ended = Box::pin(self.streams.clone().cancelled_owned());
+        Ok(answer.map(|body| Body::new(UntilEnded { body, ended })))
+    }
+
+    /// Send a request over a connection of this edge's to the service.
     ///
     /// A service may close a connection it kept open just when the next
     /// request is on its way, and the time that takes to be seen here is the
@@ -118,7 +173,7 @@ impl Edge {
     /// A request that is safe to repeat is sent once more on a new connection
     /// if there was no answer.  For any other the service may have acted, and
     /// its sender is told.
-    pub async fn send(
+    async fn send_on_stream(
         &self,
         tunnel_id: Uuid,
         mut request: Request<Body>,
@@ -190,6 +245,9 @@ impl Edge {
             headers.insert(header::HOST, host);
         }
         mark_request(headers, trace_id);
+        if let Some(target) = self.tunnels.http_proxy(tunnel_id).await {
+            return self.forward_to_proxy(target, request, upgrade, held).await;
+        }
         let downstream = match upgrade {
             Some(protocol) => {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
@@ -220,10 +278,78 @@ impl Edge {
             return response;
         }
         strip_hop_by_hop(response.headers_mut());
-        for name in ERROR {
-            response.headers_mut().remove(name);
-        }
+        unmark_error(response.headers_mut());
         held.until_sent(response)
+    }
+
+    /// [`Self::forward`] through the relay's HTTP proxy, which switches a
+    /// WebSocket's connection itself.  Any other upgrade is not asked for, as
+    /// by a server that does not know the protocol.
+    async fn forward_to_proxy(
+        &self,
+        target: HttpProxyTarget,
+        mut request: Request<Body>,
+        upgrade: Option<HeaderValue>,
+        held: Held,
+    ) -> Response {
+        let websocket = upgrade
+            .filter(|protocol| protocol.as_bytes().eq_ignore_ascii_case(b"websocket"))
+            .filter(|_| {
+                target.websockets && request.headers().contains_key(header::SEC_WEBSOCKET_KEY)
+            });
+        let Some(protocol) = websocket else {
+            return match self.send_to_proxy(target, request, None).await {
+                Ok(mut response) => {
+                    unmark_error(response.headers_mut());
+                    held.until_sent(response)
+                }
+                Err(error) => unavailable(error),
+            };
+        };
+        let headers = request.headers_mut();
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(header::UPGRADE, protocol);
+        match self
+            .send_to_proxy(target, request, Some(Arc::new(held)))
+            .await
+        {
+            Ok(mut response) => {
+                unmark_error(response.headers_mut());
+                response
+            }
+            Err(error) => unavailable(error),
+        }
+    }
+}
+
+/// A body that is cut off when the tenant's streams end.
+struct UntilEnded {
+    body: Body,
+    ended: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl hyper::body::Body for UntilEnded {
+    type Data = bytes::Bytes;
+    type Error = axum::BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, axum::BoxError>>> {
+        if self.ended.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err("the tenant's streams ended".into())));
+        }
+        Pin::new(&mut self.body)
+            .poll_frame(cx)
+            .map(|frame| frame.map(|frame| frame.map_err(Into::into)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -342,29 +468,9 @@ fn sanitize(headers: &mut HeaderMap) {
 }
 
 pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
-    let nominated: Vec<HeaderName> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|name| HeaderName::try_from(name.trim()).ok())
-        .collect();
-    for name in nominated {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
+    mesh_http::strip_connection_headers(headers);
+    headers.remove(header::PROXY_AUTHENTICATE);
+    headers.remove(header::PROXY_AUTHORIZATION);
 }
 
 #[derive(Clone)]
@@ -559,6 +665,8 @@ mod tests {
             ("forwarded", "for=127.0.0.1"),
             ("connection", "keep-alive, x-secret"),
             ("x-secret", "1"),
+            ("proxy-authenticate", "test"),
+            ("proxy-authorization", "test"),
             ("authorization", "DPoP t"),
         ] {
             headers.append(name, HeaderValue::from_static(value));

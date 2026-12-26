@@ -112,8 +112,11 @@ async fn enroll(
     }
     let request = serde_json::from_slice::<EnrollRequest>(&body)
         .ok()
-        .and_then(|request| DeviceRequest::verify(device, &request.csr).ok());
-    let Some(request) = request else {
+        .and_then(|request| {
+            let verified = DeviceRequest::verify(device, &request.csr).ok()?;
+            Some((verified, request.http_proxy))
+        });
+    let Some((request, http_proxy)) = request else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let failed = |error: &dyn std::fmt::Display| {
@@ -133,7 +136,7 @@ async fn enroll(
         &tenant.service.state,
         &tenant.keys,
         &address,
-        &request,
+        (&request, http_proxy),
         place,
     );
     let configuration = match enrolled.await {

@@ -1248,7 +1248,7 @@ async fn a_large_body_to_a_peer_that_reads_nothing_ends_at_its_deadline() -> Tes
         timeout(CASE_TIMEOUT, server.admitted.notified()).await?;
         let started = Instant::now();
         let sent = if owned {
-            let body = tunnel_transport::PeerBody::Owned(body.clone());
+            let body = tunnel_transport::PeerSendBody::Owned(body.clone());
             send.send_body_until(body, started + PATIENCE).await
         } else {
             send.send_chunked_until(&body, started + PATIENCE).await

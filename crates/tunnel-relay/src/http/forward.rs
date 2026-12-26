@@ -38,6 +38,7 @@
 //!   the ingress in the peer RESET record, so the ingress gateway status and
 //!   execution knowledge match the device's authoritative record.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -48,10 +49,10 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tunnel_http_bridge::{
-    BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter, ChannelBody,
-    ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY, InboundEnd, Origin,
-    OutboundEnd, Outcome, PauseController, PauseSignal, PendingHead, Profile, QueueStats,
-    ResetDetail, ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel,
+    Addressed, BridgeConfig, CarrierClosed, CarrierEvent, CarrierReader, CarrierWriter,
+    ChannelBody, ExchangeReport, Execution, FrameSender, GatewayError, HANDOFF_CAPACITY,
+    InboundEnd, Origin, OutboundEnd, Outcome, PauseController, PauseSignal, PendingHead, Profile,
+    QueueStats, ResetDetail, ResetNotifier, ResetSignal, SignaledReset, begin_paused, channel,
     detail_from_reason, detail_from_status, gateway_status, pump_inbound, pump_outbound,
     rejection_response, reset_reason_for, reset_signal_pair,
 };
@@ -310,6 +311,10 @@ impl HttpForwardExports {
                 let options: proxy::Options = serde::Deserialize::deserialize(options).ok()?;
                 options.validate().ok()?;
                 options.widen(Arc::make_mut(&mut export.profile)).ok()?;
+                if options.pass_through {
+                    export.config =
+                        tunnel_http_bridge::websocket::bridge_config(export.config).ok()?;
+                }
                 if let Some(seconds) = options.timeout_seconds {
                     let deadline = Duration::from_secs(seconds.into());
                     export.config = export.config.with_deadline(deadline).ok()?;
@@ -1981,6 +1986,36 @@ fn strip_public_credentials(
         headers.remove(header::COOKIE);
         return;
     }
+    join_cookies(headers);
+}
+
+/// What a client says about where it comes from.  A service that gets every
+/// header as it was sent may believe it, so only a proxy may say it.
+fn strip_client_claims(headers: &mut http::HeaderMap) {
+    let claims: Vec<http::HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str();
+            name.starts_with("x-forwarded-")
+                || name.starts_with("agent-uplink-")
+                || matches!(
+                    name,
+                    "forwarded"
+                        | "x-real-ip"
+                        | "x-client-ip"
+                        | "true-client-ip"
+                        | "cf-connecting-ip"
+                        | "cf-connecting-ipv6"
+                )
+        })
+        .cloned()
+        .collect();
+    for name in claims {
+        headers.remove(name);
+    }
+}
+
+fn join_cookies(headers: &mut http::HeaderMap) {
     // HTTP/2 may send a cookie field in pieces (RFC 9113, section 8.2.3).
     let pieces: Vec<&[u8]> = headers
         .get_all(header::COOKIE)
@@ -2422,6 +2457,20 @@ fn parse_http_proxy_target(
     })
 }
 
+/// The target of a request whose service this process looked up itself.
+fn addressed_target(
+    addressed: &Addressed,
+    version: http::Version,
+    uri: &http::Uri,
+) -> Result<HttpProxyTarget, HttpProxyTargetError> {
+    let id = |id| parse_uuid(id).map_err(|()| HttpProxyTargetError::MalformedHeader);
+    Ok(HttpProxyTarget {
+        selector: HttpProxySelector::ExitNode(id(&addressed.device_id)?),
+        service_id: id(&addressed.service_id)?,
+        path_and_query: origin_path_and_query(version, uri)?,
+    })
+}
+
 fn strip_proxy_selectors(headers: &mut http::HeaderMap) {
     for name in [
         tunnel_http_forward::proxy::EXIT_NODE_ID,
@@ -2493,6 +2542,8 @@ struct ForwardTarget<'a> {
     group: Option<Uuid>,
     workload: bool,
     websocket: WebsocketAsk,
+    /// This process named the service itself: see [`Addressed`].
+    addressed: bool,
 }
 
 /// How a call asks for a WebSocket.
@@ -2527,6 +2578,7 @@ async fn authorize_forward(
         group,
         workload,
         websocket,
+        addressed: _,
     } = target;
     let not_found = || {
         error_response(
@@ -2770,6 +2822,7 @@ fn prepare_forward(
         validated,
         device_id,
         websocket,
+        addressed,
         ..
     } = target;
 
@@ -2802,8 +2855,16 @@ fn prepare_forward(
         ));
     };
     parts.uri = uri;
-    strip_public_credentials(&mut parts.headers, &export.profile.request.headers);
-    if is_http_proxy {
+    if addressed {
+        // Its credentials are for the service, and it named no selector.
+        join_cookies(&mut parts.headers);
+    } else {
+        strip_public_credentials(&mut parts.headers, &export.profile.request.headers);
+        if export.profile.request.headers.passes_through() {
+            strip_client_claims(&mut parts.headers);
+        }
+    }
+    if is_http_proxy && !addressed {
         strip_proxy_selectors(&mut parts.headers);
         if let Some(value) = parts
             .headers
@@ -2937,7 +2998,7 @@ async fn owner_route(
 
 async fn http_forward_route_inner(
     state: HttpState,
-    request: Request,
+    mut request: Request,
     target: PublicForwardTarget,
 ) -> Response {
     let mut stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
@@ -2971,11 +3032,21 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     };
+    // Only this process can have attached one: see `Addressed`.
+    let addressed = request.extensions_mut().remove::<Addressed>();
     let headers = request.headers();
+    let authorization = match &addressed {
+        Some(addressed) => Cow::Owned(format!("Bearer {}", addressed.bearer)),
+        None => Cow::Borrowed(bearer(headers)),
+    };
     // Parse the selector once. Keep malformed-target errors behind the
     // bearer challenge. Only a scoped and verified request can combine the
     // identity and selection reads, and a group's only on a local-only relay.
-    let proxy = if proxy_only {
+    let proxy = if let Some(addressed) = &addressed {
+        addressed_target(addressed, request.version(), request.uri())
+            .ok()
+            .map(|target| (target, false))
+    } else if proxy_only {
         validate_proxy_credentials(headers)
             .ok()
             .and_then(|workload| {
@@ -3013,7 +3084,7 @@ async fn http_forward_route_inner(
                     operation: crate::HTTP_FORWARD_OPERATION,
                     owner: state.peer.is_some(),
                 };
-                oidc.authenticate_for_service(&**catalog, bearer(headers), None, query)
+                oidc.authenticate_for_service(&**catalog, &authorization, None, query)
                     .await
             }
             (
@@ -3034,8 +3105,7 @@ async fn http_forward_route_inner(
                 let query = tunnel_catalog::ServiceQuery::Group(
                     super::exit_node_group::group_query(*service_id, *group, *workload, &caps),
                 );
-                let verify =
-                    oidc.authenticate_for_service(&**catalog, bearer(headers), None, query);
+                let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
                 match budget.run(verify).await {
                     Ok(auth) => auth,
                     Err(response) => return response,
@@ -3044,7 +3114,7 @@ async fn http_forward_route_inner(
             _ => oidc
                 .authenticate_for_scope(
                     &**catalog,
-                    bearer(headers),
+                    &authorization,
                     None,
                     crate::HTTP_FORWARD_OPERATION,
                 )
@@ -3092,7 +3162,10 @@ async fn http_forward_route_inner(
         .and_then(|read| read.owner.clone())
         .map(|owner| (owner, read_start));
     let identity_us = proxy_stage_us(&mut stage_start);
-    let bearer_token = forwarded_bearer_token(headers).to_owned();
+    let bearer_token = match &addressed {
+        Some(addressed) => addressed.bearer.to_string(),
+        None => forwarded_bearer_token(headers).to_owned(),
+    };
     // Set for a call that waited. It ends once the owner answers the OPEN.
     let mut wait: Option<ExitWait> = None;
     let (device_id, service, proxy_path, group, workload) = match target {
@@ -3171,6 +3244,7 @@ async fn http_forward_route_inner(
         group: group.as_ref().map(|(id, _)| *id),
         workload,
         websocket,
+        addressed: addressed.is_some(),
     };
     let mut authorized = match authorize_forward(&state, &target, pinned).await {
         Ok(value) => value,
@@ -3450,7 +3524,7 @@ async fn http_forward_route_inner(
             registration,
             opening,
         } => {
-            let registration = *registration;
+            let mut registration = *registration;
             let watch = watches_principal_sessions(&export).then_some(validated.consumer);
             let bodyless_reply = request.method() == http::Method::HEAD;
             let open_us = proxy_stage_us(&mut stage_start);
@@ -3466,10 +3540,13 @@ async fn http_forward_route_inner(
             let stream_id = registration.base.stream_id;
             let operation_id = registration.base.operation_id.clone();
             let growth = (key.clone(), operation_id.clone());
-            let mut cleanup =
-                state
-                    .handle
-                    .echo_cleanup_guard(key.clone(), stream_id, operation_id.clone(), None);
+            let mut cleanup = state.handle.echo_cleanup_guard(
+                key.clone(),
+                stream_id,
+                operation_id.clone(),
+                registration.base.place.take(),
+                None,
+            );
             let open_refusal = registration.base.open_refusal_handle();
             let result_status = registration.result_status.clone();
             let body_zstd = registration.body_zstd;
@@ -4085,7 +4162,7 @@ pub(crate) async fn handle_peer_http_stream(
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
     let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
     let opening = ForwardHints::opening(request.request().headers());
-    let registration = match handle
+    let mut registration = match handle
         .open_http_stream(
             consumer,
             device_id,
@@ -4151,6 +4228,7 @@ pub(crate) async fn handle_peer_http_stream(
         key.clone(),
         stream_id,
         operation_id.clone(),
+        registration.base.place.take(),
         admission_context.clone(),
     );
     let (mut send, recv) = request.split();

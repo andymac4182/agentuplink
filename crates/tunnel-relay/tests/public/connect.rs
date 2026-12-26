@@ -10,7 +10,7 @@ use http_body_util::Empty;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream},
     sync::mpsc,
 };
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
@@ -91,12 +91,17 @@ async fn any_name() -> String {
 }
 
 async fn udp_echo() -> u16 {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let socket = tunnel_connector::bind_udp((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .await
+        .expect("bind");
     let port = socket.local_addr().expect("address").port();
     tokio::spawn(async move {
         let mut buffer = vec![0; 65_536];
         while let Ok((length, from)) = socket.recv_from(&mut buffer).await {
-            let _ = socket.send_to(&buffer[..length], from).await;
+            socket
+                .send_to(&buffer[..length], from)
+                .await
+                .expect("echo UDP payload");
         }
     });
     port
@@ -519,7 +524,10 @@ async fn datagrams_reach_what_the_device_allows() {
         let sent = vec![7; length];
         exchange.send(&sent).await.expect("send");
         let back = tokio::time::timeout(SOON, exchange.receive());
-        let back = back.await.expect("in time").expect("no error");
+        let back = back
+            .await
+            .unwrap_or_else(|_| panic!("no reply to {length}-byte datagram"))
+            .expect("no error");
         let back = back.expect("a datagram");
         assert!(back[..] == sent[..], "{length}");
     }

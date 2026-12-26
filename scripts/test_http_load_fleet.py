@@ -166,7 +166,7 @@ class FleetTests(unittest.TestCase):
 
     def test_budget_accounts_for_both_carriers_and_the_ramp(self):
         floor = fleet.budget(20000, 64)
-        self.assertEqual(floor["processFiles"], 40008 + 2 * (256 + 16) + 1024)
+        self.assertEqual(floor["processFiles"], 40157 + 2 * (256 + 16) + 1024)
         self.assertEqual(fleet.budget(3, 1)["processFiles"], 6 + 8 + 2 * (64 + 16) + 1024)
         self.assertGreater(floor["ephemeralPorts"], floor["processFiles"])
         self.assertEqual(floor["systemFiles"], 2 * floor["processFiles"])
@@ -208,14 +208,14 @@ class FleetTests(unittest.TestCase):
             self.assertEqual(remaining("0::/"), 60)
 
     def test_ramp_limits_and_only_fixed_counts_reach_reports(self):
-        valid = dict(sampleCount=10, durationMs=10000, peakSessions=20000, peakSockets=40008,
+        valid = dict(sampleCount=10, durationMs=10000, peakSessions=20000, peakSockets=40157,
                      peakQueue=5, queueCapacity=512, peakDevicePressure=1, uncertainOwners=0,
                      deviceRefusals=0, registrationConflicts=0, actorBusyMicroseconds=500000)
         def parse(**fields):
             reply = dict(phase="ramp", counters={**valid, **fields})
             return fleet.validate_ramp(reply, 20000, runner.require)
         self.assertEqual(parse(), valid)
-        self.assertEqual(parse(peakSockets=40015)["peakSockets"], 40015)
+        self.assertEqual(parse(peakSockets=40164)["peakSockets"], 40164)
         for invalid in (dict(sampleCount=1), dict(peakSockets=60001), dict(peakQueue=513),
                         dict(actorBusyMicroseconds=10000001), dict(extra="opaque"), dict(deviceRefusals=True)):
             with self.subTest(invalid=invalid), self.assertRaises(runner.LoadError):
@@ -257,25 +257,25 @@ class FleetTests(unittest.TestCase):
                 run(data, incomplete, True)
             self.assertEqual(data, {})
 
-        healthy = {**counters, "peakSessions": 20000, "peakSockets": 40008, "peakSocketSlots": 40015,
-                   "peakIngressPermits": 40008, "authoritySessionClosures": 0}
+        healthy = {**counters, "peakSessions": 20000, "peakSockets": 40157, "peakSocketSlots": 40164,
+                   "peakIngressPermits": 40157, "authoritySessionClosures": 0}
         run({}, healthy)
-        run({}, {**healthy, "ingressHighWater": 40008})
+        run({}, {**healthy, "ingressHighWater": 40157})
         # Legacy socket peaks can include reserved slots. Preserve the
         # evidence even if startup fails before the steady-state gate.
         legacy = {name: value for name, value in healthy.items()
                   if name not in ("peakSocketSlots", "peakIngressPermits")}
-        legacy["peakSockets"] = 40015
+        legacy["peakSockets"] = 40164
         for aborted in (True, False):
             data = {}
             with self.assertRaisesRegex(runner.LoadError,
                                         "initial SDK failure" if aborted else "socket counts"):
                 run(data, legacy, aborted)
             self.assertEqual(data["ramp"], legacy)
-        for change in ({"ingressHighWater": 40009}, {"ingressHighWater": 40007},
+        for change in ({"ingressHighWater": 40158}, {"ingressHighWater": 40156},
                        {"authoritySessionClosures": 1}, {"identityLookupErrors": 1}, {"renewErrors": 1},
                        {"unknownOwnerWrites": 1}, {"peakLeaseAgeMs": 30000}, {"peakMaintenanceInFlight": 65},
-                       {"peakIngressPermits": 40009}, {"peakSocketSlots": 60001}):
+                       {"peakIngressPermits": 40158}, {"peakSocketSlots": 60001}):
             data = {}
             failed = {**healthy, **change}
             with self.subTest(change=change), self.assertRaises(runner.LoadError):
@@ -292,7 +292,7 @@ class FleetTests(unittest.TestCase):
         good = step(40002, 40004)
         fleet.check_ingress_history({}, [old], 20000, runner.require)
         fleet.check_ingress_history(ramp, [good, step(40004, 40005)], 20000, runner.require)
-        for bad in [old, step(40003, 40004), step(40004, 40009), step(40004, 40003), step(40004, True)]:
+        for bad in [old, step(40003, 40004), step(40004, 40158), step(40004, 40003), step(40004, True)]:
             with self.subTest(bad=bad), self.assertRaises(runner.LoadError):
                 fleet.check_ingress_history(ramp, [good, bad], 20000, runner.require)
         with self.assertRaises(runner.LoadError):
@@ -507,10 +507,10 @@ class FleetTests(unittest.TestCase):
             run(3, [], lambda _: "fleet-0")
 
     def test_socket_scans_require_listener_budget_and_keep_all_attempts(self):
-        for reads in ([40000], [39999, 40008], [40009, 39999, 40001], [40009, 40009, 40009]):
+        for reads in ([40000], [39999, 40157], [40158, 39999, 40001], [40158, 40158, 40158]):
             sample = {}
             with self.subTest(reads=reads):
-                if reads[-1] > 40008:
+                if reads[-1] > 40157:
                     with self.assertRaises(runner.LoadError):
                         fleet.check_tunnels(sample, iter(reads).__next__, 20000, runner.require)
                     self.assertNotIn("establishedDeviceSockets", sample)

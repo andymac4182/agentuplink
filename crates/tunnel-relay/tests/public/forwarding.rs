@@ -17,8 +17,41 @@ use tokio::{
 
 use crate::{
     addresses,
-    support::{Connector, Deployment, Host},
+    beside::OWN_LISTENERS,
+    support::{Connector, Deployment, HTTP_PROXY, Host},
 };
+
+/// What the AWS script adds to a relay that has listeners of its own.
+fn wide_windows() -> &'static str {
+    include_str!("../../../../deploy/aws/t3-connect.sh")
+        .split_once(r#"grep -Eq "^($wide)" || cat <<EOF"#)
+        .and_then(|(_, rest)| rest.split_once("\nEOF"))
+        .expect("the script has the settings")
+        .0
+}
+
+/// The streams that relay opened, by the bytes each may have under way:
+/// at most 128 KiB, 256, 512 and 1,024.
+async fn windows(deployment: &Deployment) -> [u64; 4] {
+    let request = Request::get("/metrics")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let answer = tower::ServiceExt::oneshot(deployment.relay().metrics_router(), request)
+        .await
+        .expect("metrics");
+    let text = axum::body::to_bytes(answer.into_body(), 1 << 20)
+        .await
+        .expect("a body");
+    let text = String::from_utf8(text.to_vec()).expect("text");
+    ["le128", "256", "512", "1024"].map(|size| {
+        let name =
+            format!("tunnel_relay_http_initial_response_windows_total{{window_kib=\"{size}\"}} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&name))
+            .and_then(|count| count.parse().ok())
+            .unwrap_or_else(|| panic!("no {name}in {text}"))
+    })
+}
 
 /// Answers every request, never closes a connection, and counts them.
 async fn service(listener: TcpListener, connections: Arc<AtomicUsize>) {
@@ -42,7 +75,10 @@ async fn service(listener: TcpListener, connections: Arc<AtomicUsize>) {
 
 async fn start(settings: &str) -> Deployment {
     let deployment = Deployment::forwarding(settings).await;
-    addresses::add_home(&deployment).await;
+    // The settings are for byte streams.
+    let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
+    let (native, _) = file.split_once("[adapter]").expect("an adapter");
+    deployment.add_file("home", native).await;
     deployment
 }
 
@@ -255,11 +291,12 @@ async fn the_librarys_open_answers_with_a_stream_or_its_refusal() {
     let pem = SigningKey::generate_pem().expect("key");
     let relay = Relay {
         catalog: Arc::new(catalog),
+        proxy: Router::new(),
         consumer,
         edge_key: SigningKey::from_pem(&pem).expect("key"),
         open_timeout: Duration::from_secs(5),
     };
-    let tunnels = Tunnels::new(Arc::new(relay), Uuid::new_v4());
+    let tunnels = Tunnels::new(Arc::new(relay), Uuid::new_v4(), None);
 
     let refused = tunnels.open(Uuid::new_v4()).await;
     assert!(matches!(refused, Err(TunnelError::Down)), "{refused:?}");
@@ -269,4 +306,30 @@ async fn the_librarys_open_answers_with_a_stream_or_its_refusal() {
     let mut got = String::new();
     stream.read_to_string(&mut got).await.expect("read");
     assert_eq!(got, "hello");
+}
+
+/// At 128 KiB, a transfer from another continent moves that much a round trip.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_device_gets_the_widest_window_its_relay_allows() {
+    let beside = format!("{OWN_LISTENERS}{}", wide_windows());
+    for (settings, opened) in [
+        ("", [0, 0, 0, 1]),
+        (&beside, [0, 0, 0, 1]),
+        (OWN_LISTENERS, [1, 0, 0, 0]),
+    ] {
+        let deployment = Deployment::with(settings).await;
+        addresses::add_home(&deployment).await;
+        let (running, _) = counted(&deployment, "wide").await;
+        ask(&deployment, "wide").await;
+        assert_eq!(windows(&deployment).await, opened, "{settings}");
+        running.stop().await;
+        deployment.stop().await;
+    }
+}
+
+#[test]
+fn the_guide_has_the_settings_of_the_script() {
+    let guide = include_str!("../../../../docs/public-services.md");
+    assert!(guide.contains(wide_windows()));
 }

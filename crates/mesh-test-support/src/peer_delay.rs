@@ -123,7 +123,13 @@ pub fn start_profile(ingress: SocketAddr, owner: SocketAddr, profile: Profile) -
     let worker = thread::spawn(move || {
         let one_way = Duration::from_millis(profile.rtt_ms()) / 2;
         let mut buffer = vec![0; 65536];
+        // A single delayed bulk stream can fill more than 2,048 packets.
+        // Grow only with traffic and also cap payload bytes for large datagrams.
+        const MAX_PACKETS: usize = 8192;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
         let mut queued = VecDeque::<Packet>::new();
+        let mut queued_bytes = 0usize;
+        let mut recycled = Vec::<Vec<u8>>::new();
         let mut stats = Stats::default();
         let mut total = 0u64;
         let mut from_owner = 0u64;
@@ -131,6 +137,10 @@ pub fn start_profile(ingress: SocketAddr, owner: SocketAddr, profile: Profile) -
             if let Some(packet) = queued.pop_front_if(|p| p.arrival.elapsed() >= one_way) {
                 stats.wait += packet.arrival.elapsed();
                 socket.send_to(&packet.data, packet.target).unwrap();
+                queued_bytes -= packet.data.len();
+                if packet.data.capacity() <= 2048 {
+                    recycled.push(packet.data);
+                }
                 stats.sent += 1;
                 stats.reordered_pairs += u64::from(packet.completes_swap);
                 continue;
@@ -165,11 +175,18 @@ pub fn start_profile(ingress: SocketAddr, owner: SocketAddr, profile: Profile) -
                 stats.sent += 1;
             } else {
                 let n = queued.len();
-                assert!(n < 2048, "delay fixture queue overflow");
+                assert!(
+                    n < MAX_PACKETS && queued_bytes + len <= MAX_BYTES,
+                    "delay fixture queue overflow"
+                );
+                let mut data = recycled.pop().unwrap_or_else(|| Vec::with_capacity(1500));
+                data.clear();
+                data.extend_from_slice(&buffer[..len]);
+                queued_bytes += len;
                 queued.push_back(Packet {
                     arrival: Instant::now(),
                     target,
-                    data: buffer[..len].to_vec(),
+                    data,
                     completes_swap: false,
                 });
                 if profile == Profile::Reorder

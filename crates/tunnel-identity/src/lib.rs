@@ -7,7 +7,9 @@
 #[cfg(feature = "peer-support")]
 pub mod peer;
 pub mod pem;
+mod proven;
 mod tls;
+pub use proven::OnKeyProven;
 pub use tls::{
     CertificateRole, ClientTlsConfigError, KeyProofError, KeyProofSigner, KeyProofVerifier,
     MAX_KEY_PROOF_CHAIN, MAX_KEY_PROOF_CHAIN_BYTES, ProviderAlreadyInstalled, SanName, SpkiSha256,

@@ -10,6 +10,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{Router, routing::get};
+use mesh_test_support::http1::read_response;
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -139,33 +140,6 @@ async fn write_request(stream: &mut TlsStream<TcpStream>, path: &str, close: boo
     stream.write_all(request.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
-}
-
-/// Read one HTTP/1.1 response head plus its body, which the fixture always
-/// returns with an explicit `content-length`.
-async fn read_response(stream: &mut TlsStream<TcpStream>) -> TestResult<String> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0_u8; 1024];
-    loop {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        let text = String::from_utf8_lossy(&buffer);
-        if let Some(head_end) = text.find("\r\n\r\n") {
-            let body_length = text
-                .split("\r\n")
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .and_then(|value| value.trim().parse::<usize>().ok());
-            if let Some(body_length) = body_length
-                && buffer.len() >= head_end + 4 + body_length
-            {
-                break;
-            }
-        }
-    }
-    Ok(String::from_utf8_lossy(&buffer).into_owned())
 }
 
 /// Assert that a connection is closed without an HTTP response: the listener
