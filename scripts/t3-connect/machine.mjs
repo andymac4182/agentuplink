@@ -147,7 +147,7 @@ try {
     ),
     log: (event, about) => console.log("    ", event, JSON.stringify(about)),
   });
-  assert.deepEqual(await ann.ok("GET", "/v1/machine-options"), { available: false });
+  assert.deepEqual(await ann.ok("GET", "/v1/machine-options"), { available: false, isAdmin: true });
   await ann.ok("PUT", "/v1/machine-provider", { driver: "docker" });
   await ann.ok("PUT", "/v1/machine-settings", {
     image: { kind: "oci", ref: image },

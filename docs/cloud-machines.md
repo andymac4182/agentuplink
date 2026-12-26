@@ -312,7 +312,7 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 
 | Call | What it does |
 | --- | --- |
-| `GET /v1/machine-options` | Sizes that an admin named with an estimated price, whether people may say one themselves (`ownSizes`), repositories, limits |
+| `GET /v1/machine-options` | Sizes that an admin named with an estimated price, whether people may say one themselves (`ownSizes`), repositories, limits, and whether the asker is an admin (`isAdmin`), who can set them up |
 | `POST /v1/machine-size` | The provider's own [inputs for a size](#how-large-a-machine-is), as they are after `values` |
 | `POST /v1/machines` | Asks for a machine: `requestId`, `size`, `repository`, `branch`, `prompt`, `startedFrom` |
 | `GET /v1/machines` | The person's machines, and a `cursor` |
@@ -320,7 +320,7 @@ body, with `Authorization: Bearer <the shared secret>`, `x-agentuplink-tenant`,
 | `POST /v1/machines/{id}/pause`, `/resume`, `/extend` | |
 | `POST /v1/machines/{id}/setup` | The person's answer to [what the repository wants to run](#what-a-repository-runs-first) |
 | `DELETE /v1/machines/{id}` | Refuses with `unsaved_work` unless nothing would be lost, and says what in `work`. A paused machine always needs the confirmation |
-| `GET`, `PUT /v1/machine-settings` | Admins: sizes, whether people may say one themselves, image, repositories, limits, idle time |
+| `GET`, `PUT /v1/machine-settings` | Admins: sizes, whether people may say one themselves, image, repositories, limits, idle time. `GET` also says which cloud and AI providers there are to choose from (`offers`) |
 | `PUT`, `DELETE /v1/machine-provider` | Admins: the customer's own account at a provider |
 | `GET`, `PUT`, `DELETE /v1/machine-github` | Admins: the customer's own [GitHub App](#its-repository), and what it opens |
 | `PUT`, `DELETE /v1/machine-ai-keys/{provider}` | Admins: the customer's own key at an [AI provider](#its-ai-provider) |

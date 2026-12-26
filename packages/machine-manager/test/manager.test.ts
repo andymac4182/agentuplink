@@ -983,6 +983,15 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     await assert.rejects(w.manager.pause(ann, id, { version }), refused('changed'));
   });
 
+  it('tells an app who can set it up, and what there is to choose from', async (t) => {
+    const w = await world(t);
+    assert.deepEqual(await w.manager.options(w.person('zoe', 'new')), { available: false, isAdmin: false });
+    assert.deepEqual(await w.manager.options(w.admin('new')), { available: false, isAdmin: true });
+    const { offers } = await w.manager.customer(w.admin('new')) as { offers: unknown };
+    assert.deepEqual(offers, { providers: [{ driver: 'fake', needsKey: true }], ai: [{ name: 'anthropic', title: 'Anthropic' }] });
+    assert.equal((await w.manager.options(w.person('ann')) as { isAdmin: boolean }).isAdmin, false);
+  });
+
   it('takes a customer’s key, tries it first and never shows it', async (t) => {
     const w = await world(t);
     const admin = w.admin('new');

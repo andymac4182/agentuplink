@@ -270,11 +270,14 @@ export class Manager {
   async options(caller: Caller): Promise<unknown> {
     const { settings } = await this.#store.customer(caller.tenant);
     const account = await this.#account(caller.tenant);
+    // Else an app could not show an admin where to set them up.
+    const isAdmin = caller.admin;
     if (settings === undefined || account === null) {
-      return { available: false };
+      return { available: false, isAdmin };
     }
     return {
       available: true,
+      isAdmin,
       provider: account.provider.driver,
       pauseKeeps: account.can.pause?.keeps ?? null,
       sizes: Object.entries(settings.sizes).map(([name, { usdPerHour, values: _, ...size }]) => ({
@@ -693,6 +696,11 @@ export class Manager {
       // An admin has to look at these.
       unknownMachines: (await this.#store.unknown(caller.tenant)).filter(({ kept }) => kept !== true).length,
       bookedThisMonthUsd: (await this.#store.bookedMicros(caller.tenant, month)) / 1_000_000,
+      // What an admin can choose from here.
+      offers: {
+        providers: Object.entries(this.#options.drivers).map(([driver, { needsKey }]) => ({ driver, needsKey })),
+        ai: Object.entries(this.#ai).map(([name, { title }]) => ({ name, title })),
+      },
     };
   }
 
