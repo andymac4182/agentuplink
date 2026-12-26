@@ -41,9 +41,12 @@ calls in flight, and more while the relay waits for the service.
 other. If `renewals_deferred` in the exit's [status](runtime.md) keeps growing,
 its control connection is too slow.
 
+**Does the link also lose packets?** Buffers do not help with that. See
+[Links that lose packets](lossy-links.md).
+
 These settings help WebSocket and HTTP/2 MASQUE. HTTP/3 MASQUE runs over
 UDP and does not use them. It asks for 4 MiB UDP buffers, which Linux limits to
-`net.core.rmem_max` and `net.core.wmem_max`. [Try BBR](device-transports.md#choose-the-http3-congestion-controller) there.
+`net.core.rmem_max` and `net.core.wmem_max`. [Try BBR](device-transports.md#choose-a-congestion-controller) there.
 
 ## Linux host
 
@@ -126,6 +129,8 @@ alone.
 - **It needs a long link.** A socket changes only if the kernel's lowest
   round-trip time is 50 ms or more and the socket uses CUBIC. The kernel's
   figure includes timer delay, so a link slightly under 50 ms can count as long.
+  On a host that uses another controller, such as BBR, set
+  [`tcp_congestion = "cubic"`](device-transports.md#websocket-and-http2) as well.
 - **It can stay on Reno.** Without a loss, a connection keeps Reno until it closes.
 - **If in doubt, it uses CUBIC.** If the system refuses the lookup of a socket's
   state, the socket stays on CUBIC or goes back to it.
@@ -137,7 +142,7 @@ alone.
 It covers device connections over WebSocket and HTTP/2 MASQUE, also through
 `connection.proxy`. It does not cover:
 
-- HTTP/3, which has [its own setting](device-transports.md#choose-the-http3-congestion-controller).
+- HTTP/3, which has [its own setting](device-transports.md#http3).
   Validation rejects `tcp_slow_start` with `transport = "masque"`
 - connections from callers
 - the device end of a [public service](public-services.md) that joined with a
@@ -185,7 +190,7 @@ short queue at 100 Mbit/s and 1 Gbit/s, 0.1% and 1% loss, varying delay, and
 another CUBIC flow at 100 Mbit/s. On both 100 Mbit/s links `until-loss` refused more calls: 139
 against 91, and 118 against 36 beside the other flow. The host was busy and one
 pair cannot show a small difference. **It does not help a link that loses
-packets.** There, try [HTTP/3 with BBR](device-transports.md#choose-the-http3-congestion-controller).
+packets.** There, try [HTTP/3 with BBR](device-transports.md#http3).
 
 ## Choose a size
 
