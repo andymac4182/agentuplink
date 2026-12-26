@@ -83,6 +83,25 @@ reserve and cancellation wake blocked writers. The reserve protects
 transport progress within a connection. Application-owned buffers and
 multiple simultaneous connections need independent budgets.
 
+## STREAM packet assembly and ordered ACKs
+
+Copy a STREAM range directly from the newest segment when possible.
+For split frames, walk the send queue once per frame. Ordered ACKs
+without gaps advance the front directly. Reordered ACKs still use the
+range set. A drained stream can reuse four empty segment descriptors
+without retaining any payload. A larger deque shrinks at most once
+per ACK. Reset and discard still release the queue.
+
+Re-run `connection::send_buffer::tests` and the peer stall and loss
+tests when updating either vendored copy.
+
+Connection credit wakes only the writers that can use it. Each writer
+retains its next surplus threshold, with separate waits for reader credit
+and a change in the writer count. A credit-only packet can remember one
+MAX_STREAM_DATA and MAX_DATA inline. Additional control frames promote
+that record to the full retransmission set. Test mixed packets, loss and
+stream completion when updating these changes.
+
 `poll_transmit` frees the caller's send buffer when it finds nothing to send
 and nothing is in flight. quinn keeps that buffer for the life of a connection
 at ten datagrams, 13 KB, so an idle one held it for nothing.

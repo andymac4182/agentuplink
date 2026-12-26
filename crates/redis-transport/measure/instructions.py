@@ -1,0 +1,48 @@
+"""Processor instructions for each command, beside today's client.
+
+Valgrind counts them, so the figures repeat on one build.  Each is the
+difference between a long and a short run, which leaves the start out.
+"""
+
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+CASES = {0: "GET 256 B", 1: "script, 3 x 256 B", 2: "32 pairs of integers", 5: "MGET 128 x 256 B", 9: "SET 4 KiB", 10: "64 x GET 256 B in one request"}
+CLIENTS = ["ours", "today", "plain"]
+CALLERS = [1, 64]
+
+
+def instructions(program: Path, *arguments: object) -> int:
+    run = subprocess.run(
+        ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=/dev/null", str(program), *map(str, arguments)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return int(re.search(r"I\s+refs:\s+([\d,]+)", run.stderr).group(1).replace(",", ""))
+
+
+def each(program: Path, client: str, case: int, callers: int) -> float:
+    short, long = 1024 // callers, 3072 // callers
+    counts = [instructions(program, client, case, callers, rounds) for rounds in (short, long)]
+    return (counts[1] - counts[0]) / ((long - short) * callers)
+
+
+def main() -> None:
+    program = Path(sys.argv[1]).resolve()
+    clients = sys.argv[2:] or CLIENTS
+    work = [(client, case, callers) for case in CASES for callers in CALLERS for client in clients]
+    with ThreadPoolExecutor(4) as pool:
+        found = dict(zip(work, pool.map(lambda one: each(program, *one), work)))
+    print("| Case | Callers | " + " | ".join(clients) + " |\n|---|---:|" + "---:|" * len(clients))
+    for case, name in CASES.items():
+        for callers in CALLERS:
+            row = " | ".join(f"{found[client, case, callers]:,.0f}" for client in clients)
+            print(f"| {name} | {callers} | {row} |")
+
+
+if __name__ == "__main__":
+    main()
