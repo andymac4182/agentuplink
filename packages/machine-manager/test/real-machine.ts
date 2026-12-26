@@ -51,6 +51,18 @@ function buildImage(): void {
   }
 }
 
+/** Machines share this computer's network, where only one T3 Code gets its port: one test at a time, of all files. */
+async function alone(t: TestContext): Promise<void> {
+  for (;;) {
+    const turn = createServer().listen(37_730, '127.0.0.1');
+    if (await once(turn, 'listening').then(() => true, () => false)) {
+      t.after(() => turn.close());
+      return;
+    }
+    await sleep(200);
+  }
+}
+
 export async function realMachine(t: TestContext, change: (github: PretendGitHub) => void = () => {}) {
   buildImage();
   const secret = randomBytes(32).toString('base64');
@@ -110,6 +122,7 @@ export async function realMachine(t: TestContext, change: (github: PretendGitHub
     await store.close();
     await github.stop();
   });
+  await alone(t);
 
   const admin = { tenant: 'acme', origin, user: 'admin', admin: true };
   const ann = { ...admin, user: 'ann', admin: false };
