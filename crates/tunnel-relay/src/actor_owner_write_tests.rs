@@ -1417,8 +1417,9 @@ async fn a_release_waiting_on_the_authority_does_not_hold_relay_shutdown() {
 #[tokio::test]
 async fn joining_devices_take_turns_and_one_that_leaves_gives_its_turn_up() {
     let turns = Arc::new(tokio::sync::Semaphore::new(1));
+    let shutdown = tokio_util::sync::CancellationToken::new();
     let (mut first, _first_waits) = oneshot::channel::<()>();
-    let held = super::admission_turn(Arc::clone(&turns), &mut first)
+    let held = super::admission_turn(Arc::clone(&turns), &mut first, &shutdown)
         .await
         .expect("a free turn");
 
@@ -1429,8 +1430,9 @@ async fn joining_devices_take_turns_and_one_that_leaves_gives_its_turn_up() {
         let (mut response, receiver) = oneshot::channel::<()>();
         receivers.push(Some(receiver));
         let (turns, order) = (Arc::clone(&turns), order_tx.clone());
+        let shutdown = shutdown.clone();
         waiting.push(tokio::spawn(async move {
-            let turn = super::admission_turn(turns, &mut response).await;
+            let turn = super::admission_turn(turns, &mut response, &shutdown).await;
             if turn.is_ok() {
                 order.try_send(index).expect("room for each");
             }
@@ -1449,6 +1451,14 @@ async fn joining_devices_take_turns_and_one_that_leaves_gives_its_turn_up() {
         assert!((&mut waiting[index]).await.expect("a turn"));
         assert_eq!(order.try_recv(), Ok(index), "first come, first served");
     }
+
+    // A relay that stops gives none of those still in line a turn, free or not.
+    shutdown.cancel();
+    let (mut late, _late_waits) = oneshot::channel::<()>();
+    assert!(matches!(
+        super::admission_turn(turns, &mut late, &shutdown).await,
+        Err(super::RelayError::Shutdown)
+    ));
 }
 
 /// M6-C892: Redis ran a claim, and its answer was lost with the rest of its

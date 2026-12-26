@@ -659,6 +659,11 @@ enum End {
     PlannedStop,
     /// The same, and the exit never reads again.
     PlannedStopStuck,
+    /// The same as a planned stop, and the exit sends an ACK and then something
+    /// that would end its socket.
+    PlannedStopNoise,
+    /// A planned stop during which a background task panics.
+    FaultWhileStopping,
     /// The relay stops by itself: a background task panicked, or if `false`
     /// its list of cleanups overflowed.
     Fault {
@@ -723,7 +728,11 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
     }
     let budget = handle.queue_budget_for_test(key.clone()).await;
     let written = handle.queue_barrier_for_test(key.clone()).await;
-    let forced = !matches!(end, End::PlannedStop);
+    let forced = !matches!(end, End::PlannedStop | End::PlannedStopNoise);
+    let faulty = matches!(end, End::FaultWhileStopping);
+    if faulty {
+        handle.fail_while_stopping_for_test().await;
+    }
     let stopping = match end {
         End::Revoked => {
             stage
@@ -737,7 +746,10 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
             handle.fail_for_test(panic).await;
             None
         }
-        End::PlannedStop | End::PlannedStopStuck => {
+        End::PlannedStop
+        | End::PlannedStopStuck
+        | End::PlannedStopNoise
+        | End::FaultWhileStopping => {
             let handle = handle.clone();
             Some(tokio::spawn(async move { handle.shutdown().await }))
         }
@@ -747,6 +759,16 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
     })
     .await
     .expect("the relay ends the session");
+    if matches!(end, End::PlannedStopNoise) {
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+        for message in [
+            Message::Binary(vec![1; 64].into()),
+            Message::Text("not a data frame".into()),
+        ] {
+            exit.send(message).await.expect("the exit still writes");
+        }
+    }
     let patience = match end {
         End::PlannedStopStuck => Duration::from_secs(8),
         _ => Duration::from_secs(2),
@@ -769,10 +791,10 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
     .await;
     server.abort();
     match stopping {
-        Some(stopping) => stopping
-            .await
-            .expect("the stop is joined")
-            .expect("the relay stops in good order"),
+        Some(stopping) => {
+            let stopped = stopping.await.expect("the stop is joined");
+            assert_eq!(stopped.is_err(), faulty, "{stopped:?}");
+        }
         // After a fault the stop reports it.
         None => drop(handle.shutdown().await),
     }
@@ -800,6 +822,25 @@ async fn a_planned_stop_still_sends_what_was_queued() {
     let (received, waiting, _) = frames_after(End::PlannedStop, FRAMES).await;
     assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
     assert_eq!(received, FRAMES, "{waiting} were queued at the stop");
+}
+
+/// Nothing that the exit says then counts, so nothing may cut it short.
+#[tokio::test]
+async fn a_planned_stop_sends_everything_whatever_the_exit_says_meanwhile() {
+    const FRAMES: usize = 40;
+    let (received, waiting, _) = frames_after(End::PlannedStopNoise, FRAMES).await;
+    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+    assert_eq!(received, FRAMES, "{waiting} were queued at the stop");
+}
+
+/// The sockets already drain when the fault shows up. It ends them all.
+#[tokio::test]
+async fn a_fault_during_a_planned_stop_ends_what_is_still_being_sent() {
+    const FRAMES: usize = 40;
+    let (received, waiting, ended) = frames_after(End::FaultWhileStopping, FRAMES).await;
+    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+    assert!(ended, "it went on until the stop's time limit");
+    assert!(received <= FRAMES - waiting, "{received} of {FRAMES}");
 }
 
 /// But not for ever: a stop has a time limit, and an exit that reads nothing

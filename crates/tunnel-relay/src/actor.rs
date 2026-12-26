@@ -441,13 +441,16 @@ const MAX_ADMISSIONS_IN_FLIGHT: usize = 64;
 /// when it comes back.
 const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it waited");
 
-/// A device's turn to be admitted, or an error if it leaves before that.
+/// A device's turn to be admitted, or an error if it leaves or the relay stops
+/// before that. A relay that stops claims no owner for those still in line.
 async fn admission_turn<T>(
     turns: Arc<tokio::sync::Semaphore>,
     response: &mut oneshot::Sender<T>,
+    shutdown: &CancellationToken,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, RelayError> {
     tokio::select! {
         biased;
+        () = shutdown.cancelled() => Err(RelayError::Shutdown),
         () = response.closed() => Err(DEVICE_LEFT),
         turn = turns.acquire_owned() => turn.map_err(|_| RelayError::Shutdown),
     }
@@ -5946,6 +5949,20 @@ impl RelayHandle {
         .await;
     }
 
+    /// Let a background task panic, but only once the actor is stopping and
+    /// has closed its sessions.
+    pub(crate) async fn fail_while_stopping_for_test(&self) {
+        self.mutate_for_test(move |actor| {
+            let shutdown = actor.options.shutdown.clone();
+            actor.background_tasks.spawn(async move {
+                shutdown.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                panic!("a background task fails, as the test asks")
+            });
+        })
+        .await;
+    }
+
     /// Ask to be told once everything queued before is written.
     pub(crate) async fn queue_barrier_for_test(&self, key: SessionKey) -> oneshot::Receiver<()> {
         self.mutate_for_test(move |actor| {
@@ -6090,6 +6107,7 @@ impl RelayHandle {
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: terminal_cleanup.overflowed.clone(),
             draining: Vec::new(),
+            drain_fault: CancellationToken::new(),
             terminal_cleanup_notify: terminal_cleanup.notify.clone(),
             sessions: HashMap::new(),
             active_sessions_by_user: HashMap::new(),
@@ -7432,6 +7450,8 @@ struct RelayActor {
     /// Sessions that a planned stop has closed and whose sockets still write
     /// what was queued. Dropping an entry ends that.
     draining: Vec<SessionEnd>,
+    /// Ends them early, see [`Self::end_draining_at_fault`].
+    drain_fault: CancellationToken,
     terminal_cleanup_notify: Arc<Notify>,
     sessions: HashMap<DeviceScope, DeviceSession>,
     /// Exact active-session counts keyed by tenant and device owner user.
@@ -7734,6 +7754,14 @@ impl RelayActor {
             && !self.background_failure.load(Ordering::Acquire)
     }
 
+    /// A stop that began as planned may meet a fault later. What the closed
+    /// sessions still have queued is not to be trusted then either.
+    fn end_draining_at_fault(&self) {
+        if !self.stops_as_planned() {
+            self.drain_fault.cancel();
+        }
+    }
+
     /// The only place the actor's lifecycle changes.
     fn lifecycle_event(
         &mut self,
@@ -7793,6 +7821,7 @@ impl RelayActor {
                     );
                     if error.is_panic() {
                         self.background_failure.store(true, Ordering::Release);
+                        self.end_draining_at_fault();
                     }
                 }
                 Ok(None) => break,
@@ -7816,6 +7845,7 @@ impl RelayActor {
         }
         if !joined {
             self.background_failure.store(true, Ordering::Release);
+            self.end_draining_at_fault();
         }
         joined
     }
@@ -8386,7 +8416,7 @@ impl RelayActor {
         let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
-                let _turn = admission_turn(turns, &mut response).await?;
+                let _turn = admission_turn(turns, &mut response, &cancel).await?;
                 let at = Utc::now();
                 let device_identity = catalog
                     .resolve_device(&spki, at)
@@ -8573,7 +8603,7 @@ impl RelayActor {
         let turns = Arc::clone(&self.admission_turns);
         self.spawn_background(async move {
             let result = async {
-                let _turn = admission_turn(turns, &mut response).await?;
+                let _turn = admission_turn(turns, &mut response, &cancel).await?;
                 let at = Utc::now();
                 let session_id = wire::random_token();
                 let lease_expires_at = at
@@ -22995,14 +23025,17 @@ impl RelayActor {
             self.close_session(&key, "SHUTDOWN").await;
         }
         // The sockets of these sessions end by themselves behind their
-        // queues. One that is stuck by then is broken off like any other.
+        // queues. One that is stuck by then is broken off like any other, and
+        // all of them are at the first fault that shows up until then.
         let draining = std::mem::take(&mut self.draining);
         if !draining.is_empty() {
+            let fault = self.drain_fault.clone();
             tokio::spawn(async move {
-                tokio::time::sleep_until(deadline).await;
+                let _ = tokio::time::timeout_at(deadline, fault.cancelled()).await;
                 drop(draining);
             });
         }
+        self.end_draining_at_fault();
         self.release_held_opens_at_shutdown();
         self.tickets.clear();
         let graceful_deadline = deadline - CLEANUP_OPERATION_TIMEOUT;
@@ -23044,6 +23077,7 @@ impl RelayActor {
         {
             self.background_failure.store(true, Ordering::Release);
         }
+        self.end_draining_at_fault();
         // Release the guards the worker's queue had no room for, directly
         // against the catalog and fenced exactly as the worker releases them,
         // within what is left of this same deadline (task row M6-C179).  One
@@ -26711,6 +26745,7 @@ mod stream_identity_tests {
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: dispatcher.overflowed.clone(),
             draining: Vec::new(),
+            drain_fault: tokio_util::sync::CancellationToken::new(),
             terminal_cleanup_notify: dispatcher.notify.clone(),
             sessions,
             active_sessions_by_user,

@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -4785,6 +4785,9 @@ async fn handle_peer_device_data(
     let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let peer_idle_timeout = recv.idle_timeout();
     let mut last_peer_inbound = tokio::time::Instant::now();
+    // A relay that stops takes nothing in any more, and still has to send what
+    // is queued. So it reads on only until it finds that out.
+    let mut takes_data = true;
     let result: Result<(), PeerRuntimeError> = async {
         if let Err(error) = send.respond(StatusCode::OK).await {
             handle.record_peer_transport_diagnostic(
@@ -4801,7 +4804,7 @@ async fn handle_peer_device_data(
             let peer_deadline = last_peer_inbound + peer_idle_timeout;
             tokio::select! {
                 () = ended.cancelled() => break,
-                inbound = recv.recv_message_until(peer_deadline) => {
+                inbound = recv.recv_message_until(peer_deadline), if takes_data => {
                     let record = match inbound {
                         Ok(Some(record)) => record,
                         Ok(None) => {
@@ -4865,10 +4868,9 @@ async fn handle_peer_device_data(
                         );
                         break;
                     }
-                    // A relay that stops takes nothing in any more, and still
-                    // has to send what is queued. The end of the queue or of
-                    // the session ends this loop, not a late ACK.
-                    let _ = handle.inbound_data(carrier.clone(), record.body()).await;
+                    // The end of the queue or of the session ends this loop
+                    // then, not a late ACK.
+                    takes_data = handle.inbound_data(carrier.clone(), record.body()).await.is_ok();
                 }
                 item = outbound.recv() => {
                     // Both can be ready at once. Nothing that was queued
@@ -5690,13 +5692,18 @@ async fn serve_data(
         .warm
         .take()
         .map(|candidate| warm::WarmSocket::new(&carrier, candidate));
+    // Set once the relay is stopping. It takes nothing in any more, and still
+    // has to send what is queued, whatever the device says meanwhile.
+    let takes_nothing = AtomicBool::new(false);
     // What becomes of a binary message once its filler has been taken out.
     let deliver = |inbound: warm::Inbound, bytes: bytes::Bytes| {
-        let (handle, carrier) = (&handle, &carrier);
+        let (handle, carrier, takes_nothing) = (&handle, &carrier, &takes_nothing);
         async move {
             match inbound {
                 warm::Inbound::Frame => {
-                    let _ = handle.inbound_data(carrier.clone(), bytes).await;
+                    if handle.inbound_data(carrier.clone(), bytes).await.is_err() {
+                        takes_nothing.store(true, Ordering::Relaxed);
+                    }
                 }
                 warm::Inbound::Filler => {}
                 warm::Inbound::BothDone => handle.warm_ready(carrier),
@@ -5725,7 +5732,7 @@ async fn serve_data(
                 closure_cause = TaskClosureCause::ServerClose;
                 break;
             }
-            inbound = socket.next() => {
+            inbound = socket.next(), if !takes_nothing.load(Ordering::Relaxed) => {
                 match inbound {
                     Some(Ok(Message::Binary(bytes))) if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN => {
                         let inbound = warm
