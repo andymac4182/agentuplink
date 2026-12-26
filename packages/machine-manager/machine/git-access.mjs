@@ -131,8 +131,10 @@ class Holder {
     if (forget !== undefined) {
       return { ended: await this.forget() };
     }
-    const hasAccess = give === null ? undefined : await this.give(give).catch(() => false);
-    return { checkout: this.checkout, ...(hasAccess === undefined ? {} : { hasAccess }) };
+    const hasAccess = give === null
+      ? this.access !== undefined && Date.now() < this.access.expiresAt
+      : await this.give(give).catch(() => false);
+    return { checkout: this.checkout, hasAccess };
   }
 
   async fetchOnce() {
