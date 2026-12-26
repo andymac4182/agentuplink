@@ -21,6 +21,7 @@ mod candidate_warm;
 mod e1_34_candidate_redial;
 mod e1_41_candidate_failed;
 mod http_body_zstd;
+mod tcp_start;
 
 // Task-local scope avoids global state, cross-test traffic and setters. Every
 // hook below observes the actor; none changes a queue, deadline or decision.

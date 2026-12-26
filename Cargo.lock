@@ -4425,6 +4425,7 @@ dependencies = [
  "tunnel-mcp-export",
  "tunnel-protocol",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4522,6 +4523,7 @@ dependencies = [
  "tunnel-identity",
  "tunnel-protocol",
  "tunnel-rush",
+ "tunnel-tcp-start",
 ]
 
 [[package]]
@@ -4695,6 +4697,7 @@ dependencies = [
  "tunnel-protocol",
  "tunnel-public",
  "tunnel-sealed",
+ "tunnel-tcp-start",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4736,6 +4739,17 @@ dependencies = [
  "uuid",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "tunnel-tcp-start"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -4829,6 +4843,7 @@ dependencies = [
  "tracing",
  "tunnel-identity",
  "tunnel-rush",
+ "tunnel-tcp-start",
 ]
 
 [[package]]

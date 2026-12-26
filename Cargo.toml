@@ -44,6 +44,7 @@ members = [
     "crates/tunnel-relay",
     "crates/tunnel-rush",
     "crates/tunnel-sealed",
+    "crates/tunnel-tcp-start",
     "crates/tunnel-test-harness",
     "crates/tunnel-transport",
 ]

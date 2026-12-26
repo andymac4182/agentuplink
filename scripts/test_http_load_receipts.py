@@ -345,6 +345,7 @@ class LocalProfileStops(unittest.TestCase):
         )
         self.args = SimpleNamespace(
             body_zstd=None,
+            tcp_slow_start=None,
             target="local", http_open_profile=None, warmup=2, delay_ms=0, caller_rtt_ms=0, origin_close=False, path_timing=False,
             selector="group", require_rotation=False, connection="reuse", observer=None, generator_workers=1,
             exit_start_gap_seconds=None, fleet=None,

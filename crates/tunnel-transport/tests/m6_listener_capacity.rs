@@ -339,3 +339,36 @@ fn listener_capacity_is_validated() {
         assert!(invalid.validate().is_err(), "{invalid:?} was accepted");
     }
 }
+
+/// M6-C846: with the opt-in, each served connection gets one slow-start
+/// decision and a refused one gets none. The default counts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_start_opt_in_reaches_only_served_connections() -> TestResult {
+    served_and_refused(tunnel_tcp_start::Mode::UntilLoss, 2).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_start_default_leaves_accepted_sockets_alone() -> TestResult {
+    served_and_refused(tunnel_tcp_start::Mode::System, 0).await
+}
+
+async fn served_and_refused(mode: tunnel_tcp_start::Mode, expected: u64) -> TestResult {
+    let tcp_start = tunnel_tcp_start::TcpStart::new(mode);
+    let fixture = Fixture::start(AcceptedSocketOptions {
+        tcp_start: tcp_start.clone(),
+        capacity: tunnel_transport::ListenerCapacity {
+            max_connections: 2,
+            ..Default::default()
+        },
+        ..AcceptedSocketOptions::default()
+    })
+    .await?;
+    let held = hold_served(&fixture, 2).await?;
+    let mut extra = handshake(fixture.address, fixture.client_config.clone()).await?;
+    write_request(&mut extra, "/quick").await?;
+    assert_connection_limit_refusal(&read_response(&mut extra).await?);
+    let counts = tcp_start.snapshot().results;
+    assert_eq!(counts.iter().map(|(_, count)| count).sum::<u64>(), expected);
+    drop((held, extra));
+    fixture.shutdown().await
+}
