@@ -2212,7 +2212,7 @@ mod tests {
     /// exhaustive match with no fallback arm into this array, and the test
     /// below requires the two to agree, so a new variant now fails to build
     /// until it is listed here.
-    const ALL_CAUSES: [Cause; 23] = [
+    const ALL_CAUSES: [Cause; 24] = [
         Cause::InvalidInvocation,
         Cause::ConfigError,
         Cause::InvalidConfig,
@@ -2236,6 +2236,7 @@ mod tests {
         Cause::RenewalLocked,
         Cause::RelayUntrusted,
         Cause::TlsVersionUnsupported,
+        Cause::ProtocolUnsupported,
     ];
 
     fn cause_index(cause: Cause) -> usize {
@@ -2263,6 +2264,7 @@ mod tests {
             Cause::RenewalLocked => 20,
             Cause::RelayUntrusted => 21,
             Cause::TlsVersionUnsupported => 22,
+            Cause::ProtocolUnsupported => 23,
         }
     }
 
@@ -2291,10 +2293,16 @@ mod tests {
         }
         let codes: std::collections::BTreeSet<&str> =
             causes.iter().map(|cause| cause.code()).collect();
+        // A refused version and a violation have shared a published code since
+        // M6-C38, and only the retry tells them apart (M6-C895).
+        assert_eq!(
+            Cause::ProtocolUnsupported.code(),
+            Cause::ProtocolError.code()
+        );
         assert_eq!(
             codes.len(),
-            causes.len(),
-            "every cause publishes a distinct code"
+            causes.len() - 1,
+            "every other cause publishes a distinct code"
         );
     }
 
@@ -2311,6 +2319,7 @@ mod tests {
             )),
             ClientError::Invalid("s"),
             ClientError::Protocol("s".to_owned()),
+            ClientError::ProtocolUnsupported("s".to_owned()),
             ClientError::Transport {
                 scope: "control",
                 detail: "s".to_owned(),
@@ -2352,7 +2361,7 @@ mod tests {
     #[test]
     fn the_cli_and_the_library_publish_the_same_diagnostic_code() {
         let errors = every_client_error();
-        assert_eq!(errors.len(), 16, "one entry per ClientError variant");
+        assert_eq!(errors.len(), 17, "one entry per ClientError variant");
         for error in errors {
             let described = format!("{error:?}");
             assert_eq!(
@@ -2375,7 +2384,7 @@ mod tests {
             .collect();
         assert_eq!(
             internal,
-            vec!["PROTOCOL_ERROR", "SUPERVISOR_FAILED"],
+            vec!["PROTOCOL_ERROR", "PROTOCOL_ERROR", "SUPERVISOR_FAILED"],
             "only a protocol violation and a failed supervisor may exit 1; \
              anything else here has no operator action and needs its own code"
         );

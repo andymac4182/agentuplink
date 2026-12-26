@@ -27,6 +27,8 @@ use crate::{
 
 /// How the stand-in relay ends the socket where the challenge belongs.
 enum Ending {
+    /// A control message, after which the socket stays open for a moment.
+    Message(Box<tunnel_protocol::ControlMessage>),
     /// A close frame with this code and reason.
     Close(u16, &'static str),
     /// A close frame with no code or reason.
@@ -55,6 +57,12 @@ async fn socket_ended_with(ending: Ending) -> ClientWebSocket {
                 let _ = socket.close(None).await;
             }
             Ending::Drop => {}
+            Ending::Message(message) => {
+                let bytes = crate::encode_control(&message).expect("control message");
+                let text = String::from_utf8(bytes).expect("JSON");
+                let _ = socket.send(Message::Text(text.into())).await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
         }
     });
     let (socket, _) = connect_async(format!("ws://{address}/"))
@@ -400,4 +408,31 @@ async fn a_frame_that_is_not_the_key_proof_is_a_retryable_transport_error() {
         assert_eq!(error.cause, Cause::TransportError, "{label}");
         assert!(error.retryable, "{label}");
     }
+}
+
+/// M6-C895: the relay admits a device and ends its session before the data
+/// socket is ready, as it does when its Redis was away.  The device reported a
+/// protocol violation and stayed away for good.
+#[tokio::test]
+async fn a_session_that_ends_before_it_is_ready_is_a_retryable_transport_error() {
+    let rejected = tunnel_protocol::Rejected::new(
+        "closing".to_owned(),
+        "welcome".to_owned(),
+        "session".to_owned(),
+        1,
+        1,
+        "session".to_owned(),
+        "AUTHORITY_UNAVAILABLE".to_owned(),
+        "device session closed".to_owned(),
+    );
+    let rejected = tunnel_protocol::ControlMessage::Rejected(rejected);
+    let mut socket = socket_ended_with(Ending::Message(Box::new(rejected))).await;
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let error = crate::receive_data_ready(&mut socket, &cancellation)
+        .await
+        .expect_err("the session ended");
+    assert!(matches!(error, ClientError::Transport { .. }), "{error:?}");
+    let error = SupervisorError::from_client(error);
+    assert_eq!(error.cause, Cause::TransportError);
+    assert!(error.retryable);
 }
