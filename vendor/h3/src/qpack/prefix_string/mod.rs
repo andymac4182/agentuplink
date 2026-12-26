@@ -12,10 +12,9 @@ pub use self::bitwin::BitWindow;
 
 pub use self::{
     decode::{Error as HuffmanDecodingError, HpackStringDecode},
-    encode::{Error as HuffmanEncodingError, HpackStringEncode},
+    encode::Error as HuffmanEncodingError,
 };
 
-use crate::proto::coding::BufMutExt;
 use crate::qpack::prefix_int::{self, Error as IntegerError};
 
 #[derive(Debug, PartialEq)]
@@ -45,26 +44,40 @@ pub fn decode<B: Buf>(size: u8, buf: &mut B) -> Result<Vec<u8>, Error> {
     if buf.remaining() < len {
         return Err(Error::UnexpectedEnd);
     }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
 
-    let payload = buf.copy_to_bytes(len);
-    let value = if flags & 1 == 0 {
-        payload.into_iter().collect()
+    if flags & 1 == 0 {
+        let mut raw = Vec::with_capacity(len);
+        raw.put(buf.take(len));
+        return Ok(raw);
+    }
+
+    if let Some(payload) = buf.chunk().get(..len) {
+        let result = decode_huffman(payload);
+        // As with copy_to_bytes, consume the entire string even on a decoding error.
+        buf.advance(len);
+        result
     } else {
-        let mut decoded = Vec::new();
-        for byte in payload.into_iter().collect::<Vec<u8>>().hpack_decode() {
-            decoded.push(byte?);
-        }
-        decoded
-    };
-    Ok(value)
+        decode_huffman(&buf.copy_to_bytes(len))
+    }
+}
+
+fn decode_huffman(payload: &[u8]) -> Result<Vec<u8>, Error> {
+    // A symbol takes at least five bits. Avoid repeated growth for short
+    // values, bounding the initial allocation for long or invalid strings.
+    let mut decoded = Vec::with_capacity(payload.len().min(1024) * 8 / 5);
+    for byte in payload.hpack_decode() {
+        decoded.push(byte?);
+    }
+    Ok(decoded)
 }
 
 pub fn encode<B: BufMut>(size: u8, flags: u8, value: &[u8], buf: &mut B) -> Result<(), Error> {
-    let encoded = Vec::from(value).hpack_encode()?;
-    prefix_int::encode(size - 1, flags << 1 | 1, encoded.len().try_into()?, buf);
-    for byte in encoded {
-        buf.write(byte);
-    }
+    let len = encode::encoded_len(value).ok_or(IntegerError::Overflow)?;
+    prefix_int::encode(size - 1, flags << 1 | 1, len, buf);
+    encode::write_encoded(value, buf);
     Ok(())
 }
 
@@ -149,10 +162,43 @@ mod tests {
     }
 
     #[test]
+    fn final_empty_value_never_reads_an_exhausted_chunk() {
+        for input in [&[0x00][..], &[0x80][..]] {
+            let bytes = crate::buf::BufList::from(bytes::Bytes::from_static(input));
+            let mut cursor = bytes.cursor();
+            assert!(decode(8, &mut cursor).unwrap().is_empty());
+            assert_eq!(cursor.remaining(), 0);
+        }
+    }
+
+    #[test]
     fn decode_non_huffman() {
         let buf = vec![0b0100_0011, b'b', b'a', b'r'];
         let mut read = Cursor::new(&buf);
         assert_eq!(decode(6, &mut read).unwrap(), b"bar");
+    }
+
+    #[test]
+    fn decode_across_chunk_boundaries_preserves_next_field() {
+        let mut compressed = Vec::new();
+        encode(8, 0, b"bar", &mut compressed).unwrap();
+        for mut wire in [compressed, vec![3, b'b', b'a', b'r']] {
+            wire.push(0x42);
+            for split in 0..wire.len() {
+                let (first, second) = wire.split_at(split);
+                let mut input = first.chain(second);
+                assert_eq!(decode(8, &mut input).unwrap(), b"bar");
+                assert_eq!(input.remaining(), 1);
+                assert_eq!(input.get_u8(), 0x42);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_huffman_padding_consumes_only_declared_string() {
+        let mut input = &[0x81, 0x00, 0x42][..];
+        assert_matches!(decode(8, &mut input), Err(Error::HuffmanDecoding(_)));
+        assert_eq!(input, &[0x42]);
     }
 
     #[test]

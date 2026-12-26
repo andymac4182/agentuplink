@@ -4,6 +4,7 @@
 use super::*;
 use crate::{load_peer_client_config_from_pem, load_peer_server_config_from_pem};
 use h3::quic::SendStream as _;
+use mesh_test_support::flow::{UploadEnd, partial_upload};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     SanType,
@@ -877,5 +878,98 @@ async fn grease_frame_is_sent_once_per_connection_not_once_per_request() -> Test
     drop(streams);
     drop(connection);
     timeout(BOUND, client.shutdown()).await??;
+    Ok(())
+}
+
+// RFC 9114 section 7.1. A dropped legacy send half can finish a partial
+// DATA frame. Only an explicit reset may abandon a frame mid-write.
+async fn partial_data_end(end: UploadEnd) -> TestResult {
+    let Endpoints {
+        server,
+        client,
+        destination,
+        pins,
+    } = endpoints(&limits())?;
+    let prefix = Arc::new(Notify::new());
+    let done = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let handler = (prefix.clone(), done.clone(), release.clone());
+    let peer = PeerServer::new_with_pin_provider(
+        server,
+        pins,
+        limits(),
+        |_: &TlsIdentity, _: &Request<()>| true,
+        move |_: TlsIdentity, head: Request<()>, mut stream: PeerServerStream| {
+            let (prefix, done, release) = handler.clone();
+            async move {
+                if head.uri().path() == "/" {
+                    let mut read = 0;
+                    loop {
+                        match stream.recv_chunk().await {
+                            Ok(Some(data)) => {
+                                read += data.as_bytes().len();
+                                prefix.notify_one();
+                            }
+                            Ok(None) => {
+                                assert_eq!(read, 65536);
+                                assert!(matches!(end, UploadEnd::Clean));
+                                break;
+                            }
+                            Err(error) => {
+                                assert!(read > 0 && read <= 8192);
+                                assert!(!matches!(end, UploadEnd::Clean));
+                                done.notify_one();
+                                return Err(error);
+                            }
+                        }
+                    }
+                    done.notify_one();
+                } else {
+                    while stream.recv_chunk().await?.is_some() {}
+                }
+                stream.send_response(Response::new(())).await?;
+                if head.uri().path() == "/sibling" {
+                    release.notified().await;
+                }
+                stream.send_chunk(Bytes::from_static(BODY)).await?;
+                stream.finish().await
+            }
+        },
+    )?;
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(peer.serve(stop.clone()));
+    let result = timeout(BOUND, async {
+        let connection = client.connect(destination).await?;
+        let mut sibling = connection.open(request("sibling")).await?;
+        sibling.finish().await?;
+        assert!(sibling.recv_response().await?.status().is_success());
+        let raw = &connection.inner.connection;
+        let _rx = partial_upload(raw, end, prefix.notified()).await?;
+        if matches!(end, UploadEnd::Truncated) {
+            return Ok(());
+        }
+        done.notified().await;
+        release.notify_one();
+        sibling_body(&mut sibling).await?;
+        let mut next = connection.open(request("after")).await?;
+        next.finish().await?;
+        assert!(next.recv_response().await?.status().is_success());
+        sibling_body(&mut next).await?;
+        assert!(raw.close_reason().is_none());
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await;
+    release.notify_one();
+    stop.cancel();
+    timeout(BOUND, client.shutdown()).await??;
+    timeout(BOUND, task).await???;
+    result?
+}
+
+#[tokio::test]
+async fn only_truncated_fin_breaks_the_peer_connection() -> TestResult {
+    for end in [UploadEnd::Reset, UploadEnd::Clean, UploadEnd::Truncated] {
+        partial_data_end(end).await?;
+    }
     Ok(())
 }

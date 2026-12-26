@@ -294,8 +294,7 @@ pub(super) struct SentPacket {
     /// The largest packet number acknowledged by this packet
     pub(super) largest_acked: Option<u64>,
     /// Data which needs to be retransmitted in case the packet is lost.
-    /// The data is boxed to minimize `SentPacket` size for the typical case of
-    /// packets only containing ACKs and STREAM frames.
+    /// The common credit-only cases are inline. Other frames use boxed storage.
     pub(super) retransmits: ThinRetransmits,
     /// Metadata for stream frames in a packet
     ///
@@ -406,8 +405,14 @@ impl ::std::ops::BitOrAssign for Retransmits {
 
 impl ::std::ops::BitOrAssign<ThinRetransmits> for Retransmits {
     fn bitor_assign(&mut self, rhs: ThinRetransmits) {
-        if let Some(retransmits) = rhs.retransmits {
-            self.bitor_assign(*retransmits)
+        match rhs {
+            ThinRetransmits::Empty => {}
+            ThinRetransmits::MaxData => self.max_data = true,
+            ThinRetransmits::Credit { id, connection } => {
+                self.max_data |= connection;
+                self.max_stream_data.insert(id);
+            }
+            ThinRetransmits::Full(retransmits) => self.bitor_assign(*retransmits),
         }
     }
 }
@@ -425,34 +430,76 @@ impl ::std::iter::FromIterator<Self> for Retransmits {
     }
 }
 
-/// A variant of `Retransmits` which only allocates storage when required
+/// Keep a connection update and one stream update inline. A bulk reader
+/// sends these often, and acknowledged packets then need no allocation
+/// for either the retransmit record or its set of stream IDs.
 #[derive(Debug, Default, Clone)]
-pub(super) struct ThinRetransmits {
-    retransmits: Option<Box<Retransmits>>,
+pub(super) enum ThinRetransmits {
+    #[default]
+    Empty,
+    MaxData,
+    Credit {
+        id: StreamId,
+        connection: bool,
+    },
+    Full(Box<Retransmits>),
 }
 
 impl ThinRetransmits {
     /// Returns `true` if no retransmits are necessary
     pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
-        match &self.retransmits {
-            Some(retransmits) => retransmits.is_empty(streams),
-            None => true,
+        match self {
+            Self::Empty => true,
+            Self::MaxData => false,
+            Self::Credit { id, connection } => !*connection && !streams.can_send_flow_control(*id),
+            Self::Full(retransmits) => retransmits.is_empty(streams),
         }
     }
 
-    /// Returns a reference to the retransmits stored in this box
+    pub(super) fn record_max_data(&mut self) {
+        match self {
+            Self::Empty => *self = Self::MaxData,
+            Self::MaxData => {}
+            Self::Credit { connection, .. } => *connection = true,
+            Self::Full(retransmits) => retransmits.max_data = true,
+        }
+    }
+
+    pub(super) fn record_max_stream_data(&mut self, id: StreamId) {
+        match self {
+            Self::Empty | Self::MaxData => {
+                *self = Self::Credit {
+                    id,
+                    connection: matches!(self, Self::MaxData),
+                };
+            }
+            Self::Credit { id: old, .. } if *old == id => {}
+            _ => {
+                self.get_or_create().max_stream_data.insert(id);
+            }
+        }
+    }
+
+    /// Only boxed records can contain RESET_STREAM frames for ACK processing.
+    /// Inline credit is restored by `BitOrAssign` on loss.
     pub(super) fn get(&self) -> Option<&Retransmits> {
-        self.retransmits.as_deref()
+        match self {
+            Self::Full(retransmits) => Some(retransmits),
+            _ => None,
+        }
     }
 
-    /// Returns a mutable reference to the stored retransmits
-    ///
-    /// This function will allocate a backing storage if required.
+    /// Promote inline credit when adding a second stream or other frames.
     pub(super) fn get_or_create(&mut self) -> &mut Retransmits {
-        if self.retransmits.is_none() {
-            self.retransmits = Some(Box::default());
+        if !matches!(self, Self::Full(_)) {
+            let mut retransmits = Box::<Retransmits>::default();
+            *retransmits |= mem::take(self);
+            *self = Self::Full(retransmits);
         }
-        self.retransmits.as_deref_mut().unwrap()
+        match self {
+            Self::Full(retransmits) => retransmits,
+            _ => unreachable!(),
+        }
     }
 }
 

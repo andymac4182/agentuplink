@@ -112,8 +112,8 @@ impl Records {
         let mailbox_key = self.mailbox_key(&new.address_digest);
         for _ in 0..ATTEMPTS {
             let active = self.load::<Pointer>(&active_key, "host key").await?;
-            let loaded = self.mailbox(&new.address_digest).await?;
-            let mut mailbox = loaded.value.clone().unwrap_or_default();
+            let mut loaded = self.mailbox(&new.address_digest).await?;
+            let mut mailbox = loaded.value.take().unwrap_or_default();
             let mut batch = Batch::default();
             batch.unchanged(&active_key, &active);
             batch.unchanged(&mailbox_key, &loaded);
@@ -261,8 +261,8 @@ impl Records {
         };
         let key = self.mailbox_key(&pointer.address_digest);
         for _ in 0..ATTEMPTS {
-            let loaded = self.mailbox(&pointer.address_digest).await?;
-            let mut mailbox = loaded.value.clone().unwrap_or_default();
+            let mut loaded = self.mailbox(&pointer.address_digest).await?;
+            let mut mailbox = loaded.value.take().unwrap_or_default();
             let Some(request) = mailbox
                 .requests
                 .iter_mut()
