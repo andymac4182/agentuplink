@@ -420,6 +420,25 @@ These counters say how that went on this relay:
 `quiet` is normal, because a session with little traffic needs no warming.
 Frequent `permits` skips mean that many busy sessions rotate at the same time.
 
+### How TCP device sockets started
+
+These series exist only on a relay with
+[`device_tcp_slow_start = "until-loss"`](long-distance-links.md#keep-a-cold-connection-ramping-up).
+They cover sockets on its device listener:
+
+| Series | Labels |
+| --- | --- |
+| `tunnel_relay_tcp_start_total` | `result`: `reno`, or why the socket was left alone: `short_rtt` (under 50 ms), `not_cubic`, `finite_ssthresh` (slow start had ended), `no_rtt`, `unsupported`, `lookup_failed`, `set_failed` |
+| `tunnel_relay_tcp_start_handover_total` | `reason` for the return to CUBIC: `loss`, `loss_slow` (not repaired after 5 s), `sample_failed` (three failed lookups), `stale` (15 s without a good lookup) |
+| `tunnel_relay_tcp_start_undo_total` | None. Losses that the kernel took back. It reads low, because most are over before the next check |
+| `tunnel_relay_tcp_start_active` | None. A gauge: sockets on Reno now |
+| `tunnel_relay_tcp_start_lookup_failed_total` | None |
+| `tunnel_relay_tcp_start_set_failed_total` | None. If a return to CUBIC fails, the relay logs a warning and changes no more sockets until it restarts |
+
+If every socket is `unsupported`, the system cannot do it, and the relay's
+startup warning says why. If every socket is `short_rtt`, the link is not long,
+or a proxy near the relay ends the connection.
+
 ### How long a rotation holds writes
 
 From `ROTATE_QUIESCE` until the exit's `ROTATE_COMMITTED` the owner sends no
@@ -601,6 +620,16 @@ tunnel_relay_actor_maintenance_queued
 tunnel_relay_actor_maintenance_in_flight
 ```
 
+Open streams renew their permission in Redis about every second. These two
+count the renewals that got no answer at first, and those of them that a
+repeated read answered in time. The difference is the streams that ended for
+want of an answer:
+
+```promql
+tunnel_relay_actor_stream_renewals_unanswered_total
+tunnel_relay_actor_stream_renewals_answered_late_total
+```
+
 The `AgentUplinkLeaseRenewalLate` warning flags a reachable relay when
 any sample in the last minute shows a confirmed lease at least 22 s old.
 This threshold leaves 8 s on the standard 30 s lease at the instant of
@@ -631,6 +660,15 @@ The oldest confirmed lease gauge excludes uncertain writes. Monitor both.
 | `unknown_owner_writes_total` | Renewals whose result could not be confirmed |
 | `unknown_owner_readbacks_total` | Exact, live owner claims confirmed after an uncertain renewal |
 | `authority_session_closures_total` | Live sessions closed on a maintenance authority result |
+
+A relay that stood still renews nothing meanwhile. When its tick comes 5 s
+late or more, by the steady clock or by the time of day, it adds one to
+`tunnel_relay_actor_pauses_total`, keeps the longest delay in
+`tunnel_relay_actor_longest_pause_milliseconds` and logs one warning with the
+phase `relay_stood_still`. The log line counts the sessions whose lease had
+ended by then (`leases_ended`) and those due for renewal (`leases_due`). A
+jump of the time of day counts too: then only `wall_ms` is large. If sessions
+end soon after a pause, look at the relay's computer before Redis.
 
 Count the work at dispatch. If a queued identity check becomes due for
 renewal, it contributes one due dispatch. That round still checks the

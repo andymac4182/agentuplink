@@ -24,7 +24,7 @@ use crate::{
 
 /// A forwarded request starts with one record naming who asks and for what:
 /// about this many bytes of JSON for a consumer stream.
-const ENVELOPE: usize = 1_200;
+pub(super) const ENVELOPE: usize = 1_200;
 
 fn parse(text: &str) -> HashMap<String, String> {
     text.split([',', '&'])
@@ -39,17 +39,64 @@ fn number(values: &HashMap<String, String>, key: &str, default: u64) -> u64 {
         .map_or(default, |value| value.parse().expect("a number"))
 }
 
-/// The owner's side of one exchange. The response head was already sent.
-pub async fn answer(uri: &str, mut send: Send, mut receive: Receive) -> Result<(), Error> {
-    let path = uri.split_once("localhost").map_or(uri, |(_, path)| path);
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
-    let query = parse(query);
-    let record = Bytes::from(vec![0x5a_u8; record_bytes()]);
+// Per-request query parsing is part of the measured server path. Match
+// the phase parser's last-value rule without building a map for one number.
+fn query_number(query: &str, key: &str, default: u64) -> u64 {
+    query
+        .rsplit([',', '&'])
+        .filter_map(|part| part.split_once('='))
+        .find(|(name, _)| *name == key)
+        .map_or(default, |(_, value)| value.parse().expect("a number"))
+}
+
+// Charge cumulative bytes against a single clock. Sleeping for one chunk
+// at a time would apply the timer's rounding cost to every frame, which
+// penalizes carriers that deliver more, smaller pieces of the same input.
+async fn pace(start: Instant, bytes: u64, rate: u64) {
+    let target = start + Duration::from_secs_f64(bytes as f64 / rate as f64);
+    if target > Instant::now() {
+        sleep_until(target).await;
+    }
+}
+
+// A mismatch must be visible even when the successful response would
+// be empty. Send the opposite length class so all carriers fail the
+// client's reply check, including HTTP/1.1 where dropping can look like EOF.
+fn reply_len(input: u64, output: u64, received: u64) -> u64 {
+    if input.checked_add(ENVELOPE as u64) == Some(received) {
+        output
+    } else {
+        u64::from(output == 0)
+    }
+}
+
+/// The owner's side of one exchange. Include bytes consumed before the
+/// response head, including any body coalesced into the envelope read.
+pub async fn answer(
+    uri: http::Uri,
+    mut received: u64,
+    mut send: Send,
+    mut receive: Receive,
+) -> Result<(), Error> {
+    let route = uri.path();
+    let query = uri.query().unwrap_or_default();
+    // All responses use the same immutable fixture. Uploads and echoes
+    // must not allocate or fill a 64 KiB download record.
+    let record = Bytes::from_static(&[0x5a_u8; record_bytes()]);
     match route {
         // Read the whole request, then answer with `out` bytes.
-        "/call" => {
-            while receive.receive().await?.is_some() {}
-            let mut left = number(&query, "out", 1_024) as usize;
+        "/call" | "/seen" | "/done" => {
+            // /done consumed the request FIN before it sent its status.
+            if route != "/done" {
+                while let Some(part) = receive.receive().await? {
+                    received += part.len() as u64;
+                }
+            }
+            let mut left = usize::try_from(reply_len(
+                query_number(query, "in", 256),
+                query_number(query, "out", 1_024),
+                received,
+            ))?;
             while left > 0 {
                 let part = left.min(record.len());
                 send.send(record.slice(..part)).await?;
@@ -59,10 +106,13 @@ pub async fn answer(uri: &str, mut send: Send, mut receive: Receive) -> Result<(
         }
         // Read at most `rate` bytes a second (0: as fast as they come).
         "/up" => {
-            let rate = number(&query, "rate", 0);
+            let rate = query_number(query, "rate", 0);
+            let start = Instant::now();
+            let mut total = 0;
             while let Some(part) = receive.receive().await? {
                 if rate > 0 {
-                    sleep(Duration::from_secs_f64(part.len() as f64 / rate as f64)).await;
+                    total += part.len() as u64;
+                    pace(start, total, rate).await;
                 }
             }
             send.finish().await
@@ -167,6 +217,11 @@ impl Window {
         at >= self.start && at < self.end
     }
 
+    fn include(&mut self, other: Self) {
+        self.start = self.start.min(other.start);
+        self.end = self.end.max(other.end);
+    }
+
     fn seconds(self) -> f64 {
         (self.end - self.start).as_secs_f64()
     }
@@ -174,7 +229,9 @@ impl Window {
 
 #[derive(Default)]
 struct Outcome {
-    /// Microseconds, one per finished operation in the window.
+    // Throughput counts completions in the window. For calls, latency
+    // follows the cohort started (or due) in it, including slow tails.
+    call_completions: u64,
     delays: Vec<u32>,
     bytes: u64,
     errors: u64,
@@ -182,7 +239,19 @@ struct Outcome {
 }
 
 impl Outcome {
+    fn call_finished(&mut self, window: Window, due: Instant, end: Instant, bytes: u64) {
+        if window.holds(end) {
+            self.call_completions += 1;
+            self.bytes += bytes;
+        }
+        if window.holds(due) {
+            self.delays
+                .push((end - due).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+    }
+
     fn merge(&mut self, other: Self) {
+        self.call_completions += other.call_completions;
         self.delays.extend(other.delays);
         self.bytes += other.bytes;
         self.errors += other.errors;
@@ -199,6 +268,11 @@ impl Outcome {
     }
 
     fn json(mut self, name: &str, window: Window) -> String {
+        let done = if name == "call" {
+            self.call_completions
+        } else {
+            self.delays.len() as u64
+        };
         self.delays.sort_unstable();
         let at = |part: f64| {
             let last = self.delays.len().saturating_sub(1);
@@ -207,16 +281,23 @@ impl Outcome {
                 .map_or(0.0, |micros| f64::from(*micros) / 1_000.0)
         };
         let mut text = format!(
-            "{{\"load\":\"{name}\",\"done\":{},\"per_second\":{:.2},\"p50_ms\":{:.3},\
+            "{{\"load\":\"{name}\",\"done\":{},\"latency_samples\":{},\"per_second\":{:.2},\"p50_ms\":{:.3},\
              \"p95_ms\":{:.3},\"p99_ms\":{:.3},\"max_ms\":{:.3},\"mb_per_second\":{:.3},\"errors\":{}",
+            done,
             self.delays.len(),
-            self.delays.len() as f64 / window.seconds(),
+            done as f64 / window.seconds(),
             at(0.50),
             at(0.95),
             at(0.99),
             at(1.0),
             self.bytes as f64 / 1e6 / window.seconds(),
             self.errors,
+        );
+        let _ = write!(
+            text,
+            ",\"bytes\":{},\"elapsed_ns\":{}",
+            self.bytes,
+            (window.end - window.start).as_nanos()
         );
         if let Some(error) = &self.first_error {
             let _ = write!(text, ",\"error\":\"{error}\"");
@@ -231,11 +312,41 @@ struct Bodies {
     record: Bytes,
 }
 
+// The synthetic admission/response timing is independent of whether the
+// caller waits for the status before sending the request body and FIN.
+fn call_path(
+    mode: &str,
+    load: &str,
+    options: &HashMap<String, String>,
+) -> Result<&'static str, Error> {
+    let wait = options.get("wait").map_or("1", String::as_str);
+    if !matches!(wait, "0" | "1") {
+        return Err("expected wait=0|1".into());
+    }
+    let Some(head) = options.get("head") else {
+        return Ok("/call");
+    };
+    if !matches!(load, "call" | "transfer") {
+        return Err("head applies only to call and transfer".into());
+    }
+    if !matches!(mode, "h3" | "http3" | "http2" | "http1") {
+        return Err("head needs a production peer carrier".into());
+    }
+    match (head.as_str(), wait) {
+        ("early", "0" | "1") => Ok("/call"),
+        ("envelope", "0" | "1") => Ok("/seen"),
+        ("final", "0") => Ok("/done"),
+        ("final", "1") => Err("head=final requires wait=0 to send FIN before the status".into()),
+        _ => Err("expected head=early|envelope|final and wait=0|1".into()),
+    }
+}
+
 async fn call(
     client: &Client,
     bodies: &Bodies,
     path: &str,
     input: usize,
+    output: u64,
     wait_for_head: bool,
 ) -> Result<u64, Error> {
     let mut exchange = client.open(path).await?;
@@ -253,11 +364,22 @@ async fn call(
     if !wait_for_head {
         exchange.receive.head().await?;
     }
-    let mut bytes = input as u64;
+    let mut received = 0;
     while let Some(part) = exchange.receive.receive().await? {
-        bytes += part.len() as u64;
+        received += part.len() as u64;
     }
-    Ok(bytes)
+    payload_bytes(input, output, received)
+}
+
+// Count application payload only. The envelope and protocol headers are
+// separate from the explicit input/output sizes in the requested workload.
+fn payload_bytes(input: usize, output: u64, received: u64) -> Result<u64, Error> {
+    if received != output {
+        return Err(format!("expected {output} reply bytes, received {received}").into());
+    }
+    (input as u64)
+        .checked_add(received)
+        .ok_or_else(|| "payload too large".into())
 }
 
 /// `call`: small requests, `c` at a time, or `rate` a second on a fixed
@@ -267,12 +389,13 @@ async fn calls(
     bodies: Arc<Bodies>,
     options: HashMap<String, String>,
     window: Window,
+    route: &str,
 ) -> Outcome {
     let input = number(&options, "in", 256) as usize;
     let output = number(&options, "out", 1_024);
     let wait = number(&options, "wait", 1) == 1;
     let rate = number(&options, "rate", 0);
-    let path = Arc::new(format!("/call?out={output}"));
+    let path = Arc::new(format!("{route}?in={input}&out={output}"));
     let mut outcome = Outcome::default();
     let mut tasks = JoinSet::new();
     if rate == 0 {
@@ -282,12 +405,9 @@ async fn calls(
                 let mut outcome = Outcome::default();
                 while Instant::now() < window.end {
                     let began = Instant::now();
-                    match call(&client, &bodies, &path, input, wait).await {
+                    match call(&client, &bodies, &path, input, output, wait).await {
                         Ok(bytes) => {
-                            if window.holds(Instant::now()) {
-                                outcome.delays.push(began.elapsed().as_micros() as u32);
-                                outcome.bytes += bytes;
-                            }
+                            outcome.call_finished(window, began, Instant::now(), bytes);
                         }
                         Err(error) => {
                             outcome.failed(&error);
@@ -300,19 +420,26 @@ async fn calls(
         }
     } else {
         let gap = Duration::from_secs_f64(1.0 / rate as f64);
+        assert!(
+            !gap.is_zero(),
+            "requested call rate exceeds clock precision"
+        );
         let mut due = Instant::now();
         while due < window.end {
-            sleep_until(due).await;
-            while due <= Instant::now() && due < window.end {
+            if due > Instant::now() {
+                sleep_until(due).await;
+            } else {
+                // Let enqueued calls run even when scheduling falls behind.
+                tokio::task::yield_now().await;
+            }
+            let batch_end = Instant::now();
+            while due <= batch_end && due < window.end {
                 let (client, bodies, path) = (client.clone(), bodies.clone(), path.clone());
                 tasks.spawn(async move {
                     let mut outcome = Outcome::default();
-                    match call(&client, &bodies, &path, input, wait).await {
+                    match call(&client, &bodies, &path, input, output, wait).await {
                         Ok(bytes) => {
-                            if window.holds(due) {
-                                outcome.delays.push(due.elapsed().as_micros() as u32);
-                                outcome.bytes += bytes;
-                            }
+                            outcome.call_finished(window, due, Instant::now(), bytes);
                         }
                         Err(error) => outcome.failed(&error),
                     }
@@ -320,8 +447,8 @@ async fn calls(
                 });
                 due += gap;
             }
-            while let Some(Ok(done)) = tasks.try_join_next() {
-                outcome.merge(done);
+            while let Some(done) = tasks.try_join_next() {
+                outcome.merge(done.expect("a paced call task"));
             }
         }
     }
@@ -403,6 +530,7 @@ async fn bulk(
 async fn echo(client: Arc<Client>, options: HashMap<String, String>, window: Window) -> Outcome {
     let size = number(&options, "size", 512) as usize;
     let every = Duration::from_millis(number(&options, "every", 1_000));
+    assert!(!every.is_zero(), "echo period must be positive");
     let streams = number(&options, "n", 100);
     let opened = Instant::now();
     let mut tasks = JoinSet::new();
@@ -417,13 +545,15 @@ async fn echo(client: Arc<Client>, options: HashMap<String, String>, window: Win
                     let mut exchange = client.open("/echo").await?;
                     exchange.receive.head().await?;
                     while due < window.end {
-                        sleep_until(due).await;
+                        if due > Instant::now() {
+                            sleep_until(due).await;
+                        }
                         let began = Instant::now();
                         exchange.send.send(message.clone()).await?;
                         let mut left = size;
                         while left > 0 {
                             let part = exchange.receive.receive().await?.ok_or("ended")?;
-                            left -= part.len();
+                            left = left.checked_sub(part.len()).ok_or("oversize echo reply")?;
                         }
                         if window.holds(began) {
                             outcome.delays.push(began.elapsed().as_micros() as u32);
@@ -451,31 +581,42 @@ async fn echo(client: Arc<Client>, options: HashMap<String, String>, window: Win
     outcome
 }
 
+async fn pause_between(index: u64, pause: Duration) {
+    if index > 0 && !pause.is_zero() {
+        sleep(pause).await;
+    }
+}
+
 /// `transfer`: `n` transfers of `bytes`, one after another. Delay is each
 /// one's whole time.
 async fn transfer(
     client: Arc<Client>,
     bodies: Arc<Bodies>,
     options: HashMap<String, String>,
+    route: &str,
 ) -> (Outcome, Window) {
     let bytes = number(&options, "bytes", 10_000_000);
     let down = options
         .get("dir")
         .is_none_or(|direction| direction == "down");
     let (input, output) = if down { (0, bytes) } else { (bytes, 0) };
-    let path = format!("/call?out={output}");
+    let path = format!("{route}?in={input}&out={output}");
+    // Same default as forwarded calls. With wait=0 the body and FIN can
+    // leave before the response head reaches the sender.
+    let wait = number(&options, "wait", 1) == 1;
+    let pause = Duration::from_millis(number(&options, "pause", 0));
     let mut outcome = Outcome::default();
     let start = Instant::now();
-    for _ in 0..number(&options, "n", 3) {
+    for index in 0..number(&options, "n", 3) {
+        pause_between(index, pause).await;
         let began = Instant::now();
-        match call(&client, &bodies, &path, input as usize, true).await {
+        match call(&client, &bodies, &path, input as usize, output, wait).await {
             Ok(moved) => {
                 outcome.delays.push(began.elapsed().as_micros() as u32);
                 outcome.bytes += moved;
             }
             Err(error) => outcome.failed(&error),
         }
-        sleep(Duration::from_millis(number(&options, "pause", 0))).await;
     }
     let window = Window {
         start,
@@ -495,8 +636,11 @@ async fn setup(
     for _ in 0..number(phase, "n", 20) {
         let client = Client::new(options, options.text("peer", "").parse()?)?;
         let began = Instant::now();
-        match call(&client, bodies, "/call?out=1024", 256, false).await {
-            Ok(_) => outcome.delays.push(began.elapsed().as_micros() as u32),
+        match call(&client, bodies, "/call?out=1024", 256, 1024, false).await {
+            Ok(moved) => {
+                outcome.delays.push(began.elapsed().as_micros() as u32);
+                outcome.bytes += moved;
+            }
             Err(error) => outcome.failed(&error),
         }
         client.drop_connections(true).await;
@@ -511,8 +655,9 @@ async fn setup(
 pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
     let bodies = Arc::new(Bodies {
         envelope: Bytes::from(vec![0x61_u8; ENVELOPE]),
-        record: Bytes::from(vec![0x62_u8; record_bytes()]),
+        record: Bytes::from_static(&[0x62_u8; record_bytes()]),
     });
+    let mode = options.text("mode", "h3");
     let server = options.text("server-pid", "0");
     // Several relays: this one spreads its load over every `--peer`.
     let peers = options.text("peer", "");
@@ -522,7 +667,7 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
     }
     for client in &clients {
         client.warm().await?;
-        call(client, &bodies, "/call?out=1024", 256, true).await?;
+        call(client, &bodies, "/call?out=1024", 256, 1024, true).await?;
     }
     for phase in phases {
         let seconds = phase
@@ -546,6 +691,7 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
         for (index, load) in phase.split('+').enumerate() {
             let name = load.split(',').next().unwrap_or("").trim().to_owned();
             let values = parse(load);
+            let route = call_path(&mode, &name, &values)?;
             let bodies = bodies.clone();
             for client in &clients {
                 let (client, name, values, bodies) =
@@ -553,10 +699,10 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
                 let options = options.clone();
                 loads.spawn(async move {
                     let (outcome, window) = match name.as_str() {
-                        "call" => (calls(client, bodies, values, window).await, window),
+                        "call" => (calls(client, bodies, values, window, route).await, window),
                         "bulk" => (bulk(client, bodies, values, window).await, window),
                         "echo" => (echo(client, values, window).await, window),
-                        "transfer" => transfer(client, bodies, values).await,
+                        "transfer" => transfer(client, bodies, values, route).await,
                         "setup" => setup(&options, &bodies, &values).await.expect("setup"),
                         // Close every connection `at` milliseconds in.
                         "drop" => {
@@ -588,7 +734,12 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
         while let Some(done) = loads.join_next().await {
             let (index, name, outcome, window) = done?;
             match &mut results[index] {
-                Some((_, total, _)) => total.merge(outcome),
+                Some((_, total, counted)) => {
+                    // Concurrent finite transfers may finish at different
+                    // times. Include the last peer to finish in the divisor.
+                    counted.include(window);
+                    total.merge(outcome);
+                }
                 slot => *slot = Some((name, outcome, window)),
             }
         }
@@ -619,4 +770,136 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn upload_pacing_is_independent_of_chunk_boundaries() {
+        let start = Instant::now();
+        // 10 ms at 1 MB/s, split into 100 sub-millisecond reads.
+        for bytes in (100..=10_000).step_by(100) {
+            pace(start, bytes, 1_000_000).await;
+        }
+        let split = start.elapsed();
+        let start = Instant::now();
+        pace(start, 10_000, 1_000_000).await;
+        assert!(split.abs_diff(start.elapsed()) <= Duration::from_millis(1));
+        assert!(split >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn truncated_or_oversized_uploads_fail_even_for_empty_replies() {
+        for out in [0, 1, 1024] {
+            for input in [0, 256, 4 * 1024 * 1024] {
+                let full = ENVELOPE as u64 + input;
+                let verify = |seen| payload_bytes(input as usize, out, reply_len(input, out, seen));
+                assert!(verify(full - 1).is_err());
+                assert!(verify(full + 1).is_err());
+                assert_eq!(verify(full).unwrap(), input + out);
+            }
+        }
+    }
+
+    #[test]
+    fn only_complete_reply_lengths_count_as_payload() {
+        assert_eq!(payload_bytes(256, 1024, 1024).unwrap(), 1280);
+        assert_eq!(payload_bytes(4096, 0, 0).unwrap(), 4096);
+        assert!(payload_bytes(4096, 0, 1).is_err());
+        assert!(payload_bytes(0, 4096, 4095).is_err());
+        assert!(payload_bytes(0, 4096, 4097).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transfer_pauses_only_between_operations() {
+        let start = Instant::now();
+        for index in 0..4 {
+            pause_between(index, Duration::ZERO).await;
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let gap = Duration::from_millis(10);
+        for index in 0..4 {
+            pause_between(index, gap).await;
+        }
+        assert_eq!(start.elapsed(), gap * 3);
+    }
+
+    #[test]
+    fn a_final_head_cannot_be_a_precondition_of_fin() {
+        for mode in ["http1", "http2", "http3"] {
+            for load in ["call", "transfer"] {
+                let route = |extra: &str| call_path(mode, load, &parse(extra));
+                assert_eq!(route("").unwrap(), "/call");
+                assert_eq!(route("head=early,wait=0").unwrap(), "/call");
+                assert_eq!(route("head=envelope,wait=1").unwrap(), "/seen");
+                assert_eq!(route("head=envelope,wait=0").unwrap(), "/seen");
+                assert_eq!(route("head=final,wait=0").unwrap(), "/done");
+                assert!(route("wait=2").is_err());
+                assert!(route("head=final,wait=1").is_err());
+                assert!(route("head=final").is_err());
+                assert!(route("head=final,wait=2").is_err());
+            }
+        }
+        assert!(call_path("h1", "call", &parse("head=final,wait=0")).is_err());
+        assert!(call_path("http3", "bulk", &parse("head=final,wait=0")).is_err());
+    }
+
+    #[test]
+    fn borrowed_query_options_match_phase_parser() {
+        for query in [
+            "",
+            "out=1",
+            "out=42&out=99",
+            "out=9,rate=2&out=17",
+            "rate=0",
+            "timeout=5",
+            "out=2&ignored",
+        ] {
+            for key in ["rate", "out"] {
+                assert_eq!(
+                    query_number(query, key, 1024),
+                    number(&parse(query), key, 1024)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sample_tail_latency_without_crediting_late_throughput() {
+        let start = Instant::now() + Duration::from_millis(2);
+        let end = start + Duration::from_secs(1);
+        let window = Window { start, end };
+        let mut total = Outcome::default();
+        // Warmup spillover counts in throughput only.
+        total.call_finished(window, start - Duration::from_millis(2), start, 10);
+        let mut worker = Outcome::default();
+        worker.call_finished(window, start, start + Duration::from_millis(1), 20);
+        // Finishing exactly at end is outside the half-open interval.
+        worker.call_finished(window, start, end, 40);
+        worker.call_finished(window, end, end, 80);
+        total.merge(worker);
+        assert_eq!(total.call_completions, 2);
+        assert_eq!(total.bytes, 30);
+        assert_eq!(total.delays, [1_000, 1_000_000]);
+    }
+
+    #[test]
+    fn finite_peer_windows_cover_first_start_to_last_end() {
+        let start = Instant::now();
+        let mut early = Window {
+            start,
+            end: start + Duration::from_secs(1),
+        };
+        let mut late = Window {
+            start: start + Duration::from_millis(10),
+            end: start + Duration::from_secs(2),
+        };
+        let original = early;
+        early.include(late);
+        late.include(original);
+        assert_eq!(early.end - early.start, Duration::from_secs(2));
+        assert_eq!(late.end - late.start, Duration::from_secs(2));
+    }
 }

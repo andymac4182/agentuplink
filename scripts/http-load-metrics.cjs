@@ -44,7 +44,7 @@ const HTTP_COUNTERS = new Map([
   ['tunnel_relay_http_body_zstd_failures_total',
     {path:'bodyZstdFailures', label:'reason', keys:['corrupt', 'local', 'header', 'not_negotiated']}],
   ['tunnel_relay_http_body_zstd_streams_total',
-    {path:'bodyZstdStreams', label:'outcome', keys:['selected', 'not_allowed', 'session_off', 'near_exit']}],
+    {path:'bodyZstdStreams', label:'outcome', keys:['selected', 'not_allowed', 'session_off', 'near_exit', 'busy_relay']}],
 ]);
 const SOCKET_GAUGES = new Map([
   ['tunnel_relay_device_socket_slots', 'deviceSocketSlots'],

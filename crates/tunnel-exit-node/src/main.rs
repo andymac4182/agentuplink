@@ -1,7 +1,6 @@
 use std::{
     env,
     ffi::OsString,
-    fs,
     path::{Path, PathBuf},
     process::ExitCode,
     time::SystemTime,
@@ -17,7 +16,6 @@ mod forward_command;
 mod join_command;
 
 use serde::Serialize;
-use tunnel_core::ClientConfig;
 use tunnel_exit_node::{
     ConnectConfig,
     credentials::{create_csr, import_certificate},
@@ -37,7 +35,6 @@ const DIAGNOSTICS_SCHEMA_VERSION: u8 = 1;
 enum Command {
     Help,
     Version,
-    LegacyCheckConfig(Option<PathBuf>),
     CheckRuntimeConfig {
         path: PathBuf,
         json: bool,
@@ -152,6 +149,10 @@ struct ConnectStatusResult {
     /// Compression of HTTP bodies inside the tunnel.  Added within schema
     /// version 1.
     http_body_zstd: tunnel_exit_node::HttpBodyZstdCounts,
+    /// Present only with `connection.tcp_slow_start = "until-loss"`.  Added
+    /// within schema version 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_start: Option<tunnel_exit_node::TcpStartCounts>,
     recovery_attempt: Option<u64>,
     recovery_attempt_started_at_ms: Option<u64>,
     recovery_attempt_deadline_ms: Option<u64>,
@@ -259,7 +260,6 @@ async fn run(command: Command) -> Result<(), CliError> {
             println!("tunnel-exit-node {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Command::LegacyCheckConfig(path) => run_legacy_check_config(path),
         Command::CheckRuntimeConfig { path, json } => {
             let _ = load_runtime_config(&path)?;
             if json {
@@ -684,35 +684,6 @@ async fn doctor_supervisor_ipc(path: &Path) -> doctor::CapabilityCheck {
     }
 }
 
-fn run_legacy_check_config(path: Option<PathBuf>) -> Result<(), CliError> {
-    match path {
-        None => {
-            ClientConfig::default()
-                .validate()
-                .map_err(|error| CliError::usage(error.to_string()))?;
-            println!(
-                "Default client configuration is valid. This command only checks configuration; use connect to start the tunnel."
-            );
-        }
-        Some(path) => {
-            let input = fs::read_to_string(path).map_err(|error| CliError {
-                cause: Cause::ConfigError,
-                message: format!("could not read legacy configuration: {error}"),
-                retryable: false,
-            })?;
-            ClientConfig::parse(&input).map_err(|error| CliError {
-                cause: Cause::ConfigError,
-                message: error.to_string(),
-                retryable: false,
-            })?;
-            println!(
-                "Client configuration is valid. This command only checks configuration; use connect to start the tunnel."
-            );
-        }
-    }
-    Ok(())
-}
-
 /// The process's stop requests, armed **before** anything else `connect`
 /// does (task rows M6-C23 and M6-C27).
 ///
@@ -932,6 +903,16 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
         && let Some(warning) = tunnel_protocol::tcp_ceiling::warning("tunnel-exit-node")
     {
         eprintln!("{warning}");
+    }
+    // This process has no log subscriber, so the library's lines about this
+    // setting would be lost.
+    let tcp_start = config.connection.tcp_start();
+    if tcp_start.is_on() {
+        eprintln!("tunnel-exit-node: tcp_slow_start=until-loss is on for long device links");
+    } else if tcp_start.is_configured() {
+        eprintln!(
+            "tunnel-exit-node: warning: tcp_slow_start=until-loss cannot work on this system; device sockets are left alone"
+        );
     }
     connect_profile(config, json, no_reconnect, stop).await
 }
@@ -1162,6 +1143,7 @@ fn connect_status_result(status: &tunnel_exit_node::ConnectionStatus) -> Connect
         candidate_warm: status.candidate_warm,
         control_queue: status.control_queue,
         http_body_zstd: status.http_body_zstd,
+        tcp_start: status.tcp_start,
         recovery_attempt: status.recovery_attempt,
         recovery_attempt_started_at_ms: status.recovery_attempt_started_at_ms,
         recovery_attempt_deadline_ms: status.recovery_attempt_deadline_ms,
@@ -1234,17 +1216,11 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         // exited 2). It prints the one usage text every subcommand shares
         // and exits 0, wherever the flag sits among the subcommand's
         // arguments -- except as the value of a flag that takes a PATH.
-        "check-config" | "config" | "connect" | "connector" | "credentials" | "doctor"
-        | "disconnect" | "demo" | "join" | "leave" | "allow" | "forward" | "apps"
+        "config" | "connect" | "connector" | "credentials" | "doctor" | "disconnect" | "demo"
+        | "join" | "leave" | "allow" | "forward" | "apps"
             if asks_for_help(&args[1..]) =>
         {
             Ok(Command::Help)
-        }
-        "check-config" => {
-            if args.len() > 2 {
-                return Err(CliError::usage("check-config accepts at most one PATH"));
-            }
-            Ok(Command::LegacyCheckConfig(args.get(1).map(PathBuf::from)))
         }
         "config" => parse_config_command(args),
         "connect" => parse_connect_command(args),
@@ -1589,7 +1565,6 @@ Usage:\n\
   tunnel-exit-node apps invite https://SERVER --name NAME\n\
   tunnel-exit-node apps list https://SERVER --name NAME\n\
   tunnel-exit-node apps remove ID https://SERVER --name NAME\n\
-  tunnel-exit-node check-config [PATH]\n\
   tunnel-exit-node config check --config PATH [--json]\n\
   tunnel-exit-node doctor --config PATH [--json]\n\
   tunnel-exit-node status --config PATH [--json]\n\
@@ -1751,6 +1726,17 @@ mod tests {
         ];
         expected.sort_unstable();
         assert_eq!(keys, expected, "connect-status result schema changed");
+        // One more key, only with `connection.tcp_slow_start = "until-loss"`.
+        let on = tunnel_exit_node::ConnectionStatus {
+            tcp_start: Some(tunnel_exit_node::TcpStartCounts {
+                reno: 2,
+                ..Default::default()
+            }),
+            ..status.clone()
+        };
+        let on = serde_json::to_value(connect_status_result(&on)).expect("serialize");
+        assert_eq!(on["tcp_start"]["reno"], 2);
+        assert_eq!(on.as_object().map(|on| on.len()), Some(expected.len() + 1));
 
         let refusals = object
             .get("open_refusals_sent")
@@ -1852,7 +1838,6 @@ mod tests {
                 .iter()
                 .map(|word| word.trim_start_matches('[').trim_end_matches(']'))
                 .collect();
-            // `check-config [PATH]` brackets a positional, not a flag.
             let full: Vec<&str> = full.into_iter().filter(|word| !word.is_empty()).collect();
             parse_command(&argv(&full))
                 .unwrap_or_else(|error| panic!("`{line}` as written: {}", error.message));
