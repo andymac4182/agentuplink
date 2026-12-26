@@ -14,9 +14,11 @@ what each costs and how it was measured.
 | It passes only unencrypted HTTP/1.1, with WebSockets | `http1-plain` |
 | A firewall lets through only TLS that announces HTTP/1.1 | `http1` |
 
-On a link of 20 ms or more that can lose packets, also set
-`peer_congestion = "bbr"`. It matters far more than the HTTP version: see
-[the results](#results).
+On a link of 20 ms or more that can lose packets, `peer_congestion = "bbr"`
+matters far more than the HTTP version: see [the results](#results). **Set it
+only where the relays have the whole path to themselves.** On a shared link it
+leaves almost nothing to other traffic, your own exits included: see
+[BBR beside other traffic](http-versions-with-loss.md#bbr-beside-other-traffic).
 
 ```toml
 [cluster]
@@ -101,6 +103,13 @@ Each stream may have 384 KiB under way over TCP. Over HTTP/3 it is 258 KiB, and
 less while many are unread. A stream that nobody reads holds no more than that,
 and never holds up another.
 
+On Linux, QUIC packets leave after the lock on their connection is free, and
+packets that follow each other share a send. Quinn's own way holds the lock
+while the kernel takes them, and every call on the connection waits. This holds
+for MASQUE as well, in relays and exits. `AGENT_TUNNEL_QUIC_BATCHING=0` in the
+process's environment gives Quinn's own way back. The switch stays for one
+release. macOS and Windows have Quinn's own way.
+
 A relay reads the first byte of a TCP connection to tell them apart. It closes
 a connection for one that it does not accept. A TCP peer that stops answering
 is noticed in the same 15 seconds as an HTTP/3 one.
@@ -112,7 +121,8 @@ how the sender reacts to loss decides nearly everything.
 
 These numbers are from commit `67972212`, before HTTP/3 between relays got a
 smaller window for each stream, which slows one large HTTP/3 transfer. The
-others had 1.25 MB then and have 384 KiB now.
+others had 1.25 MB then and have 384 KiB now. For later numbers with 0 to 3%
+loss see [HTTP versions on links that lose packets](http-versions-with-loss.md).
 
 ### Far links
 
@@ -170,7 +180,9 @@ Those two transfers together, MB/s:
   for 4 MiB. Linux gives at most `net.core.rmem_max`, so
   [raise it](#tune-the-hosts).
 - **BBR** was 9 to 40 times faster at 80 ms with loss, on every version.
-  CUBIC takes each lost packet for a full network.
+  CUBIC takes each lost packet for a full network. It takes that
+  speed [from others on the same link](http-versions-with-loss.md#bbr-beside-other-traffic)
+  too.
 - **With BBR and loss, HTTP/3 has the lower delays.** On TCP one lost packet
   holds back every call behind it. HTTP/3 delays only the call that lost it.
 - **At 200 ms HTTP/3's small calls wait for a free stream.** A connection
@@ -286,7 +298,9 @@ TCP with a tuned host and 4 MiB for UDP.
 What this does not show:
 
 - **Real networks.** Loss came at random, not in bursts, and the rate never
-  changed. BBR was not run beside other traffic on the same link.
+  changed.
+- **BBR beside other traffic,** which is
+  [a run of its own](http-versions-with-loss.md#bbr-beside-other-traffic).
 - **Network cards** that do part of the work, and hosts with many cores.
 - **Whole relays at these loads.** The harness runs three real relays on each
   version and checks that they work, not how fast.

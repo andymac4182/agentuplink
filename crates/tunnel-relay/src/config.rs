@@ -26,6 +26,9 @@ use crate::redis_connection::RedisTlsMaterialPaths;
 /// half of a relay's concurrent ingress.  A deployment with many tenants per
 /// relay can lower it deliberately.
 pub const DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER: usize = 64;
+/// A second of calls at a thousand a second, which is how long Redis can stand
+/// still before a call is refused.
+pub const DEFAULT_MAX_WAITING_CALLS: usize = 1_024;
 /// Hard ceiling for the per-owner consumer admission bound.  It matches the
 /// relay-global ceiling so the configuration cannot advertise a per-owner
 /// allowance the process bound could never grant.
@@ -71,6 +74,19 @@ pub const HTTP_OPEN_SMALL_256_PENDING_OPERATIONS: usize = 512;
 /// above still leaves the other busy exit room.
 pub const HTTP_OPEN_SMALL_256_PENDING_PER_OWNER: usize = 256;
 
+/// How a relay picks an exit of a group.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExitGroups {
+    /// Every member in turn, wherever it is connected.
+    #[default]
+    Even,
+    /// The least busy member of this relay. A member of another relay takes
+    /// the call only when it is clearly less busy, and one that fails or
+    /// stays silent comes last.
+    LocalFirst,
+}
+
 /// The explicit relay configuration profile for one-RTT owner-local HTTP
 /// openings. Kept as a small enum so unknown spellings fail at the TOML
 /// boundary instead of silently selecting the standard profile.
@@ -107,6 +123,9 @@ pub struct RelayLimits {
     /// never be consumed by one tenant/device.  Deployments serving many
     /// concurrent tenants should lower it.
     pub max_pending_operations_per_owner: usize,
+    /// Calls that may wait up to 2 seconds for one of the relay's own
+    /// `max_pending_operations` places, `0..=8192`. Zero refuses at once.
+    pub max_waiting_calls: usize,
     /// Proxy calls that may wait for one full exit, `0..=4096`. A tenant gets
     /// twice this and the relay four times this. `None` follows the profile:
     /// 32, or 1,024 for `small-256`. Zero refuses at once.
@@ -119,6 +138,8 @@ pub struct RelayLimits {
     /// other tenants. Below `max_pending_operations`. `None` keeps one eighth
     /// of it. Zero turns this off.
     pub new_call_reserve: Option<usize>,
+    /// Which exit of a group a call goes to.
+    pub exit_groups: ExitGroups,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
     pub max_queue_messages: usize,
@@ -165,9 +186,11 @@ impl Default for RelayLimits {
             max_streams_per_device: 64,
             max_pending_operations: 128,
             max_pending_operations_per_owner: DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER,
+            max_waiting_calls: DEFAULT_MAX_WAITING_CALLS,
             max_waiting_per_exit: None,
             max_exit_wait: None,
             new_call_reserve: None,
+            exit_groups: ExitGroups::Even,
             max_devices: 1_024,
             max_devices_per_user: 16,
             max_queue_messages: 128,
@@ -294,6 +317,11 @@ impl RelayLimits {
                     ));
                 }
             }
+        }
+        if self.max_waiting_calls > MAX_PENDING_OPERATIONS_CEILING {
+            return Err(ConfigError::Invalid(
+                "max_waiting_calls must be 0..=8192; 0 refuses at once",
+            ));
         }
         if self
             .max_waiting_per_exit
@@ -1155,6 +1183,11 @@ pub struct ServeConfig {
     /// M1/M2 configuration files stay valid.
     #[serde(default = "default_max_pending_operations_per_owner")]
     pub max_pending_operations_per_owner: usize,
+    /// Calls that may wait up to 2 seconds for one of the relay's own
+    /// `max_pending_operations` places, `0..=8192`. Absent, 1,024. Zero
+    /// refuses them at once.
+    #[serde(default = "default_max_waiting_calls")]
+    pub max_waiting_calls: usize,
     /// HTTP proxy calls that may wait for one full exit, `0..=4096`. A tenant
     /// gets twice this and the relay four times this. Absent, 32, or 1,024
     /// for `small-256`. Zero turns the wait off.
@@ -1169,6 +1202,11 @@ pub struct ServeConfig {
     /// turns this off.
     #[serde(default)]
     pub new_call_reserve: Option<usize>,
+    /// Which exit of a group a call goes to: `"even"`, all in turn wherever
+    /// they are, or `"local-first"`, one of this relay unless it is
+    /// overloaded beside another. Default `"even"`.
+    #[serde(default)]
+    pub exit_groups: ExitGroups,
     /// Bounded control/data queue slots per device session.
     #[serde(default = "default_max_queue_messages")]
     pub max_queue_messages: usize,
@@ -1723,6 +1761,11 @@ impl ServeConfig {
             defaults.max_pending_operations_per_owner,
             self.max_pending_operations_per_owner,
         );
+        limits.max_waiting_calls = bounded(
+            limits.max_waiting_calls,
+            defaults.max_waiting_calls,
+            self.max_waiting_calls,
+        );
         // An embedder's own stricter value stays, as for the caps above.
         limits.max_waiting_per_exit =
             stricter(limits.max_waiting_per_exit, self.max_waiting_per_exit);
@@ -1732,6 +1775,7 @@ impl ServeConfig {
         );
         // Here the larger value is the stricter one.
         limits.new_call_reserve = limits.new_call_reserve.max(self.new_call_reserve);
+        limits.exit_groups = self.exit_groups;
         limits.max_queue_messages = bounded(
             limits.max_queue_messages,
             defaults.max_queue_messages,
@@ -2488,6 +2532,10 @@ fn default_max_streams_per_device() -> usize {
 
 fn default_max_pending_operations() -> usize {
     RelayLimits::default().max_pending_operations
+}
+
+fn default_max_waiting_calls() -> usize {
+    DEFAULT_MAX_WAITING_CALLS
 }
 
 fn default_max_pending_operations_per_owner() -> usize {
@@ -4050,6 +4098,21 @@ profiles = ["http-proxy-v1"]
         };
         config.apply_limits(&mut limits);
         assert_eq!(limits.permits_after_wait(), 88);
+    }
+
+    #[test]
+    fn exit_groups_take_turns_unless_the_owner_of_the_relay_says_otherwise() {
+        let read = |line: &str| ServeConfig::parse(&format!("{line}\n{}", valid_toml()));
+        for (line, expected) in [
+            ("", ExitGroups::Even),
+            ("exit_groups = \"even\"", ExitGroups::Even),
+            ("exit_groups = \"local-first\"", ExitGroups::LocalFirst),
+        ] {
+            let mut limits = RelayLimits::default();
+            read(line).unwrap().apply_limits(&mut limits);
+            assert_eq!(limits.exit_groups, expected, "{line}");
+        }
+        assert!(read("exit_groups = \"nearest\"").is_err());
     }
 
     #[test]
