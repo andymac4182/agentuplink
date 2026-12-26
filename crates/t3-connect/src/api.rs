@@ -113,7 +113,7 @@ fn invalid_request() -> Response {
         .into_response()
 }
 
-fn bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
     if !headers.contains_key(header::AUTHORIZATION) {
         return Err(ApiError::Auth(AuthReason::MissingBearer));
     }

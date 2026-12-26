@@ -6,14 +6,15 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, State},
     middleware::from_fn,
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{any, delete, get, post, put},
 };
 use chrono::{DateTime, Utc};
-use http::{HeaderValue, Method, StatusCode, Uri, header};
+use http::{HeaderValue, Method, Request, StatusCode, Uri, header};
+use http_body_util::Limited;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tunnel_public::{
@@ -22,7 +23,7 @@ use tunnel_public::{
 };
 
 use crate::{
-    api::{Client, Failure, finish_machines},
+    api::{Client, Failure, bearer, finish_machines},
     app::App,
     contract::{activity::is_working, claims::SCOPE_CONNECT, error::ApiError},
     link,
@@ -44,6 +45,9 @@ struct Ended {
 struct Shown {
     ticket: String,
 }
+
+/// As much as Anthropic takes in one request.
+const MAX_AI_BODY: usize = 32 * 1024 * 1024;
 
 /// The machine that an environment runs on, by the environment's identity.
 #[derive(Deserialize, Serialize)]
@@ -87,6 +91,8 @@ pub(crate) fn router() -> Router<Arc<App>> {
         .route("/v1/machine-git", post(git))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(from_fn(finish_machines))
+        // An answer goes on for minutes, and no browser asks for one.
+        .route("/v1/machine-ai/{*path}", any(ai))
 }
 
 fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
@@ -327,6 +333,90 @@ async fn git(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let target = format!("/internal/machines/{}/token", shown.machine);
     let body = json!({ "ticket": shown.ticket }).to_string().into();
     answer_of(manager, asker, Method::POST, &target, body).await
+}
+
+/// A machine's agent asks an AI provider something.  The manager puts the
+/// customer's own key to it, which no machine ever gets.
+async fn ai(
+    State(app): State<Arc<App>>,
+    Path(path): Path<String>,
+    request: Request<Body>,
+) -> Response {
+    let token = bearer(request.headers()).ok().and_then(|token| {
+        let machines = app.service.machines.as_ref()?;
+        machines.read_ai(&app.origin, token, Utc::now().timestamp())
+    });
+    let (Some(token), Some(manager)) = (token, manager(&app)) else {
+        // Claude Code asks for another token then, and tries again.
+        return ai_refusal(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "This machine's token is not good, or not any more.",
+        );
+    };
+    let plain = |it: u8| it.is_ascii_alphanumeric() || b"/-_.".contains(&it);
+    if !path.bytes().all(plain)
+        || path
+            .split('/')
+            .any(|it| it.is_empty() || it.starts_with('.'))
+    {
+        return ai_refusal(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "There is nothing here.",
+        );
+    }
+    let asker = Asker {
+        tenant: app.id,
+        origin: &app.origin,
+        account: &token.account,
+        admin: false,
+    };
+    let query = request
+        .uri()
+        .query()
+        .map_or(String::new(), |it| format!("?{it}"));
+    let target = format!("/internal/machines/{}/ai/{path}{query}", token.machine);
+    let (parts, body) = request.into_parts();
+    let mut passed = Request::new(Limited::new(body, MAX_AI_BODY));
+    *passed.method_mut() = parts.method;
+    *passed.uri_mut() = match target.parse() {
+        Ok(target) => target,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    *passed.headers_mut() = parts
+        .headers
+        .into_iter()
+        .filter_map(|(name, value)| name.map(|name| (name, value)))
+        .filter(|(name, _)| goes_to_ai(name.as_str()))
+        .collect();
+    match manager.stream(asker, token.run, passed).await {
+        Ok(answer) => answer.map(Body::new),
+        Err(error) => {
+            tracing::warn!("t3-connect: {error}");
+            // Claude Code waits and tries again.
+            ai_refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "The server cannot reach the AI provider now. Try again.",
+            )
+        }
+    }
+}
+
+/// Neither the machine's token nor what is about the connection to the relay.
+fn goes_to_ai(name: &str) -> bool {
+    matches!(
+        name,
+        "accept" | "content-type" | "content-length" | "user-agent"
+    ) || name.starts_with("anthropic-")
+        || name.starts_with("x-claude-code-")
+}
+
+/// As Anthropic's API says it, since its own clients read this.
+fn ai_refusal(status: StatusCode, kind: &str, message: &str) -> Response {
+    let body = json!({ "type": "error", "error": { "type": kind, "message": message } });
+    (status, Json(body)).into_response()
 }
 
 /// An environment is linked to nobody any more.

@@ -26,6 +26,8 @@ mod http_proxy;
 mod links;
 #[path = "public/load.rs"]
 mod load;
+#[path = "public/machine_ai.rs"]
+mod machine_ai;
 #[path = "public/machines.rs"]
 mod machines;
 #[path = "public/managed.rs"]

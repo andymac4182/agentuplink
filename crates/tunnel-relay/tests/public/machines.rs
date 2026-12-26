@@ -20,17 +20,17 @@ use crate::{
     support::{Answer, Deployment, ENVIRONMENT_ID, Host, Tenant},
 };
 
-const SECRET: &str = "a secret of the relay and its machine manager";
-const MACHINE: &str = "0123456789abcdef0123";
-const ADMINS: &str = "[machines]\nadmins = [\"Ann@example.test\"]";
+pub const SECRET: &str = "a secret of the relay and its machine manager";
+pub const MACHINE: &str = "0123456789abcdef0123";
+pub const ADMINS: &str = "[machines]\nadmins = [\"Ann@example.test\"]";
 
-fn secret() -> PathBuf {
+pub fn secret() -> PathBuf {
     let file = std::env::temp_dir().join(format!("machines-{}", uuid::Uuid::new_v4()));
     std::fs::write(&file, SECRET).expect("secret");
     file
 }
 
-fn signed(secret: &str, purpose: &str, origin: &str, what: &Value) -> String {
+pub fn signed(secret: &str, purpose: &str, origin: &str, what: &Value) -> String {
     let payload = base64url(what.to_string().as_bytes());
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let text = format!("{purpose}\n{origin}\n{payload}");

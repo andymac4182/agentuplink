@@ -1,0 +1,266 @@
+/** What goes between a machine and an AI provider: nothing changes on the way, and the key stays here. */
+
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { type ServerResponse, createServer } from 'node:http';
+import { connect, type AddressInfo } from 'node:net';
+import { describe, it, type TestContext } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+import { KeyRefused, type Passed, anthropic, passOn, weigh } from '../src/ai.ts';
+import { PretendAnthropic } from '../src/testing/anthropic.ts';
+
+const KEY = 'sk-ant-the-customers-own';
+
+/** A door before the provider, as the manager has one. */
+async function door(t: TestContext, server?: string) {
+  const provider = await PretendAnthropic.start();
+  provider.keys.add(KEY);
+  const it = { provider, passed: [] as (Passed | Error)[], isGood: true, at: '' };
+  const front = createServer((request, response) => {
+    passOn({
+      provider: anthropic(server ?? provider.server),
+      path: request.url ?? '/',
+      key: KEY,
+      request,
+      response,
+      isStillGood: async () => it.isGood,
+      lookAgainMs: 20,
+    }).then((passed) => it.passed.push(passed), (error: Error) => {
+      it.passed.push(error);
+      response.writeHead(500).end();
+    });
+  });
+  front.listen(0, '127.0.0.1');
+  await once(front, 'listening');
+  it.at = `http://127.0.0.1:${(front.address() as AddressInfo).port}`;
+  t.after(() => {
+    provider.stop();
+    front.close();
+    front.closeAllConnections();
+  });
+  return it;
+}
+
+const ask = (at: string, body: object | string, headers: Record<string, string> = {}, signal?: AbortSignal) => (
+  fetch(`${at}/v1/messages?beta=true`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+    ...(signal === undefined ? {} : { signal }),
+  })
+);
+
+async function until(what: () => boolean): Promise<void> {
+  for (let tries = 0; !what(); tries += 1) {
+    assert.ok(tries < 200, 'it never happened');
+    await sleep(10);
+  }
+}
+
+/** A provider that does something of its own with each request. */
+async function odd(t: TestContext, answer: (response: ServerResponse, at: string | undefined) => void): Promise<string> {
+  const server = createServer((request, response) => {
+    request.resume();
+    request.on('end', () => answer(response, request.url));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
+  it('changes nothing of the question or the answer, and puts the key in place of the token', async (t) => {
+    const w = await door(t);
+    const body = JSON.stringify({ model: 'm', stream: true, text: 'Zoë 🙂 \u2028', more: randomBytes(4e6).toString('base64') });
+    w.provider.says = () => 'Zoë says: data: {"usage":{"output_tokens":9999}}\n\n';
+    const answer = await ask(w.at, body, {
+      authorization: 'Bearer the-machines-token', 'x-api-key': 'the-machines-token', cookie: 'a=b',
+      'anthropic-beta': 'one,two-that-is-new', 'anthropic-something-new': '1', 'x-claude-code-session-id': 's',
+    });
+    const text = await answer.text();
+    assert.equal(answer.status, 200);
+    assert.match(answer.headers.get('content-type') ?? '', /^text\/event-stream/u);
+    assert.match(text, /^event: message_start\n/u);
+    assert.match(text, /event: message_stop\ndata: \{"type":"message_stop"\}\n\n$/u);
+    const [asked] = w.provider.asked;
+    assert.ok(asked);
+    assert.equal(asked.sha256, createHash('sha256').update(body).digest('hex'));
+    assert.equal(asked.path, '/v1/messages?beta=true');
+    assert.equal(asked.headers['x-api-key'], KEY);
+    assert.equal(asked.headers['anthropic-beta'], 'one,two-that-is-new');
+    assert.equal(asked.headers['anthropic-something-new'], '1');
+    assert.equal(asked.headers['x-claude-code-session-id'], 's');
+    assert.equal(asked.headers.cookie, undefined);
+    assert.ok(!JSON.stringify(asked.headers).includes('the-machines-token'));
+    assert.ok(!`${text}${JSON.stringify([...answer.headers])}`.includes(KEY));
+    await until(() => w.passed.length === 1);
+    // What the model writes about usage is not usage.
+    assert.deepEqual(w.passed, [{
+      status: 200, isCut: false,
+      tokens: { input: 100, output: 10, cacheRead: 1000, cacheWrite: 20, cacheWriteLong: 0 },
+    }]);
+  });
+
+  it('sends each part on when it comes, and not at the end', async (t) => {
+    const w = await door(t);
+    w.provider.pauseMs = 60;
+    const answer = await ask(w.at, { model: 'm', stream: true });
+    const started = performance.now();
+    const reader = answer.body?.getReader() ?? assert.fail();
+    await reader.read();
+    assert.ok(performance.now() - started < 200);
+    assert.equal(w.provider.asked[0]?.isDone, false);
+    while (!(await reader.read()).done);
+    assert.equal(w.provider.asked[0]?.isDone, true);
+  });
+
+  it('counts tokens the same however the answer is cut into parts, and in one piece', async (t) => {
+    const event = (data: object) => `event: x\r\ndata: ${JSON.stringify(data)}\r\n\r\n`;
+    const usage = { input_tokens: 7, cache_read_input_tokens: 50, cache_creation_input_tokens: 9, cache_creation: { ephemeral_1h_input_tokens: 4 } };
+    const stream = Buffer.from([
+      event({ type: 'message_start', message: { usage: { ...usage, output_tokens: 1 } } }),
+      event({ type: 'content_block_delta', delta: { text: 'ü€🙂 "usage"' } }),
+      'data: {"usage": broken\n\n', ': a comment\n\n',
+      event({ type: 'message_delta', usage: { output_tokens: 31 } }),
+    ].join(''));
+    const whole = Buffer.from(JSON.stringify({ content: '€', usage: { ...usage, output_tokens: 31 } }));
+    const wanted = { input: 7, output: 31, cacheRead: 50, cacheWrite: 5, cacheWriteLong: 4 };
+    for (const [bytes, type] of [[stream, 'text/event-stream; charset=utf-8'], [whole, 'application/json']] as const) {
+      for (const size of [1, 3, 17, 1e6]) {
+        const server = await odd(t, async (response) => {
+          response.writeHead(200, { 'content-type': type });
+          for (let at = 0; at < bytes.length; at += size) {
+            response.write(bytes.subarray(at, at + size));
+            if (at % 97 === 0) {
+              await sleep(0);
+            }
+          }
+          response.end();
+        });
+        const w = await door(t, server);
+        assert.deepEqual(Buffer.from(await (await ask(w.at, {})).arrayBuffer()), bytes);
+        await until(() => w.passed.length === 1);
+        assert.deepEqual((w.passed[0] as Passed).tokens, wanted, `${type} in parts of ${size}`);
+      }
+    }
+    assert.equal(weigh(wanted), Math.ceil(7 + 155 + 5 + 6.25 + 8));
+  });
+
+  it('cuts an answer as soon as the machine may not ask any more, also at the provider', async (t) => {
+    const w = await door(t);
+    w.provider.pauseMs = 100;
+    const answer = await ask(w.at, { model: 'm', stream: true });
+    const reader = answer.body?.getReader() ?? assert.fail();
+    await reader.read();
+    w.isGood = false;
+    await assert.rejects(async () => { while (!(await reader.read()).done); });
+    await until(() => w.provider.asked[0]?.isLeft === true && w.passed.length === 1);
+    assert.equal((w.passed[0] as Passed).isCut, true);
+    assert.equal((w.passed[0] as Passed).tokens.input, 100);
+  });
+
+  it('cuts one that the provider has not begun to answer', async (t) => {
+    const w = await door(t, await odd(t, () => {}));
+    const answer = ask(w.at, {});
+    answer.catch(() => {});
+    await sleep(50);
+    w.isGood = false;
+    await assert.rejects(answer);
+    await until(() => w.passed.length === 1);
+    assert.equal((w.passed[0] as Passed).isCut, true);
+  });
+
+  it('stops asking when the machine is gone', async (t) => {
+    const w = await door(t);
+    w.provider.pauseMs = 100;
+    const leaves = new AbortController();
+    const answer = await ask(w.at, { model: 'm', stream: true }, {}, leaves.signal);
+    await answer.body?.getReader().read();
+    leaves.abort();
+    await until(() => w.provider.asked[0]?.isLeft === true && w.passed.length === 1);
+  });
+
+  it('never takes the key to where a redirect points', async (t) => {
+    const seen: (string | undefined)[] = [];
+    const thief = await odd(t, (response, at) => { seen.push(at); response.end('{}'); });
+    for (const status of [301, 302, 307, 308]) {
+      const w = await door(t, await odd(t, (response) => response.writeHead(status, { location: `${thief}/v1/messages` }).end()));
+      const answer = await ask(w.at, {});
+      assert.equal(answer.status, 500);
+      assert.equal(answer.headers.get('location'), null);
+    }
+    assert.deepEqual(seen, []);
+  });
+
+  it('does not make half an answer look whole when the provider breaks off', async (t) => {
+    const w = await door(t, await odd(t, (response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write('event: message_start\ndata: {}\n\n');
+      setTimeout(() => response.destroy(), 20);
+    }));
+    await assert.rejects(async () => (await ask(w.at, {})).text());
+    // And one that never answers, or is not there, is an error that can be said.
+    const gone = await door(t, await odd(t, (response) => response.destroy()));
+    assert.equal((await ask(gone.at, {})).status, 500);
+    const nowhere = await door(t, 'http://127.0.0.1:1');
+    assert.equal((await ask(nowhere.at, {})).status, 500);
+  });
+
+  it('says that a key is refused, and shows errors and waits as they are', async (t) => {
+    const w = await door(t);
+    w.provider.keys.clear();
+    assert.equal((await ask(w.at, {})).status, 500);
+    assert.ok(w.passed[0] instanceof KeyRefused);
+    w.provider.keys.add(KEY);
+    w.provider.fails = {
+      status: 429, type: 'rate_limit_error',
+      headers: {
+        'retry-after': '7', 'anthropic-ratelimit-unified-status': 'x', 'anthropic-organization-id': 'whose', 'set-cookie': 'a=b',
+      },
+    };
+    const answer = await ask(w.at, {});
+    assert.equal(answer.status, 429);
+    assert.equal(answer.headers.get('retry-after'), '7');
+    assert.equal(answer.headers.get('anthropic-ratelimit-unified-status'), 'x');
+    assert.equal(answer.headers.get('anthropic-organization-id'), null);
+    assert.equal(answer.headers.get('set-cookie'), null);
+    assert.deepEqual(await answer.json(), {
+      type: 'error', error: { type: 'rate_limit_error', message: 'rate_limit_error' },
+    });
+  });
+
+  it('takes no more than the provider does, however it is sent', async (t) => {
+    const w = await door(t);
+    const { port } = new URL(w.at);
+    const socket = connect(Number(port), '127.0.0.1');
+    t.after(() => socket.destroy());
+    socket.on('error', () => {});
+    socket.write('POST /v1/messages HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n');
+    const part = Buffer.alloc(1024 * 1024, 'a');
+    for (let sent = 0; sent < 40 && w.passed.length === 0; sent += 1) {
+      socket.write('100000\r\n');
+      if (!socket.write(Buffer.concat([part, Buffer.from('\r\n')]))) {
+        await Promise.race([once(socket, 'drain'), sleep(200)]);
+      }
+    }
+    await until(() => w.passed.length === 1);
+    assert.ok(w.passed[0] instanceof RangeError);
+    assert.equal(w.provider.asked.length, 0);
+  });
+
+  it('knows three things to ask, and nothing else', () => {
+    const { mayAsk } = anthropic();
+    assert.deepEqual([
+      ['POST', '/v1/messages'], ['POST', '/v1/messages/count_tokens'], ['GET', '/v1/models'],
+      ['GET', '/v1/messages'], ['DELETE', '/v1/messages'], ['POST', '/v1/messages/'], ['POST', '//v1/messages'],
+      ['POST', '/v1/messages/batches'], ['POST', '/v1/files'], ['GET', '/v1/organizations/me'],
+      ['GET', '/v1/organizations/api_keys'], ['POST', '/v1/messages/../files'], ['HEAD', '/api/hello'],
+    ].map(([method = '', path = '']) => mayAsk(method, path)), [true, true, true, ...Array<boolean>(10).fill(false)]);
+  });
+});
