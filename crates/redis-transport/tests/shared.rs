@@ -1,0 +1,748 @@
+//! The contract of a shared connection, against a server that the test plays.
+//!
+//! The clock is the test's own, so seconds of silence take none.
+
+use std::time::Duration;
+
+use redis_transport::{
+    Error, Kind, Reply, ReplyLimits, Request, Script, Sent, Shared, SharedConfig, Stage, Value,
+    Violation, share_verified,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+    task::{JoinHandle, yield_now},
+    time::{Instant, sleep},
+};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+struct Peer(DuplexStream);
+
+impl Peer {
+    /// Read exactly these commands, each given as words.
+    async fn expect(&mut self, commands: &[&str]) {
+        for command in commands {
+            let words: Vec<_> = command.split(' ').collect();
+            let mut wire = format!("*{}\r\n", words.len());
+            for word in words {
+                wire += &format!("${}\r\n{word}\r\n", word.len());
+            }
+            let mut got = vec![0; wire.len()];
+            tokio::time::timeout(SECOND, self.0.read_exact(&mut got))
+                .await
+                .unwrap_or_else(|_| panic!("{command} did not come"))
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&got), wire);
+        }
+    }
+
+    async fn say(&mut self, bytes: &str) {
+        self.0.write_all(bytes.as_bytes()).await.unwrap();
+    }
+
+    /// Nothing comes for a moment.
+    async fn quiet(&mut self) {
+        let next = tokio::time::timeout(Duration::from_millis(20), self.0.read_u8()).await;
+        assert!(next.is_err(), "{next:?}");
+    }
+}
+
+fn connect_with(config: SharedConfig) -> (Shared, Peer) {
+    let (ours, theirs) = duplex(64 * 1024);
+    (share_verified(ours, config), Peer(theirs))
+}
+
+fn connect() -> (Shared, Peer) {
+    connect_with(SharedConfig::default())
+}
+
+type Asked = JoinHandle<Result<Reply, Error>>;
+
+fn ask_for(shared: &Shared, command: &str, wait: Duration) -> Asked {
+    let mut words = command.split(' ');
+    let request = Request::new(words.next().unwrap()).args(words);
+    let shared = shared.clone();
+    let deadline = Instant::now() + wait;
+    tokio::spawn(async move { shared.run(request, deadline).await })
+}
+
+fn ask(shared: &Shared, command: &str) -> Asked {
+    ask_for(shared, command, 60 * SECOND)
+}
+
+async fn settle() {
+    for _ in 0..20 {
+        yield_now().await;
+    }
+}
+
+fn number(reply: &Reply) -> i64 {
+    match reply.value() {
+        Value::Integer(number) => number,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn number_of(asked: Asked) -> i64 {
+    number(&asked.await.unwrap().unwrap())
+}
+
+async fn error_of(asked: Asked) -> Error {
+    asked.await.unwrap().unwrap_err()
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_waits_goes_together_and_each_has_its_own_answer() {
+    let (shared, mut redis) = connect();
+    let first = ask(&shared, "GET 1");
+    redis.expect(&["GET 1"]).await;
+    let second = ask(&shared, "GET 2");
+    redis.expect(&["GET 2"]).await;
+    let rest: Vec<_> = (3..8).map(|n| ask(&shared, &format!("GET {n}"))).collect();
+    // Two batches are on their way: the others wait for one of them.
+    redis.quiet().await;
+    redis.say(":1\r\n").await;
+    redis
+        .expect(&["GET 3", "GET 4", "GET 5", "GET 6", "GET 7"])
+        .await;
+    redis.say(":2\r\n:3\r\n-ERR 4\r\n$1\r\n").await;
+    settle().await;
+    redis.say("5\r\n*2\r\n:6\r\n-ERR in\r\n:7\r\n").await;
+    assert_eq!(number_of(first).await, 1);
+    assert_eq!(number_of(second).await, 2);
+    let mut rest = rest.into_iter();
+    assert_eq!(number_of(rest.next().unwrap()).await, 3);
+    let refused = error_of(rest.next().unwrap()).await;
+    assert_eq!(
+        (refused.sent(), refused.stage()),
+        (Sent::Answered, Stage::Reply)
+    );
+    assert_eq!(refused.server().unwrap().code(), Some("ERR"));
+    let five = rest.next().unwrap().await.unwrap().unwrap();
+    assert!(matches!(five.value(), Value::Bulk(b"5")));
+    let six = rest.next().unwrap().await.unwrap().unwrap();
+    let Value::Array(mut inside) = six.value() else {
+        panic!("{six:?}");
+    };
+    assert!(matches!(inside.next(), Some(Value::Integer(6))));
+    assert!(matches!(inside.next(), Some(Value::Error(error)) if error.code() == Some("ERR")));
+    assert_eq!(number_of(rest.next().unwrap()).await, 7);
+    assert!(!shared.is_lost());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_ends_at_its_limits_and_a_large_request_goes_alone() {
+    let (shared, mut redis) = connect_with(SharedConfig {
+        batches: 1,
+        far_batches: 1,
+        batch_commands: 3,
+        batch_bytes: 60,
+        ..SharedConfig::default()
+    });
+    let mut all = vec![ask(&shared, "GET 0")];
+    redis.expect(&["GET 0"]).await;
+    let large = "x".repeat(50);
+    let commands = [
+        "GET 1",
+        "GET 2",
+        "GET 3",
+        "GET 4",
+        &format!("GET {large}"),
+        "GET 5",
+    ];
+    for command in commands {
+        all.push(ask(&shared, command));
+        settle().await;
+    }
+    // 20 bytes each: three fill the bytes and the commands.
+    for batch in [
+        &commands[..3],
+        &commands[3..4],
+        &commands[4..5],
+        &commands[5..],
+    ] {
+        redis.quiet().await;
+        redis
+            .say(":7\r\n".repeat(all.len()).get(..4).unwrap())
+            .await;
+        redis.expect(batch).await;
+        // All but the last answer of the batch: the next one still waits.
+        redis.say(&":7\r\n".repeat(batch.len() - 1)).await;
+    }
+    redis.say(":7\r\n").await;
+    for asked in all {
+        assert_eq!(number_of(asked).await, 7);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn several_commands_in_one_request_stay_together_and_keep_their_errors() {
+    let (shared, mut redis) = connect();
+    let request = Request::new("SET")
+        .args(["a", "1"])
+        .and("GET")
+        .arg("a")
+        .and("BAD");
+    let asked = {
+        let shared = shared.clone();
+        tokio::spawn(async move { shared.run(request, Instant::now() + SECOND).await })
+    };
+    redis.expect(&["SET a 1", "GET a", "BAD"]).await;
+    redis.say("+OK\r\n$-1\r\n-ERR unknown\r\n").await;
+    let reply = asked.await.unwrap().unwrap();
+    let values: Vec<_> = reply.values().collect();
+    assert!(matches!(
+        values[..],
+        [Value::Status(b"OK"), Value::Null, Value::Error(_)]
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_leaves_takes_no_other_answer_with_it() {
+    let (shared, mut redis) = connect();
+    // Gone after its command left, and gone while it waited.
+    let gone = ask(&shared, "GET 1");
+    redis.expect(&["GET 1"]).await;
+    let other = ask(&shared, "GET 2");
+    redis.expect(&["GET 2"]).await;
+    let withdrawn = ask(&shared, "SET never 3");
+    let last = ask(&shared, "GET 4");
+    settle().await;
+    gone.abort();
+    withdrawn.abort();
+    settle().await;
+    redis.say(":1\r\n").await;
+    redis.expect(&["GET 4"]).await;
+    redis.say(":2\r\n:4\r\n").await;
+    assert_eq!(number_of(other).await, 2);
+    assert_eq!(number_of(last).await, 4);
+    redis.quiet().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_up_says_whether_the_command_left() {
+    let (shared, mut redis) = connect();
+    let start = Instant::now();
+    let left = ask_for(&shared, "SET 1", SECOND);
+    redis.expect(&["SET 1"]).await;
+    let other = ask(&shared, "GET 2");
+    redis.expect(&["GET 2"]).await;
+    let waits = ask_for(&shared, "SET 3", SECOND / 2);
+    let error = error_of(waits).await;
+    assert_eq!((error.sent(), error.stage()), (Sent::No, Stage::Queue));
+    assert!(error.timed_out() && start.elapsed() < SECOND * 6 / 10);
+    let error = error_of(left).await;
+    assert_eq!((error.sent(), error.stage()), (Sent::Unknown, Stage::Reply));
+    assert!(error.timed_out() && start.elapsed() < SECOND * 11 / 10);
+    // One whose time is already up never leaves.
+    let late = error_of(ask_for(&shared, "SET 4", Duration::ZERO)).await;
+    assert_eq!((late.sent(), late.timed_out()), (Sent::No, true));
+    // The late answer to the first is nobody else's.
+    redis.say(":1\r\n:2\r\n").await;
+    assert_eq!(number_of(other).await, 2);
+    redis.quiet().await;
+    assert!(!shared.is_lost());
+}
+
+#[tokio::test(start_paused = true)]
+async fn silence_ends_the_connection_with_and_without_a_caller() {
+    for stays in [true, false] {
+        let (shared, mut redis) = connect();
+        let start = Instant::now();
+        let asked = ask(&shared, "SET 1");
+        redis.expect(&["SET 1"]).await;
+        // A part of an answer is still silence.
+        redis.say("$9\r\nabc").await;
+        let second = ask(&shared, "SET 2");
+        redis.expect(&["SET 2"]).await;
+        let waits = ask(&shared, "SET 3");
+        settle().await;
+        if !stays {
+            asked.abort();
+        }
+        sleep(Duration::from_millis(1_900)).await;
+        assert!(!shared.is_lost());
+        redis.say("d").await;
+        sleep(Duration::from_millis(60)).await;
+        assert!(shared.is_lost(), "nobody new so shortly before the end");
+        shared.ended().await;
+        assert!(start.elapsed() <= Duration::from_millis(2_010));
+        if stays {
+            let error = error_of(asked).await;
+            assert_eq!((error.sent(), error.timed_out()), (Sent::Unknown, true));
+        }
+        assert_eq!(error_of(second).await.sent(), Sent::Unknown);
+        assert_eq!(error_of(waits).await.sent(), Sent::No);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_but_steady_is_not_silent() {
+    let (shared, mut redis) = connect();
+    let all: Vec<_> = (0..20).map(|_| ask(&shared, "GET 1")).collect();
+    for _ in 0..20 {
+        sleep(Duration::from_millis(1_500)).await;
+        redis.say(":1\r\n").await;
+        settle().await;
+    }
+    for asked in all {
+        assert_eq!(number_of(asked).await, 1);
+    }
+    // Quiet for an hour with nothing owed is no silence either.
+    sleep(3_600 * SECOND).await;
+    assert!(!shared.is_lost());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_closes_while_idle_is_not_used_again() {
+    let (shared, redis) = connect();
+    drop(redis);
+    settle().await;
+    assert!(shared.is_lost());
+    let error = error_of(ask(&shared, "SET 1")).await;
+    assert_eq!((error.sent(), error.kind()), (Sent::No, &Kind::Closed));
+
+    let (shared, mut redis) = connect();
+    redis.say("+unasked\r\n").await;
+    settle().await;
+    assert!(shared.is_lost());
+}
+
+/// Cut the answers after each byte: every caller hears the truth about its
+/// own command and nobody gets another's answer.
+#[tokio::test(start_paused = true)]
+async fn a_cut_at_every_byte_leaves_the_whole_answers_and_no_other() {
+    let answers = [
+        "$3\r\none\r\n",
+        "*2\r\n:2\r\n$-1\r\n",
+        "-ERR 3\r\n",
+        ":4\r\n",
+    ];
+    let all = answers.concat();
+    for cut in 0..all.len() {
+        let (shared, mut redis) = connect();
+        let asked: Vec<_> = (0..4).map(|n| ask(&shared, &format!("SET {n}"))).collect();
+        redis.expect(&["SET 0", "SET 1", "SET 2", "SET 3"]).await;
+        redis.say(&all[..cut]).await;
+        settle().await;
+        drop(redis);
+        let mut end = 0;
+        for (index, asked) in asked.into_iter().enumerate() {
+            end += answers[index].len();
+            let answer = asked.await.unwrap();
+            let sent = answer.as_ref().err().map(Error::sent);
+            match (end <= cut, index) {
+                (true, 2) => assert_eq!(sent, Some(Sent::Answered)),
+                (true, _) => assert_eq!(sent, None),
+                (false, _) => assert_eq!(sent, Some(Sent::Unknown), "{cut} {index}"),
+            }
+        }
+        assert_eq!(error_of(ask(&shared, "SET 9")).await.sent(), Sent::No);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_answer_ends_the_connection_for_all_that_wait() {
+    let limits = SharedConfig {
+        reply: ReplyLimits {
+            bytes: 100,
+            ..ReplyLimits::default()
+        },
+        ..SharedConfig::default()
+    };
+    for (bytes, violation) in [
+        ("!\r\n", Violation::Syntax),
+        ("$1\r\nab", Violation::Framing),
+        ("$1000\r\n", Violation::Limit),
+        (":1\r\n:2\r\n:3\r\n:4\r\n", Violation::Unasked),
+    ] {
+        let (shared, mut redis) = connect_with(limits);
+        let asked: Vec<_> = (0..3).map(|_| ask(&shared, "SET 1")).collect();
+        redis.expect(&["SET 1"; 3]).await;
+        redis.say(bytes).await;
+        for asked in asked {
+            match asked.await.unwrap() {
+                Ok(_) => assert_eq!(violation, Violation::Unasked),
+                Err(error) => {
+                    assert_eq!(error.kind(), &Kind::Protocol(violation));
+                    assert_eq!(error.sent(), Sent::Unknown);
+                }
+            }
+        }
+        shared.ended().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_waits_in_line_and_is_bounded_in_bytes_too() {
+    for bytes in [false, true] {
+        let (shared, mut redis) = connect_with(SharedConfig {
+            batches: 1,
+            far_batches: 1,
+            batch_commands: 1,
+            queue_commands: if bytes { 100 } else { 2 },
+            queue_bytes: if bytes { 45 } else { 4096 },
+            ..SharedConfig::default()
+        });
+        let first = ask(&shared, "GET 0");
+        redis.expect(&["GET 0"]).await;
+        let mut all = Vec::new();
+        for n in 1..6 {
+            all.push(ask(&shared, &format!("GET {n}")));
+            settle().await;
+        }
+        // Two wait inside and three in line, of whom one leaves and one is
+        // out of time.
+        let late = ask_for(&shared, "GET 9", SECOND / 10);
+        let error = error_of(late).await;
+        assert_eq!((error.sent(), error.stage()), (Sent::No, Stage::Queue));
+        all.remove(3).abort();
+        settle().await;
+        for n in [0, 1, 2, 3, 5] {
+            redis.quiet().await;
+            redis.say(&format!(":{n}\r\n")).await;
+            if n != 5 {
+                let next = if n == 3 { 5 } else { n + 1 };
+                redis.expect(&[&format!("GET {next}")]).await;
+            }
+        }
+        assert_eq!(number_of(first).await, 0);
+        for (asked, n) in all.into_iter().zip([1, 2, 3, 5]) {
+            assert_eq!(number_of(asked).await, n);
+        }
+        let large = error_of(ask(&shared, &format!("GET {}", "x".repeat(5_000)))).await;
+        assert_eq!((large.kind(), large.sent()), (&Kind::TooLarge, Sent::No));
+    }
+}
+
+/// A peer that reads the next command only when it could write the answer to
+/// the last one.
+#[tokio::test(start_paused = true)]
+async fn large_batches_and_answers_do_not_wait_for_each_other() {
+    let (ours, mut theirs) = duplex(4096);
+    let shared = share_verified(ours, SharedConfig::default());
+    tokio::spawn(async move {
+        let mut command =
+            vec![0; format!("*2\r\n$3\r\nGET\r\n$900\r\n{}\r\n", "k".repeat(900)).len()];
+        let answer = format!("$6000\r\n{}\r\n", "x".repeat(6000));
+        while theirs.read_exact(&mut command).await.is_ok() {
+            theirs.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let all: Vec<_> = (0..100)
+        .map(|_| ask(&shared, &format!("GET {}", "k".repeat(900))))
+        .collect();
+    for asked in all {
+        assert!(asked.await.unwrap().is_ok());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_unknown_script_is_sent_again_and_only_once() {
+    let script = Script {
+        source: "return",
+        hash: "abc",
+    };
+    for (answer, again) in [
+        ("-NOSCRIPT none\r\n", true),
+        ("-NOPERM no\r\n", false),
+        ("-ERR NOSCRIPT\r\n", false),
+        (":1\r\n", false),
+    ] {
+        let (shared, mut redis) = connect();
+        let run = {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                let deadline = Instant::now() + SECOND;
+                shared.script(script, &["k"], &["a"], deadline).await
+            })
+        };
+        redis.expect(&["EVALSHA abc 1 k a"]).await;
+        sleep(SECOND * 6 / 10).await;
+        redis.say(answer).await;
+        if again {
+            redis.expect(&["EVAL return 1 k a"]).await;
+            // The deadline is still the first one.
+            let start = Instant::now();
+            let error = error_of(run).await;
+            assert!(error.timed_out() && start.elapsed() < SECOND / 2);
+            assert_eq!(error.sent(), Sent::Unknown);
+        } else {
+            let _ = run.await.unwrap();
+            redis.quiet().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_needs_its_own_connection_is_refused_before_it_leaves() {
+    let (shared, mut redis) = connect();
+    for command in [
+        "WATCH k",
+        "MULTI",
+        "blpop k 0",
+        "WAIT 1 0",
+        "SELECT 1",
+        "SUBSCRIBE c",
+    ] {
+        let error = error_of(ask(&shared, command)).await;
+        assert_eq!((error.sent(), error.stage()), (Sent::No, Stage::Check));
+    }
+    redis.quiet().await;
+    assert!(!shared.is_lost());
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_answers_what_was_taken_and_nothing_after() {
+    let (shared, mut redis) = connect_with(SharedConfig {
+        batches: 1,
+        ..SharedConfig::default()
+    });
+    let taken = [ask(&shared, "GET 1"), ask(&shared, "GET 2")];
+    settle().await;
+    let drain = {
+        let shared = shared.clone();
+        tokio::spawn(async move { shared.drain(Instant::now() + SECOND).await })
+    };
+    settle().await;
+    assert_eq!(error_of(ask(&shared, "GET 3")).await.sent(), Sent::No);
+    redis.expect(&["GET 1", "GET 2"]).await;
+    assert!(!drain.is_finished());
+    redis.say(":1\r\n:2\r\n").await;
+    drain.await.unwrap().unwrap();
+    for (asked, n) in taken.into_iter().zip([1, 2]) {
+        assert_eq!(number_of(asked).await, n);
+    }
+    assert_eq!(redis.0.read(&mut [0; 1]).await.unwrap(), 0);
+
+    // Not in time: the connection ends and says what it does not know.
+    let (shared, mut redis) = connect();
+    let asked = ask(&shared, "SET 1");
+    redis.expect(&["SET 1"]).await;
+    let error = shared.drain(Instant::now() + SECOND).await.unwrap_err();
+    assert!(error.timed_out());
+    assert_eq!(error_of(asked).await.sent(), Sent::Unknown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_handle_ends_the_connection_after_the_answers() {
+    let (shared, mut redis) = connect();
+    let asked = ask(&shared, "GET 1");
+    drop(shared);
+    redis.expect(&["GET 1"]).await;
+    redis.say(":1\r\n").await;
+    assert_eq!(number_of(asked).await, 1);
+    assert_eq!(redis.0.read(&mut [0; 1]).await.unwrap(), 0);
+}
+
+/// Many callers on many threads, some of whom leave, and a peer that splits
+/// its answers anywhere: each answer is the caller's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_storm_mixes_nothing_up() {
+    let (ours, theirs) = duplex(3_000);
+    let shared = share_verified(ours, SharedConfig::default());
+    let server = tokio::spawn(async move {
+        let (mut read, mut write) = tokio::io::split(theirs);
+        let (sender, mut answers) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let writer = tokio::spawn(async move {
+            let mut cut = 1;
+            while let Some(answer) = answers.recv().await {
+                for piece in answer.chunks(cut) {
+                    if write.write_all(piece).await.is_err() {
+                        return;
+                    }
+                }
+                cut = cut % 97 + 7;
+            }
+        });
+        let mut input = Vec::new();
+        let mut buffer = [0; 4096];
+        while let Ok(count @ 1..) = read.read(&mut buffer).await {
+            input.extend_from_slice(&buffer[..count]);
+            // ECHO <word>, always of one length.
+            while input.len() >= 26 {
+                assert_eq!(&input[..18], b"*2\r\n$4\r\nECHO\r\n$6\r\n");
+                let word = input[18..24].to_vec();
+                input.drain(..26);
+                let _ = sender.send([b"$6\r\n", word.as_slice(), b"\r\n"].concat());
+            }
+        }
+        drop(sender);
+        let _ = writer.await;
+    });
+    let mut callers = Vec::new();
+    for caller in 0..64_u32 {
+        let shared = shared.clone();
+        callers.push(tokio::spawn(async move {
+            for round in 0..300_u32 {
+                let word = format!("{:06}", caller * 1_000 + round);
+                let request = Request::new("ECHO").arg(&word);
+                let run = shared.run(request, Instant::now() + 20 * SECOND);
+                if (caller + round) % 5 == 0 {
+                    // Leaves at some moment of its own.
+                    let wait = Duration::from_micros(u64::from(round % 7) * 30);
+                    if let Ok(answer) = tokio::time::timeout(wait, run).await {
+                        assert!(matches!(answer.unwrap().value(), Value::Bulk(got) if got == word.as_bytes()));
+                    }
+                } else {
+                    let reply = run.await.unwrap();
+                    assert!(matches!(reply.value(), Value::Bulk(got) if got == word.as_bytes()));
+                }
+            }
+        }));
+    }
+    for caller in callers {
+        caller.await.unwrap();
+    }
+    drop(shared);
+    server.await.unwrap();
+}
+
+/// Both sides have room for a few bytes only, and the peer answers one
+/// command before it reads the next.
+#[tokio::test(start_paused = true)]
+async fn a_burst_gets_through_the_narrowest_pipe() {
+    for room in [1, 2, 4, 8, 16] {
+        let (ours, theirs) = duplex(room);
+        let shared = share_verified(ours, SharedConfig::default());
+        let mut redis = Peer(theirs);
+        tokio::spawn(async move {
+            for n in 0..9 {
+                redis.expect(&[&format!("GET {n}")]).await;
+                redis.say(&format!("$1\r\n{n}\r\n")).await;
+            }
+            redis.quiet().await;
+        });
+        let start = Instant::now();
+        let all: Vec<_> = (0..9).map(|n| ask(&shared, &format!("GET {n}"))).collect();
+        for (n, asked) in all.into_iter().enumerate() {
+            let reply = asked.await.unwrap().unwrap();
+            assert!(matches!(reply.value(), Value::Bulk(got) if got == n.to_string().as_bytes()));
+        }
+        assert!(start.elapsed() < Duration::from_millis(100), "{room}");
+    }
+}
+
+/// The silence counts from when a command began to leave, also when the peer
+/// takes it late, takes a part of it or takes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_write_is_silence_too() {
+    for (first, rest) in [(0, false), (5, false), (5, true)] {
+        let (ours, mut theirs) = duplex(8);
+        let shared = share_verified(ours, SharedConfig::default());
+        let start = Instant::now();
+        let asked = ask(&shared, "SET something");
+        let command = "*2\r\n$3\r\nSET\r\n$9\r\nsomething\r\n".len();
+        theirs.read_exact(&mut vec![0; first]).await.unwrap();
+        sleep(Duration::from_millis(1_400)).await;
+        if rest {
+            theirs
+                .read_exact(&mut vec![0; command - first])
+                .await
+                .unwrap();
+        }
+        let error = error_of(asked).await;
+        assert_eq!((error.sent(), error.timed_out()), (Sent::Unknown, true));
+        assert!(start.elapsed() <= Duration::from_millis(2_010));
+    }
+}
+
+/// The connection ends while callers are on their way in.
+/// Each of them hears of it, and never that the command may have run when it
+/// did not leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_that_come_as_the_connection_ends_all_hear_of_it() {
+    for round in 0..400_u64 {
+        let (ours, theirs) = duplex(64);
+        let shared = share_verified(ours, SharedConfig::default());
+        let callers: Vec<_> = (0..16)
+            .map(|_| {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let deadline = Instant::now() + 20 * SECOND;
+                    loop {
+                        let request = Request::new("GET").arg("k");
+                        let error = shared.run(request, deadline).await.unwrap_err();
+                        assert!(!error.timed_out(), "{error:?}");
+                        if error.sent() == Sent::No {
+                            return;
+                        }
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..round % 50 {
+            tokio::task::yield_now().await;
+        }
+        drop(theirs);
+        for caller in callers {
+            tokio::time::timeout(5 * SECOND, caller)
+                .await
+                .expect("a caller waits for ever")
+                .unwrap();
+        }
+    }
+}
+
+/// How long 24 callers need for 200 commands each, when a batch travels for
+/// `travel` and Redis works on one at a time for `turn`.
+async fn time_with(far_batches: usize, travel: Duration, turn: Duration) -> Duration {
+    let (ours, theirs) = duplex(1 << 16);
+    let config = SharedConfig {
+        far_batches,
+        ..SharedConfig::default()
+    };
+    let shared = share_verified(ours, config);
+    let (mut read, mut write) = tokio::io::split(theirs);
+    let (sender, mut batches) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut buffer = [0; 4096];
+        while let Ok(count @ 1..) = read.read(&mut buffer).await {
+            let _ = sender.send((Instant::now() + travel, count));
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((due, count)) = batches.recv().await {
+            tokio::time::sleep_until(due).await;
+            sleep(turn).await;
+            let answers = "+PONG\r\n".repeat(count / "*1\r\n$4\r\nPING\r\n".len());
+            let _ = write.write_all(answers.as_bytes()).await;
+        }
+    });
+    let start = Instant::now();
+    let callers: Vec<_> = (0..24)
+        .map(|caller| {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(caller % 7)).await;
+                for _ in 0..200 {
+                    let request = Request::new("PING");
+                    let reply = shared.run(request, Instant::now() + SECOND).await;
+                    drop(reply.unwrap());
+                }
+            })
+        })
+        .collect();
+    for caller in callers {
+        caller.await.unwrap();
+    }
+    start.elapsed()
+}
+
+/// A distant Redis gets more batches at once, so nobody waits for a batch
+/// that only travels.  One that is busy with each batch gets no more than
+/// before, as they would only queue there.
+#[tokio::test(start_paused = true)]
+async fn a_distant_redis_gets_more_batches_and_a_busy_one_does_not() {
+    let compare = async |travel, turn| {
+        let (travel, turn) = (Duration::from_millis(travel), Duration::from_millis(turn));
+        let two = time_with(2, travel, turn).await.as_secs_f64();
+        time_with(32, travel, turn).await.as_secs_f64() / two
+    };
+    let distant = compare(8, 0).await;
+    assert!(distant < 0.7, "{distant}");
+    for (travel, turn) in [(0, 4), (1, 4)] {
+        let busy = compare(travel, turn).await;
+        assert!((0.9..1.05).contains(&busy), "{travel} {turn}: {busy}");
+    }
+}

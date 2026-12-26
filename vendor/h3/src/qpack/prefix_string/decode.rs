@@ -98,6 +98,24 @@ fn read_bits(src: &[u8], mut byte_offset: u32, mut bit_offset: u32, len: u32) ->
     })
 }
 
+// A single lookup covers complete codes of up to eight bits. For
+// long codes, short input and padding the original decoder resumes
+// at the unchanged cursor, including all error checks.
+static SHORT_CODES: [(u8, u8); 256] = super::encode::short_codes();
+
+fn fast_decode_next(bit_pos: &mut BitWindow, input: &[u8]) -> Option<u8> {
+    let mut next = bit_pos.clone();
+    next.forwards(8);
+    let index = read_bits(input, next.byte, next.bit, 8).ok()?;
+    let (symbol, bits) = SHORT_CODES[index as usize];
+    if bits == 0 {
+        return None;
+    }
+    next.count = u32::from(bits);
+    *bit_pos = next;
+    Some(symbol)
+}
+
 macro_rules! bits_decode {
     // general way
     (
@@ -296,13 +314,16 @@ bits_decode![
 
 pub struct DecodeIter<'a> {
     bit_pos: BitWindow,
-    content: &'a Vec<u8>,
+    content: &'a [u8],
 }
 
 impl<'a> Iterator for DecodeIter<'a> {
     type Item = Result<u8, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(x) = fast_decode_next(&mut self.bit_pos, self.content) {
+            return Some(Ok(x));
+        }
         match HPACK_STRING.decode_next(&mut self.bit_pos, self.content) {
             Ok(Some(x)) => Some(Ok(x)),
             Err(err) => Some(Err(err)),
@@ -315,7 +336,7 @@ pub trait HpackStringDecode {
     fn hpack_decode(&self) -> DecodeIter<'_>;
 }
 
-impl HpackStringDecode for Vec<u8> {
+impl HpackStringDecode for [u8] {
     fn hpack_decode(&self) -> DecodeIter<'_> {
         DecodeIter {
             bit_pos: BitWindow::new(),
@@ -329,6 +350,40 @@ mod tests {
     #![allow(clippy::identity_op)]
 
     use super::*;
+
+    fn reference_decode(input: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut bit_pos = BitWindow::new();
+        let mut decoded = Vec::new();
+        loop {
+            match HPACK_STRING.decode_next(&mut bit_pos, input) {
+                Ok(Some(byte)) => decoded.push(byte),
+                Ok(None) => return Ok(decoded),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn assert_fast_matches_reference(input: &[u8]) {
+        let expected = reference_decode(input);
+        let actual = input.hpack_decode().collect::<Result<Vec<_>, _>>();
+        assert_eq!(actual, expected, "input: {input:?}");
+    }
+
+    #[test]
+    fn fast_decode_matches_bitcursor_for_single_bytes() {
+        for byte in 0u8..=u8::MAX {
+            assert_fast_matches_reference(&[byte]);
+        }
+    }
+
+    #[test]
+    fn fast_decode_matches_bitcursor_across_code_boundaries() {
+        for first in 0u8..=u8::MAX {
+            for second in 0u8..=u8::MAX {
+                assert_fast_matches_reference(&[first, second]);
+            }
+        }
+    }
 
     #[test]
     fn test_read_bits() {

@@ -2229,21 +2229,6 @@ impl PeerRuntime {
         &self.router
     }
 
-    /// Forward one bounded consumer request and collect its bounded response.
-    ///
-    /// The owner independently validates the bearer in the envelope before
-    /// dispatch.  This helper is intentionally limited to one request body;
-    /// long-lived consumer WebSockets use [`PeerExchange`] directly so both
-    /// directions remain concurrent.
-    pub async fn forward_unary(
-        &self,
-        route: &OwnerRoute,
-        envelope: RequestEnvelope,
-        body: &[u8],
-    ) -> Result<Vec<u8>, PeerRuntimeError> {
-        self.forward_unary_inner(route, envelope, body, None).await
-    }
-
     /// Forward one bounded consumer request while recording the head and
     /// body stages on the caller's observer in addition to the open stages.
     pub async fn forward_unary_with_diagnostics(
