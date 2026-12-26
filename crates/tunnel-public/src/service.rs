@@ -936,7 +936,8 @@ impl Front {
         let held = self
             .service
             .shares
-            .stream(client.0, tenant.id, &address.account, device);
+            .stream_soon(client.0, tenant.id, &address.account, device)
+            .await;
         let Some(held) = held else {
             return unavailable(TunnelError::Busy);
         };
