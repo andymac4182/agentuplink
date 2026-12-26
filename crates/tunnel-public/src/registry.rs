@@ -287,6 +287,7 @@ impl Registry {
             service,
             adapter,
             streams: streams.clone(),
+            owners: crate::tenant::Owners::default(),
         });
         let router = routes::router(&tenant)?;
         let work = self.stop.child_token();

@@ -1,8 +1,9 @@
 //! Everything a request to one tenant needs.
 
-use std::{net::IpAddr, sync::Arc};
+use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 use http::HeaderMap;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{AddressAccess, AddressAddition, PublicAddress};
 use tunnel_connector::{ConnectorToken, LoopbackOrigin};
@@ -28,6 +29,41 @@ use crate::{
 const RESERVE_ATTEMPTS: usize = 4;
 const WINDOW_SECONDS: u32 = 5 * 60;
 
+/// Whose each name was when it was last served.
+///
+/// Only a guess at which person to read while the address itself is being
+/// read.  Both reads start after the request came, and the address says whose
+/// it is now: a guess that was wrong costs a second read and decides nothing.
+#[derive(Default)]
+pub(crate) struct Owners(watch::Sender<HashMap<String, Arc<str>>>);
+
+impl Owners {
+    /// Names are forgotten together when there are more.
+    const MOST: usize = 32_768;
+
+    fn guess(&self, name: &str) -> Option<Arc<str>> {
+        self.0.borrow().get(name).cloned()
+    }
+
+    fn saw(&self, name: &str, account: &str) {
+        self.0.send_if_modified(|owners| {
+            if owners.get(name).is_some_and(|known| **known == *account) {
+                return false;
+            }
+            if owners.len() >= Self::MOST {
+                owners.clear();
+            }
+            owners.insert(name.to_owned(), account.into());
+            true
+        });
+    }
+
+    fn forget(&self, name: &str) {
+        self.0
+            .send_if_modified(|owners| owners.remove(name).is_some());
+    }
+}
+
 /// One tenant.  A request finds it by the address it was sent to, and from
 /// there on nothing else.
 pub struct Tenant {
@@ -45,6 +81,7 @@ pub struct Tenant {
     pub tunnels: Arc<Tunnels>,
     pub edge: Edge,
     pub adapter: Option<Arc<dyn Opened>>,
+    pub(crate) owners: Owners,
     /// Cancelled when open connections must not go on.
     pub(crate) streams: CancellationToken,
 }
@@ -85,7 +122,24 @@ impl Tenant {
     /// Redis.
     pub async fn address(&self, name: &str) -> Result<Option<PublicAddress>, AccessError> {
         let found = self.tunnels.catalog().public_address_named(self.id, name);
-        self.served(found.await?).await
+        let Some(owner) = self.owners.guess(name) else {
+            let served = self.served(found.await?).await?;
+            if let Some(address) = &served {
+                self.owners.saw(name, &address.account);
+            }
+            return Ok(served);
+        };
+        let (found, allowed) = tokio::join!(found, self.identity.is_allowed(&owner));
+        match found? {
+            Some(address) if *address.account == *owner => {
+                let current = address.generation == self.settings.key_generation;
+                Ok((current && allowed?).then_some(address))
+            }
+            found => {
+                self.owners.forget(name);
+                self.served(found).await
+            }
+        }
     }
 
     /// As [`Self::address`], by its device.
@@ -295,5 +349,24 @@ mod tests {
         assert_eq!(authorization(&headers, "dpop"), None);
         headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer "));
         assert_eq!(authorization(&headers, "bearer"), None);
+    }
+
+    #[test]
+    fn a_guess_follows_the_newest_owner_and_is_bounded() {
+        let owners = Owners::default();
+        assert_eq!(owners.guess("laptop"), None);
+        owners.saw("laptop", "ann");
+        owners.saw("laptop", "bob");
+        assert_eq!(owners.guess("laptop").as_deref(), Some("bob"));
+        owners.forget("laptop");
+        assert_eq!(owners.guess("laptop"), None);
+        for name in 0..=Owners::MOST {
+            owners.saw(&name.to_string(), "ann");
+        }
+        assert_eq!(owners.0.borrow().len(), 1);
+        assert_eq!(
+            owners.guess(&Owners::MOST.to_string()).as_deref(),
+            Some("ann")
+        );
     }
 }

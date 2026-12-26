@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T20:10:00+10:00
+Last updated: 2026-12-26T20:45:00+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1697,6 +1697,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | WAIT-01 | [x] Send the first request on a public address's connection along with what opens the connection. | implemented awaiting verification | Claude | `a_request_goes_along_with_its_connection`. With the device 80 ms away there and back, the median first request took 261 ms before and 180 ms after: two trips instead of three. The device still checks the request and reaches its service before it passes a byte on. Nothing on the wire changes. Hosted M7 is still to run. | — |
 | WAIT-02 | [x] Open a forwarded read or upload on the exit's offer, as the owner does for its own callers. | implemented awaiting verification | Claude | The `wait02_` tests. An optional private header between relays, and nothing new between relay and exit. With `http_open_reservations` on and the exit 80 ms away there and back, a forwarded GET went from 166 to 84 ms. With `small-256` on both ends, so did a 1 KiB and a 256 KiB POST. At 1 ms, a GET went from 4.6 to 3.3 ms. An old and a new relay work together both ways, at the old speed. A call after 500 quiet milliseconds still takes two trips. Hosted M7 is still to run. | — |
 | WAIT-03 | [x] Send more than 16 KiB of a forwarded upload before the owner answers. | implemented awaiting verification | Claude | The `wait03_` tests. Every request may still send 16 KiB. Beyond that, all requests to one relay share 1 MiB, and an admitted stream keeps its room. With the relays 80 ms apart there and back, a 64 KiB upload went from 204 to 140 ms, 128 KiB from 229 to 148 ms and 256 KiB from 258 to 176 ms. Most of what is left above one trip is QUIC's slow start, part of the relay HTTP work. An old and a new relay work together both ways. Hosted M7 is still to run. | — |
+| QUIET-01 | [x] Look up a public address in one read, and its owner's record at the same time. | implemented awaiting verification | Claude | `an_address_is_served_while_its_present_owner_is_let_in`. A call to a public address asks Redis three times one after another: address and owner, grant, and the exit's check. It was five. The relay remembers only whose record to read along with the address, and the address read for this very request decides. | — |
 | PERF-03 | Keep large CONNECT-UDP datagrams working on macOS. | implemented awaiting verification | Codex | The default 9,216-byte send buffer returned EMSGSIZE at 65,507 bytes. The new socket regression and the existing full-size relay exchange passed on macOS. See [checks](shared-mesh.md). Confirm the complete public suite and hosted OS jobs. | — |
 
 ## Updating rules
@@ -5276,6 +5277,7 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T18:52:00+10:00 | WAIT-02 | new scope | The exit's permission check cost forwarded requests a second trip. |
 | 2026-12-26T19:40:00+10:00 | WAIT-03 | new scope | An upload over 16 KiB waited a trip between relays. |
 | 2026-12-26T19:45:00+10:00 | WAIT-01 and WAIT-02 | defect | Codex's review of 2016ab59, all fixed: the public `Tunnels::open` had changed, a reader on a split stream could sleep through its opening, a write after a refusal could seem to succeed, and every interrupted forwarded POST waited up to 500 ms for a refusal that could not come. |
+| 2026-12-26T20:45:00+10:00 | QUIET-01 | new scope and first completion | With a Redis that saves to a slow disk, each question of a call waits for a save. |
 | 2026-12-26T16:54:26+10:00 | PERF-03 | new scope | The CONNECT-UDP test timed out on macOS. Reproduced the local socket limit outside the tunnel. |
 | 2026-12-26T16:57:40+10:00 | PERF-03 | evidence | 19 connector tests passed. The public UDP test passed with 0, 1, 1,200, 9,000 and 65,507 bytes after sizing the two sending sockets individually. |
 | 2026-12-26T17:20:00+10:00 | M6-C880 | new scope and first completion | 20,000 mixed exits connected in 94 s for the last 10,000, lost none, and were all back 114 s after the relay was killed. Clippy and the full workspace tests passed on Linux, apart from two that need another user than root; one more passed once a package it reads was fetched. 72 of 73 public address tests passed against Redis, the other needs another user than root. |

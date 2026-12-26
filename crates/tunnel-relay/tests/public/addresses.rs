@@ -7,6 +7,7 @@ use http::{Request, StatusCode, header};
 use tokio::sync::oneshot;
 use tunnel_connector::LoopbackOrigin;
 use tunnel_exit_node::connector::{self, Asked, Observer, Rejection};
+use tunnel_public::identity::Person;
 
 use crate::{
     sign_in::{Attempt, cookie_of, location},
@@ -322,6 +323,59 @@ async fn an_address_ends_for_good() {
     join(&home, &host, service, ("bob", "yes"))
         .await
         .expect("Bob's now");
+    host.stop();
+    deployment.stop().await;
+}
+
+/// Task row QUIET-01: a relay reads the person it expects along with the
+/// address.  Neither is remembered: who is not let in is not from the next
+/// request on, and a new owner is judged for themselves.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn an_address_is_served_while_its_present_owner_is_let_in() {
+    let deployment = start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let service = ("site", "service", None);
+    let store = deployment.store_of("home").await;
+    let (catalog, all) = deployment.shared().await;
+    let tenant = all.directory().await.expect("directory").tenants["home"].id;
+    let status = async || home.at("site", Request::get("/seen")).await.status;
+    let account = async || {
+        let address = catalog.public_address_named(tenant, "site").await;
+        address.expect("read").expect("an address").account
+    };
+
+    let joined = join(&home, &host, service, ("ann", "yes")).await;
+    let running = deployment.connect_host(&joined.expect("an address").0);
+    running.ready().await;
+    for _ in 0..2 {
+        assert_eq!(status().await, StatusCode::OK);
+    }
+    let ann = account().await;
+    let person = store.take::<Person>(&ann).await.expect("read");
+    let person = person.expect("Ann");
+    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
+    store.save(&ann, &person, None).await.expect("save");
+    for _ in 0..2 {
+        assert_eq!(status().await, StatusCode::OK);
+    }
+
+    // Nobody asks while the name changes hands, so Ann is still expected.
+    let end = deployment.operator.end_address("home", "site").await;
+    end.expect("ended");
+    running.stop().await;
+    let joined = join(&home, &host, service, ("bob", "yes")).await;
+    let running = deployment.connect_host(&joined.expect("Bob's now").0);
+    running.ready().await;
+    let bob = account().await;
+    let person = store.take::<Person>(&bob).await.expect("read");
+    assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
+    let person = person.expect("Bob");
+    store.save(&bob, &person, None).await.expect("save");
+    assert_eq!(status().await, StatusCode::OK);
+
+    running.stop().await;
     host.stop();
     deployment.stop().await;
 }

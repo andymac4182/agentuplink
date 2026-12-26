@@ -6053,6 +6053,10 @@ mod tests {
                 &*super::service_owners::DEVICE_SCRIPT,
                 super::service_owners::DEVICE_SOURCE.as_str(),
             ),
+            (
+                &*super::addresses::NAMED_ADDRESS,
+                super::addresses::SCRIPT_NAMED_ADDRESS,
+            ),
             (&*super::LIST_DEVICES_SCRIPT, super::SCRIPT_LIST_DEVICES),
             (&*super::CURRENT_OWNER_SCRIPT, super::SCRIPT_CURRENT_OWNER),
         ];
