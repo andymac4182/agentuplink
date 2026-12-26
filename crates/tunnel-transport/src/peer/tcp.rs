@@ -1,0 +1,1349 @@
+//! Relay peer connections over TCP.
+//!
+//! Every carrier ends in the same thing: mutual TLS 1.3 with the relays' own
+//! peer certificates, and HTTP/2 inside it carrying one stream per request.
+//! They differ only in what a network in between sees:
+//!
+//! | Carrier | On the wire |
+//! | --- | --- |
+//! | `http2` | TLS, then HTTP/2 |
+//! | `http1` | TLS, then one HTTP/1.1 WebSocket |
+//! | `http2-plain` | unencrypted HTTP/2 with one long request |
+//! | `http1-plain` | one unencrypted HTTP/1.1 WebSocket |
+//!
+//! The two plain carriers put the relays' TLS *inside* the unencrypted HTTP
+//! exchange. A platform can route, terminate or re-encrypt the outside; the
+//! relays still prove who they are to each other, end to end, with the same
+//! certificates, pins, rotation and revocation as over HTTP/3, and nothing
+//! in between can read or change what they send. So a carrier is a routing
+//! choice and never a security one: forcing another one gains an attacker
+//! nothing.
+
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+
+use bytes::{Buf, Bytes};
+use futures_util::{Sink, Stream};
+use http::{Request, Response, StatusCode};
+use mesh_transport::requests::RequestGuard;
+use rustls::pki_types::ServerName;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpListener, TcpSocket, TcpStream},
+    task::JoinSet,
+    time::{Instant, sleep_until, timeout_at},
+};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+
+use super::{
+    ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain,
+    PeerDestination, PeerRequestHandler, PeerRequestPolicy, PeerServerConnectionDiagnostics,
+    PeerServerStream, PeerShutdownMode, PeerTransportError, PeerTransportLimits, Places,
+    PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, StreamLease, VerifyPinSnapshot,
+    body_budget, drain_peer_tasks_without_recording_task_errors, join_handle_until,
+    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
+    wire::{H2Body, H2Reply, ServerRx, ServerTx},
+};
+use crate::tls::{TlsIdentity, parse_leaf_identity};
+
+/// Where a plain or HTTP/1.1 carrier opens its tunnel.
+const TUNNEL_PATH: &str = "/internal/v1/peer/tunnel";
+/// Names what is inside the tunnel, so another service on the same address
+/// is never mistaken for a relay.
+const TUNNEL_PROTOCOL: &str = "agentuplink-peer.v1";
+const H2_ALPN: &[u8] = b"h2";
+const H1_ALPN: &[u8] = b"http/1.1";
+/// The most a WebSocket message carries. Smaller ones cost framing; larger
+/// ones only wait longer in a proxy.
+const MESSAGE_BYTES: usize = 64 * 1024;
+/// Unsent bytes the kernel takes before a socket stops being writable.
+///
+/// All of a peer's requests share the connection, so whatever is already in
+/// the kernel goes out ahead of the next small request. Linux would otherwise
+/// take megabytes. HTTP/2 keeps the rest and interleaves the streams.
+const UNSENT_BYTES: u32 = 128 * 1024;
+
+/// How one relay reaches another.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum PeerCarrier {
+    /// HTTP/3 over QUIC. The default.
+    #[default]
+    Http3,
+    /// HTTP/2 over TLS on TCP.
+    Http2,
+    /// One HTTP/1.1 WebSocket over TLS on TCP.
+    Http1,
+    /// Unencrypted HTTP/2 on TCP, with the relays' TLS inside it.
+    Http2Plain,
+    /// One unencrypted HTTP/1.1 WebSocket on TCP, with the relays' TLS
+    /// inside it.
+    Http1Plain,
+}
+
+impl PeerCarrier {
+    /// Every carrier, in the order the documentation lists them.
+    pub const ALL: [Self; 5] = [
+        Self::Http3,
+        Self::Http2,
+        Self::Http1,
+        Self::Http2Plain,
+        Self::Http1Plain,
+    ];
+
+    /// The name used in configuration and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http3 => "http3",
+            Self::Http2 => "http2",
+            Self::Http1 => "http1",
+            Self::Http2Plain => "http2-plain",
+            Self::Http1Plain => "http1-plain",
+        }
+    }
+
+    /// Whether the outside of the connection is unencrypted HTTP.
+    #[must_use]
+    pub const fn is_plain(self) -> bool {
+        matches!(self, Self::Http2Plain | Self::Http1Plain)
+    }
+}
+
+impl fmt::Display for PeerCarrier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A carrier name this version does not know.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("must be one of http3, http2, http1, http2-plain or http1-plain")]
+pub struct UnknownPeerCarrier;
+
+impl FromStr for PeerCarrier {
+    type Err = UnknownPeerCarrier;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|carrier| carrier.as_str() == name)
+            .ok_or(UnknownPeerCarrier)
+    }
+}
+
+/// The dialling relay's TLS settings for a TCP carrier.
+#[derive(Clone)]
+pub(super) struct TcpDialer {
+    carrier: PeerCarrier,
+    /// Where connections come from, or `None` for the system's choice.
+    source: Option<IpAddr>,
+    /// Offers HTTP/2 when it is the outermost or innermost HTTP, HTTP/1.1
+    /// when a WebSocket runs inside it.
+    tls: TlsConnector,
+}
+
+impl TcpDialer {
+    pub(super) fn new(
+        carrier: PeerCarrier,
+        source: Option<IpAddr>,
+        mut tls: rustls::ClientConfig,
+    ) -> Result<Self, PeerTransportError> {
+        let alpn = match carrier {
+            PeerCarrier::Http3 => return Err(PeerTransportError::InvalidLimits),
+            PeerCarrier::Http1 => H1_ALPN,
+            PeerCarrier::Http2 | PeerCarrier::Http2Plain | PeerCarrier::Http1Plain => H2_ALPN,
+        };
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        Ok(Self {
+            carrier,
+            source: source.filter(|source| !source.is_unspecified()),
+            tls: TlsConnector::from(Arc::new(tls)),
+        })
+    }
+
+    /// Connect to `destination` and prove both identities. The caller bounds
+    /// the time and checks the identity against its pins.
+    pub(super) async fn dial(
+        &self,
+        destination: &PeerDestination,
+        limits: &PeerTransportLimits,
+    ) -> Result<(Watched, TlsIdentity), PeerTransportError> {
+        let reached = async {
+            let stream = self
+                .connect(destination.address)
+                .await
+                .map_err(connection_error)?;
+            tune(&stream, limits);
+            self.secure(stream, destination).await
+        };
+        // The likeliest cause is a peer that does not accept the carrier, so
+        // the error names it.
+        reached.await.map_err(|error| match error {
+            PeerTransportError::Quic(error) => connection_error(format_args!(
+                "could not reach the peer over {}: {error}",
+                self.carrier
+            )),
+            error => error,
+        })
+    }
+
+    async fn connect(&self, address: SocketAddr) -> std::io::Result<TcpStream> {
+        let socket = if address.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        if let Some(source) = self.source
+            && source.is_ipv4() == address.is_ipv4()
+        {
+            socket.bind(SocketAddr::new(source, 0))?;
+        }
+        socket.connect(address).await
+    }
+
+    /// What this dialer reaches every destination over.
+    pub(super) const fn carrier(&self) -> PeerCarrier {
+        self.carrier
+    }
+
+    /// Put the carrier and the relays' TLS on a connected stream.
+    async fn secure(
+        &self,
+        stream: TcpStream,
+        destination: &PeerDestination,
+    ) -> Result<(Watched, TlsIdentity), PeerTransportError> {
+        let outside: BoxIo = match self.carrier {
+            PeerCarrier::Http2Plain => open_plain_h2(stream, destination).await?,
+            PeerCarrier::Http1Plain => open_websocket(stream, destination).await?,
+            PeerCarrier::Http3 | PeerCarrier::Http2 | PeerCarrier::Http1 => Box::new(stream),
+        };
+        let name = ServerName::try_from(destination.server_name.clone())
+            .map_err(|_| PeerTransportError::Quic("invalid peer server name".to_owned()))?;
+        let secured = self
+            .tls
+            .connect(name, outside)
+            .await
+            .map_err(connection_error)?;
+        let identity = identity(secured.get_ref().1.peer_certificates())?;
+        let inside: BoxIo = if self.carrier == PeerCarrier::Http1 {
+            // Never speak on behalf of an unapproved peer: the caller checks
+            // the pin before it sends a request, and this handshake carries
+            // nothing but the fixed path.
+            open_websocket(secured, destination).await?
+        } else {
+            Box::new(secured)
+        };
+        Ok((Watched::new(inside), identity))
+    }
+}
+
+/// The accepting relay's TCP listener: one port that takes every carrier it
+/// was told to accept, told apart by the first byte.
+pub struct PeerTcpListener {
+    listener: TcpListener,
+    accepts: Arc<[PeerCarrier]>,
+    /// TLS straight on TCP, for `http2` and `http1`.
+    outer: TlsAcceptor,
+    /// TLS inside a plain carrier: always HTTP/2.
+    inner: TlsAcceptor,
+}
+
+impl PeerTcpListener {
+    /// Accept `carriers` on `listener`. `tls` is the relay's peer server
+    /// configuration ([`crate::RotatingPeerIdentity::tcp_server_config`]).
+    /// [`PeerCarrier::Http3`] in the list is ignored: the QUIC endpoint
+    /// serves it.
+    #[must_use]
+    pub fn new(listener: TcpListener, tls: rustls::ServerConfig, carriers: &[PeerCarrier]) -> Self {
+        let accepts: Arc<[PeerCarrier]> = carriers
+            .iter()
+            .copied()
+            .filter(|carrier| *carrier != PeerCarrier::Http3)
+            .collect();
+        let mut outer = tls.clone();
+        outer.alpn_protocols = [(PeerCarrier::Http2, H2_ALPN), (PeerCarrier::Http1, H1_ALPN)]
+            .into_iter()
+            .filter(|(carrier, _)| accepts.contains(carrier))
+            .map(|(_, alpn)| alpn.to_vec())
+            .collect();
+        let mut inner = tls;
+        inner.alpn_protocols = vec![H2_ALPN.to_vec()];
+        Self {
+            listener,
+            accepts,
+            outer: TlsAcceptor::from(Arc::new(outer)),
+            inner: TlsAcceptor::from(Arc::new(inner)),
+        }
+    }
+
+    /// The bound address.
+    ///
+    /// # Errors
+    /// The socket has none.
+    pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub(super) async fn accept(&self) -> std::io::Result<Incoming> {
+        let (stream, _) = self.listener.accept().await?;
+        Ok(Incoming {
+            stream,
+            accepts: self.accepts.clone(),
+            outer: self.outer.clone(),
+            inner: self.inner.clone(),
+        })
+    }
+}
+
+/// A TCP connection that has not proved anything yet.
+pub(super) struct Incoming {
+    stream: TcpStream,
+    accepts: Arc<[PeerCarrier]>,
+    outer: TlsAcceptor,
+    inner: TlsAcceptor,
+}
+
+/// A connection whose peer proved its identity.
+pub(super) struct Established {
+    io: Watched,
+    identity: TlsIdentity,
+    server_name: Option<String>,
+    carrier: PeerCarrier,
+}
+
+impl Incoming {
+    /// Find the carrier and complete its handshakes. The caller bounds the
+    /// time.
+    pub(super) async fn establish(
+        self,
+        limits: &PeerTransportLimits,
+    ) -> Result<Established, PeerTransportError> {
+        let Self {
+            stream,
+            accepts,
+            outer,
+            inner,
+        } = self;
+        tune(&stream, limits);
+        let mut first = [0_u8; 1];
+        if stream.peek(&mut first).await.map_err(connection_error)? == 0 {
+            return Err(PeerTransportError::Cancelled);
+        }
+        let allowed = |carrier: PeerCarrier| {
+            if accepts.contains(&carrier) {
+                Ok(carrier)
+            } else {
+                Err(PeerTransportError::Quic(format!(
+                    "a peer tried {carrier}, which this relay does not accept"
+                )))
+            }
+        };
+        let (outside, carrier): (BoxIo, _) = match first[0] {
+            // A TLS handshake record.
+            0x16 => {
+                let secured = outer.accept(stream).await.map_err(connection_error)?;
+                let session = secured.get_ref().1;
+                let identity = identity(session.peer_certificates())?;
+                let server_name = session.server_name().map(str::to_owned);
+                let (io, carrier): (BoxIo, _) = if session.alpn_protocol() == Some(H1_ALPN) {
+                    let carrier = allowed(PeerCarrier::Http1)?;
+                    (accept_websocket(secured).await?, carrier)
+                } else {
+                    let carrier = allowed(PeerCarrier::Http2)?;
+                    (Box::new(secured), carrier)
+                };
+                return Ok(Established {
+                    io: Watched::new(io),
+                    identity,
+                    server_name,
+                    carrier,
+                });
+            }
+            b'G' => {
+                let carrier = allowed(PeerCarrier::Http1Plain)?;
+                (accept_websocket(stream).await?, carrier)
+            }
+            b'P' => {
+                let carrier = allowed(PeerCarrier::Http2Plain)?;
+                (accept_plain_h2(stream).await?, carrier)
+            }
+            _ => {
+                return Err(PeerTransportError::Quic(
+                    "a peer connection is neither TLS nor HTTP".to_owned(),
+                ));
+            }
+        };
+        let secured = inner.accept(outside).await.map_err(connection_error)?;
+        let session = secured.get_ref().1;
+        Ok(Established {
+            identity: identity(session.peer_certificates())?,
+            server_name: session.server_name().map(str::to_owned),
+            io: Watched::new(Box::new(secured)),
+            carrier,
+        })
+    }
+}
+
+fn connection_error(error: impl fmt::Display) -> PeerTransportError {
+    PeerTransportError::Quic(error.to_string())
+}
+
+fn identity(
+    certificates: Option<&[rustls::pki_types::CertificateDer<'static>]>,
+) -> Result<TlsIdentity, PeerTransportError> {
+    let certificates = certificates.ok_or_else(|| {
+        PeerTransportError::Authentication("the peer sent no certificate".to_owned())
+    })?;
+    parse_leaf_identity(certificates)
+        .map_err(|error| PeerTransportError::Authentication(error.to_string()))
+}
+
+/// Set what only this end needs. Each is a preference: a system without one
+/// keeps its own behaviour.
+fn tune(stream: &TcpStream, limits: &PeerTransportLimits) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    {
+        let socket = socket2::SockRef::from(stream);
+        let _ = socket.set_tcp_notsent_lowat(UNSENT_BYTES);
+        if limits.congestion == super::PeerCongestion::Bbr
+            && let Err(error) = socket.set_tcp_congestion(b"bbr")
+        {
+            tracing::debug!(%error, "this system does not offer BBR to TCP");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (UNSENT_BYTES, limits);
+}
+
+trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+type BoxIo = Box<dyn Io>;
+
+/// How long a finished connection waits for the peer to close it too.
+const LINGER: Duration = Duration::from_secs(1);
+
+/// The end of a connection this side has finished with.
+///
+/// Closing a socket that still has unread bytes resets it, and the reset can
+/// destroy answers the peer has not read yet. So this side says it is done,
+/// then reads and drops what the peer had already sent until the peer closes.
+#[derive(Default)]
+enum Ending {
+    #[default]
+    Open,
+    Lingering(Pin<Box<tokio::time::Sleep>>),
+    Done,
+}
+
+/// When anything last arrived, in milliseconds since the connection began.
+#[derive(Clone)]
+struct Heard {
+    began: Instant,
+    last: Arc<AtomicU64>,
+}
+
+impl Heard {
+    fn new() -> Self {
+        Self {
+            began: Instant::now(),
+            last: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn note(&self) {
+        let now = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last.store(now, Ordering::Relaxed);
+    }
+
+    fn last(&self) -> Instant {
+        self.began + Duration::from_millis(self.last.load(Ordering::Relaxed))
+    }
+}
+
+/// A connection that notes when it reads, so a peer that went silent is
+/// told apart from one whose answer to a ping waits behind its data.
+pub(super) struct Watched {
+    io: BoxIo,
+    heard: Heard,
+    ending: Ending,
+}
+
+impl Watched {
+    fn new(io: BoxIo) -> Self {
+        Self {
+            io,
+            heard: Heard::new(),
+            ending: Ending::Open,
+        }
+    }
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buffer.filled().len();
+        let result = Pin::new(&mut self.io).poll_read(context, buffer);
+        if buffer.filled().len() > before {
+            self.heard.note();
+        }
+        result
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(context, bytes)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        parts: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(context, parts)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            match &mut this.ending {
+                Ending::Open => {
+                    ready!(Pin::new(&mut this.io).poll_shutdown(context))?;
+                    this.ending = Ending::Lingering(Box::pin(tokio::time::sleep(LINGER)));
+                }
+                Ending::Lingering(limit) => {
+                    let mut dropped = [0_u8; 4096];
+                    let mut buffer = ReadBuf::new(&mut dropped);
+                    let ended = match Pin::new(&mut this.io).poll_read(context, &mut buffer) {
+                        Poll::Ready(Ok(())) => buffer.filled().is_empty(),
+                        Poll::Ready(Err(_)) => true,
+                        Poll::Pending => {
+                            ready!(limit.as_mut().poll(context));
+                            true
+                        }
+                    };
+                    if ended {
+                        this.ending = Ending::Done;
+                    }
+                }
+                Ending::Done => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+/// Bytes read from a message-oriented carrier and not yet handed on.
+#[derive(Default)]
+struct Unread(Bytes);
+
+impl Unread {
+    fn fill(&mut self, buffer: &mut ReadBuf<'_>) -> bool {
+        let length = self.0.len().min(buffer.remaining());
+        buffer.put_slice(&self.0[..length]);
+        self.0.advance(length);
+        length > 0
+    }
+}
+
+/// The two directions of a WebSocket as one byte stream.
+struct WebSocketIo<S> {
+    socket: WebSocketStream<S>,
+    unread: Unread,
+}
+
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(2 * MESSAGE_BYTES))
+        .max_frame_size(Some(2 * MESSAGE_BYTES))
+        .write_buffer_size(0)
+}
+
+impl<S: Io> AsyncRead for WebSocketIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if buffer.remaining() == 0 || self.unread.fill(buffer) {
+                return Poll::Ready(Ok(()));
+            }
+            match ready!(Pin::new(&mut self.socket).poll_next(context)) {
+                Some(Ok(Message::Binary(bytes))) => self.unread.0 = bytes,
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Text(_))) => {
+                    return Poll::Ready(Err(std::io::ErrorKind::InvalidData.into()));
+                }
+                Some(Ok(Message::Close(_))) | None => return Poll::Ready(Ok(())),
+                Some(Err(error)) => return Poll::Ready(Err(std::io::Error::other(error))),
+            }
+        }
+    }
+}
+
+impl<S: Io> AsyncWrite for WebSocketIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let mut socket = Pin::new(&mut self.socket);
+        ready!(socket.as_mut().poll_ready(context)).map_err(std::io::Error::other)?;
+        let length = bytes.len().min(MESSAGE_BYTES);
+        let message = Message::Binary(Bytes::copy_from_slice(&bytes[..length]));
+        socket.start_send(message).map_err(std::io::Error::other)?;
+        Poll::Ready(Ok(length))
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket)
+            .poll_flush(context)
+            .map_err(std::io::Error::other)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.socket)
+            .poll_close(context)
+            .map_err(std::io::Error::other)
+    }
+}
+
+async fn open_websocket<S: Io + 'static>(
+    stream: S,
+    destination: &PeerDestination,
+) -> Result<BoxIo, PeerTransportError> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{}{TUNNEL_PATH}", destination.server_name)
+        .into_client_request()
+        .map_err(connection_error)?;
+    request.headers_mut().insert(
+        http::header::SEC_WEBSOCKET_PROTOCOL,
+        http::HeaderValue::from_static(TUNNEL_PROTOCOL),
+    );
+    // tungstenite refuses an answer without the protocol it asked for.
+    let (socket, _) =
+        tokio_tungstenite::client_async_with_config(request, stream, Some(websocket_config()))
+            .await
+            .map_err(connection_error)?;
+    Ok(Box::new(WebSocketIo {
+        socket,
+        unread: Unread::default(),
+    }))
+}
+
+async fn accept_websocket<S: Io + 'static>(stream: S) -> Result<BoxIo, PeerTransportError> {
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        ErrorResponse, Request as Upgrade, Response as Answer,
+    };
+    #[allow(clippy::result_large_err)]
+    let check = |request: &Upgrade, mut answer: Answer| -> Result<Answer, ErrorResponse> {
+        let asked = request
+            .headers()
+            .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+            .is_some_and(|protocol| protocol == TUNNEL_PROTOCOL);
+        if request.uri().path() != TUNNEL_PATH || !asked {
+            let mut refusal = ErrorResponse::new(None);
+            *refusal.status_mut() = StatusCode::NOT_FOUND;
+            return Err(refusal);
+        }
+        answer.headers_mut().insert(
+            http::header::SEC_WEBSOCKET_PROTOCOL,
+            http::HeaderValue::from_static(TUNNEL_PROTOCOL),
+        );
+        Ok(answer)
+    };
+    let socket =
+        tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(websocket_config()))
+            .await
+            .map_err(connection_error)?;
+    Ok(Box::new(WebSocketIo {
+        socket,
+        unread: Unread::default(),
+    }))
+}
+
+/// One long HTTP/2 exchange as a byte stream. The relays' own HTTP/2 inside
+/// it does the flow control, so this one's windows are as wide as they go
+/// and what waits here is bounded by the windows inside.
+struct PlainH2Io {
+    send: h2::SendStream<Bytes>,
+    receive: h2::RecvStream,
+    unread: Unread,
+    /// Drives the outer connection for as long as the stream is in use.
+    _connection: AbortOnDropHandle<()>,
+}
+
+const PLAIN_H2_WINDOW: u32 = (1 << 31) - 1;
+
+fn h2_io_error(error: h2::Error) -> std::io::Error {
+    if error.is_io() {
+        error
+            .into_io()
+            .unwrap_or_else(|| std::io::ErrorKind::ConnectionAborted.into())
+    } else {
+        std::io::Error::other(error)
+    }
+}
+
+impl AsyncRead for PlainH2Io {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if buffer.remaining() == 0 || self.unread.fill(buffer) {
+                return Poll::Ready(Ok(()));
+            }
+            match ready!(self.receive.poll_data(context)) {
+                Some(Ok(bytes)) => {
+                    self.receive
+                        .flow_control()
+                        .release_capacity(bytes.len())
+                        .map_err(h2_io_error)?;
+                    self.unread.0 = bytes;
+                }
+                Some(Err(error)) => return Poll::Ready(Err(h2_io_error(error))),
+                None => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for PlainH2Io {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.send.reserve_capacity(bytes.len().min(MESSAGE_BYTES));
+        let capacity = if self.send.capacity() > 0 {
+            self.send.capacity()
+        } else {
+            match ready!(self.send.poll_capacity(context)) {
+                Some(Ok(capacity)) => capacity,
+                Some(Err(error)) => return Poll::Ready(Err(h2_io_error(error))),
+                None => return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+            }
+        };
+        let length = capacity.min(bytes.len());
+        self.send
+            .send_data(Bytes::copy_from_slice(&bytes[..length]), false)
+            .map_err(h2_io_error)?;
+        Poll::Ready(Ok(length))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        // The connection's own task writes and flushes.
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let _ = self.send.send_data(Bytes::new(), true);
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn open_plain_h2(
+    stream: TcpStream,
+    destination: &PeerDestination,
+) -> Result<BoxIo, PeerTransportError> {
+    let (sender, connection) = h2::client::Builder::new()
+        .initial_window_size(PLAIN_H2_WINDOW)
+        .initial_connection_window_size(PLAIN_H2_WINDOW)
+        .max_send_buffer_size(2 * MESSAGE_BYTES)
+        .enable_push(false)
+        .handshake::<_, Bytes>(stream)
+        .await
+        .map_err(connection_error)?;
+    let connection = AbortOnDropHandle::new(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let request = Request::post(format!("http://{}{TUNNEL_PATH}", destination.server_name))
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(http::header::SEC_WEBSOCKET_PROTOCOL, TUNNEL_PROTOCOL)
+        .body(())
+        .map_err(connection_error)?;
+    let (response, send) = sender
+        .ready()
+        .await
+        .map_err(connection_error)?
+        .send_request(request, false)
+        .map_err(connection_error)?;
+    let response = response.await.map_err(connection_error)?;
+    if response.status() != StatusCode::OK
+        || response.headers().get(http::header::SEC_WEBSOCKET_PROTOCOL)
+            != Some(&http::HeaderValue::from_static(TUNNEL_PROTOCOL))
+    {
+        return Err(PeerTransportError::Quic(format!(
+            "the address answered {} instead of a relay",
+            response.status()
+        )));
+    }
+    Ok(Box::new(PlainH2Io {
+        send,
+        receive: response.into_body(),
+        unread: Unread::default(),
+        _connection: connection,
+    }))
+}
+
+async fn accept_plain_h2(stream: TcpStream) -> Result<BoxIo, PeerTransportError> {
+    let mut connection = h2::server::Builder::new()
+        .initial_window_size(PLAIN_H2_WINDOW)
+        .initial_connection_window_size(PLAIN_H2_WINDOW)
+        .max_send_buffer_size(2 * MESSAGE_BYTES)
+        .max_concurrent_streams(1)
+        .handshake::<_, Bytes>(stream)
+        .await
+        .map_err(connection_error)?;
+    let (request, mut reply) = connection
+        .accept()
+        .await
+        .ok_or(PeerTransportError::Cancelled)?
+        .map_err(connection_error)?;
+    let asked = request
+        .headers()
+        .get(http::header::SEC_WEBSOCKET_PROTOCOL)
+        .is_some_and(|protocol| protocol == TUNNEL_PROTOCOL);
+    if request.uri().path() != TUNNEL_PATH || !asked {
+        reply.send_reset(h2::Reason::REFUSED_STREAM);
+        return Err(PeerTransportError::PolicyRejected);
+    }
+    let answer = Response::builder()
+        .header(http::header::SEC_WEBSOCKET_PROTOCOL, TUNNEL_PROTOCOL)
+        .body(())
+        .map_err(connection_error)?;
+    let send = reply
+        .send_response(answer, false)
+        .map_err(connection_error)?;
+    let connection = AbortOnDropHandle::new(tokio::spawn(async move {
+        // One tunnel to a connection: anything else is refused by the
+        // stream limit, or dropped here.
+        while let Some(Ok(_)) = connection.accept().await {}
+    }));
+    Ok(Box::new(PlainH2Io {
+        send,
+        receive: request.into_body(),
+        unread: Unread::default(),
+        _connection: connection,
+    }))
+}
+
+/// A TCP peer connection as its owner sees it: something to close, and
+/// whether it has ended.
+#[derive(Clone)]
+pub(super) struct TcpLink {
+    close: CancellationToken,
+    ended: CancellationToken,
+}
+
+impl TcpLink {
+    fn new() -> Self {
+        Self {
+            close: CancellationToken::new(),
+            ended: CancellationToken::new(),
+        }
+    }
+
+    pub(super) fn close(&self) {
+        self.close.cancel();
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.close.is_cancelled() || self.ended.is_cancelled()
+    }
+}
+
+/// Resolve once nothing at all has arrived for the liveness timeout, asking
+/// the peer for a sign of life in every quiet interval before that.
+async fn peer_vanished(
+    pings: Option<h2::PingPong>,
+    heard: Heard,
+    interval: Duration,
+    limit: Duration,
+) {
+    let Some(mut pings) = pings else {
+        return std::future::pending().await;
+    };
+    let mut asked = false;
+    loop {
+        sleep_until((Instant::now() + interval).min(heard.last() + limit)).await;
+        if heard.last().elapsed() >= limit {
+            return;
+        }
+        if asked {
+            let answered = futures_util::FutureExt::now_or_never(std::future::poll_fn(|context| {
+                pings.poll_pong(context)
+            }));
+            asked = answered.is_none();
+        }
+        if !asked {
+            asked = pings.send_ping(h2::Ping::opaque()).is_ok();
+        }
+    }
+}
+
+type ClientDriver = Pin<Box<dyn Future<Output = Result<(), PeerTransportError>> + Send>>;
+
+/// Start HTTP/2 on an authenticated connection the relay dialled.
+///
+/// This side can write its first frames, and requests after them, before the
+/// peer has answered any. With `answered`, wait for that answer as well, which
+/// takes one more round trip: a peer that stops after the TLS handshake must
+/// not win over another carrier that works. The caller sets the deadline.
+pub(super) async fn start_client(
+    io: Watched,
+    limits: &PeerTransportLimits,
+    answered: bool,
+) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
+    let heard = io.heard.clone();
+    let mut builder = h2::client::Builder::new();
+    builder
+        .enable_push(false)
+        .initial_window_size(window(limits.stream_window_bytes))
+        .initial_connection_window_size(connection_window(limits))
+        .max_send_buffer_size(limits.max_stream_body_bytes)
+        .max_header_list_size(u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX))
+        .max_frame_size(frame_bytes(limits))
+        .initial_max_send_streams(limits.max_streams_per_connection);
+    let (sender, mut connection) = builder
+        .handshake::<_, Bytes>(io)
+        .await
+        .map_err(connection_error)?;
+    let mut pings = connection.ping_pong();
+    if let (true, Some(pings)) = (answered, &mut pings) {
+        pings
+            .send_ping(h2::Ping::opaque())
+            .map_err(connection_error)?;
+        std::future::poll_fn(|context| {
+            if let Poll::Ready(pong) = pings.poll_pong(context) {
+                return Poll::Ready(pong.map(|_| ()).map_err(connection_error));
+            }
+            Pin::new(&mut connection).poll(context).map(|ended| {
+                Err(ended.map_or_else(connection_error, |()| {
+                    PeerTransportError::H3("the peer closed before it answered".to_owned())
+                }))
+            })
+        })
+        .await?;
+    }
+    let vanished = peer_vanished(
+        pings,
+        heard,
+        limits.effective_keep_alive_interval(),
+        limits.effective_liveness_timeout(),
+    );
+    let link = TcpLink::new();
+    let driven = link.clone();
+    let driver = Box::pin(async move {
+        let _ended = driven.ended.clone().drop_guard();
+        tokio::select! {
+            biased;
+            () = driven.close.cancelled() => Ok(()),
+            result = connection => result.map_err(connection_error),
+            () = vanished => Err(PeerTransportError::Timeout),
+        }
+    });
+    Ok((sender, link, driver))
+}
+
+fn window(bytes: usize) -> u32 {
+    u32::try_from(bytes).map_or(PLAIN_H2_WINDOW, |bytes| bytes.min(PLAIN_H2_WINDOW))
+}
+
+/// Room for every stream to fill its own window. With less, a few streams that
+/// nobody reads would use it up and hold back all the others. HTTP/3 has no
+/// limit across its streams either.
+fn connection_window(limits: &PeerTransportLimits) -> u32 {
+    window(
+        limits
+            .stream_window_bytes
+            .saturating_mul(limits.max_streams_per_connection),
+    )
+}
+
+/// The largest DATA frame to receive: never more than one body chunk, which
+/// is what a caller can be handed at once.
+fn frame_bytes(limits: &PeerTransportLimits) -> u32 {
+    const SMALLEST: usize = 1 << 14;
+    const LARGEST: usize = (1 << 24) - 1;
+    u32::try_from(limits.max_chunk_bytes.clamp(SMALLEST, LARGEST)).unwrap_or(1 << 14)
+}
+
+/// Serve one authenticated TCP peer connection, with the lifecycle an HTTP/3
+/// one has: the same pin watcher, stream permits, planned drain and
+/// diagnostics.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) async fn serve_connection<P, H>(
+    established: Established,
+    pin_provider: &SharedPeerPins,
+    limits: &PeerTransportLimits,
+    policy: Arc<P>,
+    handler: Arc<H>,
+    diagnostics_slot: Option<DiagnosticsSlot>,
+    cancel: CancellationToken,
+    mode: PeerShutdownMode,
+    planned: PlannedDrainSignal,
+    deadline: Instant,
+) -> Result<(), PeerTransportError>
+where
+    P: PeerRequestPolicy,
+    H: PeerRequestHandler,
+{
+    let Established {
+        io,
+        identity,
+        server_name,
+        carrier,
+    } = established;
+    pin_provider
+        .snapshot()
+        .verify(&identity)
+        .map_err(map_probe_error)?;
+    let heard = io.heard.clone();
+    let mut builder = h2::server::Builder::new();
+    builder
+        .initial_window_size(window(limits.stream_window_bytes))
+        .initial_connection_window_size(connection_window(limits))
+        .max_send_buffer_size(limits.max_stream_body_bytes)
+        .max_header_list_size(u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX))
+        .max_frame_size(frame_bytes(limits))
+        .max_concurrent_streams(
+            u32::try_from(limits.max_streams_per_connection).unwrap_or(u32::MAX),
+        );
+    // The same deadline as for everything before it, and a relay that stops
+    // does not wait for a peer that says nothing.
+    let mut connection = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        () = planned.draining(), if mode == PeerShutdownMode::PlannedDrain => return Ok(()),
+        result = timeout_at(deadline, builder.handshake::<_, Bytes>(io)) => result
+            .map_err(|_| PeerTransportError::Timeout)?
+            .map_err(connection_error)?,
+    };
+    let link = TcpLink::new();
+    let _ended = link.ended.clone().drop_guard();
+    let shared = super::PeerLink::Tcp(link.clone());
+    let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &shared, cancel.clone(), None);
+    let places = Places::new(limits);
+    let diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
+        slot.diagnostics.register(
+            slot,
+            identity.role_id(),
+            server_name,
+            &shared,
+            places.free.clone(),
+            limits.max_streams_per_connection,
+        )
+    });
+    tracing::debug!(%carrier, "accepted a relay peer connection over TCP");
+    let vanished = peer_vanished(
+        connection.ping_pong(),
+        heard,
+        limits.effective_keep_alive_interval(),
+        limits.effective_liveness_timeout(),
+    );
+    tokio::pin!(vanished);
+    let connection_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stream_cancel = cancel.child_token();
+    let mut streams = JoinSet::new();
+    let mut failure = None;
+    let mut drain = ConnectionDrain::new(diagnostics.clone());
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = planned.draining(), if mode == PeerShutdownMode::PlannedDrain => {
+                drain.on_event(DrainEvent::PlannedRequested);
+                break;
+            }
+            () = &mut vanished => {
+                failure = Some(PeerTransportError::Timeout);
+                break;
+            }
+            request = connection.accept() => {
+                let (request, mut reply) = match request {
+                    Some(Ok(request)) => request,
+                    Some(Err(error)) => {
+                        failure = Some(connection_error(error));
+                        break;
+                    }
+                    None => break,
+                };
+                if let Some(diagnostics) = &diagnostics {
+                    diagnostics.requests.record_accepted();
+                }
+                let Some(place) = places.find() else {
+                    if let Some(diagnostics) = &diagnostics {
+                        diagnostics.requests.record_refused();
+                    }
+                    reply.send_reset(super::wire::busy());
+                    continue;
+                };
+                let serve = {
+                    let (identity, pin_provider) = (identity.clone(), pin_provider.clone());
+                    let (policy, handler) = (policy.clone(), handler.clone());
+                    let (diagnostics, planned) = (diagnostics.clone(), planned.clone());
+                    let (cancel, limits) = (stream_cancel.child_token(), limits.clone());
+                    let connection_bytes = connection_bytes.clone();
+                    async move {
+                        let gone = std::future::poll_fn(|context| {
+                            reply.poll_reset(context).map(|_| ())
+                        });
+                        let Some(permit) = place.take(&cancel, gone).await else {
+                            if let Some(diagnostics) = &diagnostics {
+                                diagnostics.requests.record_refused();
+                            }
+                            reply.send_reset(super::wire::busy());
+                            return Ok(());
+                        };
+                        let (head, body) = request.into_parts();
+                        let stream = PeerServerStream::new(
+                            ServerTx::H2(H2Reply::Head(reply)),
+                            ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
+                            body_budget(&limits, connection_bytes),
+                            Arc::new(StreamLease { _permit: permit }),
+                            limits.idle_timeout,
+                        );
+                        serve_stream(
+                            Request::from_parts(head, ()),
+                            stream,
+                            identity,
+                            pin_provider,
+                            policy,
+                            handler,
+                            diagnostics,
+                            cancel,
+                            planned,
+                        )
+                        .await
+                    }
+                };
+                streams.spawn(serve);
+            }
+            Some(result) = streams.join_next() => match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::debug!(?error, "TCP peer stream closed"),
+                Err(error) => {
+                    failure = Some(PeerTransportError::Task(error));
+                    break;
+                }
+            }
+        }
+    }
+
+    let planned_deadline = match mode {
+        PeerShutdownMode::PlannedDrain => planned.draining_deadline(),
+        PeerShutdownMode::Emergency => None,
+    };
+    if drain.state() == PeerConnectionDrain::Serving {
+        drain.on_event(DrainEvent::EmergencyRequested {
+            planned_deadline_published: planned_deadline.is_some(),
+        });
+    }
+    let deadline = planned_deadline.unwrap_or_else(|| Instant::now() + limits.drain_timeout);
+    if matches!(drain.state(), PeerConnectionDrain::Planned(_)) {
+        // GOAWAY first: admitted streams finish, and a request that raced it
+        // is refused as not processed. The connection completes when its
+        // last stream does.
+        connection.graceful_shutdown();
+        drain.on_event(DrainEvent::GoAwaySent);
+        let wait = deadline
+            .checked_sub(FORCED_JOIN_GRACE)
+            .unwrap_or(deadline)
+            .max(Instant::now());
+        while drain.state() == PeerConnectionDrain::Planned(PlannedDrainStep::GoAwaySent) {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    failure.get_or_insert(PeerTransportError::Cancelled);
+                    drain.on_event(DrainEvent::Emergency);
+                }
+                () = sleep_until(wait) => {
+                    failure.get_or_insert(PeerTransportError::Timeout);
+                    drain.on_event(DrainEvent::Deadline {
+                        streams_outstanding: !streams.is_empty(),
+                    });
+                }
+                request = connection.accept() => match request {
+                    Some(Ok((_, mut reply))) => reply.send_reset(h2::Reason::REFUSED_STREAM),
+                    // The peer may close as soon as it has its answers,
+                    // before this side has written its last frame.
+                    Some(Err(error)) if error.is_io() && streams.is_empty() => {
+                        drain.on_event(DrainEvent::H3Complete);
+                    }
+                    Some(Err(error)) => {
+                        failure.get_or_insert(connection_error(error));
+                        drain.on_event(DrainEvent::H3Failed);
+                    }
+                    None => drain.on_event(DrainEvent::H3Complete),
+                },
+                Some(result) = streams.join_next() => {
+                    if let Err(error) = result {
+                        failure.get_or_insert(PeerTransportError::Task(error));
+                    }
+                }
+            }
+        }
+        while drain.state() == PeerConnectionDrain::Planned(PlannedDrainStep::H3Complete) {
+            tokio::select! {
+                biased;
+                () = sleep_until(wait) => {
+                    failure.get_or_insert(PeerTransportError::Timeout);
+                    drain.on_event(DrainEvent::Deadline { streams_outstanding: true });
+                }
+                result = streams.join_next() => match result {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        failure.get_or_insert(PeerTransportError::Task(error));
+                    }
+                    None => drain.on_event(DrainEvent::StreamsReturned),
+                },
+            }
+        }
+    }
+    let emergency = cancel.is_cancelled() && planned_deadline.is_none();
+    stream_cancel.cancel();
+    if failure.is_none() && planned_deadline.is_none() {
+        // Say that this end is deliberate, as a QUIC close does, so the
+        // dialling relay does not count it as a failure of the network.
+        connection.abrupt_shutdown(h2::Reason::NO_ERROR);
+        let _ = timeout_at(Instant::now() + FORCED_JOIN_GRACE, async {
+            // A failed connection answers every call with its error.
+            while let Some(Ok(_)) = connection.accept().await {}
+        })
+        .await;
+    }
+    // Closing the socket ends whatever is still using it.
+    drop(connection);
+    let joined = drain_peer_tasks_without_recording_task_errors(
+        &mut streams,
+        deadline,
+        emergency,
+        &mut failure,
+        "peer-streams",
+    )
+    .await;
+    drain.on_event(DrainEvent::TasksJoined(joined));
+    cancel.cancel();
+    let watcher = if planned_deadline.is_some() {
+        join_handle_until_bounded(pin_watcher, deadline).await
+    } else {
+        join_handle_until(pin_watcher, deadline).await
+    };
+    match watcher {
+        Some(Ok(())) => {}
+        Some(Err(error)) => {
+            failure.get_or_insert(PeerTransportError::Task(error));
+        }
+        None => {
+            tracing::warn!("peer pin watcher exceeded drain timeout");
+            failure.get_or_insert(PeerTransportError::Timeout);
+            drain.on_event(DrainEvent::PinWatcherAbandoned);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Admit and run one request, with the checks and the order an HTTP/3 one
+/// gets.
+#[allow(clippy::too_many_arguments)]
+async fn serve_stream<P, H>(
+    request: Request<()>,
+    mut stream: PeerServerStream,
+    identity: TlsIdentity,
+    pin_provider: SharedPeerPins,
+    policy: Arc<P>,
+    handler: Arc<H>,
+    diagnostics: Option<Arc<PeerServerConnectionDiagnostics>>,
+    cancel: CancellationToken,
+    planned: PlannedDrainSignal,
+) -> Result<(), PeerTransportError>
+where
+    P: PeerRequestPolicy,
+    H: PeerRequestHandler,
+{
+    let mut diagnostics =
+        RequestGuard::new(diagnostics.as_ref().map(|connection| &connection.requests));
+    let result = async {
+        if !pin_provider.snapshot().contains(identity.spki_sha256()) {
+            stream.cancel();
+            cancel.cancel();
+            return Err(PeerTransportError::Authentication(
+                "peer SPKI pin was revoked".to_owned(),
+            ));
+        }
+        if planned.admission_closed() {
+            stream.refuse();
+            return Ok(());
+        }
+        diagnostics.mark_active();
+        if !policy.authorize(&identity, &request) {
+            stream.cancel();
+            return Err(PeerTransportError::PolicyRejected);
+        }
+        if !planned.begin_admission() {
+            stream.refuse();
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(()),
+            result = handler.handle(identity, request, stream) => result,
+        }
+    }
+    .await;
+    diagnostics.finish(request_outcome(
+        cancel.is_cancelled() || planned.is_draining(),
+        &result,
+    ));
+    result
+}

@@ -30,11 +30,11 @@ The current M1 Redis layout keeps owner fields and their expiry in durable devic
   `X25519MLKEM768` hybrid key exchange only. CloudFront viewer passthrough is
   the explicit classical-mTLS exception: it is the WebSocket/HTTP/1.1
   compatibility profile and does not weaken direct device or peer admission.
-- Each relay additionally exposes a private HTTP/3 listener over QUIC with mutual TLS. HTTP/3 support is a separate transport adapter; do not assume Axum's ordinary server listener supplies it.
+- Each relay additionally exposes a private listener for the other relays, with mutual TLS. It takes HTTP/3 over QUIC by default, and HTTP/2 or HTTP/1.1 over TCP where a deployment [configures them](relay-mesh-http.md). It is a separate transport adapter; do not assume Axum's ordinary server listener supplies it.
 - The single authoritative Redis deployment is the only shared storage authority. Its durable catalog namespace stores tenants, memberships, identities, grants, device certificate registrations and revocation versions; separate ephemeral namespaces store signed-directory cache state, presence, owner leases and one-use tickets. Redis never carries private keys, file contents, screenshots, MCP/ACP bodies, or tunnel replay buffers.
 - Relay serving configuration must use an authenticated `rediss://` Redis URL. For a managed service, use the writable primary DNS endpoint with cluster mode disabled (and database 0 where required); `clustercfg`, serverless and read-only ElastiCache endpoints are rejected. The low-level catalog API remains transport-agnostic only so the disposable local test harness can use loopback plaintext Redis; `redis://` is rejected at the `tunnel-relay serve` configuration boundary and is not a production profile.
 - Durable catalog records have no lease TTL and remain independent of deployment incarnation. Ephemeral ownership/presence/ticket records are TTL-bound and incarnation-scoped. There is no second shared storage service or per-node local catalog dependency in the supported profile.
-- One relay owns a device connection epoch. Public ingress forwards echo, HTTP services, 9P sessions and device sockets directly to that owner over HTTP/3. The owner alone pairs control/data attachments, admits streams, and coordinates rotation.
+- One relay owns a device connection epoch. Public ingress forwards echo, HTTP services, 9P sessions and device sockets directly to that owner over the relays' private transport. The owner alone pairs control/data attachments, admits streams, and coordinates rotation.
 - Multiple relays, users, devices, and consumers are an initial product requirement. A single relay is a development configuration using the same interfaces.
 - Initially support one authoritative Redis primary without automatic promotion. Relay failure is recoverable through fresh device sessions; transparent coordination-store failover is a separate safety gate.
 - Cluster membership is operator authority. Device enrollment and user/service authorization are separate authorities; a relay certificate cannot enroll a device or substitute for a consumer grant.
@@ -370,7 +370,7 @@ Use bounded on-demand direct connections. Relay A opens one outgoing HTTP/3 conn
 
 At 32 nodes, the steady-state ceiling is 31 outgoing plus 31 incoming peer connections per node. Permit at most four additional key-rotation replacement connections per node across both directions, each subject to the 30-second drain budget; additional work returns overload before allocating payload queues. A fully connected deployment is the maximum observed topology, not a requirement to eagerly dial every peer at startup. There is no gossip routing or transitive trust.
 
-Peer deployment requires private UDP reachability to each signed endpoint, initially configurable port 8443, QUIC connection-ID compatible network routing, and suitable stateful firewall/idle timeouts. Public device WSS continues to use TCP. The peer listener negotiates HTTP/3 with ALPN `h3` and TLS 1.3. QUIC uses TLS for authentication and key establishment; do not substitute a custom encryption layer. [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html)
+With the default transport, peer deployment requires private UDP reachability to each signed endpoint, initially configurable port 8443, QUIC connection-ID compatible network routing, and suitable stateful firewall/idle timeouts. Public device WSS continues to use TCP. The peer listener negotiates HTTP/3 with ALPN `h3` and TLS 1.3. QUIC uses TLS for authentication and key establishment; do not substitute a custom encryption layer. [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html)
 
 Every physical write of a peer record is bounded by one absolute deadline created before the record's first chunk, from the record's own stream budget (five seconds) and, where the stream carries an admission context, the earlier of that budget and the admission's signed trust boundary. The deadline is never recomputed per chunk, so a peer that accepts one chunk at a time cannot extend a write, and a record's cost does not grow with its chunk count. An elapsed deadline resets the send stream and returns a typed timeout, so the owning pump terminates and can be joined rather than being left half open for the connection idle timeout to collect. Queue acceptance is never reported as delivery.
 
@@ -378,7 +378,14 @@ The peer endpoint **and the server name** presented on a peer connection come on
 
 Disable 0-RTT for all peer requests and device operations. Early application data has replay considerations, and even apparently read-only peer routes can allocate sessions or consume tickets. Admission starts only after handshake authentication completes. [TLS 1.3 early-data security](https://www.rfc-editor.org/rfc/rfc8446.html#section-8)
 
-Do not introduce an automatic HTTP/2 or plain-TCP fallback. A blocked HTTP/3 path is a typed deployment/routing failure, visible in readiness and diagnostics. A future fallback would need its own authenticated profile and tests. The public consumer API does not require browser HTTP/3 or WebSocket-over-HTTP/3 support.
+**Other HTTP versions (M7-C227).** `cluster.peer_transport` chooses what a relay reaches the others over: `http3` (the default), `http2`, `http1`, `http2-plain` or `http1-plain`. `cluster.peer_accept` lists what it takes from them, and is that same one when absent. The rules:
+
+- **No automatic fallback.** A relay dials only its `peer_transport`. A peer that does not accept it is a deployment failure, visible in readiness, and the relay logs which transport failed and how. A network that blocks one therefore cannot push relays onto another.
+- **The relays' mutual TLS always runs end to end.** The two `-plain` ones leave the outer HTTP unencrypted, for a platform or proxy that must read it, and carry the same TLS 1.3 connection with the same certificates inside it. Identity, pins, membership, revocation, the one-hop rule and every internal route are the same on all five. The outside is not trusted for anything. The network can see that two relays talk, when and how much, as it can with the others.
+- **Same port number.** TCP carriers listen at the TCP port of the signed `peer_endpoint`, so a membership record needs no new field.
+- **Changing a running cluster** takes two steps, since there is no negotiation: add the new transport to `peer_accept` on every relay, then change `peer_transport` on each.
+
+How they compare, what each deployment needs and what is not covered are in [relay-mesh-http.md](relay-mesh-http.md). The public consumer API does not require browser HTTP/3 or WebSocket-over-HTTP/3 support.
 
 ## Internal request contract
 
@@ -774,6 +781,8 @@ Each forwarding hop accounts for its own bounded buffers as well as the owner's 
 | Keepalive | 0 bytes; any body is a frame error | 8 bytes |
 
 **Keepalive (kind 5)** is a record of the forwarded device-data stream only. The ingress relay sends one at the shorter of the 10-second device keepalive interval and one third of its configured peer idle timeout, whether or not the device is idle. The owner answers each one it receives with exactly one keepalive and never sends one unprompted; the ingress does not answer the answer, so the exchange cannot amplify. A keepalive is not device data: it does not enter the owner's session actor and touches no sequence, credit, or device-data counter. It is charged as an eight-byte record against the stream and connection budgets while in flight, and it is outside the control forwarding class, so idle data streams do not compete for the 16 control slots. Each send is bounded by the five-second record send budget like any other record; a peer that cannot take eight bytes in that time ends the carrier, as it would for a data record.
+
+Each relay reads a forwarded data stream while it waits to write to it, so two relays whose streams are full both ways never wait for each other (task row MPATH-10).
 
 The peer idle timeout keeps its purpose. Each side of a forwarded data stream holds one absolute receive deadline that only a record from the other relay moves forward: a tick, a device frame, or the owner's own output does not. A relay that hears nothing at all, keepalives included, for the peer idle timeout resets the stream. On every other peer stream (forwarded control, consumer, unary) and in place of the data stream's attachment ticket, a keepalive is an unexpected record and is refused as that stream refuses any other unexpected kind.
 

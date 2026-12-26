@@ -8,7 +8,7 @@ use std::{
 };
 
 use redis_transport_measure::{
-    Case, Client, Ours, Plain, Today,
+    Case, Client, Ours, Plain, Today, Twin,
     canned::Canned,
     live::{Counting, LIVE},
     multiplexed,
@@ -37,17 +37,15 @@ async fn keep<C: Client>(name: &str, connect: impl AsyncFn(Canned) -> C, case: &
     }
     let each = |now: i64| (now - before) / CONNECTIONS as i64;
     let new = each(live());
-    let tasks = clients.iter().map(|client| {
+    // One connection after the other, or the thread keeps something for each.
+    for client in &clients {
         let mut callers = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let mut client = client.clone();
             let case = Arc::new(case.clone());
             callers.spawn(async move { client.run(&case).await });
         }
-        callers
-    });
-    for tasks in tasks.collect::<Vec<_>>() {
-        tasks.join_all().await;
+        callers.join_all().await;
     }
     let used = each(live());
     tokio::time::sleep(Duration::from_millis(2_300)).await;
@@ -68,6 +66,7 @@ async fn main() {
     for case in [&all[0], &all[5]] {
         let today = async |stream| Today::over(multiplexed(stream).await);
         keep(Ours::NAME, async |stream| Ours::new(stream), case).await;
+        keep(Twin::NAME, async |stream| Twin::new(stream), case).await;
         keep(Today::NAME, today, case).await;
         keep(
             Plain::NAME,
