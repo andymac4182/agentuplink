@@ -21,7 +21,7 @@ use std::{
 use tunnel_catalog::{CatalogFixture, RedisCatalog, SharedCatalog};
 use tunnel_protocol::HttpWindow;
 use tunnel_public::{
-    Adapter, KeyProved, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls,
+    Adapter, Operator, RelayAccess, Service, ServiceConfig, State, Store, StoreTls,
 };
 
 use crate::{
@@ -196,7 +196,7 @@ pub async fn start_with_store(
     // The public listener decides itself which client may have how many streams.
     // These are its own routes' semaphores, so what it holds is nothing the
     // relay's own consumers wait for.
-    limits.max_pending_operations = HTTP_OPEN_SMALL_256_PENDING_OPERATIONS;
+    limits.max_pending_operations = public.max_streams(config.max_devices);
     limits.max_pending_operations_per_owner = HTTP_OPEN_SMALL_256_PENDING_PER_OWNER;
     let consumer = http::consumer_router_with_peer_and_barriers(
         running.handle.clone(),
@@ -216,15 +216,7 @@ pub async fn start_with_store(
         peer,
         None,
         Some(key_proof(public, &state)?),
-    )?
-    .layer(axum::middleware::map_request(
-        |mut request: axum::extract::Request| async move {
-            if let Some(KeyProved(proved)) = request.extensions_mut().remove() {
-                request.extensions_mut().insert(http::KeyProved(proved));
-            }
-            request
-        },
-    ));
+    )?;
     let relay = RelayAccess {
         catalog,
         consumer,
@@ -235,6 +227,7 @@ pub async fn start_with_store(
         } else {
             config.max_devices
         },
+        max_streams: public.max_streams(config.max_devices),
     };
     Ok(Service::start(public.clone(), state, store, relay, adapters()).await?)
 }

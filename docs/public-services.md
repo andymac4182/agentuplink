@@ -278,7 +278,8 @@ whichever policy is set. `CloudFront-Viewer-Address` is there only if the policy
 names it, and AWS does not say what happens to one that a viewer sends.
 Connections are counted for each address until CloudFront has shown its key;
 after that requests are, by the viewer's address, up to 256 at once. The listener
-takes 4,096 connections in all.
+takes 4,096 connections of clients in all. A connector counts among them only
+until it has proved its key.
 
 What CloudFront changes. T3 Code is the example, because it was tried:
 
@@ -673,8 +674,11 @@ standard public keys, so the library can be replaced.
 
 ### Shares
 
-The public routes admit 512 streams, apart from what the relay's own routes
-admit, so neither can use up the other's. Anyone who knows the name of a
+The public routes admit `max_streams` streams, apart from what the relay's own
+routes admit, so neither can use up the other's. Unless `[public]` sets it
+(512 to 65,536), that is one for each device the relay has room for
+(`max_devices`), and 512 at least. The numbers below are for 512; a larger
+number raises only the first two. Anyone who knows the name of a
 `service` address can open a stream, because the service signs people in. So every open request
 counts against several shares, and one over any of them gets 503:
 
@@ -687,12 +691,12 @@ counts against several shares, and one over any of them gets 503:
 | One client, an IPv4 address or an IPv6 /64 | 96 |
 | One client at one device | 32 |
 
-What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A socket that
+Clients have three quarters of the streams. What is left over is for the relay's own requests, held webhooks among them. A client also gets 256 connections. A socket that
 says it is a connector and has not proved a key counts against its network's
 share when a connector has enrolled from there, and against one small share for
-all other networks when none has. Once it has proved its key it counts as a
-connector and no longer as one of its network's connections, so any number of
-machines can share one address.
+all other networks when none has. Once the key is proved, the socket counts
+against neither, nor against its address, so a site may have any number of
+machines behind one address.
 
 Connectors are devices of the relay and count against its `max_devices`. On a
 relay with other devices they can have three quarters of it.

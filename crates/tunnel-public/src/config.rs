@@ -10,6 +10,8 @@ use std::{
 
 use serde::Deserialize;
 
+use crate::share::DEFAULT_STREAMS;
+
 /// The name connectors open their sessions at, for every tenant: a device
 /// proves its key to a name the relay knows from its configuration.
 const RELAY_LABEL: &str = "relay";
@@ -20,6 +22,7 @@ const SEPARATOR: &str = "--";
 /// Leaves room for the longest name of an address in the same DNS label.
 const MAX_TENANT_LABEL: usize = 63 - SEPARATOR.len() - tunnel_catalog::MAX_ADDRESS_NAME;
 const HTTPS: u16 = 443;
+const MAX_STREAMS: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConfigError(pub &'static str);
@@ -59,6 +62,11 @@ pub struct ServiceConfig {
     pub connect: Option<Connect>,
     /// The machine manager beside this relay (docs/cloud-machines.md).
     pub machines: Option<Machines>,
+    /// How many streams all public addresses may have open at once.  A
+    /// WebSocket is one for as long as it lasts.  Left out, one for each
+    /// device the relay has room for, and never fewer than 512.
+    #[serde(default)]
+    pub max_streams: Option<usize>,
     /// Holds the root secret and the device authority.
     pub state_dir: PathBuf,
     /// Holds the files that tenants name.  Defaults to `secrets` in
@@ -276,6 +284,12 @@ impl ServiceConfig {
         if let Some(machines) = &self.machines {
             machines.validate()?;
         }
+        if self
+            .max_streams
+            .is_some_and(|streams| !(DEFAULT_STREAMS..=MAX_STREAMS).contains(&streams))
+        {
+            return Err(ConfigError("public.max_streams must be 512..=65536"));
+        }
         if let Some(header) = &self.client_ip_header {
             if self.tls_cert_chain.is_some() {
                 return Err(ConfigError(
@@ -289,6 +303,13 @@ impl ServiceConfig {
             }
         }
         Ok(())
+    }
+
+    /// The streams a relay with room for `max_devices` admits here.
+    #[must_use]
+    pub fn max_streams(&self, max_devices: usize) -> usize {
+        self.max_streams
+            .unwrap_or_else(|| max_devices.clamp(DEFAULT_STREAMS, MAX_STREAMS))
     }
 
     /// The header whose last value is the client's address, if a proxy stands

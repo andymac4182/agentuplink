@@ -128,13 +128,13 @@ test('fleet reports require live owners, steady session samples and scheduled ro
     actorBusyMicroseconds:50000000,extra:'opaque'}
   assert.match(view({ramp}), /peak queue 80 of 128/)
   const watch = {...ramp, peakLeaseAgeMs:29470, peakMaintenanceQueued:13000, peakMaintenanceInFlight:64,
-    peakSocketSlots:40015, peakIngressPermits:40008, identityLookupErrors:0, identityTimeouts:0,
+    peakSocketSlots:40164, peakIngressPermits:40157, identityLookupErrors:0, identityTimeouts:0,
     renewErrors:0, unknownOwnerWrites:0, unknownOwnerReadbacks:0, authoritySessionClosures:0,
     dueDispatches:10000, identityRechecks:60000}
   const healthyRamp = view({ramp:watch})
   assert.match(healthyRamp, /class="pass">Pass/)
-  assert.match(healthyRamp, /40,015 protocol slots/)
-  assert.match(healthyRamp, /40,008 ingress permits/)
+  assert.match(healthyRamp, /40,164 protocol slots/)
+  assert.match(healthyRamp, /40,157 ingress permits/)
   const failedRamp = view({...setup, ...lost, ramp:{...watch, peakSessions:15024,
     peakSocketSlots:30048, peakIngressPermits:30048, peakSockets:30048, authoritySessionClosures:12}}, {steps:[]})
   assert.match(failedRamp, /class="fail">Fail/)
@@ -143,7 +143,7 @@ test('fleet reports require live owners, steady session samples and scheduled ro
   assert.match(failedRamp, /13,000 queued/)
   assert.match(failedRamp, /12 authority closures/)
   assert.doesNotMatch(failedRamp, /opaque/)
-  for (const changed of [{peakSocketSlots:60001}, {peakIngressPermits:40009}, {peakSocketSlots:undefined},
+  for (const changed of [{peakSocketSlots:60001}, {peakIngressPermits:40158}, {peakSocketSlots:undefined},
     {peakLeaseAgeMs:30000}, {authoritySessionClosures:1}, {identityTimeouts:'opaque'}, {renewErrors:undefined},
     {peakMaintenanceInFlight:65}, {peakMaintenanceQueued:20001}]) {
     const html = view({ramp:{...watch,...changed}})
@@ -193,11 +193,11 @@ test('fleet reports require live owners, steady session samples and scheduled ro
   for (const bad of [null,{individual:4,members:1,groupCalls:4},{individual:4,members:2,groupCalls:1}]) {
     assert.match(view({ramp,routesBefore:bad}), /class="fail">Fail/)
   }
-  for (const changes of [{peakSockets:40009}, {peakSessions:19999}, {deviceRefusals:1},
+  for (const changes of [{peakSockets:40158}, {peakSessions:19999}, {deviceRefusals:1},
     {uncertainOwners:1}, {peakQueue:129}, {sampleCount:1}]) {
     assert.match(view({ramp:{...ramp,...changes}}), /class="fail">Fail/)
   }
-  const excess = {...sampled, deviceSockets:{min:40000,max:40009}}
+  const excess = {...sampled, deviceSockets:{min:40000,max:40158}}
   assert.match(view({}, {steps:[{...valid, metrics:{sampled:excess}}]}), /class="fail">Fail/)
   const observation = view({recoveryProcesses:{worker:{peakSampledRssKiB:1024},redis:{peakSampledRssKiB:1500}},
     recoveryRedisPeakMs:{command:900}})
@@ -223,7 +223,7 @@ test('fleet reports require live owners, steady session samples and scheduled ro
   assert.match(view({...setup,stageChecks}, checked), /class="pass">Pass/)
   assert.match(view(setup, checked), /class="fail">Fail/)
   for (const bad of [null, {...status,rotatedSinceVerification:19997}, {...status,session_changes:1},
-    {...status,leases:{verified:19997,minRemainingMs:5000}}, {...status,establishedDeviceSockets:40009},
+    {...status,leases:{verified:19997,minRemainingMs:5000}}, {...status,establishedDeviceSockets:40158},
     {...status,establishedSocketScans:[40000,40001]}, {...status,establishedSocketScans:[40001,40001,40001,40000]}]) {
     assert.match(view({...setup,stageChecks:{...stageChecks,medium:bad}}, checked), /class="fail">Fail/)
   }
@@ -254,7 +254,7 @@ test('fleet reports require live owners, steady session samples and scheduled ro
     assert.doesNotMatch(view(changes), /opaque/)
   }
   const optional = {...valid, metrics:{...valid.metrics, sampled:{...sampled,
-    deviceSocketSlots:{min:40000,max:40015}, deviceIngressPermits:{min:40000,max:40008}}}}
+    deviceSocketSlots:{min:40000,max:40164}, deviceIngressPermits:{min:40000,max:40157}}}}
   const optionalView = view({}, {steps:[optional]})
   assert.match(optionalView, /class="pass">Pass/)
   assert.match(optionalView, /Peak live or reserved socket slots/)
@@ -268,20 +268,20 @@ test('fleet reports require live owners, steady session samples and scheduled ro
   assert.match(complete, /class="pass">Pass/)
   assert.match(complete, /Highest ingress permits since relay start/)
   assert.match(complete, /40,002 ingress permits since relay start/)
-  for (const changed of [{ingressHighWater:40009}, {ingressHighWater:39999}, {ingressHighWater:'opaque'},
+  for (const changed of [{ingressHighWater:40158}, {ingressHighWater:39999}, {ingressHighWater:'opaque'},
     {peakIngressPermits:40003}, {peakSocketSlots:undefined}, {ingressHighWater:40003}]) {
     const html = peakView({...peakRamp,...changed}, observed)
     assert.match(html, /class="fail">Fail/)
     assert.doesNotMatch(html, /opaque/)
   }
-  for (const invalid of [steps[2], withPeak(steps[2],40003,40005), withPeak(steps[2],40004,40009)]) {
+  for (const invalid of [steps[2], withPeak(steps[2],40003,40005), withPeak(steps[2],40004,40158)]) {
     assert.match(peakView(peakRamp, observed.with(2,invalid)), /class="fail">Fail/)
   }
   assert.match(peakView(watch, observed), /class="fail">Fail/)
   assert.match(peakView(peakRamp, steps), /class="fail">Fail/)
   for (const sampledChange of [
-    {deviceSocketSlots:{min:39999,max:40015}},
-    {deviceIngressPermits:{min:40000,max:40015}},
+    {deviceSocketSlots:{min:39999,max:40164}},
+    {deviceIngressPermits:{min:40000,max:40164}},
   ]) {
     assert.match(view({}, {steps:[{...optional, metrics:{...optional.metrics,
       sampled:{...optional.metrics.sampled, ...sampledChange}}}]}), /class="fail">Fail/)

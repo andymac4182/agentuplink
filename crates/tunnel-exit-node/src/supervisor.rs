@@ -1085,7 +1085,9 @@ impl Cause {
 }
 
 /// How long after this process's own session ended an `OWNER_BUSY` refusal
-/// is still read as that session's lease rather than another connector.
+/// is still read as that session's lease rather than another connector. An
+/// attempt that failed otherwise counts like a session, because the relay may
+/// have registered it before this side gave up.
 /// The relay bounds its owner lease to 18..=30 s (`owner_lease` in
 /// `tunnel-relay`'s config), which is how long a **dead relay's** owner
 /// record outlives it (measured about 30 s); twice the maximum covers that.
@@ -1411,8 +1413,9 @@ struct ReconnectState {
     failures: u32,
     /// Sessions that became ready in this process.
     sessions: u64,
-    /// When this process's most recent ready session ended.
-    last_ready_end: Option<tokio::time::Instant>,
+    /// When this process last lost a ready session, or an attempt that the
+    /// relay did not refuse as busy.  The relay may hold either for a while.
+    last_own_end: Option<tokio::time::Instant>,
     /// When the supervisor started; `None` only in tests that do not say.
     started: Option<tokio::time::Instant>,
 }
@@ -1428,12 +1431,18 @@ impl ReconnectState {
     ) -> ReconnectDecision {
         if let Some(lasted) = ready {
             self.sessions += 1;
-            self.last_ready_end = Some(now);
+            self.last_own_end = Some(now);
             if lasted >= policy.max {
                 self.failures = 0;
             }
         }
         let class = cause.reconnect_class();
+        // An attempt that ran out of time may have taken the owner slot: a
+        // relay that a whole fleet returns to answers late.  Without this the
+        // next refusal, a minute after the session, ended the supervisor.
+        if class != ReconnectClass::OwnerBusy {
+            self.last_own_end = Some(now);
+        }
         let retryable = match class {
             ReconnectClass::Retryable | ReconnectClass::RetryableAtMax => true,
             ReconnectClass::Terminal => false,
@@ -1441,7 +1450,7 @@ impl ReconnectState {
                 // This process's own previous session, or -- when the host
                 // asked for the grace -- a previous process's.
                 let own_session = self
-                    .last_ready_end
+                    .last_own_end
                     .is_some_and(|ended| now.duration_since(ended) < OWNER_BUSY_RECONNECT_WINDOW);
                 let previous_process = policy.tolerance.owner_busy_startup_grace
                     && self.started.is_some_and(|started| {
@@ -3963,6 +3972,34 @@ mod tests {
             ),
             ReconnectDecision::Exit
         );
+    }
+
+    /// A relay that 20,000 exits returned to at once registered some whose
+    /// attempt had just run out of time.  They were refused as busy more than
+    /// a minute after their session, and ended for good.
+    #[test]
+    fn owner_busy_is_retried_after_an_attempt_that_may_have_registered() {
+        let policy = policy(1_000, 60_000, 0);
+        let mut state = ReconnectState::default();
+        let lost = tokio::time::Instant::now();
+        let mut decide = |cause, after_s| {
+            let at = lost + std::time::Duration::from_secs(after_s);
+            state.decide(&policy, cause, None, at, 0)
+        };
+        for (cause, after_s) in [
+            (Cause::TransportError, 0),
+            (Cause::DeadlineExceeded, 70),
+            (Cause::OwnerBusy, 85),
+            (Cause::OwnerBusy, 129),
+        ] {
+            let decision = decide(cause, after_s);
+            assert!(
+                matches!(decision, ReconnectDecision::Retry { .. }),
+                "{cause:?} after {after_s} s: {decision:?}"
+            );
+        }
+        // Being refused does not move the window.
+        assert_eq!(decide(Cause::OwnerBusy, 130), ReconnectDecision::Exit);
     }
 
     /// Review round 2, item 1: a process started again right after its
