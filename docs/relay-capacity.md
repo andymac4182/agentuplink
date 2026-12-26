@@ -146,7 +146,7 @@ connection of an exit has to prove its key.
 | Sockets that prove their key | 32 for a relay, each for up to 10 s; 16 and 8 of them by network, always for 10 s | CPU and memory, from strangers | 32, or two for each rotation slot. A share comes back as soon as the key is proved, and after 10 s otherwise. |
 | Rotations that prepare at once | 8 for a relay | The sockets kept for replacements | One for each 128 of `max_devices`, 8 to 256. 20,000 exits need 67 a second. |
 | Streams of public addresses | 512, 384 of them for clients | The relay's own routes | `[public] max_streams`; one for each of `max_devices` unless set. One client still gets 96. |
-| Ended sockets waiting for the relay's actor | 64. One more made the relay end **every** session: 1,000 HTTP/2 exits that dropped at once did. | Memory | Room for each socket and stream that the limits allow, and one more waits for room |
+| Ended sockets waiting for the relay's actor | 64. One more made the relay end **every** session: 1,000 HTTP/2 exits that dropped at once did. | Memory | A place in the queue for each socket and stream, taken before it is admitted. `max_devices` × (2 × `max_streams_per_device` + 4) + `max_pending_operations` places; past that a new one is refused, so nothing waits elsewhere. Only an ended one takes memory, 104 bytes: 8 MB when 20,000 exits with four sockets each end together, 275 MB if they also had 128 streams each. Other work goes after 64 of them. |
 | Calls at once | 128 unless set, 8,192 at most | Memory and Redis | Unchanged. Set it. |
 | Wide windows | One grant for each stream, without a sum | Nothing | `http_wide_credit_mib` |
 | Connections the system holds for the relay | 1,024 | The system | 4,096, and no more than `somaxconn` |

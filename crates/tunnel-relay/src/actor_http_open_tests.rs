@@ -52,7 +52,7 @@ impl HttpFixture {
         else {
             panic!("reserved stream must be admitted locally");
         };
-        fixture.registrations.push(registration);
+        fixture.registrations.push(*registration);
         let ControlMessage::Open(open) = fixture.recv_control().await else {
             panic!("expected OPEN");
         };
@@ -111,7 +111,7 @@ async fn only_a_negotiated_bodyless_read_can_request_a_standard_offer() {
         else {
             panic!("expected ordinary HTTP admission");
         };
-        fixture.registrations.push(registration);
+        fixture.registrations.push(*registration);
         let ControlMessage::Open(open) = fixture.recv_control().await else {
             panic!("expected OPEN");
         };
@@ -882,7 +882,7 @@ async fn an_open_names_body_zstd_only_when_the_session_and_the_service_allow_it(
                     u64::from(allow && !session)
                 ]
             );
-            fixture.registrations.push(registration);
+            fixture.registrations.push(*registration);
             index += 1;
         }
     }
@@ -939,9 +939,7 @@ async fn a_request_that_waited_for_capacity_keeps_its_body_zstd_permission() {
         options.shutdown = tokio_util::sync::CancellationToken::new();
         let mut handle = crate::actor::RelayHandle::spawn(options, fixture.actor.catalog.clone());
         let _ = handle.shutdown().await;
-        handle.tx = fixture.actor.command_tx.clone();
-        handle.cancel = tokio_util::sync::CancellationToken::new();
-        handle.actor_completion = Default::default();
+        handle.speak_to_for_test(&mut fixture.actor);
         let grant = fixture.grant(Utc::now());
         let consumer = AuthenticatedConsumer {
             tenant_id: grant.tenant_id,
@@ -1010,7 +1008,7 @@ async fn a_reserved_post_is_confirmed_over_the_body_zstd_marker() {
         panic!("the reserved stream is admitted locally");
     };
     assert!(registration.body_zstd);
-    fixture.registrations.push(registration);
+    fixture.registrations.push(*registration);
     let ControlMessage::Open(open) = fixture.recv_control().await else {
         panic!("expected OPEN");
     };
