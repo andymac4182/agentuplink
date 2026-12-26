@@ -32,6 +32,9 @@ use super::{
 #[derive(Clone)]
 pub struct Sample {
     pub group: usize,
+    /// The relay that was asked, and the exit's place in the list.
+    pub relay: usize,
+    pub exit: usize,
     pub offered_at: u64,
     pub at: u64,
     pub micros: u64,
@@ -128,6 +131,8 @@ pub struct Caller {
     pub token: String,
     pub tls: Arc<rustls::ClientConfig>,
     pub interval: Duration,
+    /// How long a request may take before its caller leaves.
+    pub patience: Duration,
     pub start: Instant,
     pub samples: mpsc::UnboundedSender<Sample>,
     pub waiting: Arc<Waiting>,
@@ -189,6 +194,8 @@ impl Caller {
             let Some(place) = caller.waiting.begin() else {
                 let _ = caller.samples.send(Sample {
                     group: caller.group,
+                    relay,
+                    exit: usize::MAX,
                     offered_at,
                     at: offered_at,
                     micros: 0,
@@ -224,18 +231,21 @@ impl Caller {
             None => self.connect(relay).await,
         };
         let chosen = (seed ^ number.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 20;
-        let exit = &self.exits[usize::try_from(chosen).unwrap_or(0) % self.exits.len()];
+        let place = usize::try_from(chosen).unwrap_or(0) % self.exits.len();
+        let exit = &self.exits[place];
         let path = format!("/{seed:x}/{number}");
         let (status, refusal) = match &mut connection {
             None => (0, "not connected".to_owned()),
             Some(sender) => {
-                let asked = timeout(Duration::from_secs(15), self.ask(sender, exit, &path));
+                let asked = timeout(self.patience, self.ask(sender, exit, &path));
                 let answer = asked.await.ok().flatten();
                 answer.unwrap_or((0, "no answer".to_owned()))
             }
         };
         let _ = self.samples.send(Sample {
             group: self.group,
+            relay,
+            exit: place,
             offered_at,
             at: self.now(),
             micros: u64::try_from(began.elapsed().as_micros()).unwrap_or(0),

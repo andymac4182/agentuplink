@@ -40,6 +40,7 @@ use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpSocket, TcpStream},
+    sync::watch,
     task::JoinSet,
     time::{Instant, sleep_until, timeout_at},
 };
@@ -59,7 +60,10 @@ use super::{
     join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
     wire::{H2Body, H2Reply, ServerRx, ServerTx},
 };
-use crate::tls::{TlsIdentity, parse_leaf_identity};
+use crate::{
+    peer_silence::{self, PeerSilence, Unanswered},
+    tls::{TlsIdentity, parse_leaf_identity},
+};
 
 /// Where a plain or HTTP/1.1 carrier opens its tunnel.
 const TUNNEL_PATH: &str = "/internal/v1/peer/tunnel";
@@ -451,24 +455,30 @@ enum Ending {
     Done,
 }
 
-/// When anything last arrived, in milliseconds since the connection began.
+/// When anything last arrived, in milliseconds since the connection began, and
+/// how often something was read and written.
 #[derive(Clone)]
 struct Heard {
     began: Instant,
     last: Arc<AtomicU64>,
+    reads: Arc<AtomicU64>,
+    writes: Arc<AtomicU64>,
 }
 
 impl Heard {
     fn new() -> Self {
         Self {
             began: Instant::now(),
-            last: Arc::new(AtomicU64::new(0)),
+            last: Arc::default(),
+            reads: Arc::default(),
+            writes: Arc::default(),
         }
     }
 
     fn note(&self) {
         let now = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.last.store(now, Ordering::Relaxed);
+        self.reads.fetch_add(1, Ordering::Relaxed);
     }
 
     fn last(&self) -> Instant {
@@ -515,6 +525,7 @@ impl AsyncWrite for Watched {
         context: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        self.heard.writes.fetch_add(1, Ordering::Relaxed);
         Pin::new(&mut self.io).poll_write(context, bytes)
     }
 
@@ -523,6 +534,7 @@ impl AsyncWrite for Watched {
         context: &mut Context<'_>,
         parts: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
+        self.heard.writes.fetch_add(1, Ordering::Relaxed);
         Pin::new(&mut self.io).poll_write_vectored(context, parts)
     }
 
@@ -901,31 +913,96 @@ impl TcpLink {
     }
 }
 
+/// The questions this side asks its peer: one HTTP/2 PING at a time.
+///
+/// TCP acknowledges for a peer that hangs, so only an answer from the relay
+/// itself shows that it is there.
+struct Questions {
+    pings: h2::PingPong,
+    waiting: bool,
+}
+
+impl Questions {
+    /// Whether a question waits for its answer.
+    fn waits(&mut self) -> bool {
+        if self.waiting {
+            let answered = futures_util::FutureExt::now_or_never(std::future::poll_fn(|context| {
+                self.pings.poll_pong(context)
+            }));
+            self.waiting = answered.is_none();
+        }
+        self.waiting
+    }
+
+    fn ask(&mut self) {
+        if !self.waits() {
+            self.waiting = self.pings.send_ping(h2::Ping::opaque()).is_ok();
+        }
+    }
+}
+
 /// Resolve once nothing at all has arrived for the liveness timeout, asking
-/// the peer for a sign of life in every quiet interval before that.
+/// the peer for a sign of life in every quiet interval before that.  With
+/// [`PeerSilence`] it is asked as soon as something was sent and nothing came
+/// back, and given up as over HTTP/3 ([`crate::peer_silence`]).
 async fn peer_vanished(
     pings: Option<h2::PingPong>,
     heard: Heard,
     interval: Duration,
     limit: Duration,
+    silence: Option<(PeerSilence, watch::Sender<bool>)>,
 ) {
-    let Some(mut pings) = pings else {
+    let Some(pings) = pings else {
         return std::future::pending().await;
     };
-    let mut asked = false;
+    let mut questions = Questions {
+        pings,
+        waiting: false,
+    };
+    let Some((silence, silent)) = silence else {
+        loop {
+            sleep_until((Instant::now() + interval).min(heard.last() + limit)).await;
+            if heard.last().elapsed() >= limit {
+                return;
+            }
+            questions.ask();
+        }
+    };
+    let mut unanswered = Unanswered::default();
+    let mut steps = tokio::time::interval(peer_silence::STEP);
+    steps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Every step that a question has waited counts as asking once more.
+    let mut asked = 0;
+    // The shortest way there and back, because one that was held up once would
+    // otherwise be waited for that long again.
+    let (mut asked_at, mut trip) = (Instant::now(), None);
+    // The writes up to the last answered question need no other answer. The
+    // question itself takes one or a few, the fewest seen so far.
+    let (mut before, mut answered, mut cost) = (0, 0, u64::MAX);
     loop {
-        sleep_until((Instant::now() + interval).min(heard.last() + limit)).await;
-        if heard.last().elapsed() >= limit {
+        steps.tick().await;
+        let reads = heard.reads.load(Ordering::Relaxed);
+        let writes = heard.writes.load(Ordering::Relaxed);
+        let waited = questions.waiting;
+        if questions.waits() {
+            asked += 1;
+        } else {
+            if waited {
+                let took = asked_at.elapsed().saturating_sub(peer_silence::STEP);
+                trip = Some(trip.map_or(took, |trip: Duration| trip.min(took)));
+                cost = cost.min(writes - before);
+                answered = before + cost;
+            }
+            let quiet = heard.last().elapsed();
+            if quiet >= interval || (quiet >= peer_silence::STEP && writes != answered) {
+                questions.ask();
+                asked_at = Instant::now();
+                before = writes;
+            }
+        }
+        let heard = unanswered.look(reads, asked, trip.unwrap_or_default(), &silence);
+        if peer_silence::publish(heard, &silent) {
             return;
-        }
-        if asked {
-            let answered = futures_util::FutureExt::now_or_never(std::future::poll_fn(|context| {
-                pings.poll_pong(context)
-            }));
-            asked = answered.is_none();
-        }
-        if !asked {
-            asked = pings.send_ping(h2::Ping::opaque()).is_ok();
         }
     }
 }
@@ -936,6 +1013,7 @@ type ClientDriver = Pin<Box<dyn Future<Output = Result<(), PeerTransportError>> 
 pub(super) async fn start_client(
     io: Watched,
     limits: &PeerTransportLimits,
+    silent: watch::Sender<bool>,
 ) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
     let heard = io.heard.clone();
     let mut builder = h2::client::Builder::new();
@@ -956,6 +1034,7 @@ pub(super) async fn start_client(
         heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
+        limits.silence.map(|silence| (silence, silent)),
     );
     let link = TcpLink::new();
     let driven = link.clone();
@@ -965,7 +1044,10 @@ pub(super) async fn start_client(
             biased;
             () = driven.close.cancelled() => Ok(()),
             result = connection => result.map_err(connection_error),
-            () = vanished => Err(PeerTransportError::Timeout),
+            () = vanished => {
+                tracing::warn!("closed a connection to a peer that stopped answering");
+                Err(PeerTransportError::Timeout)
+            }
         }
     });
     Ok((sender, link, driver))
@@ -1068,6 +1150,7 @@ where
         heard,
         limits.effective_keep_alive_interval(),
         limits.effective_liveness_timeout(),
+        None,
     );
     tokio::pin!(vanished);
     let connection_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -31,7 +31,7 @@ use tokio::{
 /// How often a connection is looked at.  Silence is counted in these steps
 /// and not by the clock, so a pause of this process counts as one step and
 /// does not make its peers look silent.
-const STEP: Duration = Duration::from_millis(250);
+pub(crate) const STEP: Duration = Duration::from_millis(250);
 
 /// The round trips that silence lasts at the least, for a distant peer.
 const ROUND_TRIPS: u32 = 4;
@@ -70,7 +70,7 @@ impl PeerSilence {
 
 /// What two looks at a connection tell.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Heard {
+pub(crate) enum Heard {
     /// Something arrived, or nothing was asked.
     Answering,
     /// Nothing arrived for [`PeerSilence::notice`].
@@ -81,7 +81,7 @@ enum Heard {
 
 /// The packets seen on one connection, and the steps since one was due.
 #[derive(Debug, Default)]
-struct Unanswered {
+pub(crate) struct Unanswered {
     received: u64,
     asked: u64,
     steps: u32,
@@ -89,7 +89,13 @@ struct Unanswered {
 
 impl Unanswered {
     /// Take one look, [`STEP`] after the last one.
-    fn look(&mut self, received: u64, asked: u64, rtt: Duration, limits: &PeerSilence) -> Heard {
+    pub(crate) fn look(
+        &mut self,
+        received: u64,
+        asked: u64,
+        rtt: Duration,
+        limits: &PeerSilence,
+    ) -> Heard {
         if received != self.received {
             *self = Self {
                 received,
@@ -167,14 +173,20 @@ pub(crate) async fn until_gone(
             stats.path.rtt,
             &limits,
         );
-        silent.send_if_modified(|silent| {
-            let now = heard != Heard::Answering;
-            std::mem::replace(silent, now) != now
-        });
-        if heard == Heard::Gone {
+        if publish(heard, silent) {
             return;
         }
     }
+}
+
+/// Publish on `silent` what a look at a connection told, and answer whether its
+/// peer is gone.
+pub(crate) fn publish(heard: Heard, silent: &watch::Sender<bool>) -> bool {
+    silent.send_if_modified(|silent| {
+        let now = heard != Heard::Answering;
+        std::mem::replace(silent, now) != now
+    });
+    heard == Heard::Gone
 }
 
 /// Resolve once the connection is silent.

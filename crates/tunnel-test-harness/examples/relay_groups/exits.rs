@@ -68,6 +68,8 @@ pub enum Placement {
     /// Any at random for each session, with nothing in between: as `Same`,
     /// for more exits than this computer has ports for a load balancer.
     Direct,
+    /// Exits take turns over the relays and stay, whatever becomes of theirs.
+    Fixed,
 }
 
 /// Which relays run, for the stand-in load balancer.
@@ -246,6 +248,9 @@ pub async fn balancers(
     placement: Placement,
     slots: usize,
 ) -> Outcome<Vec<u16>> {
+    if placement == Placement::Fixed {
+        return Ok(targets.devices.iter().map(SocketAddr::port).collect());
+    }
     let mut ports = Vec::new();
     for slot in 0..slots {
         let key = (placement == Placement::Same).then_some(slot as u64);

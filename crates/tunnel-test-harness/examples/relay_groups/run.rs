@@ -21,9 +21,10 @@ pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
 [--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
-[--placement any|same|direct (with processes)] [--stop none|term|kill|redis] [--connect-rate 100] \
+[--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|redis] [--connect-rate 100] \
 [--processes 0 (that hold the exits; 0 is this one)] [--shares 1,1,1 (of the exits, for each relay)] \
-[--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
+[--patience 15 (seconds until a caller leaves)] [--samples FILE] \
+[--peer-network loopback|linked (over scripts/relay-link.c)] [--relay-settings TOML] [--cluster-settings TOML] [--ready-seconds 90] \
 [--binaries target/release] [--directory NEW_DIRECTORY]";
 
 pub struct Options {
@@ -40,6 +41,9 @@ pub struct Options {
     pub shares: Vec<u32>,
     pub relay_settings: String,
     pub cluster_settings: String,
+    pub patience: u64,
+    pub samples: String,
+    pub linked: bool,
     pub ready_seconds: u64,
     pub binaries: PathBuf,
     pub directory: Option<PathBuf>,
@@ -71,6 +75,7 @@ impl Options {
             placement: match take("--placement", "any").as_str() {
                 "any" => Placement::Any,
                 "same" => Placement::Same,
+                "fixed" => Placement::Fixed,
                 "direct" => Placement::Direct,
                 _ => return Err(USAGE.to_owned()),
             },
@@ -78,6 +83,9 @@ impl Options {
             connect_rate: number(take("--connect-rate", "100"))?.max(1),
             relay_settings: take("--relay-settings", ""),
             cluster_settings: take("--cluster-settings", ""),
+            patience: number(take("--patience", "15"))? as u64,
+            samples: take("--samples", ""),
+            linked: take("--peer-network", "loopback") == "linked",
             ready_seconds: number(take("--ready-seconds", "90"))? as u64,
             binaries: take("--binaries", "target/release").into(),
             directory: Some(take("--directory", ""))
@@ -187,7 +195,7 @@ fn slots(options: &Options) -> usize {
         // buffer has no room for, and QUIC pays for that.
         Placement::Any => (options.exits / 100).clamp(1, 64),
         // Enough that the exits of one relay spread over all others.
-        Placement::Direct => 1,
+        Placement::Direct | Placement::Fixed => 1,
         Placement::Same => (options.relays * 32).min(options.exits),
     }
 }
@@ -487,6 +495,7 @@ pub async fn run() -> Outcome {
             tls: tls.clone(),
             interval: Duration::from_secs_f64(callers as f64 / options.rps as f64),
             start,
+            patience: Duration::from_secs(options.patience),
             samples: sender.clone(),
             waiting: waiting.clone(),
         };
@@ -614,6 +623,29 @@ pub async fn run() -> Outcome {
     let mut samples = Vec::new();
     while let Ok(sample) = receiver.try_recv() {
         samples.push(sample);
+    }
+    if !options.samples.is_empty() {
+        // One line for each request, with the time on the clock that the
+        // links' own log uses.
+        let began = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs_f64()
+            - start.elapsed().as_secs_f64();
+        let line = |it: &Sample| {
+            let wall = |at: u64| began + at as f64 / 1_000.0;
+            json!([
+                wall(it.offered_at),
+                wall(it.at),
+                it.relay,
+                it.exit,
+                it.status,
+                it.refusal
+            ])
+            .to_string()
+        };
+        let lines: Vec<_> = samples.iter().map(line).collect();
+        std::fs::write(&options.samples, lines.join("\n")).map_err(|error| error.to_string())?;
     }
     let result = json!({
         "before": summary(&samples, steady, stopped, None),

@@ -92,6 +92,25 @@ fn local(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
+/// Where a relay binds for its peers (66), and where they find it (77).
+fn peer_address(options: &Options, network: u8, relay: u16, port: u16) -> SocketAddr {
+    if options.linked {
+        let host = u8::try_from(relay + 1).expect("few relays");
+        SocketAddr::from(([10, network, 0, host], port))
+    } else {
+        local(port)
+    }
+}
+
+/// The hosts that the endpoint policies allow.
+fn peer_hosts(options: &Options) -> String {
+    let relays = u16::try_from(options.relays).expect("few relays");
+    let hosts = (0..relays).map(|n| peer_address(options, 77, n, 1).ip());
+    let hosts = hosts.map(|host| format!("\"{host}\""));
+    let hosts: std::collections::BTreeSet<_> = hosts.collect();
+    hosts.into_iter().collect::<Vec<_>>().join(", ")
+}
+
 fn command(binary: &Path, arguments: &[&str]) -> Outcome {
     let output = Command::new(binary)
         .args(arguments)
@@ -237,7 +256,7 @@ impl Group {
                 .map_err(|error| error.to_string())?;
             let now = Utc::now();
             nodes.push(json!({
-                "node_id": name, "peer_endpoint": local(port).to_string(),
+                "node_id": name, "peer_endpoint": peer_address(options, 77, n, port).to_string(),
                 "server_name": "localhost",
                 "keys": [{"key_id": format!("{name}-key"), "spki_sha256": spki,
                     "not_before": now - chrono::Duration::minutes(1),
@@ -290,7 +309,7 @@ checkpoint_authority_client_private_key = "{key}"
 membership_version_state_path = "{state}/state/{name}-versions.json"
 {cluster_extra}
 [cluster.endpoint_policy]
-allowed_hosts = ["127.0.0.1"]
+allowed_hosts = [{hosts}]
 allowed_server_names = ["localhost"]
 allowed_ports = [{ports}]
 "#,
@@ -304,24 +323,26 @@ allowed_ports = [{ports}]
                 incarnation = names.incarnation,
                 deployment = names.deployment,
                 name = relay.name,
-                peer = local(port),
+                peer = peer_address(options, 66, n, port),
                 chain = chain.display(),
                 key = key.display(),
                 trust = trust.display(),
                 authority = first + 1,
                 state = self.directory.display(),
+                hosts = peer_hosts(options),
                 extra = options.relay_settings,
                 cluster_extra = options.cluster_settings,
             );
             write_private(&relay.config, config.as_bytes())?;
             self.relays.push(relay);
         }
-        self.write_authority(shared, first, names, &ports, &nodes)
+        self.write_authority(shared, options, first, names, &ports, &nodes)
     }
 
     fn write_authority(
         &self,
         shared: &Shared,
+        options: &Options,
         first: u16,
         names: &Names,
         ports: &str,
@@ -375,10 +396,11 @@ tls_cert_chain = "{directory}/server.pem"
 tls_private_key = "{directory}/server.key"
 tls_client_ca = "{directory}/peer-ca.pem"
 [endpoint_policy]
-allowed_hosts = ["127.0.0.1"]
+allowed_hosts = [{hosts}]
 allowed_server_names = ["localhost"]
 allowed_ports = [{ports}]
 "#,
+            hosts = peer_hosts(options),
             bind = local(first + 1),
             state = state.display(),
             signing = signing.display(),

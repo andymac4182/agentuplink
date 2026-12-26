@@ -29,9 +29,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
     ApprovedPeerPins, PeerCarrier, PeerClient, PeerClientStream, PeerCongestion, PeerDestination,
-    PeerServer, PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
-    RotatingPeerIdentity, SharedPeerPins, SpkiSha256, StagedPeerIdentity, TlsIdentity,
-    spki_sha256_from_der,
+    PeerServer, PeerServerStream, PeerSilence, PeerTcpListener, PeerTransportError,
+    PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, SpkiSha256, StagedPeerIdentity,
+    TlsIdentity, spki_sha256_from_der,
 };
 
 const SERVER_NAME: &str = "relay.test";
@@ -332,8 +332,9 @@ impl Wire {
                     tokio::spawn(async move {
                         let mut buffer = vec![0_u8; 64 * 1024];
                         while let Ok(length @ 1..) = from.read(&mut buffer).await {
-                            if silent.load(Ordering::Acquire) {
-                                continue;
+                            // Kept and not lost, as TCP does while a path is cut.
+                            while silent.load(Ordering::Acquire) {
+                                sleep(Duration::from_millis(5)).await;
                             }
                             record.send_modify(|seen| seen.extend_from_slice(&buffer[..length]));
                             if to.write_all(&buffer[..length]).await.is_err() {
@@ -1297,6 +1298,57 @@ async fn a_peer_that_goes_silent_is_noticed() -> TestResult {
         server.stop().await?;
     }
     Ok(())
+}
+
+/// M7-C240: over TCP as over HTTP/3, a call to a peer that stopped answering
+/// costs about a second and the connection ends after about four, although the
+/// kernel would go on acknowledging for a peer that hangs. A quiet one, and one
+/// that is held up for less, keep theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_peer_costs_a_call_a_second_over_tcp_too() -> TestResult {
+    async fn over(carrier: PeerCarrier) -> TestResult {
+        let pki = Pki::new();
+        let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+        let limits = PeerTransportLimits::default().noticing_silence(PeerSilence::default());
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let wire = Wire::before(server.tcp).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits, carrier)?;
+        let to = PeerDestination::new(wire.address, SERVER_NAME);
+
+        // The answer takes longer than silence may last.
+        let mut slow = client.open(to.clone(), post("/hold")).await?;
+        server.held.notified().await;
+        let waited = timeout(Duration::from_secs(5), slow.recv_response()).await;
+        assert!(waited.is_err(), "{carrier}: {waited:?}");
+
+        // Held up for two seconds: the open call goes on.
+        wire.cut.store(true, Ordering::Release);
+        sleep(Duration::from_secs(2)).await;
+        wire.cut.store(false, Ordering::Release);
+        sleep(Duration::from_millis(600)).await;
+        server.release.send_replace(true);
+        slow.finish().await?;
+        timeout(PATIENCE, slow.recv_response()).await??;
+
+        wire.cut.store(true, Ordering::Release);
+        let began = Instant::now();
+        let mut lost = client.open(to.clone(), post("/echo")).await?;
+        let error = timeout(PATIENCE, lost.recv_response()).await?;
+        let took = began.elapsed();
+        assert!(
+            matches!(error, Err(PeerTransportError::Silent)),
+            "{carrier}: {error:?}"
+        );
+        assert!(took >= Duration::from_secs(1), "{carrier}: {took:?}");
+        assert!(took < Duration::from_millis(2_500), "{carrier}: {took:?}");
+        while !client.pool_stats().await.pooled_connections[0].closed {
+            assert!(began.elapsed() < Duration::from_secs(7), "{carrier}");
+            sleep(Duration::from_millis(50)).await;
+        }
+        server.stop().await
+    }
+    let (a, b, c, d) = tokio::join!(over(TCP[0]), over(TCP[1]), over(TCP[2]), over(TCP[3]));
+    a.and(b).and(c).and(d)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

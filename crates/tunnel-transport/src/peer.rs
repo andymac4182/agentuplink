@@ -1205,6 +1205,7 @@ fn spawn_pin_watcher(
                     PeerLink::Quic(connection) => {
                         peer_silence::until_gone(connection, idle.silence, &idle.silent).await;
                     }
+                    // Its driver asks, because it holds the only way to.
                     PeerLink::Tcp(_) => std::future::pending().await,
                 },
                 None => std::future::pending().await,
@@ -3799,13 +3800,13 @@ impl PeerClient {
             cancel: connection_cancel,
             phase,
             stream_permits: driver_stream_permits,
+            silent,
         } = choice::first_to_connect(&self.dialers, order, |carrier| {
             self.reach(&destination, deadline, carrier)
         })
         .await?;
         let uses = Arc::new(AtomicU64::new(0));
         let handles = Arc::new(AtomicUsize::new(0));
-        let silent = watch::Sender::new(false);
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
@@ -3863,9 +3864,10 @@ impl PeerClient {
         let cancel = self.cancel.child_token();
         let phase = watch::Sender::new(ClientConnectionPhase::Live);
         let stream_permits = Arc::new(Semaphore::new(self.limits.max_streams_per_connection));
+        let silent = watch::Sender::new(false);
         let dialed = match &self.dialers[carrier] {
             choice::Dialer::Tcp(dialer) => {
-                self.dial_tcp(dialer, destination, deadline, &cancel)
+                self.dial_tcp(dialer, destination, deadline, &cancel, &silent)
                     .await?
             }
             choice::Dialer::Quic => {
@@ -3879,6 +3881,7 @@ impl PeerClient {
             cancel,
             phase,
             stream_permits,
+            silent,
         })
     }
 
@@ -3890,6 +3893,7 @@ impl PeerClient {
         destination: &PeerDestination,
         deadline: Instant,
         connection_cancel: &CancellationToken,
+        silent: &watch::Sender<bool>,
     ) -> Result<Dialed, PeerTransportError> {
         let (io, identity) = with_checkout_deadline(
             &self.cancel,
@@ -3901,9 +3905,12 @@ impl PeerClient {
             .snapshot()
             .verify(&identity)
             .map_err(map_probe_error)?;
-        let (sender, link, driver) =
-            with_checkout_deadline(&self.cancel, deadline, tcp::start_client(io, &self.limits))
-                .await??;
+        let (sender, link, driver) = with_checkout_deadline(
+            &self.cancel,
+            deadline,
+            tcp::start_client(io, &self.limits, silent.clone()),
+        )
+        .await??;
         let cancel = connection_cancel.clone();
         let driver_task = tokio::spawn(async move {
             tokio::select! {

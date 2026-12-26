@@ -63,6 +63,7 @@ pub(super) struct Reached {
     pub(super) cancel: CancellationToken,
     pub(super) phase: watch::Sender<ClientConnectionPhase>,
     pub(super) stream_permits: Arc<Semaphore>,
+    pub(super) silent: watch::Sender<bool>,
 }
 
 /// The list's order, but for the carrier to begin with.
