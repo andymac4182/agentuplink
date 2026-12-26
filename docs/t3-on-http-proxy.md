@@ -2,16 +2,16 @@
 
 The owner asked for one HTTP proxy with settings, and no path of T3 Code's own.
 This compares the two paths that exist, says what moves, what stays and what
-goes, and in which order. The first version is in the code and off until a
-tenant's file has [`[http_proxy]`](public-services.md#as-a-service-of-the-http-proxy).
+goes, and in which order. Every tenant with T3 Connect uses the proxy unless its
+file [says no](public-services.md#as-a-service-of-the-http-proxy).
 
 ## Where T3 Code's traffic goes today
 
-A request for a public address does not use `http-proxy-v1`. The relay opens a
-stream for each connection to the service, in the profile `byte-stream-v1`, and
-speaks HTTP/1.1 inside it. That path is not T3 Code's: every public address
-uses it. It exists because the HTTP proxy refused much of what a browser or an
-app sends.
+Through `http-proxy-v1`, once the relay and the device know it. Otherwise the
+relay opens a stream for each connection to the service, in the profile
+`byte-stream-v1`, and speaks HTTP/1.1 inside it. That path was never T3 Code's
+own: every public address used it, because the HTTP proxy refused much of what a
+browser or an app sends.
 
 `crates/t3-connect` is not a path for traffic. It is T3 Code's own API: how a
 person signs in from its apps, links a machine, sees which are online and gets
@@ -77,15 +77,20 @@ byte-stream service, so that has to move before the profile can go.
 
 1. A device says in its request to join which kind of proxy service it knows
    (`httpProxy: 1`). An older relay ignores that.
-2. If the tenant has `[http_proxy]`, the relay adds an ordinary
-   `http-proxy-v1` service for the device to the catalog, with the tenant's
-   settings, and names it in its answer. An older device never gets one.
+2. The relay adds an ordinary `http-proxy-v1` service for the device to the
+   catalog and names it in its answer. The settings are those of the tenant's
+   `[http_proxy]`, or without one what its adapter says: T3 Connect says
+   `pass_through` and `websockets`. An older device never gets one.
 3. The device exports both services, with the same loopback origin. The proxy
    service is what a configuration file would describe.
 4. The relay notes in the grant for the device's byte streams which proxy
    service it took. The edge sends a request to that service if it is the one
    that the tenant's settings ask for, and otherwise opens a byte stream.
-5. The edge calls the same routes as a relay that is only an HTTP proxy. It
+5. In a cluster the device may be connected to another relay, and an older one
+   refuses the proxy's requests. Each relay that knows it keeps a key in Redis
+   under the name of its process, for a minute at a time. Without that key a
+   request goes as a byte stream.
+6. The edge calls the same routes as a relay that is only an HTTP proxy. It
    names the service in an attachment that exists only inside the process, so
    the client's own `Authorization` and headers stay as they are. The
    credential, the grant and the limits are checked as for any consumer.
@@ -95,33 +100,34 @@ So no machine and no app has to be linked again, and nothing changes for an app:
 | Relay | Device | Tenant's file | Path |
 | --- | --- | --- | --- |
 | Old | Any | - | Byte stream |
-| New | Old | With the table | Byte stream |
-| New | New | Without it | Byte stream |
-| New | New, joined before the table | With it | Byte stream, until it connects again |
-| New | New | With it | HTTP proxy |
+| New | Old | Any | Byte stream |
+| New | New, at an old relay of the cluster | Any | Byte stream |
+| New | New | `enabled = false` | Byte stream |
+| New | New, joined while it was off | Nothing about it | Byte stream, until it connects again |
+| New | New | Nothing about it | HTTP proxy |
 
-Taking the table away puts every device back within seconds, without a
-reconnect.
+Turning it off puts every device back within seconds, without a reconnect, and
+so does turning it on again for one that had the service.
 
 ## Order
 
 1. Give joined devices the wide windows, on either path. Done with T3C-58.
-2. Release the relay and the device program with this, turned off. Every relay
-   of a cluster needs it before any tenant uses it.
-3. Turn it on for the tenant `check` of a deployed relay and run
-   [the acceptance list](t3-connect-acceptance.md) with it. On one machine
-   [it passed](#checks).
-4. Turn it on for T3 Code's tenants. Devices follow as they reconnect.
-5. Make it the default for new tenants, and move `/origin` to a service of its
-   own.
+2. Have it in the relay and the device program, turned off. Done with T3C-59.
+3. Make it T3 Connect's default. Done with T3C-63: the owner decided on
+   26 December 2026 to test it for real. Devices follow as they reconnect.
+4. Run [the acceptance list](t3-connect-acceptance.md) on a deployed relay with
+   it. On one machine [it passed](#checks).
+5. Move `/origin` to a service of its own.
 6. When no device in use is older than step 2, delete the byte streams.
 
 Step 6 ends the released profile `byte-stream-v1`: a device program from before
 step 2 could then not serve an address any more. That is the owner's decision.
 
-**Going back.** A relay from before this refuses a tenant file it does not know
-all of, and stops serving that tenant. Take `[http_proxy]` out before you
-install an older relay.
+**Going back.** An older relay has nothing to undo: the default is in the
+program and not in the tenant's record. It ignores the second service that a
+device exports. Only a tenant whose file has `[http_proxy]`, on or off, has to
+lose the table first, because a relay that does not know it stops serving the
+tenant.
 
 ## Known differences
 
@@ -134,22 +140,28 @@ install an older relay.
 
 ## Checks
 
-`T3_CONNECT_TEST_HTTP_PROXY=1` runs every end-to-end test of public addresses
-and T3 Connect with the table in each tenant's file, except those of
-`[public.http_forward]`, which are about byte streams:
+The end-to-end tests of public addresses and T3 Connect go through the proxy,
+except those of `[public.http_forward]`, which are about byte streams.
+`T3_CONNECT_TEST_BYTE_STREAMS=1` turns it off in each tenant's file:
 
 ```sh
-T3_CONNECT_TEST_HTTP_PROXY=1 cargo test --locked -p tunnel-relay --test public -- --ignored
+T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored
 ```
 
-`http_proxy.rs` has what is new: what a service receives and answers, and
-devices that move to the proxy and back. The same variable turns the table on
-for the two scripts that run T3 Code:
+`http_proxy.rs` has what is new: what a service receives and answers, devices
+that move to the proxy and back, and 24 chats beside large uploads while the
+switch goes back and forth and the relay restarts. `cluster.rs` has a cluster
+with one older relay. The same variable turns it off for the two scripts that
+run T3 Code:
 
 ```sh
-T3_CONNECT_TEST_HTTP_PROXY=1 node scripts/t3-connect/verify.mjs ../t3code --cloudfront
-T3_CONNECT_TEST_HTTP_PROXY=1 node scripts/t3-connect/accept.mjs ../t3code
+node scripts/t3-connect/verify.mjs ../t3code --cloudfront
+T3_CONNECT_TEST_BYTE_STREAMS=1 node scripts/t3-connect/accept.mjs ../t3code
 ```
+
+With directories of older relays in `T3_CONNECT_OLDER_BINARIES`, separated by
+`:`, the part `older` puts each in place of the new one on the same data and
+files while two apps are open, and then the new one again.
 
 `accept.mjs` asks which way each machine's requests go, so that a run cannot pass
 on the other path. Its part `path` moves a linked machine to the other path and

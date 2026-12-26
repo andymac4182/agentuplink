@@ -165,7 +165,8 @@ export class Stack extends Server {
   #servers = [];
   #secret = crypto.randomUUID();
   #issuer;
-  proxied = Boolean(process.env.T3_CONNECT_TEST_HTTP_PROXY);
+  /** As T3 Connect's machines are unless a tenant's file says no. */
+  proxied = !process.env.T3_CONNECT_TEST_BYTE_STREAMS;
 
   /** `relay` is more of the relay's configuration, above its tables. */
   constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "" }) {
@@ -279,10 +280,7 @@ ${this.#cloudfrontTable()}`;
   #tenant() {
     const issuer = this.#issuer;
     const tenant = `label = "${TENANT}"\nname = "The check's server"\n`;
-    // Devices as services of the HTTP proxy, and not as byte streams.
-    const proxy = this.proxied
-      ? "[http_proxy]\npass_through = true\nwebsockets = true\n"
-      : "";
+    const proxy = this.proxied ? "" : "[http_proxy]\nenabled = false\n";
     const adapter = `${proxy}[adapter]\nkind = "t3-connect"\n`;
     if (!issuer) return `${tenant}[passkeys]\n${adapter}`;
     return `${tenant}${adapter}[provider]
@@ -325,8 +323,11 @@ emails = ["${EMAIL}"]
     return tunnelsTo(() => this.address);
   }
 
+  /** The directory of the relay that serves, if not that of the other programs. */
+  program;
+
   get #program() {
-    return path.join(this.binaries, "tunnel-relay");
+    return path.join(this.program ?? this.binaries, "tunnel-relay");
   }
 
   /** `tunnel-relay public …` */
@@ -378,10 +379,10 @@ emails = ["${EMAIL}"]
     for (const server of this.#servers) server.closeAllConnections?.();
   }
 
-  async stopServer() {
+  async stopServer(signal = "SIGTERM") {
     if (this.child?.exitCode !== null || this.child.signalCode !== null) return;
     const exited = new Promise((resolve) => this.child.once("exit", resolve));
-    this.child.kill("SIGTERM");
+    this.child.kill(signal);
     await exited;
   }
 

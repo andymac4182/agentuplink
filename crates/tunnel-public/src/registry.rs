@@ -22,7 +22,7 @@ use crate::{
     provider::Provider,
     routes,
     service::{Shared, until},
-    settings::TenantSettings,
+    settings::{HttpProxySettings, TenantSettings},
     store::{Directory, Store, StoreError, TenantEntry, TenantState},
     tenant::Tenant,
     tunnels::Tunnels,
@@ -264,11 +264,12 @@ impl Registry {
                 CancellationToken::new()
             }
         };
-        let tunnels = Arc::new(Tunnels::new(
-            service.relay.clone(),
-            entry.id,
-            settings.http_proxy.clone(),
-        ));
+        let http_proxy = match &settings.http_proxy {
+            Some(HttpProxySettings::On(options)) => Some(options.clone()),
+            Some(HttpProxySettings::Off) => None,
+            None => adapter.as_ref().and_then(|adapter| adapter.http_proxy()),
+        };
+        let tunnels = Arc::new(Tunnels::new(service.relay.clone(), entry.id, http_proxy));
         let tenant = Arc::new(Tenant {
             origin: service.config.origin(&settings.label),
             id: entry.id,

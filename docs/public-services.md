@@ -437,8 +437,21 @@ These limits are fixed:
 ### As a service of the HTTP proxy
 
 The relay's [HTTP proxy](http-proxy.md) can carry the requests in place of byte
-streams. It is off until the tenant's file has a table with the [settings of a
-service](http-proxy.md#settings-of-a-service):
+streams. For a tenant with [T3 Connect](t3-connect.md) it does without a setting.
+To go back to byte streams, add this to the tenant's file and run
+`tunnel-relay public update`:
+
+```toml
+[http_proxy]
+enabled = false
+```
+
+Every device is back within seconds, connected or not, and what is open stays
+open. Take the table out to turn it on again.
+
+Any other tenant has byte streams until its file has a table with the [settings
+of a service](http-proxy.md#settings-of-a-service). For one with T3 Connect the
+table replaces the settings that come with it:
 
 ```toml
 [http_proxy]
@@ -450,10 +463,15 @@ websockets = true
 A device takes the settings when it connects. One that is connected already, or
 whose program is older, goes on with byte streams, and nobody has to join again.
 After a change of the settings, a device uses byte streams until it reconnects.
-Without the table every device is back to them within seconds.
 
-Every relay of a cluster needs a version that knows the table. Take it out before
-you go back to an older relay, which would stop serving the tenant.
+**A cluster with relays of two versions.** A request goes through the proxy only
+if the relay that the device is connected to has said in Redis that it knows it.
+So you can update relays one by one: devices at an older one have byte streams.
+
+**Going back to an older relay.** Without the table there is nothing to undo.
+Take the table out first, with `enabled = false` too: an older relay does not
+know it and would stop serving the tenant.
+
 `idle_timeout_seconds` and `idle_connections` are about byte streams only.
 [Why, what it costs and what comes next](t3-on-http-proxy.md).
 
