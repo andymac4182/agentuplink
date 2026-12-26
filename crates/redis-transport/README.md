@@ -1,0 +1,70 @@
+# redis-transport
+
+One bounded RESP2 transport for Redis and Valkey. Callers share a connection in batches. Nothing in production uses it yet.
+
+```rust
+let reply = shared.run(Request::new("GET").arg(key), deadline).await?;
+if let Value::Bulk(bytes) = reply.value() { /* read where it lies */ }
+```
+
+- **Sent or not.** One task owns the socket and every deadline. An error says `Sent::No`, `Sent::Unknown` or `Sent::Answered`, decided in the step that hands the bytes over. Nothing is sent twice, except a script's source once after Redis said that it does not know its name.
+- **Bounds.** Commands and bytes that wait, the bytes, lines, depth and values of an answer, and what is kept for the next command. An answer never takes more memory than it has bytes, twice while it grows.
+- **Distance.** Two batches may be on their way at once. When batches only travel, and do not wait for each other at Redis, the connection finds that out and lets more go, 32 at most.
+- **Silence.** The connection ends when Redis has owed an answer and completed none for two seconds. A slow Redis keeps it, a part of an answer does not. A connection that closes while idle is not used once more.
+- **No locks** in the crate, and none on the path of a command that finds room in the queue. A caller that has to wait in line uses tokio's semaphore, and a new connection its timer, which have one inside.
+
+## Beside today's client
+
+`measure/` has the same work for this crate, for the catalog's `batch.rs` and for redis-rs alone. One Linux machine with 4 cores, Redis 7.0.15.
+
+Allocations for each request on a warm connection, one caller (`counts`):
+
+| Answer | This crate | Today's batches | redis-rs alone |
+|---|---:|---:|---:|
+| GET 256 B | 0 | 21 | 8 |
+| script, 3 x 256 B | 0 | 27 | 14 |
+| 32 pairs of integers | 0 | 54 | 41 |
+| MGET 128 x 256 B | 0 | 174 | 161 |
+| MGET 257 x 256 B | 0 | 318 | 305 |
+| 64 x GET 256 B in one request | 0 | 350 | 211 |
+
+A thread keeps 256 KiB of buffers for its next commands. Callers whose answers are larger than that together allocate one each, now and then.
+
+Instructions for each request without a server (`instructions.py`). Valgrind counts one for each byte that `rep movsb` copies, in all three:
+
+| Answer | Callers | This crate | Today's batches | redis-rs alone |
+|---|---:|---:|---:|---:|
+| GET 256 B | 1 | 4,724 | 22,320 | 10,020 |
+| GET 256 B | 64 | 3,054 | 8,827 | 8,179 |
+| script, 3 x 256 B | 64 | 4,602 | 17,657 | 17,109 |
+| 32 pairs of integers | 64 | 34,620 | 132,604 | 131,436 |
+| MGET 128 x 256 B | 64 | 89,099 | 301,914 | 286,850 |
+| 64 x GET 256 B in one request | 1 | 102,838 | 318,981 | 220,226 |
+
+Bytes that one connection keeps, without the buffers of TLS and of the system (`memory`):
+
+| | This crate | Today's batches | redis-rs alone |
+|---|---:|---:|---:|
+| New | 4,143 | 27,837 | 21,000 |
+| Quiet for two seconds after some work | 5,459 | 28,416 | 22,024 |
+
+A real Redis over TLS and loopback on a core of its own, 4 connections, 9 rounds (`speed.py`). "Worst" is the slowest call of a middle round:
+
+| Answer | Callers | This crate | Today's batches | redis-rs alone |
+|---|---:|---:|---:|---:|
+| GET 256 B, median us | 1 | 44 | 78 | 46 |
+| GET 256 B, commands/s | 32 | 294,788 | 176,062 | 131,878 |
+| GET 256 B, commands/s | 512 | 1,583,754 | 418,071 | 424,203 |
+| GET 256 B, p99 / worst us | 512 | 580 / 1,507 | 2,263 / 2,929 | 2,603 / 3,910 |
+| script, commands/s | 8 | 67,524 | 70,168 | 74,044 |
+| script, commands/s | 512 | 219,141 | 135,216 | 129,577 |
+| MGET 128 x 256 B, commands/s | 32 | 24,006 | 15,852 | 16,758 |
+
+The same with answers that take 2 ms longer:
+
+| Answer | Callers | This crate | Today's batches | redis-rs alone |
+|---|---:|---:|---:|---:|
+| GET 256 B, median us | 32 | 2,467 | 4,936 | 2,466 |
+| GET 256 B, commands/s | 512 | 193,979 | 115,952 | 184,032 |
+
+With 8 callers the scripts are a little slower than on the others: the cause is not known yet.

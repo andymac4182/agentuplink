@@ -44,12 +44,6 @@ impl RecordPosition {
             Self::Payload { .. } => "partial_head",
         }
     }
-
-    /// True when the stream stops inside a record.
-    #[must_use]
-    pub const fn is_partial(&self) -> bool {
-        !matches!(self, Self::Boundary)
-    }
 }
 
 /// Counters and the current position of one direction's record stream.
