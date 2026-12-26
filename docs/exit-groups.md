@@ -41,6 +41,91 @@ With 500 lease renewals a second beside the calls, in bursts of 50, the
 renewals' slowest 1% stayed where the bursts and the full machine put it: 16
 to 25 ms before and 16 to 27 ms after, with no order between the two.
 
+## Which exit a call goes to
+
+`exit_groups` in the relay's file chooses between two ways. A call that names
+an exit always goes to that exit.
+
+| Value | What it does |
+| --- | --- |
+| `"even"` (default) | Every member in turn, wherever it is connected. |
+| `"local-first"` | An exit of the relay that the call entered. Another relay's exit only when the local ones are overloaded and that one is not. |
+
+With `"local-first"` each relay counts, for each exit, the calls that run and
+those that have no first byte yet. An open WebSocket or a long download has
+been answered, so it takes a place and is no sign of a queue.
+
+1. Among the exits of this relay, the one with the fewest unanswered calls
+   comes first. Equal ones take turns.
+2. A call leaves this relay when that exit has no place left. It also leaves
+   when the exit has at least three unanswered calls and more than one and a
+   half times as many as the other, plus one, and this shows: calls take half
+   as long again as its quickest ones, or longer than at the other exit, or
+   they fill half of its places. Many calls that don't wait for each other are
+   no reason to leave.
+3. The other exit is the less busy one of two picked at random, so that many
+   relays do not all send to the same quiet one.
+4. An exit comes last while more than half of its latest calls failed (a 5xx
+   or a 429), or while it has answered nothing for a second, or for four
+   times as long as it usually takes. One call at a time, about one a second,
+   finds out whether it works again.
+
+The owner of an exit says how busy it is on its answer to each call that
+another relay forwards. That header travels only between relays: the entry
+relay takes it off, and no caller, exit or service sees it or can set it. A
+relay believes it for one second, and only from the exit's present owner. An
+older relay says nothing. Its exits then get one call at a time from a relay
+whose own exits are overloaded, or more when those are full.
+
+The counts decide only the order. Grants, owners and limits are checked as
+with `"even"`. A call is sent once, and an open response never moves.
+
+With all callers on one relay, `"local-first"` leaves the exits of the others
+idle until the local one is overloaded. Use `"even"` where every exit should
+get the same share, for example to spread a cost.
+
+### What it gains
+
+The same machine, three relays 0.5 ms apart there and back with one exit each,
+150 small calls a second at random moments. Each exit's service works 5 ms on
+a call and on eight at once unless the row says otherwise. Delays are the
+median and where the slowest 1% begins, in milliseconds.
+
+| Case | `even` | `local-first` | Crossed | Relays' processor time for a call |
+| --- | --- | --- | --- | --- |
+| Callers at all relays | 11.0, 13.8 | 10.2, 13.4 | 67% → 0% | 3.1 → 2.1 ms |
+| 1 MB download, 60 a second, no work | 17.1, 48.1 | 9.0, 15.1 | 67% → 0% | 14.0 → 5.6 ms |
+| 90 open WebSockets beside 100 calls | 11.3, 14.8 | 10.1, 13.2 | 67% → 0% | 7.9 → 4.5 ms |
+| One exit takes 100 ms, four at once | 12.1, 1,613 | 10.1, 106 | 67% → 15% | 3.3 → 2.1 ms |
+| Two exits of one relay, 5 and 50 ms | 12.5, 75.5 | 10.7, 57.1 | none | 2.0 → 2.1 ms |
+| All callers at one relay, 50 ms, four at once: too much for one exit | 55.9, 66.1 | 57.5, 107.5 | 67% → 53% | 3.0 → 3.5 ms |
+| Callers 8:1:1, 20 ms, two at once | 26.3, 43.8 | 26.9, 58.2 | 67% → 25% | 3.0 → 2.6 ms |
+| 210 calls a second, 50 ms, four at once: all exits nearly full | 69.3, 119.2 | 79.6, 157.1 | 67% → 6% | 3.2 → 2.2 ms |
+
+| What goes wrong | Failed calls, `even` | `local-first` |
+| --- | --- | --- |
+| One service answers 500 at once, 4 s | 190 of 571 | 7 of 627 |
+| One service closes each connection, 4 s | 191 of 574 | 6 of 581 |
+| One service falls silent halfway through 8 s | 210 of 1,209 | 6 of 1,181 |
+| One exit is lost halfway through 6 s | 1 of 874 | 2 of 840 |
+| One relay is killed halfway through 6 s | 128 of 914 | 6 of 867 |
+
+So `local-first` is quicker and lighter where the exits keep up, and far
+better where one of them doesn't. It is slower at the end where the callers'
+own exit is nearly full: calls first wait there, about one more call's work
+for the slowest 1%, before the next ones leave.
+
+With the relays further apart, no added work, the median for a group:
+
+| There and back between relays | `even` | `local-first` |
+| --- | --- | --- |
+| 0.2 ms | 4.7 | 4.0 |
+| 2 ms | 7.2 | 4.2 |
+| 5 ms | 9.8 | 4.2 |
+
+An older relay beside two new ones with `local-first`, and a new one beside
+two older ones, failed no call.
+
 ## What is left
 
 - The read of 32 members holds Redis for about 1.3 ms. Redis runs one script
@@ -48,8 +133,8 @@ to 25 ms before and 16 to 27 ms after, with no order between the two.
   script, so that no field is read twice, changed nothing: the time goes into
   the number of fields and their way into the script. Prefer several smaller
   groups to one of 32.
-- Two of three calls still cross to another relay when the members are spread
-  over three, because members take turns. A crossing costs one round trip
+- With `even`, two of three calls cross to another relay when the members are
+  spread over three. A crossing costs one round trip
   between the relays and about 2 ms of processor time.
 
 ## Measure it
