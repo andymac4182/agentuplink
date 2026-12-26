@@ -1187,6 +1187,8 @@ impl HttpStreamState {
         let discarded = self.buffered;
         self.chunks.clear();
         self.buffered = 0;
+        // Nothing is kept for the reader from here on.
+        self.wide_credit = None;
         if let Some(reader) = self.reader.take() {
             let _ = reader.send(HttpRead::Reset(reason));
         }
@@ -1285,6 +1287,8 @@ impl HttpStreamState {
         let discarded = self.buffered;
         self.chunks.clear();
         self.buffered = 0;
+        // Nothing is kept for the reader from here on.
+        self.wide_credit = None;
         if let Some(reader) = self.reader.take() {
             let _ = reader.send(HttpRead::Closed);
         }
@@ -2363,6 +2367,17 @@ mod tests {
         assert!(pool.take(0).is_some(), "an ordinary window costs nothing");
         drop(state);
         assert!(pool.take(2 * MIB).is_some());
+        // An ended stream can be kept until the exit has forgotten it.
+        for end in [
+            |state: &mut HttpStreamState| state.accept_reset(reset_reason::CANCELLED),
+            HttpStreamState::release,
+        ] {
+            let (mut state, _watchers) = self::state();
+            state.wide_credit = pool.take(2 * MIB);
+            assert!(pool.take(1).is_none());
+            end(&mut state);
+            assert!(pool.take(2 * MIB).is_some());
+        }
     }
 
     fn read_now(http: &mut HttpStreamState, terminal: bool) -> Option<HttpRead> {

@@ -306,16 +306,24 @@ const RUNNING_RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many ended sockets the actor looks at before its other work.
 const TERMINAL_CLEANUP_BATCH: usize = 64;
 
-/// Room for one event of every guard there can be: a device's control socket,
-/// its data socket and those of a rotation, and a stream of every admitted
-/// call.  A whole network of devices can go in one moment, and an event that
+/// Room for one event of every guard there can be.  A session has one control
+/// socket, at most three data sockets, and `max_streams_per_device` streams,
+/// whoever admitted them: a caller here, a public address or another relay.
+/// A guard can outlast its stream or session for a moment, so there is room
+/// for twice the streams and four sockets.  The actor reads this queue before
+/// each command, and a new guard needs a command, so the queue cannot grow
+/// beyond the guards that exist.  A whole network of devices can go in one moment, and an event that
 /// found no room would end the relay for all others.  Only what is queued
 /// takes memory.
 fn terminal_cleanup_capacity(limits: &crate::config::RelayLimits) -> usize {
     limits
         .max_devices
-        .saturating_mul(4)
-        .saturating_add(limits.max_pending_operations.saturating_mul(2))
+        .saturating_mul(
+            limits
+                .max_streams_per_device
+                .saturating_mul(2)
+                .saturating_add(4),
+        )
         .clamp(TERMINAL_CLEANUP_BATCH, tokio::sync::Semaphore::MAX_PERMITS)
 }
 const MAX_ROTATION_DEADLINE_EVENTS: usize = 8;
@@ -14405,7 +14413,7 @@ impl RelayActor {
                     phase = "rotation_warm_started",
                 );
                 self.scheduled_rotation_refill
-                    .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+                    .remove_preparing(key, self.rotation_slots());
                 self.arm_handshake_deadline_wake(key);
                 registration.warm = Some(WarmCandidate {
                     bytes_per_second: plan.outbound_rate,
@@ -36735,13 +36743,13 @@ mod cleanup_tests {
         use super::terminal_cleanup_capacity;
         let limits = crate::RelayLimits {
             max_devices: 20_000,
-            max_pending_operations: 4_096,
+            max_streams_per_device: 64,
             ..crate::RelayLimits::default()
         };
-        assert_eq!(terminal_cleanup_capacity(&limits), 88_192);
+        assert_eq!(terminal_cleanup_capacity(&limits), 20_000 * 132);
         let least = crate::RelayLimits {
             max_devices: 1,
-            max_pending_operations: 1,
+            max_streams_per_device: 1,
             ..limits
         };
         assert_eq!(terminal_cleanup_capacity(&least), TERMINAL_CLEANUP_BATCH);

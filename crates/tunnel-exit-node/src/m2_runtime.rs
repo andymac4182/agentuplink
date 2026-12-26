@@ -378,6 +378,7 @@ type M2SupervisorJoin = JoinHandle<Result<(), ClientError>>;
 pub(super) async fn connect_m2(
     options: super::ConnectOptions,
     http_handlers: HttpHandlers,
+    hello_sent: &AtomicBool,
 ) -> Result<ConnectionHandle, ClientError> {
     options.config.validate()?;
     if options.cancellation.is_cancelled() {
@@ -401,6 +402,7 @@ pub(super) async fn connect_m2(
         .send(Readiness::ControlOpen)
         .map_err(|_| ClientError::Cancelled)?;
     let hello = m2_hello(&options.config);
+    hello_sent.store(true, Ordering::Relaxed);
     tokio::select! {
         _ = options.cancellation.cancelled() => return Err(ClientError::Cancelled),
         result = send_control_direct(&mut control, &hello) => result?,
