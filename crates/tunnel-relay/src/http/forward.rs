@@ -6979,10 +6979,6 @@ mod interruption_tests {
 mod waiting_size_tests {
     use super::*;
 
-    fn size1<A, R>(_: impl Fn(A) -> R) -> usize {
-        size_of::<R>()
-    }
-
     fn size2<A, B, R>(_: impl Fn(A, B) -> R) -> usize {
         size_of::<R>()
     }
