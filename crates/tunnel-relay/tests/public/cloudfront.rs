@@ -37,7 +37,7 @@ const HTTP1: &[&[u8]] = &[b"http/1.1"];
 /// CloudFront's setting for a silent origin, and its limit for a WebSocket
 /// the origin sends nothing on.  Both are minutes there.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
-const SOCKET_IDLE: Duration = Duration::from_secs(25);
+pub const SOCKET_IDLE: Duration = Duration::from_secs(25);
 const MAX_HEAD: usize = 32_768;
 
 /// The distribution's client certificates, and the relay's table for them.
@@ -108,6 +108,7 @@ pub fn distribute(
     let acceptor = tokio_rustls::TlsAcceptor::from(server);
     tokio::spawn(async move {
         while let Ok((socket, peer)) = listener.accept().await {
+            let _ = socket.set_nodelay(true);
             let (acceptor, tls, viewer) = (acceptor.clone(), tls.clone(), viewer.clone());
             tokio::spawn(async move {
                 let stream = acceptor.accept(socket).await?;
@@ -190,6 +191,7 @@ async fn forward(
     let viewer_side = upgrade.then(|| hyper::upgrade::on(&mut request));
 
     let tcp = TcpStream::connect(origin).await.map_err(|_| 502_u16)?;
+    let _ = tcp.set_nodelay(true);
     let name = format!("{ORIGIN}.{DOMAIN}").try_into().expect("name");
     let stream = tokio_rustls::TlsConnector::from(tls)
         .connect(name, tcp)

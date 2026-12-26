@@ -60,7 +60,11 @@ fn server_address(server: &str) -> Result<(String, String, u16), JoinError> {
 }
 
 /// A connection to `host`, through the proxy when there is one.
-async fn dial(host: &str, port: u16, proxy: Option<(String, u16)>) -> Result<TcpStream, String> {
+pub(super) async fn dial(
+    host: &str,
+    port: u16,
+    proxy: Option<(String, u16)>,
+) -> Result<TcpStream, String> {
     let Some(proxy) = proxy else {
         return TcpStream::connect((host.trim_matches(['[', ']']), port))
             .await
@@ -120,9 +124,16 @@ async fn exchange(
         .await
         .map_err(|error| unavailable("HTTP to the relay", error))?;
     let driver = tokio::spawn(connection);
+    let has_type = request
+        .headers_ref()
+        .is_some_and(|headers| headers.contains_key(header::CONTENT_TYPE));
+    let request = if has_type {
+        request
+    } else {
+        request.header(header::CONTENT_TYPE, "application/json")
+    };
     let request = request
         .header(header::HOST, authority)
-        .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json")
         .body(Full::new(Bytes::from(body)))
         .map_err(|error| unavailable("request", error))?;

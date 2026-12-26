@@ -11,11 +11,18 @@
 //!   directions of a byte stream ([`TunnelIo`]).  The HTTP a service sees is
 //!   inside that stream, untouched by any allowlist.
 
+mod capsule;
+mod connect;
 mod identity;
 mod io;
 mod profile;
 mod token;
 
+pub use capsule::{CapsuleError, CapsuleIo, Capsules, MAX_DATAGRAM, Piece, datagram};
+pub use connect::{
+    CONNECT_CLIENT_ID, CONNECT_PATH, Protocol, TARGET_HEADER, TEMPLATE, THIS_DEVICE, Target,
+    TargetError, TargetHost, is_never_opened,
+};
 pub use identity::{
     DeviceRequest, DeviceRequestError, MAX_REQUEST_BYTES, certificate_pem, enrollment_bearer,
 };

@@ -17,7 +17,7 @@ use tunnel_exit_node::connector::{
 use url::Url;
 
 use crate::{
-    CliError,
+    CliError, allow_command,
     connector_command::{config_error, stop_on_signal, text, variable},
 };
 
@@ -129,14 +129,19 @@ pub(crate) fn parse(command: &str, args: &[OsString]) -> Result<Action, CliError
     }))
 }
 
+/// Where a person's things are on this machine.
+pub(crate) fn home() -> Result<PathBuf, CliError> {
+    match variable("AGENT_UPLINK_HOME") {
+        Some(home) => Ok(PathBuf::from(home)),
+        None => std::env::home_dir()
+            .map(|home| home.join(".agent-uplink"))
+            .ok_or_else(|| config_error("AGENT_UPLINK_HOME is not set and there is no home")),
+    }
+}
+
 /// Where the key and the token of one address are kept.
 fn directory(server: &str, name: &str) -> Result<PathBuf, CliError> {
-    let base = match variable("AGENT_UPLINK_HOME") {
-        Some(home) => PathBuf::from(home),
-        None => std::env::home_dir()
-            .ok_or_else(|| config_error("AGENT_UPLINK_HOME is not set and there is no home"))?
-            .join(".agent-uplink"),
-    };
+    let base = home()?;
     // A port is part of the server, and `:` is no file name on Windows.
     let server = server.trim_start_matches("https://").replace(':', "_");
     Ok(base.join("addresses").join(server).join(name))
@@ -315,6 +320,7 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         state_dir: directory,
         extra_ca_file,
         proxy,
+        allow_file: Some(allow_command::file()?),
     };
     run(options, Arc::new(terminal), stop)
         .await

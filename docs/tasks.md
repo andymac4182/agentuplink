@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T14:30:15+10:00
+Last updated: 2026-12-26T16:31:25+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1596,6 +1596,17 @@ each names; component tests do not close E1-10.
 | T3C-57 | [ ] Sign the Mac programs of a release with a Developer ID and have Apple notarize them. | built, switched off | Claude | macOS 27.0 [kills the released connector](t3-connect-acceptance.md#the-released-files-on-a-mac) when a browser downloaded it, so nobody who is invited can use a Mac without going around that. The `sign` job of `release.yml`, `scripts/sign_macos_release.py` and a signature check in `scripts/verify_release_archive.py` are written ([release-signing.md](release-signing.md)). Locally: unit tests with Apple's tools played; a real `codesign` with a throwaway certificate, after which the connector ran under the hardened runtime (`--version` only); the check accepts two programs that Apple notarized and refuses the throwaway one. **Not shown:** the job on GitHub, a real Developer ID, and an answer from Apple's notary. Remaining: the owner's Apple Developer account is not usable yet; then the five steps of the guide, one signed release, and line 6 of [the list](t3-connect-acceptance.md) again. | — |
 | T3C-46 | [x] Make the timeouts and kept connections of public addresses settings. | verified local | Claude | [`[public.http_forward]`](public-services.md#timeouts-and-kept-connections) sets `open_timeout_seconds`, `idle_timeout_seconds` and `idle_connections`, with the former constants as defaults and a range for each. `forwarding.rs` shows what each changes, and fails with the defaults. | 2026-12-26T09:42:24+10:00 |
 | T3C-47 | [x] Recover by itself (M6-C82) when Redis and the relay restart together, and show outside when it cannot. | verified local | Claude | **Found:** on 24 December an update restarted both on the AWS demo; the relay refused the new Redis run (`run_changed`), ended, and was down for two days. A relay that kept running recovered already (M6-C65); one that started afterwards had lost the token. **Done:** the token is [kept on disk too](operator.md#the-restart-witness); a relay with `[public]` waits and answers [503 with the reason](public-services.md#is-the-relay-well). `restart.rs` runs the shipped program against a Redis process: restarts of either and both, kills of both between tokens and of Redis while the relay starts, and older, empty and not durable copies, which are refused. A review found two ways for an old proof to count, after the setting was off and after a full disk; both have a test now. A relay that may not write its `state_dir`, as on AWS, serves without the file and says so. | 2026-12-26T09:42:24+10:00 |
+
+## Connecting through a device
+
+[connect.md](connect.md) describes it.
+
+| ID | Task | Status | Owner | Acceptance or evidence | Completed at |
+|---|---|---|---|---|---|
+| CONN-01 | [ ] Let the owner of a device open TCP and UDP connections through it with HTTP CONNECT, off by default. | implemented awaiting verification | Claude | Off until a relay has `[public.connect]`, and a device opens nothing until its owner writes a rule on it. `connect.rs` among the public address tests, run directly and with the stand-in for CloudFront in front: CONNECT over HTTP/1.1 and HTTP/2, `connect-tcp` and `connect-udp` upgrades, WebSockets, a page of the address, targets that no rule covers, strangers and other accounts, a rule that is taken away, a sign-out, a device from before this, and a target or client that breaks off. By hand on Linux with the programs themselves: a TigerVNC desktop, SSH, curl, and Envoy 1.38.4 as a client for TCP and UDP; 100 ms each way, loss, and a link that was cut for 12 seconds ([connect.md](connect.md#distance-and-udp)). A review found twelve faults, among them a download that lost its end and an upload that broke off and looked finished; all are fixed. The upload has a test; the download was checked by hand with files of 20 MB through Envoy and curl. **Not shown:** a live CloudFront, AWS or Fly, noVNC itself, and hosted CI for this change. | — |
+| CONN-02 | [ ] Take CONNECT over HTTP/3, and carry UDP as QUIC datagrams up to the device. | planned | unassigned | Today UDP is in capsules over TCP on the whole way, so one lost packet delays the datagrams behind it. Needs a listener for HTTP/3 and MASQUE on the device's side of public addresses. | — |
+| CONN-03 | [ ] Take CONNECT at the relay's HTTP proxy, for callers with a token of its OIDC issuer. | planned | unassigned | `http-proxy-v1` refuses CONNECT. Needs a grant of its own, so that nobody who may send HTTP today may open connections. | — |
+| CONN-04 | [ ] Give servers that nobody signs in to a credential for connecting. | planned | unassigned | The access tokens of CONN-01 last an hour. | — |
 
 ## End-to-end encryption
 
@@ -5221,3 +5232,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T14:30:15+10:00 | M6-C830 | new scope | Two more checks that a busy machine can fail. |
 | 2026-12-26T16:03:16+10:00 | T3C-57 | evidence | The release's Mac programs, without the mark of a browser's download, run on macOS 27.0 and pass 10 of 10 steps of `accept.mjs use machine` there. A browser's copy is still blocked. |
 | 2026-12-26T16:09:29+10:00 | T3C-57 | evidence | A connector and relay built on the same Mac from `afc0a901` also pass 10 of 10 steps of `accept.mjs use machine`. |
+| 2026-12-26T16:31:25+10:00 | CONN-01 | new scope | Let the owner of a device open TCP and UDP connections through it with HTTP CONNECT. Asked for by the owner. |
+| 2026-12-26T16:31:25+10:00 | CONN-02, CONN-03, CONN-04 | new scope | What CONN-01 leaves out: HTTP/3, the relay's HTTP proxy, and credentials for servers. |

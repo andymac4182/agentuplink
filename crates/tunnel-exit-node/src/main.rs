@@ -7,10 +7,12 @@ use std::{
     time::SystemTime,
 };
 
+mod allow_command;
 mod connector_command;
 #[cfg(unix)]
 mod demo_enroll;
 mod doctor;
+mod forward_command;
 mod join_command;
 
 use serde::Serialize;
@@ -47,6 +49,8 @@ enum Command {
     /// Run for another program, which reads JSON events.
     Connector(connector_command::Action),
     Join(join_command::Action),
+    Allow(allow_command::Action),
+    Forward(forward_command::Action),
     #[cfg(unix)]
     Demo(demo_enroll::Action),
     CreateCredentials {
@@ -270,6 +274,8 @@ async fn run(command: Command) -> Result<(), CliError> {
         } => run_connect(path, json, no_reconnect).await,
         Command::Connector(action) => connector_command::execute(action).await,
         Command::Join(action) => join_command::execute(action).await,
+        Command::Allow(action) => allow_command::execute(&action),
+        Command::Forward(action) => forward_command::execute(action).await,
         #[cfg(unix)]
         Command::Demo(action) => demo_enroll::run(action).await,
         Command::CreateCredentials { config, csr_out } => {
@@ -1226,7 +1232,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         // and exits 0, wherever the flag sits among the subcommand's
         // arguments -- except as the value of a flag that takes a PATH.
         "check-config" | "config" | "connect" | "connector" | "credentials" | "doctor"
-        | "disconnect" | "demo" | "join" | "leave"
+        | "disconnect" | "demo" | "join" | "leave" | "allow" | "forward"
             if asks_for_help(&args[1..]) =>
         {
             Ok(Command::Help)
@@ -1241,6 +1247,8 @@ fn parse_command(args: &[OsString]) -> Result<Command, CliError> {
         "connect" => parse_connect_command(args),
         "connector" => connector_command::parse(&args[1..]).map(Command::Connector),
         "join" | "leave" => join_command::parse(command, &args[1..]).map(Command::Join),
+        "allow" => allow_command::parse(&args[1..]).map(Command::Allow),
+        "forward" => forward_command::parse(&args[1..]).map(Command::Forward),
         #[cfg(unix)]
         "demo" => demo_enroll::parse(&args[1..]).map(Command::Demo),
         #[cfg(not(unix))]
@@ -1569,6 +1577,11 @@ Usage:\n\
   tunnel-exit-node --help | --version\n\
   tunnel-exit-node join https://SERVER --to LOOPBACK --name NAME [--access WHO] [--webhooks BELOW]\n\
   tunnel-exit-node leave https://SERVER --name NAME\n\
+  tunnel-exit-node allow [--remove] RULE\n\
+  tunnel-exit-node forward ADDRESS --to TARGET [--listen PORT] [--udp]\n\
+  tunnel-exit-node forward ADDRESS --to TARGET [--stdio] [--connect-to RELAY]\n\
+  tunnel-exit-node forward ADDRESS --print-token\n\
+  tunnel-exit-node forward ADDRESS --sign-out\n\
   tunnel-exit-node check-config [PATH]\n\
   tunnel-exit-node config check --config PATH [--json]\n\
   tunnel-exit-node doctor --config PATH [--json]\n\
@@ -1588,6 +1601,14 @@ where the service listens, such as 127.0.0.1:3000. By default only you can open\
 it. With --access members everyone who may sign in to the server can, and with\n\
 --access service anyone can. Anyone can send to paths below BELOW, such as\n\
 /hooks, and those requests wait while this machine is away.\n\n\
+allow says what you may open through this machine from elsewhere, which is\n\
+nothing until then. A RULE such as tcp:5900 is VNC on this machine, and\n\
+tcp:10.0.0.5:22 is another machine that this one reaches. Without a RULE it\n\
+shows them all. forward runs on the computer you sit at: it signs you in and\n\
+opens a port there that leads to TARGET, such as localhost:5900, through the\n\
+machine whose ADDRESS is https://NAME--SERVER. --stdio is for ssh -o\n\
+ProxyCommand. --connect-to uses HTTP CONNECT at a relay's own listener, given\n\
+as a port or HOST:PORT.\n\n\
 connect holds one mTLS control socket and one mTLS data socket and replaces\n\
 the data socket on the profile's [rotation] interval. A transport failure\n\
 ends the session; connect then starts a fresh one with bounded, jittered\n\
@@ -1805,6 +1826,11 @@ mod tests {
                         "NAME" => "app",
                         "WHO" => "members",
                         "BELOW" => "/hooks",
+                        "RULE" => "tcp:5900",
+                        "ADDRESS" => "https://app--home.example.com",
+                        "TARGET" => "localhost:5900",
+                        "PORT" => "5901",
+                        "RELAY" => "relay.example.com:8445",
                         _ => word,
                     })
                 })
@@ -1842,6 +1868,9 @@ mod tests {
                             | "NAME"
                             | "WHO"
                             | "BELOW"
+                            | "TARGET"
+                            | "PORT"
+                            | "RELAY"
                     )
                 );
                 let without: Vec<&str> = full

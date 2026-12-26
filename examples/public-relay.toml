@@ -35,6 +35,12 @@ state_dir = "/var/lib/tunnel/public"
 # origin_client_ca = "examples/credentials/origin-client-ca.pem"
 # origin_client_spki_sha256 = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
 
+# Let people connect through their own devices, to what the devices allow. See
+# docs/connect.md. `bind` is a listener for HTTP CONNECT alone, for a relay
+# behind CloudFront.
+# [public.connect]
+# bind = "0.0.0.0:8445"
+
 # How requests reach the services, with the defaults. See
 # docs/public-services.md, "Timeouts and kept connections".
 # [public.http_forward]

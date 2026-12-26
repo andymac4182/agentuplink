@@ -282,6 +282,7 @@ impl Registry {
             settings,
             service,
             adapter,
+            streams: streams.clone(),
         });
         let router = routes::router(&tenant)?;
         let work = self.stop.child_token();
