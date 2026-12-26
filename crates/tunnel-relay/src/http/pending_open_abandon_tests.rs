@@ -38,7 +38,8 @@ use tunnel_protocol::{
 use uuid::Uuid;
 
 use super::{
-    ConsumerUpgradeBarrier, ECHO_STREAM_SUBPROTOCOL, HttpState, ScopedAdmission, echo_stream, wire,
+    ConsumerUpgradeBarrier, ECHO_STREAM_SUBPROTOCOL, HttpState, HttpStateFields, ScopedAdmission,
+    echo_stream, wire,
 };
 use crate::{
     actor::{CarrierKey, ControlOutbound, DataOutbound, RelayHandle, SessionKey},
@@ -301,7 +302,7 @@ impl AbandonedUpgradeStage {
         assert!(barrier.arm());
         let max_permits = limits.max_pending_operations;
         let admission = Arc::new(Semaphore::new(max_permits));
-        let state = HttpState {
+        let state = HttpState::from(HttpStateFields {
             handle: handle.clone(),
             catalog: Some(catalog.clone()),
             oidc: Some(oidc),
@@ -314,7 +315,7 @@ impl AbandonedUpgradeStage {
             control_attach_barrier: None,
             http_forward: None,
             device_key_proof: None,
-        };
+        });
         let router = Router::new()
             .route(
                 "/v1/devices/{device}/services/{service}/stream",

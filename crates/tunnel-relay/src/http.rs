@@ -1015,8 +1015,26 @@ impl Drop for ScopedAdmissionPermit {
     }
 }
 
+/// What every route works with. A route's layers and extractors each copy it
+/// for each request, so a copy is one shared handle.
 #[derive(Clone)]
-pub(crate) struct HttpState {
+pub(crate) struct HttpState(Arc<HttpStateFields>);
+
+impl core::ops::Deref for HttpState {
+    type Target = HttpStateFields;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<HttpStateFields> for HttpState {
+    fn from(fields: HttpStateFields) -> Self {
+        Self(Arc::new(fields))
+    }
+}
+
+pub(crate) struct HttpStateFields {
     pub(crate) handle: RelayHandle,
     pub(crate) catalog: Option<SharedCatalog>,
     pub(crate) oidc: Option<Arc<OidcVerifier>>,
@@ -1050,7 +1068,7 @@ pub(crate) struct HttpState {
     /// The `http-forward/1` export served on this relay's public routes.  `None`
     /// (every production caller today) leaves the HTTP routes answering 404:
     /// per-profile allowlists are implementation gate 5.
-    pub(crate) http_forward: Option<crate::http::forward::HttpForwardExports>,
+    pub(crate) http_forward: Option<Arc<crate::http::forward::HttpForwardExports>>,
     /// Key proof in protocol (task row E1-04).  `None` on every relay that
     /// was not configured for it: device sockets then need a TLS identity.
     pub(crate) device_key_proof: Option<device_proof::DeviceKeyProof>,
@@ -1149,7 +1167,7 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
     readiness: crate::health::ReadinessChecks,
 ) -> Router {
     let admission = Arc::new(Semaphore::new(limits.max_pending_operations));
-    let state = HttpState {
+    let state = HttpState::from(HttpStateFields {
         handle,
         catalog: Some(catalog),
         oidc: Some(oidc),
@@ -1160,13 +1178,13 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         consumer_upgrade_barrier,
         peer_admission_barrier,
         control_attach_barrier: None,
-        http_forward,
+        http_forward: http_forward.map(Arc::new),
         device_key_proof: None,
-    };
+    });
     let proxy_only = state
         .http_forward
         .as_ref()
-        .is_some_and(crate::http::forward::is_http_proxy_only);
+        .is_some_and(|exports| crate::http::forward::is_http_proxy_only(exports));
     // `/version` rides with the health routes: wherever a relay answers
     // `/readyz` it also says which code it is.
     let health = health::router::<HttpState>(state.peer.clone(), readiness)
@@ -1378,7 +1396,7 @@ fn device_routes_and_state(
     let admission = device_proof::device_socket_pool(limits.max_devices);
     let device_key_proof = device_key_proof
         .map(|config| device_proof::DeviceKeyProof::new(config, limits.max_devices));
-    let state = HttpState {
+    let state = HttpState::from(HttpStateFields {
         handle,
         catalog,
         oidc: None,
@@ -1394,7 +1412,7 @@ fn device_routes_and_state(
         control_attach_barrier,
         http_forward: None,
         device_key_proof,
-    };
+    });
     let router_state = state.clone();
     let router = Router::new()
         .route("/v1/tunnel/control", get(control))
@@ -3947,7 +3965,7 @@ async fn handle_control_ingress(
             Box::pin(handle_control(
                 socket,
                 identity,
-                state.handle,
+                state.handle.clone(),
                 control_attach_barrier,
                 operation_timeout,
             ))
@@ -3987,7 +4005,7 @@ async fn handle_data_ingress(
                 let _ = send_device_socket(&mut socket, Message::Close(None)).await;
                 return;
             }
-            Box::pin(handle_data(socket, identity, ticket, state.handle)).await;
+            Box::pin(handle_data(socket, identity, ticket, state.handle.clone())).await;
         }
         Err(error) => {
             tracing::debug!(?error, "device data owner lookup failed");
