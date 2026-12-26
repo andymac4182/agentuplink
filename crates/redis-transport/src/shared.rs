@@ -43,6 +43,7 @@ use tokio::{
 use crate::{
     error::{Error, Kind, Sent, Stage, Violation},
     inbox::Inbox,
+    line::unasked,
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Caller, Parcel, Place, Reply, Request},
     words::{Left, Taken},
@@ -568,6 +569,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 && self.batches < self.distance.batches
                 && !self.waiting.is_empty()
             {
+                // What is here already would be taken for the next answer.
+                if self.owed.is_empty()
+                    && let Poll::Ready(why) = unasked(&mut self.stream, context)
+                {
+                    return Poll::Ready(Err(why));
+                }
                 self.gather();
             }
             // An answer that is already here counts, whatever became of the
@@ -766,14 +773,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         }
         if self.owed.is_empty() {
             // Nothing should come but the end, and that needs no buffer.
-            let mut byte = [0];
-            let mut buffer = ReadBuf::new(&mut byte);
-            let read = ready!(Pin::new(&mut self.stream).poll_read(context, &mut buffer));
-            return Poll::Ready(Err(match read {
-                Ok(()) if buffer.filled().is_empty() => Kind::Closed,
-                Ok(()) => Kind::Protocol(Violation::Unasked),
-                Err(error) => broken(&error),
-            }));
+            return Poll::Ready(Err(ready!(unasked(&mut self.stream, context))));
         }
         if self.input.is_empty() {
             self.input = vec![0; FIRST_INPUT].into_boxed_slice();

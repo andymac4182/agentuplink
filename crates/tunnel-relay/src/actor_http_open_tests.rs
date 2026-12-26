@@ -839,7 +839,7 @@ impl HttpFixture {
         self.allow_body_zstd = allow;
     }
 
-    fn body_zstd_streams(&self) -> [u64; 4] {
+    fn body_zstd_streams(&self) -> [u64; 5] {
         self.actor
             .http_forward_diagnostics
             .body_zstd()
@@ -855,7 +855,7 @@ async fn an_open_names_body_zstd_only_when_the_session_and_the_service_allow_it(
     use crate::actor::HttpOpening;
     let mut fixture = HttpFixture::new(1).await;
     // The fixture's own first stream is not allowed.
-    assert_eq!(fixture.body_zstd_streams(), [0, 1, 0, 0]);
+    assert_eq!(fixture.body_zstd_streams(), [0, 1, 0, 0, 0]);
     let mut index = 1;
     for opening in [HttpOpening::Proxy, HttpOpening::Ordinary] {
         for (session, allow) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -930,6 +930,33 @@ async fn an_open_to_a_near_exit_does_not_name_body_zstd() {
     }
 }
 
+/// Only calls that open while the relay is busy stay plain.
+#[tokio::test]
+async fn an_open_from_a_busy_relay_does_not_name_body_zstd() {
+    let mut fixture = HttpFixture::new(1).await;
+    fixture.select_body_zstd(true, true);
+    for (index, busy) in [(1, false), (2, true), (3, false)] {
+        let outcomes = fixture.actor.http_forward_diagnostics.body_zstd();
+        outcomes.busy().set(busy);
+        let before = fixture.body_zstd_streams();
+        let Ok(HttpAdmission::Admitted(registration)) = fixture
+            .start_http_request(index, crate::actor::HttpOpening::Proxy)
+            .await
+        else {
+            panic!("the stream has room");
+        };
+        let ControlMessage::Open(open) = fixture.recv_control().await else {
+            panic!("expected OPEN");
+        };
+        assert_eq!(body_zstd_marker(&open), (!busy).then_some("v1"), "{index}");
+        assert_eq!(registration.body_zstd, !busy);
+        let after = fixture.body_zstd_streams();
+        assert_eq!(after[0] - before[0], u64::from(!busy));
+        assert_eq!(after[4] - before[4], u64::from(busy));
+        fixture.registrations.push(*registration);
+    }
+}
+
 #[tokio::test]
 async fn a_filesystem_open_never_names_body_zstd() {
     let mut fixture = HttpFixture::new(0).await;
@@ -961,7 +988,7 @@ async fn a_filesystem_open_never_names_body_zstd() {
         panic!("expected OPEN");
     };
     assert_eq!(body_zstd_marker(&open), None);
-    assert_eq!(fixture.body_zstd_streams(), [0; 4]);
+    assert_eq!(fixture.body_zstd_streams(), [0; 5]);
 }
 
 /// The answer after a wait for capacity comes from the retried request, so it
