@@ -9,6 +9,7 @@
 mod client;
 mod codec;
 mod handshake;
+mod quic_io;
 mod server;
 mod socket;
 mod target;
@@ -16,6 +17,8 @@ mod tcp;
 mod tls;
 mod udp;
 pub use udp::grow_udp_buffers;
+
+pub use quic_io::quic_runtime;
 
 pub use client::{connect, connect_with_profile};
 pub use server::{Handler, Incoming, Place, Server};
