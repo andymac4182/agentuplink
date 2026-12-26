@@ -96,8 +96,9 @@ HTTP/1.1 alone carries one exchange at a time, so a relay would need a
 connection for each open device socket, and there can be thousands. One
 WebSocket with HTTP/2 inside it avoids that.
 
-Each stream may have 384 KiB under way over TCP, and 258 KiB over HTTP/3. A
-stream that nobody reads holds no more than that, and never holds up another.
+Each stream may have 384 KiB under way over TCP. Over HTTP/3 it is 258 KiB, and
+less while many are unread. A stream that nobody reads holds no more than that,
+and never holds up another.
 
 A relay reads the first byte of a TCP connection to tell them apart. It closes
 a connection for one that it does not accept. A TCP peer that stops answering
