@@ -32,6 +32,10 @@ pub struct ServiceConfig {
     /// Everything has a name one label below it: `<tenant>.<domain>`,
     /// `<name>--<tenant>.<domain>` and `relay.<domain>`.
     pub domain: String,
+    /// The group of relays this one is in, when several groups with a store
+    /// each share the domain.  Its connectors open their sessions at
+    /// `<group>--relay.<domain>`, which no tenant's address can be.
+    pub group: Option<String>,
     #[serde(default = "default_bind")]
     pub bind: SocketAddr,
     /// The port clients use, when a forwarder changes it.
@@ -201,6 +205,15 @@ impl ServiceConfig {
                 "public.domain must be a lower-case domain name",
             ));
         }
+        if self.group.as_ref().is_some_and(|group| {
+            !is_label(group)
+                || group.contains(SEPARATOR)
+                || group.len() > tunnel_catalog::MAX_ADDRESS_NAME
+        }) {
+            return Err(ConfigError(
+                "public.group must be a short lower-case name without two hyphens in a row",
+            ));
+        }
         if self.public_port == 0 {
             return Err(ConfigError("public.public_port must not be 0"));
         }
@@ -258,7 +271,11 @@ impl ServiceConfig {
     /// The name device keys are proven to.
     #[must_use]
     pub fn relay_host(&self) -> String {
-        format!("{RELAY_LABEL}.{}", self.domain)
+        let label = self.group.as_ref().map_or_else(
+            || RELAY_LABEL.to_owned(),
+            |group| address_label(group, RELAY_LABEL),
+        );
+        format!("{label}.{}", self.domain)
     }
 
     fn authority(&self, host: &str) -> String {
@@ -417,6 +434,32 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_group_has_a_name_for_its_connectors_that_no_tenant_can_have() {
+        assert_eq!(config("").relay_host(), "relay.t3.example.com");
+        let grouped = config("group = \"eu-2\"\n");
+        grouped.validate().unwrap();
+        assert_eq!(grouped.relay_host(), "eu-2--relay.t3.example.com");
+        assert_eq!(
+            grouped.control_url(),
+            format!(
+                "wss://eu-2--relay.t3.example.com{}",
+                crate::tunnels::CONTROL_PATH
+            )
+        );
+        // Tenants and their addresses keep their names in every group.
+        assert_eq!(grouped.origin("home"), "https://home.t3.example.com");
+        let host = grouped.relay_host();
+        let (_, tenant) = split_label(grouped.label_of(&host).unwrap()).unwrap();
+        assert!(!is_tenant_label(tenant));
+        for group in ["", "EU", "a--b", "a.b", &"a".repeat(64)] {
+            assert!(
+                config(&format!("group = {group:?}\n")).validate().is_err(),
+                "{group}"
+            );
+        }
     }
 
     #[test]

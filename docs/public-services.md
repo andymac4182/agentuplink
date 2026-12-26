@@ -106,6 +106,35 @@ only the terminator can reach, and set `client_ip_header` to the header it puts
 the client's address in. The terminator must pass WebSockets through and keep
 the `Host` header. For CloudFront, see [Behind CloudFront](#behind-cloudfront).
 
+### More relays than one cluster holds
+
+A cluster is a few relays with one Redis, and it stops growing where its Redis
+does. Run several, each with its own Redis, `state_dir` and tenants, under one
+domain and one wildcard certificate, and give each a name:
+
+```toml
+[public]
+domain = "example.com"
+group = "eu-2"
+```
+
+A device of this group then opens its sessions at `eu-2--relay.example.com`
+instead of `relay.example.com`. The device asks for that name each time it
+connects, so nothing changes on it. What stands in front of the groups sends
+each connection to one of them by its host name alone:
+
+| Host name | Goes to |
+| --- | --- |
+| `<group>--relay.example.com` | that group |
+| `<tenant>.example.com` and `<name>--<tenant>.example.com` | the group that has the tenant |
+| `relay.example.com` | the group without a name, if there is one |
+
+No tenant can be called `relay`, so these never meet. Each tenant is in one
+group. Two groups do not know of each other: provision a tenant in one only, and
+let the table in front say which. A group's relays all have the same `group`. A
+relay that has devices may get a name later: the restart ends their sessions,
+and they learn the name as they connect again.
+
 ### A tenant
 
 A tenant is a group of people with their own address, sign-in, keys and devices.

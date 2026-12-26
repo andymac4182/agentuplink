@@ -1,5 +1,5 @@
-//! T3 Connect on two relays of one cluster: a host is connected to one of
-//! them, and requests for it arrive at either.
+//! T3 Connect on several relays of one cluster: a host is connected to one of
+//! them, and requests for it arrive at any.
 
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -31,7 +31,10 @@ use crate::{
     support::{Deployment, ENVIRONMENT_ID, Host, INCARNATION, free_port, start_proxy},
 };
 
-const NODES: [&str; 2] = ["relay-a", "relay-b"];
+fn nodes(count: u8) -> Vec<String> {
+    let name = |n| format!("relay-{}", char::from(b'a' + n));
+    (0..count).map(name).collect()
+}
 
 struct Peer {
     chain: String,
@@ -44,15 +47,15 @@ fn boot(node: &str) -> String {
     format!("{node}-boot")
 }
 
-/// Each relay's certificate and listener for the other, and their CA.
-fn peers() -> (Vec<Peer>, String) {
+/// Each relay's certificate and listener for the others, and their CA.
+fn peers(nodes: &[String]) -> (Vec<Peer>, String) {
     let new_key = || KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("a key");
     let ca_key = new_key();
     let mut ca = CertificateParams::default();
     ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca = ca.self_signed(&ca_key).expect("a CA");
     let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("an issuer");
-    let peers = NODES.map(|node| {
+    let peers = nodes.iter().map(|node| {
         let key = new_key();
         let mut leaf = CertificateParams::new(vec!["localhost".to_owned()]).expect("a name");
         let uri = format!("urn:agent-tunnel:peer:{node}");
@@ -75,12 +78,12 @@ fn peers() -> (Vec<Peer>, String) {
             endpoint: quinn::Endpoint::server(server, any).expect("a peer listener"),
         }
     });
-    (peers.into(), ca.pem())
+    (peers.collect(), ca.pem())
 }
 
-/// Signed membership of both relays.  It lasts for 60 seconds, the longest a
+/// Signed membership of all relays.  It lasts for 60 seconds, the longest a
 /// record may.
-fn bindings(peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBinding> {
+fn bindings(nodes: &[String], peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBinding> {
     let address = |peer: &Peer| peer.endpoint.local_addr().expect("an address");
     let endpoints = PrivateEndpointPolicy::allowlisted(
         ["127.0.0.1"],
@@ -103,7 +106,7 @@ fn bindings(peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBinding> {
             deployment_incarnation: INCARNATION.to_owned(),
             checkpoint_version: 1,
             nonce: "t3-cluster-test-nonce".to_owned(),
-            minimum_versions: NODES.map(|node| (node.to_owned(), 1)).into(),
+            minimum_versions: nodes.iter().map(|node| (node.clone(), 1)).collect(),
             issued_at: from,
             not_before: from,
             expires_at: from + chrono::Duration::seconds(30),
@@ -112,7 +115,7 @@ fn bindings(peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBinding> {
     verifier
         .verify_checkpoint(&checkpoint, "t3-cluster-test-nonce", now)
         .expect("a valid checkpoint");
-    NODES
+    nodes
         .iter()
         .zip(peers)
         .map(|(node, peer)| {
@@ -122,7 +125,7 @@ fn bindings(peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBinding> {
                     schema_version: MEMBERSHIP_SCHEMA_VERSION,
                     deployment_id: "t3".to_owned(),
                     deployment_incarnation: INCARNATION.to_owned(),
-                    node_id: (*node).to_owned(),
+                    node_id: node.clone(),
                     record_version: 1,
                     roles: vec![RELAY_PEER_ROLE.to_owned()],
                     peer_endpoint: address(peer).to_string(),
@@ -144,31 +147,32 @@ fn bindings(peers: &[Peer]) -> BTreeMap<String, VerifiedPeerBinding> {
                 .expect("a valid record")
                 .bind_peer(node, &boot(node), &spki, now)
                 .expect("a binding");
-            ((*node).to_owned(), binding)
+            (node.clone(), binding)
         })
         .collect()
 }
 
-/// Two relays that serve one deployment.
-pub struct Pair {
+/// Relays that serve one deployment together.
+pub struct Relays {
     relays: Vec<(Service, RunningRelay)>,
     /// Where each serves T3 Connect.
     pub addresses: Vec<SocketAddr>,
 }
 
-impl Pair {
-    /// Replace the deployment's relay.  Connections of its connectors go to
-    /// both in turn.
-    pub async fn start(deployment: &mut Deployment) -> Self {
+impl Relays {
+    /// Replace the deployment's relay with `count`.  Connections of its
+    /// connectors go to each in turn.
+    pub async fn start(deployment: &mut Deployment, count: u8) -> Self {
         deployment.stop_relay().await;
-        let (peers, ca) = peers();
-        let bindings = Arc::new(bindings(&peers));
-        let mut pair = Self {
+        let nodes = nodes(count);
+        let (peers, ca) = peers(&nodes);
+        let bindings = Arc::new(bindings(&nodes, &peers));
+        let mut all = Self {
             relays: Vec::new(),
             addresses: Vec::new(),
         };
-        for (index, node) in NODES.into_iter().enumerate() {
-            let (peer, other) = (&peers[index], &peers[1 - index]);
+        for (index, node) in nodes.iter().enumerate() {
+            let peer = &peers[index];
             let mut config = deployment.config.clone();
             node.clone_into(&mut config.node_id);
             config.boot_id = boot(node);
@@ -187,8 +191,9 @@ impl Pair {
                 )
                 .expect("peer TLS"),
             );
-            let pins = ApprovedPeerPins::new([spki_sha256_from_der(&other.der).expect("a key")])
-                .expect("pins");
+            let others = peers.iter().filter(|other| other.der != peer.der);
+            let pins = others.map(|other| spki_sha256_from_der(&other.der).expect("a key"));
+            let pins = ApprovedPeerPins::new(pins).expect("pins");
             let limits = PeerTransportLimits::default();
             let known = bindings.clone();
             let runtime = PeerRuntime::new(
@@ -206,7 +211,7 @@ impl Pair {
                         binding.ok_or_else(|| PeerRuntimeError::Membership("unknown".to_owned()))
                     }
                 }),
-                node,
+                node.clone(),
                 boot(node),
             );
             let mut start = beside::listeners(&config);
@@ -232,11 +237,19 @@ impl Pair {
             let service = public::start_with_store(&config, &relay, catalog, store)
                 .await
                 .expect("T3 Connect");
-            pair.addresses.push(service.address());
-            pair.relays.push((service, relay));
+            all.addresses.push(service.address());
+            all.relays.push((service, relay));
         }
-        deployment.proxy = start_proxy(pair.addresses.iter().map(SocketAddr::port).collect()).await;
-        pair
+        deployment.proxy = start_proxy(all.addresses.iter().map(SocketAddr::port).collect()).await;
+        all
+    }
+
+    /// Stop the first as an update does; the others go on.
+    async fn stop_one(&mut self) {
+        self.addresses.remove(0);
+        let (service, relay) = self.relays.remove(0);
+        service.shutdown().await;
+        relay.shutdown().await.expect("relay stops");
     }
 
     pub async fn stop(self) {
@@ -252,7 +265,7 @@ impl Pair {
 async fn a_host_on_one_relay_is_reached_through_another() {
     let mut deployment = Deployment::direct(OWN_LISTENERS).await;
     deployment.add("home", "").await;
-    let pair = Pair::start(&mut deployment).await;
+    let pair = Relays::start(&mut deployment, 2).await;
     deployment.until_status("home", StatusCode::OK).await;
 
     let home = deployment.tenant("home");
@@ -311,5 +324,69 @@ async fn a_host_on_one_relay_is_reached_through_another() {
     running.stop().await;
     host.stop();
     pair.stop().await;
+    deployment.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn hosts_on_eight_relays_are_reached_through_each_and_survive_a_stop() {
+    const RELAYS: u8 = 8;
+    let tenants = ["one", "two", "three", "four"];
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    for tenant in tenants {
+        deployment.add(tenant, "").await;
+    }
+    // The hosts' connectors are told to open their sessions at the group's
+    // own name, and prove their keys to it.
+    let table = deployment.config.public.as_mut().expect("the table");
+    table.group = Some("eu-2".to_owned());
+    assert!(table.control_url().starts_with("wss://eu-2--relay."));
+    let mut relays = Relays::start(&mut deployment, RELAYS).await;
+    for tenant in tenants {
+        deployment.until_status(tenant, StatusCode::OK).await;
+    }
+
+    let mut hosts = Vec::new();
+    for tenant in tenants {
+        let tenant = deployment.tenant(tenant);
+        let session = tenant.session("ann").await;
+        let host = Host::start(&tenant.relay_url).await;
+        let linked = link(&tenant, &session, &host).await;
+        let running = connector(&tenant, &linked);
+        running.ready().await;
+        hosts.push((hostname(&linked), host, running));
+    }
+
+    // Seven of the eight do not hold the host's connection.
+    let seen_everywhere = async |addresses: &[SocketAddr]| {
+        for (name, ..) in &hosts {
+            for address in addresses {
+                let request = Request::get("/seen").header(header::HOST, name);
+                let answer = deployment.send_to(*address, name, request, "").await;
+                if answer.status != StatusCode::OK {
+                    return Err((name.clone(), *address, answer.status));
+                }
+            }
+        }
+        Ok(())
+    };
+    seen_everywhere(&relays.addresses).await.expect("reached");
+
+    // Each host whose relay stops finds another by itself.
+    relays.stop_one().await;
+    let survivors = relays.addresses.clone();
+    let back = tokio::time::timeout(Duration::from_secs(20), async {
+        while seen_everywhere(&survivors).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    back.await
+        .expect("every host is reached through every relay again");
+
+    for (_, host, running) in hosts {
+        running.stop().await;
+        host.stop();
+    }
+    relays.stop().await;
     deployment.stop().await;
 }
