@@ -3,7 +3,7 @@
 One bounded RESP2 transport for Redis and Valkey: connections that many callers share in batches, and connections that one caller has alone. Nothing in production uses it yet.
 
 ```rust
-let (endpoint, login) = Endpoint::from_url("rediss://user:password@host/0", Some(tls))?;
+let (endpoint, login) = Endpoint::from_url(&url, Some(tls))?; // rediss://…
 let factory = Arc::new(Factory::new(endpoint, login, my_check, ConnectConfig::default()));
 
 // Many callers, one connection.
