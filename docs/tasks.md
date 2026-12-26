@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T16:51:58+10:00
+Last updated: 2026-12-26T16:57:40+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1674,6 +1674,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | --- | --- | --- | --- | --- | --- |
 | PERF-01 | Share bounded transport primitives and test fixtures with mount-rs. Reduce copying, owner lookups and Redis round trips. | in progress | Codex | [Scope and reruns](shared-mesh.md). Test all shared packages, both consumers, real Redis and delayed and impaired peer streams. Rerun the full workspace and hosted M7, rotation and adapter gates before carrying forward any affected historical verification. | — |
 | PERF-02 | Share raw 9P fields without changing either filesystem profile. | implemented awaiting verification | Codex | [Scope](shared-mesh.md). Re-encode the shared fixtures in both codecs at every split and run both package suites. Keep the profile-specific UTF-8 and qid checks. Rerun filesystem acceptance before renewing its historical verification. | — |
+| PERF-03 | Keep large CONNECT-UDP datagrams working on macOS. | implemented awaiting verification | Codex | The default 9,216-byte send buffer returned EMSGSIZE at 65,507 bytes. The new socket regression and the existing full-size relay exchange passed on macOS. See [checks](shared-mesh.md). Confirm the complete public suite and hosted OS jobs. | — |
 
 ## Updating rules
 
@@ -5243,3 +5244,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T16:31:25+10:00 | CONN-02, CONN-03, CONN-04 | new scope | What CONN-01 leaves out: HTTP/3, the relay's HTTP proxy, and credentials for servers. |
 | 2026-12-26T16:45:18+10:00 | PERF-01 | new scope | Share tested mesh primitives, reduce redundant work and verify behavior across delayed peer paths. |
 | 2026-12-26T16:51:58+10:00 | PERF-02 | new scope | Factor out the common 9P byte layout and test the two adapters independently. |
+| 2026-12-26T16:54:26+10:00 | PERF-03 | new scope | The CONNECT-UDP test timed out on macOS. Reproduced the local socket limit outside the tunnel. |
+| 2026-12-26T16:57:40+10:00 | PERF-03 | evidence | 19 connector tests passed. The public UDP test passed with 0, 1, 1,200, 9,000 and 65,507 bytes after sizing the two sending sockets individually. |

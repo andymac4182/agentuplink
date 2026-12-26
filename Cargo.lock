@@ -4256,6 +4256,7 @@ dependencies = [
  "rcgen",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-util",
  "tunnel-http-bridge",

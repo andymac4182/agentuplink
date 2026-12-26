@@ -290,7 +290,7 @@ async fn associate(
     at: SocketAddr,
     target: Target,
 ) -> Result<(), CliError> {
-    let socket = UdpSocket::bind(at)
+    let socket = tunnel_connector::bind_udp(at)
         .await
         .map_err(|error| bound(at, &error))?;
     let socket = Arc::new(socket);
@@ -320,7 +320,11 @@ async fn associate(
             }
         };
         // What does not fit is lost, as on any network.
-        let _ = exchange.try_send(buffer[..length].to_vec());
+        // Reserve before copying. A full queue drops a datagram without
+        // allocating storage for a payload it cannot accept.
+        if let Ok(slot) = exchange.try_reserve() {
+            slot.send(buffer[..length].to_vec());
+        }
     }
 }
 
