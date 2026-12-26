@@ -2,10 +2,12 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
+use futures_util::task::AtomicWaker;
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -55,35 +57,71 @@ impl Body for WriteBody {
 /// What an opening resolves to: the body to read from, or why there is none.
 type Opening = Pin<Box<dyn Future<Output = Result<ReadBody, BoxError>> + Send>>;
 
+/// The tasks that wait for an opening.  The two halves of a split
+/// [`TunnelIo`] can be two tasks, and a future wakes only the last one that
+/// polled it, so the opening wakes both through this.
+#[derive(Default)]
+struct Waiters {
+    reader: AtomicWaker,
+    writer: AtomicWaker,
+}
+
+impl Wake for Waiters {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.reader.wake();
+        self.writer.wake();
+    }
+}
+
+/// Which half of the stream polls.
+#[derive(Clone, Copy)]
+enum Half {
+    Reader,
+    Writer,
+}
+
 /// The side of a [`TunnelIo`] that is read.
 ///
-/// | state     | event                    | next                         |
-/// |-----------|--------------------------|------------------------------|
-/// | `Opening` | the other side took it   | `Open`                       |
-/// | `Opening` | it did not               | `Refused`, reported once     |
+/// | state     | event                    | next                          |
+/// |-----------|--------------------------|-------------------------------|
+/// | `Opening` | the other side took it   | `Open`                        |
+/// | `Opening` | it did not               | `Refused`, the reason is told |
+/// | `Refused` | any read or write        | `Refused`, `BrokenPipe`       |
 enum ReadSide {
-    Opening(Opening),
+    Opening(Opening, Arc<Waiters>),
     Open(ReadBody),
     Refused,
 }
 
 impl ReadSide {
-    /// Drive the opening.  Ready once it has ended; an error is reported to
-    /// whoever sees it first.
-    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Self::Opening(opening) = self else {
-            return Poll::Ready(Ok(()));
-        };
-        match ready!(opening.as_mut().poll(cx)) {
-            Ok(body) => {
-                *self = Self::Open(body);
-                Poll::Ready(Ok(()))
+    /// Drive the opening.  Ready once it has ended.  Why it failed is told to
+    /// whoever sees it first, and everyone after that gets `BrokenPipe`.
+    fn poll_open(&mut self, half: Half, cx: &mut Context<'_>) -> Poll<io::Result<&mut ReadBody>> {
+        if let Self::Opening(opening, waiters) = self {
+            match half {
+                Half::Reader => waiters.reader.register(cx.waker()),
+                Half::Writer => waiters.writer.register(cx.waker()),
             }
-            Err(error) => {
-                *self = Self::Refused;
-                Poll::Ready(Err(io::Error::other(error)))
+            let both = Waker::from(Arc::clone(waiters));
+            let opened = ready!(opening.as_mut().poll(&mut Context::from_waker(&both)));
+            // Whoever polled now goes on.  The other half may still sleep.
+            both.wake();
+            match opened {
+                Ok(body) => *self = Self::Open(body),
+                Err(error) => {
+                    *self = Self::Refused;
+                    return Poll::Ready(Err(io::Error::other(error)));
+                }
             }
         }
+        Poll::Ready(match self {
+            Self::Open(body) => Ok(body),
+            Self::Opening(..) | Self::Refused => Err(broken()),
+        })
     }
 }
 
@@ -139,7 +177,7 @@ impl TunnelIo {
             Ok(body.map_err(Into::into).boxed_unsync())
         };
         Self {
-            read: ReadSide::Opening(Box::pin(opening)),
+            read: ReadSide::Opening(Box::pin(opening), Arc::default()),
             pending: Bytes::new(),
             ended: false,
             write: PollSender::new(write),
@@ -177,10 +215,7 @@ impl AsyncRead for TunnelIo {
             if self.ended {
                 return Poll::Ready(Ok(()));
             }
-            ready!(self.read.poll_open(cx))?;
-            let ReadSide::Open(read) = &mut self.read else {
-                return Poll::Ready(Err(broken()));
-            };
+            let read = ready!(self.read.poll_open(Half::Reader, cx))?;
             match ready!(Pin::new(read).poll_frame(cx)) {
                 None => self.ended = true,
                 Some(Ok(frame)) => {
@@ -211,11 +246,11 @@ impl AsyncWrite for TunnelIo {
             return Poll::Ready(Ok(0));
         }
         // Until the other side has answered, nothing else may be reading.
-        let opened = self.read.poll_open(cx)?;
+        let opened = self.read.poll_open(Half::Writer, cx)?.is_ready();
         match ready!(self.write.poll_reserve(cx)) {
             Ok(()) => {}
             // Its body was let go of: the answer that says why is on its way.
-            Err(_) if opened.is_pending() => return Poll::Pending,
+            Err(_) if !opened => return Poll::Pending,
             Err(_) => return Poll::Ready(Err(broken())),
         }
         let take = buf.len().min(MAX_CHUNK);
@@ -352,6 +387,67 @@ mod tests {
         let mut got = String::new();
         stream.read_to_string(&mut got).await.expect("answer");
         assert_eq!(got, "answer");
+    }
+
+    /// The two halves of a split stream are two tasks here.  The writer polls
+    /// the opening last, writes a little and ends, so only the opening itself
+    /// can wake the reader.
+    #[tokio::test]
+    async fn a_split_reader_wakes_when_the_stream_opens() {
+        for opens in [true, false] {
+            let (sender, body) = write_channel();
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            let opening = async move {
+                answered
+                    .await
+                    .map_err(BoxError::from)
+                    .and_then(|answer| answer)
+            };
+            let stream = TunnelIo::opening(opening, sender);
+            let (mut read, mut write) = tokio::io::split(stream);
+            let reader = tokio::spawn(async move {
+                let mut got = String::new();
+                read.read_to_string(&mut got).await.map(|_| got)
+            });
+            tokio::task::yield_now().await;
+            let writer = tokio::spawn(async move { write.write_all(b"small").await });
+            writer.await.expect("join").expect("written ahead");
+            tokio::task::yield_now().await;
+            assert!(!reader.is_finished());
+
+            let (reply, reply_body) = write_channel();
+            let refusal: BoxError = "the reason".into();
+            let ends = if opens { Ok(reply_body) } else { Err(refusal) };
+            assert!(answer.send(ends).is_ok(), "waiting");
+            let _ = reply.send(Bytes::from_static(b"answer")).await;
+            drop(reply);
+            let got = tokio::time::timeout(Duration::from_secs(5), reader)
+                .await
+                .expect("the reader wakes")
+                .expect("join");
+            match got {
+                Ok(got) => assert_eq!((opens, got.as_str()), (true, "answer")),
+                Err(error) => {
+                    assert_eq!((opens, error.to_string().as_str()), (false, "the reason"))
+                }
+            }
+            drop(body);
+        }
+    }
+
+    /// The body of a refused stream may still be held, with room in it.
+    #[tokio::test]
+    async fn a_write_after_a_refusal_fails_at_once() {
+        let (sender, _held) = write_channel();
+        let opening = async { Err::<WriteBody, BoxError>("the reason".into()) };
+        let mut stream = TunnelIo::opening(opening, sender);
+        let error = stream.write_all(b"one").await.expect_err("refused");
+        assert_eq!(error.to_string(), "the reason");
+        for _ in 0..=WRITE_QUEUE {
+            let write = tokio::time::timeout(Duration::from_secs(5), stream.write_all(b"two"));
+            let error = write.await.expect("at once").expect_err("still refused");
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        }
     }
 
     #[tokio::test]

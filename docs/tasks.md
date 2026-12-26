@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T19:40:00+10:00
+Last updated: 2026-12-26T19:45:00+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5259,3 +5259,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T18:52:00+10:00 | MPATH-02 | defect | Codex's recheck: a request that a stopping relay reset unseen was told `not_dispatched` and recorded as unknown. |
 | 2026-12-26T18:52:00+10:00 | WAIT-02 | new scope | The exit's permission check cost forwarded requests a second trip. |
 | 2026-12-26T19:40:00+10:00 | WAIT-03 | new scope | An upload over 16 KiB waited a trip between relays. |
+| 2026-12-26T19:45:00+10:00 | WAIT-01 and WAIT-02 | defect | Codex's review of 2016ab59, all fixed: the public `Tunnels::open` had changed, a reader on a split stream could sleep through its opening, a write after a refusal could seem to succeed, and every interrupted forwarded POST waited up to 500 ms for a refusal that could not come. |

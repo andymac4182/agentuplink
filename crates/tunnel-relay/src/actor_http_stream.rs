@@ -133,6 +133,8 @@ enum StatusGrace {
 pub(crate) struct HttpStreamState {
     /// Peer reserved the start of this stream before the owner sent OPEN.
     pub(super) reserved_open: Option<tunnel_protocol::http_open::InitialRequest>,
+    /// Such a stream's OPENED has yet to come.
+    pub(super) undecided: Option<super::UndecidedOpen>,
     chunks: VecDeque<Vec<u8>>,
     /// Fixed by OPEN. Credit advances by the bytes the reader consumes.
     receive_window: usize,
@@ -920,6 +922,7 @@ impl HttpStreamState {
         (
             Self {
                 reserved_open: None,
+                undecided: None,
                 chunks: VecDeque::new(),
                 receive_window,
                 buffered: 0,

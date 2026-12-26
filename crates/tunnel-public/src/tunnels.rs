@@ -25,8 +25,8 @@ use tunnel_catalog::{
 };
 use tunnel_connector::{
     CONNECT_PATH, ConnectorConfiguration, DeviceRequest, LoopbackOrigin, ORIGIN_PATH, PROFILE_ID,
-    STREAM_PATH, TARGET_HEADER, Target, TunnelIo, bridge_config, certificate_pem, profile,
-    write_channel,
+    STREAM_PATH, TARGET_HEADER, Target, TunnelIo, WriteBody, bridge_config, certificate_pem,
+    profile, write_channel,
 };
 use tunnel_http_bridge::BridgeConfig;
 use tunnel_http_forward::Profile;
@@ -366,24 +366,32 @@ impl Tunnels {
     }
 
     /// Open one byte stream to the service on a device.
+    pub async fn open(&self, tunnel_id: Uuid) -> Result<TunnelIo, TunnelError> {
+        let (sender, body) = write_channel();
+        let answer = self.answer_to_open(tunnel_id, body).await?;
+        Ok(TunnelIo::new(answer, sender))
+    }
+
+    /// As [`Self::open`], for a caller that has something to write already.
     ///
-    /// It can be written at once, and what is written goes along instead of
-    /// waiting for the device's answer.  The device passes none of it on
+    /// What is written goes along instead of waiting for the device's answer.  The device passes none of it on
     /// before it has checked the request and reached its service.  A
     /// [`TunnelError`] comes out of the first read or write that sees it.
-    pub fn open(self: &Arc<Self>, tunnel_id: Uuid) -> TunnelIo {
+    pub(crate) fn open_ahead(self: &Arc<Self>, tunnel_id: Uuid) -> TunnelIo {
         let (sender, body) = write_channel();
         let tunnels = Arc::clone(self);
-        let answer = async move {
-            let request = Request::post(STREAM_PATH);
-            let response = tunnels.call(tunnel_id, request, Body::new(body)).await?;
-            let status = response.status();
-            if status == StatusCode::OK {
-                return Ok(response.into_body());
-            }
-            Err(refusal(tunnel_id, status, code_of(response).await).into())
-        };
+        let answer = async move { Ok(tunnels.answer_to_open(tunnel_id, body).await?) };
         TunnelIo::opening(answer, sender)
+    }
+
+    async fn answer_to_open(&self, tunnel_id: Uuid, body: WriteBody) -> Result<Body, TunnelError> {
+        let request = Request::post(STREAM_PATH);
+        let response = self.call(tunnel_id, request, Body::new(body)).await?;
+        let status = response.status();
+        if status == StatusCode::OK {
+            return Ok(response.into_body());
+        }
+        Err(refusal(tunnel_id, status, code_of(response).await))
     }
 
     /// Tell a connected device where its service listens now.  One that is not

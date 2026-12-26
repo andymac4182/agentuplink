@@ -506,6 +506,7 @@ pub(crate) struct ActorReader {
     stream_id: u64,
     operation_id: String,
     status: watch::Receiver<Option<ResultDetail>>,
+    open_refusal: crate::actor::StreamOpenRefusal,
     /// The actor's record of the connector RESET.  A read that finds the
     /// stream already released consults it, so an accepted RESET is never
     /// reported as a carrier loss (task row M8-C14).
@@ -577,15 +578,20 @@ async fn accepted_peer_reset(
 async fn detail_with_status(
     reason: u16,
     status: &mut watch::Receiver<Option<ResultDetail>>,
+    open_refusal: &crate::actor::StreamOpenRefusal,
 ) -> ResetDetail {
     let current = status.borrow().clone();
     let detail = match current {
         Some(detail) => Some(detail),
-        None => tokio::time::timeout(RESULT_STATUS_GRACE, status.wait_for(Option::is_some))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .and_then(|value| value.clone()),
+        // A refused OPEN has no status: its refusal is the explanation.
+        None => tokio::select! {
+            biased;
+            value = status.wait_for(Option::is_some) => {
+                value.ok().and_then(|value| value.clone())
+            }
+            () = open_refusal.refused() => None,
+            () = tokio::time::sleep_until(open_refusal.grace_ends()) => None,
+        },
     };
     detail
         .and_then(|detail| detail_from_status(&detail.code, &detail.execution))
@@ -602,7 +608,8 @@ impl CarrierReader for ActorReader {
         async move {
             loop {
                 if let Some(reason) = self.pending_reset {
-                    let detail = detail_with_status(reason, &mut self.status).await;
+                    let detail =
+                        detail_with_status(reason, &mut self.status, &self.open_refusal).await;
                     self.pending_reset = None;
                     self.last_reset_reason = Some(reason);
                     return CarrierEvent::Reset(detail);
@@ -695,11 +702,13 @@ fn carriers(
     let closed = base.closed.clone();
     let mut status = result_status.clone();
     let reader_peer_reset = peer_reset.clone();
+    let open_refusal = base.open_refusal_handle();
+    let reader_refusal = Arc::clone(&open_refusal);
     let task = tokio::spawn(async move {
         let Some(peer) = accepted_peer_reset(closed, peer_reset).await else {
             return;
         };
-        let detail = detail_with_status(peer.reason, &mut status).await;
+        let detail = detail_with_status(peer.reason, &mut status, &open_refusal).await;
         notifier.notify(SignaledReset {
             detail,
             after_fin: peer.after_fin,
@@ -719,6 +728,7 @@ fn carriers(
             stream_id: base.stream_id,
             operation_id: base.operation_id,
             status: result_status,
+            open_refusal: reader_refusal,
             peer_reset: reader_peer_reset,
             signal,
             pending: None,
@@ -1108,9 +1118,6 @@ pub(crate) struct PeerHopWriter {
     /// On the owner, the stream's published OPEN refusal: a RESET of a
     /// refused stream is preceded by a `Refused` record (task row M6-C213).
     open_refusal: Option<crate::actor::StreamOpenRefusal>,
-    /// The request may have gone to the exit before its OPENED, so a RESET
-    /// can arrive before the refusal that explains it.
-    refusal_may_follow: bool,
 }
 
 /// Relays this relay's freeze state to the peer over one hop.
@@ -1145,10 +1152,8 @@ impl PeerHopWriter {
     pub(crate) fn with_open_refusal(
         mut self,
         open_refusal: crate::actor::StreamOpenRefusal,
-        may_follow_reset: bool,
     ) -> Self {
         self.open_refusal = Some(open_refusal);
-        self.refusal_may_follow = may_follow_reset;
         self
     }
 
@@ -1262,13 +1267,11 @@ impl CarrierWriter for PeerHopWriter {
     fn reset(&mut self, detail: ResetDetail) -> impl Future<Output = ()> + Send {
         let commands = self.commands.clone();
         let refusal = self.open_refusal.clone();
-        // The same bounded wait as `explain_interruption` for a local call.
-        let wait = self.refusal_may_follow
-            && detail.code == HttpErrorCode::StreamInterrupted
+        let uncertain = detail.code == HttpErrorCode::StreamInterrupted
             && detail.execution == Execution::Unknown;
         async move {
             let refused = match refusal {
-                Some(refusal) if wait => refusal.wait(RESULT_STATUS_GRACE).await,
+                Some(refusal) if uncertain => refusal.wait().await,
                 Some(refusal) => refusal.get().copied(),
                 None => None,
             };
@@ -1901,7 +1904,6 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             shared: Arc::clone(&shared),
             commands,
             open_refusal: None,
-            refusal_may_follow: false,
         },
         PeerHopReader {
             shared: Arc::clone(&shared),
@@ -3622,8 +3624,11 @@ async fn explain_interruption<B>(
     result_status: &watch::Receiver<Option<ResultDetail>>,
 ) -> Option<Response> {
     let uncertain = interrupted_with_unknown_outcome(response);
+    // Besides a refusal, this gives the proof that nothing ran time to come.
     let refusal = if uncertain && fixed_post {
-        open_refusal.wait(RESULT_STATUS_GRACE).await
+        let told = open_refusal.refused();
+        let _ = tokio::time::timeout_at(open_refusal.grace_ends(), told).await;
+        open_refusal.get().copied()
     } else {
         open_refusal.get().copied()
     };
@@ -4165,10 +4170,7 @@ pub(crate) async fn handle_peer_http_stream(
     let (hop_writer, hop_reader, hop) = spawn_peer_hop(send, recv, deadline, aggregate);
     // A refused OPEN is told to the ingress before this direction's RESET
     // (task row M6-C213).
-    let hop_writer = hop_writer.with_open_refusal(
-        registration.base.open_refusal_handle(),
-        matches!(opening, HttpOpening::FixedPost(_)),
-    );
+    let hop_writer = hop_writer.with_open_refusal(registration.base.open_refusal_handle());
     // Publish the owner end of this hop's live pair for the duration of the
     // exchange, so simultaneity is observable before the record exists
     // (task row M8-C22).
@@ -4324,18 +4326,23 @@ mod tests {
             code: HttpErrorCode::StreamInterrupted.as_str().to_owned(),
             execution: Execution::NotDispatched.as_str().to_owned(),
         };
+        let refusal = crate::actor::StreamOpenRefusal::default();
         let (tx, mut status) = watch::channel(None);
-        let (detail, ()) = tokio::join!(detail_with_status(stale, &mut status), async {
+        let (detail, ()) = tokio::join!(detail_with_status(stale, &mut status, &refusal), async {
             tokio::time::sleep(RESULT_STATUS_GRACE / 2).await;
             tx.send(Some(proof.clone())).expect("late control");
         });
         assert_eq!(detail.code, HttpErrorCode::StreamInterrupted);
         assert_eq!(detail.execution, Execution::NotDispatched);
         assert_eq!(reset_reason_for(detail), reset_reason::ADAPTER_FAILURE);
-        assert_eq!(detail_with_status(stale, &mut status).await, detail);
+        assert_eq!(
+            detail_with_status(stale, &mut status, &refusal).await,
+            detail
+        );
 
+        let refusal = crate::actor::StreamOpenRefusal::default();
         let (tx, mut status) = watch::channel(None);
-        let (missing, ()) = tokio::join!(detail_with_status(stale, &mut status), async {
+        let (missing, ()) = tokio::join!(detail_with_status(stale, &mut status, &refusal), async {
             tokio::time::sleep(RESULT_STATUS_GRACE * 2).await;
             tx.send(Some(proof)).expect("too late");
         });
@@ -4346,7 +4353,10 @@ mod tests {
             execution: Execution::NotDispatched.as_str().to_owned(),
         }))
         .expect("unknown status");
-        assert_eq!(detail_with_status(stale, &mut status).await, missing);
+        assert_eq!(
+            detail_with_status(stale, &mut status, &refusal).await,
+            missing
+        );
         // The owner translates a device reset into a peer hop record.
         // Preserve dispatch knowledge exactly in both directions.
         for verdict in [detail, missing] {
@@ -5233,7 +5243,7 @@ mod tests {
             if let Some(code) = refusal {
                 published.set(code).expect("set once");
             }
-            let mut writer = writer.with_open_refusal(published, false);
+            let mut writer = writer.with_open_refusal(published);
             writer
                 .reset(ResetDetail {
                     code: HttpErrorCode::StreamInterrupted,
@@ -5252,37 +5262,94 @@ mod tests {
         }
     }
 
-    /// A forwarded POST can leave before its OPENED, so the exit's reset of
-    /// the early bytes can come before the refusal that explains it. The
-    /// owner waits a bounded time for that refusal, only for such a POST.
+    /// A forwarded request can leave before its OPENED, so the exit's reset
+    /// of the early bytes can come before the refusal that explains it. The
+    /// owner waits for that refusal only while the OPENED has yet to come,
+    /// and with one deadline for all its waits.
     #[tokio::test(start_paused = true)]
-    async fn wait02_a_refusal_that_follows_the_reset_of_an_early_post_is_told() {
-        for (early, arrives, expected) in [
-            (true, RESULT_STATUS_GRACE / 2, Some("DEVICE_REJECTED")),
-            (true, RESULT_STATUS_GRACE * 2, None),
-            (false, RESULT_STATUS_GRACE / 2, None),
+    async fn wait02_only_an_undecided_early_request_waits_for_its_refusal() {
+        use crate::actor::{StreamOpenRefusal, UndecidedOpen};
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Refused,
+            Opened,
+            Nothing,
+        }
+        let half = RESULT_STATUS_GRACE / 2;
+        let told = Some("DEVICE_REJECTED");
+        for (early, status_wait, then, expected, waited) in [
+            // Reservations off, or no offer: no early bytes, so no wait.
+            (false, Duration::ZERO, Then::Nothing, None, Duration::ZERO),
+            // A real late refusal.
+            (true, Duration::ZERO, Then::Refused, told, half),
+            // The OPENED comes meanwhile: the reset had another cause.
+            (true, Duration::ZERO, Then::Opened, None, half),
+            (
+                true,
+                Duration::ZERO,
+                Then::Nothing,
+                None,
+                RESULT_STATUS_GRACE,
+            ),
+            // The wait for a status before it has used up some of the time.
+            (true, half, Then::Nothing, None, half),
         ] {
+            let case = format!("early {early}, {status_wait:?} used, {then:?}");
             let (writer, mut pair) = refusal_hop_pair();
-            let published = crate::actor::StreamOpenRefusal::default();
-            let late = published.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(arrives).await;
-                let _ = late.set("DEVICE_REJECTED");
+            let refusal = StreamOpenRefusal::default();
+            let undecided = early.then(|| UndecidedOpen::new(&refusal));
+            let _ = refusal.grace_ends();
+            tokio::time::sleep(status_wait).await;
+            let later = Arc::clone(&refusal);
+            let decision = tokio::spawn(async move {
+                tokio::time::sleep(half).await;
+                match then {
+                    Then::Refused => later.set("DEVICE_REJECTED").expect("set once"),
+                    Then::Opened => drop(undecided),
+                    // As when the session still knows nothing.
+                    Then::Nothing => std::mem::forget(undecided),
+                }
             });
-            let mut writer = writer.with_open_refusal(published, early);
+            let started = tokio::time::Instant::now();
+            let mut writer = writer.with_open_refusal(refusal);
             writer
                 .reset(ResetDetail {
                     code: HttpErrorCode::StreamInterrupted,
                     execution: Execution::Unknown,
                 })
                 .await;
+            assert!(
+                started.elapsed().abs_diff(waited) < Duration::from_millis(5),
+                "{case}"
+            );
             assert!(matches!(
                 pair.receiver_reader.next().await,
                 CarrierEvent::Reset(_)
             ));
-            let told = pair._receiver.open_refusal_handle().get().copied();
-            assert_eq!(told, expected, "early {early}, after {arrives:?}");
+            let sent = pair._receiver.open_refusal_handle().get().copied();
+            assert_eq!(sent, expected, "{case}");
+            decision.await.expect("join");
         }
+        // Already open when the reset comes.
+        let refusal = StreamOpenRefusal::default();
+        drop(UndecidedOpen::new(&refusal));
+        let started = tokio::time::Instant::now();
+        assert_eq!(refusal.wait().await, None);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// The refusal also ends the wait for a status that will not come.
+    #[tokio::test(start_paused = true)]
+    async fn wait02_a_refusal_ends_the_wait_for_a_status() {
+        let (_tx, mut status) = watch::channel(None);
+        let refusal = crate::actor::StreamOpenRefusal::default();
+        let started = tokio::time::Instant::now();
+        let reason = reset_reason::PROTOCOL;
+        let _ = tokio::join!(detail_with_status(reason, &mut status, &refusal), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            refusal.set("DEVICE_REJECTED").expect("set once");
+        });
+        assert!(started.elapsed() < Duration::from_millis(30));
     }
 
     /// M6-C213 control (Opus review of #237): DATA or FIN after a `Refused`

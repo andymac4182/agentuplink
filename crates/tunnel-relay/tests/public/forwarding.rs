@@ -218,3 +218,55 @@ async fn a_request_goes_along_with_its_connection() {
     running.stop().await;
     deployment.stop().await;
 }
+
+/// Callers of the library's `open` get a stream that is open, or why not.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn the_librarys_open_answers_with_a_stream_or_its_refusal() {
+    use axum::{Router, body::Body, extract::Path, response::IntoResponse, routing::post};
+    use tunnel_public::{
+        jwt::SigningKey,
+        tunnels::{Relay, TunnelError, Tunnels},
+    };
+    use uuid::Uuid;
+
+    let there = Uuid::new_v4();
+    // Stands in for the relay: it echoes for one device and knows no other.
+    let relay = move |Path((device, ..)): Path<(Uuid, Uuid, String)>, body: Body| async move {
+        if device == there {
+            body.into_response()
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"code":"DEVICE_OFFLINE"}"#,
+            )
+                .into_response()
+        }
+    };
+    let consumer = Router::new().route(
+        "/v1/devices/{device}/services/{service}/http/{*path}",
+        post(relay),
+    );
+    let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("the Redis fixture");
+    let namespace = format!("test-{}", Uuid::new_v4().simple());
+    let catalog = tunnel_catalog::RedisCatalog::connect(&redis, &namespace)
+        .await
+        .expect("catalog");
+    let pem = SigningKey::generate_pem().expect("key");
+    let relay = Relay {
+        catalog: Arc::new(catalog),
+        consumer,
+        edge_key: SigningKey::from_pem(&pem).expect("key"),
+        open_timeout: Duration::from_secs(5),
+    };
+    let tunnels = Tunnels::new(Arc::new(relay), Uuid::new_v4());
+
+    let refused = tunnels.open(Uuid::new_v4()).await;
+    assert!(matches!(refused, Err(TunnelError::Down)), "{refused:?}");
+    let mut stream = tunnels.open(there).await.expect("a stream");
+    stream.write_all(b"hello").await.expect("write");
+    stream.shutdown().await.expect("end");
+    let mut got = String::new();
+    stream.read_to_string(&mut got).await.expect("read");
+    assert_eq!(got, "hello");
+}

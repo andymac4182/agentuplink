@@ -391,7 +391,7 @@ impl tower::Service<Uri> for TunnelConnector {
                 .and_then(|host| host.parse().ok())
                 .ok_or(TunnelError::Down)?;
             Ok(TokioIo::new(TunnelConnection {
-                io: tunnels.open(id),
+                io: tunnels.open_ahead(id),
                 line: Line::New,
                 unanswered_later: UnansweredLater::default(),
                 ended: Box::pin(streams.cancelled_owned()),
