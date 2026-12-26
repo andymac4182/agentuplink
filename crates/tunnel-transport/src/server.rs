@@ -982,19 +982,24 @@ where
     S: hyper::service::Service<http::Request<B>, Response = http::Response<ResBody>>,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
-    ResBody: Send + 'static,
+    ResBody: hyper::body::Body + Unpin + Send + 'static,
 {
-    type Response = http::Response<ResBody>;
+    type Response = http::Response<crate::fairness::WatchedBody<ResBody>>;
     type Error = S::Error;
     type Future = std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
     >;
 
     fn call(&self, request: http::Request<B>) -> Self::Future {
+        use crate::fairness::WatchedBody;
         let Some(turnover) = self.turnover.clone() else {
-            return Box::pin(self.inner.call(request));
+            let response = self.inner.call(request);
+            return Box::pin(async move {
+                Ok(response.await?.map(|body| WatchedBody::new(body, None)))
+            });
         };
         turnover.on_request();
+        let work = turnover.work();
         let version = request.version();
         let response = self.inner.call(request);
         Box::pin(async move {
@@ -1010,7 +1015,8 @@ where
                     turnover.goaway.cancel();
                 }
             }
-            Ok(response)
+            drop(work);
+            Ok(response.map(|body| WatchedBody::new(body, Some(turnover))))
         })
     }
 }
@@ -1066,7 +1072,10 @@ const LISTEN_BACKLOG: u32 = 4_096;
 
 /// How long a connection may wait for its handshake to start. A device gives
 /// up after ten seconds, and the handshake has to fit in too.
-const HANDSHAKE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(4);
+///
+/// The public listener's is the same. In a crowd all times up to the longest
+/// patience are taken, and whoever has less would find none.
+const HANDSHAKE_PATIENCE: std::time::Duration = tunnel_rush::PATIENCE;
 
 /// Open a public listener.
 ///
@@ -1328,6 +1337,7 @@ where
     let goaway = turnover
         .as_ref()
         .map_or_else(CancellationToken::new, |turnover| turnover.goaway.clone());
+    let watched = turnover.clone();
     let service = TurnoverService {
         inner: ObserveFirstRequest {
             inner: TowerToHyperService::new(router.into_service()),
@@ -1369,6 +1379,7 @@ where
             |connection| connection.graceful_shutdown(),
             cancel,
             goaway,
+            watched,
             first_request,
             timeouts,
         )
@@ -1380,6 +1391,7 @@ where
         |connection| connection.graceful_shutdown(),
         cancel,
         goaway,
+        watched,
         first_request,
         timeouts,
     )
@@ -1406,6 +1418,7 @@ async fn drive_connection<C, E>(
     graceful: impl Fn(std::pin::Pin<&mut C>),
     cancel: CancellationToken,
     goaway: CancellationToken,
+    turnover: Option<Arc<crate::fairness::ConnectionTurnover>>,
     first_request: CancellationToken,
     timeouts: ListenerTimeouts,
 ) -> Result<(), TransportError>
@@ -1454,6 +1467,19 @@ where
                     graceful(connection.as_mut());
                 }
             }
+            () = without_work(turnover.as_deref(), !phase.awaits_goaway()) => {
+                // To be asked is all that a connection without an open answer
+                // needs. One that was asked and is still here without work is
+                // not waited for.
+                let Ok(next) = phase.on_event(ServedConnectionEvent::Turnover) else {
+                    return Ok(());
+                };
+                phase = next;
+                if let Some(turnover) = &turnover {
+                    turnover.closes_idle();
+                }
+                graceful(connection.as_mut());
+            }
             _ = first_request.cancelled(), if phase == ServedConnectionPhase::PreRequest => {
                 if let Ok(next) = phase.on_event(ServedConnectionEvent::FirstRequest) {
                     phase = next;
@@ -1467,6 +1493,15 @@ where
                 return Ok(());
             }
         }
+    }
+}
+
+/// Never resolves on a listener without turnover.
+async fn without_work(turnover: Option<&crate::fairness::ConnectionTurnover>, asked: bool) {
+    match turnover {
+        Some(turnover) if asked => turnover.still_idle().await,
+        Some(turnover) => turnover.idle_under_pressure().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1518,7 +1553,7 @@ enum ServedConnectionPhase {
     /// At least one request was dispatched: the deadline is disarmed for good.
     Serving,
     /// Turnover asked for a graceful close (HTTP/2 GOAWAY); accepted streams
-    /// run to their end.
+    /// run to their end, as long as there is work on them.
     GoingAway,
 }
 
