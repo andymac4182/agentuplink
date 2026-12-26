@@ -77,8 +77,11 @@ and without a list in turn:
 | 32 | 8.2, 14.4 | 6.2, 10.9 | 1.65 → 0.64 ms | 568 → 1,160 a second |
 
 A call that names an exit on another relay takes 5.4, 7.8 and 0.63 ms of Redis
-there. With an exit or a relay lost halfway through 6 s at 150 calls a second,
-at most one call failed, with a list and without.
+there. With an exit lost halfway through 6 s at 150 calls a second, no call
+failed, with a list or without. With a relay killed halfway, a list changed
+nothing either: taking turns, 128 of 923 calls failed with one and 128 of 895
+without, and 2 of 840 with a list and `"local-first"` (one run each; see the
+table of lost exits and relays below).
 
 ## Which exit a call goes to
 
