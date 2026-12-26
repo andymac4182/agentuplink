@@ -103,10 +103,23 @@ async fn an_app_is_not_told_that_it_used_its_own_invite() {
                 async move {
                     tokio::time::sleep(Duration::from_micros(after)).await;
                     let (app, end) = duplex(1 << 16);
-                    home.serve(end);
+                    let began = std::time::Instant::now();
+                    let served = home.serve(end);
                     let mut http = open(app, invite.machine, key, Some(invite)).await.unwrap();
-                    let answer = ask(&mut http, "").await.map(drop).ok();
-                    answer.ok_or_else(|| http.refusal())
+                    let opened = began.elapsed();
+                    let answer = ask(&mut http, "").await;
+                    if let Err(error) = &answer
+                        && http.refusal().is_none()
+                    {
+                        let there = home.store.approved();
+                        let (tickets, failed) = (http.tickets().len(), began.elapsed());
+                        let ended = tokio::time::timeout(Duration::from_secs(5), served).await;
+                        eprintln!(
+                            "WHY round {round} after {after}: {error:?}, opened {opened:?}, \
+                             failed {failed:?}, tickets {tickets}, ended {ended:?}, {there:?}"
+                        );
+                    }
+                    answer.map(drop).map_err(|_| http.refusal())
                 }
             };
             let (first, again) = tokio::join!(come(0, &key), come(round * 50, &key));
