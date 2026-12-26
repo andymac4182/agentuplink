@@ -76,7 +76,8 @@ const UPLOAD: usize = 200_000;
 const FIXED_POST: usize = 60_000;
 const REPLY: usize = 300_000;
 /// Compresses to more than every buffer between the exit and the consumer.
-const LONG_REPLY: usize = 6 * 1024 * 1024;
+/// Linux takes 6 MiB of it into its sockets.
+const LONG_REPLY: usize = 12 * 1024 * 1024;
 
 fn failed(what: impl Into<String>) -> HarnessError {
     HarnessError::Process(format!("http body compression: {}", what.into()))

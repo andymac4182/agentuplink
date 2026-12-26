@@ -32,15 +32,65 @@ pub use profile::{
 };
 pub use token::{ConnectorToken, ConnectorTokenError, LoopbackOrigin, OriginError, SECRET_LEN};
 
+/// Bind a UDP socket for either end of a CONNECT-UDP forwarding path.
+/// On Apple platforms the default send buffer can be smaller than one
+/// legal datagram. Keep any larger caller or system default intact.
+pub async fn bind_udp(address: std::net::SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    let socket = tokio::net::UdpSocket::bind(address).await?;
+    #[cfg(target_vendor = "apple")]
+    {
+        let options = socket2::SockRef::from(&socket);
+        if options.send_buffer_size()? < MAX_DATAGRAM {
+            options.set_send_buffer_size(MAX_DATAGRAM)?;
+        }
+    }
+    Ok(socket)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn a_full_ipv4_datagram_fits_the_forwarding_socket() {
+    let socket = bind_udp((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .await
+        .unwrap();
+    let data = vec![0x3a; 65_507];
+    let address = socket.local_addr().unwrap();
+    assert_eq!(socket.send_to(&data, address).await.unwrap(), data.len());
+    let mut received = vec![0; MAX_DATAGRAM];
+    let (count, peer) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        socket.recv_from(&mut received),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(peer, address);
+    assert_eq!(&received[..count], data);
+}
+
 /// `POST`: a connector joins with [`EnrollRequest`] and its token's
 /// credential, and gets [`ConnectorConfiguration`].  `{tunnel_id}` follows.
 pub const ENROLL_PATH: &str = "/agentuplink/connectors";
 
 /// What a connector sends when it joins.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnrollRequest {
     /// PEM, signed with the device's own key.
     pub csr: String,
+    /// The newest kind of [`HttpProxyService`] the device can export.  One
+    /// that sends none only carries byte streams; a relay that knows none
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub http_proxy: u32,
+}
+
+/// The kind of [`HttpProxyService`] that this version knows.
+pub const HTTP_PROXY: u32 = 1;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_none(version: &u32) -> bool {
+    *version == 0
 }
 
 /// What a relay tells a connector that joined.
@@ -58,6 +108,20 @@ pub struct ConnectorConfiguration {
     /// The public hostname this device serves.
     pub hostname: String,
     pub origin: LoopbackOrigin,
+    /// Export the same origin as an HTTP proxy service too.  Only for a
+    /// device that offered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_proxy: Option<HttpProxyService>,
+}
+
+/// An `http-proxy-v1` service for the origin of a device that joined, with
+/// the settings any other such service can have.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpProxyService {
+    pub service_id: uuid::Uuid,
+    /// What the service's record in the relay's catalog says.
+    pub options: tunnel_http_forward::proxy::Options,
 }
 
 /// `POST`: a device asks a person for an address with [`JoinRequest`].  The
@@ -99,4 +163,31 @@ pub enum JoinAnswer {
         problem: String,
     },
     Expired,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_from_before_the_proxy_service_still_understand_each_other() {
+        let old: EnrollRequest = serde_json::from_str(r#"{"csr":"pem"}"#).expect("request");
+        assert_eq!(old.http_proxy, 0);
+        let new = EnrollRequest {
+            http_proxy: HTTP_PROXY,
+            ..old
+        };
+        let sent = serde_json::to_value(&new).expect("JSON");
+        assert_eq!(sent, serde_json::json!({"csr": "pem", "httpProxy": 1}));
+
+        let id = uuid::Uuid::nil();
+        let answer = serde_json::json!({
+            "deviceId": id, "serviceId": id, "certificatePem": "", "controlUrl": "",
+            "hostname": "", "origin": LoopbackOrigin::new("127.0.0.1", 1).unwrap(),
+        });
+        let read: ConnectorConfiguration = serde_json::from_value(answer.clone()).expect("answer");
+        assert_eq!(read.http_proxy, None);
+        // What an older device gets is what it always got.
+        assert_eq!(serde_json::to_value(&read).expect("JSON"), answer);
+    }
 }

@@ -57,6 +57,7 @@ pub(crate) fn relay_exports() -> Result<HttpForwardExports> {
 
 fn options() -> Options {
     Options {
+        pass_through: false,
         websockets: true,
         cookies: true,
         request_headers: vec!["x-app-build".to_owned()],

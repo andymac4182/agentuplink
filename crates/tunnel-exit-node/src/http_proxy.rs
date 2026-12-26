@@ -22,7 +22,7 @@ use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Request, Response, Uri, Version};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Incoming};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -33,7 +33,7 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tunnel_http_bridge::{
-    BridgeConfig, ChannelBody, DEFAULT_BODY_QUEUE, HandlerCancellation, websocket,
+    BridgeConfig, ChannelBody, DEFAULT_BODY_QUEUE, HandlerCancellation, PASSED_ERROR, websocket,
 };
 use tunnel_http_forward::proxy::{
     DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES, Options, WORKLOAD_AUTHORIZATION,
@@ -87,7 +87,7 @@ fn is_false(value: &bool) -> bool {
 
 impl HttpProxyConfig {
     fn carries_credentials(&self) -> bool {
-        self.forward_authorization || self.options.cookies
+        self.forward_authorization || self.options.carries_cookies()
     }
 
     /// Validate the fixed-origin or active-active pool configuration.
@@ -118,14 +118,24 @@ impl HttpProxyConfig {
         let invalid = |_| "http proxy limits are invalid";
         let mut bridge = BridgeConfig::default();
         let mut answer_within = RESPONSE_HEAD_TIMEOUT;
+        if self.options.pass_through {
+            // How long an answer may take is the origin's to say.
+            answer_within = tunnel_http_bridge::MAX_DEADLINE;
+        }
         if let Some(seconds) = self.options.timeout_seconds {
             answer_within = Duration::from_secs(seconds.into());
             bridge = bridge.with_deadline(answer_within).map_err(invalid)?;
         }
-        if self.options.websockets {
+        if self.options.websockets || self.options.pass_through {
             // One set of limits serves every request of an export.  The relay
             // still ends an ordinary one at its own deadline.
             bridge = websocket::bridge_config(bridge).map_err(invalid)?;
+        }
+        if answer_within != RESPONSE_HEAD_TIMEOUT {
+            // In place of the device's limit for every other request.
+            bridge = bridge
+                .with_response_head_deadline(answer_within)
+                .map_err(invalid)?;
         }
         let state = Arc::new(Proxy {
             config: self.clone(),
@@ -175,13 +185,21 @@ async fn serve_request(
     }
     let cancel_on_failure = cancellation.clone().drop_guard();
     let config = &proxy.config;
+    let passes = config.options.pass_through;
     let (parts, body) = request.into_parts();
-    reject_device_destination_headers(&parts.headers)?;
+    if !passes {
+        reject_device_destination_headers(&parts.headers)?;
+    }
     if parts.method == http::Method::CONNECT {
         return Err(HttpHandlerError);
     }
     let uri = origin_form_uri(&parts.uri)?;
-    let authorization = workload_authorization(&parts.headers, config.forward_authorization)?;
+    let authorization = if passes && !config.forward_authorization {
+        // An ordinary header here.
+        None
+    } else {
+        workload_authorization(&parts.headers, config.forward_authorization)?
+    };
     // A binding comes only from the authorized OPEN. A caller cannot ask for
     // a connection by header. Keep credential-translating exports single use.
     let scope = parts
@@ -207,7 +225,9 @@ async fn serve_request(
     // A switched connection is never one for the next request.
     let scope = scope.filter(|_| !opening);
     let policy = &proxy.copied.request.headers;
+    let head = parts.method == http::Method::HEAD;
     let mut request = build_upstream_request(parts, body, uri, host, authorization, policy)?;
+    let mut again = Again::of(&request).filter(|_| passes && !opening);
     if opening {
         let headers = request.headers_mut();
         headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
@@ -242,13 +262,48 @@ async fn serve_request(
         }
         // This is the one handoff boundary, for a fresh or reused socket.
         // Even a stale keep-alive failure here is terminal. Never try a
-        // sibling or replay a request that could have reached the service.
-        let response = tokio::select! {
+        // sibling or replay a request that could have reached the service,
+        // but for one that is safe to repeat at a service that passes
+        // requests through, when a connection that answered before closed
+        // without a byte for this one.
+        let received = connection.received.bytes();
+        let mut answer = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(HttpHandlerError),
             result = tokio::time::timeout(proxy.answer_within, connection.sender.send_request(request)) => {
-                result.map_err(|_| HttpHandlerError)?.map_err(|_| HttpHandlerError)?
+                result.map_err(|_| HttpHandlerError)?
             }
+        };
+        if answer.is_err()
+            && connection.exchanges > 0
+            && connection.received.bytes() == received
+            && let Some(again) = again.take()
+        {
+            let until = Instant::now() + CONNECT_TIMEOUT;
+            let retried = async {
+                connection = connect(proxy, candidate, None, until).await?;
+                tokio::time::timeout(
+                    proxy.answer_within,
+                    connection.sender.send_request(again.request()),
+                )
+                .await
+                .map_err(|_| HttpHandlerError)
+            };
+            answer = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(HttpHandlerError),
+                // Without a connection, what happened first is the answer.
+                retried = retried => retried.unwrap_or(answer),
+            };
+        }
+        let response = match answer {
+            Ok(response) => response,
+            Err(_) if passes => {
+                cancel_on_failure.disarm();
+                read_to_end(from_consumer);
+                return unreachable_origin();
+            }
+            Err(_) => return Err(HttpHandlerError),
         };
         let policy = &proxy.copied.response.headers;
         let response = match from_consumer {
@@ -256,18 +311,76 @@ async fn serve_request(
                 switched_to_handler(response, body, policy).await?
             }
             unused => {
-                if let Some(mut body) = unused {
-                    // The relay ends this body once it has the answer.
-                    tokio::spawn(async move { while body.frame().await.is_some() {} });
-                }
+                read_to_end(unused);
                 let destination = key.map(|key| (Arc::clone(&proxy.idle), key));
-                response_to_handler(response, connection, destination, cancellation, policy)?
+                response_to_handler(
+                    response,
+                    connection,
+                    destination,
+                    cancellation,
+                    policy,
+                    head,
+                )?
             }
         };
         cancel_on_failure.disarm();
         return Ok(response);
     }
+    if passes {
+        cancel_on_failure.disarm();
+        read_to_end(from_consumer);
+        read_to_end(Some(request.into_body()));
+        return unreachable_origin();
+    }
     Err(HttpHandlerError)
+}
+
+/// Read what nobody wants, because a body that is dropped early takes the
+/// answer with it.  The relay ends one of a WebSocket once it has the answer.
+fn read_to_end(body: Option<ChannelBody>) {
+    if let Some(mut body) = body {
+        tokio::spawn(async move { while let Some(Ok(_)) = body.frame().await {} });
+    }
+}
+
+fn has_no_body(body: &ChannelBody) -> bool {
+    body.is_end_stream() || body.size_hint().exact() == Some(0)
+}
+
+/// A request that is safe to send twice, without its body, which it has not.
+struct Again(http::Method, Uri, HeaderMap);
+
+impl Again {
+    fn of(request: &Request<ChannelBody>) -> Option<Self> {
+        (request.method().is_safe() && has_no_body(request.body())).then(|| {
+            Self(
+                request.method().clone(),
+                request.uri().clone(),
+                request.headers().clone(),
+            )
+        })
+    }
+
+    fn request(self) -> Request<ChannelBody> {
+        let mut request = Request::new(ChannelBody::full(Bytes::new()));
+        (*request.method_mut(), *request.uri_mut()) = (self.0, self.1);
+        *request.headers_mut() = self.2;
+        request
+    }
+}
+
+/// The answer in place of an origin that does not accept, or that closed the
+/// connection without one.  Only a service that passes requests through gives
+/// it, and it never passes the header on from an origin.
+fn unreachable_origin() -> Result<Response<HttpBody>, HttpHandlerError> {
+    let body = http_body_util::Empty::<Bytes>::new()
+        .map_err(|never| match never {})
+        .boxed();
+    Response::builder()
+        .status(http::StatusCode::BAD_GATEWAY)
+        .header(PASSED_ERROR, "service_unreachable")
+        .body(body)
+        .map_err(|_| HttpHandlerError)
 }
 
 async fn connect(
@@ -305,10 +418,14 @@ fn build_upstream_request(
 ) -> Result<Request<ChannelBody>, HttpHandlerError> {
     let mut headers = HeaderMap::new();
     for (name, value) in &parts.headers {
-        if is_rejected_request_header(name) {
+        if is_rejected_request_header(name)
+            && !(policy.passes_through() && name == header::CONTENT_ENCODING)
+        {
             return Err(HttpHandlerError);
         }
-        if !policy.allows(name.as_str()) {
+        if !policy.allows(name.as_str())
+            || (authorization.is_some() && name == WORKLOAD_AUTHORIZATION)
+        {
             // This includes all credentials, routing metadata, hop-by-hop
             // fields, and relay-only control fields.  Nothing is copied to
             // the fixed-origin service unless it is explicitly allowlisted.
@@ -409,7 +526,8 @@ async fn prepare_upstream<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+    let received = idle::Received::default();
+    let (mut sender, connection) = http1::handshake(TokioIo::new(received.on(stream)))
         .await
         .map_err(|_| HttpHandlerError)?;
     let driver = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -422,6 +540,7 @@ where
         driver,
         created: Instant::now(),
         exchanges: 0,
+        received,
     })
 }
 
@@ -458,9 +577,21 @@ async fn switched_to_handler(
 }
 
 fn copied_headers(headers: &HeaderMap, policy: &HeaderPolicy) -> HeaderMap {
+    let nominated = |name: &HeaderName| {
+        headers.get_all(header::CONNECTION).iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case(name.as_str()))
+            })
+        })
+    };
     headers
         .iter()
         .filter(|(name, _)| policy.allows(name.as_str()))
+        .filter(|(name, _)| {
+            !policy.passes_through() || (!nominated(name) && name.as_str() != PASSED_ERROR)
+        })
         .map(|(name, value)| (name.clone(), value.clone()))
         .fold(HeaderMap::new(), |mut copied, (name, value)| {
             copied.append(name, value);
@@ -474,18 +605,31 @@ fn response_to_handler(
     destination: Option<(Arc<idle::Pool>, idle::Key)>,
     cancellation: CancellationToken,
     policy: &HeaderPolicy,
+    head: bool,
 ) -> Result<Response<HttpBody>, HttpHandlerError> {
     let (parts, body) = response.into_parts();
     // Hyper has already consumed the HTTP/1 message framing. Never forward
     // it or fields nominated by Connection. In particular, ordinary chunked
     // responses and Connection: close are valid on the upstream leg.
-    if parts.status.is_informational() || !valid_response_headers(&parts.headers, policy) {
+    // A service that passes answers through leaves out what belongs to the
+    // connection; any other refuses an answer that relies on it.
+    let passes = policy.passes_through();
+    if parts.status.is_informational()
+        || !(passes || valid_response_headers(&parts.headers, policy))
+    {
         return Err(HttpHandlerError);
     }
 
     let mut headers = copied_headers(&parts.headers, policy);
     // Only a connection that switched has this one, and this one did not.
     headers.remove(header::SEC_WEBSOCKET_ACCEPT);
+    if passes
+        && (head || parts.status == http::StatusCode::NOT_MODIFIED)
+        && let Some(length) = parts.headers.get(header::CONTENT_LENGTH)
+    {
+        // The size of what a GET would have got.
+        headers.insert(header::CONTENT_LENGTH, length.clone());
+    }
     // Leave delimiting to hyper. Conservatively exclude connection-close,
     // close-delimited, HTTP/1.0 and nonstandard connection semantics.
     let persistent = parts.version == Version::HTTP_11

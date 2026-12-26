@@ -112,19 +112,21 @@ the WebSocket key-proof flow. It rejects `device_masque = true`.
 
 ### Size a direct MASQUE listener
 
-A WebSocket upgrade releases its listener slot and moves to the device
-pool. A MASQUE CONNECT keeps a slot for the whole association. HTTP/2
-shares the device TCP pool with incoming WebSocket handshakes. HTTP/3
-has a separate QUIC pool. Each pool has `listener_max_connections`
-slots (64 by default, at most 4,096).
+A device connection holds a listener slot only until the relay has
+admitted it: a WebSocket until its upgrade, a MASQUE association until
+its CONNECT is accepted. From then on the device pool counts it, which
+has room for `2 x max_devices` sockets and those of the rotations.
+So `max_devices` sets how many exits fit, whatever their transport.
 
-For a fleet using one carrier and one ingress per exit, allow two
-slots per steady exit. Add one for every replacement in progress,
-then headroom for handshakes, reconnects and failover. A 64-slot
-pool could hold 32 steady exits with **no** room for a rotation.
-Even 4,096 slots can only hold 2,048 before headroom. Budget against
-the actual ingress when control and data reach different relays.
-Increasing `max_devices` alone does not expand these pools.
+HTTP/2 shares the device TCP slots with incoming WebSocket handshakes.
+HTTP/3 has as many of its own. Each pool has `listener_max_connections`
+slots (64 by default, at most 4,096). Size it for the exits that connect
+at the same moment, as after a restart, and not for those that stay.
+A connection that finds no slot is refused and tries again.
+
+Before M6-C880 an association kept its slot for as long as it lasted,
+so 4,096 slots held at most 2,048 exits. [Relay capacity](relay-capacity.md)
+has measurements with 20,000 exits over all transports.
 
 An association uses no UDP port of its own. HTTP/3 connections share
 the listener's one UDP socket. The [open-file warning](operator.md)
@@ -132,9 +134,9 @@ includes room for upgraded WebSockets as well. With the defaults the
 warning threshold is 2,216 descriptors, or 2,217 with MASQUE enabled.
 
 The [20,000-exit trial](exit-fleets.md#20000-online-exits-on-ec2) used
-WebSockets. To use either MASQUE mode at this scale, distribute ingress
-across relays and test capacity, replacement and loss of a relay with
-the intended carrier. No such MASQUE fleet result is available yet.
+WebSockets. A [mixed fleet of 20,000](relay-capacity.md) with 2,500 exits
+over HTTP/2 and 11,000 over HTTP/3 ran on one 4-core machine, over
+loopback. No MASQUE fleet has run between separate machines yet.
 
 ## Configure the client
 

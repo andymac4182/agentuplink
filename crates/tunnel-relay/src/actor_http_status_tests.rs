@@ -153,6 +153,7 @@ async fn m6_c427_live_reader_and_reset_signal_agree_after_reclamation() {
                 closed: stream.closed.clone(),
                 admission_lease: stream.admission_lease.clone(),
                 open_refusal: stream.open_refusal.clone(),
+                place: None,
             },
             request_handoff_capacity: tunnel_http_bridge::HANDOFF_CAPACITY,
             peer_reset: watchers.peer_reset,

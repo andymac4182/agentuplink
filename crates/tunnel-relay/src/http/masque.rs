@@ -269,7 +269,15 @@ async fn handle_incoming(
     } else {
         WindowProfile::Standard
     };
-    let socket = match incoming.accept_with_profile(max_message, profile).await {
+    // The permit is held until the connection is closed, not merely through
+    // acceptance or until the session ends.  Destructuring makes it impossible
+    // to discard it by accident.
+    let DeviceSocketAdmission::Tls(_, permit) = admission else {
+        unreachable!("MASQUE ingress uses the mTLS admission profile")
+    };
+    let incoming = incoming.hold(Box::new(permit));
+    let accepted = Box::pin(incoming.accept_with_profile(max_message, profile)).await;
+    let socket = match accepted {
         Ok(socket) => socket,
         Err(error) => {
             tracing::debug!(?error, "MASQUE device socket acceptance failed");
@@ -277,19 +285,14 @@ async fn handle_incoming(
         }
     };
 
-    // The permit is held for the complete local/remote session, not merely
-    // through acceptance.  Destructuring also makes it impossible to
-    // accidentally discard the permit before the pump starts.
-    let DeviceSocketAdmission::Tls(_, permit) = admission else {
-        unreachable!("MASQUE ingress uses the mTLS admission profile")
-    };
-    let _permit = permit;
     let socket = DeviceSocket::Masque(socket);
     match role {
-        tunnel_masque::Role::Control => handle_control_ingress(socket, identity, state).await,
+        tunnel_masque::Role::Control => {
+            Box::pin(handle_control_ingress(socket, identity, state)).await;
+        }
         tunnel_masque::Role::Data => {
             let Some(ticket) = ticket else { return };
-            handle_data_ingress(socket, identity, ticket, state).await;
+            Box::pin(handle_data_ingress(socket, identity, ticket, state)).await;
         }
     }
 }

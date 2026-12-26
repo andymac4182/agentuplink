@@ -27,7 +27,7 @@
 //!   rotation, and sends a scoped control `CANCEL` when a local
 //!   `RESET(CANCELLED)` has to wait behind that freeze.
 
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tunnel_http_bridge::{Execution, PauseController, PauseSignal};
 use tunnel_http_forward::{HttpErrorCode, RecordTracker, TrackerSnapshot};
 use tunnel_protocol::{HttpWindow, ResultDetail, reset_reason};
@@ -138,6 +138,8 @@ pub(crate) struct HttpStreamState {
     chunks: VecDeque<Vec<u8>>,
     /// Fixed by OPEN. Credit advances by the bytes the reader consumes.
     receive_window: usize,
+    /// What the relay's whole pool lends this stream for its wide window.
+    pub(super) wide_credit: Option<OwnedSemaphorePermit>,
     buffered: usize,
     buffered_high_water: usize,
     parked_high_water: usize,
@@ -241,6 +243,30 @@ const MAX_CALLER_STREAMS: u32 = 1_024;
 pub(super) enum LegacyBlock {
     Wait(Vec<CancellationToken>),
     Full,
+}
+
+/// What this relay may promise all its HTTP streams above the ordinary window
+/// (`http_wide_credit_mib`), one permit for each KiB.
+#[derive(Clone, Debug)]
+pub(super) struct WideCredit(Arc<Semaphore>);
+
+impl WideCredit {
+    pub(super) fn new(mib: usize) -> Self {
+        Self(Arc::new(Semaphore::new(
+            mib.saturating_mul(1024).min(Semaphore::MAX_PERMITS),
+        )))
+    }
+
+    /// The part of a window that is charged.
+    pub(super) fn above_standard(window: usize) -> usize {
+        window.saturating_sub(HttpWindow::Standard.bytes())
+    }
+
+    /// Hold this many bytes, or `None` when the relay has promised the rest.
+    pub(super) fn take(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let permits = u32::try_from(bytes.div_ceil(1024)).ok()?;
+        self.0.clone().try_acquire_many_owned(permits).ok()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -643,7 +669,7 @@ pub(crate) struct HttpStreamRegistration {
 /// Only a pre-dispatch decision can return a wait. The caller still
 /// owns the bounded ingress slot and the untouched request body.
 pub(super) enum HttpAdmission {
-    Admitted(HttpStreamRegistration),
+    Admitted(Box<HttpStreamRegistration>),
     Wait(Box<HttpAdmissionWait>),
 }
 
@@ -925,6 +951,7 @@ impl HttpStreamState {
                 undecided: None,
                 chunks: VecDeque::new(),
                 receive_window,
+                wide_credit: None,
                 buffered: 0,
                 buffered_high_water: 0,
                 parked_high_water: 0,
@@ -1163,6 +1190,8 @@ impl HttpStreamState {
         let discarded = self.buffered;
         self.chunks.clear();
         self.buffered = 0;
+        // Nothing is kept for the reader from here on.
+        self.wide_credit = None;
         if let Some(reader) = self.reader.take() {
             let _ = reader.send(HttpRead::Reset(reason));
         }
@@ -1261,6 +1290,8 @@ impl HttpStreamState {
         let discarded = self.buffered;
         self.chunks.clear();
         self.buffered = 0;
+        // Nothing is kept for the reader from here on.
+        self.wide_credit = None;
         if let Some(reader) = self.reader.take() {
             let _ = reader.send(HttpRead::Closed);
         }
@@ -1535,6 +1566,7 @@ impl RelayActor {
         operation_id: &str,
         declared: u64,
     ) {
+        let wide_credit = self.wide_credit.clone();
         let Some(session) = self.session_mut(key) else {
             return;
         };
@@ -1571,6 +1603,9 @@ impl RelayActor {
         if grown == window {
             return;
         }
+        let Some(credit) = wide_credit.take(grown - window) else {
+            return;
+        };
         let owed = http.credit_owed().saturating_add((grown - window) as u64);
         // A refused update changes neither the credit nor the reservation.
         if Self::advertise_receive_credit(
@@ -1584,6 +1619,10 @@ impl RelayActor {
         ) && let Some(http) = stream.http.as_mut()
         {
             http.receive_window = grown;
+            match &mut http.wide_credit {
+                Some(held) => held.merge(credit),
+                None => http.wide_credit = Some(credit),
+            }
         }
     }
 
@@ -2313,6 +2352,35 @@ mod tests {
 
     fn state() -> (HttpStreamState, HttpStreamWatchers) {
         HttpStreamState::new(false, WINDOW, HTTP_FORWARD_STREAM_OPERATION)
+    }
+
+    #[test]
+    fn wide_credit_is_lent_and_comes_back() {
+        const MIB: usize = 1 << 20;
+        assert_eq!(WideCredit::above_standard(WINDOW), 0);
+        assert_eq!(WideCredit::above_standard(MIB), MIB - WINDOW);
+        let pool = WideCredit::new(2);
+        let (mut state, _watchers) = state();
+        state.wide_credit = pool.take(MIB);
+        assert!(state.wide_credit.is_some());
+        assert!(pool.take(MIB + 1).is_none(), "the rest is not enough");
+        let more = pool.take(MIB).unwrap();
+        state.wide_credit.as_mut().unwrap().merge(more);
+        assert!(pool.take(1).is_none());
+        assert!(pool.take(0).is_some(), "an ordinary window costs nothing");
+        drop(state);
+        assert!(pool.take(2 * MIB).is_some());
+        // An ended stream can be kept until the exit has forgotten it.
+        for end in [
+            |state: &mut HttpStreamState| state.accept_reset(reset_reason::CANCELLED),
+            HttpStreamState::release,
+        ] {
+            let (mut state, _watchers) = self::state();
+            state.wide_credit = pool.take(2 * MIB);
+            assert!(pool.take(1).is_none());
+            end(&mut state);
+            assert!(pool.take(2 * MIB).is_some());
+        }
     }
 
     fn read_now(http: &mut HttpStreamState, terminal: bool) -> Option<HttpRead> {
