@@ -8,7 +8,7 @@ import { connect, type AddressInfo } from 'node:net';
 import { describe, it, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { KeyRefused, type Passed, anthropic, passOn, weigh } from '../src/ai.ts';
+import { Agents, KeyRefused, type Passed, anthropic, passOn, weigh } from '../src/ai.ts';
 import { PretendAnthropic } from '../src/testing/anthropic.ts';
 
 const KEY = 'sk-ant-the-customers-own';
@@ -18,11 +18,13 @@ async function door(t: TestContext, server?: string) {
   const provider = await PretendAnthropic.start();
   provider.keys.add(KEY);
   const it = { provider, passed: [] as (Passed | Error)[], isGood: true, at: '' };
+  const agents = new Agents();
   const front = createServer((request, response) => {
     passOn({
       provider: anthropic(server ?? provider.server),
       path: request.url ?? '/',
       key: KEY,
+      agent: agents.get('acme', anthropic(server ?? provider.server)),
       request,
       response,
       isStillGood: async () => it.isGood,
@@ -102,7 +104,7 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
     await until(() => w.passed.length === 1);
     // What the model writes about usage is not usage.
     assert.deepEqual(w.passed, [{
-      status: 200, isCut: false,
+      status: 200, isCut: false, isEstimate: false,
       tokens: { input: 100, output: 10, cacheRead: 1000, cacheWrite: 20, cacheWriteLong: 0 },
     }]);
   });
@@ -262,5 +264,59 @@ describe('asking an AI provider', { concurrency: 8, timeout: 20_000 }, () => {
       ['POST', '/v1/messages/batches'], ['POST', '/v1/files'], ['GET', '/v1/organizations/me'],
       ['GET', '/v1/organizations/api_keys'], ['POST', '/v1/messages/../files'], ['HEAD', '/api/hello'],
     ].map(([method = '', path = '']) => mayAsk(method, path)), [true, true, true, ...Array<boolean>(10).fill(false)]);
+  });
+
+  it('counts an answer that nobody waited for, about as much as it was', async (t) => {
+    const w = await door(t);
+    const text = 'word '.repeat(300);
+    w.provider.says = () => text;
+    const whole = async (): Promise<number> => {
+      await (await ask(w.at, { model: 'm', stream: true })).text();
+      await until(() => w.passed.length === 1);
+      return (w.passed.pop() as Passed).tokens.output;
+    };
+    assert.equal(await whole(), 10, 'as the provider says');
+    // All of the text, and gone before the last count.
+    w.provider.pauseMs = 30;
+    const leaves = new AbortController();
+    const answer = await ask(w.at, { model: 'm', stream: true }, {}, leaves.signal);
+    let seen = '';
+    await assert.rejects(async () => {
+      for await (const part of answer.body ?? []) {
+        seen += Buffer.from(part).toString();
+        if (seen.includes('content_block_stop')) {
+          leaves.abort();
+        }
+      }
+    });
+    await until(() => w.passed.length === 1);
+    const left = w.passed.pop() as Passed;
+    assert.equal(left.isEstimate, true);
+    assert.ok(left.tokens.output >= 400 && left.tokens.output <= 700, String(left.tokens.output));
+    assert.deepEqual([left.tokens.input, left.tokens.cacheRead], [100, 1000]);
+    // Gone before there was any answer, in one piece or not.
+    for (const stream of [true, false]) {
+      let isThere = false;
+      w.provider.says = async () => {
+        isThere = true;
+        await sleep(400);
+        return text;
+      };
+      const leaves2 = new AbortController();
+      const asking = ask(w.at, { model: 'm', stream, messages: ['x'.repeat(3000)] }, {}, leaves2.signal);
+      asking.catch(() => {});
+      await until(() => isThere);
+      await sleep(200);
+      leaves2.abort();
+      await until(() => w.passed.length === 1);
+      const { tokens, isEstimate } = w.passed.pop() as Passed;
+      assert.ok(isEstimate && tokens.input >= 1000 && tokens.input < 1100 && tokens.output >= 10, JSON.stringify(tokens));
+    }
+    // What costs nothing counts nothing.
+    const free = new AbortController();
+    w.provider.pauseMs = 0;
+    await fetch(`${w.at}/v1/models`, { signal: free.signal });
+    await until(() => w.passed.length === 1);
+    assert.deepEqual((w.passed.pop() as Passed).tokens, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0 });
   });
 });

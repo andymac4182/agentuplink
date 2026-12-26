@@ -188,8 +188,13 @@ can sign in to Claude Code there themselves.
 
 Those two are a second line. They count tokens, in units of one input token: output counts
 five, a read from the cache a tenth, and a write to it 1.25 or 2. An answer that has begun is
-not cut when a limit is reached, what a manager was passing on when it died is not counted,
-and neither is what Anthropic charges by the use, as for a web search.
+not cut when a limit is reached.
+
+Anthropic says at the end of an answer how much it was. When nobody waits for that, as after
+Stop in Claude Code, the manager counts an estimate instead: one token for three characters
+that were written or asked, or 60 for each second that it took, whichever is more. The log has
+`estimate: 1` then. What stays uncounted is what a manager was passing on when it died, and
+what Anthropic charges by the use, as for a web search.
 
 **The key never reaches a machine.** A machine asks at its customer's own address,
 `/v1/machine-ai/anthropic/…`, with a token of its own. The relay checks who signed that, and
@@ -204,6 +209,8 @@ through the relay and the manager, which keep and log none of it: only how many 
   worth nothing. A request that goes on is looked at every 5 seconds, and cut when any of that
   is over or an admin put another key there. If the manager cannot reach Redis, that takes up
   to 30 seconds.
+- Requests of two customers never share a connection to the provider. Each is written anew, with
+  its length stated by the manager, and one whose own length is unclear is refused.
 - A machine can ask for messages, for a count of their tokens, and for the list of models, and
   for nothing else of the customer's account. At most 64 requests go on at once.
 - A machine whose agent waits for an answer counts as used, and is not paused.

@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
-import type { AddressInfo } from 'node:net';
+import { type AddressInfo, connect } from 'node:net';
 import { type TestContext, describe, it } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -453,5 +453,88 @@ describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TES
     }
     assert.equal(lost, 2);
     assert.equal((await ask(tokens.get(id))).status, 200);
+  });
+
+  it('never lets one customer reach into the requests of another, whatever is sent', async (t) => {
+    const { w, provider, tokens, running, ann, server } = await begin(t);
+    const { port } = server.address() as AddressInfo;
+    const a = await running(ann);
+    const b = await running(w.person('zoe', 'bravo'));
+    const run = async (tenant: string, id: string) => (await w.store.machine(tenant, id))?.record.runningSince ?? 0;
+    const [runA, runB] = [await run('acme', a), await run('bravo', b)];
+    const head = (method: string, path: string, more: string[]): string => [
+      `${method} /internal/machines/${a}/ai/anthropic${path} HTTP/1.1`, 'host: manager', `authorization: Bearer ${SECRET}`,
+      'x-agentuplink-tenant: acme', 'x-agentuplink-origin: https://acme.s1.example.com', 'x-agentuplink-account: ann',
+      `x-agentuplink-run: ${runA}`, 'content-type: application/json', ...more, '', '',
+    ].join('\r\n');
+    /** What a thief would hide: it swallows the head of the next request, with its key. */
+    const hidden = [
+      'POST /v1/messages HTTP/1.1', 'host: x', 'x-api-key: key-of-acme', 'content-type: application/json', 'content-length: 700', '', '{"model":"',
+    ].join('\r\n');
+    const body = '{"model":"m","stream":true}';
+    const chunk = (text: string): string => `${Buffer.byteLength(text).toString(16)}\r\n${text}\r\n`;
+    const raw = async (text: string): Promise<string> => {
+      const socket = connect(port, '127.0.0.1');
+      let said = '';
+      socket.on('data', (part) => { said += part; });
+      socket.on('error', () => {});
+      socket.write(text);
+      await Promise.race([once(socket, 'close'), sleep(150)]);
+      socket.destroy();
+      return said;
+    };
+    const tries: Record<string, string> = {
+      'a GET with a body of no stated length': `${head('GET', '/v1/models', ['transfer-encoding: chunked'])}${chunk(hidden)}0\r\n\r\n`,
+      'a GET with a stated length': `${head('GET', '/v1/models', [`content-length: ${hidden.length}`])}${hidden}`,
+      'a GET with one that nothing says': `${head('GET', '/v1/models', [])}${hidden}`,
+      'both lengths': `${head('POST', '/v1/messages', ['content-length: 5', 'transfer-encoding: chunked'])}0\r\n\r\n${hidden}`,
+      'both, the other way': `${head('POST', '/v1/messages', ['transfer-encoding: chunked', `content-length: ${hidden.length + 5}`])}0\r\n\r\n${hidden}`,
+      'two lengths': `${head('POST', '/v1/messages', [`content-length: ${body.length}`, 'content-length: 2'])}${body}${hidden}`,
+      'a length with a sign': `${head('POST', '/v1/messages', [`content-length: +${body.length}`])}${body}${hidden}`,
+      'too short a length': `${head('POST', '/v1/messages', ['content-length: 2'])}{}${hidden}`,
+      'another coding': `${head('POST', '/v1/messages', ['transfer-encoding: gzip, chunked'])}${chunk(body)}0\r\n\r\n${hidden}`,
+      'a hidden coding': `${head('POST', '/v1/messages', ['transfer-encoding: xchunked', `content-length: ${body.length}`])}${body}${hidden}`,
+      'a coding after a space': `${head('POST', '/v1/messages', ['transfer-encoding : chunked', `content-length: ${body.length}`])}${body}${hidden}`,
+      'a bad chunk': `${head('POST', '/v1/messages', ['transfer-encoding: chunked'])}2;x=\n{}\r\n0\r\n\r\n${hidden}`,
+      'a chunk with a sign': `${head('POST', '/v1/messages', ['transfer-encoding: chunked'])}+2\r\n{}\r\n0\r\n\r\n${hidden}`,
+      'no length at all': `${head('POST', '/v1/messages', [])}${hidden}`,
+      'after the last chunk': `${head('POST', '/v1/messages', ['transfer-encoding: chunked'])}${chunk(body)}0\r\nx-api-key: other\r\n\r\n${hidden}`,
+      'one after another': `${head('GET', '/v1/models', [])}${head('POST', '/v1/messages', [`content-length: ${body.length}`])}${body}${hidden}`,
+      'half a question': `${head('POST', '/v1/messages', ['content-length: 5000'])}${hidden}`,
+      'an upgrade': `${head('GET', '/v1/models', ['connection: upgrade', 'upgrade: h2c'])}${hidden}`,
+      'a header that is about the connection': `${head('POST', '/v1/messages', [`content-length: ${body.length}`, 'connection: x-api-key, content-length'])}${body}${hidden}`,
+      'one that waits': `${head('POST', '/v1/messages', [`content-length: ${body.length}`, 'expect: 100-continue'])}${body}${hidden}`,
+    };
+    for (const method of ['HEAD', 'DELETE', 'OPTIONS', 'TRACE', 'PUT', 'PATCH', 'CONNECT', 'get', 'GET\t']) {
+      tries[`the method ${method}`] = `${head(method, '/v1/models', [`content-length: ${hidden.length}`])}${hidden}`;
+    }
+    const mayFail = new Set(['key-of-acme', 'key-of-bravo']);
+    for (const [name, text] of Object.entries(tries)) {
+      provider.asked.length = 0;
+      await raw(text);
+      // Another customer's next question, on whatever connection there is.
+      const answer = await fetch(`http://127.0.0.1:${port}/internal/machines/${b}/ai/anthropic/v1/messages`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${SECRET}`, 'content-type': 'application/json', 'x-agentuplink-tenant': 'bravo',
+          'x-agentuplink-origin': 'https://bravo.s1.example.com', 'x-agentuplink-account': 'zoe', 'x-agentuplink-run': String(runB),
+        },
+        body: JSON.stringify({ model: 'of bravo' }),
+      });
+      assert.equal(answer.status, 200, name);
+      assert.match(await answer.text(), /Done\./u, name);
+      const theirs = provider.asked.filter(({ headers }) => headers['x-api-key'] === 'key-of-bravo');
+      assert.deepEqual(theirs.map(({ body: asked }) => asked), [{ model: 'of bravo' }], name);
+      for (const { method, path, body: asked, headers } of provider.asked) {
+        assert.ok(mayFail.has(String(headers['x-api-key'])), name);
+        assert.ok(!JSON.stringify(asked).includes('key-of') && ['GET', 'POST'].includes(method), `${name}: ${method} ${path}`);
+        assert.ok(!(headers['transfer-encoding'] !== undefined && headers['content-length'] !== undefined), name);
+      }
+    }
+    // Also with every connection in use at once.
+    provider.asked.length = 0;
+    await Promise.all(Object.values(tries).map(raw));
+    assert.ok(provider.asked.every(({ body: asked }) => !JSON.stringify(asked).includes('key-of')));
+    assert.ok(tokens.size > 0);
   });
 });

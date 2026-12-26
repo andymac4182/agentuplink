@@ -23,7 +23,7 @@ import { type AppAbout, GitHubApp, GitHubError, type Reach, fingerprintOf, isPri
 import {
   type Event, type MachineRecord, type MachineView, type Reason, type Say, type Stored, microsFor, next, usedSince, view,
 } from './machine.ts';
-import { type AiProvider, AiRefused, KeyRefused, answerInFull, anthropic, isTaken, passOn, weigh } from './ai.ts';
+import { type AiProvider, AiRefused, Agents, KeyRefused, answerInFull, anthropic, isTaken, passOn, weigh } from './ai.ts';
 import type { Vault } from './secrets.ts';
 import { type Findings, LOOK, findingsOf } from './unsaved.ts';
 import { type AiAccount, type Customer, type GitHubAccount, NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
@@ -222,6 +222,7 @@ export class Manager {
   readonly #now: () => number;
   readonly #ai: Record<string, AiProvider>;
   /** Requests to AI providers that go on, by machine. */
+  readonly #agents = new Agents();
   readonly #asking = new Map<string, number>();
   readonly #log: Log;
   readonly #window: number;
@@ -1420,6 +1421,7 @@ export class Manager {
       const passed = await passOn({
         provider, path, request, response,
         key: this.#options.vault.open(tenant, aiKey(name), sealedKey),
+        agent: this.#agents.get(tenant, provider),
         isStillGood: async () => {
           const now = await right().catch((error: unknown) => {
             if (error instanceof AiRefused) {
@@ -1436,12 +1438,12 @@ export class Manager {
         },
         ...(this.#options.lookAgainMs === undefined ? {} : { lookAgainMs: this.#options.lookAgainMs }),
       });
-      const { tokens, status, isCut } = passed;
+      const { tokens, status, isCut, isEstimate } = passed;
       const weight = weigh(tokens);
       if (weight > 0) {
         await this.#store.addAiTokens(tenant, monthOf(this.#now()), id, weight);
       }
-      this.#log('ai_asked', { ...about, status, cut: isCut ? 1 : 0, ...tokens });
+      this.#log('ai_asked', { ...about, status, cut: isCut ? 1 : 0, estimate: isEstimate ? 1 : 0, ...tokens });
     } catch (error) {
       const refused = error instanceof AiRefused ? error
         : error instanceof KeyRefused ? new AiRefused('stopped', `${provider.title} does not take your team’s key any more. An admin has to give a new one.`)

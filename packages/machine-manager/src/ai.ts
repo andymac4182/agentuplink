@@ -6,9 +6,10 @@
  * comes.  Neither is written down: only how many tokens it took.
  */
 
-import { type ClientRequest, type IncomingMessage, type OutgoingHttpHeaders, request as plain } from 'node:http';
-import { request as secure } from 'node:https';
-import type { ServerResponse } from 'node:http';
+import {
+  type ClientRequest, type IncomingMessage, type OutgoingHttpHeaders, Agent as PlainAgent, type ServerResponse, request as plain,
+} from 'node:http';
+import { Agent as SecureAgent, request as secure } from 'node:https';
 import { StringDecoder } from 'node:string_decoder';
 
 const SECOND = 1000;
@@ -39,6 +40,12 @@ export interface AiProvider {
   /** Where it is, without a slash at its end. */
   server: string;
   mayAsk(method: string, path: string): boolean;
+  /** Whether a question at this path is paid for. */
+  costs(path: string): boolean;
+  /** Characters that the model wrote in this event of a stream. */
+  writtenIn(part: object): number;
+  /** Whether the counts in this one are the final ones. */
+  isLast(part: object): boolean;
   /** Something to ask that costs nothing, to see whether a key is taken. */
   free: string;
   /** How it takes a customer's key. */
@@ -50,7 +57,7 @@ export interface AiProvider {
 }
 
 /** `token`: another one may do.  `stopped`: nothing will, until a person does something. */
-export type Refusal = 'token' | 'stopped' | 'limit' | 'busy' | 'unknown' | 'too_large' | 'unavailable';
+export type Refusal = 'token' | 'stopped' | 'limit' | 'busy' | 'unknown' | 'unclear' | 'too_large' | 'unavailable';
 
 const ANTHROPIC_ERRORS = {
   token: [401, 'authentication_error'],
@@ -58,10 +65,13 @@ const ANTHROPIC_ERRORS = {
   limit: [403, 'permission_error'],
   busy: [429, 'rate_limit_error'],
   unknown: [404, 'not_found_error'],
+  unclear: [400, 'invalid_request_error'],
   too_large: [413, 'request_too_large'],
   unavailable: [503, 'overloaded_error'],
 } as const satisfies Record<Refusal, readonly [number, string]>;
 
+/** Of what the model writes: text, the input of a tool, and its thinking where that shows. */
+const ANTHROPIC_WRITES = ['text', 'partial_json', 'thinking'] as const;
 const ANTHROPIC_MAY = new Set(['POST /v1/messages', 'POST /v1/messages/count_tokens', 'GET /v1/models']);
 
 function numbers(from: unknown): Record<string, number> {
@@ -78,6 +88,16 @@ export function anthropic(server = 'https://api.anthropic.com'): AiProvider {
     mayAsk: (method, path) => ANTHROPIC_MAY.has(`${method} ${path}`),
     free: '/v1/models?limit=1',
     credentials: (key) => ({ 'x-api-key': key, 'anthropic-version': '2023-06-01' }),
+    costs: (path) => path === '/v1/messages',
+    writtenIn: (part) => {
+      const { delta = {} } = part as { delta?: Record<string, unknown> };
+      return ANTHROPIC_WRITES.reduce((sum, name) => {
+        const written = delta[name];
+        return sum + (typeof written === 'string' ? written.length : 0);
+      }, 0);
+    },
+    isLast: (part) => typeof (part as { delta?: { stop_reason?: unknown } }).delta?.stop_reason === 'string'
+      || (part as { type?: unknown }).type === 'message',
     tokensIn: (part) => {
       const { message, usage = (message as { usage?: unknown } | undefined)?.usage } = part as {
         message?: unknown; usage?: unknown;
@@ -109,6 +129,12 @@ export function weigh({ input, output, cacheRead, cacheWrite, cacheWriteLong }: 
   return Math.ceil(input + 5 * output + 0.1 * cacheRead + 1.25 * cacheWrite + 2 * cacheWriteLong);
 }
 
+const MOST_AGENTS = 1000;
+const NONE: Tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0 };
+const CHARACTERS_A_TOKEN = 3;
+/** Thinking does not always show, and takes time all the same. */
+const TOKENS_A_SECOND = 60;
+
 /** Reads token counts out of an answer that goes by, and keeps nothing else of it. */
 class Counter {
   readonly #provider: AiProvider;
@@ -117,6 +143,10 @@ class Counter {
   #rest = '';
   #isTooLong = false;
   #tokens: Partial<Tokens> = {};
+  /** Characters that the model wrote, of a stream. */
+  #written = 0;
+  /** The provider said how much it was in the end. */
+  isWhole = false;
 
   constructor(provider: AiProvider, isStream: boolean) {
     this.#provider = provider;
@@ -140,7 +170,21 @@ class Counter {
 
   end(): Tokens {
     this.#line();
-    return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0, ...this.#tokens };
+    return { ...NONE, ...this.#tokens };
+  }
+
+  /**
+   * For an answer whose end nobody waited for, where the provider would have
+   * said how much it was.  Too much sooner than too little: else whoever leaves
+   * just before the end would work for nothing.
+   */
+  estimate(sentBytes: number, seconds: number): Tokens {
+    const said = this.end();
+    return {
+      ...said,
+      ...(this.#tokens.input === undefined ? { input: Math.ceil(sentBytes / CHARACTERS_A_TOKEN) } : {}),
+      output: Math.max(said.output, Math.ceil(this.#written / CHARACTERS_A_TOKEN), Math.ceil(seconds * TOKENS_A_SECOND)),
+    };
   }
 
   #keep(text: string): void {
@@ -152,11 +196,17 @@ class Counter {
     const json = this.#isStream ? /^data: ?(.*)$/su.exec(this.#rest)?.[1] : this.#rest;
     this.#rest = '';
     this.#isTooLong = false;
-    if (json === undefined || !json.includes('"usage"')) {
+    if (json === undefined) {
       return;
     }
     try {
-      Object.assign(this.#tokens, this.#provider.tokensIn(JSON.parse(json)));
+      const part = JSON.parse(json) as object;
+      if (json.includes('"usage"')) {
+        Object.assign(this.#tokens, this.#provider.tokensIn(part));
+        this.isWhole ||= this.#provider.isLast(part);
+      } else {
+        this.#written += this.#provider.writtenIn(part);
+      }
     } catch {
       // What is no JSON says nothing.
     }
@@ -180,6 +230,8 @@ export interface Passing {
   /** With its query. */
   path: string;
   key: string;
+  /** Its connections are of this customer alone. */
+  agent: PlainAgent;
   request: IncomingMessage;
   response: ServerResponse;
   /** Whether the machine may still ask with this key. */
@@ -192,6 +244,8 @@ export interface Passed {
   tokens: Tokens;
   /** The machine or its customer lost their right to it before the answer was over. */
   isCut: boolean;
+  /** `tokens` is a guess: it was over before the provider said how much it was. */
+  isEstimate: boolean;
 }
 
 /** Said to the machine in the provider's own way. */
@@ -235,7 +289,7 @@ export async function answerInFull(
   response.end(JSON.stringify(body));
 }
 
-const TO_PROVIDER = /^(?:accept|content-type|content-length|user-agent|anthropic-.*|x-claude-code-.*)$/u;
+const TO_PROVIDER = /^(?:accept|content-type|user-agent|anthropic-.*|x-claude-code-.*)$/u;
 /** Not whose account the key is of. */
 const TO_MACHINE = /^(?:content-type|content-length|retry-after|x-should-retry|request-id|anthropic-(?!organization-id).*)$/u;
 
@@ -243,18 +297,82 @@ const chosen = (headers: IncomingMessage['headers'], names: RegExp): OutgoingHtt
   Object.fromEntries(Object.entries(headers).filter(([name]) => names.test(name)))
 );
 
+/** Connections to a provider that no other customer's requests go over. */
+export class Agents {
+  readonly #of = new Map<string, PlainAgent>();
+
+  get(tenant: string, { server }: AiProvider): PlainAgent {
+    const name = `${tenant} ${server}`;
+    const agent = this.#of.get(name)
+      ?? new (server.startsWith('https:') ? SecureAgent : PlainAgent)({ keepAlive: true, timeout: SILENT_MS });
+    if (this.#of.size > MOST_AGENTS) {
+      for (const [other, { sockets, freeSockets }] of this.#of) {
+        if (Object.keys(sockets).length + Object.keys(freeSockets).length === 0) {
+          this.#of.delete(other);
+        }
+      }
+    }
+    this.#of.set(name, agent);
+    return agent;
+  }
+
+  close(): void {
+    this.#of.forEach((it) => it.destroy());
+    this.#of.clear();
+  }
+}
+
+/**
+ * How long the question is: `null` when that shows only at its end, and
+ * `undefined` when there is none.  Only a POST has one: Node would send what
+ * comes with a GET without a word on where it ends.
+ */
+function sizeOf({ method, headers }: IncomingMessage): number | null | undefined {
+  const { 'content-length': length, 'transfer-encoding': coding } = headers;
+  if (method !== 'POST') {
+    if (coding !== undefined || (length !== undefined && length !== '0')) {
+      throw new AiRefused('unclear', 'There can be nothing in this request.');
+    }
+    return undefined;
+  }
+  if (coding !== undefined || length === undefined) {
+    if (coding?.toLowerCase() !== 'chunked' || length !== undefined) {
+      throw new AiRefused('unclear', 'It is not clear how long this request is.');
+    }
+    return null;
+  }
+  if (!/^\d{1,10}$/u.test(length)) {
+    throw new AiRefused('unclear', 'It is not clear how long this request is.');
+  }
+  return Number(length);
+}
+
 /**
  * Resolves once there is nothing more to come.  Rejects only if nothing was
  * answered yet, so that the caller can.
  */
 export async function passOn(
-  { provider, path, key, request, response, isStillGood, lookAgainMs = LOOK_AGAIN_MS }: Passing,
+  { provider, path, key, agent, request, response, isStillGood, lookAgainMs = LOOK_AGAIN_MS }: Passing,
 ): Promise<Passed> {
+  const size = sizeOf(request);
   const { protocol, hostname, port } = new URL(provider.server);
   const ask = protocol === 'https:' ? secure : plain;
   let upstream: ClientRequest | undefined;
   let answer: IncomingMessage | undefined;
+  let counter: Counter | undefined;
   let isCut = false;
+  let sent = 0;
+  const began = Date.now();
+  /** What it comes to once the machine has gone, or the answer broke off. */
+  const partly = (status: number): Passed => {
+    // The provider does not begin before it has the whole question.
+    const isPaid = provider.costs(path.replace(/\?.*$/su, '')) && request.complete;
+    const seconds = (Date.now() - began) / SECOND;
+    return {
+      status, isCut, isEstimate: isPaid,
+      tokens: isPaid ? (counter ?? new Counter(provider, false)).estimate(sent, seconds) : NONE,
+    };
+  };
   const stop = (): void => {
     upstream?.destroy();
     answer?.destroy();
@@ -286,15 +404,21 @@ export async function passOn(
           ...chosen(request.headers, TO_PROVIDER),
           // Read here for its token counts, so not packed.
           'accept-encoding': 'identity',
+          // Said by us and not by the machine, so that nothing after it can pass for another request.
+          ...(size === null ? { 'transfer-encoding': 'chunked' } : size === undefined ? {} : { 'content-length': size }),
         },
+        agent,
         timeout: SILENT_MS,
       }, resolve);
       upstream.on('error', reject);
       upstream.once('timeout', () => upstream?.destroy(new Error('silent')));
-      let size = 0;
+      if (size === undefined) {
+        upstream.end();
+        return;
+      }
       request.on('data', (part: Buffer) => {
-        size += part.length;
-        if (size > MAX_BODY) {
+        sent += part.length;
+        if (sent > MAX_BODY) {
           upstream?.destroy(new RangeError('too large'));
         }
       });
@@ -309,7 +433,7 @@ export async function passOn(
       // The key goes nowhere else.
       throw new Error(`the AI provider answered ${status}`);
     }
-    const counter = new Counter(provider, answer.headers['content-type']?.startsWith('text/event-stream') ?? false);
+    counter = new Counter(provider, answer.headers['content-type']?.startsWith('text/event-stream') ?? false);
     response.writeHead(status, chosen(answer.headers, TO_MACHINE));
     try {
       for await (const part of answer as AsyncIterable<Buffer>) {
@@ -326,10 +450,11 @@ export async function passOn(
       // Half an answer must not look like a whole one.
       response.destroy();
     }
-    return { status, tokens: counter.end(), isCut };
+    const tokens = counter.end();
+    return counter.isWhole || status !== 200 ? { status, tokens, isCut, isEstimate: false } : partly(status);
   } catch (error) {
-    if (isCut) {
-      return { status: 0, tokens: new Counter(provider, false).end(), isCut };
+    if (isCut || response.destroyed) {
+      return partly(0);
     }
     throw error;
   } finally {

@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::{Body, Bytes, HttpBody},
     extract::{DefaultBodyLimit, Path, State},
     middleware::from_fn,
     response::{IntoResponse, Response},
@@ -395,6 +395,18 @@ async fn ai(
         .map_or(String::new(), |it| format!("?{it}"));
     let target = format!("/internal/machines/{}/ai/{path}{query}", token.machine);
     let (parts, body) = request.into_parts();
+    let asks = parts.method == Method::POST;
+    // Nothing says where such a body ends on its way to the provider, and what
+    // follows it there would pass for someone else's request.
+    if !asks && !body.is_end_stream() {
+        read_out(body).await;
+        return ai_refusal(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "There can be nothing in this request.",
+        );
+    }
+    let body = if asks { body } else { Body::empty() };
     let mut passed = Request::new(Limited::new(body, MAX_AI_BODY));
     *passed.method_mut() = parts.method;
     *passed.uri_mut() = match target.parse() {
@@ -430,10 +442,9 @@ async fn read_out(body: Body) {
 
 /// Neither the machine's token nor what is about the connection to the relay.
 fn goes_to_ai(name: &str) -> bool {
-    matches!(
-        name,
-        "accept" | "content-type" | "content-length" | "user-agent"
-    ) || name.starts_with("anthropic-")
+    // How long the body is, hyper says from the body itself.
+    matches!(name, "accept" | "content-type" | "user-agent")
+        || name.starts_with("anthropic-")
         || name.starts_with("x-claude-code-")
 }
 

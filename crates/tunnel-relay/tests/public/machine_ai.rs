@@ -140,6 +140,8 @@ async fn a_machine_asks_an_ai_provider_by_way_of_the_manager() {
     assert_eq!(heard.parts.method, Method::POST);
     assert_eq!(heard.sha256, Sha256::digest(&question).to_vec());
     let headers = &heard.parts.headers;
+    assert_eq!(headers["content-length"], question.len().to_string());
+    assert!(!headers.contains_key("transfer-encoding"));
     assert_eq!(headers["anthropic-beta"], "one,two");
     assert_eq!(headers["x-claude-code-session-id"], "s");
     assert_eq!(headers["authorization"], format!("Bearer {SECRET}"));
@@ -216,6 +218,16 @@ async fn no_other_token_and_no_other_path_leads_to_an_ai_provider() {
     ] {
         let answer = ask(&home, path, &good, json!({})).await;
         assert!(answer.status.is_client_error(), "{path}: {}", answer.status);
+    }
+    for (method, path) in [
+        ("GET", "/v1/machine-ai/anthropic/v1/models"),
+        ("DELETE", MESSAGES),
+    ] {
+        let answer = home.api(method, path, &good, json!({"hidden": 1})).await;
+        assert_eq!(
+            answer.refused(400)["error"]["type"],
+            "invalid_request_error"
+        );
     }
     assert!(ears.try_recv().is_err(), "the manager heard one");
 
