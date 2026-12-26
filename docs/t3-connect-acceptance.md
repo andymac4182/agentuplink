@@ -108,8 +108,8 @@ connector for macOS and T3 Code `459857a9`; the relay is in us-east-1. 14 of its
 - **Line 14 failed.** The upload of 50 MiB was not done within the 120 seconds
   the check gives it. With 900 seconds, and nothing else changed, it passed: the
   step took 167 seconds, and the larger file was refused with its reason. So it
-  is slow over that distance and not stuck. Nobody has measured where the time
-  goes.
+  is slow over that distance and not stuck. [Where the time
+  goes](#where-the-time-goes-from-far-away) was measured afterwards.
 - **Line 13 passed, but not in the time the line names.** The end of the
   conversation showed after 4 and 7 seconds, all of it after 30 and 34.
 - **How long each took to work again**, after the fault was over, and counted
@@ -196,6 +196,34 @@ it showed of that machine came through the relay.
 - After the tenant was deleted, the app said that the machine was reconnecting
   and that T3 Connect returned an error.
 
+### Where the time goes from far away
+
+Measured on 26 December 2026 on one Linux machine, with every packet between
+CloudFront's stand-in and the relay held for 103 ms each way, no loss, and T3
+Code `fcc9fa13`. **Nearly all of it was waiting.** A stream could have 128 KiB
+under way, so it moved that much for each round trip, whatever the line could
+carry. The relay has had wider windows for public addresses, but the connector
+never asked for them. Since T3C-58 it does:
+
+| | Before | After | No delay, before |
+| --- | --- | --- | --- |
+| A file of 50 MiB, 21 times in a row after | 141 s | 15 to 18 s | under 13 s, with the refusal of a larger one |
+| The conversation: its end | 3.0 s | 2.5 to 3.0 s | 0.5 s |
+| The conversation: all of it | 20.5 s | 9.5 to 10 s | 3.5 s |
+| A small call during the upload, median and 95th percentile | 471 and 699 ms (on the slower line below) | 470 and 716 ms | |
+
+- **Both ends have to be new.** With only the relay or only the connector
+  changed, 10 MiB still took 28 s.
+- **The line's own speed stays.** With 20 Mbit/s up and 50 down, 50 MiB took
+  30 s, and 23 s over plain TCP. An upload that fills a line makes the
+  other calls on it wait: there the 95th percentile was 2.0 s. Before, it never
+  got that fast.
+- **The conversation is still over the five seconds of line 13.** T3 Code asks
+  for its six pages one after the other, and each waits for a few round trips.
+- **An upload still pauses for one round trip about once a second**, while the
+  exit node [renews its permission](protocol.md#authorization-deadlines-during-transfer)
+  and takes no more bytes. That is about a fifth of the time that is left.
+
 ## Only the deployed relay or a real device can show
 
 Lines 3, 4, 6, 8, 15, 22 and 25: [the run sheet](t3-connect-run-sheet.md) says
@@ -206,7 +234,7 @@ processor are new there, so every line is run again on it.
 ## Run the check
 
 It needs what [`verify.mjs --cloudfront`](t3-connect.md#how-it-is-tested) needs,
-and `redis-server` in place of a running Redis. It takes about six minutes.
+and `redis-server` in place of a running Redis. It takes about seven minutes.
 
 ```sh
 cargo build --locked -p tunnel-relay -p tunnel-exit-node
@@ -225,13 +253,15 @@ a terminal that counts, and renews its sign-in every 55 minutes. Whatever closes
 stands still is written down with its time and opened again. It fails at the end if
 anything took longer than 60 seconds, or stood still without the app being told.
 
-The other parts are `use`, `machine`, `cloudfront`, `relay`, `redis`, `remove` and
-`reboot`, and run in that order. Every run joins two people and links their
+The other parts are `use`, `work`, `path`, `machine`, `cloudfront`, `relay`, `redis`,
+`remove` and `reboot`, and run in that order. Every run joins two people and links their
 machines first, which is lines 1, 2, 5, 7, 9 and 10.
 
 | Part | Lines | What it breaks |
 | --- | --- | --- |
 | `use` | 13, 14 | Nothing |
+| `work` | Part of 8: changed files, a diff, and a web server of the machine in the preview. No screen, and no turn with an agent | Nothing |
+| `path` | None: a linked machine moves [between byte streams and the HTTP proxy](t3-on-http-proxy.md) | Its own tenant's file, so not at a deployed relay |
 | `machine` | 18, 19, 20, 21 | Its own two machines |
 | `cloudfront` | 17 | Every connection between CloudFront and the relay |
 | `relay`, `redis`, `reboot` | 16, 23, 24 | What they say, for every tenant |
@@ -244,7 +274,7 @@ The same check goes to a deployed relay by its real address, and runs its two
 people and their two machines on your computer, a Mac or Linux, in a temporary
 directory. It needs a checkout of T3 Code with its dependencies, the Node that
 pins, `python3`, and the `tunnel-exit-node` of the relay's release. By itself it
-runs only `use` and `machine`, which nobody else at the relay notices.
+runs only `use`, `work` and `machine`, which nobody else at the relay notices.
 
 **It has a tenant of its own, `check`, which exists only for the run.** It refuses
 to run against any other, and stops when one of its people has a machine already.

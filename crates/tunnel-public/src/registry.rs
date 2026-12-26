@@ -264,7 +264,11 @@ impl Registry {
                 CancellationToken::new()
             }
         };
-        let tunnels = Arc::new(Tunnels::new(service.relay.clone(), entry.id));
+        let tunnels = Arc::new(Tunnels::new(
+            service.relay.clone(),
+            entry.id,
+            settings.http_proxy.clone(),
+        ));
         let tenant = Arc::new(Tenant {
             origin: service.config.origin(&settings.label),
             id: entry.id,
