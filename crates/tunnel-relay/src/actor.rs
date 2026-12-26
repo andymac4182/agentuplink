@@ -4409,11 +4409,27 @@ impl DeviceSession {
     /// and the session can't be held just then, mostly because its data
     /// connection is being replaced. Not with a unary echo, which takes its
     /// answer without a permission, nor in a recovery or an owner change.
+    ///
+    /// A new phase or fence has to be judged here before it compiles.
     fn may_be_checked_again(&self) -> bool {
-        !self.closed
-            && self.owner_fencing.is_settled()
-            && self.pending.is_empty()
-            && (self.rotation.as_ref()).is_none_or(|rotation| rotation.recovery.is_none())
+        let owned = match self.owner_fencing {
+            OwnerFencing::NotRequired | OwnerFencing::Fenced { .. } => true,
+            OwnerFencing::AwaitingAck { .. } => false,
+        };
+        let recovers = self.rotation.as_ref().is_some_and(|rotation| {
+            rotation.recovery.is_some()
+                || match rotation.state.phase() {
+                    RotationPhase::Active
+                    | RotationPhase::Preparing
+                    | RotationPhase::Quiescing
+                    | RotationPhase::Draining
+                    | RotationPhase::Committing
+                    | RotationPhase::Retiring
+                    | RotationPhase::Aborting => false,
+                    RotationPhase::Recovering | RotationPhase::Closed => true,
+                }
+        });
+        !self.closed && owned && !recovers && self.pending.is_empty()
     }
 
     fn mark_freeze(&mut self, step: FreezeStep) {
