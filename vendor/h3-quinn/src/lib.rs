@@ -295,14 +295,18 @@ where
 }
 
 impl<B: Buf> BidiStream<B> {
-    /// Resolves when the peer wants nothing more from this side: it sent
-    /// STOP_SENDING, or the connection ended. The future does not borrow the
-    /// stream.
-    pub fn stopped(&self) -> impl Future<Output = ()> + Send + Sync + 'static {
-        let stopped = self.send.stream.stopped();
-        async move {
-            let _ = stopped.await;
-        }
+    /// Whether the peer has sent STOP_SENDING: it wants nothing more from this
+    /// side.
+    ///
+    /// This asks by writing nothing. Waiting with `quinn::SendStream::stopped`
+    /// would leave a waiter behind in the connection for every stream that is
+    /// reset later on.
+    pub fn is_stopped(&mut self) -> bool {
+        let mut cx = task::Context::from_waker(task::Waker::noop());
+        matches!(
+            Pin::new(&mut self.send.stream).poll_write(&mut cx, &[]),
+            Poll::Ready(Err(quinn::WriteError::Stopped(_)))
+        )
     }
 }
 

@@ -5289,11 +5289,15 @@ where
                 let connection_bytes = connection_bytes.clone();
                 let connection_diagnostics = connection_diagnostics.clone();
                 let planned = planned.clone();
-                // A caller that has sent its whole request can only give up the
-                // answer. A reset request is found when it is resolved below.
-                let gone = resolver.transport_stream().stopped();
                 stream_tasks.spawn(async move {
-                    let Some(permit) = place.take(&stream_cancel, gone).await else {
+                    let mut resolver = resolver;
+                    let waited = matches!(place, Place::Wait(..));
+                    let permit = place.take(&stream_cancel, std::future::pending()).await;
+                    // A caller that has sent its whole request can only give up
+                    // the answer. A reset request is found when it is resolved
+                    // below.
+                    let given_up = waited && resolver.transport_stream().is_stopped();
+                    let Some(permit) = permit.filter(|_| !given_up) else {
                         if let Some(connection_diagnostics) = &connection_diagnostics {
                             connection_diagnostics.requests.record_refused();
                         }
