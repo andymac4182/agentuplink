@@ -1819,6 +1819,16 @@ relay built before that accepted RSA and ECDSA. Without this check the first
 sign is a relay that exits on every start. `check-serve-config` does not
 cover it, because it reads no credential.
 
+**Save the settings for cloud machines once more (T3C-61).** This is only for a
+tenant whose admin set up [cloud machines](cloud-machines.md) before providers
+described their own sizes. After the machine manager's upgrade nobody of that
+tenant can start a new machine until an admin opens **Machines and limits** in
+T3 Code's settings, looks at the sizes and presses **Save**, or sends the
+settings again with `PUT /v1/machine-settings`. Until then the apps say so, and
+the call that starts a machine answers `settings_outdated`. Machines that exist
+go on, and can be paused, resumed and deleted. Upgrade the apps too: an older
+one that asks for a size of a name that is gone gets `size_gone`.
+
 **Look for settings that no longer load (M6-C899).** A relay or an exit node
 whose file still has one of these refuses to start. Before step 1 run the
 **new** binaries' `tunnel-relay check-serve-config --config PATH` on the relay
