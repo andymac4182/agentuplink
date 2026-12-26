@@ -690,7 +690,17 @@ fi
 echo "device traffic recovered $(( $(date +%s) - recovery_started )) s after the Redis restart (budget 60 s)"
 [ "$(( $(date +%s) - recovery_started ))" -le 60 ] || fail "recovered traffic exceeded the 60 s budget"
 [ "$(cat "$work/echo.body")" = "$canary$payload" ] || fail "recovered echo payload changed"
-[ "$(readyz)" = '{"status":"ready"}' ] || fail "relay is not ready after recovered traffic"
+# A session kept through the gap (M6-C905) can carry traffic before the next
+# readiness probe has run, so give /readyz the time it had to go down.
+up_started=$(date +%s)
+up_ready=""
+while [ "$(( $(date +%s) - up_started ))" -lt 10 ]; do
+  up_ready=$(readyz)
+  [ "$up_ready" = '{"status":"ready"}' ] && break
+  sleep 0.2
+done
+[ "$up_ready" = '{"status":"ready"}' ] || fail "relay is not ready 10 s after recovered traffic"
+echo "ready $(( $(date +%s) - up_started )) s after recovered traffic (budget 10 s)"
 ok "Redis AOF restart recovered device traffic with the exact echo payload"
 if kill -0 "$client_pid" 2>/dev/null; then
   kill -TERM "$client_pid"
