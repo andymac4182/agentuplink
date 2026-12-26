@@ -355,6 +355,29 @@ impl Fixture {
             .expect("the device registers while the relay is ready")
     }
 
+    /// The device with its first data socket too.  Only such a session is
+    /// told why it ends: one still without it gets the close alone.
+    async fn register_with_data(&self) -> (ControlRegistration, super::DataRegistration) {
+        let control = self.register().await;
+        let ControlMessage::Welcome(welcome) =
+            serde_json::from_str(&control.welcome).expect("a welcome")
+        else {
+            panic!("the first message is the welcome");
+        };
+        let identity = self
+            .catalog
+            .resolve_device(DEVICE_SPKI, Utc::now())
+            .await
+            .expect("device lookup")
+            .expect("synthetic device identity");
+        let data = self
+            .relay
+            .attach_forwarded_data(identity, DEVICE_SPKI.to_owned(), welcome.attachment_ticket)
+            .await
+            .expect("the first data socket attaches");
+        (control, data)
+    }
+
     async fn owned(&self) -> bool {
         self.catalog
             .current_owner(self.tenant_id, self.device_id, Utc::now())
@@ -539,7 +562,7 @@ async fn wait_until_released(fixture: &Fixture) -> Option<Duration> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retired_served_key_surrenders_owned_sessions_and_releases_their_leases() {
     let fixture = Fixture::new().await;
-    let mut control = fixture.register().await;
+    let (mut control, _data) = fixture.register_with_data().await;
     assert!(fixture.owned().await, "the session holds its owner lease");
 
     // Pass 1: the served key is gone. Unready, but not yet surrendered.
@@ -927,7 +950,7 @@ async fn m0_03_a_scrape_names_the_post_bootstrap_unready_cause() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpoint_that_omits_this_node_surrenders_after_two_passes() {
     let fixture = Fixture::new().await;
-    let mut control = fixture.register().await;
+    let (mut control, _data) = fixture.register_with_data().await;
     // The catalog keeps this node's record, as production does (it never
     // deletes a removed node's record): M7-C185 skips it, so the pass
     // concludes the removal rather than failing every relay's pass.
@@ -1003,7 +1026,7 @@ async fn a_record_below_the_checkpoint_minimum_does_not_surrender_on_two_passes(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_record_below_the_minimum_surrenders_once_it_outlasts_the_publish_race_bound() {
     let fixture = Fixture::new().await;
-    let mut control = fixture.register().await;
+    let (mut control, _data) = fixture.register_with_data().await;
     fixture.set_bounds(SHORT_BOUND, LONG_BOUND).await;
     // Another relay's record stays fresh, so the gap is this node's alone
     // (M7-C186), and this relay's own v2 record stays in the catalog below
@@ -1082,7 +1105,7 @@ async fn a_different_conclusion_restarts_the_below_minimum_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_prolonged_unready_relay_with_redis_reachable_surrenders_after_the_bound() {
     let fixture = Fixture::new().await;
-    let mut control = fixture.register().await;
+    let (mut control, _data) = fixture.register_with_data().await;
     fixture.set_bounds(LONG_BOUND, LONG_BOUND).await;
 
     fixture.rejected_pass().await;
@@ -1872,7 +1895,7 @@ async fn every_named_record_lapsed_is_still_a_publisher_outage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_authority_refusing_this_relay_accrues_toward_surrender() {
     let fixture = Fixture::new().await;
-    let mut control = fixture.register().await;
+    let (mut control, _data) = fixture.register_with_data().await;
     fixture.set_bounds(LONG_BOUND, SHORT_BOUND).await;
     // 403, 404, 401: each interval is shorter than the bound, so the
     // surrender needs every one of them counted, 404 included.
