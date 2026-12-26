@@ -74,7 +74,10 @@ use crate::{
     },
     wire::{self, WireError},
 };
+use admission_turns::AdmissionTurns;
 
+#[path = "actor_admission_turns.rs"]
+mod admission_turns;
 #[path = "actor_candidate_failure.rs"]
 mod candidate_failure;
 pub use candidate_failure::CandidateFailureReports;
@@ -443,14 +446,6 @@ const CONNECTION_HISTORY_EXHAUSTED: &str = "CONNECTION_HISTORY_EXHAUSTED";
 /// lease first, while the cursor advances only when a recheck is dispatched.
 const MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT: usize = 64;
 
-/// Upper bound on devices whose admission is asking Redis at once.  The
-/// others wait, first come first served, so when more join than Redis can
-/// take each waits longer, and no command runs into its deadline behind
-/// theirs (M6-C893).  Every call of an admission waits for at most two disk
-/// syncs, so 64 of them are more than 1,000 admissions a second with a disk
-/// that takes 10 ms.
-const MAX_ADMISSIONS_IN_FLIGHT: usize = 64;
-
 /// Nothing has been claimed for such a device, so it finds no owner in its way
 /// when it comes back.
 const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it waited");
@@ -458,15 +453,15 @@ const DEVICE_LEFT: RelayError = RelayError::Overloaded("the device left while it
 /// A device's turn to be admitted, or an error if it leaves or the relay stops
 /// before that. A relay that stops claims no owner for those still in line.
 async fn admission_turn<T>(
-    turns: Arc<tokio::sync::Semaphore>,
+    turns: Arc<AdmissionTurns>,
     response: &mut oneshot::Sender<T>,
     shutdown: &CancellationToken,
-) -> Result<tokio::sync::OwnedSemaphorePermit, RelayError> {
+) -> Result<admission_turns::Turn, RelayError> {
     tokio::select! {
         biased;
         () = shutdown.cancelled() => Err(RelayError::Shutdown),
         () = response.closed() => Err(DEVICE_LEFT),
-        turn = turns.acquire_owned() => turn.map_err(|_| RelayError::Shutdown),
+        turn = turns.take() => Ok(turn),
     }
 }
 
@@ -1331,9 +1326,12 @@ impl Drop for AbortUnlessExited<'_> {
 }
 
 impl SupervisedTask {
-    fn spawn(future: impl Future<Output = ()> + Send + 'static) -> Self {
+    fn spawn(
+        runtime: &tokio::runtime::Handle,
+        future: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
         let exited = CancellationToken::new();
-        let task = tokio::spawn(SignalledOnExit {
+        let task = runtime.spawn(SignalledOnExit {
             future: Box::pin(future),
             _exit: ExitSignal(exited.clone()),
         });
@@ -2600,7 +2598,9 @@ impl CleanupWorker {
     #[cfg(test)]
     fn spawn(catalog: SharedCatalog) -> Self {
         let (backlog, drain) = OwnerBacklog::new(CLEANUP_QUEUE_CAPACITY);
-        let mut worker = Self::spawn_with_backlog(catalog, backlog, Arc::new(Notify::new()));
+        let runtime = tokio::runtime::Handle::current();
+        let mut worker =
+            Self::spawn_with_backlog(&runtime, catalog, backlog, Arc::new(Notify::new()));
         if let Some(dispatcher) = worker.dispatcher.as_mut() {
             dispatcher.test_backlog_drain = Some(Arc::new(drain));
         }
@@ -2611,6 +2611,7 @@ impl CleanupWorker {
     /// kept, so the actor refills the queue as soon as it has room rather
     /// than once per tick (task row M6-C186).
     fn spawn_with_backlog(
+        runtime: &tokio::runtime::Handle,
         catalog: SharedCatalog,
         backlog: OwnerBacklog,
         backlog_notify: Arc<Notify>,
@@ -2622,7 +2623,7 @@ impl CleanupWorker {
         let worker_backlog = backlog.clone();
         let worker_notify = backlog_notify.clone();
         let retry_cap = backlog.bound.cap.load(Ordering::Acquire);
-        let task = tokio::spawn(async move {
+        let task = runtime.spawn(async move {
             let mut retry = OwnerReleaseRetry::new(retry_cap);
             loop {
                 let item = if retry.is_empty() {
@@ -4880,12 +4881,14 @@ struct RotationRuntime {
     /// The size of the phase message that the control queue refused last, so
     /// that it is built again only when it fits. Every inbound frame asks.
     refused_control_bytes: Option<usize>,
-    pending_ticket: Option<PendingCatalogTicket>,
+    /// Boxed, like `recovery`: every session has this struct, and nearly
+    /// all of them have neither.
+    pending_ticket: Option<Box<PendingCatalogTicket>>,
     journal: ControlJournal,
     /// The carrier has closed and writes are frozen. No recovery roster
     /// exists until all earlier OPENs have an outcome on the control FIFO.
     pending_recovery: Option<Box<PendingRecovery>>,
-    recovery: Option<RecoveryRuntime>,
+    recovery: Option<Box<RecoveryRuntime>>,
     /// Last attempt proof retained through COMPLETE for bounded diagnostics.
     /// It is captured with the exact drain set at COMMIT, then latched with
     /// both old-carrier closure bits before the pure state clears its attempt.
@@ -5112,7 +5115,8 @@ struct DeviceSession {
     unary_tombstones: HashMap<u64, UnaryTombstone>,
     /// M7-C160: this session's own budget of `connector rejected` lines.
     connector_rejected_log: connector_rejected::RejectedLogWindow,
-    streams: HashMap<u64, M2Stream>,
+    /// Boxed, because a session that has had one call keeps its table.
+    streams: HashMap<u64, Box<M2Stream>>,
     /// Highest stream ID whose authenticated owner FORGET completed. Stream
     /// IDs never reuse, so late frames at or below this watermark are stale
     /// data and must be ignored rather than treated as a session-wide fault.
@@ -6164,7 +6168,12 @@ impl RelayHandle {
         let (owner_backlog, owner_backlog_drain) =
             OwnerBacklog::new(options.limits.max_devices.max(CLEANUP_QUEUE_CAPACITY));
         let owner_backlog_notify = Arc::new(Notify::new());
+        let runtime = options
+            .session_runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
         let cleanup = CleanupWorker::spawn_with_backlog(
+            &runtime,
             catalog.clone(),
             owner_backlog.clone(),
             owner_backlog_notify.clone(),
@@ -6247,7 +6256,7 @@ impl RelayHandle {
             idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
                 idle_identity::RECHECKS_IN_FLIGHT,
             )),
-            admission_turns: Arc::new(tokio::sync::Semaphore::new(MAX_ADMISSIONS_IN_FLIGHT)),
+            admission_turns: Arc::default(),
             maintenance_cursor: None,
             device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
@@ -6294,7 +6303,7 @@ impl RelayHandle {
             stranded_claims,
             completion: actor_completion_on_drop,
         };
-        handle.actor_task = Some(SupervisedTask::spawn(async move {
+        handle.actor_task = Some(SupervisedTask::spawn(&runtime, async move {
             // Bound so that, whenever this task is dropped, the actor goes
             // first (bequeathing its cleanup state), then the release that
             // inherits it, then the completion record: locals drop in
@@ -6323,7 +6332,7 @@ impl RelayHandle {
         let ticker_tx = handle.tx.clone();
         let ticker_tick_pending = maintenance_tick_pending;
         let maintenance_shared_cancel = maintenance_cancel.clone();
-        handle.maintenance_task = Some(SupervisedTask::spawn(async move {
+        handle.maintenance_task = Some(SupervisedTask::spawn(&runtime, async move {
             let completion = maintenance_completion_on_drop;
             let failed = AssertUnwindSafe(async move {
                 let mut interval = tokio::time::interval(MAINTENANCE_TICK);
@@ -6556,29 +6565,38 @@ impl RelayHandle {
         self.admitted(receiver, place).await
     }
 
-    pub(crate) async fn inbound_control(
+    /// Queue one command once the mailbox has a place for it.
+    ///
+    /// `mpsc::Sender::send` keeps room for the largest [`Command`] several
+    /// times over, and a socket task keeps room for its largest wait as long
+    /// as it lives. This keeps only what `command` holds.
+    #[allow(clippy::manual_async_fn)] // An async fn would keep `command` twice.
+    fn queue<'a>(
+        &'a self,
+        command: impl FnOnce() -> Command + Send + 'a,
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + 'a {
+        async move {
+            let place = self.tx.reserve().await.map_err(|_| RelayError::Shutdown)?;
+            place.send(command());
+            Ok(())
+        }
+    }
+
+    pub(crate) fn inbound_control(
         &self,
         key: SessionKey,
         message: ControlMessage,
-    ) -> Result<(), RelayError> {
-        self.tx
-            .send(Command::InboundControl { key, message })
-            .await
-            .map_err(|_| RelayError::Shutdown)
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
+        self.queue(move || Command::InboundControl { key, message })
     }
 
-    pub(crate) async fn inbound_data(
+    pub(crate) fn inbound_data(
         &self,
         carrier: CarrierKey,
         bytes: impl AsRef<[u8]>,
-    ) -> Result<(), RelayError> {
-        self.tx
-            .send(Command::InboundData {
-                carrier,
-                prepared: prepare_carrier_data(bytes),
-            })
-            .await
-            .map_err(|_| RelayError::Shutdown)
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
+        let prepared = prepare_carrier_data(bytes);
+        self.queue(move || Command::InboundData { carrier, prepared })
     }
 
     pub(crate) async fn disconnect_control(&self, key: SessionKey) -> bool {
@@ -7591,7 +7609,9 @@ struct RelayActor {
     /// stop. It ends `draining` too.
     fault: CancellationToken,
     terminal_cleanup_notify: Arc<Notify>,
-    sessions: HashMap<DeviceScope, DeviceSession>,
+    /// Boxed: a session takes about 3 KiB, and the table keeps up to twice as
+    /// many places as it has entries and copies them all when it grows.
+    sessions: HashMap<DeviceScope, Box<DeviceSession>>,
     /// Exact active-session counts keyed by tenant and device owner user.
     /// This is actor-owned admission state; it avoids scanning `sessions` for
     /// every registration while preserving the existing per-user limit.
@@ -7640,8 +7660,8 @@ struct RelayActor {
     maintenance_in_flight: usize,
     /// [`idle_identity::RECHECKS_IN_FLIGHT`] turns.
     idle_rechecks: Arc<tokio::sync::Semaphore>,
-    /// [`MAX_ADMISSIONS_IN_FLIGHT`] turns.
-    admission_turns: Arc<tokio::sync::Semaphore>,
+    /// The line of devices that wait to ask Redis.
+    admission_turns: Arc<AdmissionTurns>,
     /// Bounded relay-local latches for rotation deadlines that caused a
     /// fail-closed session removal.  These survive owner/session cleanup so a
     /// diagnostic reader cannot confuse an absent session with an unobserved
@@ -8427,7 +8447,7 @@ impl RelayActor {
         }
     }
 
-    fn insert_session(&mut self, scope: DeviceScope, session: DeviceSession) {
+    fn insert_session(&mut self, scope: DeviceScope, session: Box<DeviceSession>) {
         let new_user_scope = UserSessionScope::from_identity(&session.identity);
         let new_session_is_active = !session.closed;
         if let Some(previous) = self.sessions.insert(scope, session) {
@@ -8449,7 +8469,7 @@ impl RelayActor {
         }
     }
 
-    fn remove_session(&mut self, scope: &DeviceScope) -> Option<DeviceSession> {
+    fn remove_session(&mut self, scope: &DeviceScope) -> Option<Box<DeviceSession>> {
         let mut session = self.sessions.remove(scope)?;
         session.wake_http_admission();
         if !session.closed {
@@ -9367,7 +9387,7 @@ impl RelayActor {
         let round_trip = Arc::new(crate::round_trip::RoundTrip::new());
         self.insert_session(
             scope,
-            DeviceSession {
+            Box::new(DeviceSession {
                 identity: device_identity,
                 owner: claim.token,
                 key: key.clone(),
@@ -9435,7 +9455,7 @@ impl RelayActor {
                 warm: warm::SessionWarm::new(
                     advertises_warm_candidate && matches!(profile, RuntimeProfile::M2),
                 ),
-            },
+            }),
         );
         // The session now owns this exact token.  Its close path performs the
         // only subsequent release, so the registration guard must not enqueue
@@ -10676,7 +10696,7 @@ impl RelayActor {
         };
         session.streams.insert(
             stream_id,
-            M2Stream {
+            Box::new(M2Stream {
                 open_message_id,
                 operation_id: operation_id.clone(),
                 request_id,
@@ -10713,7 +10733,7 @@ impl RelayActor {
                 authorization_failure_code: None,
                 http: http_state,
                 open_refusal: Arc::clone(&open_refusal),
-            },
+            }),
         );
         let registration = ConsumerStreamRegistration {
             key: registration_key.clone(),
@@ -13604,14 +13624,14 @@ impl RelayActor {
                 &attempt.new_connection_id,
                 &catalog_purpose,
             );
-            rotation.pending_ticket = Some(PendingCatalogTicket {
+            rotation.pending_ticket = Some(Box::new(PendingCatalogTicket {
                 attempt: attempt.clone(),
                 purpose: DataAttachmentPurpose::RotationCandidate,
                 catalog_purpose,
                 binding_digest,
                 reply_to: reply_to.clone().unwrap_or_default(),
                 request,
-            });
+            }));
             rotation.attempt = Some(attempt.clone());
             rotation.completed_rotation_diagnostics = None;
             rotation.snapshot_id.clear();
@@ -14384,7 +14404,7 @@ impl RelayActor {
         rotation.snapshot_id = snapshot_id;
         rotation.prepare_message_id = begin_id.clone();
         rotation.last_message_id = begin_id;
-        rotation.recovery = Some(RecoveryRuntime {
+        rotation.recovery = Some(Box::new(RecoveryRuntime {
             episode_id: local_closed.episode_id.clone(),
             attempt_no: 1,
             episode_deadline_ms,
@@ -14405,7 +14425,7 @@ impl RelayActor {
             deferred_frames: VecDeque::new(),
             deferred_bytes: 0,
             unclassified_frames: VecDeque::new(),
-        });
+        }));
         for (permit, item) in permits.zip(items) {
             permit.send(ControlOutbound::Text(item));
             budget.pressure().record_control_enqueue();
@@ -14743,7 +14763,7 @@ impl RelayActor {
             rotation.peer_message_id.clear();
             Self::clear_phase_message_ids(rotation);
             rotation.snapshot_id = roster.snapshot_id.clone();
-            rotation.recovery = Some(RecoveryRuntime {
+            rotation.recovery = Some(Box::new(RecoveryRuntime {
                 episode_id: previous_episode_id,
                 attempt_no,
                 episode_deadline_ms: previous_deadline,
@@ -14764,7 +14784,7 @@ impl RelayActor {
                 deferred_frames: VecDeque::new(),
                 deferred_bytes: 0,
                 unclassified_frames: VecDeque::new(),
-            });
+            }));
             if let Ok(journal) = ControlJournal::new(
                 tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
                 journal_bytes,
@@ -17410,14 +17430,14 @@ impl RelayActor {
                     })
                     .is_ok()
             {
-                rotation.pending_ticket = Some(PendingCatalogTicket {
+                rotation.pending_ticket = Some(Box::new(PendingCatalogTicket {
                     attempt: attempt.clone(),
                     purpose,
                     catalog_purpose,
                     binding_digest: binding_digest.clone(),
                     reply_to: closed.message_id.clone(),
                     request: None,
-                });
+                }));
             } else {
                 return;
             }
@@ -23847,6 +23867,7 @@ impl RelayActor {
     fn session_for(&self, key: &SessionKey) -> Option<&DeviceSession> {
         self.sessions
             .get(&key.scope())
+            .map(Box::as_ref)
             .filter(|session| session.key == *key)
     }
 
@@ -23873,6 +23894,7 @@ impl RelayActor {
     fn session_mut(&mut self, key: &SessionKey) -> Option<&mut DeviceSession> {
         self.sessions
             .get_mut(&key.scope())
+            .map(Box::as_mut)
             .filter(|session| session.key == *key)
     }
 
@@ -25416,6 +25438,8 @@ pub struct ListenerSocketOptions {
     pub device_masque: bool,
     /// The relay's HTTP/3 MASQUE sender. The exit chooses its own.
     pub device_masque_congestion: tunnel_protocol::congestion::MasqueCongestion,
+    /// Lets devices over HTTP/3 hear at once that this relay has restarted.
+    pub device_masque_restart: Option<tunnel_masque::RestartSecret>,
     /// Require a pinned CloudFront TLS peer and authenticate the viewer
     /// certificate on every device WebSocket request.
     pub cloudfront: Option<crate::CloudFrontOptions>,
@@ -25744,7 +25768,7 @@ impl Relay {
         // listener task. The boot-fence startup path owns failure cleanup.
         let masque_server = match &listeners {
             PublicListeners::Sockets { device_tls, .. } if listener_options.device_masque => Some(
-                tunnel_masque::Server::bind_with_profile(
+                tunnel_masque::Server::bind_after_restart(
                     device_addr,
                     device_tls.clone(),
                     listener_options.device.capacity.max_connections,
@@ -25756,6 +25780,7 @@ impl Relay {
                         },
                         congestion: listener_options.device_masque_congestion,
                     },
+                    listener_options.device_masque_restart.as_ref(),
                 )
                 .map_err(|error| {
                     cancel.cancel();
@@ -26196,7 +26221,7 @@ mod stream_identity_tests {
             });
             session.streams.insert(
                 stream_id,
-                M2Stream {
+                Box::new(M2Stream {
                     open_message_id: "ack-feedback-open".to_owned(),
                     operation_id: "ack-feedback-op".to_owned(),
                     request_id: None,
@@ -26234,7 +26259,7 @@ mod stream_identity_tests {
                     authorization_failure_code: None,
                     http: None,
                     open_refusal: Default::default(),
-                },
+                }),
             );
         }
 
@@ -26354,7 +26379,7 @@ mod stream_identity_tests {
             });
             session.streams.insert(
                 stream_id,
-                M2Stream {
+                Box::new(M2Stream {
                     open_message_id: "credit-retry-open".to_owned(),
                     operation_id: "credit-retry-op".to_owned(),
                     request_id: None,
@@ -26394,7 +26419,7 @@ mod stream_identity_tests {
                     authorization_failure_code: None,
                     http: None,
                     open_refusal: Default::default(),
-                },
+                }),
             );
         }
 
@@ -27015,7 +27040,7 @@ mod stream_identity_tests {
         let (terminal_tx, terminal_cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(terminal_tx);
         let mut sessions = HashMap::new();
-        sessions.insert(key.scope(), session);
+        sessions.insert(key.scope(), Box::new(session));
         let mut active_sessions_by_user = HashMap::new();
         for session in sessions.values().filter(|session| !session.closed) {
             let count = active_sessions_by_user
@@ -27052,7 +27077,7 @@ mod stream_identity_tests {
             idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
                 super::idle_identity::RECHECKS_IN_FLIGHT,
             )),
-            admission_turns: Arc::new(tokio::sync::Semaphore::new(super::MAX_ADMISSIONS_IN_FLIGHT)),
+            admission_turns: Arc::default(),
             maintenance_cursor: None,
             device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
@@ -29223,7 +29248,9 @@ mod stream_identity_tests {
                 control_rx,
             )
         };
-        actor.sessions.insert(successor_key.scope(), successor);
+        actor
+            .sessions
+            .insert(successor_key.scope(), Box::new(successor));
         drop(successor_rx);
         actor.disconnect_control(stale_key.clone()).await;
         assert!(
@@ -31291,7 +31318,7 @@ mod stream_identity_tests {
         let recovery_attempt = test_attempt("recovery-hold", 1);
         let mut recovering =
             test_rotation_runtime(now_ms, recovery_attempt, now_ms.saturating_add(20_000));
-        recovering.recovery = Some(test_recovery_runtime(now_ms, stream_id));
+        recovering.recovery = Some(Box::new(test_recovery_runtime(now_ms, stream_id)));
         actor
             .sessions
             .get_mut(&key.scope())
@@ -32772,7 +32799,7 @@ mod stream_identity_tests {
                 session_attempt(&key, "owner", "m4-47", 1),
                 now.saturating_add(20_000),
             );
-            rotation.recovery = Some(test_recovery_runtime(now, stream_id));
+            rotation.recovery = Some(Box::new(test_recovery_runtime(now, stream_id)));
             rotation.candidate = Some(DataCarrier {
                 disconnecting: Default::default(),
                 context: candidate.context(),
@@ -32940,7 +32967,7 @@ mod stream_identity_tests {
                 session_attempt(&key, "owner", "m4-48", 1),
                 now_ms.saturating_add(20_000),
             );
-            rotation.recovery = Some(test_recovery_runtime(now_ms, stream_id));
+            rotation.recovery = Some(Box::new(test_recovery_runtime(now_ms, stream_id)));
             rotation.candidate = Some(DataCarrier {
                 disconnecting: Default::default(),
                 context: candidate.context(),
@@ -33233,7 +33260,10 @@ mod stream_identity_tests {
             session_attempt(&key, "owner", "forged-forget", 1),
             now_ms.saturating_add(20_000),
         );
-        recovery.recovery = Some(test_recovery_runtime(now_ms, registration.stream_id));
+        recovery.recovery = Some(Box::new(test_recovery_runtime(
+            now_ms,
+            registration.stream_id,
+        )));
         actor
             .sessions
             .get_mut(&key.scope())
@@ -33624,7 +33654,7 @@ mod stream_identity_tests {
             let queue_budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
             let session =
                 test_device_session(identity.clone(), key.clone(), control_tx, queue_budget);
-            actor.sessions.insert(key.scope(), session);
+            actor.sessions.insert(key.scope(), Box::new(session));
             control_receivers.push(control_rx);
         }
         assert_eq!(actor.sessions.len(), SESSIONS);
@@ -34128,14 +34158,14 @@ mod stream_identity_tests {
             desired_interval_ms: None,
             reason: Some("data_loss".to_owned()),
         };
-        rotation.pending_ticket = Some(super::PendingCatalogTicket {
+        rotation.pending_ticket = Some(Box::new(super::PendingCatalogTicket {
             attempt: attempt.clone(),
             purpose: DataAttachmentPurpose::RotationCandidate,
             catalog_purpose: "rotation-candidate".to_owned(),
             binding_digest: "bounded-test-binding".to_owned(),
             reply_to: "client-request-loss-race".to_owned(),
             request: Some(ControlMessage::RotateRequest(request.clone())),
-        });
+        }));
         let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;

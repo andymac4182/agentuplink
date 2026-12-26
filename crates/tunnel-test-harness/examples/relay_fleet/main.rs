@@ -10,6 +10,7 @@
 
 mod call;
 mod exits;
+mod hostile;
 mod origin;
 mod prepare;
 
@@ -147,8 +148,9 @@ async fn main() -> Result<(), Failure> {
     match command.as_str() {
         "prepare" => prepare::run(&arguments).await,
         "exits" => exits::run(&arguments).await,
+        "hostile" => hostile::run(&arguments).await,
         "origin" => origin::run(&arguments).await,
         "call" => call::run(&arguments).await,
-        _ => Err("usage: relay_fleet prepare|exits|origin|call --dir DIR ...".into()),
+        _ => Err("usage: relay_fleet prepare|exits|hostile|origin|call --dir DIR ...".into()),
     }
 }

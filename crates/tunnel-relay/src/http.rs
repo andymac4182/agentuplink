@@ -1,5 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -3301,6 +3303,29 @@ fn parse_uuid(value: &str) -> Result<Uuid, ()> {
     Uuid::parse_str(value).map_err(|_| ())
 }
 
+/// What an upgraded device socket needs. The task of the upgrade keeps room for
+/// it as long as the socket is open, so it is one pointer there.
+struct DeviceSocketSetup {
+    admission: DeviceSocketAdmission,
+    proven: Option<Extension<OnKeyProven>>,
+    state: HttpState,
+}
+
+/// Run a device socket: first its setup, and once that has ended and its
+/// memory is free, the task it answered. `held` is dropped after that task.
+fn run_device_socket<P: Send>(
+    setup: impl Future<Output = Option<(DeviceSocketTask, P)>> + Send,
+) -> impl Future<Output = ()> + Send {
+    let setup = Box::pin(setup);
+    async move {
+        let Some((task, held)) = setup.await else {
+            return;
+        };
+        task.await;
+        drop(held);
+    }
+}
+
 async fn control(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
@@ -3327,28 +3352,33 @@ async fn control(
             Ok(admission) => admission,
             Err(response) => return *response,
         };
+    let max_control_bytes = state.limits.max_control_bytes;
+    let setup = Box::new(DeviceSocketSetup {
+        admission,
+        proven,
+        state,
+    });
     upgrade
         .protocols([accepted_subprotocol])
         .read_buffer_size(DEVICE_CONTROL_READ_BYTES)
-        .max_message_size(state.limits.max_control_bytes)
-        .max_frame_size(state.limits.max_control_bytes)
+        .max_message_size(max_control_bytes)
+        .max_frame_size(max_control_bytes)
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_CONTROL_BYTES * 2)
-        .on_upgrade(move |mut socket| async move {
-            let authentication =
-                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Control, None));
-            let Some((identity, _permit)) = authentication.await else {
-                return;
-            };
-            if let Some(Extension(proven)) = proven {
-                proven.notify();
-            }
-            handle_control_ingress(
-                masque::DeviceSocket::WebSocket(Box::new(socket)),
-                identity,
-                state,
-            )
-            .await;
+        .on_upgrade(move |socket| {
+            run_device_socket(async move {
+                let mut socket = Box::new(socket);
+                let (identity, permit) = setup
+                    .admission
+                    .authenticate(&mut socket, DeviceProofRole::Control, None)
+                    .await?;
+                if let Some(Extension(proven)) = setup.proven {
+                    proven.notify();
+                }
+                let socket = masque::DeviceSocket::WebSocket(socket);
+                let task = handle_control_ingress(socket, identity, setup.state).await?;
+                Some((task, permit))
+            })
         })
         .into_response()
 }
@@ -3412,6 +3442,11 @@ async fn data(
             Ok(admission) => admission,
             Err(response) => return *response,
         };
+    let setup = Box::new(DeviceSocketSetup {
+        admission,
+        proven,
+        state,
+    });
     upgrade
         .protocols([accepted_subprotocol])
         .read_buffer_size(DEVICE_DATA_READ_BYTES)
@@ -3419,24 +3454,22 @@ async fn data(
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
         .write_buffer_size(0)
         .max_write_buffer_size(tunnel_protocol::MAX_FRAME_LEN * 2)
-        .on_upgrade(move |mut socket| async move {
-            // The ticket the upgrade carried is part of a key proof's signed
-            // bytes, so a proof cannot be moved to another ticket.
-            let authentication =
-                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket)));
-            let Some((identity, _permit)) = authentication.await else {
-                return;
-            };
-            if let Some(Extension(proven)) = proven {
-                proven.notify();
-            }
-            handle_data_ingress(
-                masque::DeviceSocket::WebSocket(Box::new(socket)),
-                identity,
-                ticket,
-                state,
-            )
-            .await;
+        .on_upgrade(move |socket| {
+            run_device_socket(async move {
+                let mut socket = Box::new(socket);
+                // The ticket the upgrade carried is part of a key proof's signed
+                // bytes, so a proof cannot be moved to another ticket.
+                let (identity, permit) = setup
+                    .admission
+                    .authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket))
+                    .await?;
+                if let Some(Extension(proven)) = setup.proven {
+                    proven.notify();
+                }
+                let socket = masque::DeviceSocket::WebSocket(socket);
+                let task = handle_data_ingress(socket, identity, ticket, setup.state).await?;
+                Some((task, permit))
+            })
         })
         .into_response()
 }
@@ -3683,6 +3716,39 @@ async fn remote_device_route(
     }
 }
 
+/// How long a device's data socket is held for an owner that does not answer.
+/// Shorter than the ten seconds after which owner and device give this socket
+/// up and start another.
+const DATA_ROUTE_WAIT: Duration = Duration::from_secs(8);
+
+/// [`remote_device_route`] for a data socket.  Where unreachable peers are
+/// tolerated, a relay stays ready while it cannot reach the owner of some
+/// devices.  A device that replaces a data socket it lost to the same cut may
+/// come here.  Closing its socket would cost it one of its three attempts, and
+/// the next one starts only ten seconds later, so the socket waits a while for
+/// the owner to answer (task row M7-C244).
+async fn reachable_data_route(
+    state: &HttpState,
+    identity: &TlsIdentity,
+) -> Result<Option<(Arc<PeerRuntime>, OwnerRoute)>, DeviceRouteError> {
+    let deadline = tokio::time::Instant::now() + DATA_ROUTE_WAIT;
+    loop {
+        let found = remote_device_route(state, identity, false).await?;
+        let Some((peer, route)) = &found else {
+            return Ok(found);
+        };
+        if !peer.misses(route) {
+            return Ok(found);
+        }
+        while peer.misses(route) {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(found);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
 fn cluster_unready_response(state: &HttpState) -> Option<Response> {
     (!cluster_is_ready(state)).then(|| {
         // E1-34: which prerequisite was missing when public work was refused.
@@ -3746,57 +3812,75 @@ async fn cluster_readiness_gate(
     }
 }
 
-/// The steps before a socket serves, and the ways to serve it, are futures of
-/// their own here and in what this calls. Otherwise each of tens of thousands
-/// of idle sockets keeps room for the largest of them.
+/// What is left to do for a device socket once it is set up. The caller runs
+/// it after the setup has ended, so none of tens of thousands of idle sockets
+/// keeps room for the steps that led to it.
+type DeviceSocketTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Take a value out of its box and free the box now. An argument of an async
+/// function is otherwise kept twice for as long as the function runs.
+#[allow(clippy::boxed_local)] // Freeing the box is the point.
+fn unbox<T>(value: Box<T>) -> T {
+    *value
+}
+
 async fn handle_control_ingress(
     mut socket: masque::DeviceSocket,
     identity: TlsIdentity,
     state: HttpState,
-) {
+) -> Option<DeviceSocketTask> {
     match Box::pin(remote_device_route(&state, &identity, true)).await {
         Ok(Some((peer, route))) => {
-            // The forwarded attach is answered on its own request stream, and
-            // a duplicate exact-scope owner is answered `409 CONFLICT`.  That
-            // is the same refusal the owner-local path closes with
-            // `OWNER_BUSY`, so the device must see the same typed, bounded,
-            // non-retryable close whichever relay it reached.  Dropping the
-            // status here left a remote duplicate claim reporting an untyped
-            // transport failure while a local one reported the exact terminal
-            // diagnostic, for the same condition.
-            let device = identity.role_id().to_owned();
-            let forwarded = Box::pin(handle_remote_device_control(
-                &mut socket,
-                identity,
-                peer,
-                route,
-            ))
-            .await;
-            if let Err(error) = forwarded {
-                // M6-C38/M6-C43: every owner refusal no retry can fix reaches
-                // the device typed, exactly as the owner-local path closes it.
-                if let Some((close, refusal)) = remote_control_refusal_close(&error) {
-                    log_device_refusal("control_forwarded", refusal, &device);
-                    let _ = send_device_socket(&mut socket, close).await;
+            return Some(Box::pin(async move {
+                // The forwarded attach is answered on its own request stream, and
+                // a duplicate exact-scope owner is answered `409 CONFLICT`.  That
+                // is the same refusal the owner-local path closes with
+                // `OWNER_BUSY`, so the device must see the same typed, bounded,
+                // non-retryable close whichever relay it reached.  Dropping the
+                // status here left a remote duplicate claim reporting an untyped
+                // transport failure while a local one reported the exact terminal
+                // diagnostic, for the same condition.
+                let device = identity.role_id().to_owned();
+                let tolerant = peer.tolerates_unreachable();
+                let mut answered = false;
+                let forwarded = Box::pin(handle_remote_device_control(
+                    &mut socket,
+                    identity,
+                    peer,
+                    route,
+                    &mut answered,
+                ))
+                .await;
+                if let Err(error) = forwarded {
+                    // M6-C38/M6-C43: every owner refusal no retry can fix reaches
+                    // the device typed, exactly as the owner-local path closes it.
+                    // M7-C237: so does the claim of a relay that is gone.  It holds
+                    // for up to 30 s, and a device that is told so asks again
+                    // within five; an untyped close it takes for an outage, and
+                    // waits up to a minute.
+                    let lost_owner = tolerant && !answered && is_unreachable_owner(&error);
+                    if let Some((close, refusal)) = remote_control_refusal_close(&error)
+                        .or_else(|| lost_owner.then(|| (owner_busy_close(), "owner_unreachable")))
+                    {
+                        log_device_refusal("control_forwarded", refusal, &device);
+                        let _ = send_device_socket(&mut socket, close).await;
+                    }
+                    tracing::debug!(?error, "remote device control forwarding stopped");
                 }
-                tracing::debug!(?error, "remote device control forwarding stopped");
-            }
+            }));
         }
         Ok(None) => {
             if !cluster_is_ready(&state) {
                 let _ = send_device_socket(&mut socket, Message::Close(None)).await;
-                return;
+                return None;
             }
-            let control_attach_barrier = state.control_attach_barrier.clone();
-            let operation_timeout = state.limits.operation_timeout;
-            Box::pin(handle_control(
+            return Some(Box::pin(handle_control(Box::new(ControlSocket {
                 socket,
                 identity,
-                state.handle,
-                control_attach_barrier,
-                operation_timeout,
-            ))
-            .await;
+                control_attach_barrier: state.control_attach_barrier,
+                operation_timeout: state.limits.operation_timeout,
+                handle: state.handle,
+            }))));
         }
         Err(DeviceRouteError::UnknownCredential) => {
             // M6-C43: the owner-local path's identity refusal, on the cluster
@@ -3810,6 +3894,7 @@ async fn handle_control_ingress(
             let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
+    None
 }
 
 async fn handle_data_ingress(
@@ -3817,28 +3902,36 @@ async fn handle_data_ingress(
     identity: TlsIdentity,
     ticket: String,
     state: HttpState,
-) {
-    match Box::pin(remote_device_route(&state, &identity, false)).await {
+) -> Option<DeviceSocketTask> {
+    match Box::pin(reachable_data_route(&state, &identity)).await {
         Ok(Some((peer, route))) => {
             let forwarded = Box::pin(handle_remote_device_data(
                 socket, identity, ticket, peer, route,
             ));
-            if let Err(error) = forwarded.await {
-                tracing::debug!(?error, "remote device data forwarding stopped");
-            }
+            return Some(Box::pin(async move {
+                if let Err(error) = forwarded.await {
+                    tracing::debug!(?error, "remote device data forwarding stopped");
+                }
+            }));
         }
         Ok(None) => {
             if !cluster_is_ready(&state) {
                 let _ = send_device_socket(&mut socket, Message::Close(None)).await;
-                return;
+                return None;
             }
-            Box::pin(handle_data(socket, identity, ticket, state.handle)).await;
+            return Some(Box::pin(handle_data(Box::new(DataSocket {
+                socket,
+                identity,
+                ticket,
+                handle: state.handle,
+            }))));
         }
         Err(error) => {
             tracing::debug!(?error, "device data owner lookup failed");
             let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
+    None
 }
 
 /// Where a consumer's request goes, now that it may be sent.  It waits for
@@ -3860,11 +3953,22 @@ fn is_no_live_owner(error: &PeerRuntimeError) -> bool {
     )
 }
 
+/// Whether the relay that holds a device's claim did not answer at all.
+fn is_unreachable_owner(error: &PeerRuntimeError) -> bool {
+    match error {
+        PeerRuntimeError::PeerAbsent { .. } => true,
+        PeerRuntimeError::Transport(error) => !matches!(error, PeerTransportError::Capacity),
+        _ => false,
+    }
+}
+
+/// `answered` is set when the owner has sent anything.
 async fn handle_remote_device_control(
     socket: &mut masque::DeviceSocket,
     identity: TlsIdentity,
     peer: Arc<PeerRuntime>,
     route: OwnerRoute,
+    answered: &mut bool,
 ) -> Result<(), PeerRuntimeError> {
     let request_id = Uuid::new_v4().to_string();
     let destination = Destination::new(route.owner_token().clone(), Uuid::nil());
@@ -3914,6 +4018,7 @@ async fn handle_remote_device_control(
                 }
                 ForwardedControlEvent::Peer(remote) => {
                     let Some(record) = remote? else { break; };
+                    *answered = true;
                     match record.kind() {
                         PeerRecordKind::CompleteControlText => {
                             let text = record.as_text().map_err(PeerRuntimeError::Frame)?;
@@ -4640,7 +4745,7 @@ async fn handle_peer_device_control(
     //
     // As for a device of this relay, one that gives up while it waits is not
     // admitted: the ingress resets the request then.
-    let mut early = None;
+    let mut early = VecDeque::new();
     let registration = tokio::select! {
         biased;
         registration = Box::pin(handle.register_forwarded_control(device, spki, hello)) => registration,
@@ -4677,7 +4782,7 @@ async fn handle_peer_device_control(
             // timeout. Keep one absolute deadline until a peer frame arrives.
             let deadline = last_peer_inbound + peer_idle_timeout;
             let next = async {
-                match early.take() {
+                match early.pop_front() {
                     Some(record) => Ok(Some(record)),
                     None => recv.recv_message_until(deadline).await,
                 }
@@ -4758,14 +4863,17 @@ async fn handle_peer_device_control(
 
 /// As [`device_leaves`], for a device whose socket ends at another relay. The
 /// ingress is silent until it is answered, so its silence ends nothing here.
-async fn peer_device_leaves(
+pub(crate) async fn peer_device_leaves(
     recv: &mut crate::peer_runtime::InboundPeerRecv,
-    early: &mut Option<tunnel_cluster::peer_frame::PeerRecord>,
+    early: &mut VecDeque<tunnel_cluster::peer_frame::PeerRecord>,
 ) {
     let far = tokio::time::Instant::now() + Duration::from_secs(3_600);
-    if let Ok(Some(record)) = recv.recv_message_until(far).await {
-        *early = Some(record);
-        std::future::pending::<()>().await;
+    while let Ok(Some(record)) = recv.recv_message_until(far).await {
+        if early.len() == MOST_EARLY {
+            tracing::debug!(phase = "too_many_early_messages", route = "forwarded");
+            return;
+        }
+        early.push_back(record);
     }
 }
 
@@ -5393,13 +5501,23 @@ async fn handle_peer_consumer_stream(
     result
 }
 
-async fn handle_control(
-    mut socket: masque::DeviceSocket,
+/// What [`handle_control`] starts with.
+struct ControlSocket {
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     handle: RelayHandle,
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
     operation_timeout: Duration,
-) {
+}
+
+async fn handle_control(start: Box<ControlSocket>) {
+    let ControlSocket {
+        mut socket,
+        identity,
+        handle,
+        control_attach_barrier,
+        operation_timeout,
+    } = unbox(start);
     let first = match timeout(Duration::from_secs(10), socket.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => text,
         _ => return,
@@ -5411,12 +5529,12 @@ async fn handle_control(
     // Fixture-only seam strictly between the device's HELLO and the
     // registration that produces its WELCOME.  Absent on every ordinary path.
     if let Some(barrier) = control_attach_barrier.as_ref() {
-        barrier.wait_before_control_attach(operation_timeout).await;
+        Box::pin(barrier.wait_before_control_attach(operation_timeout)).await;
     }
     let device = identity.role_id().to_owned();
     // A device that gives up while it waits must not be admitted: it would
     // find its own abandoned session in its way when it comes back (M6-C893).
-    let mut early = None;
+    let mut early = VecDeque::new();
     let registration = tokio::select! {
         biased;
         registration = Box::pin(handle.register_control(identity, hello)) => registration,
@@ -5443,7 +5561,8 @@ async fn handle_control(
     let max_roster_entries = registration.max_roster_entries;
     let mut cleanup = handle.control_cleanup_guard(key.clone(), registration.place);
     if !send_device_socket(&mut socket, Message::Text(registration.welcome.into())).await {
-        finish_control_task(&handle, key, TaskClosureCause::WriteFailed, &mut cleanup).await;
+        let failed = TaskClosureCause::WriteFailed;
+        Box::pin(finish_control_task(&handle, key, failed, &mut cleanup)).await;
         return;
     }
     let mut rx = registration.rx;
@@ -5539,7 +5658,13 @@ async fn handle_control(
     // The actor may still hold a sender until it processes the disconnect.
     rx.close();
     while rx.try_recv().is_ok() {}
-    finish_control_task(&handle, key, closure_cause, &mut cleanup).await;
+    Box::pin(finish_control_task(
+        &handle,
+        key,
+        closure_cause,
+        &mut cleanup,
+    ))
+    .await;
 }
 
 /// Task row M6-C68: the idle deadline of one device control socket.
@@ -5630,12 +5755,21 @@ async fn finish_control_task(
     }
 }
 
-async fn handle_data(
+/// What [`handle_data`] starts with.
+struct DataSocket {
     socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     handle: RelayHandle,
-) {
+}
+
+async fn handle_data(start: Box<DataSocket>) {
+    let DataSocket {
+        socket,
+        identity,
+        ticket,
+        handle,
+    } = unbox(start);
     let path = match &socket {
         masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
         masque::DeviceSocket::Masque(_) => DataPath::Masque,
@@ -5818,7 +5952,13 @@ async fn serve_data(
         // No Close and no flush: either could wait on the same full buffer.
         drop(socket);
     }
-    finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
+    Box::pin(finish_data_task(
+        &handle,
+        &mut registration,
+        closure_cause,
+        &mut cleanup,
+    ))
+    .await;
 }
 
 /// Wait for a write to an exit, but no longer than its session lasts. A write
@@ -5974,9 +6114,15 @@ async fn send_socket(socket: &mut WebSocket, message: Message) -> bool {
     send_socket_outcome(socket, message).await.is_sent()
 }
 
-/// Wait until the device closes its socket. The first message it sends before
-/// it is admitted is kept in `early`, and nothing after that is read.
-async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut Option<Message>) {
+/// How many messages of a device that is not admitted yet are kept. None is
+/// due before its welcome, and no released exit sends one, so a device that
+/// sends more is taken to have left. Pings don't count.
+pub(crate) const MOST_EARLY: usize = 4;
+
+/// Wait until the device closes its socket, or sends more than [`MOST_EARLY`]
+/// messages. What it sends before it is admitted is kept in `early`. The
+/// socket is read all the time, so that its close is always seen.
+async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut VecDeque<Message>) {
     loop {
         match socket.next().await {
             None | Some(Err(_) | Ok(Message::Close(_))) => return,
@@ -5987,19 +6133,22 @@ async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut Option<Mes
             }
             Some(Ok(Message::Pong(_))) => {}
             Some(Ok(message)) => {
-                *early = Some(message);
-                return std::future::pending().await;
+                if early.len() == MOST_EARLY {
+                    tracing::debug!(phase = "too_many_early_messages", route = "local");
+                    return;
+                }
+                early.push_back(message);
             }
         }
     }
 }
 
-/// The message kept by [`device_leaves`], then those of the socket.
+/// The messages kept by [`device_leaves`], then those of the socket.
 async fn next_after(
-    early: &mut Option<Message>,
+    early: &mut VecDeque<Message>,
     socket: &mut masque::DeviceSocket,
 ) -> Option<Result<Message, ()>> {
-    match early.take() {
+    match early.pop_front() {
         Some(message) => Some(Ok(message)),
         None => socket.next().await,
     }
@@ -6085,7 +6234,9 @@ where
 fn peer_transport_diagnostic_outcome(error: &PeerRuntimeError) -> PeerTransportDiagnosticOutcome {
     match error {
         PeerRuntimeError::Transport(error) => match error {
-            PeerTransportError::Timeout => PeerTransportDiagnosticOutcome::TimedOut,
+            PeerTransportError::Timeout | PeerTransportError::Silent => {
+                PeerTransportDiagnosticOutcome::TimedOut
+            }
             PeerTransportError::GoAway => PeerTransportDiagnosticOutcome::GoAway,
             PeerTransportError::Cancelled => PeerTransportDiagnosticOutcome::Cancelled,
             PeerTransportError::H3(_) => PeerTransportDiagnosticOutcome::H3Error,
@@ -7732,6 +7883,29 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "{error}: a new owner never sends the old catch-all"
             );
+        }
+    }
+
+    /// M7-C237: only an owner that did not answer is told to the device as a
+    /// claim that will end, and never one that refused or a relay that is full.
+    #[test]
+    fn only_a_relay_that_did_not_answer_leaves_a_claim_to_wait_out() {
+        for lost in [
+            PeerRuntimeError::PeerAbsent { retry_after_ms: 1 },
+            PeerRuntimeError::Transport(super::PeerTransportError::Silent),
+            PeerRuntimeError::Transport(super::PeerTransportError::Timeout),
+        ] {
+            assert!(super::is_unreachable_owner(&lost), "{lost}");
+        }
+        for other in [
+            PeerRuntimeError::Transport(super::PeerTransportError::Capacity),
+            PeerRuntimeError::Membership("not ready".to_owned()),
+            PeerRuntimeError::PeerIdentityMismatch,
+            PeerRuntimeError::Capacity { retry_after_ms: 1 },
+            PeerRuntimeError::RemoteStatus(StatusCode::SERVICE_UNAVAILABLE),
+            PeerRuntimeError::RemoteStatus(StatusCode::UNAUTHORIZED),
+        ] {
+            assert!(!super::is_unreachable_owner(&other), "{other}");
         }
     }
 

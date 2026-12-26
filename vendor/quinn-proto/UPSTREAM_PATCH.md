@@ -11,6 +11,14 @@ window. The application enforces a fixed cap and cannot rely on additional
 requests to free more slots. Re-run the M7 stream-capacity checks when
 upgrading or removing this patch.
 
+## Probes of a silent peer
+
+`max_probe_wait` caps the wait between two probes of a peer that
+acknowledges nothing. RFC 9002 doubles it each time, so a link that was cut
+for 3 s stays silent for 6.6 s. It is unset by default. The peer adapter sets
+it to one second only where it notices silent peers (task row M7-C244). When
+upgrading, re-run `a_link_that_was_cut_off_for_less_than_four_seconds_is_kept`.
+
 ## Shared H3 flow control
 
 The opt-in `share_stream_receive_window` extension is local to this
@@ -122,3 +130,7 @@ removing the receive stream from the map. A rejected attempt to switch back
 to ordered reads must leave the stream, its unread bytes and flow credit
 available to a subsequent unordered read. The three regression tests cover
 overlap, a gap below the count, and retry after an invalid switch.
+
+`poll_transmit` frees the caller's send buffer when it finds nothing to send
+and nothing is in flight. quinn keeps that buffer for the life of a connection
+at ten datagrams, 13 KB, so an idle one held it for nothing.
