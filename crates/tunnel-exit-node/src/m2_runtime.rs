@@ -2552,6 +2552,9 @@ struct M2Actor {
     /// by the noncritical control writer. Kept sorted for deterministic
     /// bounded batches and retried on the ordinary deadline tick.
     pending_http_reclaims: BTreeSet<u64>,
+    /// Ended streams that owe their carrier nothing any more; see
+    /// `refresh_forget_proofs_of`.
+    due_proofs: Vec<u64>,
     /// When this session first refused an OPEN because its retention (the
     /// OPEN journal, or the retained stream table full of terminal streams)
     /// was exhausted, reset by the next reclamation (task row M7-C95).
@@ -2855,6 +2858,7 @@ async fn run_m2_session(
         pending_retire: None,
         pending_forgets: BTreeMap::new(),
         pending_http_reclaims: BTreeSet::new(),
+        due_proofs: Vec::new(),
         open_retention_exhausted_since: None,
         open_retention_paused_at: None,
         #[cfg(test)]
@@ -7382,7 +7386,7 @@ impl M2Actor {
         // itself on barriers.  A reset barrier is re-queued when its proof
         // completes (`refresh_pending_forget_proofs`) or by the deadline tick
         // (task row M6-C159).
-        self.refresh_pending_forget_proofs()?;
+        self.refresh_forget_proofs_of(&[])?;
         self.queue_pending_forget_barriers(vec![stream_id])?;
         self.publish_status();
         Ok(())
@@ -7855,9 +7859,24 @@ impl M2Actor {
     /// 110 -- 126 of 128 journal entries held by FORGETs with no barrier
     /// queued (measured locally and on hosted Linux).
     fn refresh_pending_forget_proofs(&mut self) -> Result<(), ClientError> {
+        let stream_ids = self.pending_forgets.keys().copied().collect::<Vec<_>>();
+        self.refresh_forget_proofs_of(&stream_ids)
+    }
+
+    /// [`Self::refresh_pending_forget_proofs`] for the streams named, and for
+    /// those whose own deferred ACK or window has gone out since.
+    ///
+    /// A data frame changes the proof of its own stream alone. Looking at
+    /// every ended call for every frame cost more the busier an exit was. The
+    /// tick still looks at all of them, and it alone gives one up.
+    fn refresh_forget_proofs_of(&mut self, stream_ids: &[u64]) -> Result<(), ClientError> {
         let mut converged = Vec::new();
         let now = Instant::now();
-        for (&stream_id, pending) in &self.pending_forgets {
+        let due = std::mem::take(&mut self.due_proofs);
+        for stream_id in stream_ids.iter().chain(&due).copied() {
+            let Some(pending) = self.pending_forgets.get(&stream_id) else {
+                continue;
+            };
             let Some(deadline) = pending.proof.deadline() else {
                 continue;
             };
@@ -8065,7 +8084,8 @@ impl M2Actor {
         key: Option<&CarrierKey>,
     ) -> Result<(), ClientError> {
         self.retarget_pending_forgets_to_live_carriers();
-        self.refresh_pending_forget_proofs()?;
+        // The proofs of the streams found ready are checked in full below.
+        self.refresh_forget_proofs_of(&[])?;
         let phase = self.rotation.phase();
         let ready = self
             .pending_forgets
@@ -8693,7 +8713,7 @@ impl M2Actor {
         // the next 100 ms deadline tick, which otherwise holds every such
         // FORGET's journal entry that long and caps one device near 128
         // entries per tick (task row M6-C159, measured on hosted Linux).
-        self.refresh_pending_forget_proofs()?;
+        self.refresh_forget_proofs_of(&[stream_id])?;
         self.publish_frame_status(stream_id, status_kind);
         Ok(())
     }
@@ -9050,6 +9070,9 @@ impl M2Actor {
                     .is_some_and(|control| control.is_empty())
             {
                 carrier.pending_controls.remove(&stream_id);
+                if self.pending_forgets.contains_key(&stream_id) {
+                    self.due_proofs.push(stream_id);
+                }
             }
         }
         Ok(())
@@ -12468,6 +12491,7 @@ mod tests {
             pending_retire: None,
             pending_forgets: BTreeMap::new(),
             pending_http_reclaims: BTreeSet::new(),
+            due_proofs: Vec::new(),
             open_retention_exhausted_since: None,
             open_retention_paused_at: None,
             #[cfg(test)]
