@@ -147,6 +147,10 @@ impl CapturedLog {
 }
 
 async fn start() -> (std::net::SocketAddr, Signer) {
+    start_with(RelayLimits::default()).await
+}
+
+async fn start_with(limits: RelayLimits) -> (std::net::SocketAddr, Signer) {
     let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC signing key");
     let approved = ApprovedJwk::from_ed25519_der(KID, key.public_key_raw()).expect("approved key");
     let config = OidcConfig::new(ISSUER, [AUDIENCE.to_owned()], vec![approved]).expect("config");
@@ -182,7 +186,6 @@ async fn start() -> (std::net::SocketAddr, Signer) {
         .await
         .expect("seed catalog");
     let options = RelayOptions::new(oidc.clone());
-    let limits = RelayLimits::default();
     let handle = RelayHandle::spawn(options, catalog.clone());
     let router = consumer_router_with_peer_and_barriers(
         handle.clone(),
@@ -527,6 +530,8 @@ async fn every_route_gives_each_refusal_cause_one_status_and_one_truthful_messag
         assert!(challenges.is_empty(), "{path}: {challenges:?}");
     }
     let _ = std::io::stderr().flush();
+    a_request_without_a_valid_token_takes_no_place_on_the_relay().await;
+    new_callers_are_never_refused_for_the_number_of_checks().await;
 }
 
 /// Review of M6-C53: a verifier configuration fault is the relay's, not the
@@ -551,4 +556,85 @@ fn credential_stage_refusal_lines_are_rate_limited_per_stage() {
         .count();
     assert_eq!(written, 4);
     assert!(super::log_consumer_refusal_with(&limiter, "unit", &token));
+}
+
+/// A relay with no place left still tells a request without a valid token so.
+/// It means that such a request never takes a place, and never stands in line
+/// for one: only a caller whose token is signed is told that the relay is full.
+///
+/// It runs at the end of the test above, not beside it: refusal lines are
+/// limited for the whole process, and that test reads each of its own.
+async fn a_request_without_a_valid_token_takes_no_place_on_the_relay() {
+    let (address, signer) = start_with(RelayLimits {
+        max_pending_operations: 0,
+        max_waiting_calls: 0,
+        ..RelayLimits::default()
+    })
+    .await;
+    let bearer = |subject, expires_in| {
+        format!(
+            "Bearer {}",
+            signer.token(subject, expires_in, "echo:invoke http:invoke fs:connect")
+        )
+    };
+    let known = bearer(KNOWN_SUBJECT, 300);
+    let expired = bearer(KNOWN_SUBJECT, -600);
+    let mut forged = known.clone().into_bytes();
+    let middle = forged.len() - 20;
+    forged[middle] = if forged[middle] == b'A' { b'B' } else { b'A' };
+    let forged = String::from_utf8(forged).expect("ASCII token");
+    for (route, head) in routes() {
+        for (cause, authorization) in [
+            ("no token", None),
+            ("garbage", Some("Bearer not-a-jwt")),
+            ("forged", Some(forged.as_str())),
+            ("expired", Some(expired.as_str())),
+        ] {
+            let (status, body, challenges) = send(address, &head, authorization).await;
+            assert_eq!(status, 401, "{route}/{cause}: {body}");
+            assert_eq!(challenges.len(), 1, "{route}/{cause}: {challenges:?}");
+        }
+        // Twice: the second time this token is remembered.
+        for _ in 0..2 {
+            let (status, body, challenges) = send(address, &head, Some(&known)).await;
+            let (code, _) = code_and_message(&body);
+            assert_eq!(status, 429, "{route}: {body}");
+            assert!(
+                matches!(code.as_str(), "ADMISSION_LIMIT" | "RESOURCE_EXHAUSTED"),
+                "{route}: {body}"
+            );
+            assert!(challenges.is_empty(), "{route}: {challenges:?}");
+        }
+    }
+}
+
+/// Many callers the relay has never seen come at once, with forged tokens
+/// among them. Each valid one is known at once: none is turned away for what
+/// the others cost.
+///
+/// It runs at the end of the first test too: its 300 forged tokens use up the
+/// refusal lines that the test reads.
+async fn new_callers_are_never_refused_for_the_number_of_checks() {
+    let (address, signer) = start_with(RelayLimits {
+        max_pending_operations: 4_096,
+        ..RelayLimits::default()
+    })
+    .await;
+    let head = "GET /v1/devices HTTP/1.1\r\n";
+    let mut calls = tokio::task::JoinSet::new();
+    for call in 0..900 {
+        // Every token is new: they differ in their expiry.
+        let mut token = signer.token(KNOWN_SUBJECT, 300 + call, "devices:read");
+        let forged = call % 3 == 0;
+        if forged {
+            token.replace_range(token.len() - 8.., "AAAAAAAA");
+        }
+        calls.spawn(async move {
+            let (status, body, _) = send(address, head, Some(&format!("Bearer {token}"))).await;
+            assert_eq!(status, if forged { 401 } else { 200 }, "{body}");
+        });
+    }
+    while let Some(call) = calls.join_next().await {
+        call.expect("the right answer");
+    }
 }
