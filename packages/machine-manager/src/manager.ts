@@ -562,8 +562,7 @@ export class Manager {
   async changeSettings(caller: Caller, body: unknown): Promise<unknown> {
     this.#adminOnly(caller);
     const settings = settingsOf(body);
-    const customer = await this.#store.customer(caller.tenant);
-    await this.#store.saveCustomer(caller.tenant, { ...customer, settings });
+    await this.#store.changeCustomer(caller.tenant, (customer) => ({ ...customer, settings }));
     return this.customer(caller);
   }
 
@@ -612,7 +611,12 @@ export class Manager {
         keyHint: key.length >= 16 ? key.slice(-4) : '',
       }),
     };
-    await this.#store.saveCustomer(caller.tenant, { ...customer, provider });
+    await this.#store.changeCustomer(caller.tenant, (found) => {
+      if (found.provider?.sealedKey !== customer.provider?.sealedKey || found.provider?.driver !== customer.provider?.driver) {
+        throw new MachinesError('changed', 'Someone else has just changed the provider. Look again.');
+      }
+      return { ...found, provider };
+    });
     return this.customer(caller);
   }
 
@@ -664,8 +668,7 @@ export class Manager {
   async removeProvider(caller: Caller): Promise<void> {
     this.#adminOnly(caller);
     await this.#noMachines(caller.tenant);
-    const { provider: _, ...customer } = await this.#store.customer(caller.tenant);
-    await this.#store.saveCustomer(caller.tenant, customer);
+    await this.#store.changeCustomer(caller.tenant, ({ provider: _, ...customer }) => customer);
   }
 
   async #noMachines(tenant: string): Promise<void> {
@@ -1264,18 +1267,23 @@ export class Manager {
       throw new MachinesError('invalid', 'privateKey is not the PEM file that GitHub gave');
     }
     const app = new GitHubApp({ clientId, key, api: (this.#options.github ?? GITHUB).api, now: this.#now });
+    const customer = await this.#store.customer(caller.tenant);
     const { mayWrite, ...about }: AppAbout = await this.#github(caller.tenant, '', () => app.about());
     if (write && !mayWrite) {
       throw new MachinesError('github_refused', 'The App may only read. Let it write contents, or set write to false.');
     }
-    const customer = await this.#store.customer(caller.tenant);
     const github: GitHubAccount = {
       ...about, clientId, write,
       sealedKey: this.#options.vault.seal(caller.tenant, GITHUB_KEY, key),
       fingerprint: fingerprintOf(key),
       checkedAt: this.#now(),
     };
-    await this.#store.saveCustomer(caller.tenant, { ...customer, github });
+    await this.#store.changeCustomer(caller.tenant, (found) => {
+      if (found.github?.sealedKey !== customer.github?.sealedKey) {
+        throw new MachinesError('changed', 'Someone else has just changed the GitHub App. Look again.');
+      }
+      return { ...found, github };
+    });
     // Machines that run get access now, and others when they do.
     const { machines } = await this.#store.machines(caller.tenant, null);
     for (const { record } of machines.filter((it) => it.record.state === 'running')) {
@@ -1289,8 +1297,7 @@ export class Manager {
   /** No machine gets another token.  Those there are end within the hour. */
   async removeGitHub(caller: Caller): Promise<void> {
     this.#adminOnly(caller);
-    const { github: _, ...customer } = await this.#store.customer(caller.tenant);
-    await this.#store.saveCustomer(caller.tenant, customer);
+    await this.#store.changeCustomer(caller.tenant, ({ github: _, ...customer }) => customer);
   }
 
   /** What the App opens, as GitHub says it now. */
