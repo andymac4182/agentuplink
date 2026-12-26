@@ -54,10 +54,10 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use super::{
     ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain,
     PeerDestination, PeerRequestHandler, PeerRequestPolicy, PeerServerConnectionDiagnostics,
-    PeerServerStream, PeerShutdownMode, PeerTransportError, PeerTransportLimits,
+    PeerServerStream, PeerShutdownMode, PeerTransportError, PeerTransportLimits, Places,
     PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, StreamLease, VerifyPinSnapshot,
     body_budget, drain_peer_tasks_without_recording_task_errors, join_handle_until,
-    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher, wait_for_place,
+    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
     wire::{H2Body, H2Reply, ServerRx, ServerTx},
 };
 use crate::{
@@ -1174,16 +1174,14 @@ where
         None,
         watch::Sender::new(false),
     );
-    let stream_permits = Arc::new(tokio::sync::Semaphore::new(
-        limits.max_streams_per_connection,
-    ));
+    let places = Places::new(limits);
     let diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
         slot.diagnostics.register(
             slot,
             identity.role_id(),
             server_name,
             &shared,
-            stream_permits.clone(),
+            places.free.clone(),
             limits.max_streams_per_connection,
         )
     });
@@ -1228,7 +1226,13 @@ where
                 if let Some(diagnostics) = &diagnostics {
                     diagnostics.requests.record_accepted();
                 }
-                let place = wait_for_place(stream_permits.clone(), stream_cancel.clone());
+                let Some(place) = places.find() else {
+                    if let Some(diagnostics) = &diagnostics {
+                        diagnostics.requests.record_refused();
+                    }
+                    reply.send_reset(super::wire::busy());
+                    continue;
+                };
                 let serve = {
                     let (identity, pin_provider) = (identity.clone(), pin_provider.clone());
                     let (policy, handler) = (policy.clone(), handler.clone());
@@ -1236,7 +1240,10 @@ where
                     let (cancel, limits) = (stream_cancel.child_token(), limits.clone());
                     let connection_bytes = connection_bytes.clone();
                     async move {
-                        let Some(permit) = place.await else {
+                        let gone = std::future::poll_fn(|context| {
+                            reply.poll_reset(context).map(|_| ())
+                        });
+                        let Some(permit) = place.take(&cancel, gone).await else {
                             if let Some(diagnostics) = &diagnostics {
                                 diagnostics.requests.record_refused();
                             }

@@ -948,11 +948,13 @@ fn planned_idle_result(
 }
 
 /// Classify an HTTP/3 client stream error raised after a request stream was
-/// created.  A peer that is gracefully closing refuses or resets the stream
-/// with `RemoteClosing` or a `H3_REQUEST_REJECTED` terminate code; per
-/// [RFC 9114 §8.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1)
-/// `H3_REQUEST_REJECTED` means the owner did not process the request, so both
-/// map to the typed pre-dispatch [`PeerTransportError::GoAway`]
+/// created.  A peer that is gracefully closing refuses the stream with
+/// `RemoteClosing`.  A `H3_REQUEST_REJECTED` terminate code means that the
+/// owner did not process the request
+/// ([RFC 9114 §8.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-8.1)):
+/// it had no place for it, or it was closing.  It says nothing about the
+/// connection, so [`ClientConnection::observe_stream_result`] calls it a
+/// closing one only if the peer's GOAWAY is there already.  Both are typed pre-dispatch outcomes
 /// (`not_dispatched`).  An already admitted stream that the owner reset for any
 /// other reason keeps its generic HTTP/3 classification, preserving the
 /// `unknown`-certainty contract for work that may have been dispatched.
@@ -965,7 +967,7 @@ fn classify_client_stream_error(error: h3::error::StreamError) -> PeerTransportE
         h3::error::StreamError::RemoteTerminate { code, .. }
             if *code == h3::error::Code::H3_REQUEST_REJECTED =>
         {
-            PeerTransportError::GoAway
+            PeerTransportError::Capacity
         }
         _ => PeerTransportError::H3(error.to_string()),
     }
@@ -2359,16 +2361,24 @@ impl ClientConnection {
     /// stream means the peer is closing this connection, so later opens are
     /// gated pre-dispatch here exactly as they are after a GOAWAY observed at
     /// request open; the existing driver still owns the bounded
-    /// acknowledgement and lease drain.  Every other result passes through.
+    /// acknowledgement and lease drain.  A refusal alone leaves the connection
+    /// as it is, and its caller, whose time may be short, is told at once: a
+    /// GOAWAY that follows ends the connection by itself.  Every other result
+    /// passes through.
     fn observe_stream_result<T>(
         &self,
         result: Result<T, PeerTransportError>,
     ) -> Result<T, PeerTransportError> {
+        let over_quic = matches!(self.connection, PeerLink::Quic(_));
+        let result = match result {
+            Err(PeerTransportError::Capacity) if over_quic && self.phase().remote_goaway() => {
+                Err(PeerTransportError::GoAway)
+            }
+            result => result,
+        };
         // Over TCP one refused stream says nothing about the connection. A
-        // peer that closes says so with a GOAWAY, which ends the driver.
-        if matches!(result, Err(PeerTransportError::GoAway))
-            && !matches!(self.connection, PeerLink::Tcp(_))
-        {
+        // peer that closes says so with a GOAWAY, which `PeerPool::serve` sees.
+        if matches!(result, Err(PeerTransportError::GoAway)) && over_quic {
             self.on_event(ClientConnectionEvent::RemoteGoAway);
         }
         match result {
@@ -3439,13 +3449,18 @@ impl PeerPool {
             Some((connection, lease, peer_closes)) => {
                 // Same local identity: reuse.  A superseded local identity, or
                 // a peer that takes no more requests here: drain the
-                // predecessor and dial a new one -- unless the bounded drain
-                // set is full, in which case the predecessor (still approved
-                // during the overlap) keeps serving, or refuses.
-                if (connection.local_generation >= local_generation && !peer_closes)
-                    || !has_successor
-                    || !self.begin_drain(&connection, false)
-                {
+                // predecessor and dial a new one.  When the bounded drain set
+                // is full, a superseded predecessor (still approved during the
+                // overlap) keeps serving.
+                let current = connection.local_generation >= local_generation && !peer_closes;
+                let draining = !current && has_successor && self.begin_drain(&connection, false);
+                if peer_closes && !draining {
+                    // It would refuse the request, and there is no room for
+                    // another connection beside it until one has drained.
+                    let _ = reply.send(Err(PeerTransportError::Capacity));
+                    return Served::Reused;
+                }
+                if !draining {
                     let handle = PeerConnectionHandle {
                         inner: connection,
                         _lease: lease,
@@ -3499,8 +3514,11 @@ impl PeerPool {
     /// that was only `silent` has no budget: should its peer answer again,
     /// nothing is wrong with it, and its requests may be long.
     fn begin_drain(&mut self, connection: &Arc<ClientConnection>, silent: bool) -> bool {
-        self.draining
-            .retain(|entry| entry.connection.strong_count() > 0);
+        // A handle can outlive its connection.
+        self.draining.retain(|entry| {
+            let connection = entry.connection.upgrade();
+            connection.is_some_and(|connection| !connection.has_ended())
+        });
         if self
             .draining
             .iter()
@@ -4156,10 +4174,17 @@ impl PeerClient {
         let quic = h3_quinn::Connection::new(connection.clone());
         let mut builder = h3::client::builder();
         builder.max_field_section_size(self.limits.max_header_bytes as u64);
-        let (driver, sender) =
+        let (mut driver, sender) =
             with_checkout_deadline(&self.cancel, deadline, builder.build::<_, _, Bytes>(quic))
                 .await?
                 .map_err(|error| PeerTransportError::H3(error.to_string()))?;
+        if self.dialers.len() > 1 {
+            // QUIC alone proves the key. Another carrier may work where this
+            // peer never gets to HTTP/3 ([`tcp::start_client`]).
+            with_checkout_deadline(&self.cancel, deadline, driver.wait_for_peer_settings())
+                .await?
+                .map_err(|error| PeerTransportError::H3(error.to_string()))?;
+        }
         let driver_cancel = connection_cancel.clone();
         let driver_phase = phase.clone();
         let mut driver_phase_updates = phase.subscribe();
@@ -5680,7 +5705,7 @@ where
         limits.silence,
         watch::Sender::new(false),
     );
-    let stream_permits = Arc::new(Semaphore::new(limits.max_streams_per_connection));
+    let places = Places::new(limits);
     // The cell lease is held to the end of this connection: dropping it
     // removes the entry registered here.
     let connection_diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
@@ -5689,7 +5714,7 @@ where
             identity.role_id(),
             observed_server_name(&connection),
             &link,
-            stream_permits.clone(),
+            places.free.clone(),
             limits.max_streams_per_connection,
         )
     });
@@ -5726,7 +5751,13 @@ where
                 if let Some(connection_diagnostics) = &connection_diagnostics {
                     connection_diagnostics.requests.record_accepted();
                 }
-                let place = wait_for_place(stream_permits.clone(), stream_cancel.clone());
+                let Some(place) = places.find() else {
+                    if let Some(connection_diagnostics) = &connection_diagnostics {
+                        connection_diagnostics.requests.record_refused();
+                    }
+                    resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
+                    continue;
+                };
                 let identity = identity.clone();
                 let policy = policy.clone();
                 let handler = handler.clone();
@@ -5736,8 +5767,11 @@ where
                 let connection_bytes = connection_bytes.clone();
                 let connection_diagnostics = connection_diagnostics.clone();
                 let planned = planned.clone();
+                // A caller that has sent its whole request can only give up the
+                // answer. A reset request is found when it is resolved below.
+                let gone = resolver.transport_stream().stopped();
                 stream_tasks.spawn(async move {
-                    let Some(permit) = place.await else {
+                    let Some(permit) = place.take(&stream_cancel, gone).await else {
                         if let Some(connection_diagnostics) = &connection_diagnostics {
                             connection_diagnostics.requests.record_refused();
                         }
@@ -5988,19 +6022,59 @@ where
 /// How long a request waits for the place of one that has just ended. The peer
 /// can know of that end, and send the next request, before this side has let go
 /// of the place.
-const PLACE_GRACE: Duration = Duration::from_millis(250);
+const PLACE_GRACE: Duration = Duration::from_millis(50);
 
-async fn wait_for_place(
-    places: Arc<Semaphore>,
-    cancel: CancellationToken,
-) -> Option<OwnedSemaphorePermit> {
-    if let Ok(place) = places.clone().try_acquire_owned() {
-        return Some(place);
+/// The places for requests on one connection the relay serves.
+#[derive(Clone)]
+struct Places {
+    free: Arc<Semaphore>,
+    /// How many requests may wait for one, so that a peer that sends and
+    /// resets them quickly cannot pile up work.
+    waiting: Arc<Semaphore>,
+}
+
+/// What a request finds when it arrives.
+enum Place {
+    Taken(OwnedSemaphorePermit),
+    Wait(Places, OwnedSemaphorePermit),
+}
+
+impl Places {
+    fn new(limits: &PeerTransportLimits) -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(limits.max_streams_per_connection)),
+            waiting: Arc::new(Semaphore::new(limits.max_streams_per_connection)),
+        }
     }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => None,
-        place = tokio::time::timeout(PLACE_GRACE, places.acquire_owned()) => place.ok()?.ok(),
+
+    /// `None` refuses the request at once.
+    fn find(&self) -> Option<Place> {
+        if let Ok(place) = self.free.clone().try_acquire_owned() {
+            return Some(Place::Taken(place));
+        }
+        let waiting = self.waiting.clone().try_acquire_owned().ok()?;
+        Some(Place::Wait(self.clone(), waiting))
+    }
+}
+
+impl Place {
+    /// Wait a moment for the place, unless the connection ends or the request
+    /// is `gone`.
+    async fn take(
+        self,
+        cancel: &CancellationToken,
+        gone: impl Future<Output = ()>,
+    ) -> Option<OwnedSemaphorePermit> {
+        let (places, _waiting) = match self {
+            Self::Taken(place) => return Some(place),
+            Self::Wait(places, waiting) => (places, waiting),
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            () = gone => None,
+            place = timeout(PLACE_GRACE, places.free.acquire_owned()) => place.ok()?.ok(),
+        }
     }
 }
 
