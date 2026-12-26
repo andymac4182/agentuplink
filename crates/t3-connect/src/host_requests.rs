@@ -22,7 +22,7 @@ use crate::records::{CreateOutcome, HostRequest, NewHostRequest, TransitionOutco
 use chrono::{DateTime, Duration, Utc};
 use serde::de::DeserializeOwned;
 
-use tunnel_public::{share::Network, store::StoreError};
+use tunnel_public::{machines::MachinePass, share::Network, store::StoreError};
 
 use crate::{
     app::App,
@@ -36,6 +36,7 @@ const CREATES_PER_DAY: u32 = 100;
 const CREATES_IN_TOTAL_PER_DAY: u32 = 5000;
 const DAY: u32 = 24 * 60 * 60;
 const INVALID_PROOF: ApiError = ApiError::HostRequestInvalid(HostRequestReason::InvalidProof);
+const INVALID_ADDRESS: ApiError = ApiError::HostRequestInvalid(HostRequestReason::InvalidAddress);
 const KEY_MISMATCH: ApiError = ApiError::HostRequestInvalid(HostRequestReason::KeyMismatch);
 
 pub(crate) async fn create(
@@ -48,17 +49,26 @@ pub(crate) async fn create(
         ("host-request", CREATES_PER_MINUTE, 60),
         ("host-request-day", CREATES_PER_DAY, DAY),
     ];
-    for (limiter, limit, seconds) in limits {
-        if !app
-            .store
-            .within_rate(limiter, &network, limit, seconds)
-            .await?
-        {
-            return Err(ApiError::HostRequestRateLimited);
+    let now = Utc::now();
+    let claimed = decode_unverified::<HostRequestCreateProof>(proof).map_err(|_| INVALID_PROOF);
+    // Many cloud machines share one network, and nobody but the manager makes
+    // passes.
+    let pass = claimed
+        .as_ref()
+        .ok()
+        .and_then(|claimed| machine_pass(app, &claimed.address, now));
+    if pass.is_none() {
+        for (limiter, limit, seconds) in limits {
+            if !app
+                .store
+                .within_rate(limiter, &network, limit, seconds)
+                .await?
+            {
+                return Err(ApiError::HostRequestRateLimited);
+            }
         }
     }
-    let now = Utc::now();
-    let claimed: HostRequestCreateProof = decode_unverified(proof).map_err(|_| INVALID_PROOF)?;
+    let claimed = claimed?;
     let proof: HostRequestCreateProof = verified(
         app,
         proof,
@@ -80,15 +90,19 @@ pub(crate) async fn create(
     }
     spend(app, &thumbprint, &proof.jti, proof.iat, proof.exp, now).await?;
     if proof.address.len() > 320 || !is_address(&proof.address) {
-        return Err(ApiError::HostRequestInvalid(
-            HostRequestReason::InvalidAddress,
-        ));
+        return Err(INVALID_ADDRESS);
+    }
+    if let Some(pass) = &pass
+        && !app.identity.is_allowed(&pass.account).await?
+    {
+        return Err(INVALID_ADDRESS);
     }
     // Counted here, so only well-formed requests use it up.
-    if !app
-        .store
-        .within_rate("host-request-total", "", CREATES_IN_TOTAL_PER_DAY, DAY)
-        .await?
+    if pass.is_none()
+        && !app
+            .store
+            .within_rate("host-request-total", "", CREATES_IN_TOTAL_PER_DAY, DAY)
+            .await?
     {
         tracing::warn!("t3-connect: refusing host requests: too many in one day");
         return Err(ApiError::HostRequestRateLimited);
@@ -115,10 +129,48 @@ pub(crate) async fn create(
             now,
         )
         .await?;
-    match outcome {
-        CreateOutcome::Request(request) => Ok(view(&request, now, None)),
-        CreateOutcome::RateLimited => Err(ApiError::HostRequestRateLimited),
+    let request = match outcome {
+        CreateOutcome::Request(request) => *request,
+        CreateOutcome::RateLimited => return Err(ApiError::HostRequestRateLimited),
+    };
+    match pass {
+        Some(pass) => admit(app, &pass, request, now).await,
+        None => Ok(view(&request, now, None)),
     }
+}
+
+fn machine_pass(app: &App, address: &str, now: DateTime<Utc>) -> Option<MachinePass> {
+    let passes = app.service.machines.as_ref()?;
+    passes.read(&app.origin, address, now.timestamp())
+}
+
+/// Approve the request of a machine that showed its pass, as the person it
+/// was started for.  The first key to show a pass is the machine's.
+async fn admit(
+    app: &App,
+    pass: &MachinePass,
+    request: HostRequest,
+    now: DateTime<Utc>,
+) -> Result<HostRequestView, ApiError> {
+    // Its answer was lost, and it asks again.
+    if request.approver.as_ref() == Some(&pass.account) {
+        return Ok(view(&request, now, None));
+    }
+    let is_first = app
+        .store
+        .consume(
+            "machine-pass",
+            &pass.machine,
+            pass.expires_at,
+            now.timestamp(),
+        )
+        .await?;
+    if !is_first {
+        return Err(INVALID_ADDRESS);
+    }
+    approve_as(app, &pass.account, &request.request_id, now)
+        .await
+        .map(|request| view(&request, now, None))
 }
 
 /// Whether an approval still counts: not if its giver was signed out of
@@ -277,6 +329,16 @@ pub(crate) async fn approve(
         return Err(KEY_MISMATCH);
     }
     let now = Utc::now();
+    let approved = approve_as(app, user_id, request_id, now).await?;
+    Ok(record(&approved, now))
+}
+
+async fn approve_as(
+    app: &App,
+    user_id: &str,
+    request_id: &str,
+    now: DateTime<Utc>,
+) -> Result<HostRequest, ApiError> {
     let outcome = app
         .store
         .change_host_request(request_id, now, |request| {
@@ -291,7 +353,7 @@ pub(crate) async fn approve(
             true
         })
         .await?;
-    Ok(record(&moved(outcome, now)?, now))
+    moved(outcome, now)
 }
 
 /// Refuse a request, or take back an approval that was not used yet.

@@ -177,10 +177,10 @@ export class Stack extends Server {
   #servers = [];
   #secret = crypto.randomUUID();
 
-  /** `relay` is more of the relay's configuration, above its tables. */
-  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "" }) {
+  /** `relay` is more of the relay's configuration, above its tables, and `tables` more tables. */
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "", tables = "" }) {
     super();
-    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay });
+    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay, tables });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
   }
 
@@ -276,7 +276,7 @@ public_port = ${this.port}
 tls_cert_chain = "${this.directory}/server.pem"
 tls_private_key = "${this.directory}/server-key.pem"
 state_dir = "${this.directory}/state"
-${this.#cloudfrontTable()}`;
+${this.#cloudfrontTable()}${this.tables}`;
   }
 
   #tenant(issuer) {

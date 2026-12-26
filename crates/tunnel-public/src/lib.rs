@@ -30,6 +30,7 @@ mod join;
 pub mod jwks;
 pub mod jwt;
 pub mod keys;
+pub mod machines;
 pub mod managed;
 mod operator;
 pub mod pages;

@@ -39,6 +39,7 @@ use crate::{
     edge::unavailable,
     health, held,
     keys::State,
+    machines::MachinePasses,
     registry::{Found, Registry},
     share::{Held, Shares},
     store::{Store, StoreError},
@@ -101,6 +102,8 @@ pub struct Shared {
     pub state: State,
     pub shares: Shares,
     pub relay: Arc<Relay>,
+    /// Of the machine manager, if there is one.
+    pub machines: Option<MachinePasses>,
 }
 
 /// The public listener while it runs.
@@ -135,6 +138,12 @@ impl Service {
         config.validate().map_err(|error| failed("config", error))?;
         let certificates = certificates(&config)?;
         let edge_key = state.edge_key().map_err(|error| failed("keys", error))?;
+        let machines = config
+            .machines
+            .as_ref()
+            .map(|machines| MachinePasses::load(&machines.secret_file))
+            .transpose()
+            .map_err(|error| failed("public.machines.secret_file", error))?;
         let RelayAccess {
             catalog,
             consumer,
@@ -153,6 +162,7 @@ impl Service {
                 open_timeout: config.http_forward.open_timeout(),
             }),
             shares: Shares::new(max_devices),
+            machines,
             config,
             state,
         });

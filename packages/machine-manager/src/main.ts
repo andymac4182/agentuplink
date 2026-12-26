@@ -12,6 +12,7 @@ import { once } from 'node:events';
 import { DockerDriver } from './drivers/docker.ts';
 import { serve } from './http.ts';
 import { type DriverFactory, type Log, Manager } from './manager.ts';
+import { machinePass, t3Settings } from './pass.ts';
 import { Vault } from './secrets.ts';
 import { RedisStore } from './store.ts';
 import { Worker } from './worker.ts';
@@ -23,6 +24,9 @@ function setting(name: string, otherwise?: string): string {
   }
   return value;
 }
+
+/** How long a new machine has to join. */
+const PASS_MS = 60 * 60 * 1000;
 
 const log: Log = (event, about) => {
   process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), event, ...about })}\n`);
@@ -54,8 +58,13 @@ async function main(): Promise<void> {
     installation: namespace,
     drivers,
     log,
-    // The one-time pass to join with comes here in the next step.
-    boot: ({ id, tenant }) => JSON.stringify({ v: 1, server: serverUrl, tenant, machine: id }),
+    boot: ({ id, tenant, user }) => {
+      const origin = new URL(serverUrl.replace('{tenant}', tenant)).origin;
+      return JSON.stringify({
+        join: machinePass(secret, { origin, account: user, machine: id, expiresAt: Date.now() + PASS_MS }),
+        env: t3Settings(origin),
+      });
+    },
   });
   const worker = new Worker(manager, store, log);
   worker.start();
