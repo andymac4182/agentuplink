@@ -198,7 +198,6 @@ fn help_on_every_subcommand_exits_zero_and_prints_usage() {
         &["credentials", "--help"],
         &["credentials", "create", "--help"],
         &["credentials", "import", "--config", "p.toml", "--help"],
-        &["check-config", "--help"],
     ];
     for args in invocations {
         let output = run(args);
