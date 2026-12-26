@@ -585,7 +585,8 @@ async fn m6c40_a_restarted_node_takes_its_device_at_once_and_the_earlier_process
 async fn m6c40_a_refused_renewal_fences_the_relay_and_ends_the_session() {
     let (catalog, _tenant_id, device_id) = seeded_catalog().await;
     let shared: SharedCatalog = Arc::new(catalog.clone());
-    let lease = Duration::from_secs(3);
+    // A data socket needs more of the lease left than its safety margin.
+    let lease = 2 * crate::actor::OWNER_LEASE_SAFETY_MARGIN;
     let earlier = Process::start(&catalog, EARLIER_BOOT, lease).await;
     let (mut control, _data) = earlier.register_with_data(&catalog, device_id).await;
     shared
