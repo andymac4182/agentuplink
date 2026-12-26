@@ -23,7 +23,7 @@ pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "exit_groups [--relays 3] [--exits 3 (the nth at relay n mod relays)] \
 [--transport websocket|masque|masque-h2] [--peer-delay-us 0] [--redis-delay-us 0] (each one way) \
-[--relay-settings TOML] [--group-settings \"key = value; ...\" (in http_forward)] [--websockets 1] \
+[--relay-settings TOML] [--websockets 1] \
 [--binaries target/release] [--directory NEW_DIRECTORY] --cases \"CASE;CASE\"
 
 A case is name=value pairs with commas between them:
@@ -37,6 +37,8 @@ A case is name=value pairs with commas between them:
   places=0 or places=8:8:8    how many calls it works on at once, 0 for any
   fault=-:error:closes        how it fails
   sockets=0                   WebSockets to the group beside the calls
+  renew=0                     lease renewals a second beside them, in bursts
+                              of a tenth, which wait for Redis as calls do
   lose=exit0|relay0           what ends halfway";
 
 pub struct Options {
@@ -122,7 +124,11 @@ impl Options {
     }
 
     pub fn redis_port(&self, own: u16) -> u16 {
-        own + if self.redis_delay.is_zero() { 0 } else { LONGER }
+        own + if self.redis_delay.is_zero() {
+            0
+        } else {
+            LONGER
+        }
     }
 
     pub fn peer_port(&self, own: u16) -> u16 {
@@ -237,8 +243,7 @@ pub async fn run() -> Outcome {
     let ports: Vec<_> = origins.iter().map(|it| it.port).collect();
     // The nth exit connects straight to relay n mod relays, and stays there.
     let devices: Vec<_> = group.relays.iter().map(|it| it.device.port()).collect();
-    let exits =
-        exits::register(&shared, &group, &options, &ports, &devices, options.exits).await?;
+    let exits = exits::register(&shared, &group, &options, &ports, &devices, options.exits).await?;
     let stops: Vec<_> = exits.iter().map(|_| CancellationToken::new()).collect();
     for (exit, stop) in exits.iter().zip(&stops) {
         tokio::spawn(Arc::clone(exit).run(start, stop.clone()));
@@ -274,6 +279,46 @@ pub async fn run() -> Outcome {
         stop.cancel();
     }
     Ok(())
+}
+
+/// Renew the leases of these exits, as their relays do, and give the delay of
+/// each renewal and how many were refused.
+async fn renew(
+    catalog: Arc<tunnel_catalog::RedisCatalog>,
+    exits: Vec<(Uuid, Uuid)>,
+    rate: usize,
+    from: Instant,
+    until: Instant,
+) -> Outcome<(Vec<u64>, usize)> {
+    use tunnel_catalog::Catalog;
+    let mut owners = Vec::new();
+    for (tenant, exit) in exits {
+        let owner = catalog
+            .current_owner(tenant, exit, chrono::Utc::now())
+            .await
+            .map_err(|error| error.to_string())?;
+        owners.extend(owner.map(|owner| owner.token));
+    }
+    let (mut running, mut next) = (tokio::task::JoinSet::new(), 0);
+    let mut every = tokio::time::interval(Duration::from_millis(100));
+    sleep(from.saturating_duration_since(Instant::now())).await;
+    while Instant::now() < until && !owners.is_empty() {
+        every.tick().await;
+        for _ in 0..rate.div_ceil(10) {
+            let (catalog, owner) = (Arc::clone(&catalog), owners[next % owners.len()].clone());
+            next += 1;
+            running.spawn(async move {
+                let began = Instant::now();
+                let lease = chrono::Utc::now() + chrono::Duration::seconds(28);
+                let renewed = catalog.renew_owner(&owner, lease).await;
+                (began.elapsed(), matches!(renewed, Ok(true)))
+            });
+        }
+    }
+    let all = running.join_all().await;
+    let failed = all.iter().filter(|(_, renewed)| !renewed).count();
+    let delays = all.iter().map(|(took, _)| took.as_micros() as u64);
+    Ok((delays.collect(), failed))
 }
 
 struct Case<'a> {
@@ -325,8 +370,7 @@ impl Case<'_> {
 
     fn number(&self, name: &str, usual: &str) -> Outcome<usize> {
         let text = self.get(name, usual);
-        text.parse()
-            .map_err(|_| format!("{name}={text}\n{USAGE}"))
+        text.parse().map_err(|_| format!("{name}={text}\n{USAGE}"))
     }
 
     /// One value for each of `count`, or one for all.
@@ -420,6 +464,19 @@ impl Case<'_> {
             });
         }
         drop(callers);
+        let renewals = match self.number("renew", "0")? {
+            0 => None,
+            rate => Some(tokio::spawn(renew(
+                Arc::clone(&group.catalog),
+                self.exits
+                    .iter()
+                    .map(|exit| (group.tenant, exit.device))
+                    .collect(),
+                rate,
+                measured,
+                until,
+            ))),
+        };
         sleep(measured.saturating_duration_since(Instant::now())).await;
         let before = usage(group);
         let lose = self.get("lose", "").to_owned();
@@ -453,13 +510,20 @@ impl Case<'_> {
             }
         }
         let mut result = self.summary(&calls, seconds, &before, &after);
+        if let Some(renewals) = renewals {
+            let (delays, failed) = renewals.await.map_err(|error| error.to_string())??;
+            result["renewals"] =
+                json!({"count": delays.len(), "failed": failed, "ms": spread(delays)});
+        }
         if !echoes.is_empty() {
-            result["sockets"] = json!({"at_exits": socket_exits, "kept": kept, "echo_ms": spread(echoes)});
+            result["sockets"] =
+                json!({"at_exits": socket_exits, "kept": kept, "echo_ms": spread(echoes)});
         }
         if !lose.is_empty() {
             let failed = |from: Instant, to: Instant| {
                 let of = calls.iter().filter(|it| it.status != 200);
-                of.filter(|it| it.offered >= from && it.offered < to).count()
+                of.filter(|it| it.offered >= from && it.offered < to)
+                    .count()
             };
             let step = Duration::from_millis(500);
             let steps = (until - middle).as_millis() / step.as_millis();

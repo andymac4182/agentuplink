@@ -87,10 +87,7 @@ impl Dice {
 }
 
 impl Callers {
-    async fn connect(
-        &self,
-        entry: usize,
-    ) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
+    async fn connect(&self, entry: usize) -> Option<tokio_rustls::client::TlsStream<TcpStream>> {
         let open = async {
             let stream = TcpStream::connect(self.consumers[entry]).await.ok()?;
             stream.set_nodelay(true).ok()?;
