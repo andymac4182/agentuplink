@@ -37768,7 +37768,7 @@ mod cleanup_tests {
         assert_eq!(terminal_cleanup_capacity(&least), TERMINAL_CLEANUP_BATCH);
         // docs/relay-capacity.md gives the memory for 20,000 exits from this.
         assert_eq!(std::mem::size_of::<TerminalCleanup>(), 104);
-        assert_eq!(std::mem::size_of::<super::Command>(), 176);
+        assert_eq!(std::mem::size_of::<super::Command>(), 160);
     }
 
     /// The consumer stands still while sockets come and go.  What is live and
