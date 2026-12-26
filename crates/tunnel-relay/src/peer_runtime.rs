@@ -892,6 +892,11 @@ struct DestinationBudgets {
     owner: OwnerTask<BudgetCheckout>,
 }
 
+pub(crate) fn names(carriers: &[tunnel_transport::PeerCarrier]) -> String {
+    let names: Vec<_> = carriers.iter().map(|carrier| carrier.as_str()).collect();
+    names.join(",")
+}
+
 impl DestinationBudgets {
     const fn new() -> Self {
         Self {
@@ -1451,6 +1456,25 @@ impl PeerRuntime {
         if let Some(readiness) = &self.readiness {
             readiness.begin_ordered_stop();
         }
+    }
+
+    /// How many connections take new requests over each listed transport.
+    pub(crate) async fn connections_by_transport(&self) -> Vec<(&'static str, usize)> {
+        let open = self.client.pool_stats().await.pooled_connections;
+        let over = |carrier| {
+            let mut count = 0;
+            for connection in &open {
+                count += usize::from(connection.carrier == carrier && !connection.closed);
+            }
+            (carrier.as_str(), count)
+        };
+        self.client.carriers().into_iter().map(over).collect()
+    }
+
+    /// What this relay may reach the others over, the preferred one first.
+    #[must_use]
+    pub fn peer_transports(&self) -> String {
+        names(&self.client.carriers())
     }
 
     /// Publish a bounded observation of available peer transport capacity.
