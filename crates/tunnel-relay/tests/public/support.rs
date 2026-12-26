@@ -757,6 +757,7 @@ impl Host {
             .route("/large", post(|body: Bytes| async move { body }))
             .route("/api/hooks/{hook}/{token}", any(hook))
             .route("/upload/{id}", post(upload))
+            .route("/slow/{id}", any(slow))
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(state);
         let task = tokio::spawn(async move {
@@ -931,6 +932,13 @@ async fn upload(
             StatusCode::BAD_REQUEST.into_response()
         }
     }
+}
+
+/// Note a request at once, and answer it after a second.
+async fn slow(State(state): State<HostState>, Path(id): Path<String>) -> &'static str {
+    state.hooks.send_modify(|hooks| hooks.push(id));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    "done"
 }
 
 /// Repeat what arrived.

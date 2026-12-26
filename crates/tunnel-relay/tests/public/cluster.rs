@@ -711,6 +711,174 @@ async fn a_host_that_goes_back_and_forth_is_reached_at_once() {
     assert!(late.is_empty());
 }
 
+/// A host leaves its relay with requests on their way to it.  Those that only
+/// read are answered from its next relay.  The host may have acted on any
+/// other, so it gets that one once and its sender is told.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_read_on_its_way_to_a_host_that_moves_is_sent_again() {
+    if by_byte_streams() {
+        return;
+    }
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    deployment.add("home", "").await;
+    let relays = Relays::start(&mut deployment, 3).await;
+    let (steer, ports) = steered(&mut deployment, &relays, &["home"]).await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let name = hostname(&linked);
+    let running = connector(&home, &linked);
+    running.ready().await;
+
+    // The last has a body.
+    let kinds = [("GET", ""), ("HEAD", ""), ("POST", ""), ("PUT", "x")];
+    let sent = futures_util::future::join_all((0..12).map(|n| {
+        let (deployment, name, address) = (&deployment, &name, relays.addresses[n % 3]);
+        async move {
+            let (method, body) = kinds[n / 3];
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/slow/{method}{n}"))
+                .header(header::HOST, name);
+            let answer = deployment.try_send_to(address, name, request, body).await;
+            (method, format!("{method}{n}"), seen_or_why(answer))
+        }
+    }));
+    let moves = async {
+        let mut arrived = host.hooks.subscribe();
+        let all = arrived.wait_for(|notes| notes.len() == 12);
+        let all = tokio::time::timeout(Duration::from_secs(5), all).await;
+        drop(all.expect("in time").expect("a host"));
+        steer.send_replace(ports[1]);
+        running.stop().await;
+        let running = connector(&home, &linked);
+        running.ready().await;
+        running
+    };
+    let (answers, running) = tokio::join!(sent, moves);
+    let notes = host.hooks.borrow().clone();
+    running.stop().await;
+    host.stop();
+    relays.stop().await;
+    deployment.stop().await;
+    for (method, id, (status, why)) in answers {
+        let times = notes.iter().filter(|note| **note == id).count();
+        let wanted = match method {
+            "GET" | "HEAD" => (StatusCode::OK, 2),
+            _ => (StatusCode::BAD_GATEWAY, 1),
+        };
+        assert_eq!((status, times), wanted, "{id}: {why}");
+    }
+}
+
+/// The same moves while each caller posts without a body, or opens a WebSocket
+/// and says something.  The host gets each post at most once, and a WebSocket
+/// that opened after a second try works like any other.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_host_that_goes_back_and_forth_gets_nothing_twice() {
+    let mut deployment = Deployment::direct(OWN_LISTENERS).await;
+    deployment.add("home", "").await;
+    let relays = Relays::start(&mut deployment, 3).await;
+    let (steer, ports) = steered(&mut deployment, &relays, &["home"]).await;
+    let home = deployment.tenant("home");
+    let session = home.session("ann").await;
+    let host = Host::start(&home.relay_url).await;
+    let linked = link(&home, &session, &host).await;
+    let name = hostname(&linked);
+    let mut running = connector(&home, &linked);
+    running.ready().await;
+
+    let began = Instant::now();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let posts = futures_util::future::join_all((0..9).map(|n| {
+        let (deployment, name, stop) = (&deployment, &name, &stop);
+        let address = relays.addresses[n % 3];
+        async move {
+            let mut answers = Vec::new();
+            while !stop.is_cancelled() {
+                let id = format!("n{n}x{}", answers.len());
+                let request = Request::post(format!("/upload/{id}")).header(header::HOST, name);
+                let answer = deployment.try_send_to(address, name, request, "");
+                answers.push((id, seen_or_why(answer.await)));
+            }
+            answers
+        }
+    }));
+    let sockets = futures_util::future::join_all((0..6).map(|n| {
+        let (deployment, name, stop) = (&deployment, &name, &stop);
+        let address = relays.addresses[n % 3];
+        async move {
+            let mut opened = Vec::new();
+            while !stop.is_cancelled() {
+                let stream = deployment.dial_at(address, name).await;
+                let url = format!("wss://{name}/ws");
+                let Ok((mut socket, _)) = tokio_tungstenite::client_async(url, stream).await else {
+                    continue;
+                };
+                let open = began.elapsed();
+                let message = Message::text("hello");
+                let said = async {
+                    socket.send(message.clone()).await.ok()?;
+                    socket.next().await?.ok()
+                };
+                let back = tokio::time::timeout(Duration::from_secs(5), said).await;
+                let echoed = back.ok().flatten() == Some(message);
+                opened.push((open, began.elapsed(), echoed));
+            }
+            opened
+        }
+    }));
+    let moves = async {
+        let mut left = Vec::new();
+        for next in [1, 0, 1, 0] {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            left.push(began.elapsed());
+            steer.send_replace(ports[next]);
+            running.stop().await;
+            running = connector(&home, &linked);
+            running.ready().await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop.cancel();
+        (left, running)
+    };
+    let (posts, sockets, (left, running)) = tokio::join!(posts, sockets, moves);
+    let notes = host.hooks.borrow().clone();
+    running.stop().await;
+    host.stop();
+    relays.stop().await;
+    deployment.stop().await;
+
+    let posts: Vec<_> = posts.into_iter().flatten().collect();
+    let sockets: Vec<_> = sockets.into_iter().flatten().collect();
+    let failed = posts.iter().filter(|it| it.1.0 != StatusCode::OK).count();
+    let silent: Vec<_> = sockets.iter().filter(|it| !it.2).collect();
+    eprintln!(
+        "{} posts, {failed} failed; {} WebSockets opened, {} were cut off",
+        posts.len(),
+        sockets.len(),
+        silent.len()
+    );
+    for (id, (status, why)) in &posts {
+        let times = notes
+            .iter()
+            .filter(|it| **it == format!("{id} began"))
+            .count();
+        assert!(times <= 1, "{id} arrived {times} times");
+        assert!(times == 1 || *status != StatusCode::OK, "{id}: {why}");
+    }
+    // Opened on the old session, which says so a moment later.
+    let going = Duration::from_millis(100);
+    for (open, ended, _) in silent {
+        let moved = left.iter().any(|at| open <= &(*at + going) && at <= ended);
+        assert!(moved, "open at {open:?}, silent until {ended:?}: {left:?}");
+    }
+    assert!(!sockets.is_empty());
+}
+
 /// Uploads whose first bytes the relay already has when the host moves.  The
 /// host gets each at most once, and takes none for whole that is not.
 #[tokio::test(flavor = "multi_thread")]

@@ -3555,11 +3555,15 @@ async fn explain_interruption<B>(
         return Some(refused);
     }
     let detail = not_dispatched(result_status).filter(|_| uncertain)?;
-    Some(gateway_error(
-        gateway_status(Origin::Upstream, detail.code, detail.execution),
-        detail.code.as_str(),
-        detail.execution.as_str(),
-    ))
+    let ResetDetail { code, execution } = detail;
+    let mut response = gateway_error(
+        gateway_status(Origin::Upstream, code, execution),
+        code.as_str(),
+        execution.as_str(),
+    );
+    let extensions = response.extensions_mut();
+    extensions.insert(GatewayError { code, execution });
+    Some(response)
 }
 
 fn interrupted_with_unknown_outcome<B>(response: &axum::http::Response<B>) -> bool {

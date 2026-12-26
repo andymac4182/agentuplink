@@ -175,6 +175,14 @@ with `agent-uplink-error: service_unreachable`. A GET, HEAD, OPTIONS or TRACE wi
 body is sent once more if the origin closed a connection that it had answered on
 before, and not a byte came for this request.
 
+At a public address the relay does the same when an exit's connection ends with a
+request on its way, for example because the exit goes to another relay of the
+cluster. It sends a GET or HEAD without a body once more, to the relay that the exit
+is at by then. Any other request without a body goes once more only if the service has
+certainly not seen it. A request with a body, and an upgrade that the service may have
+seen, is never repeated: its sender gets 502 or 503. Both tries together have the 300
+seconds of one call until an answer begins.
+
 ## Safe curl request
 
 Use Bash and curl with OpenSSL 3.5 or newer. Replace the relay hostname
