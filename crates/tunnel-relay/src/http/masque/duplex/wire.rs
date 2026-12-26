@@ -131,7 +131,7 @@ async fn h2_full_send_window_still_delivers_inbound_data() {
             let identity =
                 leaf_identity_from_der(stream.get_ref().1.peer_certificates().unwrap()[0].as_ref())
                     .unwrap();
-            tunnel_masque::serve_h2(stream, identity, addr, handler).await
+            tunnel_masque::serve_h2(stream, identity, addr, handler, Box::new(())).await
         };
         let exit = async {
             let socket = tunnel_masque::connect_h2(

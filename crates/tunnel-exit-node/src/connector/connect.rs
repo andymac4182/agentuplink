@@ -167,7 +167,7 @@ async fn associate(address: SocketAddr) -> io::Result<UdpSocket> {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
     };
-    let socket = UdpSocket::bind(any).await?;
+    let socket = tunnel_connector::bind_udp(any).await?;
     socket.connect(address).await?;
     Ok(socket)
 }

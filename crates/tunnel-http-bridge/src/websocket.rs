@@ -32,6 +32,9 @@ const CHUNK: usize = 16 * 1024;
 ///
 /// # Errors
 /// Never for these constants; the setters are fallible.
+///
+/// A service that passes requests through uses them for every exchange: its
+/// answers may be streams that last as long as a WebSocket.
 pub fn bridge_config(config: BridgeConfig) -> Result<BridgeConfig, ConfigError> {
     let budgets = ProgressBudgets::default()
         .with_record(RECORD_BUDGET)?

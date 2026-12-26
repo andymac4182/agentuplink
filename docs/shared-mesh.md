@@ -52,3 +52,19 @@ delayed and impaired loopback cases and the mount-rs standalone lock checks.
 Injected delays are local test conditions. Record actual queue time and
 packet effects separately from application timings. Recheck deployment
 latency and throughput on separate hosts before sizing a fleet.
+
+### CONNECT-UDP
+
+On macOS the default UDP send buffer can reject a valid payload with
+`EMSGSIZE`. The connector and local forwarding command request room for
+one datagram per socket on Apple platforms. Existing larger buffers are
+preserved. A full application queue drops the datagram before copying it.
+The test echo target must also have room for its reply.
+
+Run these checks with `TUNNEL_CATALOG_REDIS_URL` set to an isolated
+disposable Redis primary for the public relay test.
+
+```sh
+cargo test --locked -p tunnel-connector --lib
+cargo test --locked -p tunnel-relay --test public -- --ignored --exact connect::datagrams_reach_what_the_device_allows
+```

@@ -25,14 +25,14 @@ const shared = {...local, target:'aws', port:undefined, metricsPort:undefined, c
 
 test('require the expected live count, two steady sockets, and no uncertain owners', () => {
   const plan = {...local, expectedSessions:20000, pathTiming:true, connection:'h2', requests:0, seconds:335};
-  const sampled = {ready:{min:1},deviceSessions:{min:20000,max:20000},deviceSockets:{min:40000,max:40007},
+  const sampled = {ready:{min:1},deviceSessions:{min:20000,max:20000},deviceSockets:{min:40000,max:40156},
     sessionsOwnerWriteUnknown:{max:0}};
   assert.doesNotThrow(() => validate(plan));
   assert.equal(sessionsReady(plan, {sampled}), true);
-  assert.equal(sessionsReady(plan, {sampled:{...sampled,deviceSockets:{min:40000,max:40008}}}), true);
+  assert.equal(sessionsReady(plan, {sampled:{...sampled,deviceSockets:{min:40000,max:40157}}}), true);
   for (const change of [{deviceSessions:{min:19999,max:20000}}, {deviceSessions:{min:20000,max:20001}},
     {deviceSockets:{min:39999,max:40000}}, {deviceSockets:{min:40000,max:60001}},
-    {deviceSockets:{min:40000,max:40009}}, {deviceSockets:{min:40002,max:40001}},
+    {deviceSockets:{min:40000,max:40158}}, {deviceSockets:{min:40002,max:40001}},
     {sessionsOwnerWriteUnknown:{max:1}}, {ready:{min:0}}]) {
     assert.equal(sessionsReady(plan, {sampled:{...sampled,...change}}), false);
   }
@@ -48,14 +48,14 @@ test('classifies only an otherwise-valid fleet socket budget failure', () => {
   const code = sampled => sessionsFailureCode(plan, {sampled});
 
   assert.equal(code(base), null);
-  assert.equal(code({...base, deviceSockets:{min:40000,max:40008}}), null);
-  assert.equal(code({...base, deviceSockets:{min:40000,max:40015}}), 'EXIT_SOCKET_BUDGET');
+  assert.equal(code({...base, deviceSockets:{min:40000,max:40157}}), null);
+  assert.equal(code({...base, deviceSockets:{min:40000,max:40164}}), 'EXIT_SOCKET_BUDGET');
   assert.equal(code({...base, deviceSockets:{min:39999,max:40000}}), 'EXIT_SOCKET_BUDGET');
   assert.equal(sessionsFailureCode(plan, {sampled:{ready:{min:0}}}), 'EXIT_NOT_READY');
-  assert.equal(code({...base, ready:{min:0}, deviceSockets:{min:40000,max:40015}}), 'EXIT_NOT_READY');
-  assert.equal(code({...base, sessionsOwnerWriteUnknown:{max:1}, deviceSockets:{min:40000,max:40015}}),
+  assert.equal(code({...base, ready:{min:0}, deviceSockets:{min:40000,max:40164}}), 'EXIT_NOT_READY');
+  assert.equal(code({...base, sessionsOwnerWriteUnknown:{max:1}, deviceSockets:{min:40000,max:40164}}),
     'EXIT_NOT_READY');
-  assert.equal(code({...base, deviceSessions:{min:19999,max:20000}, deviceSockets:{min:40000,max:40015}}),
+  assert.equal(code({...base, deviceSessions:{min:19999,max:20000}, deviceSockets:{min:40000,max:40164}}),
     'EXIT_NOT_READY');
 
   const recovery = {...plan, fleetRecovery:true};
@@ -63,17 +63,17 @@ test('classifies only an otherwise-valid fleet socket budget failure', () => {
 
   // Reserved slots may temporarily exceed the eight attached replacement
   // sockets. In-use ingress permits retain the attached-socket budget.
-  const optional = {...base, deviceSocketSlots:{min:40000,max:40015},
-    deviceIngressPermits:{min:40000,max:40008}};
+  const optional = {...base, deviceSocketSlots:{min:40000,max:40164},
+    deviceIngressPermits:{min:40000,max:40157}};
   assert.equal(code(optional), null);
-  const deviceIngressHighWater = {min:40000,max:40008};
+  const deviceIngressHighWater = {min:40000,max:40157};
   assert.equal(code({...optional,deviceIngressHighWater}), null);
   assert.equal(code({...base,deviceIngressHighWater}), 'EXIT_NOT_READY');
-  for (const high of [{min:40000,max:40009}, {min:40000,max:40007}, {min:39999,max:40008}]) {
+  for (const high of [{min:40000,max:40158}, {min:40000,max:40156}, {min:39999,max:40157}]) {
     assert.equal(code({...optional,deviceIngressHighWater:high}), 'EXIT_SOCKET_BUDGET');
   }
-  assert.equal(code({...optional, deviceIngressPermits:{min:40000,max:40015}}), 'EXIT_SOCKET_BUDGET');
-  assert.equal(code({...base, deviceSocketSlots:{min:40000,max:40015}}), 'EXIT_NOT_READY');
+  assert.equal(code({...optional, deviceIngressPermits:{min:40000,max:40164}}), 'EXIT_SOCKET_BUDGET');
+  assert.equal(code({...base, deviceSocketSlots:{min:40000,max:40164}}), 'EXIT_NOT_READY');
   assert.equal(code({...optional, deviceSocketSlots:{min:39999,max:40000}}), 'EXIT_SOCKET_BUDGET');
 });
 
@@ -93,7 +93,7 @@ test('one missing socket is confined to an explicit local fleet recovery burst',
   assert.equal(sessionsReady(plan,{sampled}),true);
   assert.equal(sessionsReady({...plan,fleetRecovery:undefined},{sampled}),false);
   for (const change of [{deviceSessions:{min:19999,max:20000}}, {deviceSockets:{min:39998,max:40000}},
-    {deviceSockets:{min:39999,max:39999}}, {deviceSockets:{min:39999,max:40009}},
+    {deviceSockets:{min:39999,max:39999}}, {deviceSockets:{min:39999,max:40158}},
     {sessionsOwnerWriteUnknown:{max:1}}, {ready:{min:0}}]) {
     assert.equal(sessionsReady(plan,{sampled:{...sampled,...change}}),false);
   }

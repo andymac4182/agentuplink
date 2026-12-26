@@ -36,7 +36,7 @@ use tunnel_protocol::{
     CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
     DEVICE_CONTROL_IDLE_TIMEOUT, DEVICE_CONTROL_PING_INTERVAL,
 };
-use tunnel_transport::{PeerTransportError, TlsIdentity};
+use tunnel_transport::{OnKeyProven, PeerTransportError, TlsIdentity};
 
 pub use device_proof::{
     DeviceKeyProofConfig, DeviceKeyProofConfigError, MAX_KEY_PROOF_HOSTNAMES,
@@ -69,6 +69,11 @@ const MAX_ECHO_WRITE_BYTES: usize = MAX_BODY_BYTES + MAX_ECHO_CANARY_BYTES + 4 +
 // Idle exits keep a control WebSocket even without HTTP traffic. This
 // sets the initial read size only. Message and frame limits stay unchanged.
 const DEVICE_CONTROL_READ_BYTES: usize = 4 * 1024;
+// One TLS record. The library fills the whole buffer with zeros before every
+// read and keeps it for as long as the socket lasts, and its default of
+// 128 KiB was more than half of what an idle exit cost. A larger frame still
+// gets the room it needs. docs/relay-capacity.md has the measurements.
+const DEVICE_DATA_READ_BYTES: usize = 16 * 1024;
 
 /// The phase of a one-shot fixture barrier.  Every barrier below is the same
 /// machine: idle -> armed -> held -> released, with a release from armed for
@@ -740,9 +745,14 @@ async fn run_scoped_admission(
         };
         // Drop idle entries.  Only this task acquires, so an entry with its
         // full allowance available has no holder and none can appear before
-        // the request below is served.  A permit dropped after the flag was
-        // cleared sets it again, so its entry is reclaimed next time.
-        if signal.released.swap(false, Ordering::AcqRel) {
+        // the request below is served.  Waiting until half as many permits
+        // came back as there are entries keeps the walk's cost at a few
+        // entries for each request, also while thousands of devices hold a
+        // stream; idle entries never outnumber the others by more than that.
+        let returned = signal.released.load(Ordering::Acquire);
+        if returned > 0 && returned * 2 >= scopes.len() {
+            // A permit dropped from here on counts for the next walk.
+            signal.released.fetch_sub(returned, Ordering::AcqRel);
             scopes.retain(|_, semaphore| semaphore.available_permits() < permits);
         }
         if signal.departed.swap(false, Ordering::AcqRel) {
@@ -821,7 +831,7 @@ impl Drop for ScopedAdmissionPermit {
         if self.permit.take().is_none() {
             return;
         }
-        self.signal.released.store(true, Ordering::Release);
+        self.signal.released.fetch_add(1, Ordering::Release);
         self.signal.wake.notify_one();
     }
 }
@@ -1183,12 +1193,11 @@ fn device_routes_and_state(
             peer_admits_public_work(Some(&peer))
         }));
     }
-    let steady_device_capacity = limits.max_devices.saturating_mul(2);
     // Data sockets need headroom even when all steady pairs are live. A
     // control cannot spend it. The actor still validates every opaque ticket.
-    let admission = device_proof::device_socket_pool(steady_device_capacity);
+    let admission = device_proof::device_socket_pool(limits.max_devices);
     let device_key_proof = device_key_proof
-        .map(|config| device_proof::DeviceKeyProof::new(config, steady_device_capacity));
+        .map(|config| device_proof::DeviceKeyProof::new(config, limits.max_devices));
     let state = HttpState {
         handle,
         catalog,
@@ -1615,7 +1624,7 @@ async fn admit_local_consumer_stream(
     grant: tunnel_catalog::GrantSnapshot,
     consumer_expires_at: chrono::DateTime<Utc>,
 ) -> Result<(ConsumerStreamRegistration, TerminalCleanupGuard), Response> {
-    let registration = handle
+    let mut registration = handle
         .open_echo_stream(consumer, device_id, service_id, grant, consumer_expires_at)
         .await
         .map_err(|error| local_consumer_admission_response("stream", error))?;
@@ -1623,6 +1632,7 @@ async fn admit_local_consumer_stream(
         registration.key.clone(),
         registration.stream_id,
         registration.operation_id.clone(),
+        registration.place.take(),
         None,
     );
     Ok((registration, cleanup))
@@ -3222,6 +3232,7 @@ fn parse_uuid(value: &str) -> Result<Uuid, ()> {
 async fn control(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    proven: Option<Extension<OnKeyProven>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -3252,12 +3263,14 @@ async fn control(
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_CONTROL_BYTES * 2)
         .on_upgrade(move |mut socket| async move {
-            let Some((identity, _permit)) = admission
-                .authenticate(&mut socket, DeviceProofRole::Control, None)
-                .await
-            else {
+            let authentication =
+                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Control, None));
+            let Some((identity, _permit)) = authentication.await else {
                 return;
             };
+            if let Some(Extension(proven)) = proven {
+                proven.notify();
+            }
             handle_control_ingress(
                 masque::DeviceSocket::WebSocket(Box::new(socket)),
                 identity,
@@ -3271,6 +3284,7 @@ async fn control(
 async fn data(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    proven: Option<Extension<OnKeyProven>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -3328,6 +3342,7 @@ async fn data(
         };
     upgrade
         .protocols([accepted_subprotocol])
+        .read_buffer_size(DEVICE_DATA_READ_BYTES)
         .max_message_size(tunnel_protocol::MAX_FRAME_LEN)
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
         .write_buffer_size(0)
@@ -3335,12 +3350,14 @@ async fn data(
         .on_upgrade(move |mut socket| async move {
             // The ticket the upgrade carried is part of a key proof's signed
             // bytes, so a proof cannot be moved to another ticket.
-            let Some((identity, _permit)) = admission
-                .authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket))
-                .await
-            else {
+            let authentication =
+                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket)));
+            let Some((identity, _permit)) = authentication.await else {
                 return;
             };
+            if let Some(Extension(proven)) = proven {
+                proven.notify();
+            }
             handle_data_ingress(
                 masque::DeviceSocket::WebSocket(Box::new(socket)),
                 identity,
@@ -3428,7 +3445,8 @@ impl DeviceSocketAdmission {
         let held = state.handle.device_ingress_permits();
         let reserved = match authentication {
             DeviceAuthentication::Tls(identity) => {
-                device_proof::try_device_socket_permit(&state.admission, role)
+                let overlap = crate::actor::scheduled_rotations_preparing(state.limits.max_devices);
+                device_proof::try_device_socket_permit(&state.admission, role, overlap)
                     .map(|permit| Self::Tls(identity, DeviceIngressPermit::new(permit, held)))
                     .ok_or("device socket capacity exhausted")
             }
@@ -3656,12 +3674,15 @@ async fn cluster_readiness_gate(
     }
 }
 
+/// The steps before a socket serves, and the ways to serve it, are futures of
+/// their own here and in what this calls. Otherwise each of tens of thousands
+/// of idle sockets keeps room for the largest of them.
 async fn handle_control_ingress(
     mut socket: masque::DeviceSocket,
     identity: TlsIdentity,
     state: HttpState,
 ) {
-    match remote_device_route(&state, &identity, true).await {
+    match Box::pin(remote_device_route(&state, &identity, true)).await {
         Ok(Some((peer, route))) => {
             // The forwarded attach is answered on its own request stream, and
             // a duplicate exact-scope owner is answered `409 CONFLICT`.  That
@@ -3672,7 +3693,13 @@ async fn handle_control_ingress(
             // transport failure while a local one reported the exact terminal
             // diagnostic, for the same condition.
             let device = identity.role_id().to_owned();
-            let forwarded = handle_remote_device_control(&mut socket, identity, peer, route).await;
+            let forwarded = Box::pin(handle_remote_device_control(
+                &mut socket,
+                identity,
+                peer,
+                route,
+            ))
+            .await;
             if let Err(error) = forwarded {
                 // M6-C38/M6-C43: every owner refusal no retry can fix reaches
                 // the device typed, exactly as the owner-local path closes it.
@@ -3690,13 +3717,13 @@ async fn handle_control_ingress(
             }
             let control_attach_barrier = state.control_attach_barrier.clone();
             let operation_timeout = state.limits.operation_timeout;
-            handle_control(
+            Box::pin(handle_control(
                 socket,
                 identity,
                 state.handle,
                 control_attach_barrier,
                 operation_timeout,
-            )
+            ))
             .await;
         }
         Err(DeviceRouteError::UnknownCredential) => {
@@ -3719,11 +3746,12 @@ async fn handle_data_ingress(
     ticket: String,
     state: HttpState,
 ) {
-    match remote_device_route(&state, &identity, false).await {
+    match Box::pin(remote_device_route(&state, &identity, false)).await {
         Ok(Some((peer, route))) => {
-            if let Err(error) =
-                handle_remote_device_data(socket, identity, ticket, peer, route).await
-            {
+            let forwarded = Box::pin(handle_remote_device_data(
+                socket, identity, ticket, peer, route,
+            ));
+            if let Err(error) = forwarded.await {
                 tracing::debug!(?error, "remote device data forwarding stopped");
             }
         }
@@ -3732,7 +3760,7 @@ async fn handle_data_ingress(
                 let _ = send_device_socket(&mut socket, Message::Close(None)).await;
                 return;
             }
-            handle_data(socket, identity, ticket, state.handle).await;
+            Box::pin(handle_data(socket, identity, ticket, state.handle)).await;
         }
         Err(error) => {
             tracing::debug!(?error, "device data owner lookup failed");
@@ -4599,7 +4627,7 @@ async fn handle_peer_device_control(
     let welcome = registration.welcome;
     let max_roster_entries = registration.max_roster_entries;
     let mut outbound = registration.rx;
-    let mut cleanup = handle.control_cleanup_guard(key.clone());
+    let mut cleanup = handle.control_cleanup_guard(key.clone(), registration.place);
     let peer_idle_timeout = recv.idle_timeout();
     let mut last_peer_inbound = tokio::time::Instant::now();
     let mut pings = peer_control_ping_ticker(peer_idle_timeout);
@@ -4787,7 +4815,7 @@ async fn handle_peer_device_data(
     };
     let carrier = registration.carrier.clone();
     let outbound = &mut registration.rx;
-    let mut cleanup = handle.data_cleanup_guard(carrier.clone());
+    let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let peer_idle_timeout = recv.idle_timeout();
     let mut last_peer_inbound = tokio::time::Instant::now();
     let result: Result<(), PeerRuntimeError> = async {
@@ -4948,7 +4976,7 @@ async fn handle_peer_consumer_stream(
         }
     };
     tokio::pin!(admission_cancelled);
-    let registration = match handle
+    let mut registration = match handle
         .open_forwarded_echo_stream(
             consumer,
             device_id,
@@ -5022,6 +5050,7 @@ async fn handle_peer_consumer_stream(
         key.clone(),
         stream_id,
         operation_id.clone(),
+        registration.place.take(),
         admission_context.clone(),
     );
     let mut assembler = ConsumerRecordAssembler::new(STREAM_RECORD_LIMIT);
@@ -5419,7 +5448,7 @@ async fn handle_control(
         barrier.wait_before_control_attach(operation_timeout).await;
     }
     let device = identity.role_id().to_owned();
-    let registration = match handle.register_control(identity, hello).await {
+    let registration = match Box::pin(handle.register_control(identity, hello)).await {
         Ok(value) => value,
         Err(error) => {
             // M6-C32: `register_control` answers `Unauthorized` only for an
@@ -5438,7 +5467,7 @@ async fn handle_control(
     };
     let key = registration.key.clone();
     let max_roster_entries = registration.max_roster_entries;
-    let mut cleanup = handle.control_cleanup_guard(key.clone());
+    let mut cleanup = handle.control_cleanup_guard(key.clone(), registration.place);
     if !send_device_socket(&mut socket, Message::Text(registration.welcome.into())).await {
         finish_control_task(&handle, key, TaskClosureCause::WriteFailed, &mut cleanup).await;
         return;
@@ -5630,12 +5659,12 @@ async fn handle_data(
         masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
         masque::DeviceSocket::Masque(_) => DataPath::Masque,
     };
-    let mut registration = match handle.attach_data(identity, ticket, path).await {
+    let mut registration = match Box::pin(handle.attach_data(identity, ticket, path)).await {
         Ok(value) => value,
         Err(_) => return,
     };
     let carrier = registration.carrier.clone();
-    let mut cleanup = handle.data_cleanup_guard(carrier.clone());
+    let mut cleanup = handle.data_cleanup_guard(carrier.clone(), registration.place.take());
     let mut warm = registration
         .warm
         .take()
