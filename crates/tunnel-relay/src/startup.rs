@@ -207,14 +207,17 @@ async fn bind_peer_tcp(address: std::net::SocketAddr) -> Result<TcpListener, Sta
 
 /// Say what the relays use between them, and what a network in the middle
 /// can see when the HTTP outside is not encrypted.
-fn report_peer_transports(dials: PeerCarrier, accepts: &[PeerCarrier]) {
-    let accepts = accepts
+fn report_peer_transports(dials: &[PeerCarrier], accepts: &[PeerCarrier]) {
+    tracing::info!(
+        peer_transport = %crate::peer_runtime::names(dials),
+        peer_accept = %crate::peer_runtime::names(accepts),
+        "relay peer transports"
+    );
+    if dials
         .iter()
-        .map(|carrier| carrier.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    tracing::info!(peer_transport = dials.as_str(), peer_accept = %accepts, "relay peer transports");
-    if dials.is_plain() || accepts.contains("-plain") {
+        .chain(accepts)
+        .any(|carrier| carrier.is_plain())
+    {
         tracing::warn!(
             "relay peer traffic may use unencrypted HTTP: its contents stay encrypted between the relays, and the network can see that they are relays, when they talk and how much"
         );
@@ -566,14 +569,14 @@ pub async fn start_cluster(
     } else {
         None
     };
-    report_peer_transports(cluster.peer_transport, accepted);
+    report_peer_transports(&cluster.peer_transport, accepted);
     let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
     peer_client_endpoint.set_default_client_config(peer_client_config);
     let peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
             .with_local_identity(Arc::clone(&peer_identity))
-            .with_carrier(
-                cluster.peer_transport,
+            .with_carriers(
+                &cluster.peer_transport,
                 peer_identity.tcp_client_config(&peer_ca)?,
             )?;
     let rekey = PeerRekey::new(
@@ -981,7 +984,7 @@ async fn peer_refresh_loop(
                 _ = shutdown.cancelled() => break,
                 result = peer.refresh_required_routes(targets) => {
                     if let Err(error) = result {
-                        tracing::warn!(%error, peer_transport = peer.peer_transport().as_str(), "authenticated peer readiness probe failed");
+                        tracing::warn!(%error, peer_transport = %peer.peer_transports(), "authenticated peer readiness probe failed");
                     }
                 }
             }

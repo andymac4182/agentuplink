@@ -6156,7 +6156,7 @@ async fn start_relay(
         peer_tls_next_private_key: None,
         peer_rekey_convergence_seconds: Some(FIXTURE_PEER_REKEY.convergence_hold.as_secs()),
         peer_rekey_overlap_seconds: Some(FIXTURE_PEER_REKEY.overlap.as_secs()),
-        peer_transport: PeerCarrier::default(),
+        peer_transport: vec![PeerCarrier::default()],
         peer_accept: None,
         peer_congestion: tunnel_protocol::congestion::MasqueCongestion::default(),
     };
@@ -6342,8 +6342,8 @@ async fn start_relay(
                 HarnessError::Process(format!("creating peer client {}: {error}", node.node_id))
             })?
             .with_local_identity(Arc::clone(&peer_identity))
-            .with_carrier(
-                peer_transport,
+            .with_carriers(
+                &[peer_transport],
                 peer_identity
                     .tcp_client_config(node.peer_ca_pem().as_bytes())
                     .map_err(|error| {

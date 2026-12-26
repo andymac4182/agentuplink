@@ -892,6 +892,11 @@ struct DestinationBudgets {
     owner: OwnerTask<BudgetCheckout>,
 }
 
+pub(crate) fn names(carriers: &[tunnel_transport::PeerCarrier]) -> String {
+    let names: Vec<_> = carriers.iter().map(|carrier| carrier.as_str()).collect();
+    names.join(",")
+}
+
 impl DestinationBudgets {
     const fn new() -> Self {
         Self {
@@ -1453,10 +1458,10 @@ impl PeerRuntime {
         }
     }
 
-    /// What this relay reaches the others over.
+    /// What this relay may reach the others over, the preferred one first.
     #[must_use]
-    pub fn peer_transport(&self) -> tunnel_transport::PeerCarrier {
-        self.client.carrier()
+    pub fn peer_transports(&self) -> String {
+        names(&self.client.carriers())
     }
 
     /// Publish a bounded observation of available peer transport capacity.

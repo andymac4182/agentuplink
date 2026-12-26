@@ -762,6 +762,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
     let Checkout::Dial {
         previous: None,
         local_generation,
+        begin_with: 0,
         turn,
     } = timeout(BOUND, checkout).await???
     else {
@@ -772,6 +773,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
             destination.clone(),
             local_generation,
             Instant::now() + BOUND,
+            &[0],
         )
         .await?;
     let max_connections = limits().max_connections;

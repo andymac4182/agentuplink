@@ -633,14 +633,16 @@ pub struct ClusterConfig {
 
     /// What this relay reaches the other relays over (`docs/relay-mesh-http.md`):
     /// `http3` (the default), `http2`, `http1`, `http2-plain` or
-    /// `http1-plain`. There is no fallback, so every other relay must accept
-    /// it. The relays' own mutual TLS runs end to end over each of them.
-    #[serde(default, deserialize_with = "peer_carrier")]
-    pub peer_transport: PeerCarrier,
-    /// What this relay accepts from the others. Absent, only
-    /// `peer_transport`. To change a running cluster, add the new one here on
-    /// every relay first, then change `peer_transport`.
-    #[serde(default, deserialize_with = "peer_carriers")]
+    /// `http1-plain`, or a list of them, the preferred one first. Each other
+    /// relay is reached over the first one of the list that works, and never
+    /// over one that is not in it. The relays' own mutual TLS runs end to end
+    /// over each of them.
+    #[serde(default = "http3_alone", deserialize_with = "peer_carriers")]
+    pub peer_transport: Vec<PeerCarrier>,
+    /// What this relay accepts from the others. Absent, what `peer_transport`
+    /// names. To change a running cluster, add the new one here on every relay
+    /// first, then change `peer_transport`.
+    #[serde(default, deserialize_with = "accepted_peer_carriers")]
     pub peer_accept: Option<Vec<PeerCarrier>>,
     /// How this relay slows down for loss when it sends to the others:
     /// `cubic` (the default) or `bbr`, which keeps far more speed on a long
@@ -649,32 +651,42 @@ pub struct ClusterConfig {
     pub peer_congestion: MasqueCongestion,
 }
 
-fn parse_carrier<E: serde::de::Error>(name: &str) -> Result<PeerCarrier, E> {
-    name.parse()
-        .map_err(|error| E::custom(format!("{name:?} {error}")))
+fn http3_alone() -> Vec<PeerCarrier> {
+    vec![PeerCarrier::Http3]
 }
 
-fn peer_carrier<'de, D: serde::Deserializer<'de>>(input: D) -> Result<PeerCarrier, D::Error> {
-    parse_carrier(&String::deserialize(input)?)
+/// One name or a list of them.
+fn peer_carriers<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<PeerCarrier>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, expecting = "a transport's name or a list of them")]
+    enum Names {
+        One(String),
+        Several(Vec<String>),
+    }
+    let names = match Names::deserialize(input)? {
+        Names::One(name) => vec![name],
+        Names::Several(names) => names,
+    };
+    names
+        .iter()
+        .map(|name| {
+            name.parse()
+                .map_err(|error| serde::de::Error::custom(format!("{name:?} {error}")))
+        })
+        .collect()
 }
 
-fn peer_carriers<'de, D: serde::Deserializer<'de>>(
+fn accepted_peer_carriers<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<Option<Vec<PeerCarrier>>, D::Error> {
-    Vec::<String>::deserialize(input)?
-        .iter()
-        .map(|name| parse_carrier(name))
-        .collect::<Result<_, _>>()
-        .map(Some)
+    peer_carriers(input).map(Some)
 }
 
 impl ClusterConfig {
     /// The transports this relay accepts from the others.
     #[must_use]
     pub fn accepted_peer_transports(&self) -> &[PeerCarrier] {
-        self.peer_accept
-            .as_deref()
-            .unwrap_or(std::slice::from_ref(&self.peer_transport))
+        self.peer_accept.as_deref().unwrap_or(&self.peer_transport)
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -684,9 +696,18 @@ impl ClusterConfig {
                 "cluster.peer_bind must use a nonzero port",
             ));
         }
-        if self.accepted_peer_transports().is_empty() {
+        let each_once = |transports: &[PeerCarrier]| {
+            let twice = |(place, transport)| transports[..place].contains(transport);
+            !transports.is_empty() && !transports.iter().enumerate().any(twice)
+        };
+        if !each_once(&self.peer_transport) {
             return Err(ConfigError::Invalid(
-                "cluster.peer_accept must name at least one transport",
+                "cluster.peer_transport must name at least one transport, and none twice",
+            ));
+        }
+        if !each_once(self.accepted_peer_transports()) {
+            return Err(ConfigError::Invalid(
+                "cluster.peer_accept must name at least one transport, and none twice",
             ));
         }
         validate_config_path(&self.peer_tls_cert_chain, "cluster.peer_tls_cert_chain")?;
@@ -2856,7 +2877,7 @@ consumer_tls_private_key = "consumer-key.pem"
                 .map(|config| config.cluster.expect("the table"))
         };
         let today = cluster("").unwrap();
-        assert_eq!(today.peer_transport, PeerCarrier::Http3);
+        assert_eq!(today.peer_transport, [PeerCarrier::Http3]);
         assert_eq!(today.accepted_peer_transports(), [PeerCarrier::Http3]);
         assert_eq!(today.peer_congestion, MasqueCongestion::Cubic);
 
@@ -2866,14 +2887,26 @@ consumer_tls_private_key = "consumer-key.pem"
         assert_eq!(plain.accepted_peer_transports(), [PeerCarrier::Http1Plain]);
         assert_eq!(plain.peer_congestion, MasqueCongestion::Bbr);
         let moving = cluster("peer_accept = [\"http3\", \"http2\"]").unwrap();
-        assert_eq!(moving.peer_transport, PeerCarrier::Http3);
+        assert_eq!(moving.peer_transport, [PeerCarrier::Http3]);
         assert_eq!(
             moving.accepted_peer_transports(),
             [PeerCarrier::Http3, PeerCarrier::Http2]
         );
 
+        // A list keeps its order, and all of it is accepted.
+        let list = cluster("peer_transport = [\"http2\", \"http3\"]").unwrap();
+        assert_eq!(
+            list.peer_transport,
+            [PeerCarrier::Http2, PeerCarrier::Http3]
+        );
+        assert_eq!(list.accepted_peer_transports(), list.peer_transport);
+
         for refused in [
             "peer_transport = \"http\"",
+            "peer_transport = []",
+            "peer_transport = [\"http3\", \"http4\"]",
+            "peer_transport = [\"http3\", \"http3\"]",
+            "peer_transport = 3",
             "peer_accept = [\"tcp\"]",
             "peer_accept = []",
         ] {

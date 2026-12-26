@@ -589,7 +589,7 @@ impl Client {
                 endpoint.set_default_client_config(config);
                 Pool::H3(
                     PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?
-                        .with_carrier(carrier, pem.identity()?.tcp_client_config(&pem.ca)?)?,
+                        .with_carriers(&[carrier], pem.identity()?.tcp_client_config(&pem.ca)?)?,
                     PeerDestination::new(peer, "localhost"),
                 )
             }
