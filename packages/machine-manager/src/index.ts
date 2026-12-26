@@ -5,7 +5,7 @@ export * from './errors.ts';
 export { type HttpOptions, serve } from './http.ts';
 export { type MachineView, type Reason, type State } from './machine.ts';
 export { type Caller, type DriverFactory, type Log, Manager, type ManagerOptions } from './manager.ts';
-export { type PassFor, machinePass, t3Settings } from './pass.ts';
+export { type PassFor, machinePass, t3Settings, tellEnded } from './pass.ts';
 export { Vault } from './secrets.ts';
 export { RedisStore, type Store } from './store.ts';
 export { Worker } from './worker.ts';

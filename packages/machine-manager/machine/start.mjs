@@ -14,6 +14,8 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const STATE = join(homedir(), '.agentuplink');
+/** T3 Code's own switch, which it has no command for (`PUBLISH_AGENT_ACTIVITY_SECRET`). */
+const SAYS_WHEN_AT_WORK = join(homedir(), '.t3/userdata/secrets/cloud-publish-agent-activity.bin');
 const ASKED = join(STATE, 'asked');
 
 const boot = JSON.parse(process.env.AGENTUPLINK_BOOT ?? '{}');
@@ -41,6 +43,8 @@ if (boot.join !== undefined && !existsSync(ASKED)) {
     }
     await sleep(2000 * 2 ** tries);
   }
+  // A machine on which an agent works must not be paused as idle.
+  writeFileSync(SAYS_WHEN_AT_WORK, 'true', { mode: 0o600 });
   writeFileSync(ASKED, '');
 }
 const serve = spawn('t3', ['serve', '--host', '127.0.0.1', '--port', '3773'], { env, stdio: 'inherit' });

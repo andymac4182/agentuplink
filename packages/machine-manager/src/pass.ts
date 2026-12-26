@@ -36,11 +36,12 @@ const ANSWER_WITHIN_MS = 10_000;
 export async function tellEnded(
   secret: string,
   { origin, account, machine, environment }: Omit<PassFor, 'expiresAt'> & { environment: string },
+  send: (url: string, request: RequestInit) => Promise<{ status: number }> = fetch,
 ): Promise<void> {
   const ended = sign(secret, 'agentuplink-machine-ended-v1', origin, {
     account, machine, environment, expires_at: Math.floor(Date.now() / 1000) + 60,
   });
-  const { status } = await fetch(`${origin}/v1/machine-ended`, {
+  const { status } = await send(`${origin}/v1/machine-ended`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ended }),

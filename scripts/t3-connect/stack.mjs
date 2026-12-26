@@ -177,10 +177,13 @@ export class Stack extends Server {
   #servers = [];
   #secret = crypto.randomUUID();
 
-  /** `relay` is more of the relay's configuration, above its tables, and `tables` more tables. */
-  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "", tables = "" }) {
+  /**
+   * `relay` is more of the relay's configuration, above its tables, `tables` more tables, and
+   * `tenant` more tables of the tenant.
+   */
+  constructor({ directory, binaries, redis, provider, cloudfront = false, relay = "", tables = "", tenant = "" }) {
     super();
-    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay, tables });
+    Object.assign(this, { directory, binaries, redis, provider, cloudfront, relay, tables, tenant });
     this.namespace = `t3-connect-check-${crypto.randomUUID()}`;
   }
 
@@ -282,7 +285,7 @@ ${this.#cloudfrontTable()}${this.tables}`;
   #tenant(issuer) {
     const tenant = `label = "${TENANT}"\nname = "The check's server"\n`;
     const adapter = `[adapter]\nkind = "t3-connect"\n`;
-    if (!issuer) return `${tenant}[passkeys]\n${adapter}`;
+    if (!issuer) return `${tenant}[passkeys]\n${adapter}${this.tenant}`;
     return `${tenant}${adapter}[provider]
 issuer = "${issuer}"
 client_id = "agentuplink"
@@ -290,6 +293,7 @@ client_secret_file = "client"
 ca_file = "ca.pem"
 [access]
 emails = ["${EMAIL}"]
+${this.tenant}
 `;
   }
 
