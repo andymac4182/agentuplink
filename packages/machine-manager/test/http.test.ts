@@ -27,7 +27,8 @@ async function start(t: TestContext, ready = (): boolean => true) {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, {
       method,
       headers: {
-        authorization: `Bearer ${SECRET}`, 'x-agentuplink-tenant': 'acme', 'x-agentuplink-account': 'ann', ...headers,
+        authorization: `Bearer ${SECRET}`, 'x-agentuplink-tenant': 'acme', 'x-agentuplink-account': 'ann',
+        'x-agentuplink-origin': 'https://acme.s1.example.com', ...headers,
       },
       ...(body === undefined ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
     });
@@ -94,13 +95,15 @@ describe('the calls', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is not 
     assert.equal((await ask('POST', '/v1/machines', { ...wanted, prompt: 'x'.repeat(300_000) })).status, 400);
     assert.equal((await ask('GET', '/v1/machines/changes?after=-1')).status, 400);
     assert.equal((await ask('GET', '/v1/machines', undefined, { 'x-agentuplink-tenant': 'a:b' })).status, 400);
+    for (const origin of ['', 'acme.example.com', 'http://acme.example.com', 'https://acme.example.com/x']) {
+      assert.equal((await ask('GET', '/v1/machines', undefined, { 'x-agentuplink-origin': origin })).status, 400);
+    }
     assert.equal((await ask('GET', '/v1/other')).status, 404);
     assert.equal((await ask('PATCH', '/v1/machines')).status, 405);
   });
 
-  it('say so while another process does the work', async (t) => {
+  it('say so when Redis cannot be asked', async (t) => {
     const { ask } = await start(t, () => false);
     assert.equal((await ask('GET', '/healthz')).status, 503);
-    assert.equal((await ask('GET', '/v1/machines')).status, 503);
   });
 });

@@ -24,6 +24,8 @@ mod forwarding;
 mod links;
 #[path = "public/load.rs"]
 mod load;
+#[path = "public/machines.rs"]
+mod machines;
 #[path = "public/managed.rs"]
 mod managed;
 #[path = "public/many_machines.rs"]

@@ -42,7 +42,6 @@ it('several people have 30 machines each, and lose none to a crash', { skip, tim
     env: {
       PATH: process.env['PATH'],
       MACHINES_NAMESPACE: namespace,
-      MACHINES_SERVER_URL: 'https://home.example.com',
       MACHINES_LISTEN: `127.0.0.1:${PORT}`,
       MACHINES_RELAY_SECRET_FILE: join(directory, 'relay'),
       MACHINES_VAULT_KEY_FILE: join(directory, 'vault'),
@@ -65,6 +64,7 @@ it('several people have 30 machines each, and lose none to a crash', { skip, tim
       method,
       headers: {
         authorization: `Bearer ${secret}`, 'x-agentuplink-tenant': 'acme', 'x-agentuplink-account': user,
+        'x-agentuplink-origin': 'https://acme.example.com',
         ...(user === 'admin' ? { 'x-agentuplink-admin': '1' } : {}),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),

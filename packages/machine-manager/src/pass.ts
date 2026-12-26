@@ -18,12 +18,38 @@ export interface PassFor {
 }
 
 export function machinePass(secret: string, { origin, account, machine, expiresAt }: PassFor): string {
-  const payload = Buffer.from(JSON.stringify({ account, machine, expires_at: Math.floor(expiresAt / 1000) }))
-    .toString('base64url');
-  const signature = createHmac('sha256', secret)
-    .update(`agentuplink-machine-pass-v1\n${origin}\n${payload}`)
-    .digest('base64url');
-  return `${payload}.${signature}@machine.invalid`;
+  const signed = sign(secret, 'agentuplink-machine-pass-v1', origin, {
+    account, machine, expires_at: Math.floor(expiresAt / 1000),
+  });
+  return `${signed}@machine.invalid`;
+}
+
+function sign(secret: string, purpose: string, origin: string, what: object): string {
+  const payload = Buffer.from(JSON.stringify(what)).toString('base64url');
+  const signature = createHmac('sha256', secret).update(`${purpose}\n${origin}\n${payload}`).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+const ANSWER_WITHIN_MS = 10_000;
+
+/** Tell the relay, at the customer's own address, that a machine is gone. */
+export async function tellEnded(
+  secret: string,
+  { origin, account, machine, environment }: Omit<PassFor, 'expiresAt'> & { environment: string },
+): Promise<void> {
+  const ended = sign(secret, 'agentuplink-machine-ended-v1', origin, {
+    account, machine, environment, expires_at: Math.floor(Date.now() / 1000) + 60,
+  });
+  const { status } = await fetch(`${origin}/v1/machine-ended`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ended }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
+  });
+  if (status !== 204) {
+    throw new Error(`the relay answered ${status}`);
+  }
 }
 
 /** T3 Code's settings for a tenant, as `tunnel-relay public add` prints them. */

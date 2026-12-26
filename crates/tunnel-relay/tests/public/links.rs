@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use aws_lc_rs::hmac;
 use futures_util::{SinkExt, StreamExt};
 use http::{Request, StatusCode};
 use serde_json::{Value, json};
@@ -13,7 +12,6 @@ use t3_connect::contract::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 use tunnel_exit_node::connector::Rejection;
-use tunnel_public::digest::base64url;
 
 use crate::sign_in::{MOBILE, sign_in, text};
 use crate::support::{Answer, Connector, DOMAIN, Deployment, Dpop, ENVIRONMENT_ID, Host, Tenant};
@@ -115,7 +113,12 @@ impl App {
     }
 
     fn request(&self, method: &str, path: &str) -> http::request::Builder {
-        let url = format!("{}{path}", self.relay_url);
+        // A proof leaves out the query.
+        let url = format!(
+            "{}{}",
+            self.relay_url,
+            path.split('?').next().unwrap_or(path)
+        );
         Request::builder()
             .method(method)
             .uri(path)
@@ -914,116 +917,4 @@ async fn idle_strangers_do_not_keep_connectors_out() {
     running.stop().await;
     host.stop();
     deployment.stop().await;
-}
-
-/// As the machine manager makes one.
-fn machine_pass(secret: &str, origin: &str, account: &str, machine: &str, seconds: i64) -> String {
-    let expires_at = chrono::Utc::now().timestamp() + seconds;
-    let pass = json!({"account": account, "machine": machine, "expires_at": expires_at});
-    let payload = base64url(pass.to_string().as_bytes());
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-    let signed = format!("agentuplink-machine-pass-v1\n{origin}\n{payload}");
-    let signature = base64url(hmac::sign(&key, signed.as_bytes()).as_ref());
-    format!("{payload}.{signature}@machine.invalid")
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn a_cloud_machine_joins_once_with_its_pass() {
-    const SECRET: &str = "a secret of the relay and its machine manager";
-    let file = std::env::temp_dir().join(format!("machines-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&file, SECRET).expect("secret");
-    let deployment = Deployment::with_machines(&file).await;
-    let home = deployment.tenant("home");
-    let (ann, bob) = (home.session("ann").await, home.session("bob").await);
-    let account = home.account(&ann).await;
-    let ask = async |host: &Host, address: &str| {
-        let claims = host.claims(json!({
-            "action": "create", "address": address, "managedTunnelsEnabled": true,
-            "environmentPublicKey": host.key.public().to_pem(),
-            "reported": {"hostName": "machine", "platform": "linux", "arch": "x64", "version": "1"},
-        }));
-        let body = json!({ "proof": host.sign(HOST_REQUEST_TYP, &claims) }).to_string();
-        let request = Request::post("/v1/host-requests").header("content-type", "application/json");
-        home.send(request, &body).await
-    };
-    let origin = &home.relay_url;
-    let pass = |machine: &str| machine_pass(SECRET, origin, &account, machine, 60);
-    let status = |answer: Answer| answer.ok()["status"].as_str().map(str::to_owned);
-
-    // An address like any other: it waits for someone who has it.
-    let host = Host::start(origin).await;
-    for (what, other) in [
-        (
-            "secret",
-            machine_pass(&SECRET.replace('a', "b"), origin, &account, "m1", 60),
-        ),
-        (
-            "server",
-            machine_pass(SECRET, "https://work.example", &account, "m1", 60),
-        ),
-        ("time", machine_pass(SECRET, origin, &account, "m1", -1)),
-    ] {
-        let answer = ask(&host, &other).await;
-        assert_eq!(status(answer).as_deref(), Some("pending"), "{what}");
-    }
-    let nobody = machine_pass(SECRET, origin, "acct_nobody", "m1", 60);
-    assert_eq!(
-        ask(&host, &nobody).await.refused(400)["reason"],
-        "invalid_address"
-    );
-
-    let mine = pass("m1");
-    let asked = ask(&host, &mine).await.ok();
-    assert_eq!(asked["status"], "approved");
-    // Its answer was lost.
-    let again = ask(&host, &mine).await.ok();
-    assert_eq!(
-        (&again["status"], &again["requestId"]),
-        (&asked["status"], &asked["requestId"])
-    );
-    // Whoever copied it comes too late, and so does another pass of the machine.
-    let thief = Host::start(origin).await;
-    for late in [mine, machine_pass(SECRET, origin, &account, "m1", 90)] {
-        assert_eq!(
-            ask(&thief, &late).await.refused(400)["reason"],
-            "invalid_address"
-        );
-    }
-
-    let id = asked["requestId"].as_str().expect("id");
-    let send = async |step: &str, proof: String| {
-        let request = Request::post(format!("/v1/host-requests/{id}/{step}"))
-            .header("content-type", "application/json");
-        home.send(request, &json!({ "proof": proof }).to_string())
-            .await
-            .ok()
-    };
-    let poll = host.claims(json!({"action": "poll", "requestId": id}));
-    let polled = send("poll", host.sign(HOST_REQUEST_TYP, &poll)).await;
-    let challenge = polled["challenge"].as_str().expect("challenge");
-    send("link", host.link_proof(challenge)).await;
-    let machines = async |session: &str| {
-        let listed = home
-            .api("GET", "/v1/environments", session, json!({}))
-            .await
-            .ok();
-        listed["environments"].as_array().map(Vec::len)
-    };
-    assert_eq!(
-        (machines(&ann).await, machines(&bob).await),
-        (Some(1), Some(0))
-    );
-
-    // More of them than one network may ask for without a pass.
-    for number in 0..30 {
-        let host = Host::start(origin).await;
-        let answer = ask(&host, &pass(&format!("more-{number}"))).await;
-        assert_eq!(status(answer).as_deref(), Some("approved"), "{number}");
-        host.stop();
-    }
-    host.stop();
-    thief.stop();
-    deployment.stop().await;
-    std::fs::remove_file(file).expect("remove");
 }

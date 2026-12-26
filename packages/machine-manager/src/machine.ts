@@ -65,6 +65,10 @@ export interface MachineRecord {
   repository: string;
   branch?: string;
   worktrees: number;
+  /** Its customer's own address, which it joins at. */
+  origin: string;
+  /** What T3 Code calls itself on it.  Absent until it has joined. */
+  environmentId?: string;
   prompt?: string;
   startedFrom?: string;
 
@@ -91,6 +95,8 @@ export interface MachineRecord {
   thenResume?: boolean;
   /** The provider has nothing of it any more. */
   cleaned?: boolean;
+  /** The relay knows that it is gone, or did not want to hear it. */
+  told?: boolean;
   tries: number;
   /** When the worker looks at it again.  Absent: never by itself. */
   dueAt?: number;
@@ -114,6 +120,8 @@ export interface MachineView {
   branch?: string;
   worktrees: { used: number; free: number };
   startedFrom?: string;
+  /** The environment to open.  Absent until the machine has joined. */
+  environmentId?: string;
   createdAt: string;
   updatedAt: string;
   endsAt?: string;
@@ -147,6 +155,7 @@ export function view({ record, version }: Stored, now: number, forAdmin = false)
     ...(record.branch === undefined ? {} : { branch: record.branch }),
     worktrees: { used: 1, free: record.worktrees - 1 },
     ...(record.startedFrom === undefined ? {} : { startedFrom: record.startedFrom }),
+    ...(record.environmentId === undefined ? {} : { environmentId: record.environmentId }),
     createdAt: iso(record.createdAt),
     updatedAt: iso(record.updatedAt),
     ...(record.endsAt === undefined || !isActive(record.state) ? {} : { endsAt: iso(record.endsAt) }),

@@ -45,6 +45,8 @@ const DUE_AT_ONCE = 200;
 
 export interface Caller {
   tenant: string;
+  /** The tenant's own address, without a slash at its end. */
+  origin: string;
   user: string;
   admin: boolean;
 }
@@ -64,6 +66,8 @@ export interface ManagerOptions {
   drivers: Record<string, DriverFactory>;
   /** What a machine is given to join with. */
   boot(record: MachineRecord): string;
+  /** Tell the relay that a machine which had joined is gone.  Asked again if it fails. */
+  ended?(record: MachineRecord): Promise<void>;
   now?: () => number;
   log?: Log;
   /** How far ahead the time is set at which a machine stops by itself. */
@@ -133,6 +137,10 @@ export class Manager {
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
     this.#window = options.windowMs ?? 30 * MINUTE;
+    this.#store.onChange((tenant, user) => {
+      this.#changed.emit(tenant);
+      this.#changed.emit(`${tenant}\0${user}`);
+    });
   }
 
   // What people ask
@@ -191,6 +199,7 @@ export class Manager {
       ...(wanted.prompt === undefined ? {} : { prompt: wanted.prompt }),
       ...(wanted.startedFrom === undefined ? {} : { startedFrom: wanted.startedFrom }),
       worktrees: settings.worktreesPerMachine,
+      origin: caller.origin,
       provider: account.provider.driver,
       operationId: `m-${id}`,
       activeAt: now,
@@ -208,7 +217,6 @@ export class Manager {
     });
     switch (saved.outcome) {
       case 'saved':
-        this.#tell(record);
         return view({ record, version: saved.version }, now);
       case 'known': {
         const known = await this.#store.machine(caller.tenant, saved.id);
@@ -308,20 +316,31 @@ export class Manager {
 
   // What the server says
 
-  /** What the machine says about itself. */
+  /** What T3 Code on a machine said: who it is, and whether an agent works. */
   async report(tenant: string, id: string, body: unknown): Promise<void> {
-    const { busy } = fields(body, 'the report', ['busy']);
-    if (typeof busy !== 'boolean') {
+    const { busy, environmentId } = fields(body, 'the report', ['busy', 'environmentId']);
+    if (busy !== undefined && typeof busy !== 'boolean') {
       throw new MachinesError('invalid', 'busy must be true or false');
     }
+    const joined = environmentId === undefined ? {} : { environmentId: text(environmentId, 'environmentId', 255) };
     const { settings } = await this.#store.customer(tenant);
-    await this.#change(tenant, id, ({ record }, now) => ({
-      record: this.#scheduled({
-        ...record,
-        busy,
-        ...(busy ? { activeAt: now } : {}),
-      }, settings),
-    }));
+    await this.#change(tenant, id, ({ record }, now) => {
+      const isNews = environmentId !== undefined && record.environmentId !== environmentId;
+      // It says so with every step of an agent.
+      const isKnown = busy === undefined || (record.busy === busy && (!busy || now - record.activeAt < MINUTE));
+      if (!isNews && isKnown) {
+        return null;
+      }
+      return {
+        record: this.#scheduled({
+          ...record,
+          ...joined,
+          ...(busy === undefined ? {} : { busy }),
+          // An agent that just stopped was at work until now.
+          ...(busy === undefined ? {} : { activeAt: now }),
+        }, settings),
+      };
+    });
   }
 
   /** Someone was taken off: nothing of theirs goes on running. */
@@ -483,7 +502,7 @@ export class Manager {
     }
     const { record } = stored;
     if (record.cleaned === true) {
-      await this.#store.forget(tenant, stored);
+      await (record.told === false ? this.#tellEnded(record) : this.#store.forget(tenant, stored));
       return;
     }
     if (account === null) {
@@ -721,13 +740,31 @@ export class Manager {
     return all.find((it) => it.operationId === record.operationId);
   }
 
+  /** Take the machine off its person's list in T3 Code. */
+  async #tellEnded(record: MachineRecord): Promise<void> {
+    const now = this.#now();
+    const goesAt = record.updatedAt + RECORD_KEPT;
+    let told = true;
+    try {
+      await this.#options.ended?.(record);
+    } catch (error) {
+      told = false;
+      this.#log('not_told', { tenant: record.tenant, machine: record.id, error: error instanceof Error ? error.name : 'unknown' });
+    }
+    const retryAt = now + Math.min(LONGEST_RETRY, SECOND * 2 ** Math.min(record.tries, 10));
+    await this.#save(record, told || now >= goesAt
+      ? { ...record, told: true, dueAt: Math.max(goesAt, now) }
+      : { ...record, tries: record.tries + 1, dueAt: retryAt }, undefined, false);
+  }
+
   async #gone(record: MachineRecord, reason: Reason | undefined): Promise<void> {
     const now = this.#now();
     const { record: closed, booked } = this.#closed(record, Math.min(now, record.endsAt ?? now));
     // What was asked of it is nobody's business any more.
     const last = without(closed, 'prompt', 'detail', 'reason') as MachineRecord;
     await this.#save(record, this.#to(last, 'gone', {
-      ...(reason === undefined ? {} : { reason }), cleaned: true, busy: false, dueAt: now + RECORD_KEPT,
+      ...(reason === undefined ? {} : { reason }), cleaned: true, busy: false, tries: 0,
+      ...(record.environmentId === undefined ? { dueAt: now + RECORD_KEPT } : { told: false, dueAt: now }),
     }), booked);
   }
 
@@ -1029,7 +1066,6 @@ export class Manager {
       const record = { ...wanted.record, updatedAt: now };
       const saved = await this.#store.save({ ...wanted, record, expected: stored.version });
       if (saved.outcome === 'saved') {
-        this.#tell(record);
         return { record, version: saved.version };
       }
       if (saved.outcome !== 'changed') {
@@ -1061,7 +1097,6 @@ export class Manager {
     }
     // The caller goes on from what is stored.
     Object.assign(after, record);
-    this.#tell(record);
     return saved.version;
   }
 
@@ -1080,10 +1115,5 @@ export class Manager {
         dueAt: Math.min(record.dueAt ?? now, now),
       },
     }));
-  }
-
-  #tell({ tenant, user }: MachineRecord): void {
-    this.#changed.emit(tenant);
-    this.#changed.emit(`${tenant}\0${user}`);
   }
 }

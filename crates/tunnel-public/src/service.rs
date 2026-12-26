@@ -41,7 +41,7 @@ use crate::{
     edge::unavailable,
     health, held,
     keys::State,
-    machines::MachinePasses,
+    machines::Machines,
     registry::{Found, Registry},
     share::{Held, Shares},
     store::{Store, StoreError},
@@ -104,8 +104,8 @@ pub struct Shared {
     pub state: State,
     pub shares: Shares,
     pub relay: Arc<Relay>,
-    /// Of the machine manager, if there is one.
-    pub machines: Option<MachinePasses>,
+    /// The machine manager, if there is one.
+    pub machines: Option<Machines>,
 }
 
 /// The public listener while it runs.
@@ -150,7 +150,7 @@ impl Service {
         let machines = config
             .machines
             .as_ref()
-            .map(|machines| MachinePasses::load(&machines.secret_file))
+            .map(Machines::load)
             .transpose()
             .map_err(|error| failed("public.machines.secret_file", error))?;
         let RelayAccess {

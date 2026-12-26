@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { type TestContext, describe, it } from 'node:test';
 
-import { MachinesError, type MachinesErrorCode } from '../src/index.ts';
+import { MachinesError, type MachinesErrorCode, RedisStore } from '../src/index.ts';
 import { DAY, MINUTE, REDIS_URL, World } from './support.ts';
 
 const refused = (code: MachinesErrorCode, details: object = {}) => (error: unknown): boolean => {
@@ -488,5 +488,74 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.deepEqual((await w.manager.list(ann)).machines, []);
     assert.equal((await w.manager.changes(ann, { after: cursor })).reset, true);
     assert.equal((await w.manager.changes(ann, { after: told.cursor })).reset, false);
+  });
+
+  it('answers in any process, and tells each of them of a change', async (t) => {
+    const w = await World.start();
+    const store = await RedisStore.connect(REDIS_URL ?? '', w.namespace, () => {});
+    t.after(async () => {
+      await store.close();
+      await w.stop();
+    });
+    const works = w.manager;
+    const other = w.open(store);
+    const ann = w.person('ann');
+    const { cursor } = await other.list(ann);
+    const heard = works.changes(ann, { after: cursor, waitMs: 5000 });
+    const started = performance.now();
+    const { id } = await other.start(ann, { requestId: 'one', size: 'standard', repository: 'github.com/example/app' });
+    assert.deepEqual((await heard).machines.map((it) => it.id), [id]);
+    assert.ok(performance.now() - started < 2000, 'it waited for the end of its time');
+    await works.tick();
+    assert.equal((await w.one(ann, id)).state, 'running');
+  });
+
+  it('knows which environment runs on a machine, and says when it is gone', async (t) => {
+    const w = await World.start();
+    t.after(() => w.stop());
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    assert.equal((await w.one(ann, id)).environmentId, undefined);
+    await w.manager.report('acme', id, { environmentId: 'env-1' });
+    const joined = await w.one(ann, id);
+    assert.deepEqual([joined.environmentId, joined.busy], ['env-1', false]);
+    await assert.rejects(w.manager.report('acme', id, { environmentId: 7 }), refused('invalid'));
+
+    w.relayAnswers = false;
+    await w.manager.remove(ann, id, { confirmed: ['unsaved_work'] });
+    await w.after(0);
+    await w.after(0);
+    assert.deepEqual([(await w.one(ann, id)).state, w.ended.length], ['deleted', 0]);
+    w.relayAnswers = true;
+    await w.after(MINUTE);
+    await w.pass(10 * MINUTE);
+    assert.deepEqual(w.ended, ['https://acme.s1.example.com env-1']);
+    await w.pass(DAY, 60 * MINUTE);
+    assert.deepEqual([(await w.manager.list(ann)).machines, w.ended.length], [[], 1]);
+  });
+
+  it('gives up telling a relay that does not answer for a day', async (t) => {
+    const w = await World.start();
+    t.after(() => w.stop());
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    await w.manager.report('acme', id, { environmentId: 'env-1' });
+    w.relayAnswers = false;
+    await w.manager.remove(ann, id, { confirmed: ['unsaved_work'] });
+    await w.pass(DAY + 60 * MINUTE, 10 * MINUTE);
+    assert.deepEqual((await w.manager.list(ann)).machines, []);
+  });
+
+  it('does not call every step of an agent a change', async (t) => {
+    const w = await World.start();
+    t.after(() => w.stop());
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    await w.manager.report('acme', id, { busy: true });
+    const { version } = await w.one(ann, id);
+    await w.manager.report('acme', id, { busy: true });
+    assert.equal((await w.one(ann, id)).version, version);
+    await w.manager.report('acme', id, { busy: false });
+    assert.equal((await w.one(ann, id)).busy, false);
   });
 });

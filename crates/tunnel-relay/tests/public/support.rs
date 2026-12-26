@@ -169,12 +169,13 @@ impl Deployment {
         Self::build(settings, "[public.connect]\n", false).await
     }
 
-    /// With a machine manager's secret, and the tenant `home`.
-    pub async fn with_machines(secret: &std::path::Path) -> Self {
-        let table = format!("[public.machines]\nsecret_file = \"{}\"", secret.display());
-        let deployment = Self::build("", &table, false).await;
-        deployment.add("home", "").await;
-        deployment
+    /// With a machine manager, and no tenant.
+    pub async fn with_machines(secret: &std::path::Path, manager: Option<SocketAddr>) -> Self {
+        let mut table = format!("[public.machines]\nsecret_file = \"{}\"", secret.display());
+        if let Some(manager) = manager {
+            table += &format!("\nmanager = \"{manager}\"");
+        }
+        Self::build("", &table, false).await
     }
 
     async fn build(settings: &str, tables: &str, edge: bool) -> Self {

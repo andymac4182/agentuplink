@@ -18,33 +18,43 @@ export const DAY = 24 * 60 * MINUTE;
 export class World {
   readonly provider = new FakeProvider();
   readonly logs: string[] = [];
-  readonly namespace = `test-${randomBytes(6).toString('hex')}`;
+  /** What the relay heard of machines that are gone, and whether it answers. */
+  readonly ended: string[] = [];
+  relayAnswers = true;
+  readonly namespace: string;
   readonly vault = new Vault(randomBytes(32));
   readonly store: RedisStore;
   now = Date.UTC(2026, 11, 26, 12);
   manager: Manager;
 
-  private constructor(store: RedisStore) {
+  private constructor(store: RedisStore, namespace: string) {
     this.store = store;
+    this.namespace = namespace;
     this.provider.now = () => this.now;
     this.manager = this.open();
   }
 
   static async start(settings: object = {}): Promise<World> {
     const namespace = `test-${randomBytes(6).toString('hex')}`;
-    const world = new World(await RedisStore.connect(REDIS_URL ?? '', namespace, () => {}));
+    const world = new World(await RedisStore.connect(REDIS_URL ?? '', namespace, () => {}), namespace);
     await world.setUp('acme', settings);
     return world;
   }
 
   /** As after a restart: only Redis remembers. */
-  open(): Manager {
+  open(store = this.store): Manager {
     this.manager = new Manager({
-      store: this.store,
+      store,
       vault: this.vault,
       installation: 'test',
       drivers: { fake: { needsKey: true, open: (key) => new FakeDriver(this.provider, key) } },
       boot: ({ id }) => JSON.stringify({ machine: id }),
+      ended: async ({ origin, environmentId }) => {
+        if (!this.relayAnswers) {
+          throw new Error('the relay does not answer');
+        }
+        this.ended.push(`${origin} ${environmentId}`);
+      },
       now: () => this.now,
       log: (event, about) => this.logs.push(JSON.stringify({ event, ...about })),
     });
@@ -58,11 +68,11 @@ export class World {
   }
 
   person(user: string, tenant = 'acme'): Caller {
-    return { tenant, user, admin: false };
+    return { tenant, origin: `https://${tenant}.s1.example.com`, user, admin: false };
   }
 
   admin(tenant = 'acme'): Caller {
-    return { tenant, user: 'admin', admin: true };
+    return { ...this.person('admin', tenant), admin: true };
   }
 
   #requests = 0;

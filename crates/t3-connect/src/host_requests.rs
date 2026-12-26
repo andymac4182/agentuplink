@@ -18,7 +18,9 @@ use crate::contract::{
     time::iso,
     wire::{HostRequestRecord, HostRequestStatus, HostRequestView, LinkCapabilities, LinkResponse},
 };
-use crate::records::{CreateOutcome, HostRequest, NewHostRequest, TransitionOutcome};
+use crate::records::{
+    CreateOutcome, EnvironmentIdentity, HostRequest, NewHostRequest, TransitionOutcome,
+};
 use chrono::{DateTime, Duration, Utc};
 use serde::de::DeserializeOwned;
 
@@ -27,7 +29,7 @@ use tunnel_public::{machines::MachinePass, share::Network, store::StoreError};
 use crate::{
     app::App,
     link::{self, MAX_ENVIRONMENT_ID, replay_horizon},
-    tokens,
+    machines, tokens,
 };
 
 const CREATES_PER_MINUTE: u32 = 20;
@@ -152,21 +154,16 @@ async fn admit(
     request: HostRequest,
     now: DateTime<Utc>,
 ) -> Result<HostRequestView, ApiError> {
+    let identity = EnvironmentIdentity {
+        environment_id: &request.environment_id,
+        public_key: &request.environment_public_key,
+    };
+    if !machines::join(app, pass, identity, now).await? {
+        return Err(INVALID_ADDRESS);
+    }
     // Its answer was lost, and it asks again.
     if request.approver.as_ref() == Some(&pass.account) {
         return Ok(view(&request, now, None));
-    }
-    let is_first = app
-        .store
-        .consume(
-            "machine-pass",
-            &pass.machine,
-            pass.expires_at,
-            now.timestamp(),
-        )
-        .await?;
-    if !is_first {
-        return Err(INVALID_ADDRESS);
     }
     approve_as(app, &pass.account, &request.request_id, now)
         .await

@@ -18,7 +18,7 @@ export interface HttpOptions {
   manager: Manager;
   /** At least 32 characters. */
   secret: string;
-  /** `false` while another process does the work. */
+  /** Whether Redis can be asked. */
   ready?: () => boolean;
   log?: Log;
 }
@@ -133,12 +133,17 @@ function callerOf(request: IncomingMessage): Caller {
     }
     return value;
   };
+  const origin = header('x-agentuplink-origin');
+  if (!URL.canParse(origin) || new URL(origin).origin !== origin || !origin.startsWith('https://')) {
+    throw new MachinesError('invalid', 'x-agentuplink-origin is not an address');
+  }
   const tenant = header('x-agentuplink-tenant');
   if (!/^[A-Za-z0-9-]{1,64}$/u.test(tenant)) {
     throw new MachinesError('invalid', 'x-agentuplink-tenant is not a tenant');
   }
   return {
     tenant,
+    origin,
     user: header('x-agentuplink-account'),
     admin: request.headers['x-agentuplink-admin'] === '1',
   };
@@ -158,9 +163,6 @@ export function serve({ manager, secret, ready = () => true, log = () => {} }: H
     }
     if (!timingSafeEqual(digest(request.headers.authorization ?? ''), expected)) {
       return { status: 401, body: { error: 'unauthorized', message: 'This is not the relay.' } };
-    }
-    if (!ready()) {
-      throw new MachinesError('unavailable', 'Another process does this work now.');
     }
     const caller = callerOf(request);
     let isKnown = false;

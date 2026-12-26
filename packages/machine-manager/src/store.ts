@@ -81,6 +81,9 @@ export interface Store {
   forget(tenant: string, stored: Stored): Promise<boolean>;
   bookedMicros(tenant: string, month: string): Promise<number>;
 
+  /** Called after every change to a machine, whichever process made it. */
+  onChange(listener: (tenant: string, user: string) => void): void;
+
   orphans(tenant: string): Promise<Orphan[]>;
   noteOrphan(tenant: string, id: string, now: number): Promise<void>;
   forgetOrphan(tenant: string, id: string): Promise<void>;
@@ -90,7 +93,8 @@ export interface Store {
  * KEYS: 1 record, 2 versions, 3 everyone's, 4 the user's, 5 active, 6 the
  * user's active, 7 due, 8 request, 9 booked in the month.
  * ARGV: 1 id, 2 expected version, 3 record, 4 active, 5 due or '', 6 most for
- * the user or '', 7 most for the customer or '', 8 micros, 9 most micros or ''.
+ * the user or '', 7 most for the customer or '', 8 micros, 9 most micros or '',
+ * 10 the channel, 11 what it hears.
  */
 const SAVE = `
 local version = tonumber(redis.call('HGET', KEYS[1], 'version') or '0')
@@ -122,6 +126,7 @@ else
 end
 if ARGV[5] == '' then redis.call('ZREM', KEYS[7], ARGV[1]) else redis.call('ZADD', KEYS[7], ARGV[5], ARGV[1]) end
 if ARGV[2] == '0' then redis.call('SET', KEYS[8], ARGV[1]) end
+redis.call('PUBLISH', ARGV[10], ARGV[11])
 return {'saved', tostring(version)}
 `;
 
@@ -147,10 +152,13 @@ const AT_ONCE = 200;
 
 export class RedisStore implements Store {
   readonly #redis: RedisClientType;
+  readonly #hears: RedisClientType;
   readonly #namespace: string;
+  readonly #listeners: ((tenant: string, user: string) => void)[] = [];
 
-  private constructor(redis: RedisClientType, namespace: string) {
+  private constructor(redis: RedisClientType, hears: RedisClientType, namespace: string) {
     this.#redis = redis;
+    this.#hears = hears;
     this.#namespace = namespace;
   }
 
@@ -158,11 +166,33 @@ export class RedisStore implements Store {
     const redis = createClient({ url, disableOfflineQueue: true }) as RedisClientType;
     redis.on('error', onError);
     await redis.connect();
-    return new RedisStore(redis, namespace);
+    const hears = redis.duplicate();
+    hears.on('error', onError);
+    await hears.connect();
+    const store = new RedisStore(redis, hears, namespace);
+    await hears.subscribe(store.#channel(), (message) => {
+      const [tenant = '', user = ''] = JSON.parse(message) as string[];
+      store.#listeners.forEach((listener) => listener(tenant, user));
+    });
+    return store;
   }
 
   async close(): Promise<void> {
+    await this.#hears.close();
     await this.#redis.close();
+  }
+
+  /** Whether Redis can be asked now. */
+  get isReady(): boolean {
+    return this.#redis.isReady;
+  }
+
+  onChange(listener: (tenant: string, user: string) => void): void {
+    this.#listeners.push(listener);
+  }
+
+  #channel(): string {
+    return `machines:${this.#namespace}:changed`;
   }
 
   /**
@@ -239,6 +269,8 @@ export class RedisStore implements Store {
         most(limits.running),
         String(booked?.micros ?? 0),
         most(limits.monthlyMicros),
+        this.#channel(),
+        JSON.stringify([record.tenant, record.user]),
       ],
     }) as string[];
     const [outcome, value = ''] = reply;

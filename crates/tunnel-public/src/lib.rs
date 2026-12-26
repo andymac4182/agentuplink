@@ -56,8 +56,8 @@ pub use keys::{KeysError, State};
 pub use operator::Operator;
 pub use service::{RelayAccess, Service, StartError};
 pub use settings::{
-    AccessSettings, ClientAuth, ManagedDeviceSettings, PasskeySettings, ProviderSettings,
-    TenantSettings,
+    AccessSettings, ClientAuth, MachineSettings, ManagedDeviceSettings, PasskeySettings,
+    ProviderSettings, TenantSettings,
 };
 pub use share::KeyProved;
 pub use store::{Store, StoreError, StoreTls};

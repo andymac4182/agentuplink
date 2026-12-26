@@ -12,7 +12,7 @@ import { once } from 'node:events';
 import { DockerDriver } from './drivers/docker.ts';
 import { serve } from './http.ts';
 import { type DriverFactory, type Log, Manager } from './manager.ts';
-import { machinePass, t3Settings } from './pass.ts';
+import { machinePass, t3Settings, tellEnded } from './pass.ts';
 import { Vault } from './secrets.ts';
 import { RedisStore } from './store.ts';
 import { Worker } from './worker.ts';
@@ -34,7 +34,6 @@ const log: Log = (event, about) => {
 
 async function main(): Promise<void> {
   const namespace = setting('MACHINES_NAMESPACE');
-  const serverUrl = setting('MACHINES_SERVER_URL');
   const listen = new URL(`tcp://${setting('MACHINES_LISTEN', '127.0.0.1:7460')}`);
   const secret = readFileSync(setting('MACHINES_RELAY_SECRET_FILE'), 'utf8').trim();
   const vault = new Vault(Buffer.from(readFileSync(setting('MACHINES_VAULT_KEY_FILE'), 'utf8').trim(), 'base64'));
@@ -58,17 +57,17 @@ async function main(): Promise<void> {
     installation: namespace,
     drivers,
     log,
-    boot: ({ id, tenant, user }) => {
-      const origin = new URL(serverUrl.replace('{tenant}', tenant)).origin;
-      return JSON.stringify({
-        join: machinePass(secret, { origin, account: user, machine: id, expiresAt: Date.now() + PASS_MS }),
-        env: t3Settings(origin),
-      });
-    },
+    boot: ({ id, origin, user }) => JSON.stringify({
+      join: machinePass(secret, { origin, account: user, machine: id, expiresAt: Date.now() + PASS_MS }),
+      env: t3Settings(origin),
+    }),
+    ended: ({ id, origin, user, environmentId = '' }) => tellEnded(secret, {
+      origin, account: user, machine: id, environment: environmentId,
+    }),
   });
   const worker = new Worker(manager, store, log);
   worker.start();
-  const server = serve({ manager, secret, ready: () => worker.leads, log });
+  const server = serve({ manager, secret, ready: () => store.isReady, log });
   server.listen(Number(listen.port), listen.hostname.replace(/^\[|\]$/gu, ''));
   await once(server, 'listening');
   log('started', { address: listen.host });
