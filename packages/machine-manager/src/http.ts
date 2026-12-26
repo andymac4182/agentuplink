@@ -8,6 +8,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from 'node:http';
 
+import { fields, text } from './customer.ts';
 import { MachinesError } from './errors.ts';
 import type { Caller, Log, Manager } from './manager.ts';
 
@@ -122,10 +123,23 @@ function routes(manager: Manager): [method: string, path: RegExp, handler: Handl
       return { status: 204 };
     }],
 
+    ['GET', /^\/v1\/machine-github$/u, async ({ caller }) => ok(await manager.githubReach(caller))],
+    ['PUT', /^\/v1\/machine-github$/u, async ({ caller, request }) => ok(
+      await manager.changeGitHub(caller, await bodyOf(request)),
+    )],
+    ['DELETE', /^\/v1\/machine-github$/u, async ({ caller }) => {
+      await manager.removeGitHub(caller);
+      return { status: 204 };
+    }],
+
     // From the relay itself, which must not pass these on for anyone.
     ['POST', /^\/internal\/machines\/([0-9a-f]{20})\/report$/u, async ({ caller, request }, id) => {
       await manager.report(caller.tenant, id, await bodyOf(request));
       return { status: 204 };
+    }],
+    ['POST', /^\/internal\/machines\/([0-9a-f]{20})\/token$/u, async ({ caller, request }, id) => {
+      const { ticket } = fields(await bodyOf(request), 'the request', ['ticket']);
+      return ok(await manager.takeToken(caller, id, text(ticket, 'ticket', 64)));
     }],
     ['POST', /^\/internal\/person-left$/u, async ({ caller }) => {
       await manager.personLeft(caller.tenant, caller.user);

@@ -3,8 +3,9 @@
  * once, and then serves it.
  *
  * `AGENTUPLINK_BOOT` is JSON with `join`, a pass that the relay takes once in
- * place of a person's yes, `env`, T3 Code's settings for the server, and `wait`,
- * files that have to be there first.  T3 Code never gets the account's sign-in.
+ * place of a person's yes, `env`, T3 Code's settings for the server, `git`, its
+ * repository (git-access.mjs), and `wait`, files that have to be there first.
+ * T3 Code never gets the account's sign-in.
  */
 
 import { spawn } from 'node:child_process';
@@ -47,8 +48,25 @@ if (boot.join !== undefined && !existsSync(ASKED)) {
   writeFileSync(SAYS_WHEN_AT_WORK, 'true', { mode: 0o600 });
   writeFileSync(ASKED, '');
 }
+let isEnding = false;
+let git;
+/** Beside T3 Code, which goes on without it. */
+function holdGit() {
+  if (boot.git === undefined || isEnding) {
+    return;
+  }
+  git = spawn(process.execPath, [join(import.meta.dirname, 'git-access.mjs'), 'serve'], {
+    env: { ...env, AGENTUPLINK_GIT: JSON.stringify(boot.git) }, stdio: 'inherit',
+  });
+  git.once('exit', () => setTimeout(holdGit, 1000));
+}
+holdGit();
 const serve = spawn('t3', ['serve', '--host', '127.0.0.1', '--port', '3773'], { env, stdio: 'inherit' });
 for (const signal of ['SIGTERM', 'SIGINT']) {
-  process.on(signal, () => serve.kill(signal));
+  process.on(signal, () => {
+    isEnding = true;
+    git?.kill(signal);
+    serve.kill(signal);
+  });
 }
 serve.once('exit', (code) => process.exit(code ?? 1));

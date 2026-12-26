@@ -36,6 +36,8 @@ export class FakeProvider {
   description: Partial<DriverDescription> = {};
   /** What a program on a machine answers. */
   answer: (command: readonly string[], id: string) => Ran = () => ({ exitCode: 127, output: '' });
+  /** The same for programs that take their time. */
+  answers?: (command: readonly string[], id: string) => Promise<Ran>;
   /** Starts that it said no to, or gave no answer to. */
   readonly refused: CreateRequest[] = [];
   /** What else happens there between any two calls. */
@@ -185,12 +187,13 @@ export class FakeDriver implements MachineDriver {
   }
 
   async run(id: string, command: readonly string[]): Promise<Ran> {
-    return this.#call('run', () => {
+    const said = await this.#call('run', () => {
       if (this.#held(id).machine.state !== 'running') {
         throw new DriverError('conflict', 'it does not run');
       }
-      return this.#provider.answer(command, id);
+      return this.#provider.answers === undefined ? this.#provider.answer(command, id) : null;
     }, id);
+    return said ?? await this.#provider.answers?.(command, id) ?? { exitCode: 127, output: '' };
   }
 
   #checkRoom(): void {

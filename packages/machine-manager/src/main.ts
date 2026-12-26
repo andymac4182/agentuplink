@@ -12,7 +12,7 @@ import { once } from 'node:events';
 import { DockerDriver } from './drivers/docker.ts';
 import { serve } from './http.ts';
 import { type DriverFactory, type Log, Manager } from './manager.ts';
-import { machinePass, t3Settings, tellEnded } from './pass.ts';
+import { gitTicket, machinePass, t3Settings, tellEnded } from './pass.ts';
 import { Vault } from './secrets.ts';
 import { RedisStore } from './store.ts';
 import { Worker } from './worker.ts';
@@ -57,10 +57,14 @@ async function main(): Promise<void> {
     installation: namespace,
     drivers,
     log,
-    boot: ({ id, origin, user }) => JSON.stringify({
+    boot: ({ id, origin, user }, git) => JSON.stringify({
       join: machinePass(secret, { origin, account: user, machine: id, expiresAt: Date.now() + PASS_MS }),
       env: t3Settings(origin),
+      git,
     }),
+    gitTicket: ({ id, origin, user }, ticket, expiresAt) => gitTicket(
+      secret, { origin, account: user, machine: id, expiresAt }, ticket,
+    ),
     ended: ({ id, origin, user, environmentId = '' }) => tellEnded(secret, {
       origin, account: user, machine: id, environment: environmentId,
     }),

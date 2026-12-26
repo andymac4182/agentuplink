@@ -3,7 +3,8 @@
 export type MachinesErrorCode =
   | 'invalid' | 'not_found' | 'forbidden' | 'not_set_up' | 'repository_not_allowed'
   | 'limit_reached' | 'budget_reached' | 'busy' | 'unsaved_work' | 'changed' | 'unsupported'
-  | 'provider_refused' | 'provider_unavailable' | 'machines_exist' | 'unavailable';
+  | 'provider_refused' | 'provider_unavailable' | 'machines_exist' | 'unavailable'
+  | 'github_refused' | 'github_unavailable';
 
 const STATUS: Record<MachinesErrorCode, number> = {
   invalid: 400,
@@ -21,6 +22,8 @@ const STATUS: Record<MachinesErrorCode, number> = {
   provider_unavailable: 503,
   machines_exist: 409,
   unavailable: 503,
+  github_refused: 409,
+  github_unavailable: 503,
 };
 
 export class MachinesError extends Error {

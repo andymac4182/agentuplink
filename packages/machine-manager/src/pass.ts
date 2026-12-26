@@ -24,6 +24,13 @@ export function machinePass(secret: string, { origin, account, machine, expiresA
   return `${signed}@machine.invalid`;
 }
 
+/** What a machine swaps for a token of its repository, once. */
+export function gitTicket(secret: string, { origin, account, machine, expiresAt }: PassFor, ticket: string): string {
+  return sign(secret, 'agentuplink-machine-git-v1', origin, {
+    account, machine, ticket, expires_at: Math.ceil(expiresAt / 1000),
+  });
+}
+
 function sign(secret: string, purpose: string, origin: string, what: object): string {
   const payload = Buffer.from(JSON.stringify(what)).toString('base64url');
   const signature = createHmac('sha256', secret).update(`${purpose}\n${origin}\n${payload}`).digest('base64url');

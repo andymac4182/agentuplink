@@ -15,14 +15,16 @@ import {
 import {
   type DriverDescription, DriverError, type Machine, type MachineDriver, type Size, listAll,
 } from './driver.ts';
+import { type Verdict, mayGo } from './disposal.ts';
 import { MachinesError } from './errors.ts';
+import { GIT_ACCESS, type GitBoot, type GitSaid, gitSaid } from './git.ts';
+import { type AppAbout, GitHubApp, GitHubError, type Reach, fingerprintOf, isPrivateKey } from './github.ts';
 import {
   type Event, type MachineRecord, type MachineView, type Reason, type Say, type Stored, microsFor, next, view,
 } from './machine.ts';
-import { type Verdict, mayGo } from './disposal.ts';
 import type { Vault } from './secrets.ts';
 import { type Findings, LOOK, findingsOf } from './unsaved.ts';
-import { NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
+import { type Customer, type GitHubAccount, NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -46,6 +48,10 @@ const LOOK_SECONDS = 60;
 const LOOK_SECONDS_ASKED = 20;
 const LONGEST_RETRY = 5 * MINUTE;
 const ATTEMPTS = 8;
+/** GitHub ends a token after an hour.  A machine gets the next one well before. */
+const TOKEN_USED_FOR = 40 * MINUTE;
+const TICKET_FOR = MINUTE;
+const GIT_SECONDS = 30;
 const DUE_AT_ONCE = 200;
 /** A running machine is looked at no more often than this. */
 const SOONEST = 30 * SECOND;
@@ -71,8 +77,11 @@ export interface ManagerOptions {
   /** Tells the machines of this server from another's at the same provider. */
   installation: string;
   drivers: Record<string, DriverFactory>;
-  /** What a machine is given to join with. */
-  boot(record: MachineRecord): string;
+  /** What a machine is given to join with, and to fetch its repository. */
+  boot(record: MachineRecord, git: GitBoot): string;
+  /** Signs what a machine can swap for a token.  Without it machines only fetch what is public. */
+  gitTicket?(record: MachineRecord, ticket: string, expiresAt: number): string;
+  github?: GitHubServer;
   /** Tell the relay that a machine which had joined is gone.  Asked again if it fails. */
   ended?(record: MachineRecord): Promise<void>;
   now?: () => number;
@@ -81,6 +90,26 @@ export interface ManagerOptions {
   windowMs?: number;
   /** Requests to one customer's provider at the same time. */
   atOnce?: number;
+}
+
+/** GitHub itself, or a customer's own server of it. */
+export interface GitHubServer {
+  /** As in the name of a repository. */
+  host: string;
+  api: string;
+  /** Where git finds it. */
+  web: string;
+}
+
+const GITHUB: GitHubServer = { host: 'github.com', api: 'https://api.github.com', web: 'https://github.com' };
+
+/** What a machine gets for its ticket. */
+export interface MachineToken {
+  token: string;
+  expiresAt: number;
+  /** Where the machine ends it. */
+  api: string;
+  author: { name: string; email: string };
 }
 
 interface Account {
@@ -95,6 +124,9 @@ interface Asked {
   /** What the person was told about and wants anyway. */
   confirmed?: readonly string[];
 }
+
+/** What the vault knows the App's key by, beside the names of providers. */
+const GITHUB_KEY = 'github-app';
 
 const monthOf = (now: number): string => new Date(now).toISOString().slice(0, 7);
 
@@ -427,13 +459,21 @@ export class Manager {
 
   async customer(caller: Caller): Promise<unknown> {
     this.#adminOnly(caller);
-    const { settings, provider } = await this.#store.customer(caller.tenant);
+    const { settings, provider, github } = await this.#store.customer(caller.tenant);
     return {
       settings: settings ?? null,
       provider: provider === undefined ? null : {
         driver: provider.driver,
         keyHint: provider.keyHint ?? null,
         checkedAt: new Date(provider.checkedAt).toISOString(),
+      },
+      github: github === undefined ? null : {
+        app: github.name,
+        slug: github.slug,
+        clientId: github.clientId,
+        keyFingerprint: github.fingerprint,
+        write: github.write,
+        checkedAt: new Date(github.checkedAt).toISOString(),
       },
       // An admin has to look at these.
       unknownMachines: (await this.#store.unknown(caller.tenant)).filter(({ kept }) => kept !== true).length,
@@ -546,8 +586,8 @@ export class Manager {
   async removeProvider(caller: Caller): Promise<void> {
     this.#adminOnly(caller);
     await this.#noMachines(caller.tenant);
-    const { settings } = await this.#store.customer(caller.tenant);
-    await this.#store.saveCustomer(caller.tenant, settings === undefined ? {} : { settings });
+    const { provider: _, ...customer } = await this.#store.customer(caller.tenant);
+    await this.#store.saveCustomer(caller.tenant, customer);
   }
 
   async #noMachines(tenant: string): Promise<void> {
@@ -662,7 +702,9 @@ export class Manager {
           await this.#create(record, account, settings);
           break;
         case 'running':
-          await this.#keep(record, account, settings);
+          await (now >= (record.git?.nextAt ?? Infinity)
+            ? this.#visit(record, account.driver)
+            : this.#keep(record, account, settings));
           break;
         case 'pausing':
           await this.#doPause(record, account, settings);
@@ -715,7 +757,7 @@ export class Manager {
       owner: this.#owner(record.tenant),
       image: settings.image,
       size: record.size,
-      boot: this.#options.boot(record),
+      boot: this.#options.boot(record, this.#gitBoot(record, await this.#store.customer(record.tenant))),
       runUntil: new Date(until),
     });
     if (made.state === 'creating') {
@@ -783,6 +825,7 @@ export class Manager {
       activeAt: Math.max(record.activeAt, now),
       booking: { month: booking.month, micros, from: now },
       tries: 0,
+      git: { nextAt: now, tries: 0 },
     });
     // Someone left while it was on its way.
     const leaves = record.reason === 'person_left';
@@ -845,13 +888,15 @@ export class Manager {
   async #doPause(record: MachineRecord, { driver }: Account, settings?: CustomerSettings): Promise<void> {
     // An agent that still works would change the answer.
     const found = this.#isBusy(record, this.#now()) ? {} : await this.#look(record, driver, LOOK_SECONDS);
+    // The look needed it.  What is kept of the machine's memory holds a token that has ended.
+    await this.#endAccess(record, driver);
     const paused = await driver.pause?.(record.providerId ?? '');
     if (paused?.state !== 'paused') {
       throw new DriverError('unavailable', 'the machine has not paused yet');
     }
     const now = this.#now();
     const { record: closed, booked } = this.#closed(record, now);
-    const done = this.#to(without(closed, 'detail', 'thenResume') as MachineRecord, 'paused', {
+    const done = this.#to(without(closed, 'detail', 'thenResume', 'git') as MachineRecord, 'paused', {
       ...found, pausedAt: now, busy: false, tries: 0, dueAt: now + this.#keepFor(settings),
       ...(paused.generation === undefined ? {} : { generation: paused.generation }),
     });
@@ -876,6 +921,204 @@ export class Manager {
       this.#log('look_failed', { tenant: record.tenant, machine: record.id, code: driverError(error).code });
       return {};
     }
+  }
+
+  // Its repository
+
+  #gitBoot(record: MachineRecord, customer: Customer): GitBoot {
+    const server = this.#options.github ?? GITHUB;
+    const [host, ...path] = record.repository.split('/');
+    return {
+      origin: record.origin,
+      url: `${host === server.host ? server.web : `https://${host}`}/${path.join('/')}`,
+      ...(record.branch === undefined ? {} : { branch: record.branch }),
+      waits: this.#accessOf(record, customer) !== null,
+    };
+  }
+
+  /** The App that opens a machine's repository, if its admin still allows both. */
+  #accessOf(record: MachineRecord, { settings, github }: Customer): { github: GitHubAccount; repository: string } | null {
+    const { host } = this.#options.github ?? GITHUB;
+    const [on, owner, name, ...more] = record.repository.replace(/\.git$/u, '').split('/');
+    if (github === undefined || settings === undefined || this.#options.gitTicket === undefined
+      || on !== host || owner === undefined || name === undefined || more.length > 0
+      || !allows(settings, record.repository)) {
+      return null;
+    }
+    return { github, repository: `${owner}/${name}` };
+  }
+
+  #app(tenant: string, { clientId, sealedKey }: Pick<GitHubAccount, 'clientId' | 'sealedKey'>): GitHubApp {
+    return new GitHubApp({
+      clientId,
+      key: this.#options.vault.open(tenant, GITHUB_KEY, sealedKey),
+      api: (this.#options.github ?? GITHUB).api,
+      now: this.#now,
+    });
+  }
+
+  /** Ask the machine how far it is, with a ticket if it is time for another token. */
+  async #visit(record: MachineRecord, driver: MachineDriver): Promise<void> {
+    const now = this.#now();
+    const customer = await this.#store.customer(record.tenant);
+    const { settings } = customer;
+    const access = this.#accessOf(record, customer);
+    const { git = { tries: 0 } } = record;
+    const isTokenDue = access !== null && now >= (git.gotAt ?? -Infinity) + TOKEN_USED_FOR;
+    let ticket: string | undefined;
+    if (driver.run !== undefined && isTokenDue) {
+      ticket = randomBytes(16).toString('hex');
+      const ticketUntil = now + TICKET_FOR;
+      // Written first: the machine shows it while it is still being asked.
+      const asks = this.#scheduled({
+        ...record, git: { ...git, ticket, ticketUntil, nextAt: ticketUntil },
+      }, settings);
+      if (await this.#saveAt(record, asks, undefined, false) === null) {
+        return;
+      }
+      ticket = this.#options.gitTicket?.(record, ticket, ticketUntil);
+    }
+    const said = await this.#askGit(record, driver, 'give', ...(ticket === undefined ? [] : [ticket]));
+    await this.#change(record.tenant, record.id, ({ record: found }, at) => {
+      if (found.state !== 'running' || found.git === undefined) {
+        return null;
+      }
+      const { ticket: _, ticketUntil: __, nextAt: ___, ...rest } = found.git;
+      const isRight = said.checkout !== undefined && (ticket === undefined || said.hasAccess === true);
+      const tries = isRight ? 0 : rest.tries + 1;
+      const again = isRight ? (rest.gotAt ?? at) + TOKEN_USED_FOR : at + Math.min(
+        // What is public is there without the App.
+        said.checkout === 'ready' ? TOKEN_USED_FOR : LONGEST_RETRY, 5 * SECOND * 2 ** tries,
+      );
+      const isFetching = said.checkout !== undefined && said.checkout !== 'ready';
+      const times = [
+        ...(access === null && said.checkout !== undefined ? [] : [again]),
+        ...(isFetching ? [at + (at - (found.runningSince ?? at) < 2 * MINUTE ? 3 * SECOND : 30 * SECOND)] : []),
+      ];
+      return {
+        record: this.#scheduled({
+          ...found,
+          ...(said.checkout === undefined ? {} : { checkout: said.checkout }),
+          git: {
+            ...rest, tries,
+            ...(times.length === 0 || driver.run === undefined ? {} : { nextAt: Math.min(...times) }),
+          },
+        }, settings),
+      };
+    });
+  }
+
+  async #askGit(record: MachineRecord, driver: MachineDriver, ...what: string[]): Promise<GitSaid> {
+    if (driver.run === undefined || record.providerId === undefined) {
+      return {};
+    }
+    try {
+      const { exitCode, output } = await driver.run(record.providerId, [...GIT_ACCESS, ...what], GIT_SECONDS);
+      return exitCode === 0 ? gitSaid(output) : {};
+    } catch (error) {
+      this.#log('git_not_asked', { tenant: record.tenant, machine: record.id, code: driverError(error).code });
+      return {};
+    }
+  }
+
+  /** The machine ends its token at GitHub.  If it cannot, GitHub does within the hour. */
+  async #endAccess(record: MachineRecord, driver: MachineDriver): Promise<void> {
+    if (this.#now() < (record.git?.gotAt ?? -Infinity) + HOUR) {
+      await this.#askGit(record, driver, 'forget');
+    }
+  }
+
+  /** A machine shows its ticket, by way of the relay.  It is good once. */
+  async takeToken(caller: Pick<Caller, 'tenant' | 'user'>, id: string, shown: string): Promise<MachineToken> {
+    const { tenant } = caller;
+    const spent = await this.#change(tenant, id, ({ record }, now) => {
+      const { git } = record;
+      if (record.user !== caller.user || record.state !== 'running' || git?.ticket === undefined
+        || git.ticket !== shown || now >= (git.ticketUntil ?? 0)) {
+        throw new MachinesError('forbidden', 'This ticket is not good, or not any more.');
+      }
+      const { ticket: _, ticketUntil: __, ...rest } = git;
+      return { record: { ...record, git: rest } };
+    });
+    const access = this.#accessOf(spent.record, await this.#store.customer(tenant));
+    if (access === null) {
+      throw new MachinesError('repository_not_allowed', 'An admin has to allow this repository first.');
+    }
+    const { github, repository } = access;
+    const { token, expiresAt } = await this.#github(tenant, id, () => (
+      this.#app(tenant, github).token(repository, github.write)
+    ));
+    await this.#change(tenant, id, ({ record }, now) => (record.git === undefined
+      ? null : { record: { ...record, git: { ...record.git, gotAt: now } } }));
+    this.#log('git_access', { tenant, machine: id, repository, write: github.write ? 1 : 0 });
+    return { token, expiresAt, api: (this.#options.github ?? GITHUB).api, author: github.author };
+  }
+
+  async #github<T>(tenant: string, machine: string, ask: () => Promise<T>): Promise<T> {
+    try {
+      return await ask();
+    } catch (error) {
+      if (!(error instanceof GitHubError)) {
+        throw error;
+      }
+      this.#log('github_error', { tenant, machine, code: error.code, said: error.message });
+      throw error.code === 'refused'
+        ? new MachinesError('github_refused', 'GitHub refused it. Is the App installed on this repository, and the key right?')
+        : new MachinesError('github_unavailable', 'GitHub did not answer. Try again.');
+    }
+  }
+
+  /** An admin's own GitHub App.  It is tried before it takes over from the one there is. */
+  async changeGitHub(caller: Caller, body: unknown): Promise<unknown> {
+    this.#adminOnly(caller);
+    const given = fields(body, 'the GitHub App', ['clientId', 'privateKey', 'write']);
+    const clientId = text(given['clientId'], 'clientId', 100);
+    const key = text(given['privateKey'], 'privateKey', 16_384);
+    const { write = true } = given;
+    if (typeof write !== 'boolean') {
+      throw new MachinesError('invalid', 'write must be true or false');
+    }
+    if (!isPrivateKey(key)) {
+      throw new MachinesError('invalid', 'privateKey is not the PEM file that GitHub gave');
+    }
+    const app = new GitHubApp({ clientId, key, api: (this.#options.github ?? GITHUB).api, now: this.#now });
+    const { mayWrite, ...about }: AppAbout = await this.#github(caller.tenant, '', () => app.about());
+    if (write && !mayWrite) {
+      throw new MachinesError('github_refused', 'The App may only read. Let it write contents, or set write to false.');
+    }
+    const customer = await this.#store.customer(caller.tenant);
+    const github: GitHubAccount = {
+      ...about, clientId, write,
+      sealedKey: this.#options.vault.seal(caller.tenant, GITHUB_KEY, key),
+      fingerprint: fingerprintOf(key),
+      checkedAt: this.#now(),
+    };
+    await this.#store.saveCustomer(caller.tenant, { ...customer, github });
+    // Machines that run get access now, and others when they do.
+    const { machines } = await this.#store.machines(caller.tenant, null);
+    for (const { record } of machines.filter((it) => it.record.state === 'running')) {
+      await this.#change(caller.tenant, record.id, ({ record: found }, now) => (found.state === 'running'
+        ? { record: this.#scheduled({ ...found, git: { tries: 0, nextAt: now } }, customer.settings) }
+        : null));
+    }
+    return this.customer(caller);
+  }
+
+  /** No machine gets another token.  Those there are end within the hour. */
+  async removeGitHub(caller: Caller): Promise<void> {
+    this.#adminOnly(caller);
+    const { github: _, ...customer } = await this.#store.customer(caller.tenant);
+    await this.#store.saveCustomer(caller.tenant, customer);
+  }
+
+  /** What the App opens, as GitHub says it now. */
+  async githubReach(caller: Caller): Promise<{ owners: Reach[] }> {
+    this.#adminOnly(caller);
+    const { github } = await this.#store.customer(caller.tenant);
+    if (github === undefined) {
+      throw new MachinesError('not_set_up', 'There is no GitHub App yet.');
+    }
+    return { owners: await this.#github(caller.tenant, '', () => this.#app(caller.tenant, github).reach()) };
   }
 
   async #doResume(record: MachineRecord, { driver }: Account, settings?: CustomerSettings): Promise<void> {
@@ -939,6 +1182,9 @@ export class Manager {
   ): Promise<boolean> {
     const { verdict, found } = await this.#judge(record, driver, there);
     if (verdict === 'delete') {
+      if (there.state === 'running') {
+        await this.#endAccess({ ...record, providerId: there.id }, driver);
+      }
       await this.#erase(driver, there.id);
       return true;
     }
@@ -1205,7 +1451,8 @@ export class Manager {
     const renewAt = [endsAt - this.#window / 2, endsAt - this.#window / 6, endsAt].find((at) => at > now) ?? now;
     const idleAt = record.activeAt + (this.#isBusy(record, now) ? BUSY_FOR : this.#idle(settings));
     // Never at once: a machine that is always due would keep others from their turn.
-    return { ...record, dueAt: Math.max(canPause ? Math.min(idleAt, renewAt) : renewAt, now + SOONEST) };
+    const dueAt = Math.max(canPause ? Math.min(idleAt, renewAt) : renewAt, now + SOONEST);
+    return { ...record, dueAt: Math.min(dueAt, Math.max(record.git?.nextAt ?? Infinity, now + SECOND)) };
   }
 
   #to(record: MachineRecord, event: Event, more: Partial<MachineRecord>): MachineRecord {

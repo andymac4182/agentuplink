@@ -23,9 +23,23 @@ export interface Provider {
   checkedAt: number;
 }
 
+/** The customer's own GitHub App. */
+export interface GitHubAccount {
+  clientId: string;
+  sealedKey: string;
+  fingerprint: string;
+  slug: string;
+  name: string;
+  author: { name: string; email: string };
+  /** Whether machines may push. */
+  write: boolean;
+  checkedAt: number;
+}
+
 export interface Customer {
   settings?: CustomerSettings;
   provider?: Provider;
+  github?: GitHubAccount;
 }
 
 export interface SaveLimits {

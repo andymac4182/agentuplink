@@ -39,6 +39,12 @@ struct Ended {
     ended: String,
 }
 
+/// What a machine shows to reach its repository.
+#[derive(Deserialize)]
+struct Shown {
+    ticket: String,
+}
+
 /// The machine that an environment runs on, by the environment's identity.
 #[derive(Deserialize, Serialize)]
 struct RunsOn {
@@ -73,7 +79,12 @@ pub(crate) fn router() -> Router<Arc<App>> {
         .route("/v1/unknown-machines/{machine}/keep", post(one))
         .route("/v1/machine-settings", get(pass_on).put(pass_on))
         .route("/v1/machine-provider", put(pass_on).delete(pass_on))
+        .route(
+            "/v1/machine-github",
+            get(pass_on).put(pass_on).delete(pass_on),
+        )
         .route("/v1/machine-ended", post(ended))
+        .route("/v1/machine-git", post(git))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(from_fn(finish_machines))
 }
@@ -139,20 +150,30 @@ async fn pass_on(
         admin: app.identity.is_named(account, &settings.admins).await?,
     };
     let target = uri.path_and_query().map_or(uri.path(), |it| it.as_str());
+    Ok(answer_of(manager, asker, method, target, body).await)
+}
+
+async fn answer_of(
+    manager: &Machines,
+    asker: Asker<'_>,
+    method: Method,
+    target: &str,
+    body: Bytes,
+) -> Response {
     let (status, body) = match manager.ask(asker, method, target, body).await {
         // It would be about the relay's secret, and sign the app out.
         Ok((StatusCode::UNAUTHORIZED, _)) => {
             tracing::warn!("t3-connect: the machine manager does not know this relay's secret");
-            return Ok(unavailable());
+            return unavailable();
         }
         Ok(answer) => answer,
         Err(error) => {
             tracing::warn!("t3-connect: {error}");
-            return Ok(unavailable());
+            return unavailable();
         }
     };
     let json = HeaderValue::from_static("application/json");
-    Ok((status, [(header::CONTENT_TYPE, json)], body).into_response())
+    (status, [(header::CONTENT_TYPE, json)], body).into_response()
 }
 
 fn unavailable() -> Response {
@@ -281,6 +302,31 @@ async fn ended(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, Fai
         }
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// A machine swaps a ticket for a token of its repository.  Nobody is signed
+/// in: the manager signed the ticket, gave it to that machine and takes it once.
+async fn git(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let shown = serde_json::from_slice::<Shown>(&body).ok().and_then(|it| {
+        let machines = app.service.machines.as_ref()?;
+        machines.read_git(&app.origin, &it.ticket, Utc::now().timestamp())
+    });
+    let (Some(shown), Some(manager)) = (shown, manager(&app)) else {
+        return refusal(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This ticket is not good, or not any more.",
+        );
+    };
+    let asker = Asker {
+        tenant: app.id,
+        origin: &app.origin,
+        account: &shown.account,
+        admin: false,
+    };
+    let target = format!("/internal/machines/{}/token", shown.machine);
+    let body = json!({ "ticket": shown.ticket }).to_string().into();
+    answer_of(manager, asker, Method::POST, &target, body).await
 }
 
 /// An environment is linked to nobody any more.

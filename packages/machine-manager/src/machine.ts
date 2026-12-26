@@ -1,6 +1,7 @@
 /** A machine's record, and the only changes its state can make. */
 
 import type { Size } from './driver.ts';
+import type { Checkout } from './git.ts';
 
 export type State =
   | 'creating' | 'running' | 'pausing' | 'paused' | 'resuming' | 'deleting' | 'deleted' | 'failed';
@@ -58,6 +59,18 @@ export interface Say {
   generation?: string;
 }
 
+/** A running machine's way to its repository.  It never holds a token. */
+export interface GitAccess {
+  /** When the machine is asked again.  Absent: it needs nothing more. */
+  nextAt?: number;
+  tries: number;
+  /** What the machine can swap for a token, once, until `ticketUntil`. */
+  ticket?: string;
+  ticketUntil?: number;
+  /** When it last got a token. */
+  gotAt?: number;
+}
+
 /** Times are milliseconds since 1970. */
 export interface MachineRecord {
   id: string;
@@ -76,6 +89,9 @@ export interface MachineRecord {
   repository: string;
   branch?: string;
   worktrees: number;
+  /** How far the machine is with its repository.  Absent: it never said. */
+  checkout?: Checkout;
+  git?: GitAccess;
   /** Its customer's own address, which it joins at. */
   origin: string;
   /** What T3 Code calls itself on it.  Absent until it has joined. */
@@ -133,6 +149,10 @@ export interface MachineView {
   size: string;
   repository: string;
   branch?: string;
+  /** `ready` once the repository is on the machine. */
+  checkout?: Checkout;
+  /** For an admin: when it last got access to the repository. */
+  gitAccessAt?: string;
   worktrees: { used: number; free: number };
   startedFrom?: string;
   /** The environment to open.  Absent until the machine has joined. */
@@ -168,6 +188,8 @@ export function view({ record, version }: Stored, now: number, forAdmin = false)
     size: record.sizeName,
     repository: record.repository,
     ...(record.branch === undefined ? {} : { branch: record.branch }),
+    ...(record.checkout === undefined ? {} : { checkout: record.checkout }),
+    ...(forAdmin && record.git?.gotAt !== undefined ? { gitAccessAt: iso(record.git.gotAt) } : {}),
     worktrees: { used: 1, free: record.worktrees - 1 },
     ...(record.startedFrom === undefined ? {} : { startedFrom: record.startedFrom }),
     ...(record.environmentId === undefined ? {} : { environmentId: record.environmentId }),

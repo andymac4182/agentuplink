@@ -217,6 +217,9 @@ async fn an_apps_requests_go_to_the_manager_with_who_asks() {
         ("PUT", "/v1/machine-settings".to_owned()),
         ("PUT", "/v1/machine-provider".to_owned()),
         ("DELETE", "/v1/machine-provider".to_owned()),
+        ("GET", "/v1/machine-github".to_owned()),
+        ("PUT", "/v1/machine-github".to_owned()),
+        ("DELETE", "/v1/machine-github".to_owned()),
     ] {
         let answer = ann.call(&home, method, &path, json!({})).await;
         assert_eq!(answer.refused(409)["error"], "busy", "{method} {path}");
@@ -235,6 +238,7 @@ async fn an_apps_requests_go_to_the_manager_with_who_asks() {
         "/v1/machines/other/pause".to_owned(),
         format!("/v1/machines/{MACHINE}/report"),
         format!("/internal/machines/{MACHINE}/report"),
+        format!("/internal/machines/{MACHINE}/token"),
     ] {
         let answer = bob.call(&home, "POST", &path, json!({})).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
@@ -355,6 +359,61 @@ async fn the_manager_hears_of_a_machine_and_ends_its_link() {
         );
     }
     host.stop();
+    deployment.stop().await;
+    std::fs::remove_file(file).expect("remove");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_machine_shows_a_ticket_of_the_manager_for_its_repository() {
+    let (manager, address) = Manager::start().await;
+    let file = secret();
+    let deployment = Deployment::with_machines(&file, Some(address)).await;
+    deployment.add("home", ADMINS).await;
+    deployment.add("work", "").await;
+    let (home, work) = (deployment.tenant("home"), deployment.tenant("work"));
+    let show = async |tenant: &Tenant<'_>, secret: &str, purpose: &str, seconds: i64| {
+        let what = json!({
+            "account": "acct_ann", "machine": MACHINE, "ticket": "once",
+            "expires_at": chrono::Utc::now().timestamp() + seconds,
+        });
+        let ticket = signed(secret, purpose, &home.relay_url, &what);
+        let request = Request::post("/v1/machine-git").header("content-type", "application/json");
+        tenant
+            .send(request, &json!({ "ticket": ticket }).to_string())
+            .await
+    };
+    const GIT: &str = "agentuplink-machine-git-v1";
+
+    manager.answers(StatusCode::OK, json!({"token": "for one repository"}));
+    let answer = show(&home, SECRET, GIT, 60).await;
+    assert_eq!(answer.json(), json!({"token": "for one repository"}));
+    let heard = manager.next().await;
+    assert_eq!(heard.target, format!("/internal/machines/{MACHINE}/token"));
+    assert_eq!(heard.body, json!({"ticket": "once"}));
+    assert_eq!(heard.headers["x-agentuplink-account"], "acct_ann");
+    assert_eq!(heard.headers["x-agentuplink-origin"], *home.relay_url);
+    assert!(!heard.headers.contains_key("x-agentuplink-admin"));
+
+    // The manager says that it was used.
+    manager.answers(StatusCode::FORBIDDEN, json!({"error": "forbidden"}));
+    assert_eq!(
+        show(&home, SECRET, GIT, 60).await.refused(403)["error"],
+        "forbidden"
+    );
+    manager.next().await;
+
+    let other = SECRET.replace('a', "b");
+    for (tenant, secret, purpose, seconds) in [
+        (&home, other.as_str(), GIT, 60),
+        (&home, SECRET, "agentuplink-machine-ended-v1", 60),
+        (&home, SECRET, GIT, -1),
+        (&work, SECRET, GIT, 60),
+    ] {
+        let answer = show(tenant, secret, purpose, seconds).await;
+        assert_eq!(answer.refused(403)["error"], "forbidden");
+    }
+    manager.hears_nothing().await;
     deployment.stop().await;
     std::fs::remove_file(file).expect("remove");
 }

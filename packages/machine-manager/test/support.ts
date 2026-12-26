@@ -2,7 +2,7 @@
 
 import { randomBytes } from 'node:crypto';
 
-import { type Caller, Manager, type MachineView, RedisStore, Vault } from '../src/index.ts';
+import { type Caller, type GitHubServer, Manager, type MachineView, RedisStore, Vault } from '../src/index.ts';
 import { FakeDriver, FakeProvider } from '../src/testing/index.ts';
 
 export const REDIS_URL = process.env['TEST_REDIS_URL'];
@@ -21,6 +21,7 @@ export class World {
   /** What the relay heard of machines that are gone, and whether it answers. */
   readonly ended: string[] = [];
   relayAnswers = true;
+  github?: GitHubServer;
   readonly namespace: string;
   readonly vault = new Vault(randomBytes(32));
   readonly store: RedisStore;
@@ -48,7 +49,9 @@ export class World {
       vault: this.vault,
       installation: 'test',
       drivers: { fake: { needsKey: true, open: (key) => new FakeDriver(this.provider, key) } },
-      boot: ({ id }) => JSON.stringify({ machine: id }),
+      boot: ({ id }, git) => JSON.stringify({ machine: id, git }),
+      gitTicket: ({ id, user }, ticket, expiresAt) => JSON.stringify({ id, user, ticket, expiresAt }),
+      ...(this.github === undefined ? {} : { github: this.github }),
       ended: async ({ origin, environmentId }) => {
         if (!this.relayAnswers) {
           throw new Error('the relay does not answer');

@@ -25,6 +25,7 @@ use crate::{config, digest::from_base64url};
 const DOMAIN: &str = "@machine.invalid";
 const PASS: &str = "agentuplink-machine-pass-v1";
 const ENDED: &str = "agentuplink-machine-ended-v1";
+const GIT: &str = "agentuplink-machine-git-v1";
 /// The manager gives them an hour.
 const LONGEST_SECONDS: i64 = 24 * 60 * 60;
 const MIN_SECRET: usize = 32;
@@ -50,6 +51,17 @@ pub struct MachineEnded {
     pub account: String,
     pub machine: String,
     pub environment: String,
+    pub expires_at: i64,
+}
+
+/// What a machine shows for access to its repository.  The manager takes the
+/// ticket in it once.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GitTicket {
+    pub account: String,
+    pub machine: String,
+    pub ticket: String,
     pub expires_at: i64,
 }
 
@@ -189,6 +201,13 @@ impl Machines {
     pub fn read_ended(&self, origin: &str, said: &str, now: i64) -> Option<MachineEnded> {
         let ended: MachineEnded = self.signed(ENDED, origin, said)?;
         holds(ended.expires_at, now).then_some(ended)
+    }
+
+    /// As [`Self::read`], for a machine that wants to reach its repository.
+    #[must_use]
+    pub fn read_git(&self, origin: &str, said: &str, now: i64) -> Option<GitTicket> {
+        let ticket: GitTicket = self.signed(GIT, origin, said)?;
+        holds(ticket.expires_at, now).then_some(ticket)
     }
 
     fn signed<T: DeserializeOwned>(&self, purpose: &str, origin: &str, text: &str) -> Option<T> {
