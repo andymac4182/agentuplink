@@ -78,6 +78,7 @@ mod open_retry;
 mod owner_relay;
 mod websocket;
 
+use aggregate::EarlyRoom;
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
 pub use hold::{HttpRelayHoldPoint, HttpRelayInterposer};
@@ -89,15 +90,6 @@ use owner_relay::{OwnerRequestWriter, OwnerResponseWriter, OwnerVerdict};
 /// The peer hop's per-direction window, in encoded record bytes: three
 /// maximum records, inside the 256 KiB per-stream peer budget.
 pub const PEER_HOP_WINDOW_BYTES: usize = 196_608;
-/// Encoded DATA that may go to an owner that has not admitted the stream yet
-/// (task row MPATH-02).  Nothing reads it there until then, so a full peer
-/// connection of such streams must leave its admitted streams room: 128 of
-/// them hold half of [`aggregate::HOP_AGGREGATE_BYTES`].
-const EARLY_HOP_BYTES: usize = 16 * 1024;
-const _: () = assert!(
-    EARLY_HOP_BYTES * tunnel_cluster::peer_frame::MAX_CONCURRENT_STREAMS
-        <= aggregate::HOP_AGGREGATE_BYTES / 2
-);
 /// The peer hop's per-direction window, in records.
 pub const PEER_HOP_WINDOW_RECORDS: usize = 64;
 /// How long a reader waits for the device's `RESULT_STATUS` after its RESET
@@ -958,20 +950,10 @@ struct CreditState {
     peer_consumed_bytes: AtomicU64,
     peer_consumed_records: AtomicU64,
     in_flight_high_water: AtomicUsize,
-    /// The peer has yet to admit the stream: only [`EARLY_HOP_BYTES`] may go.
-    unanswered: AtomicBool,
     closed: AtomicBool,
 }
 
 impl CreditState {
-    fn window_bytes(&self) -> u64 {
-        if self.unanswered.load(Ordering::Acquire) {
-            EARLY_HOP_BYTES as u64
-        } else {
-            PEER_HOP_WINDOW_BYTES as u64
-        }
-    }
-
     /// Encoded bytes sent and not yet reported consumed.
     fn in_flight_bytes(&self) -> u64 {
         self.sent_bytes
@@ -1009,6 +991,8 @@ const HOP_QUEUE_EVENTS: usize = PEER_HOP_WINDOW_RECORDS + 2;
 /// State shared by one peer hop's writer, reader and tasks.
 struct HopShared {
     credit: CreditState,
+    /// What may go before the peer admits the stream.
+    early: EarlyRoom,
     credit_changed: Notify,
     queue: QueueState,
     consumed_tx: watch::Sender<(u64, u64)>,
@@ -1194,10 +1178,12 @@ impl CarrierWriter for PeerHopWriter {
                 if shared.credit.closed.load(Ordering::Acquire) {
                     return Err(CarrierClosed);
                 }
-                if shared.credit.in_flight_bytes().saturating_add(cost)
-                    <= shared.credit.window_bytes()
-                    && shared.credit.in_flight_records().saturating_add(records)
-                        <= PEER_HOP_WINDOW_RECORDS as u64
+                if shared.credit.in_flight_records().saturating_add(records)
+                    <= PEER_HOP_WINDOW_RECORDS as u64
+                    && shared.early.allows(
+                        shared.credit.in_flight_bytes().saturating_add(cost),
+                        PEER_HOP_WINDOW_BYTES as u64,
+                    )
                 {
                     break;
                 }
@@ -1677,10 +1663,8 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
 ) -> (PeerHopWriter, PeerHopReader, PeerHop) {
     let (consumed_tx, mut consumed_rx) = watch::channel((0u64, 0u64));
     let shared = Arc::new(HopShared {
-        credit: CreditState {
-            unanswered: AtomicBool::new(!recv.is_admitted()),
-            ..CreditState::default()
-        },
+        credit: CreditState::default(),
+        early: EarlyRoom::new(Arc::clone(&aggregate), recv.is_admitted()),
         credit_changed: Notify::new(),
         queue: QueueState::default(),
         consumed_tx,
@@ -1789,7 +1773,7 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
                 () = recv.answered(deadline) => {}
             }
             if recv.is_admitted() {
-                shared.credit.unanswered.store(false, Ordering::Release);
+                shared.early.admitted();
                 shared.credit_changed.notify_waiters();
             }
         }
