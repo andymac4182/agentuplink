@@ -172,6 +172,7 @@ async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut
                 extra_ca_file: Some(directory.join("public-ca.pem")),
                 proxy: None,
                 allow_file: None,
+                sealing: None,
             };
             let (told, mut hears) = tokio::sync::mpsc::unbounded_channel();
             let running = connector::run(options, Arc::new(Told(told)), CancellationToken::new());
