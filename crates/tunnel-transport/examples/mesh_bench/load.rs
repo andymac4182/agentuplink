@@ -547,7 +547,13 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             let name = load.split(',').next().unwrap_or("").trim().to_owned();
             let values = parse(load);
             let bodies = bodies.clone();
-            for client in &clients {
+            // `on=1` runs a load on the second peer's connections alone.
+            let on = values.get("on").and_then(|on| on.parse::<usize>().ok());
+            for (_, client) in clients
+                .iter()
+                .enumerate()
+                .filter(|(place, _)| on.is_none_or(|on| on == *place))
+            {
                 let (client, name, values, bodies) =
                     (client.clone(), name.clone(), values.clone(), bodies.clone());
                 let options = options.clone();

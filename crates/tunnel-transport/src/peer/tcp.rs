@@ -51,6 +51,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
+use super::pace::SetUnsent;
 use super::{
     ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain,
     PeerDestination, PeerRequestHandler, PeerRequestPolicy, PeerServerConnectionDiagnostics,
@@ -246,6 +247,9 @@ impl TcpDialer {
         stream: TcpStream,
         destination: &PeerDestination,
     ) -> Result<(Watched, TlsIdentity), PeerTransportError> {
+        let unsent = (self.carrier == PeerCarrier::CallsTls)
+            .then(|| unsent_of(&stream))
+            .flatten();
         let outside: BoxIo = match self.carrier {
             PeerCarrier::Http2Plain => open_plain_h2(stream, destination).await?,
             PeerCarrier::Http1Plain => open_websocket(stream, destination).await?,
@@ -267,7 +271,9 @@ impl TcpDialer {
         } else {
             Box::new(secured)
         };
-        Ok((Watched::new(inside), identity))
+        let mut inside = Watched::new(inside);
+        inside.unsent = unsent;
+        Ok((inside, identity))
     }
 }
 
@@ -388,6 +394,7 @@ impl Incoming {
         let (outside, carrier): (BoxIo, _) = match first[0] {
             // A TLS handshake record.
             0x16 => {
+                let unsent = unsent_of(&stream);
                 let secured = outer.accept(stream).await.map_err(connection_error)?;
                 let session = secured.get_ref().1;
                 let identity = identity(session.peer_certificates())?;
@@ -402,8 +409,12 @@ impl Incoming {
                     let carrier = allowed(PeerCarrier::Http2)?;
                     (Box::new(secured), carrier)
                 };
+                let mut io = Watched::new(io);
+                if carrier == PeerCarrier::CallsTls {
+                    io.unsent = unsent;
+                }
                 return Ok(Established {
-                    io: Inside::Bytes(Watched::new(io)),
+                    io: Inside::Bytes(io),
                     identity,
                     server_name,
                     carrier,
@@ -466,6 +477,22 @@ fn tune(stream: &TcpStream, limits: &PeerTransportLimits) {
     let _ = (UNSENT_BYTES, limits);
 }
 
+/// A second handle to the socket, because the first goes inside TLS.
+fn unsent_of(stream: &TcpStream) -> Option<SetUnsent> {
+    #[cfg(target_os = "linux")]
+    {
+        let socket = socket2::SockRef::from(stream).try_clone().ok()?;
+        Some(Box::new(move |bytes| {
+            let _ = socket.set_tcp_notsent_lowat(bytes);
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
 trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 type BoxIo = Box<dyn Io>;
@@ -519,6 +546,8 @@ pub(super) struct Watched {
     ending: Ending,
     /// How long a peer may be silent when this side has finished.
     patience: Duration,
+    /// For a carrier that paces its writes itself.
+    unsent: Option<SetUnsent>,
 }
 
 impl Watched {
@@ -528,6 +557,7 @@ impl Watched {
             heard: Heard::new(),
             ending: Ending::Open,
             patience: super::PEER_LIVENESS_TIMEOUT,
+            unsent: None,
         }
     }
 }
@@ -996,7 +1026,9 @@ pub(super) async fn start_calls(
     answered: bool,
 ) -> Result<(link::Opener, TcpLink, ClientDriver), PeerTransportError> {
     io.patience = limits.effective_liveness_timeout();
+    let unsent = io.unsent.take();
     let (opener, mut connection) = link::Connection::dialled(io, call_bounds(limits));
+    connection.sets_unsent(unsent);
     if answered {
         std::future::poll_fn(|context| {
             if let Poll::Ready(ended) = connection.poll_accept(context) {
@@ -1314,7 +1346,9 @@ where
         heard = io.heard.clone();
         if carrier == PeerCarrier::CallsTls {
             // It asks for signs of life itself.
-            let connection = link::Connection::accepted(io, call_bounds(limits));
+            let unsent = io.unsent.take();
+            let mut connection = link::Connection::accepted(io, call_bounds(limits));
+            connection.sets_unsent(unsent);
             (Accepting::Calls(Box::new(connection)), None)
         } else {
             let mut builder = h2::server::Builder::new();

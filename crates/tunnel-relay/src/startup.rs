@@ -550,6 +550,9 @@ pub async fn start_cluster(
         MasqueCongestion::Cubic => PeerCongestion::Cubic,
         MasqueCongestion::Bbr => PeerCongestion::Bbr,
     };
+    peer_limits.calls_over_quic = cluster
+        .accepted_peer_transports()
+        .contains(&PeerCarrier::CallsQuic);
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.
@@ -571,15 +574,12 @@ pub async fn start_cluster(
     .await?;
     let accepted = cluster.accepted_peer_transports();
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
-    let peer_server_endpoint = if accepted.contains(&PeerCarrier::Http3) {
+    let peer_server_endpoint = if accepted.iter().any(|carrier| carrier.is_quic()) {
         peer_endpoint(Some(peer_server_config), cluster.peer_bind)?
     } else {
         peer_endpoint(None, client_bind)?
     };
-    let peer_tcp_listener = if accepted
-        .iter()
-        .any(|carrier| *carrier != PeerCarrier::Http3)
-    {
+    let peer_tcp_listener = if accepted.iter().any(|carrier| !carrier.is_quic()) {
         Some(PeerTcpListener::new(
             bind_peer_tcp(cluster.peer_bind).await?,
             peer_identity.tcp_server_config(&peer_ca)?,

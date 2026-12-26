@@ -58,7 +58,10 @@ use tokio::{
 };
 use tokio_util::io::poll_read_buf;
 
-use super::PeerTransportError;
+use super::{
+    PeerTransportError,
+    pace::{Pace, SetUnsent},
+};
 
 pub(super) mod head;
 
@@ -73,8 +76,6 @@ const LARGEST_OTHER: usize = head::MAX_HEAD;
 /// one is read straight into memory of its own.
 const COPIED_BYTES: usize = 4 * 1024;
 const READ_BYTES: usize = 32 * 1024;
-/// How much is put together before it is written.
-const WRITE_BYTES: usize = 64 * 1024;
 /// How much a call may send before others that have sent less go first.
 const QUICK_BYTES: usize = 16 * 1024;
 /// The turn of one large call while there are several.
@@ -652,6 +653,9 @@ pub(super) struct Connection<T> {
     turns: VecDeque<u32>,
     outgoing: Outgoing,
     flushed: bool,
+    /// Written since the last flush.
+    written: usize,
+    pace: Pace,
     /// Of what waits, how much answers the peer's own frames.
     owed: usize,
     unread: BytesMut,
@@ -698,7 +702,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
             active: 0,
             turns: VecDeque::new(),
             outgoing,
-            flushed: false,
+            flushed: true,
+            written: 0,
+            pace: Pace::new(None),
             owed: 0,
             unread: BytesMut::with_capacity(READ_BYTES),
             reading: None,
@@ -720,6 +726,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
 
     pub(super) fn accepted(io: T, bounds: Bounds) -> Self {
         Self::new(io, Role::Accepted, bounds)
+    }
+
+    /// What bounds the kernel's queue. Without it the queue stays as it is.
+    pub(super) fn sets_unsent(&mut self, set: Option<SetUnsent>) {
+        self.pace = Pace::new(set);
     }
 
     /// Whether the peer has said what it takes.
@@ -795,23 +806,34 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
         }
         self.batch = batch;
 
-        self.take_turns();
+        // Large calls add to a write only when nothing of the last one is
+        // left, here or in TLS.
+        if self.flushed {
+            self.take_turns();
+        }
         if self.outgoing.bytes > 0 {
-            match self.outgoing.poll_write(&mut self.io, context) {
-                Poll::Ready(Ok(())) => {
-                    self.flushed = false;
-                    self.owed = 0;
-                    moved = moved || !self.turns.is_empty();
-                }
+            if self.flushed {
+                self.pace.begin();
+            }
+            let before = self.outgoing.bytes;
+            let wrote = self.outgoing.poll_write(&mut self.io, context);
+            self.written += before - self.outgoing.bytes;
+            self.flushed = false;
+            match wrote {
+                Poll::Ready(Ok(())) => self.owed = 0,
                 Poll::Ready(Err(error)) => return Err(ended(&error)),
-                Poll::Pending => {}
+                Poll::Pending => self.pace.waited = true,
             }
         }
         if !self.flushed && self.outgoing.bytes == 0 {
             match Pin::new(&mut self.io).poll_flush(context) {
-                Poll::Ready(Ok(())) => self.flushed = true,
+                Poll::Ready(Ok(())) => {
+                    self.flushed = true;
+                    self.pace.wrote(std::mem::take(&mut self.written));
+                    moved = moved || !self.turns.is_empty();
+                }
                 Poll::Ready(Err(error)) => return Err(ended(&error)),
-                Poll::Pending => {}
+                Poll::Pending => self.pace.waited = true,
             }
         }
 
@@ -987,7 +1009,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
 
     /// Fill the next write with the bodies of large calls.
     fn take_turns(&mut self) {
-        while self.outgoing.bytes < WRITE_BYTES {
+        let write_bytes = self.pace.write_bytes();
+        let turn_bytes = TURN_BYTES.min(write_bytes);
+        while self.outgoing.bytes < write_bytes {
             let Some(id) = self.turns.pop_front() else {
                 return;
             };
@@ -999,8 +1023,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Connection<T> {
                 continue;
             };
             let mut part = waiting.parts.pop_front().unwrap_or_default();
-            if !alone && part.len() > TURN_BYTES {
-                let rest = part.split_off(TURN_BYTES);
+            let most = if alone { write_bytes } else { turn_bytes };
+            if part.len() > most {
+                let rest = part.split_off(most);
                 waiting.parts.push_front(rest);
             }
             let more = !waiting.parts.is_empty();

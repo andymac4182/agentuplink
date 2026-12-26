@@ -40,6 +40,7 @@ use crate::{
 
 mod choice;
 mod link;
+mod pace;
 mod quic;
 mod tcp;
 mod wire;
