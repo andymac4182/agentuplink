@@ -54,7 +54,8 @@ listener_max_connections = 256
 * `max_devices_per_user` defaults to 16 and accepts 1 through 1,000,000. It applies
   to the owning user within the tenant. For example, 20,000 online exits
   with 16 per owner need at least 1,250 owners. Caller grant counts are
-  independent. Raise it when one person has a machine for every task, as with
+  independent. An exit past the limit says so and keeps trying, and the relay
+  logs one warning for that user. Raise it when one person has a machine for every task, as with
   [cloud machines](cloud-machines.md).
 * `listener_max_connections` controls handshakes and HTTP connections
   before upgrade. Size it for the connection ramp and ingress traffic.

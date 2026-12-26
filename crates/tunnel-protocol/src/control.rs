@@ -120,6 +120,14 @@ pub const CONTROL_IDENTITY_REJECTED_CLOSE_REASON: &str = "DEVICE_IDENTITY_REJECT
 pub const CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE: u16 = 1002;
 /// Bounded, fixed close reason for [`CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE`].
 pub const CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON: &str = "PROTOCOL_UNSUPPORTED";
+/// WebSocket close status used when the device's owner already has as many
+/// devices connected as the relay allows one user (M6-C984).  1013 asks to try
+/// again later: a place is free once another of them leaves, or once the
+/// relay's administrator raises `max_devices_per_user`.  A device from before
+/// this status retries it like a lost socket.
+pub const CONTROL_USER_DEVICE_LIMIT_CLOSE_CODE: u16 = 1013;
+/// Bounded, fixed close reason for [`CONTROL_USER_DEVICE_LIMIT_CLOSE_CODE`].
+pub const CONTROL_USER_DEVICE_LIMIT_CLOSE_REASON: &str = "USER_DEVICE_LIMIT";
 
 /// Serde helper for u64 values represented as decimal JSON strings.
 pub mod decimal_u64 {

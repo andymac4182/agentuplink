@@ -130,6 +130,30 @@ fn counts_are_qualified_by_tenant_and_owner_user_not_credential() {
     assert_eq!(actor.active_sessions_by_user.len(), 3);
 }
 
+/// M6-C984: refused devices ask again all the time, and the administrator
+/// reads one line for each user until a device of theirs leaves.
+#[test]
+fn a_user_at_the_limit_is_logged_once_until_a_device_leaves() {
+    let (tenant, user) = (Uuid::from_u128(40), Uuid::from_u128(41));
+    let device = |id: u128, user| {
+        let id = Uuid::from_u128(id);
+        identity(tenant, id, user, Uuid::from_u128(42), "counter-limit")
+    };
+    let first = device(43, user);
+    let first_key = key(tenant, first.device_id, "counter-limit");
+    let mut actor = empty_actor();
+    actor.insert_session(first_key.scope(), take_session(first.clone(), &first_key));
+
+    actor.tell_user_device_limit(&device(44, user));
+    actor.tell_user_device_limit(&device(45, user));
+    assert_eq!(actor.users_at_limit.len(), 1, "one line for the user");
+    actor.remove_session(&first_key.scope());
+    assert!(
+        actor.users_at_limit.is_empty(),
+        "and one again when full again"
+    );
+}
+
 #[tokio::test]
 async fn teardown_decrements_once_and_replacement_rekeys_the_count() {
     let tenant_id = Uuid::from_u128(30);

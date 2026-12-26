@@ -695,7 +695,7 @@ Per relay instance, with the defaults:
 | Device sockets | 2 × 1024 steady slots plus 8 shared data slots during overlap (one for each 128 of `max_devices`, 8 at least). `max_devices` is fixed. | Close `1013 SOCKET_LIMIT` after proof if the role cannot be admitted. The device retries. |
 | Sockets still in their key proof | 32, each for at most the 10 s proof deadline | `429 SOCKET_LIMIT` before the upgrade; the device retries with backoff. |
 | In-flight consumer operations | 128 per relay, 64 per (tenant, device) (`max_pending_operations_per_owner`) | `429` or `503` with a retry hint; nothing dispatched. |
-| Devices per user | 16 (`max_devices_per_user`) | The device's registration is refused. |
+| Devices per user | 16 (`max_devices_per_user`) | Close `1013 USER_DEVICE_LIMIT`. The device says so, keeps trying and takes the next free place. The relay logs one warning for each user (`user_device_limit`). |
 | Streams per device | 64 | The stream is refused. |
 | Echo request body | 64 KiB | `413`. |
 | http-forward bodies | request 1 MiB, response 64 MiB by default (`[http_forward]`) | Typed refusal or reset. |

@@ -1960,6 +1960,7 @@ mod tests {
                 4,
             ),
             (ClientError::OwnerBusy, "OWNER_BUSY", 7),
+            (ClientError::UserDeviceLimit, "RESOURCE_EXHAUSTED", 7),
             (
                 ClientError::TlsRefused("synthetic fixed reason"),
                 "CREDENTIAL_ERROR",
@@ -2310,6 +2311,7 @@ mod tests {
                 detail: "s".to_owned(),
             },
             ClientError::OwnerBusy,
+            ClientError::UserDeviceLimit,
             ClientError::HandshakeTimeout,
             ClientError::AuthorizationExpired,
             ClientError::QueueLimit,

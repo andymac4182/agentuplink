@@ -3061,6 +3061,10 @@ pub enum RelayError {
     /// exists and is granted before the actor is asked.
     DeviceOffline,
     Overloaded(&'static str),
+    /// The device's owner has `max_devices_per_user` devices connected
+    /// (M6-C984). Kept apart from [`RelayError::Overloaded`] because only the
+    /// owner or an administrator ends it, so the device is told.
+    UserDeviceLimit,
     Protocol(String),
     /// A device HELLO named a protocol major this relay does not speak (task
     /// row M6-C38).  Kept apart from [`RelayError::Protocol`] because it is
@@ -3090,6 +3094,9 @@ impl std::fmt::Display for RelayError {
             Self::NotFound => formatter.write_str("device or service was not found"),
             Self::DeviceOffline => formatter.write_str("device is not connected"),
             Self::Overloaded(message) => formatter.write_str(message),
+            Self::UserDeviceLimit => {
+                formatter.write_str("the user has as many devices connected as the relay allows")
+            }
             Self::Shutdown => formatter.write_str("relay is shutting down"),
             Self::UnsupportedProtocolMajor => formatter.write_str("unsupported protocol major"),
         }
@@ -6478,6 +6485,7 @@ impl RelayHandle {
             terminal_cleanup_notify: terminal_cleanup.notify.clone(),
             sessions: HashMap::new(),
             active_sessions_by_user: HashMap::new(),
+            users_at_limit: HashSet::new(),
             connector_rejected_tenants: Default::default(),
             registering: HashSet::new(),
             pending_registering: BTreeSet::new(),
@@ -7865,6 +7873,9 @@ struct RelayActor {
     /// This is actor-owned admission state; it avoids scanning `sessions` for
     /// every registration while preserving the existing per-user limit.
     active_sessions_by_user: HashMap<UserSessionScope, usize>,
+    /// The users of whom a device was refused since one last left, so at most
+    /// the users in `active_sessions_by_user`.
+    users_at_limit: HashSet<UserSessionScope>,
     /// M7-C160: each tenant's budget of `connector rejected` lines.
     connector_rejected_tenants: connector_rejected::TenantRejectedLogs,
     /// Registrations that have already resolved a catalog tenant and are
@@ -8676,8 +8687,27 @@ impl RelayActor {
             .unwrap_or(0)
     }
 
+    /// One line for the administrator when a user's devices reach the limit,
+    /// and no more until one of them leaves: refused devices ask again all the
+    /// time (M6-C984).
+    fn tell_user_device_limit(&mut self, identity: &DeviceIdentity) {
+        let scope = UserSessionScope::from_identity(identity);
+        if self.users_at_limit.insert(scope) {
+            tracing::warn!(
+                phase = "user_device_limit",
+                tenant_id = %identity.tenant_id,
+                user_id = %identity.owner_user_id,
+                device_id = %identity.device_id,
+                max_devices_per_user = self.options.limits.max_devices_per_user,
+                "a user has as many devices connected as one may have, so the next one was \
+                 refused; raise max_devices_per_user in the relay's configuration to allow more"
+            );
+        }
+    }
+
     fn remove_active_session_for_user(&mut self, identity: &DeviceIdentity) {
         let scope = UserSessionScope::from_identity(identity);
+        self.users_at_limit.remove(&scope);
         let Some(count) = self.active_sessions_by_user.get_mut(&scope) else {
             // Test fixtures can construct an actor with a manually inserted
             // session.  Such a session was never admitted through this
@@ -9238,9 +9268,8 @@ impl RelayActor {
                 cleanup.disarm();
             }
             self.enqueue_cleanup(token).await;
-            let _ = response.send(Err(RelayError::Overloaded(
-                "per-user device capacity is exhausted",
-            )));
+            self.tell_user_device_limit(&device_identity);
+            let _ = response.send(Err(RelayError::UserDeviceLimit));
             return;
         }
         let session_id = claim.token.session_id.clone();
@@ -27545,6 +27574,7 @@ mod stream_identity_tests {
             terminal_cleanup_notify: dispatcher.notify.clone(),
             sessions,
             active_sessions_by_user,
+            users_at_limit: std::collections::HashSet::new(),
             connector_rejected_tenants: Default::default(),
             registering: Default::default(),
             pending_registering: Default::default(),

@@ -36,6 +36,7 @@ use tunnel_protocol::{
     CONTROL_IDENTITY_REJECTED_CLOSE_CODE, CONTROL_IDENTITY_REJECTED_CLOSE_REASON,
     CONTROL_OWNER_BUSY_CLOSE_CODE, CONTROL_OWNER_BUSY_CLOSE_REASON,
     CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
+    CONTROL_USER_DEVICE_LIMIT_CLOSE_CODE, CONTROL_USER_DEVICE_LIMIT_CLOSE_REASON,
     DEVICE_CONTROL_IDLE_TIMEOUT, DEVICE_CONTROL_PING_INTERVAL,
 };
 use tunnel_transport::{OnKeyProven, PeerTransportError, TlsIdentity};
@@ -6384,6 +6385,13 @@ fn protocol_unsupported_close() -> Message {
     }))
 }
 
+fn user_device_limit_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CONTROL_USER_DEVICE_LIMIT_CLOSE_CODE,
+        reason: CONTROL_USER_DEVICE_LIMIT_CLOSE_REASON.into(),
+    }))
+}
+
 /// The typed close, and the bounded refusal label logged with it, for a
 /// control registration the owner-local path refused.  `None` for a refusal
 /// that may heal (catalog, capacity, shutdown), which keeps its untyped close
@@ -6395,12 +6403,13 @@ fn control_refusal_close(error: &RelayError) -> Option<(Message, &'static str)> 
         RelayError::UnsupportedProtocolMajor => {
             Some((protocol_unsupported_close(), "protocol_major_unsupported"))
         }
+        RelayError::UserDeviceLimit => Some((user_device_limit_close(), "user_device_limit")),
         _ => None,
     }
 }
 
 /// The HTTP status an owner answers a forwarded control registration's
-/// refusal with.  The ingress turns exactly these three back into the typed
+/// refusal with.  The ingress turns exactly these four back into the typed
 /// closes of [`control_refusal_close`] (see [`remote_control_refusal_close`]),
 /// so a device reaching a non-owner relay is told the same thing as one
 /// reaching the owner.  Every other refusal -- catalog, capacity, shutdown --
@@ -6416,11 +6425,15 @@ fn control_refusal_close(error: &RelayError) -> Option<(Message, &'static str)> 
 /// refusal into a terminal exit, and the only cost of the mix is that an old
 /// owner's genuine identity refusal is still retried until it is upgraded.
 /// The protocol-major refusal (`426`) is likewise never sent by an old owner.
+/// Nor is a user's device limit (`422`, M6-C984), which an old ingress answers
+/// with an untyped close, as before. It is not `429`, which a peer that is
+/// itself full answers.
 fn forwarded_control_refusal_status(error: &RelayError) -> StatusCode {
     match error {
         RelayError::OwnerBusy => StatusCode::CONFLICT,
         RelayError::Unauthorized => StatusCode::UNAUTHORIZED,
         RelayError::UnsupportedProtocolMajor => StatusCode::UPGRADE_REQUIRED,
+        RelayError::UserDeviceLimit => StatusCode::UNPROCESSABLE_ENTITY,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
@@ -6438,6 +6451,9 @@ fn remote_control_refusal_close(error: &PeerRuntimeError) -> Option<(Message, &'
         // covers refusals that heal: keep it retryable (see above).
         PeerRuntimeError::RemoteStatus(StatusCode::UPGRADE_REQUIRED) => {
             Some((protocol_unsupported_close(), "protocol_major_unsupported"))
+        }
+        PeerRuntimeError::RemoteStatus(StatusCode::UNPROCESSABLE_ENTITY) => {
+            Some((user_device_limit_close(), "user_device_limit"))
         }
         _ => None,
     }
@@ -8191,6 +8207,13 @@ mod tests {
                 (
                     tunnel_protocol::CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE,
                     tunnel_protocol::CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
+                ),
+            ),
+            (
+                RelayError::UserDeviceLimit,
+                (
+                    tunnel_protocol::CONTROL_USER_DEVICE_LIMIT_CLOSE_CODE,
+                    tunnel_protocol::CONTROL_USER_DEVICE_LIMIT_CLOSE_REASON,
                 ),
             ),
         ];

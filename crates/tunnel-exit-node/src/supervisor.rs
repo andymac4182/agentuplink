@@ -708,7 +708,9 @@ impl Cause {
             ClientError::TlsVersionUnsupported => Self::TlsVersionUnsupported,
             ClientError::HandshakeTimeout => Self::DeadlineExceeded,
             ClientError::AuthorizationExpired => Self::AuthorizationStale,
-            ClientError::QueueLimit | ClientError::OpenRetentionFull => Self::ResourceExhausted,
+            ClientError::UserDeviceLimit
+            | ClientError::QueueLimit
+            | ClientError::OpenRetentionFull => Self::ResourceExhausted,
             ClientError::Cancelled => Self::Cancelled,
             ClientError::SupervisorPanicked => Self::SupervisorFailed,
         }
@@ -1075,6 +1077,7 @@ impl Cause {
             Self::AuthorizationStale => ReconnectClass::Retryable,
             // A per-session local budget (queue or OPEN retention); the
             // library's own doc says the caller must start a fresh session.
+            // Or the owner's share of the relay, which another device frees.
             Self::ResourceExhausted => ReconnectClass::Retryable,
             Self::OwnerBusy => ReconnectClass::OwnerBusy,
             // The peer broke the protocol: a defect on either side, met under

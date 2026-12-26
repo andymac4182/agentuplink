@@ -963,9 +963,33 @@ async fn register_live_sessions(
     catalog: &HeldCatalog,
     count: usize,
 ) -> (Uuid, Vec<Uuid>, Vec<super::ControlRegistration>) {
-    const PER_USER: usize = 8;
+    let (tenant_id, device_ids, answers) = register_sessions(handle, catalog, count, 8).await;
+    let registrations = answers
+        .into_iter()
+        .map(|answer| answer.expect("register a live C185 session"))
+        .collect();
+    assert_eq!(
+        still_claimed(catalog, tenant_id, &device_ids).await,
+        count,
+        "every live session holds its owner claim before shutdown"
+    );
+    (tenant_id, device_ids, registrations)
+}
+
+/// Register `count` devices, `per_user` of each user, and say what the relay
+/// answered each.
+async fn register_sessions(
+    handle: &RelayHandle,
+    catalog: &HeldCatalog,
+    count: usize,
+    per_user: usize,
+) -> (
+    Uuid,
+    Vec<Uuid>,
+    Vec<Result<super::ControlRegistration, RelayError>>,
+) {
     let tenant_id = Uuid::from_u128(0xC185_0001);
-    let users: Vec<Uuid> = (0..count.div_ceil(PER_USER))
+    let users: Vec<Uuid> = (0..count.div_ceil(per_user))
         .map(|index| Uuid::from_u128(0xC185_2000 + index as u128))
         .collect();
     let device_ids: Vec<Uuid> = (0..count)
@@ -1001,7 +1025,7 @@ async fn register_live_sessions(
             .map(|(index, &device_id)| FixtureDevice {
                 tenant_id,
                 device_id,
-                owner_user_id: users[index / PER_USER],
+                owner_user_id: users[index / per_user],
                 display_name: "C185 Device".to_owned(),
                 active: true,
                 last_seen_at: Some(now),
@@ -1028,7 +1052,7 @@ async fn register_live_sessions(
         .seed_fixture(&fixture)
         .await
         .expect("seed C185 catalog fixture");
-    let mut registrations = Vec::with_capacity(count);
+    let mut answers = Vec::with_capacity(count);
     for (index, &device_id) in device_ids.iter().enumerate() {
         let identity = catalog
             .inner
@@ -1036,19 +1060,65 @@ async fn register_live_sessions(
             .await
             .expect("C185 identity lookup")
             .expect("C185 fixture identity");
-        registrations.push(
+        answers.push(
             handle
                 .register_forwarded_control(identity, spki(index), lifecycle_hello(device_id))
-                .await
-                .expect("register a live C185 session"),
+                .await,
         );
     }
-    assert_eq!(
-        still_claimed(catalog, tenant_id, &device_ids).await,
-        count,
-        "every live session holds its owner claim before shutdown"
+    (tenant_id, device_ids, answers)
+}
+
+/// M6-C984: past `max_devices_per_user` a device hears why it is refused,
+/// keeps no claim, and gets the place of the next one that leaves.
+#[tokio::test(start_paused = true)]
+async fn a_device_past_its_users_limit_is_told_and_takes_a_place_that_is_left() {
+    let most = crate::config::RelayLimits::default().max_devices_per_user;
+    let catalog = HeldCatalog::new();
+    let cancel = CancellationToken::new();
+    let handle = test_handle_with_catalog(
+        cancel.clone(),
+        Arc::new(catalog.clone()),
+        Duration::from_secs(30),
     );
-    (tenant_id, device_ids, registrations)
+    let (tenant_id, device_ids, mut answers) =
+        register_sessions(&handle, &catalog, most + 2, most + 2).await;
+    for refused in answers.split_off(most) {
+        assert!(matches!(refused, Err(RelayError::UserDeviceLimit)));
+    }
+    assert!(answers.iter().all(Result::is_ok));
+    let settled = |wanted: usize| {
+        let (catalog, device_ids) = (&catalog, &device_ids);
+        async move {
+            while still_claimed(catalog, tenant_id, device_ids).await != wanted {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    timeout(Duration::from_secs(5), settled(most))
+        .await
+        .expect("a refused device keeps no claim");
+
+    let left = answers.remove(0).expect("the first is connected");
+    drop(handle.control_cleanup_guard(left.key.clone(), None));
+    drop(left);
+    timeout(Duration::from_secs(5), settled(most - 1))
+        .await
+        .expect("the first device's claim ends");
+    let spki = format!("{:064x}", 0xC185_0000_u128 + most as u128);
+    let identity = catalog
+        .inner
+        .resolve_device(&spki, Utc::now())
+        .await
+        .expect("identity lookup")
+        .expect("fixture identity");
+    let next = handle
+        .register_forwarded_control(identity, spki, lifecycle_hello(device_ids[most]))
+        .await;
+    assert!(next.is_ok(), "{:?}", next.err());
+    drop((answers, next));
+    cancel.cancel();
+    let _ = timeout(Duration::from_secs(5), handle.shutdown()).await;
 }
 
 /// **Task row M6-C185.** `close_all` closes every live session, and each

@@ -73,7 +73,8 @@ use tunnel_protocol::{
     CONTROL_IDENTITY_REJECTED_CLOSE_CODE, CONTROL_IDENTITY_REJECTED_CLOSE_REASON,
     CONTROL_OWNER_BUSY_CLOSE_CODE, CONTROL_OWNER_BUSY_CLOSE_REASON,
     CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
-    ControlMessage, DataReady, Pong, ServiceAdvertisement, Welcome, decode_control, encode_control,
+    CONTROL_USER_DEVICE_LIMIT_CLOSE_CODE, CONTROL_USER_DEVICE_LIMIT_CLOSE_REASON, ControlMessage,
+    DataReady, Pong, ServiceAdvertisement, Welcome, decode_control, encode_control,
 };
 use tunnel_tcp_start::StartStream;
 use url::Url;
@@ -1629,11 +1630,21 @@ async fn receive_welcome(
     }
 }
 
+/// What a person can do about [`ClientError::UserDeviceLimit`].
+const USER_DEVICE_LIMIT_MESSAGE: &str = "your account has as many exits connected as this relay \
+    allows one user; disconnect one of them, or ask the relay's administrator to raise \
+    max_devices_per_user; this exit keeps trying";
+
 fn classify_initial_control_close(frame: &CloseFrame) -> Option<ClientError> {
     if frame.code == CloseCode::from(CONTROL_OWNER_BUSY_CLOSE_CODE)
         && &*frame.reason == CONTROL_OWNER_BUSY_CLOSE_REASON
     {
         return Some(ClientError::OwnerBusy);
+    }
+    if frame.code == CloseCode::from(CONTROL_USER_DEVICE_LIMIT_CLOSE_CODE)
+        && &*frame.reason == CONTROL_USER_DEVICE_LIMIT_CLOSE_REASON
+    {
+        return Some(ClientError::UserDeviceLimit);
     }
     // M6-C38: the relay does not speak this client's protocol major.  A
     // protocol error, so `PROTOCOL_ERROR`, terminal for the reconnect loop:
@@ -2762,6 +2773,10 @@ pub enum ClientError {
     /// existing owner before starting another session; this is terminal and
     /// never eligible for an automatic reconnect or takeover.
     OwnerBusy,
+    /// This device's owner has as many devices connected as the relay allows
+    /// one user (M6-C984). `RESOURCE_EXHAUSTED`, **retryable**: a place is
+    /// free once another device leaves or the administrator raises the limit.
+    UserDeviceLimit,
     /// The relay refused **this device's** certificate with a TLS alert, for
     /// a reason no retry can fix (see `tls_refusal`).  The string is a fixed
     /// reason written by this crate, never peer or certificate content.
@@ -2836,7 +2851,9 @@ impl ClientError {
             Self::TlsVersionUnsupported => "TLS_VERSION_UNSUPPORTED",
             Self::HandshakeTimeout => "DEADLINE_EXCEEDED",
             Self::AuthorizationExpired => "AUTHORIZATION_STALE",
-            Self::QueueLimit | Self::OpenRetentionFull => "RESOURCE_EXHAUSTED",
+            Self::UserDeviceLimit | Self::QueueLimit | Self::OpenRetentionFull => {
+                "RESOURCE_EXHAUSTED"
+            }
             Self::Cancelled => "CANCELLED",
             Self::SupervisorPanicked => "SUPERVISOR_FAILED",
         }
@@ -2851,6 +2868,7 @@ impl ClientError {
             Self::Transport { .. }
                 | Self::ConnectionLimit { .. }
                 | Self::RetryAfter { .. }
+                | Self::UserDeviceLimit
                 | Self::RelayUntrusted(_)
                 | Self::TlsVersionUnsupported
                 | Self::HandshakeTimeout
@@ -2912,6 +2930,7 @@ impl ClientError {
                 "device already has an active owner; stop it before starting another session"
                     .to_owned()
             }
+            Self::UserDeviceLimit => USER_DEVICE_LIMIT_MESSAGE.to_owned(),
             Self::TlsRefused(reason) | Self::RelayUntrusted(reason) => (*reason).to_owned(),
             Self::TlsVersionUnsupported => KEY_PROOF_REQUIRES_TLS_1_3.to_owned(),
             Self::ConnectionLimit { retry_after_ms } => {
@@ -3877,6 +3896,25 @@ mod tests {
         );
         assert!(!error.to_string().contains("token"));
         assert!(!error.to_string().contains("redis"));
+    }
+
+    /// M6-C984: a full account is told as one, and tried again.
+    #[test]
+    fn a_users_device_limit_is_named_and_retried() {
+        let close = |reason: &'static str| CloseFrame {
+            code: CloseCode::from(CONTROL_USER_DEVICE_LIMIT_CLOSE_CODE),
+            reason: reason.into(),
+        };
+        let error = classify_initial_control_close(&close(CONTROL_USER_DEVICE_LIMIT_CLOSE_REASON))
+            .expect("typed");
+        assert!(matches!(error, ClientError::UserDeviceLimit));
+        assert_eq!(error.code(), "RESOURCE_EXHAUSTED");
+        assert!(error.retryable());
+        assert!(
+            error.to_string().contains("max_devices_per_user"),
+            "{error}"
+        );
+        assert!(classify_initial_control_close(&close("SOCKET_LIMIT")).is_none());
     }
 
     #[test]
