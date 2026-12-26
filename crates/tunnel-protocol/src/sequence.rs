@@ -2144,8 +2144,11 @@ impl fmt::Display for SequenceError {
 
 impl std::error::Error for SequenceError {}
 
-/// Fingerprints never leave this process, so each process picks its own seed.
-/// A peer then can't prepare two payloads that this process takes for one.
+/// Fingerprints never leave this process, so each process picks its own seed
+/// and a peer has nothing to try payloads against. XXH3 is not made to resist
+/// an attacker, though, and nothing may rest on it: a sender that did find two
+/// payloads that count as one would see its repeat dropped as a repeat, where
+/// the session would have ended with a conflict.
 static FINGERPRINT_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0_u8));
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
