@@ -137,6 +137,10 @@ ours that could open every customer's code, and none can claim another's.
 3. A machine then gets a token for its own repository alone, which GitHub ends after an hour.
    Both have to allow the repository: the App, and `repositories` in the settings.
 
+**Everyone in the team can start a machine on any repository that both allow**, and read and
+push to it there, even if their own GitHub account cannot. The manager does not know people's
+GitHub accounts. So list only repositories that the whole team may have.
+
 **The token is in the machine's memory and nowhere else.**
 
 - The manager signs a *ticket* and hands it to the machine through the provider. It works once
