@@ -186,7 +186,18 @@ node scripts/t3-connect/accept.mjs ../t3code                # everything
 node scripts/t3-connect/accept.mjs ../t3code redis reboot   # joining, and these parts
 ```
 
-The parts are `use`, `machine`, `cloudfront`, `relay`, `redis`, `remove` and
+One part, `day`, goes alone and takes 25 hours, or as long as `--hours` says:
+
+```sh
+node scripts/t3-connect/accept.mjs ../t3code day > day.log
+```
+
+It is line 15 without a screen: T3 Code's client library holds one connection with
+a terminal that counts, and renews its sign-in every 55 minutes. Whatever closes or
+stands still is written down with its time and opened again. It fails at the end if
+anything took longer than 60 seconds, or stood still without the app being told.
+
+The other parts are `use`, `machine`, `cloudfront`, `relay`, `redis`, `remove` and
 `reboot`, and run in that order. Every run joins two people and links their
 machines first, which is lines 1, 2, 5, 7, 9 and 10.
 
@@ -197,6 +208,7 @@ machines first, which is lines 1, 2, 5, 7, 9 and 10.
 | `cloudfront` | 17 | Every connection between CloudFront and the relay |
 | `relay`, `redis`, `reboot` | 16, 23, 24 | What they say, for every tenant |
 | `remove` | 11, 12 | Its own second person |
+| `day` | 15, without an app's screen | Nothing |
 
 ## Run it against a deployed relay
 

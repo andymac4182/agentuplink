@@ -143,9 +143,20 @@ export class Server {
       code: back.searchParams.get("code"),
       code_verifier: verifier,
     });
-    const { access_token: session } = JSON.parse(answer.body);
+    return this.#signedIn(answer);
+  }
+
+  #signedIn({ body }) {
+    const { access_token: session, refresh_token: refresh } = JSON.parse(body);
+    if (!session) throw new Error("the server gave no access token");
     const { sub: account } = JSON.parse(Buffer.from(session.split(".")[1], "base64url"));
-    return { session, account };
+    return { session, account, refresh };
+  }
+
+  /** What an app does before its access token ends.  Each refresh token is good once. */
+  async renew(client, refresh) {
+    const fields = { grant_type: "refresh_token", client_id: client, refresh_token: refresh };
+    return this.#signedIn(await this.browser().post(`${this.relayUrl}/oauth/token`, fields));
   }
 }
 

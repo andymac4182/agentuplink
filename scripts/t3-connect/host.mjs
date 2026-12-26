@@ -57,6 +57,10 @@ export class T3Host {
     Object.assign(this, await this.stack.signIn("t3-web", this.authenticator));
   }
 
+  async renew() {
+    Object.assign(this, await this.stack.renew("t3-web", this.refresh));
+  }
+
   clientCommand(command, environmentId = "") {
     const file = path.join(import.meta.dirname, "client.ts");
     const { relayUrl } = this.stack;
