@@ -20,8 +20,8 @@ pub use error::{
 };
 pub use memory::MemoryCatalog;
 pub use oidc::{
-    ApprovedJwk, DEFAULT_OIDC_LEEWAY_SECONDS, MAX_OIDC_LEEWAY_SECONDS, OidcConfig, OidcError,
-    OidcKeyPublisher, OidcVerifier, ValidatedAccessToken, ValidatedClaims,
+    ApprovedJwk, CallerKey, DEFAULT_OIDC_LEEWAY_SECONDS, MAX_OIDC_LEEWAY_SECONDS, OidcConfig,
+    OidcError, OidcKeyPublisher, OidcVerifier, ValidatedAccessToken, ValidatedClaims,
 };
 pub use recovery::{
     RecoveryApproval, RecoveryApprovalIssuer, RecoveryApprovalVerifier, RecoveryError,
@@ -41,12 +41,12 @@ pub use types::{
     DeviceChangeMark, DeviceChanges, DeviceId, DeviceIdentity, DeviceKeyReplacement,
     DeviceListFilter, DeviceQuery, DeviceService, DeviceStanding, DeviceSummary, FixtureDevice,
     GrantConstraints, GrantRevision, GrantSnapshot, GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE,
-    MAX_DEVICE_STANDINGS, MAX_NODE_FENCE_TTL, MAX_RELAY_BEACON_TTL, MAX_SIGNED_MEMBERSHIP_BYTES,
-    MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_NODE_FENCE_TTL, MIN_RELAY_BEACON_TTL, MembershipRecord,
-    MembershipRole, NodeFenceState, OwnerClaim, OwnerClaimRequest, OwnerRead, OwnerToken,
-    PermissionSet, PrincipalIdentity, RelayBeacon, RelayPresence, ServiceCandidates, ServiceId,
-    ServiceOwnerQuery, ServiceQuery, ServiceRead, ServiceRecord, ServiceSpec,
-    SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
+    MAX_CHECKED_CANDIDATES, MAX_DEVICE_STANDINGS, MAX_NODE_FENCE_TTL, MAX_RELAY_BEACON_TTL,
+    MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_NODE_FENCE_TTL,
+    MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState, OwnerClaim,
+    OwnerClaimRequest, OwnerRead, OwnerToken, PermissionSet, PrincipalIdentity, RelayBeacon,
+    RelayPresence, ServiceCandidates, ServiceId, ServiceOwnerQuery, ServiceQuery, ServiceRead,
+    ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
 };
 
 use async_trait::async_trait;
