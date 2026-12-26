@@ -175,6 +175,29 @@ with `agent-uplink-error: service_unreachable`. A GET, HEAD, OPTIONS or TRACE wi
 body is sent once more if the origin closed a connection that it had answered on
 before, and not a byte came for this request.
 
+At a public address the relay does the same when an exit's connection ends with a
+request on its way, for example because the exit goes to another relay of the
+cluster. The relay that the client asked decides, and it sends a request at most twice:
+
+| Request | The service has certainly not seen it | The service may have seen it |
+| --- | --- | --- |
+| GET or HEAD, no body, no `Upgrade` | once more | once more |
+| Any other method, no body | once more | never |
+| With `Upgrade`, a WebSocket's too | once more, through the proxy only | never |
+| With a body, whatever the method | never | never |
+
+- "Certainly" is what the exit's relay says: `not_dispatched`. Without that word the
+  service may have seen the request.
+- Only a request without an answer goes again. Once the head of an answer is here, the
+  client gets that answer. If it breaks off later, the client sees it break off.
+- The second try goes to the relay where the exit is by then, and waits for it as any
+  request does, for up to two seconds.
+- If the second try brings no answer either, the client gets what the first one came to:
+  502, and there is no third.
+- Both tries together have the 300 seconds of one call until an answer begins.
+- A public address names one exit. A call to an [exit group](#active-active-client-groups) can't come
+  this way, so a group's own second choice never adds to these two tries.
+
 ## Safe curl request
 
 Use Bash and curl with OpenSSL 3.5 or newer. Replace the relay hostname
@@ -265,7 +288,9 @@ HEADERS
 ```
 
 Each ingress relay rotates through authorized, eligible devices in UUID order
-for this tenant, caller, group and service. The relay checks fresh ownership,
+for this tenant, caller, group and service. With `exit_groups = "local-first"`
+in its file it prefers its own exits and
+[leaves them only when they are overloaded](exit-groups.md#which-exit-a-call-goes-to). The relay checks fresh ownership,
 uses its local session state or a verified peer route, and rechecks the
 selected service and grant before opening a stream. During a scheduled
 handover, the relay first tries every eligible ready sibling. When
@@ -286,11 +311,13 @@ in-flight response.
   online member, an authorized caller receives HTTP 503 before dispatch.
 - With no visible authorized member, the relay returns HTTP 404. Mixed or
   duplicate selectors are rejected. Direct calls never fall over to a sibling.
-- The relay checks up to 32 visible members per request, two at a time.
-  It checks the service grant before looking up each member's availability.
-  The order in which replies arrive cannot change the round-robin order.
+- One Redis script reads the caller, up to 32 visible members, and each
+  member's grant and owner, on a single relay and with peers alike. The chosen
+  member's grant is then judged as for a call that names the exit. A call that
+  [waited](#when-an-exit-is-full) reads its exit again.
   A failed lookup or timeout stops dispatch, even if a sibling is ready.
   The relay also refuses larger groups before dispatch.
+  See [what a group costs](exit-groups.md#what-a-call-costs).
 - Before reading the body, the ingress relay reserves one request slot on
   the next eligible exit in turn. If A has reached its per-owner limit on
   this relay, a new group request can go to B. When no permitted
@@ -330,6 +357,7 @@ at once.
 | Calls waiting for one exit of a tenant | 32 | 1,024 | `max_waiting_per_exit`, 0 to 4,096 |
 | Calls waiting for one tenant | 64 | 2,048 | Twice the limit for one exit |
 | Calls waiting on one relay | 128 | 4,096 | Four times the limit for one exit |
+| Places on an exit that one caller leaves to others | None | At least 64 of 256 | `share_exit_between_callers`. On for `small-256`, off otherwise. |
 | Relay-wide permits that calls which waited may not take | 16 of 128 | 64 of 512 | `new_call_reserve`, from 0 to below `max_pending_operations`. Default one eighth. |
 
 The relay refuses at once when a limit is reached. The `message` in the answer
@@ -353,8 +381,29 @@ permits for calls that did not wait. The cost is that several exits with a
 backlog together run at most the other seven eighths. If one tenant has the
 relay to itself, set the reserve to `0`, or raise `max_pending_operations`.
 
-The reserve is not a limit for each tenant. One tenant can still fill the relay
-with calls to many exits that are not full.
+The reserve is not a limit for each tenant. With 64 places one tenant can still
+fill the relay with calls to many exits that are not full.
+
+With `small-256` callers share an exit. A caller is one user of the catalog. It
+gets another place only while it holds fewer than three times the places that are
+free: 192 of 256 when it is alone, about 110 each when two are busy, and fewer as
+more join. So a caller whose calls hang, or who sends hundreds at once, cannot
+take the exit from the others. Its further calls wait like those for a full exit,
+calls of other callers pass them, and one caller gets at most 15 of 16 waiting
+places.
+
+The same share holds for `max_pending_operations`, over all exits: 384 of 512 for
+one caller. Without it a caller whose calls hang on three or four exits would hold
+every permit of the relay.
+
+The exit's owner applies the share of the exit once more to the calls that come through all relays.
+No running call is ended. Set `share_exit_between_callers = false` where one
+account makes the calls of many people, for example a gateway in front of the
+relay. A caller that opens a connection for each call can still use up
+`listener_max_connections`, which counts before the relay knows who calls. Set it
+well above `max_pending_operations`. Calls through [public addresses](public-services.md) are not counted this
+way, because all their clients are one catalog user, and the edge has a limit for
+each client.
 
 ### When the relay itself is full
 

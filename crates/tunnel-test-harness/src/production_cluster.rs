@@ -6480,6 +6480,8 @@ async fn start_relay(
         max_waiting_per_exit: None,
         exit_wait_ms: None,
         new_call_reserve: None,
+        share_exit_between_callers: None,
+        exit_groups: Default::default(),
         max_queue_messages: tunnel_relay::RelayLimits::default().max_queue_messages,
         http_window_kib: harness.http_window_kib,
         http_open_reservations: false,

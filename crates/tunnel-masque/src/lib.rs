@@ -8,7 +8,10 @@
 
 mod client;
 mod codec;
+#[cfg(test)]
+mod h3_frames_tests;
 mod handshake;
+mod quic_io;
 mod server;
 mod socket;
 mod target;
@@ -16,6 +19,8 @@ mod tcp;
 mod tls;
 mod udp;
 pub use udp::grow_udp_buffers;
+
+pub use quic_io::quic_runtime;
 
 pub use client::{connect, connect_with_profile};
 pub use server::{Handler, Incoming, Place, Server};
@@ -170,6 +175,11 @@ pub enum Error {
     Closed,
     #[error("device carrier unavailable before admission")]
     Unavailable,
+    /// The network ended the TLS handshake, or it took too long. Nothing of a
+    /// request was sent. Not [`Self::Unavailable`], because the relay may well
+    /// speak this transport.
+    #[error("device transport broke off before the request")]
+    BrokenOff,
     #[error("device transport failed")]
     Transport,
     #[error("device admission refused (HTTP {status})")]
