@@ -387,6 +387,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
             .await?;
             println!("{line}");
         }
+        [command, rest @ ..] if command == OsStr::new("recheck-devices") => {
+            let line = run_to_completion(
+                "recheck-devices",
+                tunnel_relay::catalog_changes::recheck_devices(rest),
+            )
+            .await?;
+            println!("{line}");
+        }
         [command, rest @ ..] if command == OsStr::new("provision-catalog") => {
             let line = run_to_completion(
                 "provision-catalog",
@@ -473,7 +481,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
+                "usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
             );
         }
     }
@@ -1704,7 +1712,7 @@ impl ClusterServing {
 }
 
 /// Every subcommand `run` dispatches, for the subcommand `--help` arm.
-const RELAY_SUBCOMMANDS: [&str; 22] = [
+const RELAY_SUBCOMMANDS: [&str; 23] = [
     "public",
     "demo-enrollment",
     "check-config",
@@ -1715,6 +1723,7 @@ const RELAY_SUBCOMMANDS: [&str; 22] = [
     "activate-first-incarnation",
     "rebind-redis-run",
     "rebuild-exit-node-group-index",
+    "recheck-devices",
     "provision-catalog",
     "add-user",
     "add-device",
@@ -1732,7 +1741,7 @@ const RELAY_SUBCOMMANDS: [&str; 22] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
+         Usage: tunnel-relay [--help | --version | check-config [PATH] | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
          --version                 Print the version and the source commit this binary was built from.\n\
          check-config [PATH]       Validate legacy relay TOML without opening listeners.\n\
          demo-enrollment --settings PATH\n\
@@ -1761,6 +1770,9 @@ fn print_help() {
                                   the namespace to the new Redis run (single relay).\n\
          rebuild-exit-node-group-index --config PATH --writers-stopped\n\
                                   Rebuild group membership with relays and writers stopped.\n\
+         recheck-devices --config PATH\n\
+                                  Have every relay check each connected device now, after\n\
+                                  a record was changed in Redis by hand.\n\
          provision-catalog --config PATH --records PATH [--dry-run]\n\
                                   Write one tenant, user, device, credential, service\n\
                                   and grant into a newly activated namespace.\n\

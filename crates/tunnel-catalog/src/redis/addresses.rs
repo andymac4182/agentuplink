@@ -150,7 +150,7 @@ redis.call('HSET', KEYS[7], 'tenant_id', ARGV[3], 'device_id', ARGV[4],
   'access', ARGV[9], 'hold', ARGV[10], 'generation', ARGV[11], 'created_at_us', ARGV[12])
 redis.call('SET', KEYS[8], ARGV[4])
 redis.call('SADD', KEYS[9], ARGV[4])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 
@@ -158,7 +158,7 @@ return {'ok'}
 const SCRIPT_MOVE_ADDRESS_BODY: &str = r#"
 if redis.call('EXISTS', KEYS[5]) == 0 then return {'none'} end
 redis.call('HSET', KEYS[5], 'origin_host', ARGV[3], 'origin_port', ARGV[4])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 

@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 mod addresses;
 mod batch;
+mod device_changes;
 #[cfg(feature = "fleet-fixture")]
 mod fleet_fixture;
 mod group_rebuild;
@@ -3266,7 +3267,7 @@ impl Catalog for RedisCatalog {
                     self.credential_key(tenant_id, device_id, credential_id),
                     self.catalog_generation_key(),
                 ],
-                &[at_us.to_string()],
+                &[at_us.to_string(), format!("{tenant_id}:{device_id}")],
             )
             .await?;
         match reply.first().map(String::as_str) {
@@ -4059,6 +4060,13 @@ impl Catalog for RedisCatalog {
 
     /// Redis `TIME` on the catalog lane (M7-C175): the server clock every
     /// authority script compares a caller's timestamp with.
+    async fn device_changes(
+        &self,
+        after: Option<&crate::DeviceChangeMark>,
+    ) -> Result<Option<crate::DeviceChanges>, CatalogError> {
+        self.read_device_changes(after).await
+    }
+
     async fn authority_time(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
         let reply: Vec<String> = self.connection.query(&redis::cmd("TIME")).await?;
         let invalid = || CatalogError::Serialization("invalid Redis TIME reply".into());
@@ -5040,9 +5048,31 @@ local function advance_generation(key, current)
   if redis.call('GET', index) ~= current then return next_generation, nil end
   return next_generation, index
 end
-local function commit_generation(key, generation, index)
+-- What the advance to `generation` did to the devices that were known before
+-- it (device_changes.rs): 'kept' leaves all as they were, and '<tenant>:<id>'
+-- is the one it changed.  An advance that is not noted counts as a change of
+-- any of them, which is also what is left when noting it fails.
+local function note_devices(key, generation, devices)
+  local at = string.sub(key, 1, -1 - #'meta:catalog_generation') .. 'coord:device_changes'
+  local ttl = 600000
+  pcall(function()
+    if devices == 'kept' then
+      redis.call('INCR', at .. ':kept')
+    elseif #generation <= 15 then
+      local number = string.format('%.0f',
+        tonumber(generation) - tonumber(redis.call('GET', at .. ':kept') or '0'))
+      redis.call('ZADD', at, number, number .. ':' .. devices)
+      redis.call('ZREMRANGEBYRANK', at, 0, -4097)
+      redis.call('PEXPIRE', at, ttl)
+    end
+    redis.call('PEXPIRE', at .. ':kept', ttl)
+  end)
+end
+-- `devices`: see note_devices.  Nothing is noted for a caller that omits it.
+local function commit_generation(key, generation, index, devices)
   redis.call('SET', key, generation)
   if index then redis.call('SET', index, generation) end
+  if devices then note_devices(key, generation, devices) end
 end
 "#;
 
@@ -5064,7 +5094,7 @@ local next_generation, group_index = advance_generation(KEYS[7])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[1], 'tenant_id', h(KEYS[3], 'tenant_id'), 'principal_id', h(KEYS[2], 'user_id'), 'device_id', h(KEYS[4], 'device_id'), 'service_id', h(KEYS[5], 'service_id'), 'revision', revision, 'permissions', ARGV[2], 'constraints', ARGV[3], 'expires_at_us', ARGV[4], 'active', ARGV[5], 'revoked_at_us', '')
 redis.call('SADD', KEYS[6], KEYS[1])
-commit_generation(KEYS[7], next_generation, group_index)
+commit_generation(KEYS[7], next_generation, group_index, 'kept')
 return {'ok', revision}
 "#;
 
@@ -5076,7 +5106,7 @@ if not next_revision then return {'overflow'} end
 local next_generation, group_index = advance_generation(KEYS[2])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[1], 'revision', next_revision, 'active', '0', 'revoked_at_us', ARGV[1])
-commit_generation(KEYS[2], next_generation, group_index)
+commit_generation(KEYS[2], next_generation, group_index, 'kept')
 return {'ok', next_revision}
 "#;
 
@@ -5100,7 +5130,7 @@ if h(KEYS[1], 'device_id') == '' then
   local next_generation, group_index = advance_generation(KEYS[6])
   if not next_generation then return {'overflow'} end
   end_address()
-  commit_generation(KEYS[6], next_generation, group_index)
+  commit_generation(KEYS[6], next_generation, group_index, ARGV[2] .. ':' .. ARGV[3])
   return {'ok', '0'}
 end
 local device_version = decimal_increment(h(KEYS[1], 'device_version'))
@@ -5116,7 +5146,7 @@ for _, grant_key in ipairs(grants) do
 end
 redis.call('HSET', KEYS[1], 'active', '0', 'device_version', device_version)
 redis.call('SET', KEYS[5], owner_epoch)
-commit_generation(KEYS[6], next_generation, group_index)
+commit_generation(KEYS[6], next_generation, group_index, ARGV[2] .. ':' .. ARGV[3])
 redis.call('DEL', KEYS[4])
 for _, credential_id in ipairs(redis.call('SMEMBERS', KEYS[2])) do
   local credential_key = ARGV[1] .. 'credential:' .. ARGV[2] .. ':' .. ARGV[3] .. ':' .. credential_id
@@ -5139,7 +5169,7 @@ local next_generation, group_index = advance_generation(KEYS[3])
 if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[2], 'active', '0', 'revoked_at_us', ARGV[1])
 redis.call('HSET', KEYS[1], 'device_version', next_revision)
-commit_generation(KEYS[3], next_generation, group_index)
+commit_generation(KEYS[3], next_generation, group_index, ARGV[2])
 return {'ok', next_revision}
 "#;
 
@@ -5196,7 +5226,7 @@ redis.call('HSET', KEYS[1],
   'deployment_incarnation', ARGV[1], 'node_id', ARGV[3], 'boot_id', ARGV[4],
   'session_id', ARGV[5], 'owner_epoch', epoch, 'lease_expires_at_us', ARGV[6])
 redis.call('PEXPIREAT', KEYS[1], math.floor(lease / 1000))
-commit_generation(KEYS[6], next_generation, group_index)
+commit_generation(KEYS[6], next_generation, group_index, 'kept')
 -- Task row M6-C63: an admitted owner is a device seen now.  Written in the
 -- same script as the claim, on the Redis clock, and only on success.
 redis.call('HSET', KEYS[3], 'last_seen_at_us', string.format('%.0f', now))
@@ -5536,7 +5566,7 @@ redis.call('SADD', KEYS[10], ARGV[9])
 redis.call('HSET', KEYS[8], 'tenant_id', ARGV[3], 'user_id', ARGV[4], 'role', ARGV[8], 'active', '1')
 redis.call('SADD', KEYS[11], ARGV[4])
 redis.call('SADD', KEYS[12], ARGV[3])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 
@@ -5557,7 +5587,7 @@ redis.call('SADD', KEYS[8], ARGV[4])
 redis.call('HSET', KEYS[10], 'tenant_id', ARGV[3], 'device_id', ARGV[4], 'credential_id', ARGV[7], 'spki_fingerprint', ARGV[8], 'serial', ARGV[9], 'not_before_us', ARGV[10], 'expires_at_us', ARGV[11], 'revoked_at_us', '', 'active', '1')
 redis.call('SET', KEYS[11], ARGV[12])
 redis.call('SADD', KEYS[12], ARGV[7])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 
@@ -5716,7 +5746,7 @@ redis.call('HSET', KEYS[9],
 redis.call('SET', KEYS[10], KEYS[9])
 redis.call('SADD', KEYS[11], ARGV[7])
 redis.call('HSET', KEYS[8], 'expires_at_us', ARGV[12])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, ARGV[4] .. ':' .. ARGV[5])
 return {'ok'}
 "#;
 
@@ -5758,7 +5788,7 @@ redis.call('HSET', KEYS[7],
 redis.call('SET', KEYS[8], KEYS[7])
 redis.call('SADD', KEYS[9], ARGV[5])
 redis.call('HSET', KEYS[6], 'device_version', device_version)
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, ARGV[3] .. ':' .. ARGV[4])
 return {'ok'}
 "#;
 
@@ -5775,7 +5805,7 @@ if redis.call('EXISTS', KEYS[7]) == 1 then return {'service_exists'} end
 if group_index and KEYS[9] then redis.call('SADD', KEYS[9], ARGV[4]) end
 redis.call('HSET', KEYS[7], 'tenant_id', ARGV[3], 'device_id', ARGV[4], 'service_id', ARGV[5], 'service_type', ARGV[6], 'display_name', ARGV[7], 'capabilities', ARGV[8], 'version', '1', 'active', '1')
 redis.call('SADD', KEYS[8], ARGV[5])
-commit_generation(KEYS[4], next_generation, group_index)
+commit_generation(KEYS[4], next_generation, group_index, 'kept')
 return {'ok'}
 "#;
 

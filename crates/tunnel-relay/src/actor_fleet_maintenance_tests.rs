@@ -29,6 +29,7 @@ fn epoch_key(index: usize) -> MaintenanceEpochKey {
         scope: key(index).scope(),
         last_lease_renewal: Instant::now(),
         owner_write_unknown: false,
+        settled: false,
     }
 }
 
