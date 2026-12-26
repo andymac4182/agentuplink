@@ -239,8 +239,16 @@ const AUTHORIZATION_CONNECTIONS: usize = 4;
 /// maintains per tick, so the lane count is a transport choice, not a
 /// concurrency limit.
 const MAINTENANCE_CONNECTIONS: usize = 2;
+/// Physical connections for owner claims and releases.  Redis reads one TLS
+/// record of about ten claims from each connection and then saves them all at
+/// once, so with one connection a disk that takes 10 ms admitted about 650
+/// devices a second (M6-C916).  A device always has the same one, which keeps
+/// its release before its next claim.  A renewal names the exact token, so one
+/// that arrives after the release renews nothing.
+const OWNER_CONNECTIONS: usize = 4;
 /// Every lane opened after the primary connection, for diagnostics.
-const LANE_CONNECTIONS: usize = AUTHORIZATION_CONNECTIONS + MAINTENANCE_CONNECTIONS;
+const LANE_CONNECTIONS: usize =
+    AUTHORIZATION_CONNECTIONS + MAINTENANCE_CONNECTIONS + OWNER_CONNECTIONS;
 /// How far a caller's clock may run *ahead* of the authority before a
 /// timestamped read is refused. This is the genuine clock-skew direction: the
 /// scripts evaluate validity at `math.max(caller_at, now)`, so a caller ahead of
@@ -326,6 +334,8 @@ pub struct RedisCatalog {
     /// authority deadline observed there must mean the authority stalled.
     maintenance_connections: Arc<Vec<AuthorityLane>>,
     maintenance_next: Arc<AtomicUsize>,
+    /// One for each part of the devices.
+    owner_connections: Arc<Vec<AuthorityLane>>,
     renewals: renewals::Renewals,
     namespace: String,
     prefix: String,
@@ -677,6 +687,8 @@ impl RedisCatalog {
         let maintenance_connections =
             open_lanes(1 + AUTHORIZATION_CONNECTIONS, MAINTENANCE_CONNECTIONS).await?;
         let maintenance_connections = Arc::new(maintenance_connections);
+        let first_owner = 1 + AUTHORIZATION_CONNECTIONS + MAINTENANCE_CONNECTIONS;
+        let owner_connections = open_lanes(first_owner, OWNER_CONNECTIONS).await?;
         let maintenance_next = Arc::new(AtomicUsize::new(0));
         let renewals = renewals::Renewals::start(
             Arc::clone(&maintenance_connections),
@@ -696,6 +708,7 @@ impl RedisCatalog {
             authorization_next: Arc::new(AtomicUsize::new(0)),
             maintenance_connections,
             maintenance_next,
+            owner_connections: Arc::new(owner_connections),
             renewals,
             namespace: namespace.to_owned(),
             prefix: format!("tunnel-catalog:{namespace}:"),
@@ -1980,11 +1993,15 @@ impl RedisCatalog {
     /// [`CatalogError::WriteOutcomeUnknown`], never a replay.
     async fn eval_owner_write<T: FromRedisValue>(
         &self,
+        device_id: Uuid,
         script: &str,
         keys: &[String],
         args: &[String],
     ) -> Result<T, CatalogError> {
-        self.connection.query_eval(script, keys, args, true).await
+        let lane = device_id.as_u128() % self.owner_connections.len() as u128;
+        self.owner_connections[lane as usize]
+            .query_eval(script, keys, args, true)
+            .await
     }
 
     /// Run a catalog mutation on the catalog lane with the lost-reply
@@ -3364,6 +3381,7 @@ impl Catalog for RedisCatalog {
         let lease_us = datetime_micros(request.lease_expires_at)?;
         let reply: Vec<String> = self
             .eval_owner_write(
+                request.device_id,
                 &format!("{LUA_DECIMAL_HELPERS}{SCRIPT_CLAIM_OWNER_BODY}"),
                 &[
                     self.owner_key(incarnation, request.tenant_id, request.device_id),
@@ -3460,6 +3478,7 @@ impl Catalog for RedisCatalog {
         validate_identifier(&token.session_id, MAX_IDENTIFIER_BYTES)?;
         let reply: Vec<String> = self
             .eval_owner_write(
+                token.device_id,
                 SCRIPT_RELEASE_OWNER,
                 &[
                     self.owner_key(incarnation, token.tenant_id, token.device_id),
