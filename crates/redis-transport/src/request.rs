@@ -1,0 +1,598 @@
+//! Commands, written as they go on the wire, and the parcel they travel in.
+//!
+//! One buffer takes a command to the connection and its answer back.  The
+//! buffer, and the way back, are kept for the next command of the same
+//! thread, so a command on a warm thread allocates nothing.
+
+use std::{
+    cell::RefCell,
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use tokio::{
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    time::Instant,
+};
+
+use crate::{
+    error::Error,
+    reply::{Value, Values},
+};
+
+/// Room for `*<count>\r\n` with one digit, which most commands have.
+const HEAD: usize = 4;
+/// Parcels a thread keeps for its next commands.
+const KEPT: usize = 32;
+/// A buffer that has grown beyond this is not kept.
+pub(crate) const KEPT_BYTES: usize = 16 * 1024;
+
+/// What goes to the connection's task and comes back.
+pub(crate) struct Parcel {
+    /// The command, and on the way back Redis's answer.
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) commands: usize,
+    pub(crate) deadline: Instant,
+    pub(crate) outcome: Result<(), Error>,
+    /// Set in the step that hands the command to the connection.
+    pub(crate) sent: Arc<AtomicBool>,
+    back: UnboundedSender<Box<Parcel>>,
+}
+
+impl Parcel {
+    /// Whether nobody waits for the answer any more.
+    pub(crate) fn abandoned(&self) -> bool {
+        self.back.is_closed()
+    }
+
+    pub(crate) fn go_back(self: Box<Self>, outcome: Result<(), Error>) {
+        let mut parcel = self;
+        parcel.outcome = outcome;
+        let back = parcel.back.clone();
+        // Refused if the caller has gone, and then nobody needs it.
+        let _ = back.send(parcel);
+    }
+}
+
+/// A caller's side: its parcel when that is here, and where it comes back.
+pub(crate) struct Caller {
+    parcel: Option<Box<Parcel>>,
+    answers: UnboundedReceiver<Box<Parcel>>,
+    sent: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static CALLERS: RefCell<Vec<Caller>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Caller {
+    fn take() -> Self {
+        CALLERS
+            .try_with(|kept| kept.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(Self::new)
+    }
+
+    fn new() -> Self {
+        let (back, answers) = unbounded_channel();
+        let sent = Arc::new(AtomicBool::new(false));
+        Self {
+            parcel: Some(Box::new(Parcel {
+                bytes: Vec::with_capacity(512),
+                commands: 0,
+                deadline: Instant::now(),
+                outcome: Ok(()),
+                sent: Arc::clone(&sent),
+                back,
+            })),
+            answers,
+            sent,
+        }
+    }
+
+    /// Give the parcel away and wait until it comes back.  `None` if whoever
+    /// had it is gone.
+    pub(crate) async fn come_back(&mut self) -> Option<&mut Parcel> {
+        let parcel = self.answers.recv().await?;
+        Some(self.parcel.insert(parcel))
+    }
+
+    pub(crate) fn hand_over(&mut self, deadline: Instant) -> Option<Box<Parcel>> {
+        let mut parcel = self.parcel.take()?;
+        parcel.deadline = deadline;
+        self.sent.store(false, Ordering::Relaxed);
+        Some(parcel)
+    }
+
+    /// Whether the command had left.  Only for a caller whose parcel is lost.
+    pub(crate) fn had_left(&self) -> bool {
+        self.sent.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn put_back(&mut self, parcel: Box<Parcel>) {
+        self.parcel = Some(parcel);
+    }
+
+    pub(crate) fn parcel_mut(&mut self) -> Option<&mut Parcel> {
+        self.parcel.as_deref_mut()
+    }
+
+    /// Keep the caller for the next command of this thread.
+    pub(crate) fn keep(mut self) {
+        let Some(parcel) = self.parcel_mut() else {
+            return;
+        };
+        parcel.bytes.clear();
+        if parcel.bytes.capacity() > KEPT_BYTES {
+            parcel.bytes = Vec::with_capacity(512);
+        }
+        let _ = CALLERS.try_with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if kept.len() < KEPT {
+                kept.push(self);
+            }
+        });
+    }
+}
+
+/// One Redis command, or several that go one after the other in one piece.
+///
+/// `Debug` shows numbers and never an argument, which can hold a key, a
+/// script or a password.
+pub struct Request {
+    caller: Option<Caller>,
+    /// Where the last command begins, and its arguments so far.
+    head: usize,
+    arguments: usize,
+}
+
+/// Where a command may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    /// On any connection, beside the commands of others.
+    Shared,
+    /// On a connection its caller has alone: it blocks, or it belongs to a
+    /// transaction or to the writes that went before it on that connection.
+    Leased,
+    /// Only while a connection is being set up.  Afterwards it would change
+    /// what the connection is for everybody who uses it later.
+    Setup,
+    /// Nowhere: it changes how replies come, which this crate relies on.
+    Refused,
+}
+
+impl Request {
+    /// A command by its name, for example `GET`.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        let mut request = Self {
+            caller: Some(Caller::take()),
+            head: 0,
+            arguments: 0,
+        };
+        request.begin();
+        request.arg(name)
+    }
+
+    /// One more command after this one.  Nobody else's comes in between, but
+    /// Redis can run other connections' commands there.
+    #[must_use]
+    pub fn and(mut self, name: &str) -> Self {
+        self.finish();
+        self.begin();
+        self.arg(name)
+    }
+
+    /// The same command with one more argument.
+    #[must_use]
+    pub fn arg(mut self, argument: impl AsRef<[u8]>) -> Self {
+        self.push(argument.as_ref());
+        self
+    }
+
+    /// The same command with these arguments added.
+    #[must_use]
+    pub fn args<A: AsRef<[u8]>>(mut self, arguments: impl IntoIterator<Item = A>) -> Self {
+        for argument in arguments {
+            self.push(argument.as_ref());
+        }
+        self
+    }
+
+    /// The same command with a number added.
+    #[must_use]
+    pub fn number(self, number: i64) -> Self {
+        // An i64 has at most twenty characters.
+        let mut digits = [0; 20];
+        let mut rest = digits.as_mut_slice();
+        let _ = write!(rest, "{number}");
+        let length = 20 - rest.len();
+        self.arg(&digits[..length])
+    }
+
+    fn parcel(&mut self) -> Option<&mut Parcel> {
+        self.caller.as_mut()?.parcel_mut()
+    }
+
+    fn begin(&mut self) {
+        self.arguments = 0;
+        let mut head = 0;
+        if let Some(parcel) = self.parcel() {
+            head = parcel.bytes.len();
+            parcel.bytes.extend_from_slice(b"*0\r\n");
+            parcel.commands = if head == 0 { 1 } else { parcel.commands + 1 };
+        }
+        self.head = head;
+    }
+
+    fn push(&mut self, argument: &[u8]) {
+        self.arguments += 1;
+        if let Some(parcel) = self.parcel() {
+            let bytes = &mut parcel.bytes;
+            bytes.reserve(argument.len() + 5 + digits(argument.len()));
+            bytes.push(b'$');
+            push_number(bytes, argument.len());
+            bytes.extend_from_slice(b"\r\n");
+            bytes.extend_from_slice(argument);
+            bytes.extend_from_slice(b"\r\n");
+        }
+    }
+
+    /// Write the count of the last command where it belongs.
+    fn finish(&mut self) {
+        let (head, arguments) = (self.head, self.arguments);
+        let Some(parcel) = self.parcel() else {
+            return;
+        };
+        if arguments < 10 {
+            // One digit, always there.
+            parcel.bytes[head + 1] = b'0' + arguments as u8;
+        } else {
+            let mut count = Vec::new();
+            push_number(&mut count, arguments);
+            let _ = parcel.bytes.splice(head + 1..head + 2, count);
+        }
+    }
+
+    /// The whole request, ready to go.
+    pub(crate) fn close(mut self) -> Option<Caller> {
+        self.finish();
+        self.caller.take()
+    }
+
+    /// Nothing to send: it asks the connection's task to end.
+    pub(crate) fn end() -> Option<Caller> {
+        let mut caller = Caller::take();
+        caller.parcel_mut()?.commands = 0;
+        Some(caller)
+    }
+
+    /// Where all of its commands may run, by their names in any case.
+    ///
+    /// A command this crate does not know counts as [`Place::Shared`].  The
+    /// tests compare the names here with what a Redis says of itself.
+    #[must_use]
+    pub fn place(&self) -> Place {
+        let parcel = self
+            .caller
+            .as_ref()
+            .and_then(|caller| caller.parcel.as_deref());
+        let Some(parcel) = parcel else {
+            return Place::Refused;
+        };
+        if parcel.commands == 1 {
+            // Its head is not written yet, and nothing after it needs it.
+            return place_of(Arguments(&parcel.bytes[HEAD..]));
+        }
+        // The last one's count is not written yet either.
+        let earlier = Values::new(&parcel.bytes[..self.head], parcel.commands - 1);
+        let mut place = place_of(Arguments(&parcel.bytes[self.head + HEAD..]));
+        for command in earlier {
+            if let Value::Array(words) = command {
+                let words = words.filter_map(|word| match word {
+                    Value::Bulk(word) => Some(word),
+                    _ => None,
+                });
+                place = place.max(place_of(words));
+            }
+        }
+        place
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        if let Some(caller) = self.caller.take() {
+            caller.keep();
+        }
+    }
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parcel = self
+            .caller
+            .as_ref()
+            .and_then(|caller| caller.parcel.as_deref());
+        formatter
+            .debug_struct("Request")
+            .field("commands", &parcel.map_or(0, |parcel| parcel.commands))
+            .field("bytes", &parcel.map_or(0, |parcel| parcel.bytes.len()))
+            .finish()
+    }
+}
+
+/// The bulk strings of one command that this module wrote.
+struct Arguments<'a>(&'a [u8]);
+
+impl<'a> Iterator for Arguments<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        let mut values = Values::new(self.0, 1);
+        let Some(Value::Bulk(argument)) = values.next() else {
+            return None;
+        };
+        self.0 = &self.0[digits(argument.len()) + argument.len() + 5..];
+        Some(argument)
+    }
+}
+
+fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
+    let Some(name) = arguments.next() else {
+        return Place::Refused;
+    };
+    let mut upper = [0; 12];
+    let Some(short) = upper.get_mut(..name.len()) else {
+        // The longest names below have 12 letters.
+        return Place::Shared;
+    };
+    short.copy_from_slice(name);
+    short.make_ascii_uppercase();
+    let next_is = |arguments: &mut dyn Iterator<Item = &'a [u8]>, words: &[&str]| {
+        let next = arguments.next().unwrap_or_default();
+        words
+            .iter()
+            .any(|word| next.eq_ignore_ascii_case(word.as_bytes()))
+    };
+    match &*short {
+        b"BLMOVE" | b"BLMPOP" | b"BLPOP" | b"BRPOP" | b"BRPOPLPUSH" | b"BZMPOP" | b"BZPOPMAX"
+        | b"BZPOPMIN" | b"DISCARD" | b"EXEC" | b"MULTI" | b"UNWATCH" | b"WAIT" | b"WAITAOF"
+        | b"WATCH" => Place::Leased,
+        b"XREAD" | b"XREADGROUP" => {
+            let blocks = arguments
+                .take_while(|argument| !argument.eq_ignore_ascii_case(b"STREAMS"))
+                .any(|argument| argument.eq_ignore_ascii_case(b"BLOCK"));
+            if blocks { Place::Leased } else { Place::Shared }
+        }
+        b"AUTH" | b"SELECT" => Place::Setup,
+        b"ASKING" | b"HELLO" | b"MONITOR" | b"PSUBSCRIBE" | b"PSYNC" | b"PUNSUBSCRIBE"
+        | b"QUIT" | b"READONLY" | b"READWRITE" | b"REPLCONF" | b"RESET" | b"SSUBSCRIBE"
+        | b"SUBSCRIBE" | b"SUNSUBSCRIBE" | b"SYNC" | b"UNSUBSCRIBE" => Place::Refused,
+        b"SCRIPT" if next_is(&mut arguments, &["DEBUG"]) => Place::Refused,
+        b"CLIENT" => {
+            let part = arguments.next().unwrap_or_default();
+            let is = |words: &[&str]| {
+                words
+                    .iter()
+                    .any(|word| part.eq_ignore_ascii_case(word.as_bytes()))
+            };
+            // What says something, or acts on another connection.
+            if is(&[
+                "GETNAME",
+                "GETREDIR",
+                "HELP",
+                "ID",
+                "INFO",
+                "KILL",
+                "LIST",
+                "PAUSE",
+                "TRACKINGINFO",
+                "UNBLOCK",
+                "UNPAUSE",
+            ]) {
+                Place::Shared
+            } else if is(&["SETINFO", "SETNAME"]) {
+                Place::Setup
+            } else {
+                Place::Refused
+            }
+        }
+        _ => Place::Shared,
+    }
+}
+
+fn digits(number: usize) -> usize {
+    number.checked_ilog10().unwrap_or(0) as usize + 1
+}
+
+fn push_number(bytes: &mut Vec<u8>, number: usize) {
+    if number < 10 {
+        bytes.push(b'0' + number as u8);
+        return;
+    }
+    let mut text = [0; 20];
+    let mut at = text.len();
+    let mut rest = number;
+    while rest > 0 {
+        at -= 1;
+        text[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    bytes.extend_from_slice(&text[at..]);
+}
+
+/// Redis's answer to a [`Request`], read where it lies.
+pub struct Reply {
+    caller: Option<Caller>,
+}
+
+impl Reply {
+    pub(crate) fn new(caller: Caller) -> Self {
+        Self {
+            caller: Some(caller),
+        }
+    }
+
+    /// The answer to the only command, or to the first of several.
+    #[must_use]
+    pub fn value(&self) -> Value<'_> {
+        self.values().next().unwrap_or(Value::Null)
+    }
+
+    /// The answer to each command, in order.  An error of one of them is its
+    /// own, and the others stand.
+    #[must_use]
+    pub fn values(&self) -> Values<'_> {
+        self.caller
+            .as_ref()
+            .and_then(|caller| caller.parcel.as_deref())
+            .map_or(Values::new(&[], 0), |parcel| {
+                Values::new(&parcel.bytes, parcel.commands)
+            })
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(caller) = self.caller.take() {
+            caller.keep();
+        }
+    }
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.values().fmt(formatter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(request: Request) -> Vec<u8> {
+        let mut caller = request.close().unwrap();
+        let frame = caller.parcel_mut().unwrap().bytes.clone();
+        caller.keep();
+        frame
+    }
+
+    /// The plain way to write a command, to compare with.
+    fn plain(words: &[&[u8]]) -> Vec<u8> {
+        let mut frame = format!("*{}\r\n", words.len()).into_bytes();
+        for word in words {
+            frame.extend_from_slice(format!("${}\r\n", word.len()).as_bytes());
+            frame.extend_from_slice(word);
+            frame.extend_from_slice(b"\r\n");
+        }
+        frame
+    }
+
+    #[test]
+    fn a_frame_is_an_array_of_bulk_strings() {
+        assert_eq!(frame(Request::new("PING")), b"*1\r\n$4\r\nPING\r\n");
+        let request = Request::new("SET").arg(b"\0\r\n\xff").arg("").number(-7);
+        assert_eq!(frame(request), plain(&[b"SET", b"\0\r\n\xff", b"", b"-7"]));
+        for length in [0, 1, 9, 10, 11, 99, 100, 16_384, 99_999, 100_000] {
+            let word = vec![b'x'; length];
+            assert_eq!(
+                frame(Request::new("GET").arg(&word)),
+                plain(&[b"GET", &word])
+            );
+        }
+        for number in [i64::MIN, -1, 0, 9, 10, i64::MAX] {
+            assert_eq!(
+                frame(Request::new("X").number(number)),
+                plain(&[b"X", number.to_string().as_bytes()])
+            );
+        }
+    }
+
+    #[test]
+    fn several_commands_are_one_piece_with_each_its_count() {
+        for count in [0, 7, 8, 9, 98, 99, 998, 999] {
+            let many = vec![b"k".as_slice(); count];
+            let words: Vec<_> = [b"MGET".as_slice()]
+                .into_iter()
+                .chain(many.clone())
+                .collect();
+            let request = Request::new("MGET")
+                .args(&many)
+                .and("PING")
+                .and("MGET")
+                .args(&many);
+            assert_eq!(
+                frame(request),
+                [plain(&words), plain(&[b"PING"]), plain(&words)].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_knows_its_place_in_any_case() {
+        let request = |words: &[&str]| Request::new(words[0]).args(&words[1..]);
+        for (words, expected) in [
+            (&["get", "k"][..], Place::Shared),
+            (&["EVALSHA", "h", "0"], Place::Shared),
+            (
+                &["xRead", "COUNT", "1", "STREAMS", "block", "0"],
+                Place::Shared,
+            ),
+            (&["xRead", "bLock", "0", "STREAMS", "s", "0"], Place::Leased),
+            (
+                &["XREADGROUP", "GROUP", "g", "c", "BLOCK", "0"],
+                Place::Leased,
+            ),
+            (&["wait", "1", "0"], Place::Leased),
+            (&["Watch", "k"], Place::Leased),
+            (&["auth", "secret"], Place::Setup),
+            (&["Select", "1"], Place::Setup),
+            (&["CLIENT", "setname", "x"], Place::Setup),
+            (&["client", "id"], Place::Shared),
+            (&["CLIENT", "REPLY", "OFF"], Place::Refused),
+            (&["CLIENT", "something-new"], Place::Refused),
+            (&["CLIENT"], Place::Refused),
+            (&["SCRIPT", "debug", "YES"], Place::Refused),
+            (&["SCRIPT", "LOAD", "x"], Place::Shared),
+            (&["subscribe", "x"], Place::Refused),
+            (&["sunsubscribe", "x"], Place::Refused),
+            (&["punsubscribe", "x"], Place::Refused),
+            (&["HELLO", "3"], Place::Refused),
+            (&["a-longer-name-than-any"], Place::Shared),
+            (&[""], Place::Shared),
+        ] {
+            assert_eq!(request(words).place(), expected, "{words:?}");
+            // Hidden between harmless ones it is still seen.
+            let between = request(&["GET", "k"]).and(words[0]).args(&words[1..]);
+            assert_eq!(between.place(), expected, "{words:?} last");
+            assert_eq!(between.and("GET").arg("k").place(), expected, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn a_kept_buffer_brings_nothing_along_and_is_not_large() {
+        drop(Request::new("SET").arg("secret").arg(vec![b'x'; 1 << 20]));
+        let mut caller = Caller::take();
+        let parcel = caller.parcel_mut().unwrap();
+        assert!(parcel.bytes.is_empty() && parcel.bytes.capacity() <= KEPT_BYTES);
+        caller.keep();
+        assert_eq!(frame(Request::new("PING")), b"*1\r\n$4\r\nPING\r\n");
+        let kept: Vec<_> = (0..KEPT * 2).map(|_| Request::new("PING")).collect();
+        drop(kept);
+        CALLERS.with(|callers| assert_eq!(callers.borrow().len(), KEPT));
+    }
+
+    #[test]
+    fn debug_shows_no_argument() {
+        let shown = format!("{:?}", Request::new("AUTH").arg("user").arg("hunter2"));
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("user"),
+            "{shown}"
+        );
+    }
+}

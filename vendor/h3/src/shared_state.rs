@@ -14,7 +14,7 @@ use crate::{config::Settings, error::internal_error::ErrorOrigin};
 /// This struct represents the shared state of the h3 connection and the stream structs
 pub struct SharedState {
     /// The settings, sent by the peer
-    settings: OnceLock<Settings>,
+    pub(crate) settings: OnceLock<Settings>,
     /// The connection error
     connection_error: OnceLock<ErrorOrigin>,
     /// The connection is closing

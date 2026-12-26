@@ -934,13 +934,18 @@ async fn a_request_that_finds_no_place_leaves_the_connection_good() -> TestResul
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_given_up_while_it_waits_never_runs() -> TestResult {
     let pki = Pki::new();
-    for carrier in PeerCarrier::ALL {
+    let ways = [false, true].map(|sent| PeerCarrier::ALL.map(|carrier| (carrier, sent)));
+    for (carrier, sent) in ways.into_iter().flatten() {
         let (server, client, _sibling) = with_no_place_left(&pki, carrier).await?;
         let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
         let accepted = |server: &Server| server.stats.snapshot().connections[0].accepted_streams;
         for _ in 0..20 {
             let before = accepted(&server);
-            let waiting = client.open(destination.clone(), post("/count")).await?;
+            let mut waiting = client.open(destination.clone(), post("/count")).await?;
+            if sent {
+                // Only the answer is left to give up.
+                waiting.finish().await?;
+            }
             timeout(PATIENCE, async {
                 while accepted(&server) == before {
                     sleep(Duration::from_micros(200)).await;
@@ -948,7 +953,9 @@ async fn a_request_given_up_while_it_waits_never_runs() -> TestResult {
             })
             .await?;
             let (mut send, mut recv) = waiting.split();
-            send.cancel();
+            if !sent {
+                send.cancel();
+            }
             recv.cancel();
         }
         // Their resets arrive well before the place is free.
@@ -964,7 +971,8 @@ async fn a_request_given_up_while_it_waits_never_runs() -> TestResult {
         })
         .await?;
         sleep(Duration::from_millis(100)).await;
-        assert_eq!(server.counted.load(Ordering::SeqCst), 0, "{carrier}");
+        let counted = server.counted.load(Ordering::SeqCst);
+        assert_eq!(counted, 0, "{carrier}, all sent: {sent}");
         server.stop().await?;
     }
     Ok(())
@@ -1214,6 +1222,52 @@ async fn quic_that_never_gets_to_http3_is_not_chosen() -> TestResult {
         client.shutdown().await?;
     }
     server.stop().await
+}
+
+/// HTTP/3 may send a stream of padding when it has room for one. A peer that
+/// gives none for it is still heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_without_room_for_padding_is_heard() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    for list in [
+        &[PeerCarrier::Http3][..],
+        &[PeerCarrier::Http3, PeerCarrier::Http2][..],
+    ] {
+        let mut quic = pki
+            .identity(&b)
+            .quinn_server_config(pki.ca.pem().as_bytes())?;
+        let mut transport = quinn::TransportConfig::default();
+        // For the control stream and the two of the header compression.
+        transport.max_concurrent_uni_streams(3u8.into());
+        quic.transport_config(Arc::new(transport));
+        let endpoint = quinn::Endpoint::server(quic, "127.0.0.1:0".parse()?)?;
+        let destination = PeerDestination::new(endpoint.local_addr()?, SERVER_NAME);
+        let (closing, close) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let connection = endpoint.accept().await.ok_or("no connection")?.await?;
+            let quic = h3_quinn::Connection::new(connection);
+            let mut http = h3::server::Connection::<_, Bytes>::new(quic).await?;
+            close.await?;
+            http.shutdown(0).await?;
+            while http.accept().await?.is_some() {}
+            TestResult::Ok(())
+        });
+        let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits.clone(), list)?;
+        let handle = timeout(PATIENCE, client.connect(destination)).await??;
+        let _ = closing.send(());
+        let told = async {
+            while handle.open(post("/echo")).await.is_ok() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(3), told).await?;
+        drop(handle);
+        client.shutdown().await?;
+        peer.abort();
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

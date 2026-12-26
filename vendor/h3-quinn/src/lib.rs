@@ -294,6 +294,18 @@ where
     recv: RecvStream,
 }
 
+impl<B: Buf> BidiStream<B> {
+    /// Resolves when the peer wants nothing more from this side: it sent
+    /// STOP_SENDING, or the connection ended. The future does not borrow the
+    /// stream.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + Sync + 'static {
+        let stopped = self.send.stream.stopped();
+        async move {
+            let _ = stopped.await;
+        }
+    }
+}
+
 impl<B> quic::BidiStream<B> for BidiStream<B>
 where
     B: Buf,
