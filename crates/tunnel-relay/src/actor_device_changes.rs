@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use super::{
     Command, DeviceScope, MaintenanceEpochKey, RelayActor, SessionKey, maintenance_recheck_target,
-    send_background_command,
+    send_background_command, wire,
 };
 
 /// How long an answer holds, from when it was asked for: two rounds and a
@@ -123,7 +123,7 @@ impl DeviceWatch {
     /// admitted with.
     pub(super) fn settle(&self, session: &mut Settled, device: &DeviceIdentity) {
         if self.read_under(session) == session.asked && self.last.is_some() {
-            let chance = f64::from(Uuid::new_v4().as_bytes()[0]) / 256.0;
+            let chance = f64::from(wire::random_uuid().as_bytes()[0]) / 256.0;
             let until = Instant::now() + READ_AGAIN + READ_AGAIN_SPREAD.mul_f64(chance);
             session.read = Some((self.era, until, device.expires_at));
         }
