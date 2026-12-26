@@ -1,5 +1,7 @@
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -3229,6 +3231,29 @@ fn parse_uuid(value: &str) -> Result<Uuid, ()> {
     Uuid::parse_str(value).map_err(|_| ())
 }
 
+/// What an upgraded device socket needs. The task of the upgrade keeps room for
+/// it as long as the socket is open, so it is one pointer there.
+struct DeviceSocketSetup {
+    admission: DeviceSocketAdmission,
+    proven: Option<Extension<OnKeyProven>>,
+    state: HttpState,
+}
+
+/// Run a device socket: first its setup, and once that has ended and its
+/// memory is free, the task it answered. `held` is dropped after that task.
+fn run_device_socket<P: Send>(
+    setup: impl Future<Output = Option<(DeviceSocketTask, P)>> + Send,
+) -> impl Future<Output = ()> + Send {
+    let setup = Box::pin(setup);
+    async move {
+        let Some((task, held)) = setup.await else {
+            return;
+        };
+        task.await;
+        drop(held);
+    }
+}
+
 async fn control(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
@@ -3255,28 +3280,33 @@ async fn control(
             Ok(admission) => admission,
             Err(response) => return *response,
         };
+    let max_control_bytes = state.limits.max_control_bytes;
+    let setup = Box::new(DeviceSocketSetup {
+        admission,
+        proven,
+        state,
+    });
     upgrade
         .protocols([accepted_subprotocol])
         .read_buffer_size(DEVICE_CONTROL_READ_BYTES)
-        .max_message_size(state.limits.max_control_bytes)
-        .max_frame_size(state.limits.max_control_bytes)
+        .max_message_size(max_control_bytes)
+        .max_frame_size(max_control_bytes)
         .write_buffer_size(0)
         .max_write_buffer_size(MAX_CONTROL_BYTES * 2)
-        .on_upgrade(move |mut socket| async move {
-            let authentication =
-                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Control, None));
-            let Some((identity, _permit)) = authentication.await else {
-                return;
-            };
-            if let Some(Extension(proven)) = proven {
-                proven.notify();
-            }
-            handle_control_ingress(
-                masque::DeviceSocket::WebSocket(Box::new(socket)),
-                identity,
-                state,
-            )
-            .await;
+        .on_upgrade(move |socket| {
+            run_device_socket(async move {
+                let mut socket = Box::new(socket);
+                let (identity, permit) = setup
+                    .admission
+                    .authenticate(&mut socket, DeviceProofRole::Control, None)
+                    .await?;
+                if let Some(Extension(proven)) = setup.proven {
+                    proven.notify();
+                }
+                let socket = masque::DeviceSocket::WebSocket(socket);
+                let task = handle_control_ingress(socket, identity, setup.state).await?;
+                Some((task, permit))
+            })
         })
         .into_response()
 }
@@ -3340,6 +3370,11 @@ async fn data(
             Ok(admission) => admission,
             Err(response) => return *response,
         };
+    let setup = Box::new(DeviceSocketSetup {
+        admission,
+        proven,
+        state,
+    });
     upgrade
         .protocols([accepted_subprotocol])
         .read_buffer_size(DEVICE_DATA_READ_BYTES)
@@ -3347,24 +3382,22 @@ async fn data(
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
         .write_buffer_size(0)
         .max_write_buffer_size(tunnel_protocol::MAX_FRAME_LEN * 2)
-        .on_upgrade(move |mut socket| async move {
-            // The ticket the upgrade carried is part of a key proof's signed
-            // bytes, so a proof cannot be moved to another ticket.
-            let authentication =
-                Box::pin(admission.authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket)));
-            let Some((identity, _permit)) = authentication.await else {
-                return;
-            };
-            if let Some(Extension(proven)) = proven {
-                proven.notify();
-            }
-            handle_data_ingress(
-                masque::DeviceSocket::WebSocket(Box::new(socket)),
-                identity,
-                ticket,
-                state,
-            )
-            .await;
+        .on_upgrade(move |socket| {
+            run_device_socket(async move {
+                let mut socket = Box::new(socket);
+                // The ticket the upgrade carried is part of a key proof's signed
+                // bytes, so a proof cannot be moved to another ticket.
+                let (identity, permit) = setup
+                    .admission
+                    .authenticate(&mut socket, DeviceProofRole::Data, Some(&ticket))
+                    .await?;
+                if let Some(Extension(proven)) = setup.proven {
+                    proven.notify();
+                }
+                let socket = masque::DeviceSocket::WebSocket(socket);
+                let task = handle_data_ingress(socket, identity, ticket, setup.state).await?;
+                Some((task, permit))
+            })
         })
         .into_response()
 }
@@ -3677,54 +3710,64 @@ async fn cluster_readiness_gate(
 /// The steps before a socket serves, and the ways to serve it, are futures of
 /// their own here and in what this calls. Otherwise each of tens of thousands
 /// of idle sockets keeps room for the largest of them.
+/// What is left to do for a device socket once it is set up. The caller runs
+/// it after the setup has ended, so an idle socket keeps no room for the steps
+/// that led to it.
+type DeviceSocketTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Take a value out of its box and free the box now. An argument of an async
+/// function is otherwise kept twice for as long as the function runs.
+fn unbox<T>(value: Box<T>) -> T {
+    *value
+}
+
 async fn handle_control_ingress(
     mut socket: masque::DeviceSocket,
     identity: TlsIdentity,
     state: HttpState,
-) {
+) -> Option<DeviceSocketTask> {
     match Box::pin(remote_device_route(&state, &identity, true)).await {
         Ok(Some((peer, route))) => {
-            // The forwarded attach is answered on its own request stream, and
-            // a duplicate exact-scope owner is answered `409 CONFLICT`.  That
-            // is the same refusal the owner-local path closes with
-            // `OWNER_BUSY`, so the device must see the same typed, bounded,
-            // non-retryable close whichever relay it reached.  Dropping the
-            // status here left a remote duplicate claim reporting an untyped
-            // transport failure while a local one reported the exact terminal
-            // diagnostic, for the same condition.
-            let device = identity.role_id().to_owned();
-            let forwarded = Box::pin(handle_remote_device_control(
-                &mut socket,
-                identity,
-                peer,
-                route,
-            ))
-            .await;
-            if let Err(error) = forwarded {
-                // M6-C38/M6-C43: every owner refusal no retry can fix reaches
-                // the device typed, exactly as the owner-local path closes it.
-                if let Some((close, refusal)) = remote_control_refusal_close(&error) {
-                    log_device_refusal("control_forwarded", refusal, &device);
-                    let _ = send_device_socket(&mut socket, close).await;
+            return Some(Box::pin(async move {
+                // The forwarded attach is answered on its own request stream, and
+                // a duplicate exact-scope owner is answered `409 CONFLICT`.  That
+                // is the same refusal the owner-local path closes with
+                // `OWNER_BUSY`, so the device must see the same typed, bounded,
+                // non-retryable close whichever relay it reached.  Dropping the
+                // status here left a remote duplicate claim reporting an untyped
+                // transport failure while a local one reported the exact terminal
+                // diagnostic, for the same condition.
+                let device = identity.role_id().to_owned();
+                let forwarded = Box::pin(handle_remote_device_control(
+                    &mut socket,
+                    identity,
+                    peer,
+                    route,
+                ))
+                .await;
+                if let Err(error) = forwarded {
+                    // M6-C38/M6-C43: every owner refusal no retry can fix reaches
+                    // the device typed, exactly as the owner-local path closes it.
+                    if let Some((close, refusal)) = remote_control_refusal_close(&error) {
+                        log_device_refusal("control_forwarded", refusal, &device);
+                        let _ = send_device_socket(&mut socket, close).await;
+                    }
+                    tracing::debug!(?error, "remote device control forwarding stopped");
                 }
-                tracing::debug!(?error, "remote device control forwarding stopped");
-            }
+            }));
         }
         Ok(None) => {
             if !cluster_is_ready(&state) {
                 let _ = send_device_socket(&mut socket, Message::Close(None)).await;
-                return;
+                return None;
             }
-            let control_attach_barrier = state.control_attach_barrier.clone();
-            let operation_timeout = state.limits.operation_timeout;
-            Box::pin(handle_control(
+            return Some(Box::pin(handle_control(Box::new(ControlSocket {
                 socket,
                 identity,
-                state.handle,
-                control_attach_barrier,
-                operation_timeout,
-            ))
-            .await;
+                control_attach_barrier: state.control_attach_barrier,
+                operation_timeout: state.limits.operation_timeout,
+                handle: state.handle,
+            }))));
         }
         Err(DeviceRouteError::UnknownCredential) => {
             // M6-C43: the owner-local path's identity refusal, on the cluster
@@ -3738,6 +3781,7 @@ async fn handle_control_ingress(
             let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
+    None
 }
 
 async fn handle_data_ingress(
@@ -3745,28 +3789,36 @@ async fn handle_data_ingress(
     identity: TlsIdentity,
     ticket: String,
     state: HttpState,
-) {
+) -> Option<DeviceSocketTask> {
     match Box::pin(remote_device_route(&state, &identity, false)).await {
         Ok(Some((peer, route))) => {
             let forwarded = Box::pin(handle_remote_device_data(
                 socket, identity, ticket, peer, route,
             ));
-            if let Err(error) = forwarded.await {
-                tracing::debug!(?error, "remote device data forwarding stopped");
-            }
+            return Some(Box::pin(async move {
+                if let Err(error) = forwarded.await {
+                    tracing::debug!(?error, "remote device data forwarding stopped");
+                }
+            }));
         }
         Ok(None) => {
             if !cluster_is_ready(&state) {
                 let _ = send_device_socket(&mut socket, Message::Close(None)).await;
-                return;
+                return None;
             }
-            Box::pin(handle_data(socket, identity, ticket, state.handle)).await;
+            return Some(Box::pin(handle_data(Box::new(DataSocket {
+                socket,
+                identity,
+                ticket,
+                handle: state.handle,
+            }))));
         }
         Err(error) => {
             tracing::debug!(?error, "device data owner lookup failed");
             let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
+    None
 }
 
 fn is_no_live_owner(error: &PeerRuntimeError) -> bool {
@@ -5355,13 +5407,23 @@ async fn handle_peer_consumer_stream(
     result
 }
 
-async fn handle_control(
-    mut socket: masque::DeviceSocket,
+/// What [`handle_control`] starts with.
+struct ControlSocket {
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     handle: RelayHandle,
     control_attach_barrier: Option<Arc<ControlAttachBarrier>>,
     operation_timeout: Duration,
-) {
+}
+
+async fn handle_control(start: Box<ControlSocket>) {
+    let ControlSocket {
+        mut socket,
+        identity,
+        handle,
+        control_attach_barrier,
+        operation_timeout,
+    } = unbox(start);
     let first = match timeout(Duration::from_secs(10), socket.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => text,
         _ => return,
@@ -5373,7 +5435,7 @@ async fn handle_control(
     // Fixture-only seam strictly between the device's HELLO and the
     // registration that produces its WELCOME.  Absent on every ordinary path.
     if let Some(barrier) = control_attach_barrier.as_ref() {
-        barrier.wait_before_control_attach(operation_timeout).await;
+        Box::pin(barrier.wait_before_control_attach(operation_timeout)).await;
     }
     let device = identity.role_id().to_owned();
     let registration = match Box::pin(handle.register_control(identity, hello)).await {
@@ -5397,7 +5459,8 @@ async fn handle_control(
     let max_roster_entries = registration.max_roster_entries;
     let mut cleanup = handle.control_cleanup_guard(key.clone(), registration.place);
     if !send_device_socket(&mut socket, Message::Text(registration.welcome.into())).await {
-        finish_control_task(&handle, key, TaskClosureCause::WriteFailed, &mut cleanup).await;
+        let failed = TaskClosureCause::WriteFailed;
+        Box::pin(finish_control_task(&handle, key, failed, &mut cleanup)).await;
         return;
     }
     let mut rx = registration.rx;
@@ -5486,7 +5549,13 @@ async fn handle_control(
     // The actor may still hold a sender until it processes the disconnect.
     rx.close();
     while rx.try_recv().is_ok() {}
-    finish_control_task(&handle, key, closure_cause, &mut cleanup).await;
+    Box::pin(finish_control_task(
+        &handle,
+        key,
+        closure_cause,
+        &mut cleanup,
+    ))
+    .await;
 }
 
 /// Task row M6-C68: the idle deadline of one device control socket.
@@ -5577,12 +5646,21 @@ async fn finish_control_task(
     }
 }
 
-async fn handle_data(
-    mut socket: masque::DeviceSocket,
+/// What [`handle_data`] starts with.
+struct DataSocket {
+    socket: masque::DeviceSocket,
     identity: TlsIdentity,
     ticket: String,
     handle: RelayHandle,
-) {
+}
+
+async fn handle_data(start: Box<DataSocket>) {
+    let DataSocket {
+        mut socket,
+        identity,
+        ticket,
+        handle,
+    } = unbox(start);
     let path = match &socket {
         masque::DeviceSocket::WebSocket(_) => DataPath::WebSocket,
         masque::DeviceSocket::Masque(_) => DataPath::Masque,
@@ -5723,7 +5801,13 @@ async fn handle_data(
         // No Close and no flush: either could wait on the same full buffer.
         drop(socket);
     }
-    finish_data_task(&handle, &mut registration, closure_cause, &mut cleanup).await;
+    Box::pin(finish_data_task(
+        &handle,
+        &mut registration,
+        closure_cause,
+        &mut cleanup,
+    ))
+    .await;
 }
 
 /// EC-061: the single exit of the owner-local data carrier task.

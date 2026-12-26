@@ -194,9 +194,9 @@ pub(super) fn handler(state: HttpState) -> tunnel_masque::Handler {
         move |incoming: tunnel_masque::Incoming| -> Pin<Box<dyn Future<Output = ()> + Send>> {
             let state = state.clone();
             let pool = pool.clone();
-            Box::pin(async move {
-                handle_incoming(incoming, state, pool).await;
-            })
+            Box::pin(super::run_device_socket(handle_incoming(
+                incoming, state, pool,
+            )))
         },
     );
     handler
@@ -206,12 +206,12 @@ async fn handle_incoming(
     incoming: tunnel_masque::Incoming,
     state: HttpState,
     pool: Option<Arc<Semaphore>>,
-) {
+) -> Option<(super::DeviceSocketTask, Option<OwnedSemaphorePermit>)> {
     // Match the device WebSocket middleware: readiness is checked before
     // accepting the carrier and before the data ticket can be consumed.
     if !cluster_is_ready(&state) {
         let _ = incoming.reject(503).await;
-        return;
+        return None;
     }
 
     // `Incoming` is produced only after mTLS, but keep the role check at this
@@ -220,7 +220,7 @@ async fn handle_incoming(
     let identity = incoming.identity().clone();
     if !identity.role().is_device() {
         let _ = incoming.reject(401).await;
-        return;
+        return None;
     }
 
     let ticket = incoming.ticket().map(str::to_owned);
@@ -231,11 +231,11 @@ async fn handle_incoming(
         tunnel_masque::Role::Data => {
             let Some(ticket) = ticket.as_deref() else {
                 let _ = incoming.reject(401).await;
-                return;
+                return None;
             };
             if ticket.is_empty() || ticket.len() > MAX_CONTROL_BYTES.saturating_sub(7) {
                 let _ = incoming.reject(401).await;
-                return;
+                return None;
             }
             (tunnel_masque::Role::Data, tunnel_protocol::MAX_FRAME_LEN)
         }
@@ -256,7 +256,7 @@ async fn handle_incoming(
         Ok(admission) => admission,
         Err(_) => {
             let _ = incoming.reject(429).await;
-            return;
+            return None;
         }
     };
 
@@ -281,20 +281,20 @@ async fn handle_incoming(
         Ok(socket) => socket,
         Err(error) => {
             tracing::debug!(?error, "MASQUE device socket acceptance failed");
-            return;
+            return None;
         }
     };
 
     let socket = DeviceSocket::Masque(socket);
     match role {
         tunnel_masque::Role::Control => {
-            Box::pin(handle_control_ingress(socket, identity, state)).await;
+            Box::pin(handle_control_ingress(socket, identity, state)).await
         }
         tunnel_masque::Role::Data => {
-            let Some(ticket) = ticket else { return };
-            Box::pin(handle_data_ingress(socket, identity, ticket, state)).await;
+            Box::pin(handle_data_ingress(socket, identity, ticket?, state)).await
         }
     }
+    .map(|task| (task, credit))
 }
 
 #[cfg(test)]

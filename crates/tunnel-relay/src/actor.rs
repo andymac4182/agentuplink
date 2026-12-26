@@ -6232,29 +6232,37 @@ impl RelayHandle {
         Ok(registration)
     }
 
-    pub(crate) async fn inbound_control(
+    /// Queue one command once the mailbox has a place for it.
+    ///
+    /// `mpsc::Sender::send` keeps room for the largest [`Command`] several
+    /// times over, and a socket task keeps room for its largest wait as long
+    /// as it lives. This keeps only what `command` holds.
+    fn queue<'a>(
+        &'a self,
+        command: impl FnOnce() -> Command + Send + 'a,
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + 'a {
+        async move {
+            let place = self.tx.reserve().await.map_err(|_| RelayError::Shutdown)?;
+            place.send(command());
+            Ok(())
+        }
+    }
+
+    pub(crate) fn inbound_control(
         &self,
         key: SessionKey,
         message: ControlMessage,
-    ) -> Result<(), RelayError> {
-        self.tx
-            .send(Command::InboundControl { key, message })
-            .await
-            .map_err(|_| RelayError::Shutdown)
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
+        self.queue(move || Command::InboundControl { key, message })
     }
 
-    pub(crate) async fn inbound_data(
+    pub(crate) fn inbound_data(
         &self,
         carrier: CarrierKey,
         bytes: impl AsRef<[u8]>,
-    ) -> Result<(), RelayError> {
-        self.tx
-            .send(Command::InboundData {
-                carrier,
-                prepared: prepare_carrier_data(bytes),
-            })
-            .await
-            .map_err(|_| RelayError::Shutdown)
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
+        let prepared = prepare_carrier_data(bytes);
+        self.queue(move || Command::InboundData { carrier, prepared })
     }
 
     pub(crate) async fn disconnect_control(&self, key: SessionKey) -> bool {
