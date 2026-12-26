@@ -11,17 +11,27 @@
 //! Each caller has the reply to its own command, an error included, and
 //! nothing is sent twice.  What bounds a caller's wait is its own deadline:
 //! up to [`QUEUE`] commands can be ahead of it, and large ones take a batch
-//! each.  A command whose deadline has passed is not sent.
+//! each.  A command whose deadline has passed is not sent.  The last look at
+//! that is in the same step that hands the command to redis-rs, with nothing
+//! awaited in between.  What redis-rs then needs to write it is not known
+//! here, so from that step on its outcome counts as unknown.
 //!
 //! One task owns the connection.  It gives the connection up when Redis has
 //! owed an answer and sent none for [`REDIS_OPERATION_TIMEOUT`], whether or
-//! not a caller still waits.  Redis answers a batch in one write, so a part of
+//! not a caller still waits.  [`HANDOVER`] before that nobody new is given
+//! the connection, and those that wait on it still have their answer if it
+//! comes.  Redis answers a batch in one write, so a part of
 //! its replies followed by silence counts as silence, and its callers hear
 //! that the outcome is unknown.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
+use std::{
+    future::{Future, poll_fn},
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    task::Poll,
 };
 
 use redis::{
@@ -47,7 +57,9 @@ const BYTES: usize = 16 * 1024;
 /// Commands that wait here.  More of them wait to get in, each under its own
 /// deadline and before a copy of it is made.
 const QUEUE: usize = 256;
-/// A caller's deadline runs from a moment before its command is sent.
+/// A caller's deadline runs from a moment before its command is sent, so the
+/// caller that times out sees a little less silence than the whole limit.  It
+/// must not leave the connection it saw hang to the next one.
 const HANDOVER: Duration = Duration::from_millis(50);
 
 /// Whether a command has left, decided once, by whoever comes first: the
@@ -235,13 +247,30 @@ async fn run(
                 if batch.is_empty() {
                     continue;
                 }
-                if sent.is_empty() {
-                    silent.send_replace(Some(Instant::now()));
+                // Hands the commands to redis-rs here and now, and not when
+                // a task of its own first runs.
+                let mut sending = Box::pin(send(connection.clone(), batch, hung.subscribe()));
+                match poll_once(sending.as_mut()).await {
+                    Poll::Ready(true) => {}
+                    Poll::Ready(false) => return,
+                    Poll::Pending => {
+                        if sent.is_empty() {
+                            silent.send_replace(Some(Instant::now()));
+                        }
+                        sent.spawn(sending);
+                    }
                 }
-                sent.spawn(send(connection.clone(), batch, hung.subscribe()));
             }
         }
     }
+}
+
+/// Poll `future` once, whatever this task has done in its turn so far.
+async fn poll_once<T>(mut future: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Poll<T> {
+    let mut once = std::pin::pin!(tokio::task::unconstrained(poll_fn(|context| {
+        Poll::Ready(future.as_mut().poll(context))
+    })));
+    poll_fn(|context| once.as_mut().poll(context)).await
 }
 
 async fn next(
@@ -255,16 +284,18 @@ async fn next(
 }
 
 /// `first` and what goes in one record with it, without the commands that
-/// were given up.  From here on they count as sent.
+/// were given up.  The rest counts as sent from here on, and the caller hands
+/// it over at once.
 fn gather(
     first: Waiting,
     left_over: &mut Option<Waiting>,
     waiting: &mut mpsc::Receiver<Waiting>,
 ) -> Vec<Waiting> {
-    let now = Instant::now();
     let leaves = |one: &Waiting| {
         !one.reply.is_closed()
-            && one.deadline.is_none_or(|deadline| now < deadline)
+            && one
+                .deadline
+                .is_none_or(|deadline| Instant::now() < deadline)
             && one.ticket.settle(Ticket::SENT)
     };
     let mut bytes = first.work.size();
@@ -608,6 +639,56 @@ mod tests {
         let turns = redis.await.unwrap();
         assert_eq!(turns.iter().sum::<usize>(), answered + unknown + 1);
         assert_eq!(answered + unknown + unsent, 300);
+    }
+
+    /// The last look at a deadline and the hand-over to redis-rs are one step:
+    /// after one turn of the task that owns the connection, a command that
+    /// had time is with redis-rs, and its caller has the answer if that has
+    /// none to give.  One without time was not handed over.
+    #[tokio::test(start_paused = true)]
+    async fn a_command_is_handed_over_in_the_step_that_checks_its_deadline() {
+        for in_time in [true, false] {
+            let (ours, _theirs) = tokio::io::duplex(1024);
+            let info = redis::RedisConnectionInfo::default().set_skip_set_lib_name();
+            let (connection, driver) = MultiplexedConnection::new(&info, ours).await.unwrap();
+            // From here on redis-rs refuses what it is given, and at once.
+            drop(driver);
+            let (commands, waiting) = mpsc::channel(QUEUE);
+            let (reply, mut answer) = oneshot::channel();
+            let ticket = Arc::new(Ticket::default());
+            let mut command = redis::cmd("ECHO");
+            command.arg("word");
+            let deadline = Instant::now() + Duration::from_millis(u64::from(in_time));
+            let sends = commands.try_send(Waiting {
+                work: Work::One(command),
+                deadline: Some(deadline),
+                ticket: Arc::clone(&ticket),
+                reply,
+            });
+            assert!(sends.is_ok());
+            let mut running = Box::pin(run(connection, waiting, watch::Sender::new(None)));
+            assert_eq!(poll_once(running.as_mut()).await.is_ready(), in_time);
+            let error = answer.try_recv().expect("already").expect_err("no Redis");
+            assert_eq!(error.is_timeout(), !in_time, "{error}");
+            assert_eq!(ticket.settle(Ticket::GIVEN_UP), !in_time);
+        }
+    }
+
+    /// Nobody new is given a connection that is about to be given up, and a
+    /// late answer still reaches the caller that waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_just_before_the_end_is_still_an_answer() {
+        let late = REDIS_OPERATION_TIMEOUT - HANDOVER / 2;
+        let (connection, _redis) = connect(late).await;
+        let waits = connection.clone();
+        let caller = tokio::spawn(async move { echo_before(&waits, "late", DEADLINE).await });
+        tokio::time::sleep(REDIS_OPERATION_TIMEOUT - HANDOVER * 2).await;
+        assert!(!connection.is_lost());
+        tokio::time::sleep(HANDOVER + HANDOVER / 4).await;
+        assert!(connection.is_lost());
+        let (answer, sent) = caller.await.unwrap();
+        assert!(sent && answer.unwrap().unwrap() == "late");
+        assert!(!connection.is_lost(), "Redis owes nothing now");
     }
 
     /// A pipeline takes its place in the queue like any command, and keeps its
