@@ -21,6 +21,10 @@ jobs:
   links:
     runs-on: windows-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5]
     defaults:
       run:
         shell: bash
@@ -28,7 +32,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 4
       - run: rustup toolchain install 1.100.1 --profile minimal
       - name: Build
         run: |
@@ -38,31 +42,34 @@ jobs:
             cp "$(sed -n 's/.*(\(.*tunnel_sealed-[^)]*\.exe\)).*/\1/p' build.txt | tail -1 | tr '\\' '/')" "$1"
           }
           build after.exe
-          git show HEAD~2:crates/tunnel-sealed/src/store.rs > crates/tunnel-sealed/src/store.rs
+          git show 9a97fd33~1:crates/tunnel-sealed/src/store.rs > crates/tunnel-sealed/src/store.rs
           touch crates/tunnel-sealed/src/store.rs
           build before.exe
           git checkout -q crates/tunnel-sealed/src/store.rs
           cmp after.exe before.exe && exit 1 || true
       - name: The link tests, many times
+        shell: bash {0}
         run: |
-          count() {
-            fail=0
-            for n in $(seq "$2"); do
-              (cd crates/tunnel-sealed && "../../$1.exe" one_invite its_own_invite same_app invite_at_once used_invite) > "run-$1-$n.txt" 2>&1 || fail=$((fail+1))
+          some() {
+            until=$((SECONDS + $2)) fail=0 runs=0
+            while [ $SECONDS -lt $until ]; do
+              runs=$((runs+1))
+              (cd crates/tunnel-sealed && "../../$1.exe" "${@:3}") > run.txt 2>&1 || fail=$((fail+1))
+              grep -hE "FAILED|left:|right:|panicked" run.txt || true
             done
-            echo "$1: $fail of $2 runs failed"
-            cat run-$1-*.txt | grep -E '^test .*(FAILED|ok)$' | sort | uniq -c
-            grep -hE "left:|right:|Error|kind:|Unavailable" run-$1-*.txt | sort | uniq -c | sort -rn | head -20
+            echo "RESULT $1 ${*:3}: $fail of $runs runs failed"
             return "$fail"
           }
-          count before 8 || true
-          count after 40
-      - name: Every test of the crate, five times
+          some before 60 apps_with_one_invite || true
+          some before 60 its_own_invite || true
+          some after 150 apps_with_one_invite; a=$?
+          some after 150 its_own_invite; b=$?
+          some after 40 store::; c=$?
+          exit $((a+b+c))
+      - name: Every test of the crate
         if: always()
+        shell: bash {0}
         run: |
-          fail=0
-          for n in 1 2 3 4 5; do
-            (cd crates/tunnel-sealed && ../../after.exe) > "all-$n.txt" 2>&1 || fail=1
-            grep -E "FAILED|panicked|left:|right:|test result" "all-$n.txt"
-          done
-          exit $fail
+          (cd crates/tunnel-sealed && ../../after.exe) > all.txt 2>&1; code=$?
+          grep -E "FAILED|panicked|left:|right:|test result" all.txt
+          exit $code
