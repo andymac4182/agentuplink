@@ -2,7 +2,7 @@
 //! the kernel drops what does not fit while its reader is busy.
 
 use aws_lc_rs::hmac;
-use quinn_proto::{ConnectionId, ConnectionIdGenerator, HashedConnectionIdGenerator, InvalidCid};
+use quinn_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
     fmt, io,
@@ -71,22 +71,30 @@ impl fmt::Debug for RestartSecret {
 const RESETS_AT_ONCE: u64 = 16_384;
 const RESETS_A_SECOND: u64 = 8_192;
 
+/// A name is this many random bytes and as many that prove them.
+///
+/// Quinn's own generator has three random bytes.  Among the thousands of
+/// connections of a restarted relay a few then have the name of an old one.
+/// Such a one gets that device's packets, drops them, and the device hears
+/// nothing.
+const ID_PART: usize = 6;
+
 /// Names connections so that the next process knows them for its own, and
 /// lets through no more unknown ones than may be answered.  Quinn asks
 /// `validate` only of a packet that it would answer with a reset.  Its own
 /// limit is one length of time between two answers, which drops nearly all of
 /// a burst.
 struct AnsweredIds {
-    ids: HashedConnectionIdGenerator,
+    ids: hmac::Key,
     since: Instant,
     /// When the allowance is whole again, in nanoseconds after `since`.
     whole_at: AtomicU64,
 }
 
 impl AnsweredIds {
-    fn new(key: u64) -> Self {
+    fn new(ids: hmac::Key) -> Self {
         Self {
-            ids: HashedConnectionIdGenerator::from_key(key),
+            ids,
             since: Instant::now(),
             whole_at: AtomicU64::new(0),
         }
@@ -106,22 +114,29 @@ impl AnsweredIds {
 
 impl ConnectionIdGenerator for AnsweredIds {
     fn generate_cid(&mut self) -> ConnectionId {
-        self.ids.generate_cid()
+        let mut id = [0; 2 * ID_PART];
+        let (random, proof) = id.split_at_mut(ID_PART);
+        aws_lc_rs::rand::fill(random).expect("the system has random bytes");
+        proof.copy_from_slice(&hmac::sign(&self.ids, random).as_ref()[..ID_PART]);
+        ConnectionId::new(&id)
     }
 
     fn validate(&self, cid: &ConnectionId) -> Result<(), InvalidCid> {
-        self.ids.validate(cid)?;
-        self.may_answer(Instant::now())
+        let (random, proof) = cid.split_at_checked(ID_PART).ok_or(InvalidCid)?;
+        let own = hmac::sign(&self.ids, random).as_ref()[..ID_PART] == *proof;
+        // Nothing secret hangs on the time this takes: whoever finds a name
+        // can only use up the allowance, as with one that was given to it.
+        (own && self.may_answer(Instant::now()))
             .then_some(())
             .ok_or(InvalidCid)
     }
 
     fn cid_len(&self) -> usize {
-        self.ids.cid_len()
+        2 * ID_PART
     }
 
     fn cid_lifetime(&self) -> Option<Duration> {
-        self.ids.cid_lifetime()
+        None
     }
 }
 
@@ -132,15 +147,10 @@ fn endpoint_config(restart: Option<&RestartSecret>) -> quinn::EndpointConfig {
     let reset = hmac::Key::new(hmac::HMAC_SHA256, secret.part(b"reset").as_ref());
     // The relay knows a connection ID of its own by a hash with this key, and
     // answers no other.
-    let ids = secret.part(b"connection id");
-    let ids = ids
-        .as_ref()
-        .iter()
-        .take(8)
-        .fold(0, |key, byte| key << 8 | u64::from(*byte));
+    let ids = hmac::Key::new(hmac::HMAC_SHA256, secret.part(b"connection id").as_ref());
     let mut config = quinn::EndpointConfig::new(Arc::new(reset));
     config
-        .cid_generator(move || Box::new(AnsweredIds::new(ids)))
+        .cid_generator(move || Box::new(AnsweredIds::new(ids.clone())))
         .min_reset_interval(Duration::ZERO);
     config
 }
@@ -181,11 +191,29 @@ pub(crate) fn server(
 mod tests {
     use super::*;
 
+    fn key(byte: u8) -> hmac::Key {
+        hmac::Key::new(hmac::HMAC_SHA256, &[byte])
+    }
+
+    /// A packet for an old connection must not reach a new one instead.
+    #[test]
+    fn a_restarted_relay_gives_no_name_a_second_time() {
+        let names = || {
+            let mut ids = AnsweredIds::new(key(7));
+            let names: std::collections::HashSet<_> =
+                (0..50_000).map(|_| ids.generate_cid()).collect();
+            assert_eq!(names.len(), 50_000);
+            assert!(names.iter().take(100).all(|id| ids.validate(id).is_ok()));
+            names
+        };
+        assert!(names().is_disjoint(&names()));
+    }
+
     #[test]
     fn a_full_relay_is_answered_at_once_and_a_flood_is_not() {
-        let mut ids = AnsweredIds::new(7);
+        let mut ids = AnsweredIds::new(key(7));
         let own = ids.generate_cid();
-        let stranger = AnsweredIds::new(8).generate_cid();
+        let stranger = AnsweredIds::new(key(8)).generate_cid();
         // Another relay's names cost none of the allowance.
         for _ in 0..2 * RESETS_AT_ONCE {
             assert!(ids.validate(&stranger).is_err());
