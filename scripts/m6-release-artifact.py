@@ -1652,6 +1652,9 @@ DOCS_SHAPE_ONLY_PERMITTED = {
     # authority; `scripts/m6-redis-restart-verify.sh` runs it against a Redis
     # it restarts, with cargo-built binaries.
     ("tunnel-relay", "rebind-redis-run"),
+    # M6-C900: has every relay read its devices again, through the Redis
+    # authority.
+    ("tunnel-relay", "recheck-devices"),
 }
 #: Flags that make a permitted command runnable offline, so a shape-only
 #: command carrying one is a demoted executable command.
@@ -1682,8 +1685,9 @@ DOCS_PINNED_SECTIONS: dict[str, tuple[int, int, int]] = {
     # runs, one of them a two-line refusal), 9 assertions, and the seven
     # Redis-writing day-2 commands as shape-only.
     # Point the rehearsal configuration at its generated public device CA.
-    # M6-C867 added `set-body-zstd`, which writes to Redis, as shape-only.
-    "2. Credential provisioning": (45, 51, 10),
+    # M6-C867 added `set-body-zstd`, which writes to Redis, as shape-only, and
+    # M6-C900 `recheck-devices`.
+    "2. Credential provisioning": (45, 51, 11),
     # M6-C23 (reconnect): section 3.1's unreachable-relay rehearsal now
     # appends a bounded `[reconnect]` table (`printf`, exit status only) and
     # shows the backoff events of one retry (five assertion lines), then the
