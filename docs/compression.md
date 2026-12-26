@@ -9,6 +9,7 @@ This lists every kind of traffic between an app, the relays and an exit, and say
 | The same, forwarded between relays | Yes, once | The first relay compresses a request and the exit compresses a reply. The relay in between passes the records on as they are. Nothing is packed twice |
 | Images, video, archives, bodies with a `content-encoding` | No | They are small already. The relay does not try |
 | Bodies for an exit less than 2 ms away | No | Compressing costs more time than it saves |
+| Bodies of calls that open while the relay is at least 85% busy | No | The relay has no processor time left for it. [See below](#a-busy-relay) |
 | Pieces under 512 bytes, such as chat tokens | No | There is nothing to gain |
 | Headers, cookies, tokens | Never | They are secrets, and they are short |
 | Sign-in, token and key calls, answers that set a cookie, short answers that say `no-store` | Never | See [below](#why-each-piece-stands-alone) |
@@ -88,10 +89,30 @@ Short runs of December 26, 2026, on one machine with four cores at 2.1 GHz that 
 - **By distance:** it pays or breaks even from about 2 ms, where `http_body_zstd_min_rtt_ms` starts it. An exit about 1.6 ms away got plain bodies in every call, also with 32 calls open. At about 2.2 ms bodies were compressed.
 - **By speed:** it still paid at 2.3 Gbit/s, the fastest the stand-in reached. Nothing here shows what happens at 10 Gbit/s.
 - **By processor:** one core packs 2.6 Gbit/s of JSON in 16 KiB pieces, 1.3 Gbit/s in 1 KiB pieces, and unpacks three times as fast. Bodies that do not shrink cost at most 9% more.
-- **A relay with no processor time left loses.** Held to one core, at no distance and with compression forced, it carried 38% fewer 1 MiB calls and 18% fewer 64 KiB calls. At 4 ms it carried 27% more of the first and 8% fewer of the second. The relay does not notice this by itself. Give it more cores, or turn compression off for the busiest services.
+- **A relay with no processor time left would lose calls**, so it stops compressing. [See below](#a-busy-relay).
 - **The distance is not known at once.** The first Ping goes out 10 seconds after an exit connects. Until then, and for an exit whose control socket reached another relay of the group, bodies are compressed at any distance.
 
 The stand-in sends smaller packets than a real fast network card would, so it makes plain bytes look dearer. On a real link the processor column will be less kind to compression.
+
+### A busy relay
+
+A relay measures how much of the time its runtime's threads have work, every tenth of a second. From 85% on average it opens new calls without compression, in both directions, until the load has fallen below 45%. Calls that are open go on as they began. When one relay passes a call on to another, the first one packs and unpacks, so its load counts and not the other's. `http_body_zstd_max_busy_percent` at the top level of the relay configuration moves the limit. The lower one moves with it. `100` turns the switch off.
+
+Two runs of 4 or 5 seconds each, with compression allowed at any distance, JSON that shrinks to 35%, and no distance between relay and exit:
+
+| Relay | JSON each way, calls open | Plain, calls/s | Compressed | With the switch |
+| --- | --- | ---: | ---: | ---: |
+| One core | 1 MiB, 16 | 107, 127 | 84, 70 | 113, 105 |
+| One core | 64 KiB, 48 | 641, 792 | 635, 685 | 670, 790 |
+| Two cores | 1 MiB, 16 | 127, 130 | 106, 104 | 121, 132 |
+| Two cores | 64 KiB, 48 | 938, 1015 | 848, 960 | 938, 1003 |
+| A fifth of a core, by the system's limit | 64 KiB, 48 | 185, 178 | 161, 155 | 171, 176 |
+
+In each of these runs it switched once, within about a second of full load, and stayed.
+
+- **Many exits signing in** are load too. 1,000 at once kept one core 60% busy and changed nothing. 4,000 at once filled it, and bodies stayed plain for the 7 seconds that this took.
+- **A server slowed from outside** shows as busy once it is full, because a thread that waits for its processor counts as busy. We held a relay to a fifth of a core, with the system's limit and by pausing it, and the signal read 99% at full load both times. Below that it reads too low: at three quarters of what the relay could carry it showed 20% with the limit and 56% with pauses. So on such a server the switch acts only when the relay is full, not shortly before. We have not tried a real AWS server without processor credits.
+- **The price:** while the switch is on, a distant exit gets about three times as many bytes, so a large call over a slow link takes longer.
 
 ## T3 Code
 
