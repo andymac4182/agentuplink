@@ -9,7 +9,7 @@
 //! charged peer record of every stream.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     error::Error,
     fmt,
     future::Future,
@@ -51,7 +51,7 @@ use tunnel_cluster::{
     },
 };
 use tunnel_transport::{
-    PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
+    PeerBodyChunk, PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
     PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerSendBody,
     PeerServerRecv, PeerServerSend, PeerServerStream, PeerSilence, PeerTransportError,
     PeerTransportOpenStage, TlsIdentity,
@@ -2688,15 +2688,19 @@ impl PeerRuntime {
             .open_stream()
             .map_err(PeerFrameError::from)?;
         let mut decoder = PeerRecordDecoder::new(stream_budget.clone());
-        let mut pending = VecDeque::new();
+        let mut unread = None;
         let envelope_record = loop {
-            let Some(chunk) = recv.recv_chunk().await? else {
-                return Err(PeerRuntimeError::Closed);
-            };
-            let records = decoder.push(chunk.as_bytes())?;
-            if !records.is_empty() {
-                pending.extend(records);
-                break pending.pop_front().expect("non-empty record queue");
+            if unread.is_none() {
+                let Some(chunk) = recv.recv_chunk().await? else {
+                    return Err(PeerRuntimeError::Closed);
+                };
+                unread = Some(Unread::from(chunk));
+            }
+            let deadline = record_send_deadline(&stream_budget, None);
+            if let Some(envelope) =
+                decode_when_room(&mut decoder, &mut unread, deadline, None).await?
+            {
+                break envelope;
             }
         };
         if envelope_record.kind() != PeerRecordKind::CompleteControlText {
@@ -2766,7 +2770,7 @@ impl PeerRuntime {
             send,
             recv,
             decoder,
-            pending,
+            unread,
             admission_cancellation,
             _connection_budget: connection_budget,
             _envelope_record: envelope_record,
@@ -2860,12 +2864,26 @@ impl PeerExchange {
                 },
             ));
         }
-        let record = match budget.encode_parts(PeerRecordKind::CompleteControlText, &[&bytes]) {
-            Err(PeerFrameError::Resource(error)) => return Err(full(error)),
+        let deadline = record_send_deadline(&budget, admission_context.as_ref());
+        let record = match encode_when_room(
+            &budget,
+            PeerRecordKind::CompleteControlText,
+            &[&bytes],
+            deadline,
+            admission_context.as_ref(),
+        )
+        .await
+        {
+            Err(PeerRuntimeError::Frame(PeerFrameError::Resource(error))) => {
+                return Err(full(error));
+            }
+            Err(PeerRuntimeError::Transport(PeerTransportError::Timeout)) => {
+                return Err(PeerRuntimeError::Transport(PeerTransportError::Capacity));
+            }
             encoded => encoded?,
         };
         if let Err(error) =
-            send_record(&mut send, &budget, &record, admission_context.as_ref()).await
+            send_record(&mut send, &record, deadline, admission_context.as_ref()).await
         {
             observe_route_error(route_hook.as_ref(), &error).await;
             return Err(error);
@@ -2902,7 +2920,7 @@ impl PeerExchange {
             PeerExchangeRecv {
                 recv,
                 decoder: PeerRecordDecoder::new(budget.clone()),
-                pending: VecDeque::new(),
+                unread: None,
                 response: ResponsePhase::AwaitingHead,
                 budget,
                 admission_cancellation,
@@ -2944,14 +2962,16 @@ impl PeerExchangeSend {
         kind: PeerRecordKind,
         parts: &[&[u8]],
     ) -> Result<(), PeerRuntimeError> {
-        let record = self.budget.encode_parts(kind, parts)?;
-        let result = send_record(
-            &mut self.send,
-            &self.budget,
-            &record,
-            self.admission_context.as_ref(),
-        )
-        .await;
+        let admission = self.admission_context.as_ref();
+        let deadline = record_send_deadline(&self.budget, admission);
+        let encoded = encode_when_room(&self.budget, kind, parts, deadline, admission).await;
+        let result = match encoded {
+            Ok(record) => send_record(&mut self.send, &record, deadline, admission).await,
+            Err(error) => Err(error),
+        };
+        if send_failure_cancels_stream(&result) {
+            self.send.cancel();
+        }
         if let Err(error) = &result {
             observe_route_error(self.route_hook.as_ref(), error).await;
         }
@@ -2997,7 +3017,7 @@ impl ResponsePhase {
 pub struct PeerExchangeRecv {
     recv: PeerClientRecv,
     decoder: PeerRecordDecoder,
-    pending: VecDeque<PeerRecord>,
+    unread: Option<Unread>,
     response: ResponsePhase,
     budget: StreamBudget,
     admission_cancellation: Option<CancellationToken>,
@@ -3104,7 +3124,15 @@ impl PeerExchangeRecv {
             ResponsePhase::Body => {}
         }
         loop {
-            if let Some(record) = self.pending.pop_front() {
+            if self.unread.is_some() {
+                let deadline =
+                    deadline.unwrap_or_else(|| TokioInstant::now() + self.recv.idle_timeout());
+                let admission = self.admission_context.as_ref();
+                let decoded =
+                    decode_when_room(&mut self.decoder, &mut self.unread, deadline, admission);
+                let Some(record) = decoded.await? else {
+                    continue;
+                };
                 if self
                     .admission_cancellation
                     .as_ref()
@@ -3131,7 +3159,7 @@ impl PeerExchangeRecv {
                 self.decoder.finish()?;
                 return classify_clean_peer_eof(self.admission_context.as_ref());
             };
-            self.pending.extend(self.decoder.push(chunk.as_bytes())?);
+            self.unread = Some(chunk.into());
         }
     }
 
@@ -3157,7 +3185,7 @@ pub struct InboundPeerRequest {
     send: PeerServerSend,
     recv: PeerServerRecv,
     decoder: PeerRecordDecoder,
-    pending: VecDeque<PeerRecord>,
+    unread: Option<Unread>,
     admission_cancellation: Option<PeerAdmissionCancellation>,
     _connection_budget: ConnectionBudget,
     _envelope_record: PeerRecord,
@@ -3297,7 +3325,7 @@ impl InboundPeerRequest {
             send,
             recv,
             decoder,
-            pending,
+            unread,
             admission_cancellation,
             _connection_budget,
             _envelope_record,
@@ -3319,7 +3347,7 @@ impl InboundPeerRequest {
                 binding,
                 recv,
                 decoder,
-                pending,
+                unread,
                 admission_cancellation: admission_token,
                 admission_context,
                 _connection_budget,
@@ -3477,14 +3505,19 @@ impl InboundPeerSend {
         kind: PeerRecordKind,
         parts: &[&[u8]],
     ) -> Result<(), PeerRuntimeError> {
-        let record = self.budget.encode_parts(kind, parts)?;
-        send_server_record(
-            &mut self.send,
-            &self.budget,
-            &record,
-            self.admission_context.as_ref(),
-        )
-        .await
+        let admission = self.admission_context.as_ref();
+        let deadline = record_send_deadline(&self.budget, admission);
+        let encoded = encode_when_room(&self.budget, kind, parts, deadline, admission).await;
+        let result = match encoded {
+            Ok(record) => {
+                send_server_chunks(&mut self.send, record.wire(), deadline, admission).await
+            }
+            Err(error) => Err(error),
+        };
+        if send_failure_cancels_stream(&result) {
+            self.send.cancel();
+        }
+        result
     }
 
     /// Finish the response body.
@@ -3506,7 +3539,7 @@ pub struct InboundPeerRecv {
     binding: VerifiedPeerBinding,
     recv: PeerServerRecv,
     decoder: PeerRecordDecoder,
-    pending: VecDeque<PeerRecord>,
+    unread: Option<Unread>,
     admission_cancellation: Option<CancellationToken>,
     admission_context: Option<PeerAdmissionCancellation>,
     _connection_budget: ConnectionBudget,
@@ -3579,7 +3612,15 @@ impl InboundPeerRecv {
             ));
         }
         loop {
-            if let Some(record) = self.pending.pop_front() {
+            if self.unread.is_some() {
+                let deadline =
+                    deadline.unwrap_or_else(|| TokioInstant::now() + self.recv.idle_timeout());
+                let admission = self.admission_context.as_ref();
+                let decoded =
+                    decode_when_room(&mut self.decoder, &mut self.unread, deadline, admission);
+                let Some(record) = decoded.await? else {
+                    continue;
+                };
                 if self
                     .admission_cancellation
                     .as_ref()
@@ -3599,7 +3640,7 @@ impl InboundPeerRecv {
                 self.decoder.finish()?;
                 return classify_clean_peer_eof(self.admission_context.as_ref());
             };
-            self.pending.extend(self.decoder.push(chunk.as_bytes())?);
+            self.unread = Some(chunk.into());
         }
     }
 
@@ -3644,22 +3685,85 @@ fn send_failure_cancels_stream(result: &Result<(), PeerRuntimeError>) -> bool {
 
 async fn send_record(
     send: &mut PeerClientSend,
-    budget: &StreamBudget,
     record: &EncodedRecord,
+    deadline: TokioInstant,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
 ) -> Result<(), PeerRuntimeError> {
-    let deadline = record_send_deadline(budget, admission_cancellation);
     send_client_chunks(send, record.wire(), deadline, admission_cancellation).await
 }
 
-async fn send_server_record(
-    send: &mut PeerServerSend,
+/// Encode one record as soon as its budgets have room for it, until the
+/// deadline of its send.  Nothing of it has been sent when this fails.
+async fn encode_when_room(
     budget: &StreamBudget,
-    record: &EncodedRecord,
+    kind: PeerRecordKind,
+    parts: &[&[u8]],
+    deadline: TokioInstant,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
-) -> Result<(), PeerRuntimeError> {
-    let deadline = record_send_deadline(budget, admission_cancellation);
-    send_server_chunks(send, record.wire(), deadline, admission_cancellation).await
+) -> Result<EncodedRecord, PeerRuntimeError> {
+    let encoded = budget.when_there_is_room(|| budget.encode_parts(kind, parts));
+    within_admission(encoded, deadline, admission_cancellation).await
+}
+
+/// `waiting` for room in the record budgets, until `deadline` or the end of
+/// the admission.
+async fn within_admission<T>(
+    waiting: impl Future<Output = Result<T, PeerFrameError>>,
+    deadline: TokioInstant,
+    admission_cancellation: Option<&PeerAdmissionCancellation>,
+) -> Result<T, PeerRuntimeError> {
+    let cancelled = async {
+        match admission_cancellation {
+            Some(admission) => admission.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        // First, so that room there is needs no timer.
+        done = waiting => done.map_err(Into::into),
+        _ = cancelled => Err(admission_cancellation_error(admission_cancellation)),
+        () = tokio::time::sleep_until(deadline) => {
+            Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
+        }
+    }
+}
+
+/// A received chunk and how much of it is decoded.
+struct Unread {
+    chunk: PeerBodyChunk,
+    decoded: usize,
+}
+
+impl From<PeerBodyChunk> for Unread {
+    fn from(chunk: PeerBodyChunk) -> Self {
+        Self { chunk, decoded: 0 }
+    }
+}
+
+/// Decode the next record of `unread`, or what there is of it, with a wait for
+/// room in the record budgets.  A caller that drops this wait can come back: what isn't decoded
+/// stays in `unread`.
+async fn decode_when_room(
+    decoder: &mut PeerRecordDecoder,
+    unread: &mut Option<Unread>,
+    deadline: TokioInstant,
+    admission_cancellation: Option<&PeerAdmissionCancellation>,
+) -> Result<Option<PeerRecord>, PeerRuntimeError> {
+    let Some(Unread { chunk, decoded }) = unread else {
+        return Ok(None);
+    };
+    let rest = &chunk.as_bytes()[*decoded..];
+    let part = decoder.first_record(rest);
+    let budget = decoder.stream_budget().clone();
+    let decoding = budget.when_there_is_room(|| decoder.push(&rest[..part]));
+    let mut records = within_admission(decoding, deadline, admission_cancellation).await?;
+    *decoded += part;
+    if part == rest.len() {
+        *unread = None;
+    }
+    debug_assert!(records.len() <= 1);
+    Ok(records.pop())
 }
 
 async fn send_client_chunks(

@@ -4303,6 +4303,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "event-listener",
  "ring",
  "serde",
  "serde_json",
