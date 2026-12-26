@@ -3080,11 +3080,6 @@ async fn run_m2_session(
                     Received::Silent => break Err(actor.control_silent_error()),
                 }
             }
-            () = offer_renewal::sleep_until(actor.openings.renewal.next()) => {
-                if let Err(error) = actor.renew_http_open_offer() {
-                    break Err(error);
-                }
-            }
             // TCP cannot move, and no connection outlives a long sleep.
             // Reconnect now rather than after the silence.
             why = &mut network_lost => {
@@ -3092,6 +3087,11 @@ async fn run_m2_session(
                     scope: why,
                     detail: why.to_owned(),
                 });
+            }
+            () = offer_renewal::sleep_until(actor.openings.renewal.next()) => {
+                if let Err(error) = actor.renew_http_open_offer() {
+                    break Err(error);
+                }
             }
             // Critical control reads and the deadline tick stay ahead of
             // this optional continuation of the current HTTP refresh batch.
