@@ -254,14 +254,34 @@ where
         }
     }
     let Group {
-        fixture,
+        mut fixture,
         redis,
         catalog,
     } = group;
+    let ended = end_relays(&mut fixture).await;
     let cleanup = fixture.cleanup().await;
     drop((catalog, redis));
     outcome.expect("the scenario");
-    cleanup.expect("end the group");
+    ended.and(cleanup).expect("end the group");
+}
+
+/// Every relay ends by itself when it is asked to. One that could not release
+/// an owner while Redis was away says so, then and with its exit status; the
+/// lease ended that owner.
+async fn end_relays(fixture: &mut Fixture) -> GateResult {
+    fixture.stop_device().await?;
+    let mut outcome = Ok(());
+    for mut relay in fixture.relay_processes.drain(..) {
+        let _ = relay.request_stop().await;
+        let status = wait_for_exit(&mut relay, PROCESS_BOUND).await;
+        let text = String::from_utf8_lossy(&relay.stderr()).into_owned();
+        let _ = relay.shutdown(PROCESS_BOUND).await;
+        let expected = text.contains("left an owner release unsettled");
+        if !status.is_ok_and(|status| status.success() || expected) {
+            outcome = Err("a relay did not end well");
+        }
+    }
+    outcome
 }
 
 macro_rules! scenario {
@@ -441,22 +461,31 @@ impl Group {
         let mut process = self.fixture.relay_processes.remove(2);
         let _ = process.request_stop().await;
         let _ = process.shutdown(PROCESS_BOUND).await;
-        let relay = &self.fixture.relays[2];
-        let mut process = ManagedProcess::spawn(
-            "group-restart-older-relay",
-            common::relay_serve_process_spec(binary)
-                .arg("--config")
-                .arg(relay.config.display().to_string()),
-        )
-        .await
-        .map_err(|_| "start the older relay")?;
-        let ready = wait_for_ready(
-            &mut process,
-            relay.consumer,
-            &self.fixture.pki.server_ca.certificate_der,
-        )
-        .await;
-        self.fixture.relay_processes.push(process);
-        ready.map_err(|_| "the older relay did not become ready")
+        // As its supervisor does: a relay that starts again needs a newer
+        // record of its group than the one it noted, and ends without it.
+        let started = Instant::now();
+        loop {
+            let relay = &self.fixture.relays[2];
+            let mut process = ManagedProcess::spawn(
+                "group-restart-older-relay",
+                common::relay_serve_process_spec(binary)
+                    .arg("--config")
+                    .arg(relay.config.display().to_string()),
+            )
+            .await
+            .map_err(|_| "start the older relay")?;
+            let ready = wait_for_ready(
+                &mut process,
+                relay.consumer,
+                &self.fixture.pki.server_ca.certificate_der,
+            )
+            .await;
+            if ready.is_ok() || started.elapsed() > Duration::from_secs(60) {
+                self.fixture.relay_processes.push(process);
+                return ready.map_err(|_| "the older relay did not become ready");
+            }
+            let _ = process.shutdown(PROCESS_BOUND).await;
+            sleep(Duration::from_secs(1)).await;
+        }
     }
 }
