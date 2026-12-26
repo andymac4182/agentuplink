@@ -30,14 +30,14 @@ A relay used to refuse everything as soon as one running relay did not answer. T
 | --- | --- |
 | A relay is cut off from both others, but not from Redis, for 25 s | it stops within 2 s, the others serve on, its exits stay its own |
 | Two relays are cut off from each other for 20 s | each serves its own exits and refuses calls for the other's |
-| A relay is cut off from Redis, but not from the others, for 45 s | it can authorize nothing and serves nothing from the start, and says so after 6 s; its exits move when its leases end |
+| A relay is cut off from Redis, but not from the others, for 45 s | it can authorize nothing and serves nothing from the start, and says so after 6 s; its exits are at the others after 25 to 28 s, and no other call failed |
 | A relay and two of its machines freeze for 40 to 45 s, copies of the machines connect elsewhere, then all wake up | the woken relay served none of these machines' calls, and the copies kept them |
 | The same, with Redis cut off when it wakes | the same |
 | The same on a suspended computer, whose clocks stood still, with and without Redis | the same; it says it is not ready until its clock is right |
 | Six machines are revoked while a relay is cut off from the others, or from Redis | no call was served for any of them after the revocation |
 | A relay comes back with a new key, or at a new address with a new key, during the cut, after its machines moved | it serves only what it owns then, and the others stay ready throughout |
 
-In none of the 22 runs, about 163,000 served calls, did an exit serve a call that came through a relay that was not its owner. No call was served twice, and none that was served was reported as not sent. Three things see to that, and none of them asks whether a peer answers:
+In none of the 25 runs, about 185,000 served calls, did an exit serve a call that came through a relay that was not its owner. No call was served twice, and none that was served was reported as not sent. Three things see to that, and none of them asks whether a peer answers:
 
 - Redis holds one owner for each exit. Every write compares the whole owner token, so a relay that lost an exit cannot renew it.
 - Every call is authorized in Redis, which also names the owner, before it is sent to an exit. A relay without Redis sends none.
@@ -90,6 +90,7 @@ Loss in one direction only slows what is sent that way: with 1% on the way of th
 
 ## Not measured
 
+- Which answer is right for a call that reaches a relay in the 3 s after it noticed that Redis is gone. It is refused before anything is sent to an exit, but the caller is told `unknown`, so it cannot know that it may ask again.
 - Links of 10 Gbit/s. These runs show what faults do, not how fast a link can be.
 - Loss and delay on real AWS links.
 
