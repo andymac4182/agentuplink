@@ -34,9 +34,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
     ApprovedPeerPins, PEER_KEEP_ALIVE_INTERVAL, PEER_LIVENESS_TIMEOUT, PeerClient, PeerDestination,
-    PeerServer, PeerServerStream, PeerTransportError, PeerTransportLimits, SharedPeerPins,
-    TlsIdentity, load_peer_client_config_from_pem, load_peer_server_config_from_pem,
-    spki_sha256_from_der,
+    PeerServer, PeerServerStream, PeerSilence, PeerTransportError, PeerTransportLimits,
+    SharedPeerPins, TlsIdentity, load_peer_client_config_from_pem,
+    load_peer_server_config_from_pem, spki_sha256_from_der,
 };
 
 const SERVER_NAME: &str = "localhost";
@@ -174,6 +174,10 @@ impl Path {
 
     fn cut(&self) {
         self.cut.store(true, Ordering::Release);
+    }
+
+    fn mend(&self) {
+        self.cut.store(false, Ordering::Release);
     }
 }
 
@@ -795,6 +799,121 @@ async fn checked_out_connection_is_not_evicted_before_its_open() -> TestResult {
     )
     .await?;
 
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
+/// The production liveness with the peer's silence noticed as well.
+fn silence_limits() -> PeerTransportLimits {
+    PeerTransportLimits {
+        handshake_timeout: SETUP_TIMEOUT,
+        stream_timeout: SETUP_TIMEOUT,
+        drain_timeout: Duration::from_secs(1),
+        ..PeerTransportLimits::default()
+    }
+    .noticing_silence(PeerSilence::default())
+}
+
+/// M7-C237: a request toward a peer that has just vanished fails after about
+/// a second, everything else on the connection after about four, and a new
+/// connection is not waited for longer than three.  The liveness timeout is
+/// the production 15 s throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vanished_peer_costs_a_new_request_about_a_second() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("silence-client");
+    let server_leaf = pki.issue_peer("silence-server");
+    let limits = silence_limits();
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let path = Path::start(server.address).await?;
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let destination = PeerDestination::new(path.address, SERVER_NAME);
+
+    let connection = client.connect(destination.clone()).await?;
+    let mut admitted = connection.open(request(ECHO_PATH)).await?;
+    admitted.finish().await?;
+    assert_eq!(admitted.recv_response().await?.status(), StatusCode::OK);
+    while admitted.recv_chunk().await?.is_some() {}
+    // Its request body stays open, so it is still in use when the peer goes.
+    let mut open = connection.open(request(QUIET_PATH)).await?;
+
+    path.cut();
+    let cut_at = Instant::now();
+    let mut stream = connection.open(request(ECHO_PATH)).await?;
+    stream.finish().await?;
+    let error = stream.recv_response().await.expect_err("nobody answers");
+    let noticed = cut_at.elapsed();
+    assert!(matches!(error, PeerTransportError::Silent), "{error}");
+    assert!(
+        noticed >= Duration::from_secs(1) && noticed < Duration::from_millis(2_500),
+        "{noticed:?}"
+    );
+    // One more while the silence lasts does not wait at all.
+    let mut stream = connection.open(request(ECHO_PATH)).await?;
+    let asked = Instant::now();
+    let error = stream.recv_response().await.expect_err("nobody answers");
+    assert!(matches!(error, PeerTransportError::Silent), "{error}");
+    assert!(asked.elapsed() < Duration::from_millis(200));
+
+    let error = open.recv_chunk().await.expect_err("the connection ends");
+    let closed = cut_at.elapsed();
+    assert!(matches!(error, PeerTransportError::Silent), "{error}");
+    assert!(
+        closed >= Duration::from_secs(4) && closed < Duration::from_millis(6_500),
+        "{closed:?}"
+    );
+    drop((admitted, open, stream, connection));
+
+    let asked = Instant::now();
+    let error = client.connect(destination).await.err();
+    assert!(error.is_some(), "a vanished peer was reached");
+    let dialled = asked.elapsed();
+    assert!(dialled < Duration::from_secs(4), "{dialled:?}");
+    eprintln!("noticed after {noticed:?}, closed after {closed:?}, dialled for {dialled:?}");
+    // Nothing reached the peer after it was gone, and nothing was repeated.
+    assert_eq!(server.handlers_completed.load(Ordering::Acquire), 1);
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
+/// M7-C237: a peer that is held up and comes back keeps its connection and
+/// the requests on it, and a quiet healthy one is never taken for silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_is_quiet_or_held_up_keeps_its_connection() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("pause-client");
+    let server_leaf = pki.issue_peer("pause-server");
+    let limits = silence_limits();
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let path = Path::start(server.address).await?;
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let destination = PeerDestination::new(path.address, SERVER_NAME);
+
+    let connection = client.connect(destination.clone()).await?;
+    let mut quiet = connection.open(request(QUIET_PATH)).await?;
+    quiet.finish().await?;
+    timeout(SETUP_TIMEOUT, server.admitted.notified())
+        .await
+        .map_err(|_| "the quiet handler did not admit the request")?;
+    // Longer than the silence that ends a connection, with a keep-alive in it.
+    let waited = timeout(Duration::from_secs(7), quiet.recv_response()).await;
+    assert!(waited.is_err(), "the quiet request ended: {waited:?}");
+    drop(quiet);
+
+    let mut body = connection.open(request(ECHO_PATH)).await?;
+    path.cut();
+    let mut stream = connection.open(request(ECHO_PATH)).await?;
+    stream.finish().await?;
+    let error = stream.recv_response().await.expect_err("nobody answers");
+    assert!(matches!(error, PeerTransportError::Silent), "{error}");
+    path.mend();
+    // The request that was open before the pause goes on.
+    sleep(Duration::from_millis(2_500)).await;
+    body.finish().await?;
+    assert_eq!(body.recv_response().await?.status(), StatusCode::OK);
+    let stats = client.pool_stats_for(&destination).await;
+    assert!(stats.is_some_and(|stats| !stats.closed));
+    assert_eq!(server.connections(), 1);
     let _ = client.shutdown().await;
     Ok(())
 }

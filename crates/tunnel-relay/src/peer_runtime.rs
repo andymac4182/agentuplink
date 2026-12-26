@@ -1158,9 +1158,24 @@ fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
     matches!(
         error,
         PeerRuntimeError::Transport(
-            PeerTransportError::Timeout | PeerTransportError::Quic(_) | PeerTransportError::H3(_)
+            PeerTransportError::Timeout
+                | PeerTransportError::Silent
+                | PeerTransportError::Quic(_)
+                | PeerTransportError::H3(_)
         )
     )
+}
+
+/// Whether a request failed for want of room on this side, `connected` or not.
+/// A relay that refuses unreachable peers their requests (M7-C225) would else
+/// refuse a busy one until the next probe.  A deadline that ends on an open
+/// link was spent waiting for a stream; a peer that is gone closes its link.
+fn says_nothing_of_peer(error: &PeerTransportError, connected: bool) -> bool {
+    match error {
+        PeerTransportError::Capacity => true,
+        PeerTransportError::Timeout => connected,
+        _ => false,
+    }
 }
 
 impl PeerRuntime {
@@ -1506,8 +1521,10 @@ impl PeerRuntime {
             .map_err(peer_readiness_error)?;
 
         let mut probes = stream::iter(targets.into_iter().map(|target| async move {
+            let expires_at = TokioInstant::now() + PEER_PROBE_TIMEOUT;
+            let mut opening = false;
             let result = self
-                .probe_route_with_deadline(&target, PEER_PROBE_TIMEOUT)
+                .probe_route_until(&target, expires_at, &mut opening)
                 .await;
             // Only a probe that got no answer from the peer asks the shared
             // authority whether the peer process is still alive (E1-14).
@@ -1523,12 +1540,12 @@ impl PeerRuntime {
                 }
                 _ => None,
             };
-            (target, result, presence)
+            (target, result, opening, presence)
         }))
         .buffer_unordered(MAX_CONCURRENT_PEER_PROBES);
         let mut first_error = None;
         let mut answered = Vec::new();
-        while let Some((target, result, presence)) = probes.next().await {
+        while let Some((target, result, opening, presence)) = probes.next().await {
             let beacon = presence.as_ref().map(|presence| presence.state);
             match result {
                 Ok(observed_spki) => {
@@ -1555,10 +1572,17 @@ impl PeerRuntime {
                     // route only; stale results are deliberately ignored.
                 }
                 Err(error) => {
+                    // A deadline that ends while the probe still waits for a
+                    // stream says that this link is full, not that the peer
+                    // is gone.  A link whose peer is gone ends by itself.
                     let probe_state = if matches!(
                         &error,
                         PeerRuntimeError::Transport(PeerTransportError::Capacity)
-                    ) {
+                    ) || opening
+                        && matches!(
+                            &error,
+                            PeerRuntimeError::Transport(PeerTransportError::Timeout)
+                        ) {
                         PeerProbeState::CapacityExhausted
                     } else {
                         PeerProbeState::Unreachable
@@ -1661,6 +1685,7 @@ impl PeerRuntime {
 
     /// Probe one route within `deadline`, returning the approved SPKI digest
     /// the peer proved.
+    #[cfg(test)]
     async fn probe_route_with_deadline(
         &self,
         target: &PeerRouteTarget,
@@ -1671,14 +1696,16 @@ impl PeerRuntime {
         // cancel unrelated admitted requests on its pooled connection.
         // QUIC closure and explicit identity/pin invalidation still retire
         // unusable connections through their existing lifecycle paths.
-        self.probe_route_until(target, expires_at).await
+        self.probe_route_until(target, expires_at, &mut false).await
     }
 
     /// Probe one route and return the approved SPKI digest the peer proved.
+    /// `opening` is left set by a probe that got no stream on its connection.
     async fn probe_route_until(
         &self,
         target: &PeerRouteTarget,
         expires_at: TokioInstant,
+        opening: &mut bool,
     ) -> Result<String, PeerRuntimeError> {
         let address = target
             .peer_endpoint()
@@ -1709,7 +1736,9 @@ impl PeerRuntime {
             .uri(format!("https://{}{HEALTH_PATH}", target.server_name()))
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
+        *opening = true;
         let mut stream = connection.open_until(request, expires_at).await?;
+        *opening = false;
         timeout_at(expires_at, stream.finish())
             .await
             .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??;
@@ -1890,6 +1919,13 @@ impl PeerRuntime {
             .map_err(Into::into)
     }
 
+    /// Whether this relay goes on serving while a peer does not answer.
+    pub(crate) fn tolerates_unreachable(&self) -> bool {
+        self.readiness
+            .as_ref()
+            .is_some_and(|readiness| readiness.tolerates_unreachable())
+    }
+
     /// Open one direct, one-hop request to the selected remote owner.
     pub async fn open(
         &self,
@@ -1997,14 +2033,14 @@ impl PeerRuntime {
         // A route the refresh pass currently excuses as absent is not
         // routable (E1-14).  Answer at once instead of spending the peer
         // handshake deadline dialling a relay that shared evidence says is
-        // gone.  Only a fresh `Absent` route is refused here -- the same
-        // check cluster readiness uses -- so a reachable, pending or merely
-        // unreachable route is dialled exactly as before, and a returned
-        // peer is routable again as soon as one refresh pass has probed it.
+        // gone.  A reachable or pending route is dialled, and so is a
+        // merely unreachable one unless unreachable peers are tolerated
+        // (M7-C225); a returned peer is routable again as soon as one
+        // refresh pass has probed it.
         if self
             .readiness
             .as_ref()
-            .is_some_and(|readiness| readiness.route_excused(&readiness_target))
+            .is_some_and(|readiness| readiness.route_refused(&readiness_target))
         {
             return Err(PeerRuntimeError::PeerAbsent {
                 retry_after_ms: ABSENT_PEER_RETRY_AFTER_MS,
@@ -2026,6 +2062,7 @@ impl PeerRuntime {
                 // the peer, and still marks the route.
                 if let Some(readiness) = &self.readiness
                     && !matches!(error, PeerTransportError::PinsUnavailable)
+                    && !(readiness.tolerates_unreachable() && says_nothing_of_peer(&error, false))
                 {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
@@ -2130,7 +2167,14 @@ impl PeerRuntime {
         let stream = match stream_result {
             Ok(stream) => stream,
             Err(error) => {
-                if let Some(readiness) = &self.readiness {
+                // Without tolerance readiness is withdrawn for any failure.
+                let full = matches!(
+                    &error,
+                    PeerRuntimeError::Transport(error) if says_nothing_of_peer(error, true)
+                );
+                if let Some(readiness) = &self.readiness
+                    && !(full && readiness.tolerates_unreachable())
+                {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
                 return Err(error);
@@ -2366,7 +2410,9 @@ impl RouteUnreachableHook {
         if let Some((readiness, target)) = self.readiness.as_ref()
             && matches!(
                 error,
-                PeerRuntimeError::Transport(PeerTransportError::GoAway)
+                PeerRuntimeError::Transport(
+                    PeerTransportError::GoAway | PeerTransportError::Silent
+                )
             )
         {
             readiness.mark_route_unreachable(target).await;

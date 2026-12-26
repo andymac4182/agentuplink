@@ -611,6 +611,14 @@ pub struct ClusterConfig {
     #[serde(default = "default_cluster_clock_skew_seconds")]
     pub max_clock_skew_seconds: u64,
 
+    /// How many peers may stop answering before this relay stops serving
+    /// (task row M7-C225).  0, the default, stops all public work while one
+    /// running peer cannot be reached.  Above 0, only requests for that
+    /// peer's devices are refused, as long as this relay reaches at least as
+    /// many peers as it misses.
+    #[serde(default)]
+    pub tolerated_unreachable_peers: usize,
+
     /// Optional successor peer certificate chain and private key for a live
     /// peer-key rotation (task row M8-C46).  Both or neither.  The relay reads
     /// them only when the operator sends `SIGHUP`, validates them against
@@ -749,6 +757,11 @@ impl ClusterConfig {
         if self.max_clock_skew_seconds > MAX_CLUSTER_CLOCK_SKEW_SECONDS {
             return Err(ConfigError::Invalid(
                 "cluster.max_clock_skew_seconds must be 0..=5",
+            ));
+        }
+        if self.tolerated_unreachable_peers >= tunnel_cluster::membership::MAX_AUTHORIZED_NODES {
+            return Err(ConfigError::Invalid(
+                "cluster.tolerated_unreachable_peers must be 0..=31",
             ));
         }
         if self.membership_refresh_seconds > self.membership_record_lifetime_seconds {
@@ -4221,6 +4234,23 @@ profiles = ["http-proxy-v1"]
             MAX_CLUSTER_CLOCK_SKEW_SECONDS,
             tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS
         );
+    }
+
+    /// M7-C225: as before unless it is set, and no number that no cluster can
+    /// use.
+    #[test]
+    fn a_cluster_tolerates_no_missing_peer_unless_told_to() {
+        let with = |line: &str| {
+            let toml = valid_cluster_toml().replace("[cluster]\n", &format!("[cluster]\n{line}\n"));
+            ServeConfig::parse(&toml).map(|config| config.cluster.expect("cluster"))
+        };
+        let tolerated = |line: &str| with(line).map(|it| it.tolerated_unreachable_peers);
+        assert_eq!(tolerated("").expect("unset"), 0);
+        assert_eq!(
+            tolerated("tolerated_unreachable_peers = 31").expect("in bounds"),
+            31
+        );
+        assert!(tolerated("tolerated_unreachable_peers = 32").is_err());
     }
 
     #[test]

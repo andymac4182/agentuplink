@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     peer_probe::{ApprovedPeerPins, PeerProbeError, verified_peer_identity},
+    peer_silence::{self, PeerSilence},
     tls::TlsIdentity,
 };
 
@@ -168,6 +169,9 @@ pub struct PeerTransportLimits {
     /// [`PEER_KEEP_ALIVE_INTERVAL`] by default.  The value in force is
     /// [`Self::effective_keep_alive_interval`].
     pub keep_alive_interval: Duration,
+    /// Give a peer that acknowledges nothing up long before the liveness
+    /// timeout ([`PeerSilence`]).  `None`, the default, leaves it to QUIC.
+    pub silence: Option<PeerSilence>,
 }
 
 impl Default for PeerTransportLimits {
@@ -186,6 +190,7 @@ impl Default for PeerTransportLimits {
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
+            silence: None,
         }
     }
 }
@@ -205,6 +210,7 @@ impl PeerTransportLimits {
             || self.idle_timeout.is_zero()
             || self.drain_timeout.is_zero()
             || self.effective_keep_alive_interval().is_zero()
+            || self.silence.is_some_and(|silence| !silence.is_valid())
             || self.max_chunk_bytes > self.max_stream_body_bytes
             || self.max_stream_body_bytes > self.max_connection_body_bytes
         {
@@ -240,6 +246,7 @@ impl PeerTransportLimits {
             drain_timeout: DEFAULT_PEER_DRAIN_TIMEOUT,
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
+            silence: None,
         };
         limits.validate()?;
         Ok(limits)
@@ -289,6 +296,14 @@ impl PeerTransportLimits {
         self.drain_timeout = drain_timeout;
         self.validate()?;
         Ok(self)
+    }
+
+    /// Return these limits with a peer given up once it is silent.
+    #[must_use]
+    pub fn noticing_silence(mut self, silence: PeerSilence) -> Self {
+        self.handshake_timeout = self.handshake_timeout.min(silence.connect);
+        self.silence = Some(silence);
+        self
     }
 
     /// Apply this peer policy to a QUIC server configuration before creating
@@ -830,6 +845,12 @@ pub enum PeerTransportError {
     /// A bounded operation exceeded its deadline.
     #[error("peer transport operation timed out")]
     Timeout,
+    /// The peer acknowledged nothing for [`PeerSilence::notice`] while this
+    /// request waited for its response head, or for [`PeerSilence::close`],
+    /// which ended every request on the connection.  Like a timeout it
+    /// leaves open whether the peer received the request.
+    #[error("peer stopped answering")]
+    Silent,
     /// This relay retired the local peer identity the connection was
     /// established under (a completed key rotation, task row M8-C45), and
     /// closed it.  Nothing further is sent on the stream; whether the peer
@@ -1074,6 +1095,10 @@ fn record_connection_use(uses: &AtomicU64) -> bool {
 /// no request stream, on which no request has been opened for
 /// `idle_timeout`, is closed by this side.
 struct ConnectionIdleEviction {
+    /// When a peer that acknowledges nothing is given up, and where that is
+    /// published.
+    silence: Option<PeerSilence>,
+    silent: watch::Sender<bool>,
     /// Checkouts and opens counted on the connection;
     /// [`CONNECTION_EVICTED`] once claimed.
     uses: Arc<AtomicU64>,
@@ -1169,7 +1194,8 @@ impl ConnectionIdleEviction {
 
 /// Watch one peer connection for the reasons this side closes it without
 /// being asked: its peer's pin is withdrawn, or (pooled client connections
-/// only) it has gone unused for the configured idle timeout.
+/// only) its peer went silent or it has gone unused for the configured idle
+/// timeout.
 fn spawn_pin_watcher(
     identity: &TlsIdentity,
     pins: &SharedPeerPins,
@@ -1185,6 +1211,15 @@ fn spawn_pin_watcher(
         // must not be able to postpone the idle sample.
         let mut mark = None;
         let mut next_sample = idle.as_ref().map(|_| Instant::now());
+        let gone = async {
+            match &idle {
+                Some(idle) => {
+                    peer_silence::until_gone(&connection, idle.silence, &idle.silent).await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(gone);
         loop {
             if !updates.borrow().contains(pin) {
                 cancel.cancel();
@@ -1197,6 +1232,18 @@ fn spawn_pin_watcher(
                     if changed.is_err() {
                         break;
                     }
+                }
+                () = &mut gone => {
+                    if let Some(idle) = &idle {
+                        publish_client_connection_event(
+                            &idle.phase,
+                            ClientConnectionEvent::Shutdown,
+                        );
+                    }
+                    cancel.cancel();
+                    connection.close(quinn::VarInt::from_u32(0), b"peer silent");
+                    tracing::warn!("closed a connection to a peer that stopped answering");
+                    break;
                 }
                 _ = idle_sample_due(next_sample) => {
                     let Some(idle) = &idle else { continue };
@@ -1703,11 +1750,12 @@ impl PeerClientStream {
     /// has been finished.
     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
         let inner = self.inner.as_mut().expect("peer client stream is present");
-        let result = match timeout(self.idle_timeout, inner.recv_response()).await {
-            Ok(result) => result.map_err(classify_client_stream_error),
-            Err(_) => {
+        let waiting = timeout(self.idle_timeout, inner.recv_response());
+        let result = match self._connection.unless_silent(waiting).await {
+            Some(Ok(result)) => result.map_err(classify_client_stream_error),
+            ended => {
                 inner.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-                Err(PeerTransportError::Timeout)
+                Err(ended.map_or(PeerTransportError::Silent, |_| PeerTransportError::Timeout))
             }
         };
         self._connection.observe_stream_result(result)
@@ -1820,12 +1868,13 @@ impl PeerClientRecv {
 
     /// Receive response headers before request-end.
     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
-        let result = match timeout(self.idle_timeout, self.inner.recv_response()).await {
-            Ok(result) => result.map_err(classify_client_stream_error),
-            Err(_) => {
+        let waiting = timeout(self.idle_timeout, self.inner.recv_response());
+        let result = match self._connection.unless_silent(waiting).await {
+            Some(Ok(result)) => result.map_err(classify_client_stream_error),
+            ended => {
                 self.inner
                     .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-                Err(PeerTransportError::Timeout)
+                Err(ended.map_or(PeerTransportError::Silent, |_| PeerTransportError::Timeout))
             }
         };
         self._connection.observe_stream_result(result)
@@ -2024,6 +2073,9 @@ struct ClientConnection {
     /// A peer-observed GOAWAY is kept apart from `cancel` so existing
     /// streams stay alive until their leases are returned.
     phase: watch::Sender<ClientConnectionPhase>,
+    /// Whether the peer acknowledges nothing at the moment
+    /// ([`crate::peer_silence`]).
+    silent: watch::Sender<bool>,
     /// The local peer identity generation read immediately before this
     /// connection's handshake began (0 when the client has no rotating
     /// identity).  Read *before* the dial, so a rotation racing the handshake
@@ -2329,7 +2381,21 @@ impl ClientConnection {
             Err(_) if self.phase().identity_retired() => {
                 Err(PeerTransportError::LocalIdentityRetired)
             }
+            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_))
+                if *self.silent.borrow() =>
+            {
+                Err(PeerTransportError::Silent)
+            }
             other => other,
+        }
+    }
+
+    /// `waiting`, or `None` once the peer is silent.
+    async fn unless_silent<T>(&self, waiting: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            result = waiting => Some(result),
+            () = peer_silence::silence(self.silent.subscribe()) => None,
         }
     }
 
@@ -3780,6 +3846,7 @@ impl PeerClient {
         });
         let uses = Arc::new(AtomicU64::new(0));
         let handles = Arc::new(AtomicUsize::new(0));
+        let silent = watch::Sender::new(false);
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
@@ -3792,6 +3859,8 @@ impl PeerClient {
                 max_streams: self.limits.max_streams_per_connection,
                 idle_timeout: self.limits.idle_timeout,
                 phase: phase.clone(),
+                silence: self.limits.silence,
+                silent: silent.clone(),
             }),
         );
 
@@ -3817,6 +3886,7 @@ impl PeerClient {
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
+            silent,
             local_generation,
             _connection_permit: connection_permit,
         });
@@ -5856,6 +5926,8 @@ mod tests {
     /// stream out, for the E1-23 claim/checkout races.
     fn idle_eviction_fixture(idle_timeout: Duration) -> ConnectionIdleEviction {
         ConnectionIdleEviction {
+            silence: None,
+            silent: watch::Sender::new(false),
             uses: Arc::new(AtomicU64::new(0)),
             handles: Arc::new(AtomicUsize::new(0)),
             stream_permits: Arc::new(Semaphore::new(4)),

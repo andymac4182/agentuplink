@@ -33,8 +33,8 @@ pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
 pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder, SignIn};
 
 use crate::{
-    ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LimitsConfig,
-    LocalExport, LocalExportKind, Readiness,
+    ClientError, ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth,
+    LimitsConfig, LocalExport, LocalExportKind, Readiness,
     credentials::PinnedCredentials,
     http_forward::{HttpExport, HttpHandlers},
 };
@@ -45,6 +45,12 @@ const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Between attempts with a token the relay rejected.
 const REJECTED_DELAY: Duration = Duration::from_secs(60);
+/// The most between attempts while the relay says that this device is still
+/// connected, and for how long after its own session that is believed.  A relay
+/// that was lost keeps its claim for up to 30 seconds more, and whoever waits
+/// twice as long each time is told of its end that much later.
+const BUSY_MAX: Duration = Duration::from_secs(5);
+const BUSY_FOR: Duration = Duration::from_secs(60);
 /// A session this old resets the backoff.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 const STOP_BUDGET: Duration = Duration::from_secs(4);
@@ -186,10 +192,14 @@ async fn serve(
     };
 
     let mut backoff = BACKOFF_BASE;
+    // Also at the start: the session may have been an earlier process's.
+    let mut had_one = Instant::now();
     while !stop.is_cancelled() {
         let started = Instant::now();
         let ended = connector.one_session(shared, stop).await;
-        shared.connected.send_replace(false);
+        if shared.connected.send_replace(false) {
+            had_one = Instant::now();
+        }
         if stop.is_cancelled() {
             break;
         }
@@ -201,8 +211,8 @@ async fn serve(
                 shared.observer.event(&Event::Rejected { code });
                 jittered(REJECTED_DELAY)
             }
-            Ended::Disconnected(code, detail) => {
-                let delay = jittered(backoff);
+            Ended::Disconnected(code, detail, busy) => {
+                let delay = jittered(wait(backoff, busy, had_one.elapsed()));
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 shared.observer.note(&detail);
                 shared.observer.event(&Event::Disconnected {
@@ -220,6 +230,15 @@ async fn serve(
     Ok(())
 }
 
+/// How long to wait at most, `since` this device had a session.
+fn wait(backoff: Duration, busy: bool, since: Duration) -> Duration {
+    if busy && since < BUSY_FOR {
+        backoff.min(BUSY_MAX)
+    } else {
+        backoff
+    }
+}
+
 /// Between half and the whole of `delay`, so connectors that lost one relay
 /// together do not return together.
 fn jittered(delay: Duration) -> Duration {
@@ -229,11 +248,17 @@ fn jittered(delay: Duration) -> Duration {
 
 enum Ended {
     Rejected(Rejection),
-    Disconnected(Disconnect, String),
+    /// The last says whether the relay refused the device as still connected.
+    Disconnected(Disconnect, String, bool),
 }
 
 fn failed(error: impl std::fmt::Display) -> Ended {
-    Ended::Disconnected(Disconnect::SessionFailed, error.to_string())
+    Ended::Disconnected(Disconnect::SessionFailed, error.to_string(), false)
+}
+
+fn refused(error: ClientError) -> Ended {
+    let busy = matches!(error, ClientError::OwnerBusy);
+    Ended::Disconnected(Disconnect::SessionFailed, error.to_string(), busy)
 }
 
 struct Connector {
@@ -247,7 +272,9 @@ struct Connector {
 impl Connector {
     async fn one_session(&self, shared: &Arc<Shared>, stop: &CancellationToken) -> Ended {
         match self.session(shared, stop).await {
-            Ok(()) => Ended::Disconnected(Disconnect::SessionEnded, "the session ended".into()),
+            Ok(()) => {
+                Ended::Disconnected(Disconnect::SessionEnded, "the session ended".into(), false)
+            }
             Err(ended) => ended,
         }
     }
@@ -266,7 +293,7 @@ impl Connector {
         let configuration = joined.map_err(|error| match error {
             JoinError::Rejected(code) => Ended::Rejected(code),
             JoinError::Unavailable(detail) => {
-                Ended::Disconnected(Disconnect::RelayUnavailable, detail)
+                Ended::Disconnected(Disconnect::RelayUnavailable, detail, false)
             }
         })?;
         shared.origin.send_replace(Some(configuration.origin));
@@ -289,13 +316,13 @@ impl Connector {
         }
         let mut connection = crate::connect_with_http_handlers(options, handlers)
             .await
-            .map_err(failed)?;
+            .map_err(refused)?;
         tokio::select! {
             () = stop.cancelled() => {
                 let _ = tokio::time::timeout(STOP_BUDGET, connection.stop()).await;
                 return Ok(());
             }
-            ready = connection.wait_ready() => ready.map_err(failed)?,
+            ready = connection.wait_ready() => ready.map_err(refused)?,
         };
         shared.connected.send_replace(true);
         // The relay may have moved it since the device joined.
@@ -312,6 +339,7 @@ impl Connector {
                 return Err(Ended::Disconnected(
                     Disconnect::SessionEnded,
                     format!("the session ended: {reason}"),
+                    false,
                 ));
             }
             tokio::select! {
@@ -387,6 +415,20 @@ mod tests {
             &[b"http/1.1"],
         )
         .expect("public CAs");
+    }
+
+    #[test]
+    fn a_lost_relays_claim_is_asked_about_often_and_not_for_ever() {
+        let second = Duration::from_secs(1);
+        assert_eq!(wait(2 * second, true, 10 * second), 2 * second);
+        assert_eq!(wait(16 * second, true, 40 * second), BUSY_MAX);
+        // Another program holds this device, or something else is wrong.
+        assert_eq!(wait(16 * second, true, 61 * second), 16 * second);
+        assert_eq!(wait(16 * second, false, 10 * second), 16 * second);
+        assert!(matches!(
+            refused(ClientError::OwnerBusy),
+            Ended::Disconnected(Disconnect::SessionFailed, _, true)
+        ));
     }
 
     #[test]
