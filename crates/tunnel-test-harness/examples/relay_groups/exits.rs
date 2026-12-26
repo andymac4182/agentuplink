@@ -14,6 +14,7 @@ use std::{
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     time::{sleep, timeout},
 };
@@ -63,6 +64,10 @@ pub struct Targets {
     devices: Vec<SocketAddr>,
     up: Vec<AtomicBool>,
     pub accepted: Vec<AtomicU64>,
+    /// Bytes from the exits and to them over TCP, TLS included, and in how
+    /// many reads they came.
+    pub carried: [AtomicU64; 2],
+    pub reads: [AtomicU64; 2],
 }
 
 impl Targets {
@@ -70,8 +75,29 @@ impl Targets {
         Arc::new(Self {
             up: devices.iter().map(|_| AtomicBool::new(true)).collect(),
             accepted: devices.iter().map(|_| AtomicU64::new(0)).collect(),
+            carried: Default::default(),
+            reads: Default::default(),
             devices,
         })
+    }
+
+    /// Copy one direction to its end and count it.
+    async fn copy(
+        &self,
+        way: usize,
+        mut from: impl AsyncRead + Unpin,
+        mut to: impl AsyncWrite + Unpin,
+    ) -> std::io::Result<()> {
+        let mut buffer = vec![0; 16 * 1_024];
+        loop {
+            let length = from.read(&mut buffer).await?;
+            if length == 0 {
+                return to.shutdown().await;
+            }
+            self.carried[way].fetch_add(length as u64, Relaxed);
+            self.reads[way].fetch_add(1, Relaxed);
+            to.write_all(&buffer[..length]).await?;
+        }
     }
 
     pub fn set(&self, relay: usize, up: bool) {
@@ -115,21 +141,26 @@ pub async fn balancer(targets: Arc<Targets>, key: Option<u64>) -> Outcome<u16> {
         .port();
     tokio::spawn(async move {
         loop {
-            let Ok((mut client, _)) = listener.accept().await else {
+            let Ok((client, _)) = listener.accept().await else {
                 sleep(Duration::from_millis(20)).await;
                 continue;
             };
             let relay = key.map_or_else(|| targets.any(), |key| targets.of(key));
             let Some(relay) = relay else { continue };
             targets.accepted[relay].fetch_add(1, Relaxed);
-            let to = targets.devices[relay];
+            let targets = targets.clone();
             tokio::spawn(async move {
-                let Ok(mut relay) = TcpStream::connect(to).await else {
+                let Ok(relay) = TcpStream::connect(targets.devices[relay]).await else {
                     return;
                 };
                 let _ = client.set_nodelay(true);
                 let _ = relay.set_nodelay(true);
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut relay).await;
+                let (from_exit, to_exit) = client.into_split();
+                let (from_relay, to_relay) = relay.into_split();
+                let _ = tokio::try_join!(
+                    targets.copy(0, from_exit, to_relay),
+                    targets.copy(1, from_relay, to_exit),
+                );
             });
         }
     });
