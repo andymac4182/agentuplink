@@ -228,6 +228,7 @@ impl TwoRelays {
             "echo".to_owned(),
             // Selected only when the relay's own switch is on.
             tunnel_protocol::HTTP_BODY_ZSTD_FEATURE.to_owned(),
+            tunnel_protocol::http_open::FEATURE.to_owned(),
         ];
         let registration = fixture
             .handle
@@ -319,7 +320,20 @@ impl TwoRelays {
     /// owner's session is first frozen with the OPEN in the roster. Returns
     /// the OPEN.
     async fn refuse_open(&mut self, refusal: OpenRefusal, freeze: bool) -> tunnel_protocol::Open {
-        let open = timeout(BUDGET, async {
+        let open = self.next_open().await;
+        if freeze {
+            self.fixture
+                .handle
+                .enter_rotation_freeze_for_test(self.key.clone())
+                .await;
+        }
+        self.refuse(&open, refusal).await;
+        open
+    }
+
+    /// The next OPEN that the owner queues for the connector.
+    async fn next_open(&mut self) -> tunnel_protocol::Open {
+        timeout(BUDGET, async {
             loop {
                 match self.control_rx.recv().await.expect("control stays live") {
                     ControlOutbound::Text(text) => {
@@ -336,13 +350,10 @@ impl TwoRelays {
             }
         })
         .await
-        .expect("the forwarded stream's OPEN is queued at the owner");
-        if freeze {
-            self.fixture
-                .handle
-                .enter_rotation_freeze_for_test(self.key.clone())
-                .await;
-        }
+        .expect("the forwarded stream's OPEN is queued at the owner")
+    }
+
+    async fn refuse(&self, open: &tunnel_protocol::Open, refusal: OpenRefusal) {
         self.fixture
             .handle
             .inbound_control(
@@ -360,7 +371,6 @@ impl TwoRelays {
             )
             .await
             .expect("the connector's REJECTED is delivered");
-        open
     }
 
     /// Open a consumer echo stream on the ingress.

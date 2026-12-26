@@ -445,7 +445,7 @@ new connection negotiates its own transport credit separately.
 | Keep enough small calls in flight at 200 ms | `http_open_profile = "small-256"` on both peers with all settings below | Up to 256 simultaneous local proxy calls and a compact rotation roster. The same 32 MiB pool is split across more streams. |
 
 **Opening reservations.** The relay verifies the caller and reads fresh
-authorization from Redis on each request. On the owner relay, only a
+authorization from Redis on each request. Only a
 dedicated proxy GET or HEAD already known to have ended can consume a
 [reservation](protocol.md#reserved-http-openings) on the 64-stream
 profile. The exit checks the method and empty body again before calling
@@ -453,8 +453,9 @@ the handler. Opening reservations work independently of the window size.
 The owner can use an offer for less than 500 ms after receiving it.
 The exit independently enforces up to two seconds from issuing it,
 including time spent in queues. The first request after a quiet period
-or socket change, requests through another owner and unbounded uploads
-use the ordinary challenge.
+or socket change and unbounded uploads use the ordinary challenge. A
+request that another relay forwards uses an offer too, when both relays
+have this version.
 
 The matched `small-256` profile also allows a POST with one declared
 length from 1 byte through 64 KiB to a configured HTTP proxy. The exit

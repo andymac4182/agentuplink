@@ -411,6 +411,18 @@ on either side gives, so this header needs no lockstep upgrade. An unknown or
 repeated value counts as missing and logs a warning. The header never comes
 from the client.
 
+The ingress also says what a forwarded proxy request will be, with the private
+header `x-agent-tunnel-http-opening`: `read` for a GET or HEAD whose body has
+already ended, or `post=` and the declared length in bytes. The owner can then
+open the request on the exit's [offer](protocol.md#reserved-http-openings), as
+it does for its own callers, and the permission check needs no second trip to
+the exit. The header grants nothing. The owner still checks the caller, the
+grant and the ownership first, and the exit still checks the confirmation, the
+real method and the whole body before its handler runs, so a wrong value ends
+in a refusal. An older relay ignores the header, and a repeated or unknown
+value counts as missing. Both give the ordinary opening. The header never
+comes from the client.
+
 These are transport bridge routes, not arbitrary HTTP proxies. The request envelope has a version, request ID, source node/boot identity, destination owner token, tenant/device/service scope, principal and grant version, deadline, remaining hop count, and adapter metadata. Derive source identity from mTLS and compare it to the envelope. Reject a requested destination different from this authenticated owner.
 
 The owner rechecks the durable authorization/grant snapshot and local owner state; mTLS authenticates the forwarding server, not the originating user. In the initial token-based consumer profile, forward the independently verifiable consumer access token only to the owner over mTLS; the owner validates issuer, gateway audience, expiry, and requested scope itself. A future browser-session profile must define its verifiable internal delegation separately. Never forward that consumer credential to the device. Only allowlisted request/response headers and content types cross service bridges; strip hop-by-hop, caller-forged internal, and upstream credential headers.

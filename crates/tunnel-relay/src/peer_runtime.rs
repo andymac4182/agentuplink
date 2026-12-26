@@ -61,6 +61,7 @@ use self::peer_readiness::{
     MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT, PeerListenerState, PeerProbeState,
     PeerReadiness, PeerReadinessError, PeerRouteTarget,
 };
+use crate::actor::HttpOpening;
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
@@ -166,6 +167,11 @@ const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
 /// so the stream then stays plain.
 pub(crate) const PEER_BODY_ZSTD_HEADER: &str = "x-agent-tunnel-body-zstd";
 const PEER_BODY_ZSTD_V1: &str = "v1";
+/// On a forwarded HTTP request: what the request will be, so that the owner
+/// can open it on an exit's offer without waiting for the head
+/// ([`HttpOpening::peer_value`]). It grants nothing. An older relay ignores
+/// it and opens the stream the ordinary way.
+const PEER_HTTP_OPENING_HEADER: &str = "x-agent-tunnel-http-opening";
 pub(crate) const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
 /// Retry hint for a request whose owner relay is excused as absent
 /// (E1-14).  One route refresh interval: the soonest a returned peer can be
@@ -1911,7 +1917,8 @@ impl PeerRuntime {
         route: &OwnerRoute,
         envelope: RequestEnvelope,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, None, None, false).await
+        self.open_inner(route, envelope, None, None, ForwardHints::NONE)
+            .await
     }
 
     /// Open one request through the ordinary validation/readiness path while
@@ -1932,7 +1939,7 @@ impl PeerRuntime {
             envelope,
             diagnostic,
             Some((barrier, scope, budget)),
-            false,
+            ForwardHints::NONE,
         )
         .await
     }
@@ -1949,7 +1956,24 @@ impl PeerRuntime {
         diagnostic: &PeerOpenDiagnostic,
         body_zstd: bool,
     ) -> Result<PeerExchange, PeerRuntimeError> {
-        self.open_inner(route, envelope, Some(diagnostic), None, body_zstd)
+        let hints = ForwardHints {
+            body_zstd,
+            ..ForwardHints::NONE
+        };
+        self.open_forwarded_http(route, envelope, diagnostic, hints)
+            .await
+    }
+
+    /// The same for a forwarded HTTP request, with what this relay already
+    /// knows about it.
+    pub(crate) async fn open_forwarded_http(
+        &self,
+        route: &OwnerRoute,
+        envelope: RequestEnvelope,
+        diagnostic: &PeerOpenDiagnostic,
+        hints: ForwardHints,
+    ) -> Result<PeerExchange, PeerRuntimeError> {
+        self.open_inner(route, envelope, Some(diagnostic), None, hints)
             .await
     }
 
@@ -1959,7 +1983,7 @@ impl PeerRuntime {
         envelope: RequestEnvelope,
         diagnostic: Option<&PeerOpenDiagnostic>,
         admission_barrier: Option<(&PeerAdmissionBarrier, PeerAdmissionScope, Duration)>,
-        body_zstd: bool,
+        hints: ForwardHints,
     ) -> Result<PeerExchange, PeerRuntimeError> {
         if let Some(diagnostic) = diagnostic {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::Validation);
@@ -2005,9 +2029,7 @@ impl PeerRuntime {
             .header("content-type", "application/octet-stream")
             .body(())
             .map_err(|_| PeerRuntimeError::Closed)?;
-        if body_zstd {
-            set_body_zstd(request.headers_mut());
-        }
+        hints.write(request.headers_mut());
         let readiness_target = PeerRouteTarget::from_verified_binding(binding);
         // A route the refresh pass currently excuses as absent is not
         // routable (E1-14).  Answer at once instead of spending the peer
@@ -2219,7 +2241,7 @@ impl PeerRuntime {
     ) -> Result<Vec<u8>, PeerRuntimeError> {
         let framed_body = frame_consumer_unary_body(body)?;
         let exchange = self
-            .open_inner(route, envelope, diagnostic, None, false)
+            .open_inner(route, envelope, diagnostic, None, ForwardHints::NONE)
             .await?;
         let (mut send, mut recv) = exchange.split();
         if let Some(diagnostic) = diagnostic {
@@ -2925,6 +2947,47 @@ impl PeerBodyZstd {
     }
 }
 
+/// What an ingress relay tells the owner about a forwarded HTTP request.
+/// Every part is optional, and an older owner ignores each of them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ForwardHints {
+    /// The ingress can handle BODY_ZSTD records on this stream.
+    pub(crate) body_zstd: bool,
+    pub(crate) opening: HttpOpening,
+}
+
+impl ForwardHints {
+    /// For a request that is not a forwarded HTTP one.
+    pub(crate) const NONE: Self = Self {
+        body_zstd: false,
+        opening: HttpOpening::Ordinary,
+    };
+
+    fn write(self, headers: &mut axum::http::HeaderMap) {
+        if self.body_zstd {
+            set_body_zstd(headers);
+        }
+        if let Some(value) = self
+            .opening
+            .peer_value()
+            .and_then(|value| axum::http::HeaderValue::try_from(value).ok())
+        {
+            headers.insert(PEER_HTTP_OPENING_HEADER, value);
+        }
+    }
+
+    /// The opening counts only once. Repeated or unknown, it is ordinary.
+    pub(crate) fn opening(headers: &axum::http::HeaderMap) -> HttpOpening {
+        let mut values = headers.get_all(PEER_HTTP_OPENING_HEADER).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => value
+                .to_str()
+                .map_or(HttpOpening::Ordinary, HttpOpening::from_peer_value),
+            _ => HttpOpening::Ordinary,
+        }
+    }
+}
+
 fn set_body_zstd(headers: &mut axum::http::HeaderMap) {
     headers.insert(
         PEER_BODY_ZSTD_HEADER,
@@ -3547,6 +3610,47 @@ mod tests {
         let mut headers = axum::http::HeaderMap::new();
         set_body_zstd(&mut headers);
         assert_eq!(PeerBodyZstd::read(&headers), V1);
+    }
+
+    #[test]
+    fn a_forwarded_opening_counts_only_once_and_only_in_its_one_spelling() {
+        use HttpOpening::{BodylessRead, FixedPost, Ordinary, Proxy};
+        for (values, expected) in [
+            (&[][..], Ordinary),
+            (&["read"], BodylessRead),
+            (&["post=1"], FixedPost(1)),
+            (&["post=65536"], FixedPost(65_536)),
+            (&["read", "read"], Ordinary),
+            (&["read", "post=1"], Ordinary),
+            (&["READ"], Ordinary),
+            (&["post=0"], Ordinary),
+            (&["post=+1"], Ordinary),
+            (&["post=01"], Ordinary),
+            (&["post="], Ordinary),
+            (&["post=18446744073709551616"], Ordinary),
+            (&["upload=1"], Ordinary),
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            for value in values {
+                headers.append(PEER_HTTP_OPENING_HEADER, value.parse().unwrap());
+            }
+            assert_eq!(ForwardHints::opening(&headers), expected, "{values:?}");
+        }
+        for (opening, seen) in [
+            (Ordinary, Ordinary),
+            (Proxy, Ordinary),
+            (BodylessRead, BodylessRead),
+            (FixedPost(7), FixedPost(7)),
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            ForwardHints {
+                body_zstd: false,
+                opening,
+            }
+            .write(&mut headers);
+            assert_eq!(headers.is_empty(), seen == Ordinary);
+            assert_eq!(ForwardHints::opening(&headers), seen);
+        }
     }
 
     #[test]

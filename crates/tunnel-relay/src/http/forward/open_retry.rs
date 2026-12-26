@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
-use crate::peer_runtime::PeerExchange;
+use crate::peer_runtime::{ForwardHints, PeerExchange};
 
 /// The delays between two tries at another relay's exit. An ingress gets no
 /// signal when the owner is ready again. The delay doubles up to the owner's
@@ -169,7 +169,10 @@ pub(super) async fn open_exchange(
         bearer_token,
         request_id.clone(),
         fault.diagnostic(),
-        ask_body_zstd,
+        ForwardHints {
+            body_zstd: ask_body_zstd,
+            opening,
+        },
     );
     let exchange = match tokio::time::timeout_at(answer_by, open).await {
         Ok(Ok(exchange)) => exchange,

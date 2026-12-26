@@ -6292,7 +6292,7 @@ impl RelayHandle {
     ) -> Result<HttpStreamRegistration, RelayError> {
         let (mut request_id, opening) = match route {
             HttpRoute::Local(kind) => (None, kind),
-            HttpRoute::Forwarded(id) => (Some(id), HttpOpening::Ordinary),
+            HttpRoute::Forwarded(id, kind) => (Some(id), kind),
         };
         let mut expected = None;
         let mut wait_deadline = None;
@@ -9972,12 +9972,11 @@ impl RelayActor {
                 tunnel_protocol::HTTP_BODY_ZSTD_V1.to_owned(),
             );
         }
-        // Only an eligible owner-local proxy request can consume a slot.
+        // Only a request whose shape is known, here or from the ingress relay
+        // that forwarded it, can consume a slot.
         // The permit never authorizes bytes. The catalog must still answer
         // the exact context below before the writer is allowed to run.
-        let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response
-            && request_id.is_none()
-        {
+        let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response {
             session.reserve_http_open(&mut open, *opening, &digest, grant.revision)
         } else {
             None

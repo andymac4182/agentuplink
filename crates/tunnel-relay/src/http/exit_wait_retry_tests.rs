@@ -30,7 +30,7 @@ use super::{
     wire,
 };
 use crate::{
-    actor::{ControlOutbound, DataOutbound, HttpRoute, RelayHandle, SessionKey},
+    actor::{ControlOutbound, DataOutbound, HttpOpening, HttpRoute, RelayHandle, SessionKey},
     body_zstd::StreamOutcome,
     config::RelayLimits,
     runtime::RotationFreezeHoldSnapshot,
@@ -492,7 +492,7 @@ async fn fill_hold(stage: &Stage) -> Vec<JoinHandle<()>> {
             let handle = stage.handle.clone();
             let (consumer, grant) = (consumer.clone(), grant.clone());
             tokio::spawn(async move {
-                let route = HttpRoute::Forwarded(format!("held-{index}"));
+                let route = HttpRoute::Forwarded(format!("held-{index}"), HttpOpening::Ordinary);
                 let expires = Utc::now() + ChronoDuration::minutes(1);
                 let _ = handle
                     .open_http_stream(consumer, device, service, grant, expires, route, false)

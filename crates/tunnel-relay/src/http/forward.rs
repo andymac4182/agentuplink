@@ -69,7 +69,7 @@ use crate::body_zstd::{HopOutcome, RefusedCall, exchange_label, log_refused_call
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
-use crate::peer_runtime::{PeerBodyZstd, PeerExchange};
+use crate::peer_runtime::{ForwardHints, PeerBodyZstd, PeerExchange};
 
 mod aggregate;
 pub(crate) mod authorization;
@@ -1124,6 +1124,9 @@ pub(crate) struct PeerHopWriter {
     /// On the owner, the stream's published OPEN refusal: a RESET of a
     /// refused stream is preceded by a `Refused` record (task row M6-C213).
     open_refusal: Option<crate::actor::StreamOpenRefusal>,
+    /// The request may have gone to the exit before its OPENED, so a RESET
+    /// can arrive before the refusal that explains it.
+    refusal_may_follow: bool,
 }
 
 /// Relays this relay's freeze state to the peer over one hop.
@@ -1158,8 +1161,10 @@ impl PeerHopWriter {
     pub(crate) fn with_open_refusal(
         mut self,
         open_refusal: crate::actor::StreamOpenRefusal,
+        may_follow_reset: bool,
     ) -> Self {
         self.open_refusal = Some(open_refusal);
+        self.refusal_may_follow = may_follow_reset;
         self
     }
 
@@ -1270,11 +1275,17 @@ impl CarrierWriter for PeerHopWriter {
 
     fn reset(&mut self, detail: ResetDetail) -> impl Future<Output = ()> + Send {
         let commands = self.commands.clone();
-        let refused = self
-            .open_refusal
-            .as_ref()
-            .and_then(|refusal| refusal.get().copied());
+        let refusal = self.open_refusal.clone();
+        // The same bounded wait as `explain_interruption` for a local call.
+        let wait = self.refusal_may_follow
+            && detail.code == HttpErrorCode::StreamInterrupted
+            && detail.execution == Execution::Unknown;
         async move {
+            let refused = match refusal {
+                Some(refusal) if wait => refusal.wait(RESULT_STATUS_GRACE).await,
+                Some(refusal) => refusal.get().copied(),
+                None => None,
+            };
             if let Some(code) = refused {
                 let _ = commands
                     .send(HopCommand::Record(encode_hop(&HopRecord::Refused(code))))
@@ -1906,6 +1917,7 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             shared: Arc::clone(&shared),
             commands,
             open_refusal: None,
+            refusal_may_follow: false,
         },
         PeerHopReader {
             shared: Arc::clone(&shared),
@@ -3784,7 +3796,7 @@ async fn open_remote_http_exchange(
     bearer_token: &str,
     request_id: String,
     diagnostic: &PeerOpenDiagnostic,
-    ask_body_zstd: bool,
+    hints: ForwardHints,
 ) -> Result<PeerExchange, PeerRuntimeError> {
     let destination = Destination::new(route.owner_token().clone(), service_id);
     let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
@@ -3803,7 +3815,7 @@ async fn open_remote_http_exchange(
         }),
     );
     let exchange = peer
-        .open_with_diagnostics(route, envelope, diagnostic, ask_body_zstd)
+        .open_forwarded_http(route, envelope, diagnostic, hints)
         .await?;
     diagnostic.mark(PeerOpenDiagnosticStage::Head);
     Ok(exchange)
@@ -4083,6 +4095,7 @@ pub(crate) async fn handle_peer_http_stream(
     };
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
     let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
+    let opening = ForwardHints::opening(request.request().headers());
     let registration = match handle
         .open_http_stream(
             consumer,
@@ -4090,7 +4103,7 @@ pub(crate) async fn handle_peer_http_stream(
             service_id,
             grant,
             consumer_expires_at,
-            HttpRoute::Forwarded(request_id.clone()),
+            HttpRoute::Forwarded(request_id.clone(), opening),
             asked_body_zstd == PeerBodyZstd::V1 && export.body_zstd,
         )
         .await
@@ -4168,7 +4181,10 @@ pub(crate) async fn handle_peer_http_stream(
     let (hop_writer, hop_reader, hop) = spawn_peer_hop(send, recv, deadline, aggregate);
     // A refused OPEN is told to the ingress before this direction's RESET
     // (task row M6-C213).
-    let hop_writer = hop_writer.with_open_refusal(registration.base.open_refusal_handle());
+    let hop_writer = hop_writer.with_open_refusal(
+        registration.base.open_refusal_handle(),
+        matches!(opening, HttpOpening::FixedPost(_)),
+    );
     // Publish the owner end of this hop's live pair for the duration of the
     // exchange, so simultaneity is observable before the record exists
     // (task row M8-C22).
@@ -5233,7 +5249,7 @@ mod tests {
             if let Some(code) = refusal {
                 published.set(code).expect("set once");
             }
-            let mut writer = writer.with_open_refusal(published);
+            let mut writer = writer.with_open_refusal(published, false);
             writer
                 .reset(ResetDetail {
                     code: HttpErrorCode::StreamInterrupted,
@@ -5249,6 +5265,39 @@ mod tests {
                 refusal,
                 "{refusal:?}"
             );
+        }
+    }
+
+    /// A forwarded POST can leave before its OPENED, so the exit's reset of
+    /// the early bytes can come before the refusal that explains it. The
+    /// owner waits a bounded time for that refusal, only for such a POST.
+    #[tokio::test(start_paused = true)]
+    async fn wait02_a_refusal_that_follows_the_reset_of_an_early_post_is_told() {
+        for (early, arrives, expected) in [
+            (true, RESULT_STATUS_GRACE / 2, Some("DEVICE_REJECTED")),
+            (true, RESULT_STATUS_GRACE * 2, None),
+            (false, RESULT_STATUS_GRACE / 2, None),
+        ] {
+            let (writer, mut pair) = refusal_hop_pair();
+            let published = crate::actor::StreamOpenRefusal::default();
+            let late = published.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(arrives).await;
+                let _ = late.set("DEVICE_REJECTED");
+            });
+            let mut writer = writer.with_open_refusal(published, early);
+            writer
+                .reset(ResetDetail {
+                    code: HttpErrorCode::StreamInterrupted,
+                    execution: Execution::Unknown,
+                })
+                .await;
+            assert!(matches!(
+                pair.receiver_reader.next().await,
+                CarrierEvent::Reset(_)
+            ));
+            let told = pair._receiver.open_refusal_handle().get().copied();
+            assert_eq!(told, expected, "early {early}, after {arrives:?}");
         }
     }
 

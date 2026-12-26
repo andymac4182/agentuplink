@@ -347,7 +347,7 @@ impl HttpFixture {
                     grant.service_id,
                     grant,
                     Utc::now() + Duration::seconds(30),
-                    super::HttpRoute::Forwarded("second".to_owned()),
+                    super::HttpRoute::Forwarded("second".to_owned(), super::HttpOpening::Ordinary),
                     true,
                 )
                 .await
