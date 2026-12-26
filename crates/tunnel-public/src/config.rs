@@ -35,6 +35,15 @@ pub struct ServiceConfig {
     /// Everything has a name one label below it: `<tenant>.<domain>`,
     /// `<name>--<tenant>.<domain>` and `relay.<domain>`.
     pub domain: String,
+    /// The host name connectors open their sessions at, instead of
+    /// `relay.<domain>`.  For servers that share a domain, where something in
+    /// front sends each tenant's names to the one that has it.
+    pub relay_name: Option<String>,
+    /// Gives the addresses of a tenant a level of their own,
+    /// `<name>.<tenant>.<domain>`, which one wildcard covers.  Those of the
+    /// other form go on working.
+    #[serde(default)]
+    pub nested_addresses: bool,
     #[serde(default = "default_bind")]
     pub bind: SocketAddr,
     /// The port clients use, when a forwarder changes it.
@@ -201,16 +210,11 @@ pub fn is_tenant_label(label: &str) -> bool {
         && !label.contains(SEPARATOR)
 }
 
-/// The DNS label of a tenant's address.
-#[must_use]
-pub fn address_label(name: &str, tenant: &str) -> String {
-    format!("{name}{SEPARATOR}{tenant}")
-}
-
-/// The name and the tenant in the DNS label of an address.
-#[must_use]
-pub fn split_label(label: &str) -> Option<(&str, &str)> {
-    label.split_once(SEPARATOR)
+/// Whose a host name is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Place<'a> {
+    Tenant(&'a str),
+    Address { name: &'a str, tenant: &'a str },
 }
 
 impl ServiceConfig {
@@ -240,6 +244,18 @@ impl ServiceConfig {
             cloudfront.validate()?;
         }
         self.http_forward.validate()?;
+        if let Some(name) = &self.relay_name {
+            if name.len() > 253 || !name.contains('.') || !name.split('.').all(is_label) {
+                return Err(ConfigError(
+                    "public.relay_name must be a lower-case host name",
+                ));
+            }
+            if !matches!(self.place(name), None | Some(Place::Tenant(RELAY_LABEL))) {
+                return Err(ConfigError(
+                    "public.relay_name must not be a name that a tenant could have",
+                ));
+            }
+        }
         if self.connect.is_some_and(|it| it.bind.is_some()) && self.tls_cert_chain.is_none() {
             return Err(ConfigError(
                 "public.connect.bind needs public.tls_cert_chain: the device is named in TLS",
@@ -298,7 +314,9 @@ impl ServiceConfig {
     /// The name device keys are proven to.
     #[must_use]
     pub fn relay_host(&self) -> String {
-        format!("{RELAY_LABEL}.{}", self.domain)
+        self.relay_name
+            .clone()
+            .unwrap_or_else(|| format!("{RELAY_LABEL}.{}", self.domain))
     }
 
     fn authority(&self, host: &str) -> String {
@@ -326,11 +344,29 @@ impl ServiceConfig {
         )
     }
 
-    /// The label of a name one below the domain.
-    pub fn label_of<'a>(&self, host: &'a str) -> Option<&'a str> {
-        host.strip_suffix(self.domain.as_str())?
-            .strip_suffix('.')
-            .filter(|label| !label.contains('.'))
+    /// What stands before the domain in the host name of an address.
+    #[must_use]
+    pub fn address_label(&self, name: &str, tenant: &str) -> String {
+        let between = if self.nested_addresses {
+            "."
+        } else {
+            SEPARATOR
+        };
+        format!("{name}{between}{tenant}")
+    }
+
+    /// Whose a host name below the domain is.
+    #[must_use]
+    pub fn place<'a>(&self, host: &'a str) -> Option<Place<'a>> {
+        let label = host.strip_suffix(self.domain.as_str())?.strip_suffix('.')?;
+        if let Some((name, tenant)) = label.split_once('.') {
+            return (self.nested_addresses && !tenant.contains('.'))
+                .then_some(Place::Address { name, tenant });
+        }
+        Some(match label.split_once(SEPARATOR) {
+            Some((name, tenant)) => Place::Address { name, tenant },
+            None => Place::Tenant(label),
+        })
     }
 }
 
@@ -350,13 +386,59 @@ mod tests {
         let config = config("");
         config.validate().unwrap();
         assert_eq!(config.origin("home"), "https://home.t3.example.com");
-        assert_eq!(config.label_of("home.t3.example.com"), Some("home"));
+        assert_eq!(config.relay_host(), "relay.t3.example.com");
+        let home = Some(Place::Tenant("home"));
+        assert_eq!(config.place("home.t3.example.com"), home);
         for foreign in [
             "t3.example.com",
             "a.home.t3.example.com",
             "home.example.com",
         ] {
-            assert_eq!(config.label_of(foreign), None, "{foreign}");
+            assert_eq!(config.place(foreign), None, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn an_address_has_one_form_and_is_known_by_the_other() {
+        let app = Some(Place::Address {
+            name: "app",
+            tenant: "home",
+        });
+        let joined = config("");
+        assert_eq!(joined.address_label("app", "home"), "app--home");
+        assert_eq!(joined.place("app--home.t3.example.com"), app);
+        assert_eq!(joined.place("app.home.t3.example.com"), None);
+        let nested = config("nested_addresses = true");
+        assert_eq!(nested.address_label("app", "home"), "app.home");
+        assert_eq!(nested.place("app--home.t3.example.com"), app);
+        assert_eq!(nested.place("app.home.t3.example.com"), app);
+        assert_eq!(nested.place("a.app.home.t3.example.com"), None);
+        let home = Some(Place::Tenant("home"));
+        assert_eq!(nested.place("home.t3.example.com"), home);
+    }
+
+    #[test]
+    fn connectors_may_have_a_name_that_is_no_tenants() {
+        for name in [
+            "relay.t3.example.com",
+            "relay.syd1.t3.example.com",
+            "syd1.example.net",
+        ] {
+            let config = config(&format!("relay_name = \"{name}\""));
+            config.validate().unwrap();
+            assert_eq!(config.relay_host(), name);
+            assert!(config.control_url().starts_with(&format!("wss://{name}/")));
+            assert_eq!(config.origin("home"), "https://home.t3.example.com");
+        }
+        for wrong in [
+            "relay_name = \"syd1.t3.example.com\"",
+            "relay_name = \"a--syd1.t3.example.com\"",
+            "relay_name = \"relay.syd1.t3.example.com\"\nnested_addresses = true",
+            "relay_name = \"Syd1.example.net\"",
+            "relay_name = \"syd1\"",
+            "relay_name = \"https://syd1.example.net\"",
+        ] {
+            assert!(config(wrong).validate().is_err(), "{wrong}");
         }
     }
 
@@ -478,8 +560,6 @@ mod tests {
         let longest = "a".repeat(MAX_TENANT_LABEL);
         assert!(is_tenant_label(&longest) && !is_tenant_label(&(longest.clone() + "a")));
         let name = "b".repeat(tunnel_catalog::MAX_ADDRESS_NAME);
-        let label = address_label(&name, &longest);
-        assert!(is_label(&label));
-        assert_eq!(split_label(&label), Some((&*name, &*longest)));
+        assert!(is_label(&config("").address_label(&name, &longest)));
     }
 }

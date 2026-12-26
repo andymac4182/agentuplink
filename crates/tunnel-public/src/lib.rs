@@ -32,6 +32,7 @@ pub mod jwks;
 pub mod jwt;
 pub mod keys;
 pub mod managed;
+mod moving;
 mod operator;
 pub mod pages;
 mod passkeys;

@@ -162,6 +162,17 @@ commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
 "#;
 
+/// KEYS[5] device, [6] its owner epoch, [7] its owner.  The relay that has the
+/// session finds at its next renewal that it is not the owner any more.
+const SCRIPT_END_SESSION_BODY: &str = r#"
+if redis.call('EXISTS', KEYS[5]) == 0 then return {'ok'} end
+local owner_epoch = decimal_increment(redis.call('GET', KEYS[6]) or h(KEYS[5], 'owner_epoch'))
+if not owner_epoch then return {'overflow'} end
+redis.call('SET', KEYS[6], owner_epoch)
+redis.call('DEL', KEYS[7])
+return {'ok'}
+"#;
+
 impl RedisCatalog {
     pub(super) fn address_key(&self, tenant: Uuid, device: Uuid) -> String {
         format!("{}address:{tenant}:{device}", self.prefix)
@@ -361,5 +372,63 @@ impl RedisCatalog {
                     .map_err(|_| CatalogError::Serialization("invalid address index".into()))
             })
             .collect()
+    }
+
+    /// The fingerprints of the keys a device has joined with, the one that
+    /// counts last.  Empty for a device that never joined.
+    ///
+    /// # Errors
+    /// Redis, or a record this version cannot read.
+    pub async fn device_keys(
+        &self,
+        tenant: Uuid,
+        device: Uuid,
+    ) -> Result<Vec<String>, CatalogError> {
+        let mut command = redis::cmd("SMEMBERS");
+        command.arg(self.credentials_index(tenant, device));
+        let credentials: Vec<String> = self.connection.query(&command).await?;
+        let mut keys = Vec::with_capacity(credentials.len());
+        for credential in credentials {
+            let invalid = || CatalogError::Serialization("invalid credential record".into());
+            let credential = credential.parse().map_err(|_| invalid())?;
+            let mut command = redis::cmd("HMGET");
+            command
+                .arg(self.credential_key(tenant, device, credential))
+                .arg("spki_fingerprint")
+                .arg("active")
+                .arg("revoked_at_us");
+            let (fingerprint, active, revoked): (Option<String>, Option<String>, Option<String>) =
+                self.connection.query(&command).await?;
+            let fingerprint = fingerprint.ok_or_else(invalid)?;
+            let revoked: u64 = revoked.unwrap_or_default().parse().unwrap_or(0);
+            keys.push((active.as_deref() == Some("1"), revoked, fingerprint));
+        }
+        keys.sort_unstable();
+        Ok(keys.into_iter().map(|(.., key)| key).collect())
+    }
+
+    /// End the session a device has, within the time a relay takes to renew
+    /// it.  The device stays, and may open another one at once.
+    ///
+    /// # Errors
+    /// Redis.
+    pub async fn end_session(&self, tenant: Uuid, device: Uuid) -> Result<(), CatalogError> {
+        let incarnation = self.configured_incarnation()?;
+        let reply: Vec<String> = self
+            .eval_durable_write(
+                &format!("{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_END_SESSION_BODY}"),
+                &[
+                    self.fixture_seed_guard_key(),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                    self.catalog_generation_key(),
+                    self.device_key(tenant, device),
+                    self.owner_epoch_key(tenant, device),
+                    self.owner_key(incarnation, tenant, device),
+                ],
+                &[incarnation.to_owned(), bound_run_id().to_owned()],
+            )
+            .await?;
+        day2_reply(&reply)
     }
 }
