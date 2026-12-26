@@ -226,7 +226,14 @@ impl Waiters {
                 let device = exit.device_id;
                 // A caller that has just left drops the permit with the
                 // reply, and the next call in the queue takes the slot.
-                if call.reply.send(Ok(Selection { device, permit })).is_ok()
+                if call
+                    .reply
+                    .send(Ok(Selection {
+                        device,
+                        permit,
+                        read: None,
+                    }))
+                    .is_ok()
                     && let Some(group) = call.group
                 {
                     turns.advance(group, device);

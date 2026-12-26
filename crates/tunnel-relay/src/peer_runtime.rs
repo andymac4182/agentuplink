@@ -2192,7 +2192,7 @@ impl PeerRuntime {
     /// Route to the owner that the caller's own authority read returned,
     /// `since` the wall time it was started at.  The same checks and epoch
     /// fence apply as to a read made here.
-    async fn resolve_read(
+    pub(crate) async fn resolve_read(
         &self,
         scope: OwnerScope,
         owner: tunnel_catalog::OwnerRead,
