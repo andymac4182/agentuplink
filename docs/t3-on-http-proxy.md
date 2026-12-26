@@ -173,7 +173,9 @@ T3_CONNECT_TEST_BYTE_STREAMS=1 node scripts/t3-connect/accept.mjs ../t3code
 although the device is on the same machine. The part `hammer` kills the relay, the
 connector and Redis twelve times, sooner than they recover, under 12 apps, large
 uploads and previews. Then it kills each of them twice more, only when all of that
-is at work again. No byte of a preview may be wrong.
+is at work again. No byte of a preview may be wrong. The part `busy` sends more
+requests at once than one client has places for, and leaves Redis without an answer
+while apps are open and while machines come back.
 
 With directories of older relays in `T3_CONNECT_OLDER_BINARIES`, separated by
 `:`, the part `older` puts each in place of the new one on the same data and

@@ -34,7 +34,7 @@ const run = promisify(execFile);
 const HERE = ["use", "work", "machine"];
 const THERE = ["cloudfront", "relay", "redis", "remove", "reboot"];
 /** What needs a tenant's file, which a deployed relay's operator has. */
-const ITS_OWN = ["path", "tokens", "load", "hammer", "older"];
+const ITS_OWN = ["path", "tokens", "load", "busy", "hammer", "older"];
 /** By itself: it takes as long as `--hours` says, and people sign in for one. */
 const LONG = ["day"];
 /** By itself too, with programs built for it. */
@@ -112,6 +112,13 @@ class Redis {
     await exited;
   }
 }
+
+/** Redis does not answer for so many seconds, and has lost nothing after that. */
+const redisHangs = async (seconds) => {
+  redis.child.kill("SIGSTOP");
+  await delay(seconds * 1_000);
+  redis.child.kill("SIGCONT");
+};
 
 /** A machine's way to an address, which can go silent as a lost network does. */
 class Wire {
@@ -561,6 +568,16 @@ class Person extends T3Host {
     return `all back ${back} s after the last; ${opened} opened, ${read} conversations read, ${uploaded} uploads and ${previewed} previews through, ${interrupted} interrupted`;
   }
 
+  /** So many requests at the same moment, from one address: how many had which answer. */
+  async burst(count) {
+    const browser = this.stack.browser();
+    const ask = async () => (await browser.send(`${this.endpoint}api/auth/session`, "GET", {})).status;
+    const started = performance.now();
+    const statuses = await Promise.all(Array.from({ length: count }, ask));
+    const took = Math.round(performance.now() - started);
+    return { took, busy: statuses.filter((status) => status === 503).length, other: statuses.filter((status) => ![200, 401, 503].includes(status)) };
+  }
+
   /** Whether requests to this machine go through the HTTP proxy. */
   async proxied() {
     const { status } = await this.stack.browser().send(`${this.endpoint}api/auth/session`, "PROPFIND", {});
@@ -843,6 +860,46 @@ try {
       const { status } = await one.sends(50 * MIB);
       assert.equal(status, 204);
       return `${back}; ${arrived} arrived before, one was cut off, and the next one arrived`;
+    });
+  }
+
+  if (wanted("busy")) {
+    await step("requests that find no place wait for one, and those over the limit are told", async () => {
+      await one.app.open();
+      const told = [];
+      for (let round = 0; round < 5; round += 1) {
+        const { took, busy, other } = await one.burst(55);
+        assert.deepEqual([busy, other], [0, []], "55 at once");
+        told.push(took);
+      }
+      const { took, busy, other } = await one.burst(200);
+      assert.deepEqual(other, []);
+      const after = await one.burst(20);
+      assert.deepEqual([after.busy, after.other], [0, []], "a place was not given back");
+      await one.app.call("server.getConfig");
+      return `55 at once answered in ${told.join(", ")} ms; of 200, ${busy} were refused, in ${took} ms`;
+    });
+    await step("Redis does not answer for 8 s, with one app open and the other closed", async () => {
+      two.app.close();
+      const back = await one.survives(() => redisHangs(8));
+      const started = performance.now();
+      await until("the other machine works", BACK, async () => (await two.connects(), true));
+      return `${back}; the other after ${((performance.now() - started) / 1000).toFixed(1)} s`;
+    });
+    await step("both machines come back at once while Redis does not answer", async () => {
+      const waits = [];
+      for (const seconds of [2, 5]) {
+        const back = one.survives(async () => {
+          await stack.stopServer("SIGKILL");
+          await stack.serve();
+          await redisHangs(seconds);
+        });
+        await back;
+        const started = performance.now();
+        await until("the other machine works", BACK, async () => (await two.connects(), true));
+        waits.push(`${await back}; the other after ${((performance.now() - started) / 1000).toFixed(1)} s`);
+      }
+      return waits.join(" | ");
     });
   }
 
