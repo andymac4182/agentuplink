@@ -7446,6 +7446,13 @@ impl M2Actor {
         if let Some(ack) = terminal_ack {
             self.apply_http_terminal_ack(&forget, ack)?;
         }
+        // An ACK or window that this stream still owes keeps its proof open,
+        // and ROTATE_QUIESCE waits for every proof with writes frozen. Send it
+        // now: nothing else would before the deadline tick.
+        let active = self.active.key.clone();
+        if self.active.pending_controls.contains_key(&forget.stream_id) {
+            self.flush_pending_carrier_controls_matching(&active, Some(forget.stream_id))?;
+        }
         // The control and data sockets are independent. An owner can publish
         // a fully authenticated FORGET after it has observed the peer's
         // terminal/ACK while this connector has not yet observed the final ACK
@@ -17271,6 +17278,47 @@ mod tests {
         assert!(!actor.streams.contains_key(&stream_id));
         assert!(!actor.pending_forgets.contains_key(&stream_id));
         assert_eq!(actor.forgotten_stream_through, stream_id);
+    }
+
+    /// An answer can carry the ACK of its request while the same ACK still
+    /// waits for the tick, so the owner has all it needs and sends its
+    /// FORGET. That FORGET must not wait for the tick too: a rotation keeps
+    /// writes frozen until it is done.
+    #[tokio::test]
+    async fn a_forget_sends_what_its_own_stream_still_owes() {
+        let (stream, final_state) = test_stream_with_owner_forget_proof(1);
+        let received = stream
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .recv_contiguous();
+        let (mut actor, key, mut carrier, _control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut forget = http_forget_for(1, final_state);
+        forget.operation_id.clone_from(&stream.operation_id);
+        actor.streams.insert(1, stream);
+        actor.streams.insert(3, test_stream());
+        actor.defer_ack(&key, 1, received).unwrap();
+        actor.defer_ack(&key, 3, 0).unwrap();
+
+        actor
+            .handle_control(ControlMessage::StreamForget(forget))
+            .await
+            .unwrap();
+        let Ok(CarrierCommand::Frame(ack)) = carrier.try_recv() else {
+            panic!("the ACK goes out before the barrier");
+        };
+        assert_eq!(
+            Frame::decode(&ack.bytes).unwrap(),
+            Frame::ack(1, key.generation, 1, received)
+        );
+        assert!(matches!(carrier.try_recv(), Ok(CarrierCommand::Barrier)));
+        assert!(!actor.pending_forgets[&1].proof.pending());
+        assert!(
+            actor.active.pending_controls.contains_key(&3),
+            "other streams' ACKs still wait to be sent together"
+        );
+        actor.handle_barrier_complete(&key).unwrap();
+        assert!(!actor.has_pre_quiesce_forgets(), "a rotation can go on");
     }
 
     /// Retain a proof-pending FORGET for `stream_id`: the owner's control
