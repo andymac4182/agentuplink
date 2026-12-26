@@ -257,7 +257,9 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(WriteError::ClosedStream)?;
 
-        if limit == 0 {
+        // A STOP_SENDING wake can be the last one. Let Send::write report
+        // stopped or closed even when no further bytes can be written.
+        if limit == 0 && stream.is_writable() && stream.stop_reason.is_none() {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
                 "write blocked by connection-level flow control or send window"
@@ -300,13 +302,49 @@ impl<'a> SendStream<'a> {
                 // offering a full burst. An idle prefix earns no growth.
                 let crowded =
                     (self.state.send_streams as u64).saturating_mul(burst) > self.state.send_window;
-                let cap = if crowded && consumed < 2 * quantum {
+                // Count this stream's outstanding bytes back into the pool.
+                // Splitting the same data into smaller writes costs no extra credit.
+                let room = surplus + outstanding;
+                let target = burst + self.state.stream_growth_limit;
+                let startup = consumed < burst;
+                let writers = (self.state.send_streams as u64).max(1);
+                let keep = self.state.startup_reserve;
+                let (target, allowance) = if startup {
+                    // Allow speculative bursts from the first quarter of the
+                    // pool. Under pressure share one fifth among open writers.
+                    (target, room.saturating_sub(keep).max(room / 5 / writers))
+                } else {
+                    // Let draining transfers fill a fast link, tapering each
+                    // next loan with the space left by previous readers.
+                    (target.max(self.state.bulk_target), room / 5)
+                };
+                let ceiling = target
+                    .min(initial + extension)
+                    .min((2 * burst).max(consumed));
+                let crowded_start = crowded && consumed < 2 * quantum;
+                let cap = if crowded_start {
                     2 * quantum
                 } else {
-                    (burst + self.state.stream_growth_limit).min(initial + extension)
+                    ceiling.min(allowance.max(2 * quantum))
                 };
                 if outstanding >= cap && remaining > 0 {
-                    // Only a stream update or cancellation is needed.
+                    if outstanding < ceiling {
+                        // Ask for a connection wake only when another byte
+                        // could actually fit. Invert the allowance calculation
+                        // here on the blocked path, never on successful writes.
+                        let needed = if crowded_start {
+                            // Only a closing writer or stream credit can help.
+                            u64::MAX - 1
+                        } else {
+                            let next = (outstanding + 1).saturating_mul(5);
+                            if startup {
+                                (keep + 1).min(next.saturating_mul(writers) - outstanding)
+                            } else {
+                                next - outstanding
+                            }
+                        };
+                        self.state.reserve_wake_at = self.state.reserve_wake_at.min(needed);
+                    }
                     stream.reserve_blocked = true;
                     return Err(WriteError::Blocked);
                 }
@@ -318,7 +356,7 @@ impl<'a> SendStream<'a> {
                 limit = limit.min(surplus.max(protected));
             }
             if limit == 0 && remaining > 0 {
-                self.state.has_reserve_waiters = true;
+                self.state.reserve_wake_at = 1;
                 stream.reserve_blocked = true;
                 return Err(WriteError::Blocked);
             }
