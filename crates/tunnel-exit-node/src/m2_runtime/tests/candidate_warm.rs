@@ -177,6 +177,42 @@ impl Warm {
         }
     }
 
+    /// The writer gives up on one message at the limit, and the actor reports
+    /// the lost candidate once. The limit counts from the last one written.
+    async fn lost_at_the_write_limit(&mut self, mut last: (u64, Instant)) {
+        let event = timeout(WITHIN, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    event = self.events.recv() => return event,
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                last = self.progress_since(last);
+            }
+        })
+        .await
+        .expect("the write limit passes")
+        .expect("the queue is open");
+        let waited = self.progress_since(last).1.elapsed();
+        let limit = tunnel_protocol::WARM_WRITE_LIMIT;
+        assert!(waited < limit + AT_ONCE, "reported after {waited:?}");
+        assert!(matches!(
+            &event,
+            ActorEvent::Data(CarrierEvent::WriterFailed { key, .. })
+                if key.generation == self.attempt.new_generation
+        ));
+        self.actor.reports_candidate_failure = true;
+        self.actor
+            .handle_event(event)
+            .await
+            .expect("a lost candidate does not end the session");
+        assert!(self.actor.candidate.is_none());
+        assert_eq!(self.order(), WarmOrder::Stop);
+        let sent = drain_control_messages(&mut self.control);
+        assert_eq!(candidate_failure_reports(&sent).len(), 1, "{sent:?}");
+        self.allow().await.expect("too late, and ignored");
+    }
+
     async fn stop(mut self) {
         self.active = None;
         self.actor.cancellation.cancel();
@@ -581,65 +617,37 @@ async fn an_unacknowledged_whole_round_still_closes_gracefully() {
 /// the loss is reported like any other writer failure.
 #[tokio::test]
 async fn a_stuck_filler_write_loses_the_candidate_at_its_limit() {
-    stuck_filler_write(false).await;
+    let (mut warm, mut owner) = Warm::filling().await;
+    let round_end = owner.up_to_a_large_round().await;
+    let last = (warm.counts().bytes_sent, Instant::now());
+    warm.lost_at_the_write_limit(last).await;
+    assert!(warm.counts().bytes_sent < round_end);
+    warm.stop().await;
 }
 
 /// The same when QUIESCE arrives while the write is stuck. The owner may not
 /// see the close for a long time, so the report must still go out.
+///
+/// QUIESCE stops filler after the current message, so that message must be
+/// the one that never ends. A full socket cannot promise that: Windows takes
+/// more data even after a pause of a second.
 #[tokio::test]
 async fn a_stuck_filler_write_is_reported_after_quiesce_too() {
-    stuck_filler_write(true).await;
-}
-
-async fn stuck_filler_write(quiesced: bool) {
     let (mut warm, mut owner) = Warm::filling().await;
-    let round_end = owner.up_to_a_large_round().await;
-    let mut last = (warm.counts().bytes_sent, Instant::now());
-    if quiesced {
-        // QUIESCE stops filler after the current message, so that message
-        // must be the one that never ends. Windows can take more data after
-        // a pause of some hundred milliseconds.
-        while last.1.elapsed() < AT_ONCE {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            last = warm.progress_since(last);
-        }
-        let quiesce = warm.quiesce();
-        warm.actor.handle_control(quiesce).await.expect("QUIESCE");
-        assert_eq!(warm.actor.rotation.phase(), RotationPhase::Quiescing);
-    }
-    // The limit is for one message, so it counts from the last one written.
-    let event = timeout(WITHIN, async {
-        loop {
-            tokio::select! {
-                biased;
-                event = warm.events.recv() => return event,
-                () = tokio::time::sleep(Duration::from_millis(20)) => {}
-            }
-            last = warm.progress_since(last);
-        }
-    })
-    .await
-    .expect("the write limit passes")
-    .expect("the queue is open");
-    let waited = warm.progress_since(last).1.elapsed();
-    let limit = tunnel_protocol::WARM_WRITE_LIMIT;
-    assert!(waited < limit + AT_ONCE, "reported after {waited:?}");
-    assert!(warm.counts().bytes_sent < round_end);
-    assert!(matches!(
-        &event,
-        ActorEvent::Data(CarrierEvent::WriterFailed { key, .. })
-            if key.generation == warm.attempt.new_generation
-    ));
-    warm.actor.reports_candidate_failure = true;
-    warm.actor
-        .handle_event(event)
+    let round = owner.whole_round().await;
+    let totals = Arc::clone(&warm.actor.warm_totals);
+    totals.hold.wanted.store(true, Ordering::Relaxed);
+    owner.ack(round.ack_due).await;
+    timeout(WITHIN, totals.hold.started.notified())
         .await
-        .expect("a lost candidate does not end the session");
-    assert!(warm.actor.candidate.is_none());
+        .expect("the next round begins");
+    let last = (warm.counts().bytes_sent, Instant::now());
+    let quiesce = warm.quiesce();
+    warm.actor.handle_control(quiesce).await.expect("QUIESCE");
+    assert_eq!(warm.actor.rotation.phase(), RotationPhase::Quiescing);
     assert_eq!(warm.order(), WarmOrder::Stop);
-    let sent = drain_control_messages(&mut warm.control);
-    assert_eq!(candidate_failure_reports(&sent).len(), 1, "{sent:?}");
-    warm.allow().await.expect("too late, and ignored");
+    warm.lost_at_the_write_limit(last).await;
+    assert_eq!(warm.counts().bytes_sent, last.0);
     warm.stop().await;
 }
 
