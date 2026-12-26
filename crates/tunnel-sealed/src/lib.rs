@@ -20,6 +20,7 @@ mod invite;
 pub mod link;
 mod machine;
 mod pass_on;
+mod room;
 mod store;
 
 use std::fmt;

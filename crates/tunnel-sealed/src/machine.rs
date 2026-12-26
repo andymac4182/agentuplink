@@ -9,7 +9,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
-use tokio::{io::AsyncWriteExt, sync::Semaphore, time::timeout};
+use tokio::{io::AsyncWriteExt, time::timeout};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tunnel_connector::LoopbackOrigin;
 
@@ -17,15 +17,15 @@ use crate::{
     ALPN, Answer, Approved, EXPORTER, Fingerprint, Hello, Refusal, Store,
     link::{self, Io},
     pass_on::Service,
-    provider, read_frame, to_sign, write_frame,
+    provider, read_frame,
+    room::{Guest, Room},
+    to_sign, write_frame,
 };
 
 /// For each of the WebSocket, TLS and the hello, from someone unknown.
 const STEP: Duration = Duration::from_secs(15);
 /// For an app to read why it was refused.
 const LEAVE: Duration = Duration::from_secs(5);
-/// Connections at once.  An app has two.
-pub(crate) const CONNECTIONS: usize = 128;
 /// How soon a removed app is out.
 const CHECK_APPROVAL: Duration = Duration::from_secs(3);
 /// An app that is gone without a word, such as a phone that lost its network.
@@ -48,8 +48,9 @@ pub enum Ended {
     /// It broke before anyone was let in.  A relay that changes a byte ends
     /// here too.
     Failed(io::Error),
-    /// Too many are open.
-    Busy,
+    /// Others came, and this one had been there the longest: of its app, or
+    /// of those that had not shown who they are.
+    Crowded,
 }
 
 /// Takes connections of the apps it approved, and no others.
@@ -58,7 +59,7 @@ pub struct Machine {
     store: Store,
     fingerprint: Fingerprint,
     origin: LoopbackOrigin,
-    room: Semaphore,
+    pub(crate) room: Room,
     let_in: Box<dyn Fn(&Approved) + Send + Sync>,
 }
 
@@ -105,7 +106,7 @@ impl Machine {
             fingerprint: Fingerprint::of(&key.subject_public_key_info()),
             store,
             origin,
-            room: Semaphore::new(CONNECTIONS),
+            room: Room::default(),
             let_in: Box::new(let_in),
         })
     }
@@ -129,12 +130,14 @@ impl Machine {
     /// Serve one connection that begins with a request for the WebSocket at
     /// [`crate::PATH`].
     pub async fn serve_websocket(&self, io: impl Io + 'static, hostname: &str) -> Ended {
-        let Ok(_room) = self.room.try_acquire() else {
-            return Ended::Busy;
-        };
+        let guest = self.room.enter();
         let accepting = tokio_tungstenite::accept_async_with_config(io, Some(link::limits()));
-        match timeout(STEP, accepting).await {
-            Ok(Ok(socket)) => self.serve(link::stream(socket), hostname).await,
+        let accepted = tokio::select! {
+            () = guest.has_to_leave() => return Ended::Crowded,
+            accepted = timeout(STEP, accepting) => accepted,
+        };
+        match accepted {
+            Ok(Ok(socket)) => self.serve(link::stream(socket), hostname, &guest).await,
             Ok(Err(error)) => Ended::Failed(io::Error::other(error)),
             Err(_) => Ended::Failed(io::ErrorKind::TimedOut.into()),
         }
@@ -143,17 +146,19 @@ impl Machine {
     /// Serve one connection that begins with TLS, for a relay that passes it
     /// on by its server name alone.
     pub async fn serve_tls(&self, io: impl Io + 'static, hostname: &str) -> Ended {
-        let Ok(_room) = self.room.try_acquire() else {
-            return Ended::Busy;
-        };
-        self.serve(io, hostname).await
+        self.serve(io, hostname, &self.room.enter()).await
     }
 
-    async fn serve(&self, io: impl Io + 'static, hostname: &str) -> Ended {
-        let (tls, app) = match self.let_in(io).await {
+    async fn serve(&self, io: impl Io + 'static, hostname: &str, guest: &Guest<'_>) -> Ended {
+        let let_in = tokio::select! {
+            () = guest.has_to_leave() => return Ended::Crowded,
+            let_in = self.let_in(io) => let_in,
+        };
+        let (tls, app) = match let_in {
             Ok(found) => found,
             Err(ended) => return ended,
         };
+        guest.is(app);
         let Ok(host) = HeaderValue::try_from(hostname) else {
             return Ended::Failed(io::ErrorKind::InvalidInput.into());
         };
@@ -178,6 +183,7 @@ impl Machine {
         let ended = tokio::select! {
             _ = connection => Ended::Closed,
             () = self.until_removed(app) => Ended::Removed(app),
+            () = guest.has_to_leave() => Ended::Crowded,
         };
         service.end().await;
         ended

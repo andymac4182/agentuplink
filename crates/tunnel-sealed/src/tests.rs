@@ -31,6 +31,9 @@ use crate::{
     link,
 };
 
+mod crowd;
+mod storm;
+
 const HOST: &str = "app--home.example.test";
 const SECRET: &str = "the-secret-of-this-test";
 const HOUR: Duration = Duration::from_secs(3600);
@@ -769,7 +772,7 @@ async fn who_says_nothing_is_not_waited_for() {
     let machine = Machine::open(Store::in_state(directory.path()), origin, |_| {}).unwrap();
     let machine = Arc::new(machine);
     let mut quiet = Vec::new();
-    for _ in 0..super::machine::CONNECTIONS {
+    for _ in 0..crate::room::STRANGERS {
         let (app, end) = duplex(64);
         let machine = machine.clone();
         quiet.push((
@@ -778,11 +781,17 @@ async fn who_says_nothing_is_not_waited_for() {
         ));
     }
     tokio::time::sleep(Duration::from_millis(1)).await;
+    // One more, and the first has to leave.
     let (_app, end) = duplex(64);
-    assert!(matches!(machine.serve_tls(end, HOST).await, Ended::Busy));
+    let last = machine.clone();
+    let last = tokio::spawn(async move { last.serve_tls(end, HOST).await });
+    let (_app, first) = quiet.remove(0);
+    assert!(matches!(first.await.unwrap(), Ended::Crowded));
     for (_app, served) in quiet {
         assert!(matches!(served.await.unwrap(), Ended::Failed(_)));
     }
+    assert!(matches!(last.await.unwrap(), Ended::Failed(_)));
+    assert_eq!(machine.room.guests(), 0);
     let (app, end) = duplex(64);
     drop(app);
     assert!(matches!(
