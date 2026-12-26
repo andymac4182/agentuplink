@@ -228,6 +228,8 @@ fn rendered() -> String {
             maintenance_oldest_confirmed_lease_age_millis: 29_000,
             maintenance_queued: 7,
             maintenance_in_flight: 5,
+            pauses: 2,
+            longest_pause_millis: 41_000,
         },
         listeners: vec![
             tunnel_transport::ListenerFairnessSnapshot {
@@ -446,6 +448,8 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_actor_maintenance_oldest_confirmed_lease_age_milliseconds 29000",
         "tunnel_relay_actor_maintenance_queued 7",
         "tunnel_relay_actor_maintenance_in_flight 5",
+        "tunnel_relay_actor_pauses_total 2",
+        "tunnel_relay_actor_longest_pause_milliseconds 41000",
     ] {
         assert!(
             text.lines().any(|candidate| candidate == line),
@@ -610,6 +614,8 @@ fn m0_03_a_relay_without_membership_renders_no_membership_series() {
             maintenance_oldest_confirmed_lease_age_millis: 0,
             maintenance_queued: 0,
             maintenance_in_flight: 0,
+            pauses: 0,
+            longest_pause_millis: 0,
         },
         listeners: Vec::new(),
         tcp_start: None,
