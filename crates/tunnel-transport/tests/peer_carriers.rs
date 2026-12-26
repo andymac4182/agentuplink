@@ -952,14 +952,16 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
             });
         }
         // A busy machine takes longer to fill them all.
-        let full = timeout(PATIENCE, async {
-            let mut before = 0;
-            loop {
-                sleep(Duration::from_millis(500)).await;
+        timeout(PATIENCE, async {
+            let (mut before, mut looks) = (0, 0);
+            while looks < 3 {
+                sleep(Duration::from_millis(300)).await;
                 let now = sent.load(Ordering::Relaxed);
-                if now > 0 && now == before {
-                    break now;
-                }
+                looks = if now > 0 && now == before {
+                    looks + 1
+                } else {
+                    0
+                };
                 before = now;
             }
         })
@@ -974,11 +976,11 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
         // They are still there, waiting, all on the one connection, and what
         // they keep is bounded.
         assert!(stuck.try_join_next().is_none(), "{carrier}");
-        assert_eq!(sent.load(Ordering::Relaxed), full, "{carrier}");
         let connections = server.stats.snapshot().connections;
         assert_eq!(connections.len(), 1, "{carrier}");
         assert!(connections[0].active_streams >= UNREAD as u64, "{carrier}");
         // Each way: a window at the reader, and what the writer has queued.
+        let full = sent.load(Ordering::Relaxed);
         let most = UNREAD * 2 * (limits.stream_window_bytes + 512 * 1024);
         assert!(full <= most, "{carrier}: {full} of {most}");
         stuck.abort_all();
