@@ -443,12 +443,13 @@ Only `http-proxy-v1` services compress bodies. MCP, ACP, computer control, files
 
 What to expect:
 
+- **An exit less than 2 ms away gets plain bodies.** That is an exit in the relay's own data centre or on the same machine, where compressing costs more time than it saves. The relay takes the shortest round trip of its Pings to that exit, one every 10 seconds, so the first calls after an exit connects are compressed wherever it is. Set `http_body_zstd_min_rtt_ms` at the top level of the relay configuration to another distance, up to 1000. With `0` it compresses at any distance, for example to pay for less traffic between two zones.
 - Only the leg between relay and exit gets smaller. Calls from the client to the relay, and from the exit to the origin, do not change.
 - It helps most when the connection cannot yet carry a whole body in one round trip: a new connection, a long distance or a large body.
 - Pieces under 512 bytes, such as single chat tokens, go plain. So do images, archives and other content that is compressed already.
 - Request and response size limits apply to the original size.
 
-[Metrics and how to switch it off](operator.md#compressed-http-bodies)
+[Metrics and how to switch it off](operator.md#compressed-http-bodies) · [What else is compressed, and why not](compression.md)
 
 ## Retry rules and limitations
 

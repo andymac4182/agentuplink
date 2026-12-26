@@ -238,8 +238,8 @@ other suites, replace `post` and the output path. Use `--plan` instead of
 | `far` | 12 | Up to 512 concurrent 64 KiB POSTs with 200 ms of packet delay on the caller leg and on the exit leg, 64 MiB TCP ceilings and a 10 second ramp |
 | `far-bulk` | 24 | The same two delayed legs with 1 MiB uploads and 4 MiB replies |
 | `far-rotate` | 2 | The `far` POSTs over WebSocket and HTTP/2 MASQUE for 335 seconds with a required rotation |
-| `zstd` | 100 | [Compressed bodies off and on](#compare-compressed-bodies-off-and-on), in five pairs, with no delay and with 200 ms on both legs |
-| `zstd-smoke` | 20 | One short pair of each `zstd` case. It checks the fixture and decides nothing |
+| `zstd` | 130 | [Compressed bodies off and on](#compare-compressed-bodies-off-and-on), in five pairs, with no delay, with 2 ms and with 200 ms on both legs |
+| `zstd-smoke` | 26 | One short pair of each `zstd` case. It checks the fixture and decides nothing |
 
 **Reading the result.** Open `comparison.md` first. A row includes
 all matching trials with one link, payload, concurrency and transport.
@@ -371,9 +371,9 @@ python3 -IB scripts/http-load-packets.py zstd-smoke --mtu 1500 --out target/pack
 python3 -IB scripts/http-load-packets.py zstd --mtu 1500 --out target/packets-zstd
 ```
 
-Keep `--mtu 1500`. The default loopback packet is so large that a new connection carries a whole body at once, which hides the gain on a long link. The timed part of `zstd` takes 33 minutes. Starting and stopping 100 fixtures adds to that: allow 50 to 70 minutes in all, and 5 to 10 for `zstd-smoke`. These totals are estimates. Leave the computer free of other work.
+Keep `--mtu 1500`. The default loopback packet is so large that a new connection carries a whole body at once, which hides the gain on a long link. TIMING Leave the computer free of other work.
 
-**What differs.** "On" sets `http_body_zstd = true` at the relay and on both service records. "Off" sets both to false. The exits keep their default. Binaries, payloads, calls in flight, link and TCP limits are the same. Off and on run one after the other as a pair. A fixed seed sets the order of links, cases and arms, so `--plan` lists it.
+**What differs.** "Off" sets `http_body_zstd = false` at the relay and on both service records. "On" sets nothing, as an operator who installs a relay, and starts 11 seconds after the exits connected, when the relay knows how far away they are. With 2 ms, "on" also sets `http_body_zstd_min_rtt_ms = 0`, so it always compresses. Binaries, payloads, calls in flight, link and TCP limits are the same. Off and on run one after the other as a pair. A fixed seed sets the order of links, cases and arms, so `--plan` lists it.
 
 | Case | Request | Reply | In flight |
 | --- | --- | --- | ---: |
@@ -383,7 +383,7 @@ Keep `--mtu 1500`. The default loopback packet is so large that a new connection
 | `random` | 64 KiB of random bytes | 64 KiB of random bytes | 32 |
 | `events` | none | 50 events of 160 B, one every 20 ms | 16 |
 
-Each case runs for 10 seconds with no added delay and for 30 seconds with 200 ms on the caller leg and 200 ms on the exit leg. Both use WebSocket.
+Each case runs for 10 seconds with no added delay and for 30 seconds with 200 ms on the caller leg and 200 ms on the exit leg. `json`, `json-1m` and `random` also run for 10 seconds with 2 ms on each leg. That is the shortest distance at which the relay compresses, on a link as fast as the computer, so it is where compression costs most. All use WebSocket.
 
 **The JSON** is synthetic. Each line has an ID, a time, a user, 8 to 35 words, a score and tags. It shrinks **3.05 times** with zstd level 1 in pieces of 16 KiB, which is how the tunnel compresses. That is a saving of 67%. A unit test checks the ratio. Your own content can shrink more or less. Each call takes a different part of a 4 MiB text, and the parts repeat after more than 10,000 calls. The tunnel compresses each piece alone, so this overlap saves nothing.
 
@@ -395,17 +395,18 @@ Each case runs for 10 seconds with no added delay and for 30 seconds with 200 ms
 - `eventP50Ms`, `eventP99Ms`: how long after its due time each event reached the caller.
 - `zstd…`: the relay's own counters. In a relay, `compress` is requests and `expand` is replies.
 
-**Proof.** A trial fails with `BODY_ZSTD_MISMATCH` if the counters do not match its arm. "Off" must have no compressed, tried or selected stream. "On" must select every call and refuse no record. It must also compress at least half of the JSON bytes each way, and try the random ones. A case with such a trial is not decided.
+**Proof.** A trial fails with `BODY_ZSTD_MISMATCH` if the counters do not match its arm. "Off" must have no compressed, tried or selected stream. With no delay, "on" must skip every call as `near_exit`. On the other links it must select every call and refuse no record. It must also compress at least half of the JSON bytes each way, and try the random ones. A case with such a trial is not decided.
 
 **Limits.** These were fixed before the first run. Do not change them after reading a result. Each is a ratio of on to off within one pair.
 
 | Case | Link | Wire bytes per call | Calls/s | p50 | p99 | CPU per call, relay and exit |
 | --- | --- | --- | --- | --- | --- | --- |
-| `json`, `json-1m` | no delay | ≤ 0.50 each way | ≥ 0.80 | ≤ 1.25 | ≤ 1.50 | ≤ 1.50 |
+| `json`, `json-1m` | no delay | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 |
+| `json`, `json-1m` | 2 ms twice | ≤ 0.50 each way | ≥ 0.80 | ≤ 1.25 | ≤ 1.50 | ≤ 1.50 |
 | `json`, `json-1m` | 200 ms twice | ≤ 0.50 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | recorded only |
-| `small` | both | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay |
-| `random` | both | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay |
-| `events` | both | ≤ 1.02 each way | recorded only | event delay ≤ 1.10 | event delay ≤ 1.25 | ≤ 1.10 with no delay |
+| `small` | all | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay |
+| `random` | all | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay and with 2 ms |
+| `events` | all | ≤ 1.02 each way | recorded only | event delay ≤ 1.10 | event delay ≤ 1.25 | ≤ 1.10 with no delay |
 
 Opting in is not free. It adds a marker of about 22 bytes to the message that opens each call, toward the exit. `small` and `events` get nothing back, because their bodies are too short to compress. Their limit toward the exit keeps that cost to 2% of the bytes.
 
