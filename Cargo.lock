@@ -4616,6 +4616,7 @@ dependencies = [
  "serde_urlencoded",
  "sha2",
  "socket2",
+ "sync_wrapper",
  "tokio",
  "tokio-rustls",
  "tokio-util",

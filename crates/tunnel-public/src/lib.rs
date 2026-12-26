@@ -23,6 +23,7 @@ pub mod config;
 pub mod connect;
 pub mod digest;
 pub mod edge;
+mod exchange;
 pub mod grants;
 pub mod health;
 pub mod held;
