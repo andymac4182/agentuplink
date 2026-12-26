@@ -495,17 +495,6 @@ pub fn inspect(credentials: &CredentialConfig) -> RenewalState {
     inspect_with_compatibility(credentials, false)
 }
 
-/// [`inspect`] with the validated CloudFront compatibility tag from a full
-/// runtime profile.  The tag only relaxes pending-pair classification for the
-/// explicitly classical CloudFront path; direct profiles stay ML-DSA strict.
-#[must_use]
-pub fn inspect_profile(config: &RuntimeConfig) -> RenewalState {
-    inspect_with_compatibility(
-        &config.credentials,
-        config.is_cloudfront_compatibility_profile(),
-    )
-}
-
 fn inspect_with_compatibility(
     credentials: &CredentialConfig,
     allow_classical_compatibility: bool,
@@ -643,12 +632,6 @@ pub fn recover(credentials: &CredentialConfig) -> Result<Option<Recovery>, Renew
     recover_then(credentials, || ()).map(|(recovery, ())| recovery)
 }
 
-/// [`recover`] with the validated CloudFront compatibility tag from a full
-/// runtime profile.
-pub fn recover_profile(config: &RuntimeConfig) -> Result<Option<Recovery>, RenewalError> {
-    recover_then_profile(config, || ()).map(|(recovery, ())| recovery)
-}
-
 /// [`recover`], then run `then` **while still holding the renewal lock**, so
 /// what `then` reads cannot straddle a swap another process is making. With
 /// no renewal files present `then` runs without the lock: a swap in progress
@@ -739,21 +722,6 @@ pub fn pin_for_supervisor(
 ) -> Result<Option<Recovery>, PinError> {
     let first = crate::credentials::PinnedCredentials::read(credentials);
     pin_after_with_compatibility(credentials, first, false)
-}
-
-/// [`pin_for_supervisor`] with the runtime profile's validated CloudFront
-/// compatibility tag, so an interrupted classical swap is recovered using the
-/// same explicit exception as `credentials renew`.
-pub fn pin_for_supervisor_profile(
-    config: &mut RuntimeConfig,
-) -> Result<Option<Recovery>, PinError> {
-    let allow_classical_compatibility = config.is_cloudfront_compatibility_profile();
-    let first = crate::credentials::PinnedCredentials::read(&config.credentials);
-    pin_after_with_compatibility(
-        &mut config.credentials,
-        first,
-        allow_classical_compatibility,
-    )
 }
 
 /// [`pin_for_supervisor`] with its first read supplied, so the race can be

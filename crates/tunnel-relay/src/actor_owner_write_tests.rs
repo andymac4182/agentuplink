@@ -12,7 +12,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -23,15 +23,15 @@ use tokio::sync::{mpsc, oneshot};
 use tunnel_catalog::{
     AttachmentTicket, AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest,
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, ConsumedAttachmentTicket,
-    DeviceIdentity, DeviceListFilter, DeviceSummary, GrantSnapshot, GrantSpec, MemoryCatalog,
-    OwnerClaim, OwnerClaimRequest, OwnerToken, PermissionSet, SharedCatalog,
-    SignedMembershipRecord, UnknownWriteCause,
+    DeviceChangeMark, DeviceChanges, DeviceIdentity, DeviceListFilter, DeviceSummary,
+    GrantSnapshot, GrantSpec, MemoryCatalog, OwnerClaim, OwnerClaimRequest, OwnerToken,
+    PermissionSet, SharedCatalog, SignedMembershipRecord, UnknownWriteCause,
 };
 use uuid::Uuid;
 
 use super::stream_identity_tests::{admitted_control_actor, shared_device_fixture};
 use super::{
-    AUTHORITY_UNAVAILABLE, DispatchRequest, EchoOutcome, MaintenanceAuthorityCategory,
+    AUTHORITY_UNAVAILABLE, Command, DispatchRequest, EchoOutcome, MaintenanceAuthorityCategory,
     MaintenanceAuthorityFailure, MaintenanceAuthorityOperation, RelayActor, SessionKey,
     maintenance_authority_category,
 };
@@ -75,6 +75,8 @@ struct LostReplyCatalog {
     owner_read: AtomicU8,
     /// The authority is away for owner releases: each one fails.
     release_away: AtomicBool,
+    /// How long the authority takes for one, in ms.
+    release_takes: AtomicU64,
     release_calls: AtomicUsize,
     /// Device lookups get no answer until `lookups_go`.
     lookups_hang: AtomicBool,
@@ -82,6 +84,12 @@ struct LostReplyCatalog {
     lookup_calls: AtomicUsize,
     /// Those that wait now.
     lookups_waiting: AtomicUsize,
+    /// The device change number; 0 for a catalog that has none.
+    change_number: AtomicU64,
+    /// Whether its last step names the device of [`Fixture`].
+    change_named: AtomicBool,
+    /// The number gets no answer.
+    changes_hang: AtomicBool,
 }
 
 impl LostReplyCatalog {
@@ -95,11 +103,15 @@ impl LostReplyCatalog {
             current_owner_calls: AtomicUsize::new(0),
             owner_read: AtomicU8::new(OwnerReadMode::Authoritative as u8),
             release_away: AtomicBool::new(false),
+            release_takes: AtomicU64::new(0),
             release_calls: AtomicUsize::new(0),
             lookups_hang: AtomicBool::new(false),
             lookups_go: tokio::sync::Notify::new(),
             lookup_calls: AtomicUsize::new(0),
             lookups_waiting: AtomicUsize::new(0),
+            change_number: AtomicU64::new(0),
+            change_named: AtomicBool::new(false),
+            changes_hang: AtomicBool::new(false),
         }
     }
 
@@ -159,6 +171,32 @@ impl Catalog for LostReplyCatalog {
             self.lookups_go.notified().await;
         }
         self.inner.resolve_device(spki_fingerprint, at).await
+    }
+
+    async fn device_changes(
+        &self,
+        after: Option<&DeviceChangeMark>,
+    ) -> Result<Option<DeviceChanges>, CatalogError> {
+        if self.changes_hang.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
+        let number = self.change_number.load(Ordering::Acquire);
+        let known = after.map(|after| after.number);
+        let named = self.change_named.load(Ordering::Acquire);
+        // The device of `shared_device_fixture`.
+        let device = (Uuid::from_u128(1), Uuid::from_u128(21));
+        Ok((number > 0).then(|| DeviceChanges {
+            mark: DeviceChangeMark {
+                redis_run: "run".into(),
+                number,
+            },
+            devices: match known {
+                Some(known) if known == number => Some(vec![]),
+                Some(_) if named => Some(vec![device]),
+                _ => None,
+            },
+            more: false,
+        }))
     }
 
     async fn resolve_consumer(
@@ -273,6 +311,10 @@ impl Catalog for LostReplyCatalog {
 
     async fn release_owner(&self, token: &OwnerToken) -> Result<bool, CatalogError> {
         self.release_calls.fetch_add(1, Ordering::AcqRel);
+        let takes = Duration::from_millis(self.release_takes.load(Ordering::Acquire));
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         if self.release_away.load(Ordering::Acquire) {
             return Err(CatalogError::Database(
                 std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
@@ -403,11 +445,18 @@ async fn owned_session_fixture(session_id: &str) -> Fixture {
 /// the resulting command is handled by the actor.
 async fn maintenance_round(actor: &mut RelayActor) {
     actor.tick().await;
-    let command = tokio::time::timeout(Duration::from_secs(5), actor.rx.recv())
-        .await
-        .expect("maintenance must report within its bound")
-        .expect("command channel remains open");
-    actor.handle(command).await;
+    loop {
+        let command = tokio::time::timeout(Duration::from_secs(5), actor.rx.recv())
+            .await
+            .expect("maintenance must report within its bound")
+            .expect("command channel remains open");
+        // The round's other answer, which comes in any order.
+        let done = !matches!(command, Command::DeviceChanges { .. });
+        actor.handle(command).await;
+        if done {
+            break;
+        }
+    }
 }
 
 /// Attempt a consumer dispatch and return the immediate gate outcome, if any.
@@ -1295,6 +1344,37 @@ async fn a_release_the_authority_could_not_take_is_retried_until_it_answers() {
     );
 }
 
+/// A crowd of devices that lost their sessions waits for its claims to go.
+#[tokio::test(start_paused = true)]
+async fn many_claims_are_released_together() {
+    const LEFT: usize = 60;
+    let (catalog, _request, claim) = claimed_owner("crowd").await;
+    catalog.release_takes.store(200, Ordering::Release);
+    catalog.release_away.store(true, Ordering::Release);
+    let worker = super::CleanupWorker::spawn(Arc::clone(&catalog) as SharedCatalog);
+    let calls = || catalog.release_calls.load(Ordering::Acquire);
+    for _ in 0..LEFT {
+        worker.enqueue(claim.token.clone());
+    }
+    // One after the other they would take 12 s, away or not.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(calls(), LEFT);
+
+    // All are kept.  Away, each pass costs one attempt.
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert!((LEFT + 2..LEFT + 5).contains(&calls()), "{}", calls());
+    let before = calls();
+    catalog.release_away.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // One may have been under way.
+    assert!(calls() >= before + LEFT - 1, "{}", calls());
+    assert!(
+        worker
+            .shutdown_until(tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT)
+            .await
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_release_is_given_up_once_its_lease_would_have_lapsed() {
     let (catalog, request, claim) = claimed_owner("retry-window").await;
@@ -1644,6 +1724,236 @@ async fn checks_of_held_devices_share_turns_and_end_with_the_session() {
     tokio::time::sleep(2 * Duration::from_millis(250)).await;
     assert_eq!(catalog.lookup_calls.load(Ordering::Acquire), calls);
     assert_eq!(actor.maintenance_in_flight, 0);
+}
+
+// ---- M6-C900: one read for the whole relay in place of one for each device.
+
+/// Handle what a round answers, except the results that `hold` takes.
+async fn handle_round(
+    fixture: &mut Fixture,
+    mut hold: impl FnMut(&Command) -> bool,
+) -> Vec<Command> {
+    let mut held = Vec::new();
+    fixture.actor.tick().await;
+    while let Ok(Some(command)) =
+        tokio::time::timeout(Duration::from_millis(50), fixture.actor.rx.recv()).await
+    {
+        if hold(&command) {
+            held.push(command);
+        } else {
+            fixture.actor.handle(command).await;
+        }
+    }
+    held
+}
+
+/// A session whose device was read and that needs no read now.
+async fn settled_fixture(session_id: &str) -> Fixture {
+    let mut fixture = owned_session_fixture(session_id).await;
+    fixture.catalog.change_number.store(5, Ordering::Release);
+    for _ in 0..2 {
+        handle_round(&mut fixture, |_| false).await;
+    }
+    let read = fixture.catalog.lookup_calls.load(Ordering::Acquire);
+    handle_round(&mut fixture, |_| false).await;
+    assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), read);
+    fixture
+}
+
+fn last_reason(fixture: &Fixture) -> Option<&'static str> {
+    let last = fixture.actor.session_terminal_events.back();
+    last.map(|event| event.reason)
+}
+
+async fn revoke(fixture: &Fixture) {
+    let (tenant_id, device_id) = (fixture.key.tenant_id, fixture.key.device_id);
+    let revoked = fixture
+        .catalog
+        .revoke_device(tenant_id, device_id, Utc::now());
+    revoked.await.expect("revoke the device");
+}
+
+#[tokio::test]
+async fn a_settled_device_is_renewed_without_a_read_of_its_own() {
+    let mut fixture = settled_fixture("settled-renewal").await;
+    let read = fixture.catalog.lookup_calls.load(Ordering::Acquire);
+    let renewed = fixture.catalog.renew_calls.load(Ordering::Acquire);
+    let session = fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .unwrap();
+    session.last_lease_renewal = Instant::now().checked_sub(OWNER_LEASE / 2).unwrap();
+    handle_round(&mut fixture, |_| false).await;
+    let calls = |count: &AtomicUsize| count.load(Ordering::Acquire);
+    assert_eq!(calls(&fixture.catalog.renew_calls), renewed + 1);
+    assert_eq!(calls(&fixture.catalog.lookup_calls), read);
+    let session = &fixture.actor.sessions[&fixture.key.scope()];
+    assert!(session.last_lease_renewal.elapsed() < Duration::from_secs(5));
+}
+
+/// A renewal of a device that needs no read: answered late, or never sent.
+#[tokio::test]
+async fn a_renewal_without_a_read_moves_the_lease_only_by_its_own_answer() {
+    let lease = OWNER_LEASE - super::OWNER_LEASE_SAFETY_MARGIN;
+    let not_sent = || {
+        Err(authority_failure(
+            MaintenanceAuthorityOperation::RenewOwner,
+            MaintenanceAuthorityCategory::Timeout,
+        ))
+    };
+    for (age, renewed, kept) in [
+        (OWNER_LEASE / 2, Ok(true), true),
+        (OWNER_LEASE / 2, not_sent(), true),
+        (lease, not_sent(), false),
+    ] {
+        let mut fixture = settled_fixture("settled-late").await;
+        let key = fixture.key.clone();
+        let read = fixture.catalog.lookup_calls.load(Ordering::Acquire);
+        let asked = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        let before = Instant::now().checked_sub(age).unwrap();
+        let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+        session.last_lease_renewal = before;
+        session
+            .lease_maintenance
+            .on_event(super::LeaseEvent::RoundStarted)
+            .unwrap();
+        fixture.actor.maintenance_in_flight = 1;
+        let expected = if renewed.is_ok() { asked } else { before };
+        fixture
+            .actor
+            .finish_maintenance_round(key.clone(), Some((asked, renewed)), None)
+            .await;
+        assert_eq!(fixture.actor.maintenance_in_flight, 0);
+        assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), read);
+        if kept {
+            let session = &fixture.actor.sessions[&key.scope()];
+            assert_eq!(session.last_lease_renewal, expected);
+            assert!(!session.lease_maintenance.is_in_flight());
+        } else {
+            assert!(fixture.actor.sessions.is_empty());
+            assert_eq!(last_reason(&fixture), Some(AUTHORITY_UNAVAILABLE));
+        }
+    }
+}
+
+/// The renewal went out without a read, and was written. Its answer comes
+/// after the news of the revocation, and does not hide it.
+#[tokio::test]
+async fn a_change_that_overtakes_a_renewal_without_a_read_ends_the_session() {
+    let mut fixture = settled_fixture("settled-renewing").await;
+    let key = fixture.key.clone();
+    let read = fixture.catalog.lookup_calls.load(Ordering::Acquire);
+    let session = fixture.actor.sessions.get_mut(&key.scope()).unwrap();
+    session.last_lease_renewal = Instant::now().checked_sub(OWNER_LEASE / 2).unwrap();
+    let is_result = |command: &Command| matches!(command, Command::MaintenanceResult { .. });
+    let renewal = handle_round(&mut fixture, is_result).await;
+    assert!(matches!(
+        renewal[..],
+        [Command::MaintenanceResult {
+            renewed: Some((_, Ok(true))),
+            identity: None,
+            ..
+        }]
+    ));
+    revoke(&fixture).await;
+    fixture.catalog.change_named.store(true, Ordering::Release);
+    fixture.catalog.change_number.store(6, Ordering::Release);
+    assert!(handle_round(&mut fixture, is_result).await.is_empty());
+    for command in renewal {
+        fixture.actor.handle(command).await;
+    }
+    assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), read);
+    handle_round(&mut fixture, |_| false).await;
+    assert!(fixture.actor.sessions.is_empty());
+    assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
+}
+
+#[tokio::test]
+async fn a_revoked_device_ends_in_the_round_that_hears_of_a_change() {
+    // Whether the change names the device or not, as one by an older relay.
+    for named in [true, false] {
+        let mut fixture = settled_fixture("settled-revoked").await;
+        revoke(&fixture).await;
+        fixture.catalog.change_named.store(named, Ordering::Release);
+        fixture.catalog.change_number.store(6, Ordering::Release);
+        handle_round(&mut fixture, |_| false).await;
+        assert!(fixture.actor.sessions.is_empty(), "named: {named}");
+        assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
+    }
+}
+
+#[tokio::test]
+async fn a_refused_renewal_of_a_revoked_device_reads_the_reason() {
+    let mut fixture = settled_fixture("settled-refused").await;
+    revoke(&fixture).await;
+    // The number says nothing: the change is not one of the catalog's.
+    let session = fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .unwrap();
+    session.last_lease_renewal = Instant::now().checked_sub(OWNER_LEASE / 2).unwrap();
+    handle_round(&mut fixture, |_| false).await;
+    assert!(fixture.actor.sessions.is_empty());
+    assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
+}
+
+#[tokio::test]
+async fn a_read_from_before_the_revocation_does_not_settle_the_device() {
+    let mut fixture = owned_session_fixture("settled-overtaken").await;
+    fixture.catalog.change_number.store(5, Ordering::Release);
+    handle_round(&mut fixture, |_| false).await;
+    // Read, and answered with the device as it was.
+    let is_result = |command: &Command| matches!(command, Command::MaintenanceResult { .. });
+    let stale = handle_round(&mut fixture, is_result).await;
+    assert_eq!(stale.len(), 1);
+    revoke(&fixture).await;
+    fixture.catalog.change_named.store(true, Ordering::Release);
+    fixture.catalog.change_number.store(6, Ordering::Release);
+    handle_round(&mut fixture, is_result).await;
+    for command in stale {
+        fixture.actor.handle(command).await;
+    }
+    assert!(!fixture.actor.sessions.is_empty());
+    handle_round(&mut fixture, |_| false).await;
+    assert!(fixture.actor.sessions.is_empty());
+    assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
+}
+
+#[tokio::test]
+async fn without_an_answer_every_device_is_read_again() {
+    let mut fixture = settled_fixture("settled-silent").await;
+    fixture.catalog.changes_hang.store(true, Ordering::Release);
+    let read = fixture.catalog.lookup_calls.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    revoke(&fixture).await;
+    handle_round(&mut fixture, |_| false).await;
+    assert!(fixture.catalog.lookup_calls.load(Ordering::Acquire) > read);
+    assert!(fixture.actor.sessions.is_empty());
+    assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
+}
+
+#[tokio::test]
+async fn a_second_change_while_all_devices_are_read_is_not_lost() {
+    let mut fixture = settled_fixture("settled-twice").await;
+    // Any device may have changed: this one is read, and is as it was.
+    fixture.catalog.change_number.store(6, Ordering::Release);
+    let is_result = |command: &Command| matches!(command, Command::MaintenanceResult { .. });
+    let stale = handle_round(&mut fixture, is_result).await;
+    assert_eq!(stale.len(), 1);
+    // And now it does change, before that answer is looked at.
+    revoke(&fixture).await;
+    fixture.catalog.change_number.store(7, Ordering::Release);
+    handle_round(&mut fixture, is_result).await;
+    for command in stale {
+        fixture.actor.handle(command).await;
+    }
+    for _ in 0..2 {
+        handle_round(&mut fixture, |_| false).await;
+    }
+    assert!(fixture.actor.sessions.is_empty());
+    assert_eq!(last_reason(&fixture), Some("AUTHORIZATION_REVOKED"));
 }
 
 /// A check that got no turn in its time asks nothing (M6-C894).

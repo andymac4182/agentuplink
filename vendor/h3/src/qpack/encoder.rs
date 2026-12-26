@@ -160,7 +160,7 @@ impl Encoder {
             }
             DynamicInsertionResult::NotInserted(lookup_result) => match lookup_result {
                 DynamicLookupResult::Static(index) => {
-                    LiteralWithNameRef::new_static(index, field.value.clone()).encode(block)?;
+                    LiteralWithNameRef::encode_static(index, &field.value, block)?;
                     None
                 }
                 DynamicLookupResult::Relative { index, absolute } => {
@@ -172,7 +172,7 @@ impl Encoder {
                     Some(absolute)
                 }
                 DynamicLookupResult::NotFound => {
-                    Literal::new(field.name.clone(), field.value.clone()).encode(block)?;
+                    Literal::encode_parts(&field.name, &field.value, block)?;
                     None
                 }
             },
@@ -204,9 +204,9 @@ where
         if let Some(index) = StaticTable::find(field) {
             Indexed::Static(index).encode(block);
         } else if let Some(index) = StaticTable::find_name(&field.name) {
-            LiteralWithNameRef::new_static(index, field.value.clone()).encode(block)?;
+            LiteralWithNameRef::encode_static(index, &field.value, block)?;
         } else {
-            Literal::new(field.name.clone(), field.value.clone()).encode(block)?;
+            Literal::encode_parts(&field.name, &field.value, block)?;
         }
 
         size += field.mem_size() as u64;
@@ -335,6 +335,35 @@ mod tests {
         let mut read_block = Cursor::new(&mut block);
         let mut read_encoder = Cursor::new(&mut encoder);
         check(&mut read_block, &mut read_encoder);
+    }
+
+    #[test]
+    fn stateless_mixed_literals_preserve_wire_bytes_and_size() {
+        use crate::qpack::{decode_stateless, DecoderError};
+
+        let fields = [
+            HeaderField::new(":method", "GET"),
+            HeaderField::new(":path", "a"),
+            HeaderField::new("x", "a"),
+            HeaderField::new("x", ""),
+        ];
+        let mut wire = Vec::new();
+        let size = encode_stateless(&mut wire, &fields).unwrap();
+        assert_eq!(
+            size,
+            fields.iter().map(HeaderField::mem_size).sum::<usize>() as u64
+        );
+        assert_eq!(
+            wire,
+            [0, 0, 0xd1, 0x51, 0x81, 0x1f, 0x29, 0xf3, 0x81, 0x1f, 0x29, 0xf3, 0x80]
+        );
+        let decoded = decode_stateless(&mut wire.as_slice(), size).unwrap();
+        assert_eq!(decoded.fields, fields);
+        assert_eq!(decoded.mem_size, size);
+        assert_eq!(
+            decode_stateless(&mut wire.as_slice(), size - 1),
+            Err(DecoderError::HeaderTooLong(size))
+        );
     }
 
     #[test]

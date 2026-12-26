@@ -30,11 +30,11 @@ The current M1 Redis layout keeps owner fields and their expiry in durable devic
   `X25519MLKEM768` hybrid key exchange only. CloudFront viewer passthrough is
   the explicit classical-mTLS exception: it is the WebSocket/HTTP/1.1
   compatibility profile and does not weaken direct device or peer admission.
-- Each relay additionally exposes a private HTTP/3 listener over QUIC with mutual TLS. HTTP/3 support is a separate transport adapter; do not assume Axum's ordinary server listener supplies it.
+- Each relay additionally exposes a private listener for the other relays, with mutual TLS. It takes HTTP/3 over QUIC by default, and HTTP/2 or HTTP/1.1 over TCP where a deployment [configures them](relay-mesh-http.md). It is a separate transport adapter; do not assume Axum's ordinary server listener supplies it.
 - The single authoritative Redis deployment is the only shared storage authority. Its durable catalog namespace stores tenants, memberships, identities, grants, device certificate registrations and revocation versions; separate ephemeral namespaces store signed-directory cache state, presence, owner leases and one-use tickets. Redis never carries private keys, file contents, screenshots, MCP/ACP bodies, or tunnel replay buffers.
 - Relay serving configuration must use an authenticated `rediss://` Redis URL. For a managed service, use the writable primary DNS endpoint with cluster mode disabled (and database 0 where required); `clustercfg`, serverless and read-only ElastiCache endpoints are rejected. The low-level catalog API remains transport-agnostic only so the disposable local test harness can use loopback plaintext Redis; `redis://` is rejected at the `tunnel-relay serve` configuration boundary and is not a production profile.
 - Durable catalog records have no lease TTL and remain independent of deployment incarnation. Ephemeral ownership/presence/ticket records are TTL-bound and incarnation-scoped. There is no second shared storage service or per-node local catalog dependency in the supported profile.
-- One relay owns a device connection epoch. Public ingress forwards echo, HTTP services, 9P sessions and device sockets directly to that owner over HTTP/3. The owner alone pairs control/data attachments, admits streams, and coordinates rotation.
+- One relay owns a device connection epoch. Public ingress forwards echo, HTTP services, 9P sessions and device sockets directly to that owner over the relays' private transport. The owner alone pairs control/data attachments, admits streams, and coordinates rotation.
 - Multiple relays, users, devices, and consumers are an initial product requirement. A single relay is a development configuration using the same interfaces.
 - Initially support one authoritative Redis primary without automatic promotion. Relay failure is recoverable through fresh device sessions; transparent coordination-store failover is a separate safety gate.
 - Cluster membership is operator authority. Device enrollment and user/service authorization are separate authorities; a relay certificate cannot enroll a device or substitute for a consumer grant.
@@ -372,7 +372,7 @@ Use bounded on-demand direct connections. Relay A opens one outgoing HTTP/3 conn
 
 At 32 nodes, the steady-state ceiling is 31 outgoing plus 31 incoming peer connections per node. Permit at most four additional key-rotation replacement connections per node across both directions, each subject to the 30-second drain budget; additional work returns overload before allocating payload queues. A fully connected deployment is the maximum observed topology, not a requirement to eagerly dial every peer at startup. There is no gossip routing or transitive trust.
 
-Peer deployment requires private UDP reachability to each signed endpoint, initially configurable port 8443, QUIC connection-ID compatible network routing, and suitable stateful firewall/idle timeouts. Public device WSS continues to use TCP. The peer listener negotiates HTTP/3 with ALPN `h3` and TLS 1.3. QUIC uses TLS for authentication and key establishment; do not substitute a custom encryption layer. [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html)
+With the default transport, peer deployment requires private UDP reachability to each signed endpoint, initially configurable port 8443, QUIC connection-ID compatible network routing, and suitable stateful firewall/idle timeouts. Public device WSS continues to use TCP. The peer listener negotiates HTTP/3 with ALPN `h3` and TLS 1.3. QUIC uses TLS for authentication and key establishment; do not substitute a custom encryption layer. [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html)
 
 Every physical write of a peer record is bounded by one absolute deadline created before the record's first chunk, from the record's own stream budget (five seconds) and, where the stream carries an admission context, the earlier of that budget and the admission's signed trust boundary. The deadline is never recomputed per chunk, so a peer that accepts one chunk at a time cannot extend a write, and a record's cost does not grow with its chunk count. An elapsed deadline resets the send stream and returns a typed timeout, so the owning pump terminates and can be joined rather than being left half open for the connection idle timeout to collect. Queue acceptance is never reported as delivery.
 
@@ -380,7 +380,14 @@ The peer endpoint **and the server name** presented on a peer connection come on
 
 Disable 0-RTT for all peer requests and device operations. Early application data has replay considerations, and even apparently read-only peer routes can allocate sessions or consume tickets. Admission starts only after handshake authentication completes. [TLS 1.3 early-data security](https://www.rfc-editor.org/rfc/rfc8446.html#section-8)
 
-Do not introduce an automatic HTTP/2 or plain-TCP fallback. A blocked HTTP/3 path is a typed deployment/routing failure, visible in readiness and diagnostics. A future fallback would need its own authenticated profile and tests. The public consumer API does not require browser HTTP/3 or WebSocket-over-HTTP/3 support.
+**Other HTTP versions (M7-C227).** `cluster.peer_transport` chooses what a relay reaches the others over: `http3` (the default), `http2`, `http1`, `http2-plain` or `http1-plain`. `cluster.peer_accept` lists what it takes from them, and is that same one when absent. The rules:
+
+- **No automatic fallback.** A relay dials only its `peer_transport`. A peer that does not accept it is a deployment failure, visible in readiness, and the relay logs which transport failed and how. A network that blocks one therefore cannot push relays onto another.
+- **The relays' mutual TLS always runs end to end.** The two `-plain` ones leave the outer HTTP unencrypted, for a platform or proxy that must read it, and carry the same TLS 1.3 connection with the same certificates inside it. Identity, pins, membership, revocation, the one-hop rule and every internal route are the same on all five. The outside is not trusted for anything. The network can see that two relays talk, when and how much, as it can with the others.
+- **Same port number.** TCP carriers listen at the TCP port of the signed `peer_endpoint`, so a membership record needs no new field.
+- **Changing a running cluster** takes two steps, since there is no negotiation: add the new transport to `peer_accept` on every relay, then change `peer_transport` on each.
+
+How they compare, what each deployment needs and what is not covered are in [relay-mesh-http.md](relay-mesh-http.md). The public consumer API does not require browser HTTP/3 or WebSocket-over-HTTP/3 support.
 
 ## Internal request contract
 
@@ -594,6 +601,34 @@ During a rolling upgrade of a cluster, each node's first restart onto the new ve
 **Measured** on the shipped binaries, default 30 s lease, `scripts/m6-reconnect-verify.sh` on 2026-12-12 (macOS, local Redis; the client's backoff in that gate is 200 ms to 1 s). Six runs of the first version of this change: after a SIGKILL and a restart in place the client was back 172 to 290 ms after the restarted relay was listening, with no `OWNER_BUSY` refusal (the orderly SIGTERM restart in the same runs: 526 to 869 ms); a second process of the node had the device 16 to 18 ms after it was listening, with the first process's record live; the first process ended its session 5.42 to 5.43 s after the second started, each time on the fence refresh (`evidence=fence_read`), and answered `/readyz` and an echo `503` while the second ran. Five runs of this version: the same figures held (160 to 331 ms; 474 to 793 ms; 17 to 19 ms; 5.42 to 5.44 s, `fence_read` each time); after the second process was stopped with SIGTERM the first had the device ready again 3.5 to 4.0 s later; after a further second process was SIGKILLed the first had the device ready again 60.1 to 64.9 s later.
 
 **Witnesses.** Scripts against real Redis (`crates/tunnel-catalog/tests/redis_cluster.rs`): `m6c40_only_the_fence_holder_reclaims_and_only_its_own_nodes_earlier_boot`, `m6c40_a_fenced_boot_cannot_renew_release_claim_or_retake_the_fence`, `m6c40_a_lapsed_fence_refuses_nothing_and_is_restored_by_a_refresh`, `m6c40_the_fence_swap_is_atomic_with_a_concurrent_claim_renew_and_release`, `m6c40_an_absent_fence_has_exactly_one_taker_and_only_its_holder_deletes_it`; the memory catalog's parity, `memory_node_fence_matches_the_redis_contract` and `memory_node_fence_release_and_take_match_the_redis_contract`. Relay (`crates/tunnel-relay/src/node_fence_tests.rs`): the transition table, the bounded establish, `m6c40_a_restarted_node_takes_its_device_at_once_and_the_earlier_process_fails_closed` (which ends with the holder's orderly stop and the fenced relay serving the device again), `m6c40_a_fenced_relay_stays_fenced_and_writes_nothing_while_another_boot_holds_the_fence`, `m6c40_a_fenced_relay_recovers_once_the_holders_fence_has_lapsed`, `m6c40_a_relay_that_takes_no_fence_recovers_by_reading_and_never_writes_one`, `m6c40_a_refused_renewal_fences_the_relay_and_ends_the_session`, `m6c40_a_refused_claim_fences_the_relay_and_claims_nothing`, `m6c40_a_fenced_release_is_settled_and_releases_nothing`; and on a started relay (`actor_lifecycle_tests.rs`): `m6c40_a_graceful_stop_gives_the_node_fence_back_but_never_a_successors`, `m6c40_a_start_that_fails_after_taking_the_node_fence_leaves_none` (through a test-only failure point right after the fence is taken; the production failure points after it, the peer listener and the device router, are read), `m6c40_a_start_whose_fence_write_landed_but_failed_leaves_no_fence`, `m6c40_a_stopping_relay_keeps_the_node_fence_until_its_owner_releases_have_run` (an owner release held in flight), `m6c40_a_stop_with_an_incomplete_owner_release_keeps_the_node_fence`, `m6c40_a_relay_that_takes_no_fence_is_not_ready_while_another_process_fences_it`. Shipped binaries (`scripts/m6-reconnect-verify.sh`): the SIGKILL and restart case of `m6c23_connect_reconnects_after_the_relay_is_killed_and_after_it_is_stopped`, bounded at 10 s with no `OWNER_BUSY`, and `m6c40_a_second_relay_of_the_node_takes_the_device_and_the_first_fails_closed`, which goes on to stop the second process in order and then to kill a third, with the first serving again each time. Not covered by a test: the mixed-version rows, which are read from the scripts (no old binary is built here), and the embedded addon's `ready()` on a fenced relay, which reads the same readiness decision the `/readyz` test covers.
+
+## The device change number (M6-C900)
+
+A relay has to end a session soon after its device was revoked or its key replaced. It used to read the record of every connected device each two seconds, nearly always to find what it knew: about 10,000 reads a second for 20,000 idle exits, and 2,000 more after their lease renewals. Now it asks one question for all of them each 500 ms.
+
+**What Redis holds.** `meta:catalog_generation` moves by one with every lasting change of the catalog and with every owner claim, as before. Beside it:
+
+- `coord:device_changes:kept` counts the moves that left every known device as it was: a claim, a grant, a new user, device, service or address.
+- `coord:device_changes` names the device of each other move, the latest 4,096.
+
+The generation less the count is the **change number**. The script that makes a change writes all of it in that script, so there is no message that could be lost and no save more than before. Both keys lapse ten minutes after their last write.
+
+**What a relay does.** It asks for what came after the number that it knows, together with the active incarnation and the Redis run, in one script (`Catalog::device_changes`).
+
+| Answer | What it reads |
+| --- | --- |
+| The same number, or every step has a name and none is connected here | Nothing |
+| Every step has a name (256 to an answer; it asks again at once for more) | Those devices, before lease renewals in their own time and after late ones |
+| A step without a name, more than 4,096 steps, a lower number, another Redis run, the count gone | Every device, a quarter each 500 ms as before this change, the first at once: all within 2 s of the change |
+| None for 1.25 s, counted from when the question was asked | The same, until there is an answer again |
+
+A device counts as read only under the number that was known when its read began, so one that changes meanwhile is read again. Each is also read every 45 to 75 s, when its credential runs out, and when its renewal is refused. Leases, claims and the authorization of calls do not use the number.
+
+**In doubt the number moves.** A writer that knows nothing of the count moves the generation alone. That is what an older relay or tool does, and the answer then has a step without a name. So a mixed group is safe, and an older relay's revocation is noticed as soon as it is today. Every join through an older relay also has the others read all their devices: until the last one is upgraded there is no saving. A test in `device_changes.rs` lists every script of the catalog that writes, and fails for a new one until someone says what it does to known devices.
+
+**What it cannot see** is a record that something other than the catalog's scripts changed, and data restored into a Redis that kept running. `tunnel-relay recheck-devices` is for that ([operator.md](operator.md)).
+
+**Older recovery tools** refuse keys that they do not know, these two as well, until they lapse.
 
 ## Relay liveness beacon and the absent-peer excuse
 

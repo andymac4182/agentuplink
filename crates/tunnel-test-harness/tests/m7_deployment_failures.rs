@@ -251,7 +251,7 @@ impl Fault {
             // Capacity is validated while the configuration is parsed, so the
             // executable never reaches a listener at all.  The bound itself is
             // named in the typed diagnostic.
-            Self::ZeroDeviceCapacity => lower.contains("max_devices_per_user must be 1..=64"),
+            Self::ZeroDeviceCapacity => lower.contains("max_devices_per_user must be 1..=1000000"),
             Self::InsufficientQueueCapacity => {
                 lower.contains("max_queue_bytes must be 256kib..=64mib")
             }

@@ -52,31 +52,45 @@ fn varint(input: &mut BytesMut) -> Option<u64> {
     Some((1..length).fold(first, |value, _| value << 8 | u64::from(input.get_u8())))
 }
 
-fn put_varint(output: &mut BytesMut, value: u64) {
+fn varint_len(value: u64) -> usize {
     match value {
-        0..=0x3f => output.put_u8(value as u8),
-        0x40..=0x3fff => output.put_u16(value as u16 | 0x4000),
-        0x4000..=0x3fff_ffff => output.put_u32(value as u32 | 0x8000_0000),
+        0..=0x3f => 1,
+        0x40..=0x3fff => 2,
+        0x4000..=0x3fff_ffff => 4,
+        _ => 8,
+    }
+}
+
+fn put_varint(output: &mut BytesMut, value: u64) {
+    match varint_len(value) {
+        1 => output.put_u8(value as u8),
+        2 => output.put_u16(value as u16 | 0x4000),
+        4 => output.put_u32(value as u32 | 0x8000_0000),
         _ => output.put_u64(value | 0xc000_0000_0000_0000),
     }
+}
+
+fn capsule_header(kind: u64, value_len: usize) -> BytesMut {
+    // With an exact fit, freezing a unique buffer needs no shared metadata.
+    let capacity = varint_len(kind) + varint_len(value_len as u64) + value_len;
+    let mut capsule = BytesMut::with_capacity(capacity);
+    put_varint(&mut capsule, kind);
+    put_varint(&mut capsule, value_len as u64);
+    capsule
 }
 
 /// One UDP payload as a capsule.
 #[must_use]
 pub fn datagram(payload: &[u8]) -> Bytes {
-    let mut capsule = BytesMut::with_capacity(payload.len() + 8);
-    put_varint(&mut capsule, DATAGRAM);
-    put_varint(&mut capsule, payload.len() as u64 + 1);
-    // The context of UDP payloads.
+    // Context zero occupies one byte of the capsule value.
+    let mut capsule = capsule_header(DATAGRAM, payload.len() + 1);
     put_varint(&mut capsule, 0);
     capsule.put_slice(payload);
     capsule.freeze()
 }
 
 fn data(kind: u64, payload: &[u8]) -> Bytes {
-    let mut capsule = BytesMut::with_capacity(payload.len() + 8);
-    put_varint(&mut capsule, kind);
-    put_varint(&mut capsule, payload.len() as u64);
+    let mut capsule = capsule_header(kind, payload.len());
     capsule.put_slice(payload);
     capsule.freeze()
 }
@@ -240,7 +254,12 @@ impl<S: AsyncWrite + Unpin> CapsuleIo<S> {
             if wrote == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
-            self.unwritten.advance(wrote);
+            if wrote == self.unwritten.len() {
+                // Release the capsule even if the connection now stays idle.
+                self.unwritten.clear();
+            } else {
+                self.unwritten.advance(wrote);
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -344,6 +363,31 @@ mod tests {
     }
 
     #[test]
+    fn capsules_fit_exactly_at_length_boundaries() {
+        for (len, tcp_header, udp_header) in [
+            (0, 2, 3),
+            (62, 2, 3),
+            (63, 2, 4),
+            (64, 3, 4),
+            (16_382, 3, 4),
+            (16_383, 3, 6),
+            (MAX_WRITE, 5, 6),
+        ] {
+            let payload = vec![7; len];
+            for (wire, header) in [
+                (data(DATA, &payload), tcp_header),
+                (datagram(&payload), udp_header),
+            ] {
+                assert_eq!(wire.len(), len + header);
+                assert_eq!(&wire[header..], payload.as_slice());
+                assert_eq!(Vec::from(wire).capacity(), len + header);
+            }
+        }
+        assert_eq!(data(FINAL_DATA, &[]).as_ref(), &[9, 0]);
+        assert_eq!(data(0x1234, &[]).as_ref(), &[0x52, 0x34, 0]);
+    }
+
+    #[test]
     fn capsules_arrive_in_any_pieces() {
         let mut bytes = Vec::new();
         bytes.extend(data(DATA, b"hello "));
@@ -377,6 +421,22 @@ mod tests {
         assert!(read(&[0, 0], 100).is_err());
         assert_eq!(datagram(&[0; MAX_DATAGRAM]).len(), MAX_DATAGRAM + 6);
         assert!(read(&datagram(&[0; MAX_DATAGRAM]), 1000).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_partial_write_releases_the_capsule_on_flush() {
+        let (writer, mut reader) = tokio::io::duplex(2);
+        let mut io = CapsuleIo::new(writer);
+        io.write_all(b"ab").await.unwrap();
+        let tail = io.unwritten.clone();
+        assert_eq!(tail.as_ref(), b"ab");
+        let mut bytes = [0; 2];
+        reader.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, [8, 2]);
+        io.flush().await.unwrap();
+        assert!(tail.is_unique());
+        reader.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ab");
     }
 
     #[tokio::test]
