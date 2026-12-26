@@ -712,3 +712,48 @@ async fn a_device_has_one_key_and_a_replaced_one_never_returns() {
     assert!(!usable(&late).await);
     cleanup(&fixture).await;
 }
+
+/// Task row M6-C953: a credential whose stored dates are none is damaged, and
+/// no successor is added beside it.
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn m6c953_a_predecessor_without_real_dates_takes_no_successor() {
+    let fixture = fixture().await;
+    let mut connection = redis_connection().await;
+    let key = format!(
+        "tunnel-catalog:{}:credential:{}:{}:{}",
+        fixture.namespace, fixture.tenant_id, fixture.device_id, fixture.previous.credential_id
+    );
+    let next = successor(
+        &fixture,
+        fixture.previous.expires_at + Duration::hours(2),
+        9,
+    );
+    let add = async || {
+        fixture
+            .catalog
+            .add_credential(
+                fixture.owner_user_id,
+                fixture.previous.credential_id,
+                &next,
+                Utc::now() + Duration::minutes(5),
+            )
+            .await
+    };
+    for field in ["not_before_us", "expires_at_us"] {
+        let before: String = connection.hget(&key, field).await.expect("read date");
+        for value in ["nan", "-nan", "inf", "", " ", "1e300", "4000000000000000.5"] {
+            let () = connection
+                .hset(&key, field, value)
+                .await
+                .expect("damage date");
+            assert!(add().await.is_err(), "{field} {value:?}");
+        }
+        let () = connection
+            .hset(&key, field, before)
+            .await
+            .expect("restore date");
+    }
+    add().await.expect("a successor beside a whole credential");
+    cleanup(&fixture).await;
+}

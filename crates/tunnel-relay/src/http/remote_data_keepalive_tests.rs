@@ -982,6 +982,53 @@ async fn a_planned_stop_sends_everything_whatever_the_ingress_says_meanwhile() {
     }
 }
 
+/// A frame of the exit waits for room in the relay's mailbox when a planned
+/// stop shuts it, and is refused. The exit still gets all that is queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_refused_by_a_planned_stop_does_not_cost_the_exit_its_queue() {
+    const FRAMES: usize = 60;
+    const FRAME: usize = 60 * 1024;
+    const NAME: &str = "stopping-refused";
+    let fixture = H3PeerFixture::new().await;
+    let control = register_control(&fixture, DEVICE_SPKI, device_id(), NAME).await;
+    let mut stream = open_raw(&fixture, InternalRoute::DeviceData).await;
+    let owner = current_target_owner(&fixture).await;
+    admit_device_data(&mut stream, &owner.token, &control.ticket, NAME, NAME).await;
+    wait_snapshot(&fixture.handle, |snapshot| {
+        find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
+    })
+    .await;
+    let key = crate::actor::SessionKey {
+        tenant_id: tenant_id(),
+        device_id: device_id(),
+        session_id: control.session_id.clone(),
+        epoch: control.epoch,
+    };
+    let handle = &fixture.handle;
+    handle
+        .queue_data_for_test(key.clone(), vec![vec![7; FRAME]; FRAMES])
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waiting = handle.queue_data_for_test(key, Vec::new()).await;
+    assert!(waiting > FRAMES / 4, "the test needs a queue: {waiting}");
+    let release = handle.stop_behind_a_full_mailbox_for_test().await;
+    stream
+        .send_chunk(encode_peer_record(
+            PeerRecordKind::CompleteDeviceData,
+            &[1; 64],
+        ))
+        .await
+        .expect("the ingress still writes");
+    // Long enough for the owner to have read it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(release);
+    let mut received = 0;
+    while let Ok(Ok(Some(chunk))) = timeout(BUDGET, stream.recv_chunk()).await {
+        received += chunk.as_bytes().len();
+    }
+    assert_eq!(received / FRAME, FRAMES, "{waiting} were queued");
+}
+
 /// And an exit that never reads is broken off when the stop's time is over.
 #[tokio::test]
 async fn a_planned_stop_breaks_off_an_exit_behind_an_ingress_that_reads_nothing() {

@@ -72,6 +72,23 @@ async function begin(t: TestContext, { withApp = true, write = true } = {}) {
 }
 
 describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is not set', concurrency: 4 }, () => {
+  it('is seen to have stopped by itself when it is next asked, and not only by the sweep', async (t) => {
+    const { w, machine, ann } = await begin(t);
+    const { id } = await w.running(ann);
+    machine.checkout = 'fetching';
+    await w.after(5000);
+    const held = [...w.provider.held.values()][0] ?? assert.fail();
+    held.machine = { ...held.machine, state: 'paused' };
+    await w.after(60_000);
+    const stopped = await w.one(ann, id);
+    assert.deepEqual([stopped.state, stopped.reason], ['paused', 'time_ran_out']);
+    // Nobody saw what was on it, so nobody may call it saved.
+    assert.equal(stopped.unsaved, null);
+    await w.manager.resume(ann, id);
+    await w.after(1000);
+    assert.equal((await w.one(ann, id)).state, 'running');
+  });
+
   it('gets a token for its own repository, and another before that ends', async (t) => {
     const { w, github, machine, ann } = await begin(t);
     machine.checkout = 'waiting';
