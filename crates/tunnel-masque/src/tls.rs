@@ -186,7 +186,11 @@ impl crypto::Session for Session {
     }
 
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        // As a server, quinn asks once: while it handles the device's first
+        // flight, when TLS still waits for the certificate. If a new quinn
+        // asked later, it would refuse the connection for want of them.
         let State::Handshake(tls) = &self.state else {
+            debug_assert!(false, "transport parameters read after the handshake");
             return Ok(None);
         };
         let Some(mut encoded) = tls.quic_transport_parameters() else {
@@ -241,7 +245,10 @@ impl crypto::Session for Session {
         false
     }
 
-    /// Nothing here exports keys, and what they come from is gone.
+    /// Always fails for these connections, even during the handshake: nothing
+    /// here exports keys, and what they would come from goes with TLS. Whoever
+    /// needs `quinn::Connection::export_keying_material` for a device has to
+    /// keep the exporter in [`State::Done`] first.
     fn export_keying_material(
         &self,
         _: &mut [u8],
