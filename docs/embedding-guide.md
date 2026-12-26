@@ -216,6 +216,7 @@ deployment_incarnation = "prod-1"                # required. Same on every insta
 # max_pending_operations = 128                   # 1..=8192; in-flight consumer operations on the whole relay
 # max_waiting_per_exit = 32                      # 0..=4096; HTTP proxy calls that wait for one full exit
 # exit_wait_ms = 1000                            # 0..=5000; how long they wait. 0 in either refuses at once.
+# share_exit_between_callers = true              # one caller leaves places on an exit to others. On for small-256, off otherwise.
 # new_call_reserve = 16                          # below max_pending_operations; permits kept for calls that did not wait. 0 turns it off.
 # max_queue_bytes = 4194304                      # 262144..=67108864
 # listener_max_connections = 64                  # 1..=4096. Embedded: the HTTP-phase bound is twice this (section 5.4).

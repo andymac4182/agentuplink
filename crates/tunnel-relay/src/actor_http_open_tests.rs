@@ -746,6 +746,39 @@ async fn busy_proxy_waits_for_retirement_before_allocating_a_new_stream_id() {
     }
 }
 
+/// The calls of all relays meet at the exit's owner. One caller that holds its
+/// share there waits, and another one is admitted.
+#[tokio::test]
+async fn a_caller_with_its_share_of_an_exit_waits_and_another_does_not() {
+    use crate::actor::HttpOpening;
+    // 57 places more than 19 free ones allow, of 76.
+    for (others, share, admitted) in [(0, None, false), (1, None, true), (0, Some(false), true)] {
+        let mut fixture =
+            HttpFixture::with_extended_window(tunnel_protocol::HttpWindow::MiB1).await;
+        let limits = &mut fixture.actor.options.limits;
+        limits.max_streams_per_device = 76;
+        limits.http_open_profile = crate::HttpOpenProfile::Small256;
+        limits.share_exit_between_callers = share;
+        for index in 0..57 {
+            let registration = fixture.admit_http(index).await;
+            fixture.registrations.push(registration);
+        }
+        let session = fixture.actor.session_mut(&fixture.key).unwrap();
+        session.http_openings = Reservations::negotiated_profile(true, true);
+        for stream in session.streams.values_mut().take(others) {
+            stream.consumer.principal_id = uuid::Uuid::new_v4();
+        }
+        let result = fixture
+            .start_http_request(58, HttpOpening::BodylessRead)
+            .await;
+        match result {
+            Ok(HttpAdmission::Admitted(_)) => assert!(admitted, "{others} {share:?}"),
+            Ok(HttpAdmission::Wait(_)) => assert!(!admitted, "{others} {share:?}"),
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn closing_a_busy_session_releases_waiters_without_sending_an_open() {
     let mut fixture = HttpFixture::new(1).await;
