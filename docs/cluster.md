@@ -546,10 +546,11 @@ authorization. A failed confirmation ends the session, and a late
 result cannot unblock a successor.
 
 A session with open streams is held in the same way (M6-C906), with one
-rule more. While Redis is silent, the relay ends each stream 0.5 s after
-its permission ran out, and one that never had a permission as soon as the
-session is held. The caller gets the reset reason that lets it ask again,
-on the same session. So a device that only this relay can't check keeps an
+rule more. While Redis is silent or the session is held, the relay ends each
+stream 0.5 s after its permission ran out. One that never had a permission
+ends as soon as the session is held, or after as long as a permission lasts
+if the session can't be held. The caller gets the reset reason that lets it
+ask again, on the same session. So a device that only this relay can't check keeps an
 open stream for at most about 3 s after its last permission was given, or
 6 s with the longest `challenge_interval` (5 s). Redis counts as silent
 when the last answer about the [device change
