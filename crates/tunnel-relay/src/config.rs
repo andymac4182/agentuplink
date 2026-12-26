@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
-use tunnel_transport::PeerCarrier;
 use tunnel_tcp_start::{Mode, TcpStart};
+use tunnel_transport::PeerCarrier;
 
 use crate::redis_connection::RedisTlsMaterialPaths;
 
