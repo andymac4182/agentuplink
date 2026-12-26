@@ -6,23 +6,28 @@
 //   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT --deployed FILE
 //     [--on-host COMMAND] [--ca FILE] [PART ...]
 //   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT limits
+//   node scripts/t3-connect/accept.mjs T3CODE_CHECKOUT --cluster PROGRAM
 //   Either of the first two with `day [--hours N]` keeps an app open for that long, 25 by itself.
 //
 // The first starts a relay of its own, and needs what `verify.mjs --cloudfront`
 // needs, with `redis-server` in place of a Redis, because it restarts it.  The
 // second goes to a deployed one, and breaks nothing there unless a part that
 // does is named.  Either starts two machines of its own on this computer, and
-// unlinks them at the end.
+// unlinks them at the end.  `--cluster` starts three relays, and one machine
+// moves between them.  PROGRAM is what `cargo test -p tunnel-relay --test public
+// --no-run` builds.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as https from "node:https";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseArgs, promisify } from "node:util";
 
+import { Cluster } from "./cluster.mjs";
 import { Deployed } from "./deployed.mjs";
 import { delay, T3Host, until } from "./host.mjs";
 import { limits, shortSessions } from "./limits.mjs";
@@ -39,19 +44,22 @@ const ITS_OWN = ["path", "tokens", "load", "busy", "hammer", "older"];
 const LONG = ["day"];
 /** By itself too, with programs built for it. */
 const SHORT = ["limits"];
-const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [--hours N] [PART ...]
+/** With `--cluster`, and only then. */
+const MOVES = ["moves"];
+const usage = `usage: accept.mjs T3CODE_CHECKOUT [--deployed FILE [--on-host COMMAND] [--ca FILE]] [--cluster PROGRAM] [--hours N] [PART ...]
 parts: ${[...HERE, ...ITS_OWN, ...THERE, ...LONG, ...SHORT].join(", ")}
 With --deployed only ${HERE.join(", ")} run by themselves, ${THERE.join(", ")} need --on-host, and ${ITS_OWN.join(", ")} cannot run.
 "older" needs T3_CONNECT_OLDER_BINARIES, directories with an older tunnel-relay each, and ":" between them.
 "day" goes alone, for 25 hours or --hours.  So does "limits", with programs built with \`short-limits\`.`;
 const string = { type: "string" };
-const options = { deployed: string, "on-host": string, ca: string, hours: { ...string, default: "25" } };
+const options = { deployed: string, "on-host": string, ca: string, cluster: string, hours: { ...string, default: "25" } };
 const { values: given, positionals } = parseArgs({ options, allowPositionals: true });
 const [checkout, ...named] = positionals;
 const wrong =
   !checkout ||
   named.some((part) => ![...HERE, ...ITS_OWN, ...THERE, ...LONG, ...SHORT].includes(part)) ||
   !(Number(given.hours) > 0) ||
+  (given.cluster && (named.length > 0 || given.deployed)) ||
   (named.includes("older") && !process.env.T3_CONNECT_OLDER_BINARIES) ||
   ([...LONG, ...SHORT].some((part) => named.includes(part)) && named.length > 1) ||
   (given.deployed && named.some((part) => [...ITS_OWN, ...SHORT].includes(part))) ||
@@ -63,7 +71,7 @@ if (wrong) {
 }
 const older = (process.env.T3_CONNECT_OLDER_BINARIES ?? "").split(":").filter(Boolean);
 const ownParts = ITS_OWN.filter((part) => part !== "older" || older.length > 0);
-const parts = named.length > 0 ? named : given.deployed ? HERE : [...HERE, ...ownParts, ...THERE];
+const parts = named.length > 0 ? named : given.cluster ? MOVES : given.deployed ? HERE : [...HERE, ...ownParts, ...THERE];
 const t3code = path.resolve(checkout);
 const root = path.resolve(import.meta.dirname, "../..");
 const binaries = process.env.T3_CONNECT_CHECK_BINARIES ?? path.join(root, "target/debug");
@@ -158,9 +166,14 @@ class Wire {
     for (const pair of this.#sockets) this.#join(pair);
   }
 
+  /** What is open ends at once, and new connections work. */
+  cut() {
+    for (const { near, far } of this.#sockets) near.destroy(far.destroy());
+  }
+
   close() {
     this.server.close();
-    for (const { near, far } of this.#sockets) near.destroy(far.destroy());
+    this.cut();
   }
 }
 
@@ -544,6 +557,127 @@ class Person extends T3Host {
     return "a page, and 8 MiB six times at once";
   }
 
+  /**
+   * The machine goes from relay to relay while apps ask it for short and for
+   * long answers and send it files, each at a relay of its own.  Its exit node
+   * tries again within three seconds, if its last session was no short one.
+   */
+  async moves(times) {
+    const relays = this.stack.ports.length;
+    await this.app.open();
+    const threadId = await this.converse();
+    const did = { asked: 0, read: 0, uploaded: 0, cutOff: 0 };
+    const failed = [];
+    let moving = true;
+    /** When the machine last left, and when it answered again. */
+    let left = 0;
+    let back = 0;
+    const url = new URL(`${this.endpoint}.well-known/t3/environment`);
+    const ca = fs.readFileSync(this.stack.ca);
+    const get = (at) =>
+      new Promise((resolve) => {
+        const { hostname, host, pathname } = url;
+        const to = { host: "127.0.0.1", port: this.stack.ports[at % relays], servername: hostname, ca };
+        const request = https.get({ ...to, path: pathname, headers: { host } }, async (response) => {
+          let body = "";
+          try {
+            for await (const part of response) body += part;
+            resolve({ status: response.statusCode, body });
+          } catch {
+            resolve({ status: "cut off" });
+          }
+        });
+        request.on("error", (error) => resolve({ status: error.code }));
+      });
+    const asks = async (at) => {
+      while (moving) {
+        const started = performance.now();
+        const { status, body } = await get(at);
+        did.asked += 1;
+        if (status === 200) {
+          assert.equal(JSON.parse(body).environmentId, this.environmentId);
+          // An answer right after the cut had come through before it.
+          if (back < left && performance.now() - left > 50) back = performance.now();
+          continue;
+        }
+        failed.push({ status, lost: started < left, during: started < left || back < left, after: performance.now() - Math.max(started, left) });
+        await delay(20);
+      }
+    };
+    const apps = [new OpenApp(this), new OpenApp(this), new OpenApp(this)];
+    const keeps = async (app, what, act) => {
+      while (moving) {
+        try {
+          if (!app.child || app.closed) await app.open();
+          await act(app);
+          did[what] += 1;
+        } catch (error) {
+          // An answer that came whole and wrong is no interruption.
+          if (error.message.includes("came twice")) throw error;
+          did.cutOff += 1;
+          await delay(100);
+        }
+      }
+    };
+    let whole;
+    const reads = async (app) => {
+      const values = app.subscribe("orchestration.subscribeThread", { threadId, eventLogId: "none", acceptBoundedSnapshot: true });
+      await until("the conversation shows", 30, () => values.length > 0 || app.closed, 20);
+      const end = JSON.stringify(values);
+      const all = end + JSON.stringify(await app.history(threadId, end.match(/"historyCursor":"([^"]+)"/)?.[1]));
+      const seen = all.match(/message-\d+ /g);
+      // The end and the pages overlap, always by as much.
+      whole ??= seen.length;
+      assert.deepEqual([seen.length, new Set(seen).size], [whole, 200], "messages are missing or came twice");
+    };
+    const sends = async (app) => {
+      const file = { type: "file", name: "large.bin", mimeType: "application/octet-stream", sizeBytes: 20 * MIB };
+      const { relativeUrl } = await app.call("attachments.createUploadUrl", file);
+      assert.equal((await app.upload(relativeUrl, 20 * MIB)).status, 204);
+    };
+    await reads(this.app);
+    const busy = Promise.all([
+      ...Array.from({ length: 24 }, (_, at) => asks(at)),
+      keeps(apps[0], "read", reads),
+      keeps(apps[1], "read", reads),
+      keeps(apps[2], "uploaded", sends),
+    ]);
+    busy.catch(() => (moving = false));
+    const told = [];
+    const wrong = [];
+    try {
+      for (let time = 1; time <= times; time += 1) {
+        // A session of half a minute starts the exit node's waits afresh.
+        await delay(31_000);
+        failed.length = 0;
+        const survived = await this.survives(async () => {
+          this.stack.machinesAt = time % relays;
+          left = performance.now();
+          this.wires[1].cut();
+        });
+        await delay(500);
+        const away = (back - left) / 1000;
+        const count = (which) => failed.filter(which).length;
+        const lost = count(({ lost, status }) => lost && status !== "cut off");
+        const cut = count(({ status }) => status === "cut off");
+        const statuses = [...new Set(failed.map(({ status }) => status))].join(" ");
+        told.push(`away ${away.toFixed(1)} s, app ${survived.match(/\d+ s/)[0]}, ${lost} lost on their way, ${cut} cut off, ${failed.length} failed (${statuses})`);
+        const slowest = Math.max(0, ...failed.map(({ after }) => after));
+        if (slowest > 5_000) wrong.push(`one was told only after ${(slowest / 1000).toFixed(1)} s`);
+        if (failed.some(({ during }) => !during)) wrong.push("one failed with the machine there");
+        // What was on its way waits up to two seconds for the machine.
+        if (this.stack.proxied && away < 1.8 && lost > 0) wrong.push(`${lost} lost, though it was back after ${away.toFixed(1)} s`);
+      }
+    } finally {
+      moving = false;
+      await busy.finally(() => apps.forEach((app) => app.close()));
+    }
+    told.push(JSON.stringify(did));
+    assert.deepEqual(wrong, [], told.join("; "));
+    assert.ok(did.read > 0 && did.uploaded > 0, told.join("; "));
+    return told.join("; ");
+  }
+
   /** A long conversation, as T3 Code brings in those of Claude Code.  One is enough. */
   async converse() {
     return (this.conversation ??= await this.#converse(200, 60_000));
@@ -628,7 +762,11 @@ let stack;
 let one;
 let two;
 try {
-  if (given.deployed) {
+  if (given.cluster) {
+    await redis.start();
+    const url = `redis://127.0.0.1:${redis.port}/`;
+    stack = new Cluster({ program: path.resolve(given.cluster), redis: url, binaries });
+  } else if (given.deployed) {
     const [file, ca] = [given.deployed, given.ca].map((name) => name && path.resolve(name));
     stack = new Deployed({ file, ca, onHost: given["on-host"], binaries });
   } else {
@@ -709,6 +847,7 @@ try {
     });
   }
 
+  if (wanted("moves")) await step("a machine moves between three relays six times while apps are at work", () => one.moves(6));
   if (wanted("limits")) await limits({ one, two, stack, redis, step });
   if (wanted("day")) {
     await step(`an app is left open for ${given.hours} hours`, async () => {

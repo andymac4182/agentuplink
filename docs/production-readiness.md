@@ -967,6 +967,11 @@ memberships remains ambiguous. Service selectors cannot resolve it.
 | Two local exits | Read identity, members, invocation grants and owners together. Choose a ready exit locally, then recheck that exact service and grant | Check grant, live owner and device credential together | 3 |
 
 These totals exclude script loading, background work and renewals.
+The pinned read looks at each key once when the call is allowed, and at no
+other service of the device. At the first value that an allowed call would not
+have, the full script reads everything again and gives the answer, in the
+same atomic run. A refusal therefore costs Redis more than it did, but
+less than an allowed call used to.
 The group optimization requires one or two visible devices with the
 standard HTTP proxy service metadata for that group. Other groups
 return the full listing. The relay checks matching members in pairs.
