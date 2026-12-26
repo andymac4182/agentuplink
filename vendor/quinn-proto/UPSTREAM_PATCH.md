@@ -19,6 +19,13 @@ for 3 s stays silent for 6.6 s. It is unset by default. The peer adapter sets
 it to one second only where it notices silent peers (task row M7-C244). When
 upgrading, re-run `a_link_that_was_cut_off_for_less_than_four_seconds_is_kept`.
 
+## A close on a full link
+
+Upstream `e556fde4` (#2787), not in a release yet. A close was held back like
+data while the congestion window was full, and a closed connection reads no
+acknowledgement that would free it. So the peer was never told and waited for
+its own timeout. Drop this with the first release that has it.
+
 ## Shared H3 flow control
 
 The opt-in `share_stream_receive_window` extension is local to this
