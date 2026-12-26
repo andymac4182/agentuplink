@@ -94,16 +94,15 @@ pub(crate) async fn snapshot(
     app: &App,
     user_id: &str,
 ) -> Result<Option<ActivityAggregate>, ApiError> {
-    let mut states = Vec::new();
-    for (environment_id, environment) in app.store.account(user_id).await?.environments {
-        if !environment.notifications && !environment.live_activities {
-            continue;
-        }
-        let identity = EnvironmentIdentity {
-            environment_id: &environment_id,
+    let account = app.store.account(user_id).await?;
+    let shown = account
+        .environments
+        .iter()
+        .filter(|(_, environment)| environment.notifications || environment.live_activities)
+        .map(|(environment_id, environment)| EnvironmentIdentity {
+            environment_id,
             public_key: &environment.public_key,
-        };
-        states.extend(app.store.activity(identity).await?);
-    }
+        });
+    let states = app.store.activity(shown).await?;
     Ok(aggregate(&states, Utc::now()))
 }

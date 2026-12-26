@@ -29,6 +29,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
+use futures_util::StreamExt;
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -49,7 +50,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{CatalogFixture, RedisCatalog};
-use tunnel_exit_node::connector::{self, ConnectorOptions, Event, Observer, Rejection};
+use tunnel_exit_node::connector::{self, ConnectorOptions, Event, Observer, Rejection, Sealing};
 use tunnel_public::{Operator, Service, Store, StoreTls};
 use tunnel_relay::{RunningRelay, ServeConfig, public};
 use uuid::Uuid;
@@ -104,12 +105,21 @@ pub fn free_port() -> u16 {
 
 /// A proxy that leads to each port in turn, as a load balancer does.
 pub async fn start_proxy(to: Vec<u16>) -> String {
+    let mut ports = to.into_iter().cycle();
+    proxy_to(move || ports.next().expect("a port")).await
+}
+
+/// A proxy that leads to the port that is wanted when a connection comes.
+pub async fn start_steered_proxy(to: watch::Receiver<u16>) -> String {
+    proxy_to(move || *to.borrow()).await
+}
+
+async fn proxy_to(mut to: impl FnMut() -> u16 + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
     tokio::spawn(async move {
-        let mut ports = to.into_iter().cycle();
         while let Ok((mut client, _)) = listener.accept().await {
-            let to = ports.next().expect("a port");
+            let to = to();
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
@@ -177,6 +187,15 @@ impl Deployment {
     /// The same, for a cluster.
     pub async fn connecting_directly(settings: &str) -> Self {
         Self::build(settings, "[public.connect]\n", false).await
+    }
+
+    /// With a machine manager, and no tenant.
+    pub async fn with_machines(secret: &std::path::Path, manager: Option<SocketAddr>) -> Self {
+        let mut table = format!("[public.machines]\nsecret_file = \"{}\"", secret.display());
+        if let Some(manager) = manager {
+            table += &format!("\nmanager = \"{manager}\"");
+        }
+        Self::build("", &table, false).await
     }
 
     async fn build(settings: &str, tables: &str, edge: bool) -> Self {
@@ -456,8 +475,13 @@ web_origins = ["https://app.example.test"]
         address: SocketAddr,
         name: &str,
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        // Behind CloudFront the relay answers nobody else.
+        let tls = match &self.edge {
+            Some(edge) if address == self.origin() => &edge.cloudfront,
+            _ => &self.client_tls,
+        };
         let tcp = TcpStream::connect(address).await.expect("dial");
-        tokio_rustls::TlsConnector::from(self.client_tls.clone())
+        tokio_rustls::TlsConnector::from(tls.clone())
             .connect(name.to_owned().try_into().expect("name"), tcp)
             .await
             .expect("TLS")
@@ -468,6 +492,41 @@ web_origins = ["https://app.example.test"]
         self.send_to(self.address, host, request, body).await
     }
 
+    /// Upload `pieces`, one every `gap`, and give the answer if one comes.
+    pub async fn upload_to(
+        &self,
+        address: SocketAddr,
+        name: &str,
+        path: &str,
+        pieces: Vec<Bytes>,
+        gap: Duration,
+    ) -> Option<Answer> {
+        let stream = TokioIo::new(self.dial_at(address, name).await);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(stream)
+            .await
+            .expect("HTTP");
+        let driver = tokio::spawn(connection);
+        let pieces = futures_util::stream::iter(pieces).then(move |piece| async move {
+            tokio::time::sleep(gap).await;
+            Ok::<_, std::convert::Infallible>(http_body::Frame::data(piece))
+        });
+        let request = Request::post(path)
+            .header(header::HOST, name)
+            .body(http_body_util::StreamBody::new(Box::pin(pieces)))
+            .expect("request");
+        let answer = async {
+            let (parts, body) = sender.send_request(request).await.ok()?.into_parts();
+            Some(Answer {
+                status: parts.status,
+                headers: parts.headers,
+                body: body.collect().await.ok()?.to_bytes(),
+            })
+        }
+        .await;
+        driver.abort();
+        answer
+    }
+
     /// Send a request, with the `Host` it already has, to any listener.
     pub async fn send_to(
         &self,
@@ -476,6 +535,19 @@ web_origins = ["https://app.example.test"]
         request: http::request::Builder,
         body: &str,
     ) -> Answer {
+        let answer = self.try_send_to(address, name, request, body).await;
+        answer.expect("a whole response")
+    }
+
+    /// The same, for a request whose connection may be cut: the relay does
+    /// that when the service's answer ends too early.
+    pub async fn try_send_to(
+        &self,
+        address: SocketAddr,
+        name: &str,
+        request: http::request::Builder,
+        body: &str,
+    ) -> Result<Answer, hyper::Error> {
         // As browsers do, and CloudFront insists.
         let reads = request.method_ref() == Some(&http::Method::GET);
         let body = if reads { "" } else { body };
@@ -487,15 +559,17 @@ web_origins = ["https://app.example.test"]
         let request: Request<Full<Bytes>> = request
             .body(Full::new(Bytes::from(body.to_owned())))
             .expect("request");
-        let response = sender.send_request(request).await.expect("response");
-        let (parts, body) = response.into_parts();
-        let body = body.collect().await.expect("body").to_bytes();
-        driver.abort();
-        Answer {
-            status: parts.status,
-            headers: parts.headers,
-            body,
+        let answer = async {
+            let (parts, body) = sender.send_request(request).await?.into_parts();
+            Ok(Answer {
+                status: parts.status,
+                headers: parts.headers,
+                body: body.collect().await?.to_bytes(),
+            })
         }
+        .await;
+        driver.abort();
+        answer
     }
 
     /// Start the connector with a token the server gave out, on a machine
@@ -506,6 +580,22 @@ web_origins = ["https://app.example.test"]
 
     /// Start it on the machine of that name.
     pub fn connect_machine(&self, token: &str, machine: &str) -> Connector {
+        // Nothing else may change when a machine also takes connections that
+        // the relay cannot read, so every test can run with that on.
+        let sealing = std::env::var_os("T3_CONNECT_TEST_SEALED").map(|_| Sealing {
+            origin: tunnel_connector::LoopbackOrigin::new("127.0.0.1", 9).expect("an origin"),
+            only: false,
+        });
+        self.connect_sealed(token, machine, sealing)
+    }
+
+    /// Start it with connections that the relay cannot read, or without.
+    pub fn connect_sealed(
+        &self,
+        token: &str,
+        machine: &str,
+        sealing: Option<Sealing>,
+    ) -> Connector {
         let stop = CancellationToken::new();
         let (sender, events) = mpsc::unbounded_channel();
         let connected = watch::Sender::new(false);
@@ -515,6 +605,7 @@ web_origins = ["https://app.example.test"]
             extra_ca_file: Some(self.directory.join("ca.pem")),
             proxy: Some(self.proxy.clone()),
             allow_file: Some(self.directory.join(format!("{machine}.toml"))),
+            sealing,
         };
         let observer = Arc::new(Events {
             sender,
@@ -696,6 +787,7 @@ impl Host {
             .route("/seen", any(seen))
             .route("/large", post(|body: Bytes| async move { body }))
             .route("/api/hooks/{hook}/{token}", any(hook))
+            .route("/upload/{id}", post(upload))
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(state);
         let task = tokio::spawn(async move {
@@ -849,6 +941,27 @@ async fn hook(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     seen(request).await
+}
+
+/// Note when an upload arrives, and again when all of it has.
+async fn upload(
+    State(state): State<HostState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let note = |what: String| state.hooks.send_modify(|hooks| hooks.push(what));
+    note(format!("{id} began"));
+    match request.into_body().collect().await {
+        Ok(body) => {
+            let body = body.to_bytes();
+            note(format!("{id} whole {}", body.len()));
+            base64url(&sha256(&body)).into_response()
+        }
+        Err(_) => {
+            note(format!("{id} broke off"));
+            StatusCode::BAD_REQUEST.into_response()
+        }
+    }
 }
 
 /// Repeat what arrived.

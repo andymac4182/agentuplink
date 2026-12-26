@@ -682,6 +682,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2069,6 +2084,9 @@ dependencies = [
 name = "mesh-transport"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "h3",
+ "mesh-http",
  "quinn",
  "rustix",
  "thiserror 2.0.21",
@@ -2759,6 +2777,7 @@ checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem",
+ "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -2795,6 +2814,25 @@ dependencies = [
  "url",
  "webpki-roots",
  "xxhash-rust",
+]
+
+[[package]]
+name = "redis-transport"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "redis-twin"
+version = "0.1.0"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "crossbeam-queue",
+ "tokio",
 ]
 
 [[package]]
@@ -4388,6 +4426,7 @@ dependencies = [
  "tunnel-masque",
  "tunnel-mcp-export",
  "tunnel-protocol",
+ "tunnel-sealed",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4550,6 +4589,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -4576,6 +4616,7 @@ dependencies = [
  "serde_urlencoded",
  "sha2",
  "socket2",
+ "sync_wrapper",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -4651,6 +4692,7 @@ dependencies = [
  "tunnel-mcp",
  "tunnel-protocol",
  "tunnel-public",
+ "tunnel-sealed",
  "tunnel-transport",
  "url",
  "uuid",
@@ -4658,6 +4700,33 @@ dependencies = [
  "winapi-util",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "tunnel-sealed"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tunnel-connector",
+ "uuid",
+ "zeroize",
+ "zstd",
 ]
 
 [[package]]
@@ -4727,6 +4796,7 @@ dependencies = [
  "axum",
  "bytes",
  "futures-util",
+ "h2",
  "h3",
  "h3-quinn",
  "http",
@@ -4745,6 +4815,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
  "tunnel-identity",
@@ -5285,6 +5356,7 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
+ "ring",
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",

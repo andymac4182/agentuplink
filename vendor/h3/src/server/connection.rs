@@ -99,8 +99,10 @@ where
     /// Create a [`RequestResolver`] to handle an incoming request.
     pub fn create_resolver(
         &mut self,
-        stream: FrameStream<C::BidiStream, B>,
+        mut stream: FrameStream<C::BidiStream, B>,
     ) -> RequestResolver<C, B> {
+        // A backend can supply a frame stream with its own default state.
+        stream.set_shared(self.inner.shared.clone());
         self.create_resolver_internal(stream)
     }
 
@@ -127,7 +129,7 @@ where
     pub async fn accept(&mut self) -> Result<Option<RequestResolver<C, B>>, ConnectionError> {
         // Accept the incoming stream
         let stream = match poll_fn(|cx| self.poll_accept_request_stream_internal(cx)).await? {
-            Some(s) => FrameStream::new(BufRecvStream::new(s)),
+            Some(s) => FrameStream::with_shared(BufRecvStream::new(s), self.inner.shared.clone()),
             None => {
                 // We always send a last GoAway frame to the client, so it knows which was the last
                 // non-rejected request.
@@ -143,9 +145,8 @@ where
 
     fn create_resolver_internal(
         &mut self,
-        mut stream: FrameStream<C::BidiStream, B>,
+        stream: FrameStream<C::BidiStream, B>,
     ) -> RequestResolver<C, B> {
-        stream.set_shared(self.inner.shared.clone());
         let send_grease_frame = self.inner.send_grease_frame;
         // send the grease frame only once per connection
         self.inner.send_grease_frame = false;
@@ -365,11 +366,19 @@ mod cancellation_tests {
         check_resolver_cleanup(ResolverExit::Incomplete).await;
     }
 
+    #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
+    #[tokio::test]
+    async fn backend_resolver_shares_connection_state_and_releases_stream() {
+        check_resolver_cleanup(ResolverExit::BackendDropped).await;
+    }
+
     #[derive(Clone, Copy)]
     enum ResolverExit {
         Cancelled,
         Dropped,
         Incomplete,
+        #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
+        BackendDropped,
     }
 
     async fn check_resolver_cleanup(exit: ResolverExit) {
@@ -390,8 +399,19 @@ mod cancellation_tests {
         let server = async {
             let mut incoming: Connection<_, bytes::Bytes> =
                 Connection::new(server.next().await).await.unwrap();
-            let resolver = incoming.accept().await.unwrap().unwrap();
+            let resolver = match exit {
+                #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
+                ResolverExit::BackendDropped => {
+                    let stream = poll_fn(|cx| incoming.poll_accept_request_stream(cx))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    incoming.create_resolver(FrameStream::new(BufRecvStream::new(stream)))
+                }
+                _ => incoming.accept().await.unwrap().unwrap(),
+            };
             assert_eq!(incoming.ongoing_streams.len(), 1);
+            let owners = Arc::strong_count(&incoming.inner.shared);
             match exit {
                 ResolverExit::Cancelled => assert!(tokio::time::timeout(
                     Duration::from_millis(50),
@@ -400,8 +420,12 @@ mod cancellation_tests {
                 .await
                 .is_err()),
                 ResolverExit::Dropped => drop(resolver),
+                #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
+                ResolverExit::BackendDropped => drop(resolver),
                 ResolverExit::Incomplete => assert!(resolver.resolve_request().await.is_err()),
             }
+            // Both the resolver and its frame decoder must use this connection's state.
+            assert_eq!(Arc::strong_count(&incoming.inner.shared) + 2, owners);
             std::future::poll_fn(|cx| {
                 let _ = incoming.poll_requests_completion(cx);
                 Poll::Ready(())

@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
-use tunnel_exit_node::{ConnectOptions, TransportProfile};
+use tunnel_exit_node::ConnectOptions;
 use tunnel_relay::ConsumerUpgradeBarrier;
 
 use super::admission::{
@@ -417,7 +417,6 @@ async fn run_actual_path_inner(
                 .config
                 .clone(),
             cancellation: tokio_util::sync::CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await

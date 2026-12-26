@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use tunnel_exit_node::{ConnectOptions, ConnectionHandle, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle};
 use tunnel_relay::PeerInvalidationReason;
 
 const OWNER_NODE: &str = "relay-a";
@@ -258,7 +258,6 @@ async fn run_inner(
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await

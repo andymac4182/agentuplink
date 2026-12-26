@@ -35,6 +35,10 @@ pub(super) struct GatedCatalog {
 /// Hold this instead of a tenant to hold the reads of device identities.
 pub(super) const DEVICES: Uuid = Uuid::nil();
 
+/// Hold this instead of a tenant to hold the answers to owner claims. Others
+/// can read the claim meanwhile.
+pub(super) const CLAIMS: Uuid = Uuid::max();
+
 impl GatedCatalog {
     pub(super) fn new(inner: Arc<MemoryCatalog>) -> Self {
         Self {
@@ -193,7 +197,9 @@ impl Catalog for GatedCatalog {
 
     async fn claim_owner(&self, request: &OwnerClaimRequest) -> Result<OwnerClaim> {
         self.claims.fetch_add(1, Ordering::AcqRel);
-        self.inner.claim_owner(request).await
+        let claim = self.inner.claim_owner(request).await;
+        self.wait_while_held(CLAIMS).await;
+        claim
     }
 
     async fn renew_owner(&self, token: &OwnerToken, expires_at: DateTime<Utc>) -> Result<bool> {

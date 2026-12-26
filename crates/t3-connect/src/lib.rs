@@ -18,6 +18,7 @@ mod environment;
 mod hooks;
 mod host_requests;
 mod link;
+mod machines;
 mod openapi;
 pub mod records;
 mod sealed_push;
@@ -126,6 +127,9 @@ impl Opened for OpenT3Connect {
             .is_some_and(|managed| managed.required);
         let mut about = json!({ "version": 1, "name": tenant.name, "push_notifications": false,
             "managed_devices": managed });
+        if tenant.machines.is_some() {
+            about["cloud_machines"] = true.into();
+        }
         if let Some(gateway) = &self.sealed_push {
             about["sealed_push_gateway"] = gateway.origin().into();
         }

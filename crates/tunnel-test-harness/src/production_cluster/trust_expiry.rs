@@ -30,7 +30,7 @@ use tokio::time::{sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OwnerToken, RedisMembershipPublisher};
 use tunnel_cluster::membership::SignedMembershipRecord;
-use tunnel_exit_node::{ConnectOptions, ConnectionHandle, TransportProfile};
+use tunnel_exit_node::{ConnectOptions, ConnectionHandle};
 use tunnel_relay::{
     MembershipReadiness, MembershipUnreadyReason, PeerConsumerDiagnosticRole, PeerProbeState,
     PeerTransportDiagnosticOutcome, RelaySnapshot, StreamTerminalCause, StreamTerminalEvent,
@@ -1784,7 +1784,6 @@ async fn connect_client(config: tunnel_exit_node::ConnectConfig) -> Result<Conne
         tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await

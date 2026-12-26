@@ -136,10 +136,11 @@ three-relay owner routing, signed Redis membership/public-key distribution,
 leases, fencing, HA failover, recovery, or cross-node consumer ingress; those
 remain planned M7 acceptance work.
 
-M1 opens one mTLS control WebSocket and one mTLS data WebSocket per client
-session. M1 has no scheduled data-socket rotation, retained replay, or automatic
-reconnect: a transport failure closes the pair and the caller starts a fresh
-session. Rotation, immutable drain fences, and replay/recovery belong to M2.
+A session opens one mTLS control WebSocket and one mTLS data WebSocket. The
+gate runs the connector's only profile, M2, at the default rotation policy, so
+it sees no scheduled rotation. It checks that a dropped pair ends the session
+and that the caller can start a fresh one. `verify-m2` covers rotation, drain
+fences and replay.
 M1 exposes no remote MCP, filesystem, ACP, or computer-use adapter.
 
 ## Credential provisioning

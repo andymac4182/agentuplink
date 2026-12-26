@@ -179,15 +179,11 @@ pub async fn verify() -> Result<AdmissionEvidence> {
     let redis_target = super::redis_target_address(&upstream_url)?;
     let redis_proxy = TcpProxy::bind(redis_target, ProxyConfig::default()).await?;
     let proxy_url = format!("redis://{}", redis_proxy.local_addr());
-    let mut options = base_options
+    let options = base_options
         .redis_url(proxy_url)
         .namespace_prefix("m7-public-admission")
         .rotation(super::ROTATION)
         .shared_device_uuid(true);
-    // The acceptance owns its Redis proxy.  Do not accidentally create a
-    // second proxy when a developer has a generic proxy setting in the
-    // environment.
-    options.proxy_target = None;
 
     let mut harness = match timeout(super::STARTUP_TIMEOUT, Harness::start(options)).await {
         Ok(Ok(harness)) => harness,

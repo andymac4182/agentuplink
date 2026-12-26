@@ -932,7 +932,7 @@ fn normalization_names_the_specific_rejection() {
     use tunnel_http_forward::{CodecError, HeaderRule};
     let policy = profile().request.clone();
     type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], NormalizeError);
-    let cases: [Case<'_>; 10] = [
+    let cases: [Case<'_>; 14] = [
         (
             "POST",
             &[("trailer", "x-checksum")],
@@ -952,6 +952,29 @@ fn normalization_names_the_specific_rejection() {
             "POST",
             &[("content-length", "1 1")],
             NormalizeError::InvalidContentLength,
+        ),
+        (
+            "POST",
+            &[("content-length", "bad"), ("content-length", "1")],
+            NormalizeError::DuplicateContentLength,
+        ),
+        (
+            "POST",
+            &[("content-length", "bad"), ("expect", "nothing")],
+            NormalizeError::UnsupportedExpectation,
+        ),
+        (
+            "POST",
+            &[("content-length", "bad"), ("transfer-encoding", "chunked")],
+            NormalizeError::InvalidContentLength,
+        ),
+        (
+            "POST",
+            &[
+                ("transfer-encoding", "ChUnKeD"),
+                ("transfer-encoding", "chunked"),
+            ],
+            NormalizeError::UnsupportedTransferEncoding,
         ),
         (
             "POST",

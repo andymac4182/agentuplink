@@ -1577,7 +1577,7 @@ async fn echo(
             PeerFaultRole::Ingress,
             PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
         );
-        match peer.resolve(scope, Utc::now()).await {
+        match consumer_route(&state, &peer, scope).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -1929,10 +1929,8 @@ async fn echo_stream(
         PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
     );
     if let Some(peer) = state.peer.clone() {
-        match peer
-            .resolve(OwnerScope::new(grant.tenant_id, device_id), Utc::now())
-            .await
-        {
+        let scope = OwnerScope::new(grant.tenant_id, device_id);
+        match consumer_route(&state, &peer, scope).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -3928,6 +3926,17 @@ async fn handle_data_ingress(
             let _ = send_device_socket(&mut socket, Message::Close(None)).await;
         }
     }
+}
+
+/// Where a consumer's request goes, now that it may be sent.  It waits for
+/// nothing.
+async fn consumer_route(
+    state: &HttpState,
+    peer: &PeerRuntime,
+    scope: OwnerScope,
+) -> Result<OwnerRoute, PeerRuntimeError> {
+    peer.locate(scope, |owner| state.handle.holds_session(owner))
+        .await
 }
 
 fn is_no_live_owner(error: &PeerRuntimeError) -> bool {
@@ -7165,6 +7174,9 @@ mod tests {
             let (_, last) = run(exits).await;
             assert!(last >= 1, "{exits} full exits leave {last}");
         }
+        // Nothing is kept back from exits that have no call yet.
+        let (many, _) = run(200).await;
+        assert_eq!(many.iter().sum::<usize>(), limits.max_pending_operations);
     }
 
     #[tokio::test]
