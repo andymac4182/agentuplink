@@ -109,6 +109,14 @@ export interface MachineRecord {
   said?: Say;
   /** Resume as soon as it has paused. */
   thenResume?: boolean;
+  /** The one pause or delete that is under way, by a name of its own. */
+  job?: string;
+  /** Why this pause began, whatever has kept it since. */
+  cause?: Reason;
+  /** How often someone used the machine, or an agent worked on it, since the job began. */
+  uses?: number;
+  /** The provider is being asked to pause or delete it, or was.  Until then no other worker does anything to it. */
+  claimedUntil?: number;
   /** The provider has nothing of it any more. */
   cleaned?: boolean;
   /** The relay knows that it is gone, or did not want to hear it. */

@@ -216,7 +216,12 @@ and one place makes the call. All of this has to hold:
 2. **They knew what goes with it.** Either they confirmed `unsaved_work`, and then it goes,
    whatever it does by now. Or it was running, and a look at it found nothing. Then it is
    looked at once more right before it is deleted. Anything but a plain zero keeps it, and so
-   does anyone who used it, or an agent that began, during that look.
+   does anyone who used it, or an agent that worked, at any time since they said so.
+3. **The worker that asks the provider holds the claim.** It writes one in the machine's record
+   (`claimedUntil`), and only if this is still the same delete and nobody else has one. A
+   worker that comes back late finds another record or another's claim, and does nothing. A
+   claim lasts two minutes, longer than a provider takes to answer. Until then no other worker
+   decides anything about the machine. A look that began more than 100 seconds ago is not used.
 
 So a paused machine always needs a confirmation. What its pause found may be days old: when a
 branch has been deleted from its remote since, the machine has the only copy. The answer says
@@ -227,9 +232,22 @@ time a machine runs. A machine that has failed is kept, and one in between is wa
 What is kept in the end is paused, and its person sees why. What the provider has is read
 once for each decision, so that nothing that appears later goes with it.
 
-**One gap is left.** No provider can look at a machine and pause or delete it in one step. What
-is written in the moment between the two is not seen. If someone comes back to an idle machine
-while it is looked at, it is not paused.
+**One gap is left.** No provider can look at a machine and delete it in one step. What is
+written after the look has passed it, and without T3 Code saying that anyone is at work, is
+not seen. That is as long as the look takes, and at most the 100 seconds above. A request that
+the network or a sleeping process holds back until its claim is over cannot be called back.
+
+### When someone comes back
+
+A pause for being idle is called off when someone uses the machine (`extend`, `resume`) or an
+agent begins to work. If the provider has been asked already, the machine resumes right after
+it has paused, and `extend` answers `200` with `pausing`. A pause that a person asked for ends
+only with `resume`; `extend` answers `changed`, since an open app sends it by itself.
+
+[Every state of a cloud machine](cloud-machine-states.md) lists what comes of everything that
+can happen, in every state. `test/states.test.ts` holds the manager to each line of it, and
+`test/between.test.ts` does the same things between any two steps of a worker, with and
+without another worker taking over meanwhile.
 
 `test/disposal.test.ts` puts starts, pauses, deletes, late answers, a manager that dies before
 or after any call, machines that others wake and use, sweeps and an older copy of Redis in
