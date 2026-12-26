@@ -2198,3 +2198,45 @@ async fn a_refused_first_data_socket_ends_its_session_at_once() {
     assert!(receiver.await.expect("an answer").is_err());
     assert!(!actor.sessions.contains_key(&key.scope()));
 }
+
+/// Calls run only on a session with a data socket. Once it has its first one,
+/// nothing that comes with the first ticket can end it.
+#[tokio::test]
+async fn a_session_with_its_data_socket_outlives_any_refusal_of_the_first_ticket() {
+    let (mut actor, control, device) = session_waiting_for_its_first_data_socket().await;
+    let key = control.key.clone();
+    let spki = device.spki_fingerprint.clone();
+    let ticket = first_ticket(&mut actor, &key, &spki, "test-data");
+    let held = actor.tickets[&ticket].clone();
+    let present = |response| Command::AttachForwardedData {
+        device: device.clone(),
+        spki: spki.clone(),
+        ticket: ticket.clone(),
+        response,
+    };
+
+    let (response, attached) = oneshot::channel();
+    actor.handle(present(response)).await;
+    let command = actor.rx.recv().await.expect("the catalog's answer");
+    actor.handle(command).await;
+    let registration = attached.await.expect("an answer").expect("attached");
+
+    // The same ticket again, and a late refusal of it.
+    let (response, again) = oneshot::channel();
+    actor.handle(present(response)).await;
+    assert!(again.await.expect("an answer").is_err());
+    let (response, late) = oneshot::channel();
+    actor
+        .handle(Command::AttachResolved {
+            spki: spki.clone(),
+            ticket: held,
+            path: super::DataPath::Forwarded,
+            response,
+            result: Box::new(Err("the catalog did not answer".to_owned())),
+        })
+        .await;
+    assert!(late.await.expect("an answer").is_err());
+    let session = actor.sessions.get(&key.scope()).expect("still there");
+    assert!(session.data_tx().is_some());
+    drop((registration, control));
+}
