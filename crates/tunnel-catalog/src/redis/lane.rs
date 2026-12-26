@@ -71,11 +71,11 @@
 //! it never waits for the probe that verifies the physical connection
 //! (M6-C95) nor for a reconnect (M6-C74, see above);
 //! every caller then runs its own command on a handle to that multiplexed
-//! connection, so concurrent commands pipeline on one socket and the
-//! per-command deadline measures the authority's reply, never the time spent
-//! waiting behind other callers.  A queueing delay therefore cannot be
-//! reported as an authority timeout, while a stalled or severed authority
-//! still fails exactly the commands that observed it.
+//! connection.  Commands that come while two batches are on their way go
+//! together after them (`batch.rs`, M6-C892).  That wait is part of the
+//! per-command deadline.  A command that misses it on a connection that
+//! answered others in the meantime fails alone; a stalled or severed
+//! authority still fails exactly the commands that observed it.
 
 use std::{
     collections::VecDeque,
@@ -91,8 +91,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
     BOUND_RUN_MARKER, CachedReadOnlyScript, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
-    RestartWitness, bound_run_id, connection_config, eval_command, open_verified_connection_with,
-    redis_timeout,
+    RestartWitness, batch::BatchedConnection, bound_run_id, connection_config, eval_command,
+    open_verified_connection_with, redis_timeout,
 };
 use crate::{CatalogConnectionError, CatalogError, UnknownWriteCause};
 
@@ -996,7 +996,7 @@ enum Verified {
     /// last verified: probe this handle, away from the lane actor, before
     /// the caller's command (M6-C95).
     Probe {
-        connection: MultiplexedConnection,
+        connection: BatchedConnection,
         connection_generation: u64,
         loss_generation: u64,
     },
@@ -1045,7 +1045,7 @@ struct LaneActor {
     /// `connection_config(REDIS_CONNECT_TIMEOUT)`.
     connect_config: redis::AsyncConnectionConfig,
     group: Arc<LaneGroup>,
-    state: LaneState<MultiplexedConnection>,
+    state: LaneState<BatchedConnection>,
 }
 
 impl LaneActor {
@@ -1163,7 +1163,7 @@ impl LaneActor {
     /// (M6-C74).  It runs as its own task, bounded by
     /// [`LANE_RECONNECT_BUDGET`]; the actor learns its result in
     /// [`Self::reconnected`].
-    fn start_reconnect(&self, loss_generation: u64) -> ReconnectAttempt<MultiplexedConnection> {
+    fn start_reconnect(&self, loss_generation: u64) -> ReconnectAttempt<BatchedConnection> {
         let client = self.client.clone();
         let config = self.connect_config.clone();
         let group = Arc::clone(&self.group);
@@ -1181,7 +1181,7 @@ impl LaneActor {
 
     /// The lane's reconnect ended: install its connection, then publish the
     /// outcome so waiting callers verify the lane as it now is.
-    fn reconnected(&mut self, finished: Result<(MultiplexedConnection, String), CatalogError>) {
+    fn reconnected(&mut self, finished: Result<(BatchedConnection, String), CatalogError>) {
         let (event, outcome) = match finished {
             Ok((connection, run_id)) => {
                 (LaneEvent::ReconnectSucceeded { connection, run_id }, Ok(()))
@@ -1213,7 +1213,7 @@ pub(super) struct AuthorityLane {
 
 /// A verified connection handed to one caller, and the run it belongs to.
 struct Admitted {
-    connection: MultiplexedConnection,
+    connection: BatchedConnection,
     connection_generation: u64,
     run_id: String,
 }
@@ -1256,7 +1256,7 @@ impl AuthorityLane {
                 group: Arc::clone(&group),
                 state: LaneState {
                     phase: LanePhase::Connected {
-                        connection,
+                        connection: BatchedConnection::new(connection),
                         verified_run_id,
                         verified_generation,
                     },
@@ -1360,13 +1360,11 @@ impl AuthorityLane {
         } else {
             DispatchedFailure::Definite
         };
-        let placeholder = bound_run_id();
-        reject_reserved_script_args(args, placeholder)?;
+        reject_reserved_script_args(args, bound_run_id())?;
+        let hash = redis::Script::new(script).get_hash().to_owned();
         self.execute_before(
             async |connection, run_id| {
-                run_bound_script_command("EVAL", script, keys, args, placeholder, run_id)
-                    .query_async::<T>(connection)
-                    .await
+                run_script(connection, script, &hash, keys, args, run_id).await
             },
             dispatched,
             deadline,
@@ -1374,45 +1372,17 @@ impl AuthorityLane {
         .await
     }
 
-    /// Run one fixed read-only script by EVALSHA.  A definite NOSCRIPT reply
-    /// is the only retryable condition: the source is sent once with EVAL,
-    /// which repopulates Redis's script cache without requiring SCRIPT LOAD.
-    /// Timeouts, connection failures, ACL errors and every other reply are
-    /// returned unchanged and are never replayed.
+    /// Run one fixed read-only script, whose hash is kept.
     pub(super) async fn query_evalsha<T: FromRedisValue>(
         &self,
         script: &CachedReadOnlyScript,
         keys: &[String],
         args: &[String],
     ) -> Result<T, CatalogError> {
-        let placeholder = bound_run_id();
-        reject_reserved_script_args(args, placeholder)?;
+        reject_reserved_script_args(args, bound_run_id())?;
         self.execute(
             async |connection, run_id| {
-                let command = run_bound_script_command(
-                    "EVALSHA",
-                    &script.hash,
-                    keys,
-                    args,
-                    placeholder,
-                    run_id,
-                );
-                match command.query_async::<T>(connection).await {
-                    Ok(value) => Ok(value),
-                    Err(error) if is_noscript(&error) => {
-                        run_bound_script_command(
-                            "EVAL",
-                            script.source,
-                            keys,
-                            args,
-                            placeholder,
-                            run_id,
-                        )
-                        .query_async::<T>(connection)
-                        .await
-                    }
-                    Err(error) => Err(error),
-                }
+                run_script(connection, script.source, &script.hash, keys, args, run_id).await
             },
             DispatchedFailure::Definite,
         )
@@ -1434,7 +1404,7 @@ impl AuthorityLane {
 
     async fn execute<T>(
         &self,
-        operation: impl AsyncFnOnce(&mut MultiplexedConnection, &str) -> Result<T, RedisError>,
+        operation: impl AsyncFnOnce(&mut BatchedConnection, &str) -> Result<T, RedisError>,
         dispatched: DispatchedFailure,
     ) -> Result<T, CatalogError> {
         self.execute_before(
@@ -1447,7 +1417,7 @@ impl AuthorityLane {
 
     async fn execute_before<T>(
         &self,
-        operation: impl AsyncFnOnce(&mut MultiplexedConnection, &str) -> Result<T, RedisError>,
+        operation: impl AsyncFnOnce(&mut BatchedConnection, &str) -> Result<T, RedisError>,
         dispatched: DispatchedFailure,
         deadline: tokio::time::Instant,
     ) -> Result<T, CatalogError> {
@@ -1459,13 +1429,19 @@ impl AuthorityLane {
         if tokio::time::Instant::now() >= deadline {
             return Err(CatalogError::Database(redis_timeout()));
         }
-        // Admission is over: this deadline covers only the authority's
-        // handling of the caller's own command.  From here on the
-        // command may have reached the authority, so `dispatched` decides
-        // how a lost reply is reported.
-        match tokio::time::timeout(REDIS_OPERATION_TIMEOUT, operation(&mut connection, &run_id))
-            .await
-        {
+        // The deadline is the caller's own, for its admission, its wait for
+        // the commands before it and Redis's answer together (M6-C892).  A
+        // command that has not left by then never leaves, and is a definite
+        // failure; `dispatched` decides how the lost reply of one that has
+        // left is reported.
+        connection.send_before(deadline);
+        let result = tokio::time::timeout_at(deadline, operation(&mut connection, &run_id)).await;
+        let dispatched = if matches!(result, Ok(Ok(_))) || connection.has_sent() {
+            dispatched
+        } else {
+            DispatchedFailure::Definite
+        };
+        match result {
             Ok(Ok(value)) => {
                 self.group.binding.contact();
                 Ok(value)
@@ -1480,8 +1456,16 @@ impl AuthorityLane {
             // of queueing its reply behind the stalled one, and both report
             // the typed timeout rather than, for an owner write, a lost
             // connection.  The command itself is never replayed.
+            //
+            // Not so when Redis has answered others here within that time.
+            // Replies come in order, so the connection is slow and not
+            // stalled, and a new one would be no faster: releasing it failed
+            // every other command on it and made Redis slower still
+            // (M6-C892).
             Ok(Err(error)) if error.is_timeout() => {
-                self.release_lost(connection_generation).await;
+                if connection.is_lost() {
+                    self.release_lost(connection_generation).await;
+                }
                 Err(dispatched.timeout())
             }
             Ok(Err(error)) => {
@@ -1495,7 +1479,9 @@ impl AuthorityLane {
                 Err(dispatched.classify(error, lost))
             }
             Err(_) => {
-                self.release_lost(connection_generation).await;
+                if connection.is_lost() {
+                    self.release_lost(connection_generation).await;
+                }
                 Err(dispatched.timeout())
             }
         }
@@ -1510,9 +1496,9 @@ impl AuthorityLane {
     /// never queues behind another caller's probe; concurrent callers each
     /// probe the same multiplexed connection under their own deadline.  A
     /// probe that exceeds it leaves the lane state as it found it, and a
-    /// reconnect that exceeds it keeps running for the next command; a
-    /// caller's command that times out releases the connection (see
-    /// [`Self::execute`]).
+    /// reconnect that exceeds it keeps running for the next command.  What
+    /// ends a connection is a loss, or that Redis owes an answer on it and
+    /// has been silent for [`REDIS_OPERATION_TIMEOUT`] (M6-C892).
     async fn admit(&self, deadline: tokio::time::Instant) -> Result<Admitted, CatalogError> {
         let timed_out = |_| CatalogError::Database(redis_timeout());
         let mut probed = None;
@@ -1521,6 +1507,11 @@ impl AuthorityLane {
                 .await
                 .map_err(timed_out)??;
             let mut outcome = match verified {
+                // Lost with nobody left to report it.
+                Verified::Ready(admitted) if admitted.connection.is_lost() => {
+                    self.release_lost(admitted.connection_generation).await;
+                    continue;
+                }
                 Verified::Ready(admitted) => return Ok(admitted),
                 Verified::Probe {
                     mut connection,
@@ -1601,7 +1592,7 @@ async fn reconnect(
     client: &redis::Client,
     config: &redis::AsyncConnectionConfig,
     group: &LaneGroup,
-) -> Result<(MultiplexedConnection, String), CatalogError> {
+) -> Result<(BatchedConnection, String), CatalogError> {
     let (mut connection, run_id) = open_verified_connection_with(client, config)
         .await
         .map_err(CatalogConnectionError::into_catalog_error)?;
@@ -1614,7 +1605,7 @@ async fn reconnect(
     )
     .await
     .map_err(|_| CatalogError::Database(redis_timeout()))??;
-    Ok((connection, run_id))
+    Ok((BatchedConnection::new(connection), run_id))
 }
 
 /// How a failure observed after the command was handed to the connection is
@@ -1662,7 +1653,7 @@ impl DispatchedFailure {
 /// A framing failure can desynchronize a physical connection. A decoded
 /// reply of the wrong type leaves its boundary intact. A timeout is handled
 /// separately and also releases the connection.
-fn lane_lost(error: &RedisError) -> bool {
+pub(super) fn lane_lost(error: &RedisError) -> bool {
     error.is_io_error() || error.is_connection_dropped() || error.kind() == redis::ErrorKind::Parse
 }
 
@@ -1682,6 +1673,34 @@ pub(super) fn reject_reserved_script_args(
         ));
     }
     Ok(())
+}
+
+/// Run one script by its hash.  The source of an owner claim takes 5 KiB, and
+/// many commands have to fit in what Redis reads at a time (M6-C892).
+///
+/// A definite NOSCRIPT reply says that nothing ran, so it is the one reply
+/// after which the script is sent again, a write included: once, as source,
+/// which also fills Redis's script cache without SCRIPT LOAD.  Timeouts,
+/// connection failures, ACL errors and every other reply are returned
+/// unchanged and are never replayed.
+async fn run_script<T: FromRedisValue>(
+    connection: &mut BatchedConnection,
+    source: &str,
+    hash: &str,
+    keys: &[String],
+    args: &[String],
+    run_id: &str,
+) -> Result<T, RedisError> {
+    let placeholder = bound_run_id();
+    let command = run_bound_script_command("EVALSHA", hash, keys, args, placeholder, run_id);
+    match command.query_async::<T>(connection).await {
+        Err(error) if is_noscript(&error) => {
+            run_bound_script_command("EVAL", source, keys, args, placeholder, run_id)
+                .query_async::<T>(connection)
+                .await
+        }
+        result => result,
+    }
 }
 
 fn run_bound_script_command(
@@ -1789,8 +1808,9 @@ mod tests {
             .await
             .unwrap();
         let command = server.next_script_command().await;
-        assert_eq!(command.name, "EVAL");
-        assert_eq!(command.args[0], b"return 'fresh'");
+        assert_eq!(command.name, "EVALSHA");
+        let fresh = redis::Script::new("return 'fresh'");
+        assert_eq!(command.args[0], fresh.get_hash().as_bytes());
         assert!(server.script_commands.try_recv().is_err());
         drop(catalog);
         server.shutdown().await;
@@ -2720,6 +2740,45 @@ mod tests {
         }
     }
 
+    /// Redis answers, only not in time for all.  Those that miss their
+    /// deadline fail alone, and the lane keeps the connection: a new one is
+    /// no faster, and the others on it would fail too (M6-C892).
+    #[tokio::test]
+    async fn a_slow_lane_keeps_its_connection() {
+        let server = FakeAuthority::start("lane-run-a").await;
+        let client = redis::Client::open(server.url()).expect("fake authority URL");
+        let group = Arc::new(LaneGroup::default());
+        let lane = Arc::new(verified_lane(&client, "lane-run-a", &group).await);
+        let before = lane.inspect().await.connection_generation;
+        server.set_reply_delay(Duration::from_millis(1_800));
+        let mut callers = JoinSet::new();
+        for number in 0..12 {
+            let lane = Arc::clone(&lane);
+            callers.spawn(async move {
+                // The first two each go alone, and the others together.
+                tokio::time::sleep(Duration::from_millis(number * 20)).await;
+                ping(&lane).await
+            });
+        }
+        let (mut answered, mut late) = (0, 0);
+        while let Some(joined) = callers.join_next().await {
+            match joined.expect("caller task") {
+                Ok(_) => answered += 1,
+                Err(CatalogError::Database(error)) if timed_out(&error) => late += 1,
+                Err(error) => panic!("reported {error} instead of a timeout"),
+            }
+        }
+        assert_eq!((answered, late), (2, 10));
+        assert_eq!(group.loss_generation.load(Ordering::Acquire), 0);
+        assert_eq!(lane.inspect().await.connection_generation, before);
+        // What it still owes comes first, and then the next has its answer.
+        server.set_reply_delay(Duration::ZERO);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(ping(&lane).await.expect("the same connection"), "PONG");
+        assert_eq!(server.accepted(), 1);
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn severed_lane_fails_once_then_reconnects_only_to_the_same_primary() {
         let server = FakeAuthority::start("lane-run-a").await;
@@ -3590,8 +3649,9 @@ mod tests {
     /// callers must each fail closed with a timeout within their own
     /// deadline.  Before the fix the probe kept the lane to itself and the
     /// second caller's deadline started only once it had the lane, so it
-    /// took about two deadlines.  The stall then clears and the lane keeps
-    /// serving on the connection it probed.
+    /// took about two deadlines.  Redis had then answered nothing on the
+    /// connection for the whole limit, so the lane opens another, and no
+    /// caller fails for that (M6-C892).
     #[tokio::test]
     async fn m6c95_callers_behind_a_stalled_sibling_probe_stay_bounded() {
         let server = FakeAuthority::start("lane-run-a").await;
@@ -3624,15 +3684,57 @@ mod tests {
             }
         }
 
-        // The stall clears: the probe passes on the same connection.
         server.set_reply_delay(Duration::ZERO);
-        assert_eq!(ping(&lane).await.expect("the probed lane serves"), "PONG");
-        assert_eq!(server.accepted(), 1, "no reconnect for a stalled probe");
+        assert_eq!(ping(&lane).await.expect("the lane serves"), "PONG");
+        assert_eq!(server.accepted(), 2, "one new connection");
         assert_eq!(
             lane.inspect().await.verified_generation,
             Some(group.loss_generation.load(Ordering::Acquire)),
-            "the passed probe is recorded"
+            "the lane is verified"
         );
+        server.shutdown().await;
+    }
+
+    /// M6-C892: admission and the command share one deadline.  Each takes
+    /// 1.2 s here, and the caller does not wait 2.4 s for them.
+    #[tokio::test]
+    async fn the_admission_and_the_command_share_one_deadline() {
+        let server = FakeAuthority::start("lane-run-a").await;
+        let client = redis::Client::open(server.url()).expect("fake authority URL");
+        let group = Arc::new(LaneGroup::default());
+        let lane = lane_with_outer_deadline_only(&client, "lane-run-a", &group).await;
+        assert_eq!(ping(&lane).await.expect("healthy lane"), "PONG");
+
+        // The lane has to probe its connection first.
+        group.loss_generation.fetch_add(1, Ordering::AcqRel);
+        server.set_reply_delay(Duration::from_millis(1_200));
+        let started = Instant::now();
+        let result = lane
+            .query_write::<String>(&redis::cmd("PING"))
+            .await
+            .expect_err("no time for both");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < REDIS_OPERATION_TIMEOUT + DEADLINE_SLACK,
+            "{elapsed:?}"
+        );
+        assert!(
+            matches!(
+                result,
+                CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ReplyTimeout)
+            ),
+            "it left after the probe, so its outcome is unknown: {result:?}"
+        );
+
+        // With the time gone before it leaves, the same write is a definite
+        // failure.
+        group.loss_generation.fetch_add(1, Ordering::AcqRel);
+        server.set_reply_delay(STALLED_REPLY_DELAY);
+        let result = lane
+            .query_write::<String>(&redis::cmd("PING"))
+            .await
+            .expect_err("the probe takes all the time");
+        assert!(matches!(result, CatalogError::Database(_)), "{result:?}");
         server.shutdown().await;
     }
 }
