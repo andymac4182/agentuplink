@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -42,6 +43,29 @@ _spec.loader.exec_module(guard)  # type: ignore[union-attr]
 def check(condition: bool, message: str) -> None:
     if not condition:
         sys.exit(f"test_table_shape: {message}")
+
+
+# A task's own row, or one of the Completion history.
+TASK_ROW = re.compile(r"\| ([A-Z][A-Z0-9]*-[A-Z]?[0-9]+[a-z]?) \|")
+HISTORY_ROW = re.compile(r"\| 20\d\d-\d\d-\d\dT")
+
+
+def doubled_rows(text: str) -> list[str]:
+    """Task numbers with two rows, and history rows that are there twice.
+
+    A merge that keeps both sides of a conflict leaves such rows, and every
+    other rule here passes them.
+    """
+    seen: set[str] = set()
+    doubled = []
+    for line in text.splitlines():
+        task = TASK_ROW.match(line)
+        key = task[1] if task else line if HISTORY_ROW.match(line) else None
+        if key in seen:
+            doubled.append(key[:100])
+        elif key is not None:
+            seen.add(key)
+    return doubled
 
 
 # The real header and separator of the M5 task table, used as the known row the
@@ -376,6 +400,21 @@ def main() -> int:
                 )
             finally:
                 guard.DOCS = saved
+
+    # --- a task has one row, and history says a thing once ------------------
+    tasks = (REPO_ROOT / "docs/tasks.md").read_text(encoding="utf-8")
+    check(
+        doubled_rows(tasks) == [],
+        f"docs/tasks.md has rows twice, as a merge leaves them: {doubled_rows(tasks)}",
+    )
+    task = next(line for line in tasks.splitlines() if TASK_ROW.match(line))
+    history = next(line for line in tasks.splitlines() if HISTORY_ROW.match(line))
+    changed = task.replace(" | ", " | changed ", 1)
+    for extra in (task, changed, history):
+        check(
+            len(doubled_rows(f"{tasks}\n{extra}\n")) == 1,
+            f"a second copy must be reported: {extra[:80]!r}",
+        )
 
     print(
         f"test_table_shape: PASS ({total_rows} rows in {total_tables} tables "

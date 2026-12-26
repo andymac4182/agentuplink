@@ -16,7 +16,7 @@ it](#bbr-beside-other-traffic) about 1%, also on a link that loses nothing itsel
 What a sender could do that
 leaves others their share is in [sending fairly](sending-fairly-with-loss.md). How to turn BBR on:
 [relays](relay-mesh-http.md#choose-one) and
-[exits](device-transports.md#choose-the-http3-congestion-controller).
+[exits](device-transports.md#http3).
 
 ## Which one for which link
 

@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use crate::silence::Liveness as ControlLiveness;
 use axum::{
     Extension, Json, Router,
     body::to_bytes,
@@ -589,6 +590,8 @@ mod warm;
 /// idle entries that leaves behind before it serves its next request.
 pub(crate) struct ScopedAdmission {
     permits: usize,
+    /// Whether one caller must leave places on an exit to others.
+    shared: bool,
     waits: waiting::WaitLimits,
     /// Relay-wide permits that calls which waited may hold. The rest stay
     /// free for calls that did not wait.
@@ -646,6 +649,7 @@ enum ScopedAdmissionRequest {
     },
     Acquire {
         scope: OwnerScope,
+        caller: Uuid,
         /// For a call of the HTTP proxy, from whose answer groups learn.
         service: Option<Uuid>,
         reply: oneshot::Sender<Option<ScopedAdmissionPermit>>,
@@ -677,6 +681,7 @@ impl ScopedAdmission {
             (limits.max_pending_operations, relay),
             limits.waiting_per_exit(),
             limits.permits_after_wait(),
+            limits.shares_exits(),
             limits.max_waiting_calls,
             (limits.exit_groups == crate::config::ExitGroups::LocalFirst)
                 .then_some(limits.max_streams_per_device),
@@ -696,7 +701,22 @@ impl ScopedAdmission {
     fn with_waiting(per_owner: usize, global: usize, per_exit: usize) -> Arc<Self> {
         // Nothing in these tests takes a relay-wide permit.
         let relay = Arc::new(Semaphore::new(global));
-        Self::build(per_owner, (global, relay), per_exit, global, 0, None)
+        Self::build(per_owner, (global, relay), per_exit, global, false, 0, None)
+    }
+
+    /// As [`Self::with_waiting`], with places kept free for other callers.
+    #[cfg(test)]
+    fn shared(per_owner: usize, per_exit: usize) -> Arc<Self> {
+        let relay = Arc::new(Semaphore::new(4 * per_owner));
+        Self::build(
+            per_owner,
+            (4 * per_owner, relay),
+            per_exit,
+            per_owner,
+            true,
+            0,
+            None,
+        )
     }
 
     fn build(
@@ -704,12 +724,14 @@ impl ScopedAdmission {
         (global, relay): (usize, Arc<Semaphore>),
         per_exit: usize,
         after_wait: usize,
+        shared: bool,
         waiting_calls: usize,
         local_first: Option<usize>,
     ) -> Arc<Self> {
         Arc::new(Self {
             line: call_line::CallLine::new(Arc::clone(&relay), waiting_calls),
             relay,
+            shared,
             abandoned: Arc::new(Semaphore::new(
                 global.saturating_mul(ABANDONED_FOR_EACH_PERMIT),
             )),
@@ -750,7 +772,7 @@ impl ScopedAdmission {
             let (requests, queued) = mpsc::channel(SCOPED_ADMISSION_QUEUE);
             tokio::spawn(run_scoped_admission(
                 queued,
-                self.permits,
+                (self.permits, self.shared),
                 self.waits,
                 Arc::clone(&self.relay),
                 Arc::clone(&self.signal),
@@ -761,29 +783,40 @@ impl ScopedAdmission {
     }
 
     /// Reserve one permit for `scope`, or return `None` when this scope already
-    /// holds its full allowance or a free permit belongs to a waiting call.  A caller that stops waiting loses nothing:
+    /// holds its full allowance, `caller` holds its share of it, or a free
+    /// permit belongs to a waiting call.  A caller that stops waiting loses nothing:
     /// a permit granted to it after it left is released as it is dropped.
     /// `None` is also the answer if the registry task is gone, which only
     /// happens while its runtime shuts down.
-    pub(crate) async fn try_acquire(&self, scope: OwnerScope) -> Option<ScopedAdmissionPermit> {
-        self.acquire(scope, None).await
+    pub(crate) async fn try_acquire(
+        &self,
+        scope: OwnerScope,
+        caller: Uuid,
+    ) -> Option<ScopedAdmissionPermit> {
+        self.acquire(scope, caller, None).await
     }
 
     /// As [`Self::try_acquire`], for a call of the HTTP proxy. How such calls
     /// go counts for the choice in a group.
-    pub(crate) async fn try_call(&self, call: exit_load::Behind) -> Option<ScopedAdmissionPermit> {
-        self.acquire(call.exit, Some(call.service)).await
+    pub(crate) async fn try_call(
+        &self,
+        call: exit_load::Behind,
+        caller: Uuid,
+    ) -> Option<ScopedAdmissionPermit> {
+        self.acquire(call.exit, caller, Some(call.service)).await
     }
 
     async fn acquire(
         &self,
         scope: OwnerScope,
+        caller: Uuid,
         service: Option<Uuid>,
     ) -> Option<ScopedAdmissionPermit> {
         let (reply, answer) = oneshot::channel();
         self.requests()
             .send(ScopedAdmissionRequest::Acquire {
                 scope,
+                caller,
                 service,
                 reply,
             })
@@ -827,10 +860,76 @@ impl ScopedAdmission {
     }
 }
 
+/// The places of one exit, and who holds them.
+struct ExitPlaces {
+    free: Arc<Semaphore>,
+    /// Empty when exits are not shared.
+    callers: OpenCalls<Uuid>,
+}
+
+/// How many calls each caller has open. Each permit holds a clone of its
+/// caller's entry, so the count of clones is the caller's calls, whatever way
+/// one ends.
+struct OpenCalls<Caller> {
+    callers: HashMap<Caller, Arc<()>>,
+    /// Entries after which those without calls are dropped.
+    crowded: usize,
+}
+
+impl<Caller> Default for OpenCalls<Caller> {
+    fn default() -> Self {
+        Self {
+            callers: HashMap::new(),
+            crowded: 0,
+        }
+    }
+}
+
+impl<Caller: Eq + std::hash::Hash> OpenCalls<Caller> {
+    fn held(&self, caller: Caller) -> usize {
+        self.callers
+            .get(&caller)
+            .map_or(0, |calls| Arc::strong_count(calls) - 1)
+    }
+
+    /// Count one more call of `caller`.
+    fn count(&mut self, caller: Caller) -> Arc<()> {
+        // Twice as many entries as the last walk left means that a walk costs
+        // each new caller a few steps, however many there are.
+        if self.callers.len() > self.crowded {
+            self.callers.retain(|_, calls| Arc::strong_count(calls) > 1);
+            self.crowded = 2 * self.callers.len() + 8;
+        }
+        Arc::clone(self.callers.entry(caller).or_default())
+    }
+}
+
+/// Why a caller got no place now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NoPlace {
+    /// Nobody gets one.
+    Exit,
+    /// The free places are for callers that hold fewer.
+    Caller,
+}
+
+impl ExitPlaces {
+    fn new(places: usize) -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(places)),
+            callers: OpenCalls::default(),
+        }
+    }
+
+    fn may_take(&self, caller: Uuid) -> bool {
+        crate::config::caller_may_take(self.callers.held(caller), self.free.available_permits())
+    }
+}
+
 /// The registry task: the only owner of the scope map and the waiting calls.
 async fn run_scoped_admission(
     mut requests: mpsc::Receiver<ScopedAdmissionRequest>,
-    permits: usize,
+    (permits, shared): (usize, bool),
     waits: waiting::WaitLimits,
     relay: Arc<Semaphore>,
     signal: Arc<waiting::Signal>,
@@ -839,7 +938,10 @@ async fn run_scoped_admission(
     let local_first = loads.is_some();
     let mut turns = exit_node_group::Turns::default();
     let mut waiters = waiting::Waiters::default();
-    let mut scopes: HashMap<OwnerScope, Arc<Semaphore>> = HashMap::new();
+    let mut scopes: HashMap<OwnerScope, ExitPlaces> = HashMap::new();
+    // The calls of each caller, by tenant, on all exits of this relay, when
+    // they share.
+    let mut callers = OpenCalls::default();
     // Set while a call may be waiting for a relay-wide permit to come free.
     let short = std::cell::Cell::new(false);
     loop {
@@ -863,7 +965,7 @@ async fn run_scoped_admission(
         if returned > 0 && returned * 2 >= scopes.len() {
             // A permit dropped from here on counts for the next walk.
             signal.released.fetch_sub(returned, Ordering::AcqRel);
-            scopes.retain(|_, semaphore| semaphore.available_permits() < permits);
+            scopes.retain(|_, exit| exit.free.available_permits() < permits);
         }
         if signal.departed.swap(false, Ordering::AcqRel) {
             waiters.prune();
@@ -885,12 +987,14 @@ async fn run_scoped_admission(
             request => request,
         };
         short.set(false);
-        // A place for a call to this service, or for a session.
-        let mut place = |scope, service: Option<Uuid>| {
-            let semaphore = scopes
+        // A place for a call of `caller` to this service, or for a session.
+        // `own` is the relay-wide permit that a new call has taken already and
+        // one that waits has not.
+        let mut place = |scope: OwnerScope, service: Option<Uuid>, caller, own: usize| {
+            let exit = scopes
                 .entry(scope)
-                .or_insert_with(|| Arc::new(Semaphore::new(permits)));
-            let open = permits.saturating_sub(semaphore.available_permits());
+                .or_insert_with(|| ExitPlaces::new(permits));
+            let open = permits.saturating_sub(exit.free.available_permits());
             if open < permits
                 && open
                     > relay
@@ -898,14 +1002,36 @@ async fn run_scoped_admission(
                         .saturating_mul(OPEN_FOR_EACH_FREE_PERMIT)
             {
                 short.set(true);
-                return None;
+                return Err(NoPlace::Exit);
             }
-            let permit = Arc::clone(semaphore).try_acquire_owned().ok()?;
+            if open < permits && shared && !exit.may_take(caller) {
+                return Err(NoPlace::Caller);
+            }
+            // The same rule for the relay's own permits. Without it a caller
+            // whose calls hang on a few exits holds them all, and the rule
+            // above then closes those exits to everyone (LOSS-08).
+            if open < permits
+                && shared
+                && !crate::config::caller_may_take(
+                    callers.held((scope.tenant_id, caller)),
+                    relay.available_permits().saturating_add(own),
+                )
+            {
+                short.set(true);
+                return Err(NoPlace::Caller);
+            }
+            let permit = Arc::clone(&exit.free)
+                .try_acquire_owned()
+                .map_err(|_| NoPlace::Exit)?;
             let loads = loads.as_ref();
-            Some(ScopedAdmissionPermit {
+            Ok(ScopedAdmissionPermit {
                 signal: Arc::clone(&signal),
                 permit: Some(permit),
-                after_wait: None,
+                caller: shared.then(|| exit.callers.count(caller)),
+                relay: RelayShare {
+                    _caller: shared.then(|| callers.count((scope.tenant_id, caller))),
+                    after_wait: None,
+                },
                 watch: loads.zip(service).and_then(|(loads, service)| {
                     loads.begin(exit_load::Behind {
                         exit: scope,
@@ -919,25 +1045,29 @@ async fn run_scoped_admission(
         };
         // Serve waiting calls first. A slot that none of them needs is then
         // free for the request below.
-        waiters.serve(&mut turns, |call| place(call.exit, Some(call.service)));
+        waiters.serve(&mut turns, |call, caller| {
+            place(call.exit, Some(call.service), caller, 0)
+        });
         match request {
             None | Some(ScopedAdmissionRequest::Watch { .. }) => continue,
-            // A new call never takes a slot ahead of one that is waiting.
+            // A new call never takes a slot ahead of one that is waiting for
+            // it. One whose caller holds its share does not wait for this one.
             Some(ScopedAdmissionRequest::Group(turn)) => {
-                turns.reserve(turn, local_first, |call| {
+                turns.reserve(turn, local_first, |call, caller| {
                     (!waiters.waits_for(call.exit))
-                        .then(|| place(call.exit, Some(call.service)))
+                        .then(|| place(call.exit, Some(call.service), caller, 1).ok())
                         .flatten()
                 });
             }
-            Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits),
+            Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits, shared),
             Some(ScopedAdmissionRequest::Acquire {
                 scope,
+                caller,
                 service,
                 reply,
             }) => {
                 let permit = (!waiters.waits_for(scope))
-                    .then(|| place(scope, service))
+                    .then(|| place(scope, service, caller, 1).ok())
                     .flatten();
                 // A caller that left drops the permit with the reply, which
                 // releases it and marks its entry for reclaim.
@@ -945,8 +1075,8 @@ async fn run_scoped_admission(
             }
             #[cfg(test)]
             Some(ScopedAdmissionRequest::InFlight { scope, reply }) => {
-                let _ = reply.send(scopes.get(&scope).map_or(0, |semaphore| {
-                    permits.saturating_sub(semaphore.available_permits())
+                let _ = reply.send(scopes.get(&scope).map_or(0, |exit| {
+                    permits.saturating_sub(exit.free.available_permits())
                 }));
                 continue;
             }
@@ -961,8 +1091,19 @@ async fn run_scoped_admission(
                 continue;
             }
         }
-        waiters.serve(&mut turns, |call| place(call.exit, Some(call.service)));
+        waiters.serve(&mut turns, |call, caller| {
+            place(call.exit, Some(call.service), caller, 0)
+        });
     }
+}
+
+/// What a call has beside its relay-wide permit, and gives back with it.
+#[derive(Default)]
+pub(crate) struct RelayShare {
+    /// Counts the call for its caller on the relay.
+    _caller: Option<Arc<()>>,
+    /// Held for as long as a call that waited runs.
+    after_wait: Option<OwnedSemaphorePermit>,
 }
 
 /// One reserved per-scope admission permit.  It is released exactly once, on
@@ -972,8 +1113,9 @@ async fn run_scoped_admission(
 pub(crate) struct ScopedAdmissionPermit {
     signal: Arc<waiting::Signal>,
     permit: Option<OwnedSemaphorePermit>,
-    /// Held for as long as a call that waited runs.
-    after_wait: Option<OwnedSemaphorePermit>,
+    /// Counts this call for its caller on its exit.
+    caller: Option<Arc<()>>,
+    relay: RelayShare,
     /// Counts the call for the choice in a group, with `local-first`.
     watch: Option<Arc<exit_load::CallWatch>>,
     /// Counts what is no such call, for as long as it runs.
@@ -983,8 +1125,8 @@ pub(crate) struct ScopedAdmissionPermit {
 impl ScopedAdmissionPermit {
     /// The relay-wide share, which a call gives back before the exit's slot
     /// when its caller has left.
-    pub(super) fn take_share(&mut self) -> Option<OwnedSemaphorePermit> {
-        self.after_wait.take()
+    pub(super) fn take_share(&mut self) -> RelayShare {
+        std::mem::take(&mut self.relay)
     }
 }
 
@@ -994,6 +1136,7 @@ impl Drop for ScopedAdmissionPermit {
         // returns its capacity when this statement's temporary is dropped, and
         // only then is the now-idle entry marked for the registry to reclaim
         // and the registry woken for any call that waits for the slot.
+        drop(self.caller.take());
         if self.permit.take().is_none() {
             return;
         }
@@ -1606,7 +1749,10 @@ async fn echo_with_place(
     // cancelled request cannot leak it.
     let Some(_scope_permit) = state
         .scoped_admission
-        .try_acquire(OwnerScope::new(grant.tenant_id, device_id))
+        .try_acquire(
+            OwnerScope::new(grant.tenant_id, device_id),
+            validated.consumer.principal_id,
+        )
         .await
     else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
@@ -1996,7 +2142,10 @@ async fn echo_stream_with_place(
     // a failed peer admission and a normal close all release it exactly once.
     let Some(scope_permit) = state
         .scoped_admission
-        .try_acquire(OwnerScope::new(grant.tenant_id, device_id))
+        .try_acquire(
+            OwnerScope::new(grant.tenant_id, device_id),
+            validated.consumer.principal_id,
+        )
         .await
     else {
         return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
@@ -3637,7 +3786,7 @@ async fn data(
         .read_buffer_size(DEVICE_DATA_READ_BYTES)
         .max_message_size(tunnel_protocol::MAX_FRAME_LEN)
         .max_frame_size(tunnel_protocol::MAX_FRAME_LEN)
-        .write_buffer_size(0)
+        .write_buffer_size(masque::WRITE_BATCH_BYTES)
         .max_write_buffer_size(tunnel_protocol::MAX_FRAME_LEN * 2)
         .on_upgrade(move |socket| {
             run_device_socket(async move {
@@ -4184,43 +4333,50 @@ async fn handle_remote_device_control(
     let (mut send, mut recv) = exchange.split();
     let mut liveness = ControlLiveness::new(tokio::time::Instant::now());
     let mut pings = control_ping_ticker();
+    let nobody_asks = crate::silence::SilenceCheck::default();
     // Keep every fallible pump operation inside this result. Otherwise a `?`
     // bypasses the explicit cancellation below, leaving the owner dependent
     // on eventual transport cleanup to notice the vanished device.
     let result = async {
         loop {
-            match next_forwarded_control_event(socket, &mut liveness, &mut pings, recv.recv_message()).await {
-                ForwardedControlEvent::Device(inbound) => {
+            // Only the owner is asked whether this device is still here.
+            let event = next_device_control_event(
+                socket,
+                &mut liveness,
+                &mut pings,
+                std::future::pending(),
+                recv.recv_message(),
+            )
+            .await;
+            let message = match event {
+                DeviceControlEvent::Device(inbound) => {
                     let Some(inbound) = inbound else { break; };
                     let message = inbound.map_err(|_| PeerRuntimeError::Closed)?;
                     match message {
                         Message::Text(text) if text.len() <= MAX_CONTROL_BYTES => {
                             send.send_message(PeerRecordKind::CompleteControlText, text.as_bytes()).await?;
+                            continue;
                         }
-                        Message::Ping(payload) => {
-                            if !send_device_socket(&mut *socket, Message::Pong(payload)).await { break; }
-                        }
+                        Message::Ping(payload) => Message::Pong(payload),
                         Message::Close(_) => break,
-                        Message::Pong(_) => {}
+                        Message::Pong(_) => continue,
                         _ => break,
                     }
                 }
-                ForwardedControlEvent::Peer(remote) => {
+                DeviceControlEvent::Outbound(remote) => {
                     let Some(record) = remote? else { break; };
                     *answered = true;
                     match record.kind() {
                         PeerRecordKind::CompleteControlText => {
                             let text = record.as_text().map_err(PeerRuntimeError::Frame)?;
-                            if !send_device_socket(&mut *socket, Message::Text(text.to_owned().into())).await { break; }
+                            Message::Text(text.to_owned().into())
                         }
                         PeerRecordKind::Close => break,
                         _ => break,
                     }
                 }
-                ForwardedControlEvent::Ping => {
-                    if !send_device_socket(&mut *socket, Message::Ping(Default::default())).await { break; }
-                }
-                ForwardedControlEvent::IdleTimeout => {
+                DeviceControlEvent::Ping => Message::Ping(Default::default()),
+                DeviceControlEvent::IdleTimeout => {
                     tracing::info!(
                         device_id = %route.owner_token().device_id,
                         idle_timeout_ms = u64::try_from(DEVICE_CONTROL_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
@@ -4229,6 +4385,10 @@ async fn handle_remote_device_control(
                     );
                     break;
                 }
+            };
+            let write = send_device_socket(&mut *socket, message);
+            if write_while_alive(write, &mut liveness, &nobody_asks).await != Some(true) {
+                break;
             }
         }
         Ok(())
@@ -4246,37 +4406,56 @@ async fn handle_remote_device_control(
     result
 }
 
-/// One scheduling decision in the forwarded control pump. The generic stream
-/// and peer future allow the real scheduling rules to be exercised with a
-/// paused clock, without adding a fixture-only timeout to the wire protocol.
-enum ForwardedControlEvent<E, P> {
+/// One scheduling decision of a device's control pump, on the owner or on the
+/// relay that forwards to it. The generic stream and future allow the real
+/// scheduling rules to be exercised with a paused clock, without adding a
+/// fixture-only timeout to the wire protocol.
+enum DeviceControlEvent<E, P> {
     Device(Option<Result<Message, E>>),
-    Peer(P),
+    Outbound(P),
     Ping,
     IdleTimeout,
 }
 
-async fn next_forwarded_control_event<S, E, F, P>(
+async fn next_device_control_event<S, E, A, F, P>(
     socket: &mut S,
     liveness: &mut ControlLiveness,
     pings: &mut tokio::time::Interval,
-    peer_receive: F,
-) -> ForwardedControlEvent<E, P>
+    asked: A,
+    outbound: F,
+) -> DeviceControlEvent<E, P>
 where
     S: futures_util::Stream<Item = Result<Message, E>> + Unpin,
+    A: std::future::Future<Output = ()>,
     F: std::future::Future<Output = P>,
 {
     tokio::select! {
         biased;
         // A buffered device frame wins a simultaneous deadline. Only these
-        // frames renew the deadline; even continuous owner output must not.
+        // frames renew the deadline; even continuous output must not. Under
+        // constant inbound traffic nothing else may be polled, which is
+        // intended: a Ping would prove nothing more, and a device can slow
+        // nobody's session but its own.
         inbound = socket.next() => {
             liveness.observe_inbound(tokio::time::Instant::now());
-            ForwardedControlEvent::Device(inbound)
+            DeviceControlEvent::Device(inbound)
         }
-        () = tokio::time::sleep_until(liveness.deadline()) => ForwardedControlEvent::IdleTimeout,
-        _ = pings.tick() => ForwardedControlEvent::Ping,
-        remote = peer_receive => ForwardedControlEvent::Peer(remote),
+        // Before the questions, however many come.
+        () = tokio::time::sleep_until(liveness.deadline()) => DeviceControlEvent::IdleTimeout,
+        // Asked while something else was written.
+        () = std::future::ready(()), if liveness.owes_ping() => {
+            liveness.pinged(tokio::time::Instant::now());
+            DeviceControlEvent::Ping
+        }
+        // A new connection for this device was refused. Find out now whether
+        // anyone is still here. Output that never ends must not hide it.
+        () = asked => {
+            liveness.ask(tokio::time::Instant::now());
+            liveness.pinged(tokio::time::Instant::now());
+            DeviceControlEvent::Ping
+        }
+        _ = pings.tick() => DeviceControlEvent::Ping,
+        item = outbound => DeviceControlEvent::Outbound(item),
     }
 }
 
@@ -4973,7 +5152,8 @@ async fn handle_peer_device_control(
     let mut outbound = registration.rx;
     let mut cleanup = handle.control_cleanup_guard(key.clone(), registration.place);
     let peer_idle_timeout = recv.idle_timeout();
-    let mut last_peer_inbound = tokio::time::Instant::now();
+    let silence_check = registration.silence_check;
+    let mut liveness = ControlLiveness::with_idle(tokio::time::Instant::now(), peer_idle_timeout);
     let mut pings = peer_control_ping_ticker(peer_idle_timeout);
     let result: Result<(), PeerRuntimeError> = async {
         send.respond(StatusCode::OK).await?;
@@ -4982,19 +5162,30 @@ async fn handle_peer_device_control(
         loop {
             // A ticker or owner output must not restart the peer's receive
             // timeout. Keep one absolute deadline until a peer frame arrives.
-            let deadline = last_peer_inbound + peer_idle_timeout;
+            let deadline = liveness.deadline();
             let next = async {
                 match early.pop_front() {
                     Some(record) => Ok(Some(record)),
                     None => recv.recv_message_until(deadline).await,
                 }
             };
-            match next_peer_control_event(next, outbound.recv(), &mut pings, deadline).await {
+            let event = next_peer_control_event(
+                next,
+                silence_check.asked(),
+                outbound.recv(),
+                &mut pings,
+                (deadline, liveness.owes_ping()),
+            )
+            .await;
+            if matches!(event, PeerControlEvent::Asked) {
+                liveness.ask(tokio::time::Instant::now());
+            }
+            match event {
                 PeerControlEvent::Inbound(inbound) => {
                     let Some(record) = inbound? else {
                         break;
                     };
-                    last_peer_inbound = tokio::time::Instant::now();
+                    liveness.observe_inbound(tokio::time::Instant::now());
                     if record.kind() != PeerRecordKind::CompleteControlText {
                         break;
                     }
@@ -5008,15 +5199,16 @@ async fn handle_peer_device_control(
                 }
                 PeerControlEvent::Outbound(item) => match item {
                     Some(crate::actor::ControlOutbound::Text(mut text)) => {
-                        let sent = send
-                            .send_message(PeerRecordKind::CompleteControlText, text.as_bytes())
-                            .await;
+                        let write =
+                            send.send_message(PeerRecordKind::CompleteControlText, text.as_bytes());
+                        let sent = write_while_alive(write, &mut liveness, &silence_check).await;
                         text.release();
-                        sent?;
+                        sent.ok_or(PeerTransportError::Timeout)??;
                     }
                     Some(crate::actor::ControlOutbound::Close) | None => break,
                 },
-                PeerControlEvent::Ping => {
+                PeerControlEvent::Ping | PeerControlEvent::Asked => {
+                    liveness.pinged(tokio::time::Instant::now());
                     // WebSocket Pongs terminate at the ingress. This existing
                     // protocol PING reaches the device through the peer hop;
                     // its PONG keeps the otherwise quiet H3 request alive.
@@ -5032,8 +5224,11 @@ async fn handle_peer_device_control(
                         )),
                     )
                     .map_err(|_| PeerRuntimeError::Closed)?;
-                    send.send_message(PeerRecordKind::CompleteControlText, ping.as_bytes())
-                        .await?;
+                    let write =
+                        send.send_message(PeerRecordKind::CompleteControlText, ping.as_bytes());
+                    write_while_alive(write, &mut liveness, &silence_check)
+                        .await
+                        .ok_or(PeerTransportError::Timeout)??;
                 }
                 PeerControlEvent::IdleTimeout => {
                     return Err(PeerRuntimeError::Transport(PeerTransportError::Timeout));
@@ -5083,19 +5278,25 @@ pub(crate) async fn peer_device_leaves(
 /// its own writes to extend the inbound idle bound.
 enum PeerControlEvent<P, O> {
     Inbound(P),
+    /// A new connection for this device was refused. Find out now whether
+    /// anyone is still here.
+    Asked,
     Outbound(O),
     Ping,
     IdleTimeout,
 }
 
-async fn next_peer_control_event<F, P, G, O>(
+async fn next_peer_control_event<F, P, A, G, O>(
     inbound: F,
+    asked: A,
     outbound: G,
     pings: &mut tokio::time::Interval,
-    deadline: tokio::time::Instant,
+    // Whether the device was asked while something else was written.
+    (deadline, owes_ping): (tokio::time::Instant, bool),
 ) -> PeerControlEvent<P, O>
 where
     F: std::future::Future<Output = P>,
+    A: std::future::Future<Output = ()>,
     G: std::future::Future<Output = O>,
 {
     tokio::select! {
@@ -5104,6 +5305,8 @@ where
         // neither periodic heartbeats nor a busy owner can starve expiry.
         received = inbound => PeerControlEvent::Inbound(received),
         () = tokio::time::sleep_until(deadline) => PeerControlEvent::IdleTimeout,
+        () = std::future::ready(()), if owes_ping => PeerControlEvent::Ping,
+        () = asked => PeerControlEvent::Asked,
         _ = pings.tick() => PeerControlEvent::Ping,
         item = outbound => PeerControlEvent::Outbound(item),
     }
@@ -5768,6 +5971,7 @@ async fn handle_control(start: Box<ControlSocket>) {
         return;
     }
     let mut rx = registration.rx;
+    let silence_check = registration.silence_check;
     let round_trip = registration.round_trip;
     let mut ping_clock = PingClock::default();
     // EC-061: the closure cause for this task body.  Every exit from the loop
@@ -5787,70 +5991,93 @@ async fn handle_control(start: Box<ControlSocket>) {
     let mut liveness = ControlLiveness::new(tokio::time::Instant::now());
     let mut pings = control_ping_ticker();
     loop {
-        let idle_deadline = liveness.deadline();
-        // `biased`: arms are polled in the order written.  An unbiased select
-        // picks at random among ready arms, so an inbound frame already
-        // buffered when the idle deadline fires could lose to it and a live
-        // device would be evicted.  Inbound therefore comes first and the
-        // deadline last.  Under a constant inbound stream the Ping and
-        // deadline arms may never be polled; that is intended, because every
-        // inbound frame moves the deadline and a Ping would prove nothing
-        // more.  The outbound arm can be delayed the same way, but only by
-        // this device's own inbound traffic, so a device can slow nobody's
-        // session but its own.
-        tokio::select! {
-            biased;
-            inbound = next_after(&mut early, &mut socket) => {
-                liveness.observe_inbound(tokio::time::Instant::now());
-                match inbound {
-                    Some(Ok(Message::Text(text))) if text.len() <= MAX_CONTROL_BYTES => {
-                        if let Ok(message) = wire::parse_control_with_roster_limit(
-                            text.as_bytes(),
-                            max_roster_entries,
-                        ) {
-                            let _ = handle.inbound_control(key.clone(), message).await;
-                        } else { closure_cause = TaskClosureCause::ProtocolError; break; }
-                    }
-                    Some(Ok(Message::Ping(payload))) => { if !send_device_socket(&mut socket, Message::Pong(payload)).await { closure_cause = TaskClosureCause::WriteFailed; break; } }
-                    // The answer to the relay's own liveness Ping.  Beside the
-                    // `observe_inbound` above it only says how far the exit is.
-                    Some(Ok(Message::Pong(payload))) => {
-                        if let Some(sample) = ping_clock.pong(&payload, tokio::time::Instant::now()) {
-                            round_trip.observe(sample);
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { closure_cause = TaskClosureCause::PeerClosed; break; }
-                    // The guarded text arm above already took every in-window
-                    // control frame, so this arm is exactly the over-window
-                    // one.  It breaks as it always did; only the attribution
-                    // is new.
-                    Some(Ok(Message::Text(_))) => { closure_cause = TaskClosureCause::RecordTooLarge; break; }
-                    _ => { closure_cause = TaskClosureCause::UnexpectedMessage; break; }
+        let event = if let Some(message) = early.pop_front() {
+            // It came while the device waited to be admitted.
+            liveness.observe_inbound(tokio::time::Instant::now());
+            DeviceControlEvent::Device(Some(Ok(message)))
+        } else {
+            next_device_control_event(
+                &mut socket,
+                &mut liveness,
+                &mut pings,
+                silence_check.asked(),
+                rx.recv(),
+            )
+            .await
+        };
+        // What this turn writes, with the charge it holds until then.
+        let (message, charge) = match event {
+            DeviceControlEvent::Device(inbound) => match inbound {
+                Some(Ok(Message::Text(text))) if text.len() <= MAX_CONTROL_BYTES => {
+                    let Ok(message) =
+                        wire::parse_control_with_roster_limit(text.as_bytes(), max_roster_entries)
+                    else {
+                        closure_cause = TaskClosureCause::ProtocolError;
+                        break;
+                    };
+                    let _ = handle.inbound_control(key.clone(), message).await;
+                    continue;
                 }
-            }
-            outbound = rx.recv() => {
-                match outbound {
-                    Some(crate::actor::ControlOutbound::Text(text)) => {
-                        let (text, mut charge) = text.into_parts();
-                        let sent = send_device_socket(&mut socket, Message::Text(text.into())).await;
-                        charge.release();
-                        if !sent { closure_cause = TaskClosureCause::WriteFailed; break; }
+                Some(Ok(Message::Ping(payload))) => (Message::Pong(payload), None),
+                // The answer to the relay's own liveness Ping.  Beside being
+                // observed as inbound it only says how far the exit is.
+                Some(Ok(Message::Pong(payload))) => {
+                    let now = tokio::time::Instant::now();
+                    if let Some(sample) = ping_clock.pong(&payload, now) {
+                        round_trip.observe(sample);
                     }
-                    Some(crate::actor::ControlOutbound::Close) | None => { let _ = send_device_socket(&mut socket, Message::Close(None)).await; closure_cause = TaskClosureCause::ServerClose; break; }
+                    continue;
                 }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                    closure_cause = TaskClosureCause::PeerClosed;
+                    break;
+                }
+                // The guarded text arm above already took every in-window
+                // control frame, so this arm is exactly the over-window
+                // one.  It breaks as it always did; only the attribution
+                // is new.
+                Some(Ok(Message::Text(_))) => {
+                    closure_cause = TaskClosureCause::RecordTooLarge;
+                    break;
+                }
+                _ => {
+                    closure_cause = TaskClosureCause::UnexpectedMessage;
+                    break;
+                }
+            },
+            DeviceControlEvent::Outbound(Some(crate::actor::ControlOutbound::Text(text))) => {
+                let (text, charge) = text.into_parts();
+                (Message::Text(text.into()), Some(charge))
             }
-            _ = pings.tick() => {
+            DeviceControlEvent::Outbound(Some(crate::actor::ControlOutbound::Close) | None) => {
+                let close = send_device_socket(&mut socket, Message::Close(None));
+                let _ = write_while_alive(close, &mut liveness, &silence_check).await;
+                closure_cause = TaskClosureCause::ServerClose;
+                break;
+            }
+            DeviceControlEvent::Ping => {
                 let ping = ping_clock.ping(tokio::time::Instant::now());
-                if !send_device_socket(&mut socket, Message::Ping(ping.to_vec().into())).await { closure_cause = TaskClosureCause::WriteFailed; break; }
+                (Message::Ping(ping.to_vec().into()), None)
             }
-            () = tokio::time::sleep_until(idle_deadline) => {
-                tracing::info!(
-                    device_id = %key.device_id,
-                    session_id = %key.session_id,
-                    epoch = key.epoch,
-                    idle_timeout_ms = u64::try_from(DEVICE_CONTROL_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
-                    phase = "control_liveness_timeout",
-                );
+            DeviceControlEvent::IdleTimeout => {
+                log_silent_device(&key);
+                closure_cause = TaskClosureCause::LivenessTimeout;
+                break;
+            }
+        };
+        let write = send_device_socket(&mut socket, message);
+        let sent = write_while_alive(write, &mut liveness, &silence_check).await;
+        if let Some(mut charge) = charge {
+            charge.release();
+        }
+        match sent {
+            Some(true) => {}
+            Some(false) => {
+                closure_cause = TaskClosureCause::WriteFailed;
+                break;
+            }
+            None => {
+                log_silent_device(&key);
                 closure_cause = TaskClosureCause::LivenessTimeout;
                 break;
             }
@@ -5869,30 +6096,35 @@ async fn handle_control(start: Box<ControlSocket>) {
     .await;
 }
 
-/// Task row M6-C68: the idle deadline of one device control socket.
-///
-/// Only inbound frames move the deadline.  A relay write completes into the
-/// kernel's send buffer whether or not anyone is still at the other end, so
-/// it proves nothing about the path; the device's Pong to the relay's Ping
-/// does.
-#[derive(Clone, Copy, Debug)]
-struct ControlLiveness {
-    last_inbound: tokio::time::Instant,
+fn log_silent_device(key: &SessionKey) {
+    tracing::info!(
+        device_id = %key.device_id,
+        session_id = %key.session_id,
+        epoch = key.epoch,
+        idle_timeout_ms = u64::try_from(DEVICE_CONTROL_IDLE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+        phase = "control_liveness_timeout",
+    );
 }
 
-impl ControlLiveness {
-    fn new(admitted_at: tokio::time::Instant) -> Self {
-        Self {
-            last_inbound: admitted_at,
+/// Finish `write`, but not past the moment at which the device counts as gone,
+/// which a question asked in the meantime brings closer.
+///
+/// A write waits when the device takes nothing more, as on a path that is gone
+/// once the socket's buffer is full. Nothing is read meanwhile, so `None` can
+/// also mean a device that sends and never reads.
+async fn write_while_alive<T>(
+    write: impl std::future::Future<Output = T>,
+    liveness: &mut ControlLiveness,
+    silence_check: &crate::silence::SilenceCheck,
+) -> Option<T> {
+    tokio::pin!(write);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut write => return Some(done),
+            () = silence_check.asked() => liveness.ask(tokio::time::Instant::now()),
+            () = tokio::time::sleep_until(liveness.deadline()) => return None,
         }
-    }
-
-    fn observe_inbound(&mut self, at: tokio::time::Instant) {
-        self.last_inbound = self.last_inbound.max(at);
-    }
-
-    fn deadline(&self) -> tokio::time::Instant {
-        self.last_inbound + DEVICE_CONTROL_IDLE_TIMEOUT
     }
 }
 
@@ -5909,14 +6141,23 @@ impl ControlLiveness {
 /// Every client already answers a Ping on a data socket; the Pong carries
 /// nothing and is dropped.
 fn data_keepalive_ticker() -> tokio::time::Interval {
-    control_ping_ticker()
+    ping_ticker(DEVICE_CONTROL_PING_INTERVAL)
 }
 
-/// The relay's Ping schedule on one device control socket: the first Ping one
-/// interval after admission, and a late tick is delayed rather than burst.
+/// The first Ping comes this soon after admission. It arms the device's own
+/// deadline, and until then a device whose path has gone waits for good (task
+/// row LOSS-05).
+const FIRST_PING: Duration = Duration::from_secs(1);
+
+/// The relay's Ping schedule on one device control socket: the first Ping
+/// soon after admission, and a late tick is delayed rather than burst.
 fn control_ping_ticker() -> tokio::time::Interval {
+    ping_ticker(FIRST_PING)
+}
+
+fn ping_ticker(first: Duration) -> tokio::time::Interval {
     let mut pings = tokio::time::interval_at(
-        tokio::time::Instant::now() + DEVICE_CONTROL_PING_INTERVAL,
+        tokio::time::Instant::now() + first,
         DEVICE_CONTROL_PING_INTERVAL,
     );
     pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -6020,6 +6261,8 @@ async fn serve_data(
     let mut pings = data_keepalive_ticker();
     // Set when a limited write was given up, perhaps half way.
     let mut write_abandoned = false;
+    // What followed the last batch in the queue. It goes before the queue.
+    let mut after_batch = None;
     loop {
         tokio::select! {
             // The session is gone. What is still queued was admitted under
@@ -6069,7 +6312,12 @@ async fn serve_data(
                     _ => { closure_cause = TaskClosureCause::UnexpectedMessage; break; }
                 }
             }
-            outbound = rx.recv() => {
+            outbound = async {
+                match after_batch.take() {
+                    Some(item) => Some(item),
+                    None => rx.recv().await,
+                }
+            } => {
                 // Both can be ready at once. Nothing that was queued counts
                 // any more, a barrier least of all: it would vouch for frames
                 // that were never written.
@@ -6081,17 +6329,13 @@ async fn serve_data(
                 }
                 match outbound {
                     Some(crate::actor::DataOutbound::Binary(bytes)) => {
-                        let (bytes, mut charge) = bytes.into_parts();
-                        let write = socket.send_data(
-                            Message::Binary(bytes.into()),
-                            &carrier,
-                            &handle,
-                        );
-                        let sent = unless_ended(ended, &mut write_abandoned, write).await;
-                        charge.release();
-                        if let Err(cause) = sent {
-                            closure_cause = cause;
-                            break;
+                        let write = socket.send_queued(bytes, rx, ended, &carrier, &handle);
+                        match unless_ended(ended, &mut write_abandoned, write).await {
+                            Ok(after) => after_batch = after,
+                            Err(cause) => {
+                                closure_cause = cause;
+                                break;
+                            }
                         }
                     }
                     Some(crate::actor::DataOutbound::Barrier(done)) => {
@@ -6165,11 +6409,11 @@ async fn serve_data(
 
 /// Wait for a write to an exit, but no longer than its session lasts. A write
 /// given up may have stopped half way, so nothing may follow it.
-async fn unless_ended(
+async fn unless_ended<T>(
     ended: &tokio_util::sync::CancellationToken,
     write_abandoned: &mut bool,
-    write: impl Future<Output = Result<(), TaskClosureCause>>,
-) -> Result<(), TaskClosureCause> {
+    write: impl Future<Output = Result<T, TaskClosureCause>>,
+) -> Result<T, TaskClosureCause> {
     tokio::select! {
         biased;
         sent = write => sent,
@@ -6342,17 +6586,6 @@ async fn device_leaves(socket: &mut masque::DeviceSocket, early: &mut VecDeque<M
                 early.push_back(message);
             }
         }
-    }
-}
-
-/// The messages kept by [`device_leaves`], then those of the socket.
-async fn next_after(
-    early: &mut VecDeque<Message>,
-    socket: &mut masque::DeviceSocket,
-) -> Option<Result<Message, ()>> {
-    match early.pop_front() {
-        Some(message) => Some(Ok(message)),
-        None => socket.next().await,
     }
 }
 
@@ -7171,38 +7404,40 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn forwarded_control_pings_then_expires_a_silent_device() {
         use super::{
-            ControlLiveness, ForwardedControlEvent, control_ping_ticker,
-            next_forwarded_control_event,
+            ControlLiveness, DeviceControlEvent, control_ping_ticker, next_device_control_event,
         };
         let admitted = tokio::time::Instant::now();
         let mut liveness = ControlLiveness::new(admitted);
         let mut pings = control_ping_ticker();
         let mut socket = futures_util::stream::pending::<Result<Message, ()>>();
-        for interval in 1..=2 {
+        // The first arms the device's own deadline, so it comes early.
+        for interval in 0..=2 {
             assert!(matches!(
-                next_forwarded_control_event(
+                next_device_control_event(
                     &mut socket,
                     &mut liveness,
                     &mut pings,
                     std::future::pending::<()>(),
+                    std::future::pending::<()>(),
                 )
                 .await,
-                ForwardedControlEvent::Ping,
+                DeviceControlEvent::Ping,
             ));
             assert_eq!(
                 tokio::time::Instant::now(),
-                admitted + super::DEVICE_CONTROL_PING_INTERVAL * interval,
+                admitted + super::FIRST_PING + super::DEVICE_CONTROL_PING_INTERVAL * interval,
             );
         }
         assert!(matches!(
-            next_forwarded_control_event(
+            next_device_control_event(
                 &mut socket,
                 &mut liveness,
                 &mut pings,
                 std::future::pending::<()>(),
+                std::future::pending::<()>(),
             )
             .await,
-            ForwardedControlEvent::IdleTimeout,
+            DeviceControlEvent::IdleTimeout,
         ));
         assert_eq!(
             tokio::time::Instant::now(),
@@ -7213,43 +7448,43 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn forwarded_control_owner_output_cannot_hide_a_dead_device() {
         use super::{
-            ControlLiveness, ForwardedControlEvent, control_ping_ticker,
-            next_forwarded_control_event,
+            ControlLiveness, DeviceControlEvent, control_ping_ticker, next_device_control_event,
         };
         let admitted = tokio::time::Instant::now();
         let mut liveness = ControlLiveness::new(admitted);
         let mut pings = control_ping_ticker();
         let mut socket = futures_util::stream::pending::<Result<Message, ()>>();
         assert!(matches!(
-            next_forwarded_control_event(
+            next_device_control_event(
                 &mut socket,
                 &mut liveness,
                 &mut pings,
+                std::future::pending::<()>(),
                 std::future::ready(()),
             )
             .await,
-            ForwardedControlEvent::Peer(()),
+            DeviceControlEvent::Outbound(()),
         ));
         tokio::time::advance(super::DEVICE_CONTROL_IDLE_TIMEOUT).await;
         // Both a pending Ping and another owner record are ready. Neither
         // may starve expiry or reset it without an inbound device frame.
         assert!(matches!(
-            next_forwarded_control_event(
+            next_device_control_event(
                 &mut socket,
                 &mut liveness,
                 &mut pings,
+                std::future::pending::<()>(),
                 std::future::ready(()),
             )
             .await,
-            ForwardedControlEvent::IdleTimeout,
+            DeviceControlEvent::IdleTimeout,
         ));
     }
 
     #[tokio::test(start_paused = true)]
     async fn forwarded_control_buffered_pong_wins_a_simultaneous_deadline() {
         use super::{
-            ControlLiveness, ForwardedControlEvent, control_ping_ticker,
-            next_forwarded_control_event,
+            ControlLiveness, DeviceControlEvent, control_ping_ticker, next_device_control_event,
         };
         let admitted = tokio::time::Instant::now();
         let mut liveness = ControlLiveness::new(admitted);
@@ -7258,14 +7493,15 @@ mod tests {
             futures_util::stream::iter([Ok::<_, ()>(Message::Pong(Default::default()))]);
         tokio::time::advance(super::DEVICE_CONTROL_IDLE_TIMEOUT).await;
         assert!(matches!(
-            next_forwarded_control_event(
+            next_device_control_event(
                 &mut socket,
                 &mut liveness,
                 &mut pings,
+                std::future::pending::<()>(),
                 std::future::ready(()),
             )
             .await,
-            ForwardedControlEvent::Device(Some(Ok(Message::Pong(_)))),
+            DeviceControlEvent::Device(Some(Ok(Message::Pong(_)))),
         ));
         assert_eq!(
             liveness.deadline(),
@@ -7289,8 +7525,9 @@ mod tests {
                 let event = next_peer_control_event(
                     std::future::pending::<()>(),
                     std::future::pending::<()>(),
+                    std::future::pending::<()>(),
                     &mut pings,
-                    deadline,
+                    (deadline, false),
                 )
                 .await;
                 match event {
@@ -7317,9 +7554,10 @@ mod tests {
         assert!(matches!(
             next_peer_control_event(
                 std::future::pending::<()>(),
+                std::future::pending::<()>(),
                 std::future::ready(()),
                 &mut pings,
-                deadline,
+                (deadline, false),
             )
             .await,
             PeerControlEvent::Outbound(()),
@@ -7328,9 +7566,10 @@ mod tests {
         assert!(matches!(
             next_peer_control_event(
                 std::future::pending::<()>(),
+                std::future::pending::<()>(),
                 std::future::ready(()),
                 &mut pings,
-                deadline,
+                (deadline, false),
             )
             .await,
             PeerControlEvent::Ping,
@@ -7339,9 +7578,10 @@ mod tests {
         assert!(matches!(
             next_peer_control_event(
                 std::future::pending::<()>(),
+                std::future::pending::<()>(),
                 std::future::ready(()),
                 &mut pings,
-                deadline,
+                (deadline, false),
             )
             .await,
             PeerControlEvent::IdleTimeout,
@@ -7358,13 +7598,150 @@ mod tests {
         assert!(matches!(
             next_peer_control_event(
                 std::future::ready("buffered inbound"),
+                std::future::pending::<()>(),
                 std::future::ready(()),
                 &mut pings,
-                deadline,
+                (deadline, false),
             )
             .await,
             PeerControlEvent::Inbound("buffered inbound"),
         ));
+    }
+
+    /// The device's place is wanted, its path is gone, and the owner has
+    /// something to send at every turn.
+    #[tokio::test(start_paused = true)]
+    async fn output_that_never_ends_cannot_hide_a_question_or_its_deadline() {
+        use super::{
+            ControlLiveness, DeviceControlEvent, PeerControlEvent, control_ping_ticker,
+            next_device_control_event, next_peer_control_event,
+        };
+        let check = crate::silence::SilenceCheck::default();
+        let asked_at = tokio::time::Instant::now();
+        let mut liveness = ControlLiveness::new(asked_at);
+        let mut pings = control_ping_ticker();
+        let mut socket = futures_util::stream::pending::<Result<Message, ()>>();
+        check.ask();
+        let mut probes = 0;
+        loop {
+            match next_device_control_event(
+                &mut socket,
+                &mut liveness,
+                &mut pings,
+                check.asked(),
+                std::future::ready(()),
+            )
+            .await
+            {
+                DeviceControlEvent::Ping => probes += 1,
+                // Each write takes a little while.
+                DeviceControlEvent::Outbound(()) => {
+                    assert!(probes > 0, "the question goes before the queue");
+                    tokio::time::advance(std::time::Duration::from_millis(10)).await;
+                }
+                DeviceControlEvent::IdleTimeout => break,
+                DeviceControlEvent::Device(_) => panic!("the device sends nothing"),
+            }
+        }
+        assert_eq!(asked_at.elapsed(), crate::silence::ANSWER_WITHIN);
+
+        let now = tokio::time::Instant::now();
+        let later = now + crate::silence::ANSWER_WITHIN;
+        for (deadline, owes_ping, expected) in [
+            (later, false, "asked"),
+            (later, true, "ping"),
+            // Questions that keep coming do not keep a device alive.
+            (now, true, "gone"),
+        ] {
+            check.ask();
+            let event = next_peer_control_event(
+                std::future::pending::<()>(),
+                check.asked(),
+                std::future::ready(()),
+                &mut pings,
+                (deadline, owes_ping),
+            );
+            let got = match event.await {
+                PeerControlEvent::Asked => "asked",
+                PeerControlEvent::Ping => "ping",
+                PeerControlEvent::IdleTimeout => "gone",
+                PeerControlEvent::Inbound(()) | PeerControlEvent::Outbound(()) => "other",
+            };
+            assert_eq!(got, expected);
+        }
+    }
+
+    /// The question comes while an ordinary message is written. That message
+    /// asks the device for nothing, so a live one would be taken for gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_during_a_write_is_still_put_to_the_device() {
+        use super::{
+            ControlLiveness, DeviceControlEvent, control_ping_ticker, next_device_control_event,
+            write_while_alive,
+        };
+        let second = std::time::Duration::from_secs(1);
+        let check = crate::silence::SilenceCheck::default();
+        let mut liveness = ControlLiveness::new(tokio::time::Instant::now());
+        let mut pings = control_ping_ticker();
+        // Just after the ordinary Ping, so that the next one is far away.
+        pings.tick().await;
+        let ask = async {
+            tokio::time::sleep(second).await;
+            check.ask();
+        };
+        let write = write_while_alive(tokio::time::sleep(second * 2), &mut liveness, &check);
+        assert_eq!(tokio::join!(write, ask).0, Some(()));
+
+        let mut socket = futures_util::stream::pending::<Result<Message, ()>>();
+        let mut turn = async |liveness: &mut ControlLiveness| {
+            next_device_control_event(
+                &mut socket,
+                liveness,
+                &mut pings,
+                check.asked(),
+                std::future::pending::<()>(),
+            )
+            .await
+        };
+        let written = tokio::time::Instant::now();
+        assert!(matches!(
+            turn(&mut liveness).await,
+            DeviceControlEvent::Ping
+        ));
+        assert_eq!(written.elapsed(), std::time::Duration::ZERO);
+        // It has its full time to answer from then on.
+        let end = turn(&mut liveness).await;
+        assert!(matches!(end, DeviceControlEvent::IdleTimeout));
+        assert_eq!(written.elapsed(), crate::silence::ANSWER_WITHIN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_waits_ends_with_the_device_and_sooner_when_asked() {
+        use super::{ControlLiveness, write_while_alive};
+        let check = crate::silence::SilenceCheck::default();
+        let began = tokio::time::Instant::now();
+        let mut liveness = ControlLiveness::new(began);
+        let write = write_while_alive(std::future::pending::<()>(), &mut liveness, &check);
+        assert_eq!(write.await, None);
+        assert_eq!(began.elapsed(), super::DEVICE_CONTROL_IDLE_TIMEOUT);
+
+        let began = tokio::time::Instant::now();
+        let mut liveness = ControlLiveness::new(began);
+        let ask = async {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            check.ask();
+        };
+        let write = write_while_alive(std::future::pending::<()>(), &mut liveness, &check);
+        assert_eq!(tokio::join!(write, ask).0, None);
+        assert_eq!(
+            began.elapsed(),
+            std::time::Duration::from_secs(2) + crate::silence::ANSWER_WITHIN
+        );
+        assert_eq!(
+            write_while_alive(std::future::ready(7), &mut liveness, &check).await,
+            Some(7),
+            "a write that is done wins"
+        );
     }
 
     use super::{
@@ -7406,7 +7783,7 @@ mod tests {
             let mut held = Vec::new();
             let mut call = async |exit| {
                 let permit = Arc::clone(&relay).try_acquire_owned().ok()?;
-                let slot = scoped.try_acquire(device(exit)).await?;
+                let slot = scoped.try_acquire(device(exit), Uuid::nil()).await?;
                 held.push((permit, slot));
                 Some(())
             };

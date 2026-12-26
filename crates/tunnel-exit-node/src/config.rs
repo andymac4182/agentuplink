@@ -14,7 +14,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
-use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_protocol::{
+    HttpWindow,
+    congestion::{MasqueCongestion, TcpCongestion},
+};
 use tunnel_tcp_start::{Mode, TcpStart};
 use url::Url;
 
@@ -166,6 +169,13 @@ impl RuntimeConfig {
         {
             return Err(RuntimeConfigError::Invalid(
                 "connection.masque_congestion requires connection.transport = \"masque\" or \"auto\"",
+            ));
+        }
+        if self.connection.tcp_congestion != TcpCongestion::System
+            && self.connection.transport == ConnectionTransport::Masque
+        {
+            return Err(RuntimeConfigError::Invalid(
+                "connection.tcp_congestion does not apply to connection.transport = \"masque\"; use masque_congestion",
             ));
         }
         if self.connection.tcp_slow_start != Mode::System
@@ -559,6 +569,16 @@ pub struct ConnectionConfig {
     /// (default) or the opt-in `"bbr"`.
     #[serde(skip_serializing_if = "is_cubic")]
     pub masque_congestion: MasqueCongestion,
+    /// How this exit's operating system paces WebSocket and HTTP/2 uploads to
+    /// the relay: `"system"` (default, whatever the host uses), `"cubic"` or
+    /// the opt-in `"bbr"`. Linux only. A host that does not offer the choice
+    /// keeps its own, and the exit logs that once.
+    #[serde(skip_serializing_if = "is_system_congestion")]
+    pub tcp_congestion: TcpCongestion,
+    /// Act as soon as this host reaches the relay from another address, as
+    /// after a change of Wi-Fi network, instead of waiting for silence.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub follow_network: bool,
     /// How this exit's TCP sockets to the relay start: `"system"` (default)
     /// or the opt-in `"until-loss"`, which keeps a socket of a long link on
     /// Reno until its first confirmed loss. Linux only
@@ -580,6 +600,10 @@ pub struct ConnectionConfig {
 
 fn is_cubic(value: &MasqueCongestion) -> bool {
     *value == MasqueCongestion::Cubic
+}
+
+fn is_system_congestion(value: &TcpCongestion) -> bool {
+    *value == TcpCongestion::System
 }
 
 fn is_system(value: &Mode) -> bool {
@@ -1574,6 +1598,24 @@ device_canary = "fixture-one"
         assert_eq!(
             ConnectionConfig::default().masque_congestion,
             MasqueCongestion::Cubic
+        );
+    }
+
+    #[test]
+    fn tcp_congestion_is_opt_in_and_needs_tcp() {
+        let parse = |transport: &str| {
+            RuntimeConfig::parse(&format!(
+                "{}\n[connection]\ntransport = \"{transport}\"\ntcp_congestion = \"bbr\"\n",
+                valid_toml()
+            ))
+        };
+        let connection = parse("websocket").expect("BBR over TCP").connection;
+        assert_eq!(connection.tcp_congestion, TcpCongestion::Bbr);
+        let error = parse("masque").expect_err("no TCP socket to set");
+        assert!(error.to_string().contains("tcp_congestion"), "{error}");
+        assert_eq!(
+            ConnectionConfig::default().tcp_congestion,
+            TcpCongestion::System
         );
     }
 

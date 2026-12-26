@@ -904,6 +904,12 @@ async fn run_connect(path: PathBuf, json: bool, no_reconnect: bool) -> Result<()
     {
         eprintln!("{warning}");
     }
+    if let Some(warning) = tunnel_protocol::congestion::tcp_warning(
+        "tunnel-exit-node",
+        config.connection.tcp_congestion,
+    ) {
+        eprintln!("{warning}");
+    }
     // This process has no log subscriber, so the library's lines about this
     // setting would be lost.
     let tcp_start = config.connection.tcp_start();

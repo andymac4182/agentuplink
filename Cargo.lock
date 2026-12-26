@@ -4430,6 +4430,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -4623,6 +4624,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "xxhash-rust",
 ]
 
