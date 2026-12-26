@@ -3554,7 +3554,7 @@ async fn http_budget_wait_is_bounded_and_cancelled_with_the_stream() {
 }
 
 /// A piece of an upload waits at its call while enough of it is queued for
-/// the exit; a small write of any call goes on (M6-C931).
+/// the exit; a small write of any call goes on (M6-C948).
 #[tokio::test]
 async fn an_upload_leaves_the_way_to_the_exit_free_for_small_writes() {
     use super::http_stream::BULK_QUEUE_BYTES;
