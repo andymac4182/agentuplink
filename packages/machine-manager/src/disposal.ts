@@ -6,9 +6,12 @@
  *    failed start, a missing record and someone's leaving are no reasons.
  * 2. Either they were told what goes with it, or that nobody can tell.  Then
  *    it goes, whatever it does by now.
- * 3. Or they were told that nothing would be lost.  Then it has to be so when
- *    it goes: a running machine is looked at again, and a paused one has not
- *    run since the pause that found nothing.  Anything else keeps it.
+ * 3. Or it ran, and they were told that nothing would be lost.  Then it is
+ *    looked at once more, and goes only if that is still so.
+ *
+ * What a pause found is no such look: a branch that had the work then may be
+ * gone from its remote since, and the machine has the only copy.  So nobody
+ * deletes a paused machine without being told.
  */
 
 import type { Machine } from './driver.ts';
@@ -19,7 +22,7 @@ export type Verdict = 'delete' | 'look' | 'wait' | 'keep';
 
 /** `unsaved`: what a look at it just now found, or `null` when nobody could tell. */
 export function mayGo(
-  say: Say | undefined, there: Pick<Machine, 'state' | 'generation'>, unsaved?: number | null,
+  say: Say | undefined, { state }: Pick<Machine, 'state'>, unsaved?: number | null,
 ): Verdict {
   if (say === undefined) {
     return 'keep';
@@ -27,11 +30,9 @@ export function mayGo(
   if (say.wasTold) {
     return 'delete';
   }
-  switch (there.state) {
+  switch (state) {
     case 'running':
       return unsaved === undefined ? 'look' : unsaved === 0 ? 'delete' : 'keep';
-    case 'paused':
-      return say.generation !== undefined && say.generation === there.generation ? 'delete' : 'keep';
     case 'deleting':
     case 'deleted':
       return 'delete';
@@ -40,6 +41,7 @@ export function mayGo(
     case 'resuming':
     case 'unknown':
       return 'wait';
+    case 'paused':
     case 'failed':
       return 'keep';
   }

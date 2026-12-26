@@ -103,7 +103,7 @@ describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TES
   });
 
   it('takes a ticket once, for a minute, from its own machine while it runs', async (t) => {
-    const { w, github, machine, ann } = await begin(t);
+    const { w, github, app, machine, ann } = await begin(t);
     machine.swaps = false;
     const { id } = await w.running(ann);
     const show = async (ticket: string, user = 'ann', which = id): Promise<unknown> => (
@@ -134,6 +134,7 @@ describe('a machine and its repository', { skip: REDIS_URL === undefined && 'TES
     await assert.rejects(show(late), refused('forbidden'));
     assert.equal(github.issued.length, 1);
 
+    await w.manager.changeGitHub(w.admin(), app);
     let waited = '';
     w.provider.answers = async (command) => {
       waited = command[3] === undefined ? waited : (JSON.parse(command[3]) as Ticket).ticket;

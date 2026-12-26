@@ -368,15 +368,16 @@ export class Manager {
         || record.environmentId !== undefined || record.providerId !== undefined;
       // It was another machine that was looked at, if this one has run or paused since.
       const isSame = before?.record.state === record.state && before.record.pausedAt === record.pausedAt;
-      if (hasStarted && !isTold && !(isSame && found.unsaved === 0)) {
+      // What was saved when it paused may be gone from its remote since.
+      const isEmpty = isSame && record.state === 'running' && found.unsaved === 0;
+      if (hasStarted && !isTold && !isEmpty) {
         throw new MachinesError('unsaved_work', 'This machine may hold work that is nowhere else.', {
           unsaved: (isSame ? found.unsaved : undefined) ?? null, work: (isSame ? found.work : undefined) ?? [],
+          ...(record.state === 'paused' && record.pausedAt !== undefined
+            ? { asOf: new Date(record.pausedAt).toISOString() } : {}),
         });
       }
-      const said: Say = {
-        by: caller.user, at: now, wasTold: isTold,
-        ...(record.state === 'paused' && record.generation !== undefined ? { generation: record.generation } : {}),
-      };
+      const said: Say = { by: caller.user, at: now, wasTold: isTold };
       return { record: this.#to(record, 'delete', { said, reason: 'asked', dueAt: now }) };
     });
   }
@@ -822,6 +823,7 @@ export class Manager {
       providerId: made.id,
       endsAt: until,
       runningSince: now,
+      renewedAt: now,
       activeAt: Math.max(record.activeAt, now),
       booking: { month: booking.month, micros, from: now },
       tries: 0,
@@ -881,13 +883,22 @@ export class Manager {
       await driver.renew(current.providerId ?? '', new Date(until));
     }
     await this.#save(current, this.#scheduled({
-      ...current, busy, endsAt: until, booking: { month, micros, from }, tries: 0,
+      ...current, busy, endsAt: until, renewedAt: now, booking: { month, micros, from }, tries: 0,
     }, settings, canPause), { month, micros: more });
   }
 
   async #doPause(record: MachineRecord, { driver }: Account, settings?: CustomerSettings): Promise<void> {
     // An agent that still works would change the answer.
-    const found = this.#isBusy(record, this.#now()) ? {} : await this.#look(record, driver, LOOK_SECONDS);
+    let found = this.#isBusy(record, this.#now()) ? {} : await this.#look(record, driver, LOOK_SECONDS);
+    if (await this.#wasUsed(record)) {
+      if (record.reason === 'idle') {
+        await this.#change(record.tenant, record.id, ({ record: used }) => (used.state === 'pausing'
+          ? { record: this.#scheduled(this.#to(without(used, 'reason') as MachineRecord, 'stay', {}), settings) }
+          : null));
+        return;
+      }
+      found = {};
+    }
     // The look needed it.  What is kept of the machine's memory holds a token that has ended.
     await this.#endAccess(record, driver);
     const paused = await driver.pause?.(record.providerId ?? '');
@@ -907,6 +918,12 @@ export class Manager {
         return found.state === 'paused' ? change : null;
       });
     }
+  }
+
+  /** Whether anyone or an agent came to it since the record was read. */
+  async #wasUsed(record: MachineRecord): Promise<boolean> {
+    const now = (await this.#store.machine(record.tenant, record.id))?.record;
+    return now === undefined || now.activeAt > record.activeAt || (now.busy && !record.busy);
   }
 
   /** What would be lost with the machine.  Empty when nobody can tell, and it is then kept. */
@@ -996,6 +1013,7 @@ export class Manager {
         ...(isFetching ? [at + (at - (found.runningSince ?? at) < 2 * MINUTE ? 3 * SECOND : 30 * SECOND)] : []),
       ];
       return {
+        isNews: said.checkout !== undefined && said.checkout !== found.checkout,
         record: this.#scheduled({
           ...found,
           ...(said.checkout === undefined ? {} : { checkout: said.checkout }),
@@ -1038,7 +1056,7 @@ export class Manager {
         throw new MachinesError('forbidden', 'This ticket is not good, or not any more.');
       }
       const { ticket: _, ticketUntil: __, ...rest } = git;
-      return { record: { ...record, git: rest } };
+      return { isNews: false, record: { ...record, git: rest } };
     });
     const access = this.#accessOf(spent.record, await this.#store.customer(tenant));
     if (access === null) {
@@ -1049,7 +1067,7 @@ export class Manager {
       this.#app(tenant, github).token(repository, github.write)
     ));
     await this.#change(tenant, id, ({ record }, now) => (record.git === undefined
-      ? null : { record: { ...record, git: { ...record.git, gotAt: now } } }));
+      ? null : { isNews: false, record: { ...record, git: { ...record.git, gotAt: now } } }));
     this.#log('git_access', { tenant, machine: id, repository, write: github.write ? 1 : 0 });
     return { token, expiresAt, api: (this.#options.github ?? GITHUB).api, author: github.author };
   }
@@ -1202,7 +1220,8 @@ export class Manager {
     if (verdict !== 'look') {
       return { verdict, found: {} };
     }
-    const found = await this.#look({ ...record, providerId: there.id }, driver, LOOK_SECONDS);
+    const seen = await this.#look({ ...record, providerId: there.id }, driver, LOOK_SECONDS);
+    const found = await this.#wasUsed(record) ? {} : seen;
     return { verdict: mayGo(record.said, there, found.unsaved ?? null), found };
   }
 
@@ -1448,11 +1467,12 @@ export class Manager {
     }
     const now = this.#now();
     const endsAt = record.endsAt ?? now;
-    const renewAt = [endsAt - this.#window / 2, endsAt - this.#window / 6, endsAt].find((at) => at > now) ?? now;
+    const since = record.renewedAt ?? record.runningSince ?? now;
+    const renewAt = [endsAt - this.#window / 2, endsAt - this.#window / 6].find((at) => at > since) ?? endsAt;
     const idleAt = record.activeAt + (this.#isBusy(record, now) ? BUSY_FOR : this.#idle(settings));
     // Never at once: a machine that is always due would keep others from their turn.
-    const dueAt = Math.max(canPause ? Math.min(idleAt, renewAt) : renewAt, now + SOONEST);
-    return { ...record, dueAt: Math.min(dueAt, Math.max(record.git?.nextAt ?? Infinity, now + SECOND)) };
+    const dueAt = Math.max(canPause ? Math.min(idleAt, renewAt) : renewAt, since + SOONEST);
+    return { ...record, dueAt: Math.min(dueAt, record.git?.nextAt ?? Infinity) };
   }
 
   #to(record: MachineRecord, event: Event, more: Partial<MachineRecord>): MachineRecord {
@@ -1573,7 +1593,8 @@ export class Manager {
   /** Read, decide and write, again if someone else wrote in between. */
   async #change(
     tenant: string, id: string,
-    change: (stored: Stored, now: number) => Omit<Save, 'expected'> | null,
+    /** `isNews`: whether an app would show it. */
+    change: (stored: Stored, now: number) => (Omit<Save, 'expected'> & { isNews?: boolean }) | null,
     limits?: Limits,
     mayTouch: (record: MachineRecord) => boolean = () => true,
   ): Promise<Stored> {
@@ -1587,8 +1608,9 @@ export class Manager {
       if (wanted === null) {
         return stored;
       }
-      const record = { ...wanted.record, updatedAt: now };
-      const saved = await this.#store.save({ ...wanted, record, expected: stored.version });
+      const { isNews = true, ...save } = wanted;
+      const record = isNews ? { ...save.record, updatedAt: now } : save.record;
+      const saved = await this.#store.save({ ...save, record, expected: stored.version });
       if (saved.outcome === 'saved') {
         return { record, version: saved.version };
       }

@@ -4,7 +4,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { createHash } from 'node:crypto';
+import { after, describe, it } from 'node:test';
 
 import { createClient } from '@redis/client';
 
@@ -28,23 +29,21 @@ function randomFrom(seed: number): () => number {
 
 it('the rule itself', () => {
   const say = { by: 'ann', at: 1, wasTold: false };
-  const paused = { state: 'paused', generation: 'two' } as const;
-  assert.equal(mayGo(undefined, paused, 0), 'keep');
+  assert.equal(mayGo(undefined, { state: 'paused' }, 0), 'keep');
   assert.equal(mayGo(undefined, { state: 'running' }, 0), 'keep');
   assert.equal(mayGo({ ...say, wasTold: true }, { state: 'running' }), 'delete');
   assert.equal(mayGo(say, { state: 'running' }), 'look');
   assert.equal(mayGo(say, { state: 'running' }, 0), 'delete');
   assert.equal(mayGo(say, { state: 'running' }, null), 'keep');
   assert.equal(mayGo(say, { state: 'running' }, 1), 'keep');
-  assert.equal(mayGo(say, paused), 'keep');
-  assert.equal(mayGo({ ...say, generation: 'one' }, paused), 'keep');
-  assert.equal(mayGo({ ...say, generation: 'two' }, paused), 'delete');
-  // A provider that cannot tell one run from another proves nothing.
+  // Whatever its pause found, its remote may have lost since.
+  assert.equal(mayGo(say, { state: 'paused' }), 'keep');
   assert.equal(mayGo(say, { state: 'paused' }, 0), 'keep');
   assert.equal(mayGo(say, { state: 'failed' }, 0), 'keep');
   assert.equal(mayGo(say, { state: 'creating' }), 'wait');
 });
 
+const HAPPENED = new Map<string, number>();
 const connect = () => createClient({ url: REDIS_URL ?? '' }).connect();
 type Redis = Awaited<ReturnType<typeof connect>>;
 
@@ -118,6 +117,7 @@ class Round {
         const { operationId } = going.machine;
         this.deleted += 1;
         this.unwarned += this.told.has(operationId) ? 0 : 1;
+        this.#count(this.told.has(operationId) ? 'deleted after a warning' : 'deleted because nothing was on it');
         assert.ok(this.asked.has(operationId), `nobody asked to delete ${operationId}`);
         assert.ok(going.files.size === 0 || this.told.has(operationId), `${operationId} went with work on it`);
       }
@@ -125,6 +125,7 @@ class Round {
     this.#diesIn -= 1;
     if (this.#diesIn <= 0) {
       this.#isDead = true;
+      this.#count('died');
       if (this.#chance(0.5)) {
         throw new Error('it died before the call');
       }
@@ -177,7 +178,13 @@ class Round {
     }
   }
 
+  /** So that nothing here only seems to be tested. */
+  #count(what: string): void {
+    HAPPENED.set(what, (HAPPENED.get(what) ?? 0) + 1);
+  }
+
   #note(what: string, { machine, files }: Held): void {
+    this.#count(what);
     this.trail.push(`  ${what} ${machine.operationId} ${machine.state} ${files.size}`);
   }
 
@@ -236,13 +243,25 @@ class Round {
         await w.after(8 * DAY, this.#chance(0.5));
         break;
       case 10: {
-        const { machines: unknown } = await w.manager.unknown(w.admin());
-        const found = this.#one(unknown);
-        const operationId = provider.held.get(found?.id ?? '')?.machine.operationId;
-        if (found !== undefined && operationId !== undefined && this.#chance(0.3)) {
-          this.asked.add(operationId);
-          this.told.add(operationId);
-          await w.manager.removeUnknown(w.admin(), found.id, { confirmed: ['unsaved_work'] });
+        // An admin sees another ID than the provider's.
+        const { machines: shown } = await w.manager.unknown(w.admin());
+        const chosen = this.#one(shown)?.id;
+        const operationId = (await w.store.unknown('acme')).find(({ id: its }) => (
+          createHash('sha256').update(its).digest('hex').startsWith(chosen ?? '-')
+        ))?.operationId;
+        if (chosen !== undefined && operationId !== undefined) {
+          await w.manager.removeUnknown(w.admin(), chosen).then(
+            () => assert.fail('nobody was told'), (error) => assert.equal(error.code, 'unsaved_work'),
+          );
+          if (this.#chance(0.5)) {
+            this.asked.add(operationId);
+            this.told.add(operationId);
+            await w.manager.removeUnknown(w.admin(), chosen, { confirmed: ['unsaved_work'] });
+            this.#count('an unknown machine deleted by an admin');
+          } else {
+            await w.manager.keepUnknown(w.admin(), chosen);
+            this.#count('an unknown machine kept by an admin');
+          }
         }
         break;
       }
@@ -256,6 +275,7 @@ class Round {
           await this.#redis.del(now);
           await this.#copy('copy:', '', this.#copied);
           this.trail.push('  restored');
+          this.#count('restored');
         }
         break;
       }
@@ -344,6 +364,16 @@ describe('disks', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is not set'
         await redis.close();
         await w.stop();
       }
+    });
+  }
+  if (only === undefined) {
+    after(() => {
+      const wanted = [
+        'late', 'woken', 'put to sleep', 'worked on', 'used', 'died', 'restored', 'deleted after a warning',
+        'deleted because nothing was on it', 'an unknown machine deleted by an admin', 'an unknown machine kept by an admin',
+      ];
+      assert.deepEqual(wanted.filter((what) => !HAPPENED.has(what)), [], 'these never happened');
+      console.log([...HAPPENED].map(([what, times]) => `${what}: ${times}`).join(', '));
     });
   }
 });
