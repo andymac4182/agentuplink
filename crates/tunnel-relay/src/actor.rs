@@ -21329,7 +21329,13 @@ impl RelayActor {
                     .discarding_data();
             let charged_input = !held.data_omitted()
                 && !dropping_data
-                && reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes);
+                && (reserve_m2_inbound_bytes(&queue_budget, stream, frame.kind, input_bytes)
+                    // The ACK that an answer carries can free the room that
+                    // the answer needs.
+                    || (frame.kind == FrameKind::Data
+                        && stream.http.is_some()
+                        && release_acknowledged(&queue_budget, stream, frame.ack)
+                        && reserve_m2_bytes(&queue_budget, stream, input_bytes)));
             if !charged_input && (frame.kind != FrameKind::Data || held.omit_data().is_err()) {
                 invalid = true;
                 break 'data;
@@ -24767,6 +24773,29 @@ fn release_m2_bytes(budget: &QueueBudget, stream: &mut M2Stream, bytes: usize) {
     let released = bytes.min(stream.budget_bytes);
     stream.budget_bytes = stream.budget_bytes.saturating_sub(released);
     budget.release(released);
+}
+
+/// Let go of the retained request bytes that `ack` covers, as an ACK frame of
+/// its own before this frame would have. Says whether that freed any. An ACK
+/// beyond what was sent changes nothing here; the frame it came in is refused.
+fn release_acknowledged(budget: &QueueBudget, stream: &mut M2Stream, ack: u64) -> bool {
+    let retained = |stream: &M2Stream| {
+        stream
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .replay_bytes()
+    };
+    let before = retained(stream);
+    if stream
+        .sequence
+        .apply_ack(Direction::RelayToConnector, ack)
+        .is_err()
+    {
+        return false;
+    }
+    let freed = before.saturating_sub(retained(stream));
+    release_m2_bytes(budget, stream, freed);
+    freed > 0
 }
 
 /// Send a registration result and return the admitted value when its caller

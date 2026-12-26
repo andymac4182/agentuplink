@@ -2341,6 +2341,13 @@ fn parse_echo_records(
 }
 
 impl M2Stream {
+    /// The whole request is here, and it was at most [`SMALL_REQUEST`].
+    fn whole_small_request(&self) -> bool {
+        let request = self.sequence.direction(Direction::RelayToConnector);
+        request.receive_terminal_sequence() == Some(request.recv_contiguous())
+            && request.received_bytes() <= SMALL_REQUEST
+    }
+
     fn can_refresh_authorization(&self) -> bool {
         matches!(
             self.operation.as_str(),
@@ -2626,6 +2633,10 @@ struct PendingCriticalControl {
 /// message.
 const READY_BATCH: usize = 16;
 const READY_TIME: Duration = Duration::from_micros(250);
+/// The largest request, head and body, whose last ACK may wait for the answer.
+/// The relay keeps the bytes until then: 256 calls are 512 KiB of its 64 MiB
+/// at the largest window, 64 are 128 KiB of its 4 MiB at the smallest.
+const SMALL_REQUEST: u64 = 2 * 1024;
 
 mod admission;
 mod authorization_refresh;
@@ -8793,7 +8804,8 @@ impl M2Actor {
             // frame can carry that ACK as well: the owner's proof also waits
             // for this connector's own terminal, and that frame acknowledges
             // all that was received. An answer that takes longer than a tick
-            // leaves the ACK to the tick.
+            // leaves the ACK to the tick. Until then the relay keeps the
+            // request's bytes, so only a small request may wait.
             let rides_with_the_answer = frame_kind == FrameKind::Fin
                 && self.rotation.phase() == RotationPhase::Active
                 && self.recovery.is_none()
@@ -8801,6 +8813,7 @@ impl M2Actor {
                     stream.operation == HTTP_FORWARD_OPERATION
                         && !stream.output.fin()
                         && !stream.output.reset()
+                        && stream.whole_small_request()
                 });
             if (replay_fence
                 || matches!(frame_kind, FrameKind::Fin | FrameKind::Reset)
@@ -9657,9 +9670,18 @@ impl M2Actor {
         Ok(())
     }
 
-    /// Every frame acknowledges what was received before it, so an ACK that
-    /// waited on the same carrier has nothing left to say.
+    /// Every frame acknowledges what was received before it, so for a small
+    /// request that is whole an ACK that waited on the same carrier has
+    /// nothing left to say. During a request it has: a relay that holds a
+    /// chunk back for room sends it on an ACK frame, not on the ACK in DATA.
     fn settle_carried_ack(&mut self, stream_id: u64, ack: u64) {
+        if !self
+            .streams
+            .get(&stream_id)
+            .is_some_and(|stream| stream.whole_small_request())
+        {
+            return;
+        }
         let std::collections::btree_map::Entry::Occupied(mut control) =
             self.active.pending_controls.entry(stream_id)
         else {
@@ -15029,13 +15051,12 @@ mod tests {
         );
         let mut frames = Vec::new();
         while let Ok(CarrierCommand::Frame(frame)) = rx.try_recv() {
-            let frame = Frame::decode(&frame.bytes).unwrap();
-            frames.push((frame.kind, frame.ack));
+            frames.push(Frame::decode(&frame.bytes).unwrap().kind);
         }
-        // The retained DATA goes first and brings the ACK with it.
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0], (FrameKind::Data, 1));
-        assert_eq!(frames[1].0, FrameKind::WindowUpdate);
+        assert_eq!(
+            frames,
+            [FrameKind::Data, FrameKind::Ack, FrameKind::WindowUpdate]
+        );
         assert!(actor.active.pending_controls.is_empty());
     }
 
