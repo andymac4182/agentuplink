@@ -565,9 +565,12 @@ async fn only_calls_of_the_proxy_are_watched() {
         super::super::ScopedAdmission::for_limits(&limits, relay)
     };
     let _known = admission.watch(behind(HERE)).await.expect("it counts");
-    let session = admission.try_acquire(behind(HERE).exit).await.unwrap();
+    let session = admission
+        .try_acquire(behind(HERE).exit, Uuid::nil())
+        .await
+        .unwrap();
     assert!(session.watch.is_none() && session._session.is_some());
-    let call = admission.try_call(behind(HERE)).await.unwrap();
+    let call = admission.try_call(behind(HERE), Uuid::nil()).await.unwrap();
     assert!(call.watch.is_some() && call._session.is_none());
 }
 

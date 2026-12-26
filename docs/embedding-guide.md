@@ -217,6 +217,7 @@ deployment_incarnation = "prod-1"                # required. Same on every insta
 # max_waiting_calls = 1024                      # 0..=8192; calls that wait up to 2 s for one of those. 0 refuses at once.
 # max_waiting_per_exit = 32                      # 0..=4096; HTTP proxy calls that wait for one full exit
 # exit_wait_ms = 1000                            # 0..=5000; how long they wait. 0 in either refuses at once.
+# share_exit_between_callers = true              # one caller leaves places on an exit to others. On for small-256, off otherwise.
 # new_call_reserve = 16                          # below max_pending_operations; permits kept for calls that did not wait. 0 turns it off.
 # exit_groups = "even"                           # or "local-first": prefer this relay's exits in a group (docs/exit-groups.md)
 # exit_group_list_ms = 0                       # 0..=1000; how long to choose from what was last read of a group. The chosen exit is always checked afresh.

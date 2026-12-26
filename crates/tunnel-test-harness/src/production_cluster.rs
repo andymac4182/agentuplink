@@ -6480,6 +6480,7 @@ async fn start_relay(
         max_waiting_per_exit: None,
         exit_wait_ms: None,
         new_call_reserve: None,
+        share_exit_between_callers: None,
         exit_groups: Default::default(),
         exit_group_list_ms: 0,
         exit_group_move: false,

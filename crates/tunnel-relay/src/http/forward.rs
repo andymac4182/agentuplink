@@ -2723,10 +2723,11 @@ struct Waited {
 async fn wait_for_exit(
     state: &HttpState,
     relay_permit: OwnedSemaphorePermit,
-    tenant: Uuid,
+    consumer: &tunnel_catalog::AuthenticatedConsumer,
     device: Uuid,
     service: Uuid,
 ) -> Result<Waited, Response> {
+    let tenant = consumer.tenant_id;
     drop(relay_permit);
     let mut wait = ExitWait::begin(
         state.handle.http_forward_diagnostics(),
@@ -2739,7 +2740,13 @@ async fn wait_for_exit(
     );
     let selection = state
         .scoped_admission
-        .wait(tenant, vec![device], service, None, wait.deadline())
+        .wait(
+            consumer.into(),
+            vec![device],
+            service,
+            None,
+            wait.deadline(),
+        )
         .await
         .map_err(|refusal| wait_refused(&mut wait, refusal))?;
     wait.slot();
@@ -2771,7 +2778,7 @@ async fn wait_for_group(
         let selection = state
             .scoped_admission
             .wait(
-                scope.tenant,
+                consumer.into(),
                 exits,
                 scope.service,
                 Some(scope),
@@ -2787,6 +2794,9 @@ async fn wait_for_group(
             return resume_after_wait(state, selection, wait).await;
         }
         drop(selection);
+        // The caller's share is judged here as for a new call, which has a
+        // relay-wide permit already. This one takes its own in `resume`, so its
+        // caller can have one more call than its share until then.
         let choice = select_device(
             state,
             consumer,
@@ -3386,17 +3396,25 @@ async fn forward_known_call(
             let tenant = authorized.grant.tenant_id;
             match state
                 .scoped_admission
-                .try_call(Behind {
-                    exit: OwnerScope::new(tenant, device_id),
-                    service: authorized.service_id,
-                })
+                .try_call(
+                    Behind {
+                        exit: OwnerScope::new(tenant, device_id),
+                        service: authorized.service_id,
+                    },
+                    validated.consumer.principal_id,
+                )
                 .await
             {
                 Some(permit) => permit,
                 None if proxy_path.is_some() => {
-                    let waited =
-                        wait_for_exit(&state, permit, tenant, device_id, authorized.service_id)
-                            .await;
+                    let waited = wait_for_exit(
+                        &state,
+                        permit,
+                        &validated.consumer,
+                        device_id,
+                        authorized.service_id,
+                    )
+                    .await;
                     let Waited {
                         permit: relay,
                         selection,

@@ -154,13 +154,32 @@ call moves only where it may go now, so not with a withdrawn grant, not to a ful
 exit, and not from a relay that is itself not ready. No place or permit is left
 behind in any of them.
 
-Before it may be switched on, with a service that counts each call by its id
-and must never see one twice:
+Two more guard rules of step 2 and of the kept list: a call moves only once,
+also when the second way fails as well, and a kept list belongs to one caller.
+Each fails when its rule is taken out.
+
+**Runs that count every call.** The service gets each call's number and counts
+how often it arrives, also when only its head does. Real programs, 150 calls a
+second for 8 s, about 1,200 calls a run. To make many calls run into the dead
+relay, one relay program was built without step 1:
+
+| The third relay, halfway | `exit_group_move` | Never sent | May have arrived | Arrived twice |
+| --- | --- | --- | --- | --- |
+| is killed | off | 133 | 67 | 0 |
+| is killed | on | 0 | 63 | 0 |
+| is killed, 100 KB uploads, callers leave after 1 s | on | 0 | 49, and 14 left | 0 |
+| stands still for 2.5 s, then goes on | on | 0 | 70 | 0 |
+| the same with 100 KB uploads, callers leave after 1 s | on | 0 | 41, and 9 left | 0 |
+| is killed, 400 calls a second for 6 s | on | 0 | 128 of 2,384 | 0 |
+
+With step 1 as built, few calls are left to move. Those runs had none twice
+either. A relay that is killed under `peer_transport = "http2"` costs 0 to 2
+calls in all, since its host closes the connections at once.
+
+No service got a body whose length was not the one its caller sent.
+
+Still to do before it may be switched on:
 
 - the owner is killed at each step from 1 to 5, a thousand calls each;
-- the owner's packets are held back, then let through after the call has
-  moved: the late envelope must open nothing that reaches the service;
 - a caller that hangs up while the call moves: no place left behind;
-- uploads and WebSockets: the body is whole at the second exit;
-- the run above, again: "never sent" at 0, and no more calls in "may have
-  arrived" than now.
+- WebSockets that are opened while the relay goes away.
