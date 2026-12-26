@@ -28,6 +28,7 @@ use std::{
 use uuid::Uuid;
 
 mod addresses;
+mod batch;
 #[cfg(feature = "fleet-fixture")]
 mod fleet_fixture;
 mod group_rebuild;
