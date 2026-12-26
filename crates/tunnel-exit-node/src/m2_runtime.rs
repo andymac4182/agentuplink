@@ -576,6 +576,7 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     // Only owners that know this capability can issue an HTTP OPEN with
     // less than a complete record of initial credit.
     features.push(tunnel_protocol::HTTP_WINDOW_SPLIT_FEATURE.to_owned());
+    features.push(tunnel_protocol::ACKS_TOGETHER_FEATURE.to_owned());
     // A small exit can have far less space than its owner. Reserve
     // room for concurrent request bytes, replay and queued replies.
     let window = config.limits.max_queue_bytes / 32;
@@ -6421,9 +6422,13 @@ impl M2Actor {
                 .max(framed)
                 .min(replay_bytes),
         );
+        if http_export.is_some() || fs_export.is_some() {
+            // The owner confirms small frames together (M6-C955), so frames
+            // must not park a write before credit or bytes do.
+            limits.max_replay_frames = tunnel_protocol::sequence::MAX_REPLAY_FRAMES;
+        }
         if http_export.is_some() && self.http_response_growth {
             // The stream's own response limit still applies until it grows.
-            limits.max_replay_frames = tunnel_protocol::sequence::MAX_REPLAY_FRAMES;
             limits.max_replay_bytes = tunnel_protocol::HttpWindow::GROWN_BYTES;
         }
         let sequence = StreamState::with_credits_and_limits(

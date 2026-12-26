@@ -143,9 +143,12 @@ pub(crate) struct HttpStreamState {
     parked_high_water: usize,
     replay_high_water: usize,
     delivered_bytes: u64,
-    /// Receive credit released by reads but not yet advertised because the
-    /// data queue refused the WINDOW_UPDATE.
+    /// Receive credit released by reads but not yet advertised: it waits for
+    /// more (`confirm::credit_can_wait`), or the data queue refused the
+    /// WINDOW_UPDATE.
     credit_owed: u64,
+    /// The last of the exit's frames that the relay confirmed.
+    pub(super) confirmed: confirm::Confirmed,
     reader: Option<oneshot::Sender<HttpRead>>,
     /// The connector→owner half-close (FIN buffered/delivered, RESET).
     receive: ReceiveHalf,
@@ -981,6 +984,7 @@ impl HttpStreamState {
                 replay_high_water: 0,
                 delivered_bytes: 0,
                 credit_owed: 0,
+                confirmed: confirm::Confirmed::default(),
                 reader: None,
                 receive: ReceiveHalf::Open,
                 send: SendHalf::default(),
@@ -1294,6 +1298,15 @@ impl HttpStreamState {
         }
     }
 
+    pub(super) const fn receive_window(&self) -> usize {
+        self.receive_window
+    }
+
+    #[cfg(test)]
+    pub(super) const fn set_receive_window_for_test(&mut self, window: usize) {
+        self.receive_window = window;
+    }
+
     pub(crate) const fn credit_owed(&self) -> u64 {
         self.credit_owed
     }
@@ -1394,6 +1407,7 @@ impl RelayActor {
             let _ = response.send(HttpRead::Closed);
             return;
         };
+        let one_carrier = Self::has_one_carrier(session);
         let Some(stream) = session
             .streams
             .get_mut(&stream_id)
@@ -1420,8 +1434,21 @@ impl RelayActor {
         // about. Track a refused update once, even when the reader
         // consumes several more chunks while the writer is full.
         // With no carrier the activation path reissues credit.
+        let reissue = stream.credit_reissue_pending;
+        // An exit that has sent its last byte needs no more room, and one
+        // with most of its window left can wait until it is worth a frame
+        // (M6-C955). The tick pays what a quiet stream leaves. While a socket
+        // is replaced every byte is said at once.
+        if !reissue && let Some(http) = stream.http.as_mut() {
+            if http.receive.fin_received() {
+                http.settle_credit();
+                return;
+            }
+            if one_carrier && confirm::credit_can_wait(http.credit_owed, http.receive_window) {
+                return;
+            }
+        }
         if let Some(carrier) = &session.active_carrier {
-            let reissue = stream.credit_reissue_pending;
             // A slot may have opened after an earlier refusal. Leave
             // ACKs and deferred terminals first use of it this turn.
             let published = if session.owed_acks.is_empty()

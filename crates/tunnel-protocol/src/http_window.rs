@@ -22,6 +22,11 @@ pub const HTTP_WINDOW_FRAMING_FEATURE: &str = "http-window-framing-64k-v1";
 /// The owner can raise one reply's credit to [`HttpWindow::GROWN_BYTES`]
 /// after its head declares a larger body. Valid only inside small-256.
 pub const HTTP_RESPONSE_GROWTH_FEATURE: &str = "http-response-growth-4m-v1";
+/// The exit keeps [`crate::sequence::MAX_REPLAY_FRAMES`] unconfirmed frames of
+/// an HTTP or 9P stream whatever its window is, so the owner may confirm
+/// several with one ACK. An exit without it can keep as few as four and stops
+/// until each is confirmed. Said in HELLO alone: it asks for nothing back.
+pub const ACKS_TOGETHER_FEATURE: &str = "acks-together-v1";
 
 /// One of the bounded HTTP forwarding window profiles.
 ///

@@ -882,6 +882,52 @@ impl FreezeFixture {
     }
 }
 
+/// M6-C955: what waited for more frames leaves before the writer's barrier,
+/// and during the attempt each frame is confirmed at once.
+#[tokio::test]
+async fn waiting_acks_leave_before_the_barrier_of_a_rotation() {
+    let mut fixture = FreezeFixture::new("waiting-acks", false);
+    let _reader = attach_http_stream(
+        &mut fixture,
+        STREAM_ID,
+        super::HTTP_FORWARD_STREAM_OPERATION,
+    );
+    let session = fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("fixture session");
+    session.acks_together = true;
+    let settled = session.rotation.take();
+    let data = |sequence| Frame::data(1, 1, STREAM_ID, sequence, 0, vec![1; 100]);
+    for sequence in 1..=3 {
+        fixture.connector_frame(data(sequence)).await;
+    }
+    assert!(drain_data(&mut fixture.old_rx).is_empty(), "all three wait");
+
+    fixture
+        .actor
+        .sessions
+        .get_mut(&fixture.key.scope())
+        .expect("fixture session")
+        .rotation = settled;
+    fixture.quiesce();
+    let items = drain_data(&mut fixture.old_rx);
+    assert!(
+        matches!(
+            items.as_slice(),
+            [Observed::Frame(ack), Observed::Barrier(_)]
+                if ack.kind == FrameKind::Ack && ack.ack == 3
+        ),
+        "the ACK is ahead of the barrier"
+    );
+    fixture.connector_frame(data(4)).await;
+    assert!(matches!(
+        drain_data(&mut fixture.old_rx).as_slice(),
+        [Observed::Frame(ack)] if ack.kind == FrameKind::Ack && ack.ack == 4
+    ));
+}
+
 #[tokio::test]
 async fn socket_counts_follow_attachment_through_commit_retirement_and_abort() {
     let mut fixture = FreezeFixture::new("metric-commit", false);
