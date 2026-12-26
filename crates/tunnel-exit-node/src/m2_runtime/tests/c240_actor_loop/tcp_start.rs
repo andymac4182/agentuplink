@@ -118,7 +118,7 @@ async fn masque_h2_with(mode: Mode) {
                 }
             })
         });
-        let _ = tunnel_masque::serve_h2(stream, identity, address, echo).await;
+        let _ = tunnel_masque::serve_h2(stream, identity, address, echo, Box::new(())).await;
     });
     let transport = crate::device_transport::DeviceTransport::from_config(&config);
     let url = Url::parse(&config.relay_url).expect("url");
