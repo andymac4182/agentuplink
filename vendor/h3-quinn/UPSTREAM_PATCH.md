@@ -19,9 +19,10 @@ for sibling requests. A completed write still finishes normally. A reset
 discards the unsent buffer and disarms the drop path. The adapter adds no
 new state and leaves unidirectional control streams alone.
 
-A read joins up to 32 chunks that have already arrived. Quinn keeps every
-packet as a chunk of its own, so a large body otherwise costs a lock of the
-connection, a timer and the caller's accounting for every 1.4 KB. A read
-never waits for more than the first chunk, and a chunk alone isn't copied.
-A stream that is no longer read can hold those 32 packets outside flow
-control, where it held one before.
+`Connection::with_joined_reads` lets a read join up to 32 chunks that have
+already arrived. Quinn keeps every packet as a chunk of its own, so a large
+body otherwise costs a lock of the connection, a timer and the caller's
+accounting for every 1.4 KB. A read never waits for more than the first
+chunk, and a chunk alone isn't copied. A stream that is no longer read can
+hold those 32 packets outside flow control, where it holds one without the
+option. So it's off by default. Only the links between relays use it.

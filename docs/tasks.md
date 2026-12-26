@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T23:48:00+10:00
+Last updated: 2026-12-27T00:37:00+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1696,7 +1696,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | PERF-03 | Keep large CONNECT-UDP datagrams working on macOS. | implemented awaiting verification | Codex | The default 9,216-byte send buffer returned EMSGSIZE at 65,507 bytes. The new socket regression and the existing full-size relay exchange passed on macOS. See [checks](shared-mesh.md). Confirm the complete public suite and hosted OS jobs. | — |
 | PERF-04 | Keep a peer stream moving alongside 127 paused readers without increasing aggregate credit. | implemented, verification in progress | Codex | [H3 flow control](shared-mesh.md). Fixed-slot credit sharing and duplex sizing pass the 127-reader release cases in both consumers. Recheck delayed and impaired paths, resource use and real inter-host throughput. Retain hosted M7 verification as an open gate. | — |
 | MPATH-08 | [x] Tell a repeated frame from a changed one with a fast hash in place of SHA-256. | implemented awaiting verification | Claude | SHA-256 of every DATA payload was 11% of the owner's processor time under forwarded downloads. The exit computes it for uploads. The hash stays in the process and authenticates nothing ([delivery guarantees](protocol.md#delivery-guarantees-and-side-effects)), so XXH3 with a seed for each process does. The existing duplicate and conflict tests of `tunnel-protocol`. | — |
-| MPATH-09 | [x] Read the packets of a peer stream that have already arrived together. | implemented awaiting verification | Claude | A forwarded body cost the ingress a lock, a timer, a reservation and a decoder call for every packet of 1.4 KB. One read now joins up to 32 ([patch](../vendor/h3-quinn/UPSTREAM_PATCH.md)) and never waits. With MPATH-08, 16 downloads at once through two relays on one 4-core machine took 9.30 instead of 10.45 s of processor time for each GiB, and uploads 10.20 instead of 10.71 (medians of five alternating runs of 2 s). `a_large_paused_then_quiet_response_leaves_room_for_a_sibling` checks that waiting data comes in large reads. | — |
+| MPATH-09 | [x] Read the packets of a relay link's stream that have already arrived together. | implemented awaiting verification | Claude | A forwarded body cost the ingress a lock, a timer, a reservation and a decoder call for every packet of 1.4 KB. One read now joins up to 32 ([patch](../vendor/h3-quinn/UPSTREAM_PATCH.md)) and never waits. Only the links between relays do this: a reader that stops can hold those 32 packets outside flow control, about 45 KB for each stream, so exits over HTTP/3 keep one. `readers_that_stop_hold_one_packet_unless_reads_are_joined` shows both, with one connection and with eight. With MPATH-08, 16 downloads at once through two relays on one 4-core machine took 9.30 instead of 10.45 s of processor time for each GiB, and uploads 10.20 instead of 10.71 (medians of five alternating runs of 2 s). `a_large_paused_then_quiet_response_leaves_room_for_a_sibling` checks that waiting data comes in large reads. | — |
 
 ## Updating rules
 
@@ -5303,3 +5303,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T22:12:41+10:00 | T3C-60 | new scope | Decide whether a second without Redis should end every machine's session. |
 | 2026-12-26T22:50:25+10:00 | T3C-56 | re-verification | On top of `4a0c50c4`, as byte streams: `accept.mjs limits` passed 10 of 10, the slowest return took 8.3 s, and 2 of 5 restarts of Redis cut an app off. T3 Code's own host used between 53 and 194 MiB, falling back between two peaks; the relay ended at 41 MiB and the connector at 20. The workspace tests (4,906) ran on `80a5318c`, before the rebase. |
 | 2026-12-26T23:48:00+10:00 | MPATH-08, MPATH-09 | new scope and first completion | Found by profiling forwarded transfers. The tests of the protocol, transport, relay, exit and MASQUE crates pass on Linux. |
+| 2026-12-27T00:37:00+10:00 | MPATH-09 | scope narrowed | A review found that joined reads for every HTTP/3 connection could hold gigabytes for exits that nobody reads. Only relay links join reads now. |

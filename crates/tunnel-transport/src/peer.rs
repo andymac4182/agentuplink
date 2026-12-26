@@ -3516,7 +3516,7 @@ impl PeerClient {
             return Err(map_probe_error(error));
         }
 
-        let quic = h3_quinn::Connection::new(connection.clone());
+        let quic = h3_quinn::Connection::new(connection.clone()).with_joined_reads();
         let mut builder = h3::client::builder();
         builder.max_field_section_size(self.limits.max_header_bytes as u64);
         let (driver, sender) =
@@ -4933,7 +4933,7 @@ where
         .verify(&identity)
         .map_err(map_probe_error)?;
 
-    let quic = h3_quinn::Connection::new(connection.clone());
+    let quic = h3_quinn::Connection::new(connection.clone()).with_joined_reads();
     let mut builder = h3::server::builder();
     builder.max_field_section_size(limits.max_header_bytes as u64);
     let mut h3_connection = timeout(limits.handshake_timeout, builder.build::<_, Bytes>(quic))

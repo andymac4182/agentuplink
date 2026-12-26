@@ -41,6 +41,24 @@ enum Case {
 fn endpoints(
     limits: &PeerTransportLimits,
 ) -> TestResult<(PeerClient, SocketAddr, quinn::Endpoint, ApprovedPeerPins)> {
+    let (local, owner_pins, server, client_pins) = quic_endpoints(limits)?;
+    let ingress = local.local_addr()?;
+    Ok((
+        PeerClient::new(local, owner_pins, limits.clone())?,
+        ingress,
+        server,
+        client_pins,
+    ))
+}
+
+fn quic_endpoints(
+    limits: &PeerTransportLimits,
+) -> TestResult<(
+    quinn::Endpoint,
+    ApprovedPeerPins,
+    quinn::Endpoint,
+    ApprovedPeerPins,
+)> {
     let mut params = CertificateParams::default();
     params
         .distinguished_name
@@ -77,13 +95,7 @@ fn endpoints(
     limits.apply_to_client_config(&mut config)?;
     let mut local = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
     local.set_default_client_config(config);
-    let ingress = local.local_addr()?;
-    Ok((
-        PeerClient::new(local, owner_pins, limits.clone())?,
-        ingress,
-        server,
-        client_pins,
-    ))
+    Ok((local, owner_pins, server, client_pins))
 }
 
 fn post(path: &str) -> Request<()> {
@@ -573,5 +585,80 @@ async fn distant_echo_timings() -> TestResult {
     for rtt in [70, 200] {
         run(Case::Timing(rtt)).await?;
     }
+    Ok(())
+}
+
+/// Task row MPATH-09: what readers that stop after one read of each stream
+/// have taken out of flow control. Exits get one packet for each stream, also
+/// when many of them do it together. Only a link between relays joins the
+/// packets that wait, up to the bound that one read has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readers_that_stop_hold_one_packet_unless_reads_are_joined() -> TestResult {
+    use h3::quic::RecvStream as _;
+    use std::future::poll_fn;
+    const STREAMS: usize = 64;
+    const PACKET: usize = 1_472;
+
+    let limits = PeerTransportLimits::default();
+    let mut held = Vec::new();
+    for (connections, joined) in [(1, false), (8, false), (1, true)] {
+        let (client, _, server, _) = quic_endpoints(&limits)?;
+        let address = server.local_addr()?;
+        let mut links = Vec::new();
+        let mut total = 0;
+        for _ in 0..connections {
+            let dial = client.connect(address, NAME)?;
+            let accept = async {
+                match server.accept().await {
+                    Some(incoming) => incoming.await,
+                    None => Err(quinn::ConnectionError::LocallyClosed),
+                }
+            };
+            let (link, accepted) = tokio::try_join!(dial, accept)?;
+            let mut writers = tokio::task::JoinSet::new();
+            for _ in 0..STREAMS {
+                let (mut send, _) = link.open_bi().await?;
+                // More than a stream may send ahead: the write stays open.
+                writers.spawn(async move { send.write_all(&vec![7; 4 << 20]).await });
+            }
+            let mut quic = h3_quinn::Connection::new(accepted);
+            if joined {
+                quic = quic.with_joined_reads();
+            }
+            let mut streams = Vec::new();
+            for _ in 0..STREAMS {
+                let accept = poll_fn(|cx| {
+                    <h3_quinn::Connection as h3::quic::Connection<Bytes>>::poll_accept_bidi(
+                        &mut quic, cx,
+                    )
+                });
+                streams.push(accept.await?);
+            }
+            sleep(Duration::from_millis(100)).await;
+            for stream in &mut streams {
+                let read = poll_fn(|cx| stream.poll_data(cx)).await?.ok_or("no data")?;
+                let most = if joined {
+                    h3_quinn::CHUNKS_IN_ONE_READ
+                } else {
+                    1
+                };
+                assert!(
+                    read.len() <= most * PACKET,
+                    "{} bytes in one read",
+                    read.len()
+                );
+                total += read.len();
+            }
+            links.push((link, quic, streams, writers));
+        }
+        assert!(total <= connections * STREAMS * PACKET * if joined { 32 } else { 1 });
+        held.push(total / connections);
+        for (link, ..) in &links {
+            link.close(0_u32.into(), b"done");
+        }
+    }
+    // Eight connections hold eight times what one does, and no more.
+    assert!(held[1] <= held[0] * 11 / 10, "{held:?}");
+    assert!(held[2] > 4 * held[0], "nothing was joined: {held:?}");
     Ok(())
 }
