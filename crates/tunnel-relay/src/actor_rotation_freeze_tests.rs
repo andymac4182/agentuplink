@@ -4241,6 +4241,82 @@ async fn m6c190_http_data_refused_by_a_full_writer_parks_and_is_sequenced_in_ord
     assert!(fixture.session_alive());
 }
 
+/// MPATH-06: an echo record waits for a momentarily full writer as an HTTP
+/// chunk does, and a later record and the FIN wait behind it.  It used to be
+/// refused `REVERSE_CHANNEL_UNAVAILABLE`, which closed the consumer's stream.
+#[tokio::test]
+async fn mpath06_an_echo_record_waits_for_a_full_writer_and_keeps_its_order() {
+    for closed in [false, true] {
+        let mut fixture = FreezeFixture::new("echo-writer-full", false);
+        let key = fixture.key.clone();
+        let generation = fixture.attempt.old_generation;
+        let data_tx = fixture
+            .session()
+            .data_tx()
+            .cloned()
+            .expect("fixture data writer");
+        while data_tx.try_send(super::DataOutbound::Close).is_ok() {}
+        if closed {
+            fixture.old_rx.close();
+        }
+        let mut replies = Vec::new();
+        for body in [b"first".to_vec(), b"second".to_vec()] {
+            let (tx, rx) = oneshot::channel();
+            fixture.actor.write_echo_stream(
+                key.clone(),
+                STREAM_ID,
+                OPERATION_ID.to_owned(),
+                body,
+                tx,
+            );
+            replies.push(rx);
+        }
+        if closed {
+            // A carrier that is gone still refuses at once.
+            for mut reply in replies {
+                assert!(matches!(
+                    reply.try_recv(),
+                    Ok(Err(super::EchoOutcome::Failure {
+                        code: "REVERSE_CHANNEL_UNAVAILABLE",
+                        execution: "not_dispatched",
+                    }))
+                ));
+            }
+            assert!(fixture.stream().pending_records.is_empty());
+            continue;
+        }
+        for reply in &mut replies {
+            assert!(matches!(
+                reply.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        assert_eq!(fixture.stream().pending_records.len(), 2);
+        fixture.actor.retry_writer_held_http();
+        assert_eq!(fixture.stream().pending_records.len(), 2, "still full");
+        assert!(
+            fixture
+                .actor
+                .http_maintenance
+                .is_writer_held(&key, STREAM_ID)
+        );
+
+        let _ = drain_data(&mut fixture.old_rx);
+        fixture.actor.retry_writer_held_http();
+        assert_eq!(
+            sequenced(&drain_data(&mut fixture.old_rx)),
+            vec![
+                (FrameKind::Data, 1, generation),
+                (FrameKind::Data, 2, generation),
+            ]
+        );
+        assert!(fixture.stream().pending_records.is_empty());
+        assert_eq!(fixture.stream().response_records.len(), 2);
+        assert!(fixture.actor.http_maintenance.writer_held.is_empty());
+        assert!(fixture.session_alive());
+    }
+}
+
 /// M6-C190 review: a parked chunk must not take the slot an owed ACK needs.
 /// On a writer that drains one slot at a time, the owed ACK goes first, so
 /// the session's owed-ACK fence (`OWNER_FORGET_FAILURE_TIMEOUT`, 5 s) is

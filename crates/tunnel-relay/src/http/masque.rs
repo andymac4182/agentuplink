@@ -135,6 +135,41 @@ impl Stream for DeviceSocket {
     }
 }
 
+/// So that a pump can split the socket and use its two directions at once.
+impl Sink<Message> for DeviceSocket {
+    type Error = ();
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        match &mut *self {
+            Self::WebSocket(socket) => Pin::new(socket).poll_ready(cx).map_err(|_| ()),
+            Self::Masque(socket) => Pin::new(socket).poll_ready(cx).map_err(|_| ()),
+        }
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, message: Message) -> Result<(), ()> {
+        match &mut *self {
+            Self::WebSocket(socket) => Pin::new(socket).start_send(message).map_err(|_| ()),
+            Self::Masque(socket) => Pin::new(socket)
+                .start_send(to_masque_message(message))
+                .map_err(|_| ()),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        match &mut *self {
+            Self::WebSocket(socket) => Pin::new(socket).poll_flush(cx).map_err(|_| ()),
+            Self::Masque(socket) => Pin::new(socket).poll_flush(cx).map_err(|_| ()),
+        }
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        match &mut *self {
+            Self::WebSocket(socket) => Pin::new(socket).poll_close(cx).map_err(|_| ()),
+            Self::Masque(socket) => Pin::new(socket).poll_close(cx).map_err(|_| ()),
+        }
+    }
+}
+
 fn to_masque_message(message: Message) -> tunnel_masque::Message {
     match message {
         Message::Text(text) => tunnel_masque::Message::Text(text.to_string()),
