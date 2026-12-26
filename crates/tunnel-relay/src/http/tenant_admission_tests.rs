@@ -387,6 +387,7 @@ impl Stage {
             limits: limits.clone(),
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),
+            connects: Arc::default(),
             peer: None,
             consumer_upgrade_barrier: barrier.clone(),
             peer_admission_barrier: None,

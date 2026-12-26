@@ -4,11 +4,8 @@ use std::time::Duration;
 
 use tunnel_http_bridge::{BridgeConfig, ProgressBudgets};
 use tunnel_http_forward::{
-    HttpVersion, MAX_BODY_LIMIT, Method, Occurrence, PolicyError, Profile, RequestPolicy,
-    ResponsePolicy,
+    HttpVersion, MAX_BODY_LIMIT, Method, PolicyError, Profile, RequestPolicy, ResponsePolicy,
 };
-
-use crate::connect::{CONNECT_PATH, TARGET_HEADER};
 
 /// The value of a service's `http_forward_profile` capability.
 pub const PROFILE_ID: &str = "byte-stream-v1";
@@ -40,10 +37,6 @@ pub fn profile() -> Result<Profile, PolicyError> {
     let mut request = RequestPolicy::new(MAX_BODY_LIMIT)?;
     request.allow_route(Method::Post, STREAM_PATH)?;
     request.allow_route(Method::Post, ORIGIN_PATH)?;
-    request.allow_route(Method::Post, CONNECT_PATH)?;
-    request
-        .headers
-        .allow(TARGET_HEADER, Occurrence::Singleton)?;
     request.allow_http_version(HttpVersion::Http11);
     Ok(Profile {
         request,

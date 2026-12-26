@@ -241,6 +241,7 @@ pub fn request_head(
         http::Method::PATCH => Method::Patch,
         http::Method::DELETE => Method::Delete,
         http::Method::OPTIONS => Method::Options,
+        http::Method::CONNECT if policy.connects() => Method::Connect,
         http::Method::CONNECT => return Err(NormalizeError::UnsupportedMethod),
         _ => return Err(NormalizeError::Codec(CodecError::InvalidMethod)),
     };

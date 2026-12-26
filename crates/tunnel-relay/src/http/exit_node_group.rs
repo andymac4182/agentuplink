@@ -16,11 +16,41 @@ use uuid::Uuid;
 use super::{
     HttpState, OwnerRoute, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
     ScopedAdmissionRequest, catalog_error, error_response, failure_outcome,
-    forward::{forwards_workload, proxy_group_capability_matches},
+    forward::{connects, forwards_workload, proxy_group_capability_matches},
     is_no_live_owner, peer_failure_response,
 };
 use crate::actor::HttpGroupAvailability;
 use crate::peer_runtime::peer_readiness::PeerRouteTarget;
+
+/// What a caller wants of a proxy service.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(super) enum Ask {
+    #[default]
+    Http,
+    /// An HTTP request with a credential for the origin.
+    Workload,
+    /// A connection (docs/connect.md).
+    Connect,
+}
+
+impl Ask {
+    /// The operation that the grant and the token have to name.
+    pub(super) const fn operation(self) -> &'static str {
+        match self {
+            Self::Http | Self::Workload => crate::HTTP_FORWARD_OPERATION,
+            Self::Connect => crate::HTTP_CONNECT_OPERATION,
+        }
+    }
+
+    /// Whether a service with these capabilities does it.
+    pub(super) fn is_served(self, capabilities: &serde_json::Value) -> bool {
+        match self {
+            Self::Http => true,
+            Self::Workload => forwards_workload(capabilities),
+            Self::Connect => connects(capabilities),
+        }
+    }
+}
 
 /// Limit the authority work any one admitted request can cause. Never choose
 /// from a truncated group. The catalog also bounds its filtered list.
@@ -33,7 +63,7 @@ pub(super) struct Scope {
     principal: Uuid,
     pub(super) group: Uuid,
     pub(super) service: Uuid,
-    pub(super) workload: bool,
+    pub(super) ask: Ask,
 }
 
 /// A selected exit always comes with the single owner permit for this call.
@@ -154,27 +184,33 @@ impl ScopedAdmission {
 pub(super) fn group_query(
     service_id: Uuid,
     group_id: Uuid,
-    workload: bool,
+    ask: Ask,
     caps: &[serde_json::Value; 2],
 ) -> ServiceOwnerQuery<'_> {
     ServiceOwnerQuery {
         service_id,
         group_id: Some(group_id),
         service_type: crate::HTTP_FORWARD_SERVICE_TYPE,
-        operation: crate::HTTP_FORWARD_OPERATION,
-        capabilities: &caps[usize::from(workload)..],
+        operation: ask.operation(),
+        capabilities: &caps[usize::from(ask != Ask::Http)..],
     }
 }
 
-pub(super) fn group_capabilities(group: Uuid) -> [serde_json::Value; 2] {
+/// The usual records of members that serve `ask`, plainest first.
+pub(super) fn group_capabilities(group: Uuid, ask: Ask) -> [serde_json::Value; 2] {
     let plain = serde_json::json!({
-        "operations": [crate::HTTP_FORWARD_OPERATION],
+        "operations": [ask.operation()],
         (super::forward::HTTP_FORWARD_PROFILE_CAPABILITY): tunnel_http_forward::proxy::PROFILE_ID,
         (crate::provisioning::EXIT_NODE_GROUP_ID_CAPABILITY): group.to_string(),
     });
-    let mut forwarding = plain.clone();
-    forwarding[crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY] = true.into();
-    [plain, forwarding]
+    let mut other = plain.clone();
+    if ask == Ask::Connect {
+        other[crate::provisioning::PROXY_OPTIONS_CAPABILITY] =
+            serde_json::json!({ "connect": true });
+    } else {
+        other[crate::provisioning::FORWARD_AUTHORIZATION_CAPABILITY] = true.into();
+    }
+    [plain, other]
 }
 
 fn is_member(device: &DeviceSummary, scope: Scope) -> bool {
@@ -187,7 +223,7 @@ fn is_member(device: &DeviceSummary, scope: Scope) -> bool {
                 && service.service_id == scope.service
                 && service.service_type == crate::HTTP_FORWARD_SERVICE_TYPE
                 && proxy_group_capability_matches(&service.capabilities, scope.group)
-                && (!scope.workload || forwards_workload(&service.capabilities))
+                && scope.ask.is_served(&service.capabilities)
         })
 }
 
@@ -387,7 +423,7 @@ async fn inspect_member(
     // consulting presence, then repeat the ordinary exact service check
     // on the selected device before any stream can be opened.
     let started = Utc::now();
-    let permission = crate::HTTP_FORWARD_OPERATION;
+    let permission = scope.ask.operation();
     if let Some(authorized) = checked {
         let Some((grant, owner)) = authorized.get(&device) else {
             return Ok(None);
@@ -471,7 +507,7 @@ pub(super) async fn select_device(
     consumer: &AuthenticatedConsumer,
     group: Uuid,
     service: Uuid,
-    workload: bool,
+    ask: Ask,
     without: Option<Uuid>,
     prefetched: Option<(SelectionBudget, ServiceCandidates)>,
 ) -> Result<Choice, Response> {
@@ -484,7 +520,7 @@ pub(super) async fn select_device(
         principal: consumer.principal_id,
         group,
         service,
-        workload,
+        ask,
     };
     budget
         .run(select(state, consumer, scope, without, candidates))
@@ -535,7 +571,7 @@ mod tests {
             principal: id(2),
             group: id(3),
             service: id(4),
-            workload: false,
+            ask: Ask::Http,
         }
     }
 
@@ -797,7 +833,11 @@ mod tests {
                 ..scope()
             },
             Scope {
-                workload: true,
+                ask: Ask::Workload,
+                ..scope()
+            },
+            Scope {
+                ask: Ask::Connect,
                 ..scope()
             },
             Scope {

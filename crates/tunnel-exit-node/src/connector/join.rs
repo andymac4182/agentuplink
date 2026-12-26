@@ -170,6 +170,7 @@ pub(super) async fn join(
     let body = serde_json::to_vec(&EnrollRequest {
         csr: csr.to_owned(),
         http_proxy: HTTP_PROXY,
+        connect: true,
     })
     .map_err(|error| unavailable("enrollment request", error))?;
     let request = by_token(Method::POST, token);

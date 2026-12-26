@@ -26,7 +26,6 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
-    time::Instant,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -656,19 +655,10 @@ async fn serve_http2<F: Future<Output = Response> + Send + 'static>(
         .keep_alive_timeout(HTTP2_PING)
         .serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
-    let unused = async {
-        let mut since = Instant::now();
-        while since.elapsed() < HTTP2_IDLE {
-            tokio::time::sleep(HTTP2_IDLE / 6).await;
-            if open.any() {
-                since = Instant::now();
-            }
-        }
-    };
     tokio::select! {
         _ = connection.as_mut() => return,
         () = stop.cancelled() => {}
-        () = unused => {}
+        () = open.unused(HTTP2_IDLE) => {}
     }
     connection.as_mut().graceful_shutdown();
     let _ = tokio::time::timeout(DRAIN, connection).await;
@@ -738,7 +728,7 @@ impl Front {
         if let Some((name, tenant)) = split_label(label) {
             if self.service.config.connect.is_some() {
                 let (parts, body) = request.into_parts();
-                let asked = connect::asked(&parts);
+                let asked = tunnel_connect::asked(&parts);
                 request = Request::from_parts(parts, body);
                 if asked.is_some() {
                     return self.connect(client, &host, request).await;
@@ -777,10 +767,10 @@ impl Front {
     /// A request to the listener that takes nothing but CONNECT.
     async fn connect_only(&self, peer: SocketAddr, name: &str, request: Request<Body>) -> Response {
         let (parts, body) = request.into_parts();
-        let asks = connect::asked(&parts).is_some();
+        let asks = tunnel_connect::asked(&parts).is_some();
         // A client may use one connection for every name its certificate
         // covers.  Where the request has a name of ours, that one counts.
-        let names_us = connect::is_connect(&parts) || {
+        let names_us = tunnel_connect::is_connect(&parts) || {
             let written = parts.uri.host().or_else(|| {
                 let host = parts.headers.get(header::HOST)?.to_str().ok()?;
                 Some(host.split(':').next().unwrap_or(host))
@@ -802,7 +792,7 @@ impl Front {
     async fn connect(&self, client: ClientAddress, host: &str, request: Request<Body>) -> Response {
         let version = request.version();
         let (parts, body) = request.into_parts();
-        let Some(asked) = connect::asked(&parts) else {
+        let Some(asked) = tunnel_connect::asked(&parts) else {
             return StatusCode::NOT_FOUND.into_response();
         };
         let request = Request::from_parts(parts, body);
@@ -817,7 +807,7 @@ impl Front {
             });
         // Whose names there are is nobody's business who is not signed in.
         let Some((name, tenant)) = found else {
-            return connect::Problem::SignIn.answer(asked.form, version);
+            return connect::refuse(tunnel_connect::Refusal::SignIn, asked.form, version);
         };
         connect::serve(tenant, &self.service.shares, &name, client, asked, request).await
     }

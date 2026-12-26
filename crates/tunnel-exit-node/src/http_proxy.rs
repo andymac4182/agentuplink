@@ -28,6 +28,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
@@ -41,6 +42,7 @@ use tunnel_http_forward::proxy::{
 };
 use tunnel_http_forward::{HeaderPolicy, Profile};
 
+use crate::connect::{self, Opener, Rules};
 use crate::http_forward::{HttpBody, HttpExport, HttpHandler, HttpHandlerError, HttpHandlerFuture};
 use crate::m2_runtime::HttpPoolScope;
 
@@ -79,6 +81,11 @@ pub struct HttpProxyConfig {
     /// catalog record at the relay has to allow the same.
     #[serde(default, skip_serializing_if = "Options::is_default")]
     pub options: Options,
+    /// With `options.connect`, what may be opened through this service, such
+    /// as `tcp:5900` for this device (docs/connect.md).  Nothing by default.
+    /// Such a service needs no `upstream`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_allow: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -86,6 +93,28 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl HttpProxyConfig {
+    /// Whether the service has nobody to send HTTP requests to.
+    fn only_connects(&self) -> bool {
+        self.options.connect && self.upstream.is_empty() && self.upstreams.is_empty()
+    }
+
+    /// What it opens, if it does.
+    fn opener(&self) -> Result<Option<Arc<Opener>>, &'static str> {
+        let rules = self.connect_allow.iter().map(|rule| rule.parse());
+        let rules: Rules = rules
+            .collect::<Result<_, _>>()
+            .map_err(|_| "connect_allow has a rule that is not like tcp:5900 or tcp:HOST:22")?;
+        if !self.options.connect {
+            return match self.connect_allow.is_empty() {
+                true => Ok(None),
+                false => Err("connect_allow needs options.connect = true"),
+            };
+        }
+        let (_, rules) = watch::channel(rules);
+        // This library writes nothing; the relay logs every connection.
+        Ok(Some(Opener::new(rules, |_| {})))
+    }
+
     fn carries_credentials(&self) -> bool {
         self.forward_authorization || self.options.carries_cookies()
     }
@@ -96,6 +125,10 @@ impl HttpProxyConfig {
     /// Returns a stable, payload-free configuration error.
     pub fn validate(&self) -> Result<(), &'static str> {
         self.options.validate()?;
+        self.opener()?;
+        if self.only_connects() {
+            return Ok(());
+        }
         destination::validate(self)
     }
 
@@ -107,6 +140,12 @@ impl HttpProxyConfig {
     /// single authenticated grant and session. Exports translating workload
     /// credentials always dial a new connection.
     pub fn export(&self) -> Result<HttpExport, &'static str> {
+        let opener = self.opener()?;
+        if self.only_connects()
+            && let Some(opener) = opener
+        {
+            return opener.export();
+        }
         let origins = destination::pool(self)?;
         let mut profile = policies(DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES)?;
         self.options.validate()?;
@@ -126,7 +165,7 @@ impl HttpProxyConfig {
             answer_within = Duration::from_secs(seconds.into());
             bridge = bridge.with_deadline(answer_within).map_err(invalid)?;
         }
-        if self.options.websockets || self.options.pass_through {
+        if self.options.websockets || self.options.pass_through || self.options.connect {
             // One set of limits serves every request of an export.  The relay
             // still ends an ordinary one at its own deadline.
             bridge = websocket::bridge_config(bridge).map_err(invalid)?;
@@ -147,6 +186,12 @@ impl HttpProxyConfig {
         });
         let handler: Arc<dyn HttpHandler> =
             Arc::new(move |request: Request<ChannelBody>| -> HttpHandlerFuture {
+                if request.method() == http::Method::CONNECT {
+                    let opener = opener.clone();
+                    return Box::pin(async move {
+                        connect::open(&opener.ok_or(HttpHandlerError)?, request).await
+                    });
+                }
                 let state = Arc::clone(&state);
                 Box::pin(async move { serve_request(&state, request).await })
             });

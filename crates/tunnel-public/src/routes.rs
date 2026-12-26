@@ -114,9 +114,9 @@ async fn enroll(
         .ok()
         .and_then(|request| {
             let verified = DeviceRequest::verify(device, &request.csr).ok()?;
-            Some((verified, request.http_proxy))
+            Some((verified, request.http_proxy, request.connect))
         });
-    let Some((request, http_proxy)) = request else {
+    let Some((request, http_proxy, connect)) = request else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let failed = |error: &dyn std::fmt::Display| {
@@ -136,7 +136,7 @@ async fn enroll(
         &tenant.service.state,
         &tenant.keys,
         &address,
-        (&request, http_proxy),
+        (&request, http_proxy, connect),
         place,
     );
     let configuration = match enrolled.await {

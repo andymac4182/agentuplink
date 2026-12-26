@@ -1566,6 +1566,7 @@ impl Exit {
                     host_header: None,
                     forward_authorization: false,
                     options: tunnel_http_forward::proxy::Options::default(),
+                    connect_allow: vec![],
                 }),
             };
             profile.config.exports.insert(service.to_string(), export);

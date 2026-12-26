@@ -844,6 +844,8 @@ pub(crate) struct HttpState {
     /// contradicts the multi-user isolation requirement in AGENTS.md and the
     /// tenant-scoped invariants in docs/cluster.md.
     pub(crate) scoped_admission: Arc<ScopedAdmission>,
+    /// What connections through the HTTP proxy hold of both.
+    pub(crate) connects: Arc<forward::Places>,
     /// Optional cluster forwarding context.  `None` preserves the local M1/M2
     /// listener behavior for single-relay deployments and existing tests.
     pub(crate) peer: Option<Arc<PeerRuntime>>,
@@ -965,6 +967,7 @@ pub(crate) fn consumer_router_with_peer_and_barriers(
         oidc: Some(oidc),
         admission: Arc::new(Semaphore::new(limits.max_pending_operations)),
         scoped_admission: ScopedAdmission::for_limits(&limits),
+        connects: Arc::default(),
         limits: limits.clone(),
         peer,
         consumer_upgrade_barrier,
@@ -1198,6 +1201,7 @@ fn device_routes_and_state(
         // already bounded per device by the actor; the consumer-side per-owner
         // bound is carried here only so both routers share one state type.
         scoped_admission: ScopedAdmission::for_limits(&limits),
+        connects: Arc::default(),
         limits,
         peer,
         consumer_upgrade_barrier: None,
@@ -4276,8 +4280,12 @@ async fn handle_peer_ingress_inner(
             handle_peer_device_data(request, handle.clone(), device, fault).await
         }
         InternalRequest::ConsumerStreams(request_body)
-            if request_body.required_scope == crate::HTTP_FORWARD_OPERATION =>
+            if matches!(
+                request_body.required_scope.as_str(),
+                crate::HTTP_FORWARD_OPERATION | crate::HTTP_CONNECT_OPERATION
+            ) =>
         {
+            let connects = request_body.required_scope == crate::HTTP_CONNECT_OPERATION;
             // The owner re-runs the shared resolver for the HTTP export type
             // and re-authorizes the grant operation itself; mTLS only
             // authenticated the forwarding relay.
@@ -4291,7 +4299,7 @@ async fn handle_peer_ingress_inner(
                 destination.service_id,
                 access.expires_at,
                 crate::HTTP_FORWARD_SERVICE_TYPE,
-                crate::HTTP_FORWARD_OPERATION,
+                &request_body.required_scope,
             )
             .await
             {
@@ -4303,9 +4311,13 @@ async fn handle_peer_ingress_inner(
             };
             // The owner selects the profile from its own catalog read, never
             // from the forwarding relay's choice.
-            let export = http_forward
-                .as_ref()
-                .and_then(|exports| exports.select(&capabilities));
+            let export = http_forward.as_ref().and_then(|exports| {
+                if connects {
+                    exports.select_connect(&capabilities)
+                } else {
+                    exports.select(&capabilities)
+                }
+            });
             crate::http::forward::handle_peer_http_stream(
                 request,
                 handle.clone(),
@@ -4316,6 +4328,7 @@ async fn handle_peer_ingress_inner(
                 access.expires_at,
                 fault,
                 export,
+                connects,
             )
             .await
         }

@@ -9,6 +9,11 @@ already, and the device opens plain TCP or UDP.
 It is off until the relay's configuration has a `[public.connect]` table, and a
 device opens nothing until its owner writes a rule on the device.
 
+The connections go through the relay's [HTTP proxy](http-proxy.md), as one more
+thing that a service of it can allow. Callers of the proxy itself, with a token of
+the relay's issuer, can use them too: see
+[Through the HTTP proxy](#through-the-http-proxy).
+
 ## Open a screen
 
 On the device, allow VNC's port:
@@ -156,10 +161,65 @@ Refusals have `agent-uplink-error` and, after RFC 9209, `proxy-status`:
 A refused CONNECT closes an HTTP/1.1 connection, because bytes that the client
 sent early must not be read as its next request.
 
-Between relay and device it is one more route of `byte-stream-v1`: `POST
-/connect` with `uplink-target: tcp:localhost:5900`. A device from before it
-refuses the path and keeps working for its service. UDP stays in capsules up to
-the device.
+Between relay and device each one is an exchange of `http-proxy-v1`: a head with
+the method `CONNECT`, the path `/.well-known/masque/tcp/localhost/5900/` and no
+headers. The device answers 200 once it has the connection, and from then on the
+two bodies are its two directions. UDP stays in capsules up to the device. A
+device that joins says whether it can, and one that cannot gets no such service
+and keeps working for its own.
+
+## Through the HTTP proxy
+
+A relay that serves only [`http-proxy-v1`](http-proxy.md) opens connections for a
+service whose record says so, for callers with a grant for it:
+
+```toml
+# The service, as `provision-catalog` reads it.
+[service]
+type = "http-forward"
+operations = ["http:connect"]
+http_forward_profile = "http-proxy-v1"
+
+[service.proxy_options]
+connect = true
+```
+
+```toml
+# The device's configuration. Such a service needs no `upstream`.
+[exports."SERVICE-ID"]
+type = "http-forward"
+
+[exports."SERVICE-ID".proxy]
+connect_allow = ["tcp:5900"]
+
+[exports."SERVICE-ID".proxy.options]
+connect = true
+```
+
+`http:connect` is an operation of its own, in the grant and in the token's scope.
+A grant for `http:invoke` opens nothing, and one for `http:connect` sends no
+HTTP request. A service may have both, with an `upstream` as well.
+
+A caller names the service in the headers it uses for requests, one device or a
+group, and gives its token in `Proxy-Authorization`:
+
+```sh
+curl --proxy https://relay.example.com -p http://localhost:8080/ \
+  --proxy-header "Proxy-Authorization: Bearer $TOKEN" \
+  --proxy-header "X-Exit-Node-ID: $DEVICE" --proxy-header "X-Service-ID: $SERVICE"
+```
+
+`connect-tcp` and `connect-udp` upgrades of HTTP/1.1 work here too, with the token
+in `Authorization`. A WebSocket has to offer the subprotocol `connect-tcp`, or
+`connect-udp` for datagrams, because a service may have WebSockets of its own at
+any path. Extended CONNECT over HTTP/2 is only for public addresses.
+
+The relay reads the grant again every ten seconds and ends the connection when it
+is gone, and when the token expires. Connections may hold half of the relay's
+`max_pending_operations` and half of a device's `max_pending_operations_per_owner`,
+and one caller half of the first, so requests and other callers keep their places. All relays of a cluster have to know
+`http:connect` before a service uses it: an older one that owns the device's
+session refuses the connection.
 
 ## Envoy as a client
 
@@ -201,8 +261,9 @@ kept for as long as both ends answer pings and not for an hour.
 | A UDP exchange without a datagram | 2 minutes |
 | A WebSocket whose client answers no ping | 80 seconds |
 | The same, while it still has bytes to take | 10 minutes |
+| An end that takes nothing of what waits for it, in any form | 10 minutes |
 | A client that is done sending, and nothing more from the target | 5 minutes |
-| An HTTP/2 connection at `bind` with nothing accepted on it | 30 seconds |
+| An HTTP/2 connection at `bind` without a connection in it, since the last one | 30 seconds |
 
 A connection that breaks on one side is reset on the other, so that a service
 never takes half of an upload for the whole.
@@ -218,6 +279,8 @@ relay:
 - **Throughput.** One connection carried about 1 MB/s with 200 ms between client
   and device. The window of a stream between relay and device sets that, as it does
   for everything at a public address; it is the same for CONNECT and WebSocket.
+  With the [wider windows](long-distance-links.md) for distant devices it carried
+  6.5 MB/s down and 4.6 MB/s up, and `scp` of 20 MB took 7 seconds in place of 23.
 - **An outage.** With the client's link cut for 12 seconds, connections of both
   forms went on.
 
@@ -238,7 +301,5 @@ that has them.
 ## Not there
 
 - CONNECT over HTTP/3.
-- CONNECT at the relay's [HTTP proxy](http-proxy.md), for callers with a token of
-  its OIDC issuer.
 - Credentials for a server that nobody signs in to.
 - Rules for one address of several on the same device: the file is for all of them.

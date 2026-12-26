@@ -1,5 +1,5 @@
-//! Runs [`crate::http_proxy::settings`] over three relays, so that every
-//! setting is used both at the relay that owns the device's session and
+//! Runs [`settings`] and [`connect`] over three relays, so that every setting
+//! and every connection is used both at the relay that owns the device's session and
 //! through one that forwards to it.
 
 use std::time::Duration;
@@ -8,12 +8,20 @@ use tokio::time::timeout;
 use tunnel_core::RotationConfig;
 
 use super::{ProductionCluster, STARTUP_TIMEOUT, finish_scenario_with_cleanup, push_cleanup_error};
-use crate::{Harness, HarnessError, HarnessOptions, Result, http_proxy::settings};
+use crate::{
+    Harness, HarnessError, HarnessOptions, Result,
+    http_proxy::{connect, settings},
+};
 
 /// Shorter than the cluster's signed membership records last.
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(50);
 
 pub(crate) async fn verify() -> Result<()> {
+    verify_one(false).await?;
+    verify_one(true).await
+}
+
+async fn verify_one(connects: bool) -> Result<()> {
     // The devices of [`settings`] keep the default rotation.
     let options = HarnessOptions::from_env()?.rotation(RotationConfig::default());
     let mut harness = timeout(STARTUP_TIMEOUT, Harness::start(options))
@@ -45,10 +53,13 @@ pub(crate) async fn verify() -> Result<()> {
             owner.consumer_addr()?,
             cluster.relay("relay-c")?.consumer_addr()?,
         ];
-        timeout(
-            SCENARIO_TIMEOUT,
-            settings::exercise(&harness, device_addr, &consumer_addrs),
-        )
+        timeout(SCENARIO_TIMEOUT, async {
+            if connects {
+                connect::exercise(&harness, device_addr, &consumer_addrs).await
+            } else {
+                settings::exercise(&harness, device_addr, &consumer_addrs).await
+            }
+        })
         .await
         .map_err(|_| HarnessError::Timeout("HTTP proxy settings scenario".into()))?
     }

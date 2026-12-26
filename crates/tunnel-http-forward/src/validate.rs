@@ -354,6 +354,7 @@ pub struct RequestPolicy {
     pub headers: HeaderPolicy,
     body_limit: u64,
     websockets: bool,
+    connect: bool,
 }
 
 impl RequestPolicy {
@@ -375,7 +376,22 @@ impl RequestPolicy {
             headers: HeaderPolicy::new(),
             body_limit,
             websockets: false,
+            connect: false,
         })
+    }
+
+    /// Accept [`Method::Connect`] at any path in origin form.
+    ///
+    /// This is reserved for the HTTP proxy profile.
+    pub(crate) fn allow_connect(&mut self) {
+        self.origin_form = true;
+        self.connect = true;
+    }
+
+    /// Whether this policy accepts [`Method::Connect`].
+    #[must_use]
+    pub const fn connects(&self) -> bool {
+        self.connect
     }
 
     /// Accept WebSocket openings: a `GET` with a `sec-websocket-key`, whose
@@ -403,7 +419,7 @@ impl RequestPolicy {
     /// none of its own: it lasts as long as both ends keep it.
     #[must_use]
     pub fn body_limit_for(&self, head: &RequestHead) -> u64 {
-        if self.opens_websocket(head) {
+        if self.opens_websocket(head) || head.method == Method::Connect {
             MAX_BODY_LIMIT
         } else {
             self.body_limit
@@ -462,7 +478,9 @@ impl RequestPolicy {
     }
 
     pub(crate) fn route_allowed(&self, method: Method, path: &str) -> bool {
-        if self.origin_form {
+        if method == Method::Connect {
+            self.connect
+        } else if self.origin_form {
             self.origin_form_methods.contains(&method)
         } else {
             self.routes
@@ -501,6 +519,7 @@ pub struct ResponsePolicy {
     pub headers: HeaderPolicy,
     body_limit: u64,
     websockets: bool,
+    connect: bool,
 }
 
 impl ResponsePolicy {
@@ -516,7 +535,19 @@ impl ResponsePolicy {
             headers: HeaderPolicy::new(),
             body_limit,
             websockets: false,
+            connect: false,
         })
+    }
+
+    pub(crate) fn allow_connect(&mut self) {
+        self.connect = true;
+    }
+
+    /// Whether a response that this policy accepted says that the connection
+    /// is open.
+    #[must_use]
+    pub fn connected(&self, head: &ResponseHead, request_method: Method) -> bool {
+        self.connect && request_method == Method::Connect && head.status == 200
     }
 
     #[must_use]
@@ -544,8 +575,8 @@ impl ResponsePolicy {
 
     /// The cumulative body limit for one accepted head.
     #[must_use]
-    pub fn body_limit_for(&self, head: &ResponseHead) -> u64 {
-        if self.opened_websocket(head) {
+    pub fn body_limit_for(&self, head: &ResponseHead, request_method: Method) -> u64 {
+        if self.opened_websocket(head) || self.connected(head, request_method) {
             MAX_BODY_LIMIT
         } else {
             self.body_limit
@@ -569,6 +600,24 @@ pub(crate) fn validate_websocket_request(
 }
 
 /// Only a 200 without a declared length can say that a WebSocket is open.
+/// A CONNECT has a path and nothing else: nobody else's headers belong to the
+/// connection.
+pub(crate) fn validate_connect_request(head: &RequestHead) -> Result<(), CodecError> {
+    if head.method != Method::Connect {
+        return Ok(());
+    }
+    if !head.query.is_empty() {
+        return Err(CodecError::InvalidQuery(QueryRule::NotPermitted));
+    }
+    if !head.headers.is_empty() {
+        return Err(header_error(HeaderRule::NotAllowed));
+    }
+    if head.body_length.is_some() {
+        return Err(CodecError::InvalidBodyLength);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_websocket_response(
     head: &ResponseHead,
     policy: &ResponsePolicy,

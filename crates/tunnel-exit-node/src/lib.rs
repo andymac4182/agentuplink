@@ -12,6 +12,7 @@
 /// The strict certificate-validity parser `doctor` and the supervisor share.
 pub mod certificate_validity;
 mod config;
+mod connect;
 /// A device that joined its relay with a connector token.
 pub mod connector;
 pub mod credentials;
@@ -28,6 +29,7 @@ mod http_proxy;
 mod m2_runtime;
 pub mod renewal;
 mod rotation_hooks;
+mod stream_body;
 /// The supervisor loop -- reconnect, backoff, credential pinning and export
 /// wiring -- shared by the CLI and embedding hosts (E1-07).
 pub mod supervisor;

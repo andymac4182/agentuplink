@@ -102,6 +102,7 @@ impl ProxyIngress {
             limits,
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),
+            connects: Arc::default(),
             peer: Some(Arc::clone(&relays.fixture.runtime)),
             consumer_upgrade_barrier: None,
             peer_admission_barrier: None,
@@ -241,7 +242,7 @@ fn member(device_id: Uuid, group: Uuid) -> ServiceSpec {
         service_id: proxy_service_id(),
         service_type: crate::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
         display_name: "peer exit wait group".to_owned(),
-        capabilities: group_capabilities(group)[0].clone(),
+        capabilities: group_capabilities(group, crate::http::exit_node_group::Ask::Http)[0].clone(),
         version: 2,
         active: true,
     }

@@ -70,6 +70,7 @@ tunnel-acp-export = { path = "../tunnel-acp-export" }
 tunnel-acp-fixture = { path = "../tunnel-acp-fixture" }
 tunnel-catalog = { path = "../tunnel-catalog" }
 tunnel-cluster = { path = "../tunnel-cluster" }
+tunnel-connector = { path = "../tunnel-connector" }
 tunnel-exit-node = { path = "../tunnel-exit-node" }
 # The M4 gate-4 gate speaks 9P2000.L on the wire itself, because the contract's
 # first certified consumer runtime is Node and there is no Rust client to reuse.

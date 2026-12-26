@@ -9,16 +9,13 @@ use std::{
     str::FromStr,
 };
 
-/// `POST` opens one stream to the [`Target`] in [`TARGET_HEADER`].  `200`
-/// means that the device opened it, `403` that its owner does not allow it,
-/// `502` that nothing answers there and `504` that it took too long.
-pub const CONNECT_PATH: &str = "/connect";
-
-/// Names the [`Target`], as `tcp:127.0.0.1:5900`.
-pub const TARGET_HEADER: &str = "uplink-target";
-
-/// Where a client asks for a target at a device's address, before the
-/// protocol, the host and the port (RFC 9298, section 2).
+/// Where a client asks for a target at a device's address, and where the
+/// relay asks the device for it, before the protocol, the host and the port
+/// (RFC 9298, section 2).
+///
+/// A device answers `200` once it has the connection, `403` if its owner does
+/// not allow it, `502` if nothing answers there, `503` if it has too many and
+/// `504` if it took too long.
 pub const TEMPLATE: &str = "/.well-known/masque/";
 
 /// The app that people sign in to for connecting through their devices.
@@ -184,6 +181,21 @@ impl Target {
         };
         format!("{TEMPLATE}{}/{host}/{}/", self.protocol.name(), self.port)
     }
+
+    /// What a path at a device's address asks for: nothing without a
+    /// protocol, and no target if the rest cannot be read.
+    #[must_use]
+    pub fn in_path(path: &str) -> Option<(Protocol, Option<Self>)> {
+        let (protocol, rest) = path.strip_prefix(TEMPLATE)?.split_once('/')?;
+        let protocol = Protocol::parse(protocol)?;
+        let target = || {
+            let (host, port) = rest.strip_suffix('/').unwrap_or(rest).split_once('/')?;
+            let host = percent_decoded(host)?;
+            // A zone is no part of an address that means the same elsewhere.
+            Self::new(protocol, &host, port.parse().ok()?).ok()
+        };
+        Some((protocol, target()))
+    }
 }
 
 impl FromStr for Target {
@@ -205,6 +217,21 @@ impl fmt::Display for Target {
             self.port
         )
     }
+}
+
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let digits = [bytes.next()?, bytes.next()?];
+            let digits = std::str::from_utf8(&digits).ok()?;
+            u8::from_str_radix(digits, 16).ok()?
+        } else {
+            byte
+        });
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// Addresses that no device opens for anyone, whatever its owner allows.
@@ -266,6 +293,8 @@ mod tests {
         assert!("tcp:5900".parse::<Target>().unwrap().host.is_this_device());
         let path = "udp:[::1]:53".parse::<Target>().unwrap().path();
         assert_eq!(path, "/.well-known/masque/udp/%3A%3A1/53/");
+        let (_, read) = Target::in_path(&path).unwrap();
+        assert_eq!(read.unwrap().to_string(), "udp:[::1]:53");
     }
 
     #[test]

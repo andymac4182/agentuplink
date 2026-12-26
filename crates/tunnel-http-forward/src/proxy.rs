@@ -77,6 +77,11 @@ pub struct Options {
     /// Carry WebSockets.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "core::ops::Not::not"))]
     pub websockets: bool,
+    /// Open connections to where a caller says, as far as the device's owner
+    /// allows ([`connect_policies`]).  A grant for `http:connect` is needed
+    /// too: one for HTTP requests opens nothing.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "core::ops::Not::not"))]
+    pub connect: bool,
     /// Carry `Cookie` and `Set-Cookie`.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "core::ops::Not::not"))]
     pub cookies: bool,
@@ -215,6 +220,10 @@ impl Options {
             request.allow_websockets();
             response.allow_websockets();
         }
+        if self.connect {
+            request.allow_connect();
+            response.allow_connect();
+        }
         Ok(())
     }
 }
@@ -297,6 +306,25 @@ pub fn policies(
     Ok(Profile { request, response })
 }
 
+/// The profile of a CONNECT alone, for a relay that has checked that the
+/// caller may open connections: nothing else passes under that check.
+///
+/// The head has the method `CONNECT`, the path
+/// `/.well-known/masque/{tcp|udp}/{host}/{port}/` and nothing else.  The
+/// device answers 200 once it has the connection, and from then on the two
+/// bodies are its two directions.
+///
+/// # Errors
+/// Never for these constants; the setters are fallible.
+pub fn connect_policies() -> Result<Profile, &'static str> {
+    let mut request = RequestPolicy::new(1).map_err(|_| "proxy connect profile is invalid")?;
+    request.allow_connect();
+    request.allow_http_version(HttpVersion::Http11);
+    let mut response = ResponsePolicy::new(1).map_err(|_| "proxy connect profile is invalid")?;
+    response.allow_connect();
+    Ok(Profile { request, response })
+}
+
 /// Opt a specific service into the singleton application credential.
 /// Call on both the owner and the device after checking local policy.
 ///
@@ -359,6 +387,52 @@ mod tests {
             &profile.response,
             Method::Get,
         )
+    }
+
+    #[test]
+    fn a_connect_needs_its_option_and_carries_nothing_but_its_path() {
+        let path = "/.well-known/masque/tcp/%3A%3A1/5900/";
+        let ask = |profile: &Profile, method, headers: &[(&str, &str)], query| {
+            request(profile, method, path, query, headers, HttpVersion::Http11)
+        };
+        let plain = policies(1, 1).unwrap();
+        assert!(ask(&plain, Method::Connect, &[], "").is_err());
+        let mut passes = plain.clone();
+        let options = Options {
+            pass_through: true,
+            websockets: true,
+            ..Options::default()
+        };
+        options.widen(&mut passes).unwrap();
+        assert!(ask(&passes, Method::Connect, &[], "").is_err());
+
+        let mut both = plain;
+        let options = Options {
+            connect: true,
+            ..Options::default()
+        };
+        options.widen(&mut both).unwrap();
+        assert!(ask(&both, Method::Get, &[], "").is_ok());
+        let alone = connect_policies().unwrap();
+        assert!(ask(&alone, Method::Get, &[], "").is_err());
+        for profile in [&both, &alone] {
+            let head = ask(profile, Method::Connect, &[], "").unwrap();
+            assert_eq!(profile.request.body_limit_for(&head), crate::MAX_BODY_LIMIT);
+            assert!(ask(profile, Method::Connect, &[], "a=b").is_err());
+            assert!(ask(profile, Method::Connect, &[("accept", "a")], "").is_err());
+            let mut open = ResponseHead {
+                status: 200,
+                headers: Vec::new(),
+                body_length: None,
+            };
+            let limit = |head: &ResponseHead, method| profile.response.body_limit_for(head, method);
+            assert_eq!(limit(&open, Method::Connect), crate::MAX_BODY_LIMIT);
+            assert_ne!(limit(&open, Method::Get), crate::MAX_BODY_LIMIT);
+            open.status = 403;
+            assert_ne!(limit(&open, Method::Connect), crate::MAX_BODY_LIMIT);
+        }
+        // What was written before there was such an option says the same.
+        assert!(!Options::default().connect);
     }
 
     #[test]
@@ -783,7 +857,7 @@ mod tests {
         let opened = response(&profile, &[accept]).unwrap();
         assert!(profile.response.opened_websocket(&opened));
         assert_eq!(
-            profile.response.body_limit_for(&opened),
+            profile.response.body_limit_for(&opened, Method::Get),
             crate::MAX_BODY_LIMIT
         );
         let refused = ResponseHead {

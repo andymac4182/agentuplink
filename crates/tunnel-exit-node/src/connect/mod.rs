@@ -1,4 +1,10 @@
-//! The end of a CONNECT: this device dials the target.
+//! The end of a CONNECT: this device dials the target (docs/connect.md).
+//!
+//! It comes as an exchange of the HTTP proxy whose two bodies are the
+//! connection, for a device that joined by itself and for one with a
+//! configuration alike.
+
+mod allow;
 
 use std::{
     io,
@@ -18,40 +24,76 @@ use http_body_util::BodyExt;
 use tokio::{
     io::{AsyncRead, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket},
-    sync::mpsc,
+    sync::{Semaphore, mpsc, watch},
     time::Instant,
 };
 use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
 use tunnel_connector::{
-    BoxError, Capsules, MAX_DATAGRAM, Piece, Protocol, TARGET_HEADER, Target, TunnelIo, datagram,
-    reader_body,
+    BoxError, Capsules, MAX_DATAGRAM, Piece, Protocol, Target, TunnelIo, datagram, reader_body,
 };
-use tunnel_http_bridge::ChannelBody;
+use tunnel_http_bridge::{BridgeConfig, ChannelBody, websocket};
+use tunnel_http_forward::proxy::connect_policies;
 
-use super::{
-    Shared,
-    allow::Refused,
-    handler::{DIAL_TIMEOUT, QueueBody, SyncBody, empty},
+pub(crate) use allow::follow;
+pub use allow::{Rule, Rules};
+
+use allow::Refused;
+
+use crate::{
+    http_forward::{HttpBody, HttpExport, HttpHandlerError},
+    stream_body::{QueueBody, SyncBody, empty},
 };
-use crate::http_forward::{HttpBody, HttpHandlerError};
 
 /// Connections for all who connect through this device, of the streams it
 /// takes.  The rest is for its service.
-pub(super) const MOST: usize = 40;
+const MOST: usize = 40;
+/// How long a target has to answer.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A UDP exchange has no end of its own.  As long as RFC 4787 asks of a NAT.
 const UDP_IDLE: Duration = Duration::from_secs(2 * 60);
 /// Answers that wait for the tunnel.  More are dropped, as a network does.
 const UDP_QUEUE: usize = 64;
 
-pub(super) async fn open(
-    shared: &Arc<Shared>,
+/// What opens connections, as far as the rules allow.
+pub(crate) struct Opener {
+    /// They may change while connections are open.
+    rules: watch::Receiver<Rules>,
+    places: Arc<Semaphore>,
+    /// Told what is opened and what is not.
+    note: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Opener {
+    pub(crate) fn new(
+        rules: watch::Receiver<Rules>,
+        note: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            rules,
+            places: Arc::new(Semaphore::new(MOST)),
+            note: Box::new(note),
+        })
+    }
+
+    /// A service that does nothing else.
+    pub(crate) fn export(self: Arc<Self>) -> Result<HttpExport, &'static str> {
+        let config = websocket::bridge_config(BridgeConfig::default());
+        Ok(HttpExport {
+            profile: Arc::new(connect_policies()?),
+            config: config.map_err(|_| "connect limits are invalid")?,
+            handler: Arc::new(move |request| -> crate::http_forward::HttpHandlerFuture {
+                let opener = self.clone();
+                Box::pin(async move { open(&opener, request).await })
+            }),
+        })
+    }
+}
+
+pub(crate) async fn open(
+    shared: &Arc<Opener>,
     request: Request<ChannelBody>,
 ) -> Result<Response<HttpBody>, HttpHandlerError> {
-    let target = request
-        .headers()
-        .get(TARGET_HEADER)
-        .and_then(|target| target.to_str().ok())
-        .and_then(|target| target.parse::<Target>().ok());
+    let target = Target::in_path(request.uri().path()).and_then(|(_, target)| target);
     let Some(target) = target else {
         return empty(StatusCode::BAD_REQUEST);
     };
@@ -77,11 +119,11 @@ pub(super) async fn open(
     let socket = match opened {
         Ok(socket) => socket,
         Err((status, why)) => {
-            shared.observer.note(&format!("connect {target}: {why}"));
+            (shared.note)(&format!("connect {target}: {why}"));
             return empty(status);
         }
     };
-    shared.observer.note(&format!("connect {target}: open"));
+    (shared.note)(&format!("connect {target}: open"));
 
     // Lives as long as the way back does.  Once the target has closed its side
     // the other one ends too, as Envoy has it: whether it closed one or both
@@ -102,7 +144,7 @@ pub(super) async fn open(
 }
 
 struct Open {
-    shared: Arc<Shared>,
+    shared: Arc<Opener>,
     target: Target,
     _place: tokio::sync::OwnedSemaphorePermit,
     _ended: DropGuard,
@@ -110,18 +152,17 @@ struct Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        self.shared
-            .observer
-            .note(&format!("connect {}: closed", self.target));
+        (self.shared.note)(&format!("connect {}: closed", self.target));
     }
 }
 
 /// End a connection once its owner takes the rule for it away.
-async fn end_when_not_allowed(shared: Arc<Shared>, target: Target, ended: CancellationToken) {
-    let mut rules = shared.rules.subscribe();
+async fn end_when_not_allowed(shared: Arc<Opener>, target: Target, ended: CancellationToken) {
+    let mut rules = shared.rules.clone();
     tokio::select! {
         () = ended.cancelled() => {}
-        _ = rules.wait_for(|rules| !rules.allows(&target)) => ended.cancel(),
+        // Rules that nobody can change any more stay as they are.
+        Ok(_) = rules.wait_for(|rules| !rules.allows(&target)) => ended.cancel(),
     }
 }
 

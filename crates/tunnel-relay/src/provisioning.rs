@@ -352,7 +352,8 @@ pub const PROVISIONABLE_SERVICE_TYPES: &str =
 /// its type's list is refused: the relay checks grants by exact name, so such
 /// an operation could never be asked for.
 const ECHO_OPERATIONS: &[&str] = &[crate::ECHO_OPERATION];
-const HTTP_FORWARD_OPERATIONS: &[&str] = &[crate::HTTP_FORWARD_OPERATION];
+const HTTP_FORWARD_OPERATIONS: &[&str] =
+    &[crate::HTTP_FORWARD_OPERATION, crate::HTTP_CONNECT_OPERATION];
 const FS_OPERATIONS: &[&str] = &[
     crate::FS_SESSION_OPERATION,
     crate::FS_READ_OPERATION,
@@ -526,6 +527,16 @@ pub(crate) fn service_capabilities(
                 options.validate().map_err(|problem| {
                     ProvisioningError::Records(format!("service.proxy_options: {problem}"))
                 })?;
+            }
+            // Neither says a thing without the other, so a record that has
+            // one of them is a mistake.
+            let connects = proxy_options.is_some_and(|options| options.connect);
+            if connects != service_operations.contains(crate::HTTP_CONNECT_OPERATION) {
+                return Err(ProvisioningError::Records(
+                    "a service opens connections with both the operation \"http:connect\" and \
+                     service.proxy_options.connect = true"
+                        .into(),
+                ));
             }
             if service.http_body_zstd && profile != tunnel_http_forward::proxy::PROFILE_ID {
                 return Err(ProvisioningError::Records(

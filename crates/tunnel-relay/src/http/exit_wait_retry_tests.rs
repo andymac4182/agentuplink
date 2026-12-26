@@ -391,7 +391,11 @@ async fn a_group_call_moves_to_another_exit_when_its_exit_recovers() {
         service_id: stage.service,
         service_type: crate::HTTP_FORWARD_SERVICE_TYPE.to_owned(),
         display_name: "exit-wait group".to_owned(),
-        capabilities: super::exit_node_group::group_capabilities(group)[0].clone(),
+        capabilities: super::exit_node_group::group_capabilities(
+            group,
+            super::exit_node_group::Ask::Http,
+        )[0]
+        .clone(),
         version: 2,
         active: true,
     };
