@@ -195,7 +195,7 @@ async fn no_other_token_and_no_other_path_leads_to_an_ai_provider() {
         (&home, token(&other, AI, &home.relay_url, 60)),
         (
             &home,
-            token(SECRET, "agentuplink-machine-git-v1", &home.relay_url, 60),
+            token(SECRET, "agentuplink-machine-access-v1", &home.relay_url, 60),
         ),
         (&home, token(SECRET, AI, &home.relay_url, -1)),
         (&home, token(SECRET, AI, &home.relay_url, 25 * 60 * 60)),

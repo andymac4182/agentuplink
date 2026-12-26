@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { DockerDriver, Manager, RedisStore, Vault, gitTicket, machinePass, serve, t3Settings, tellEnded } from "../../packages/machine-manager/src/index.ts";
+import { DockerDriver, Manager, RedisStore, Vault, accessTicket, machinePass, serve, t3Settings, tellEnded } from "../../packages/machine-manager/src/index.ts";
 import { PretendGitHub } from "../../packages/machine-manager/src/testing/github.ts";
 import { App } from "./app.mjs";
 import { until } from "./host.mjs";
@@ -91,7 +91,7 @@ try {
       env: { ...env, NODE_EXTRA_CA_CERTS: "/tmp/ca.pem", NODE_OPTIONS: "--require /tmp/route.cjs" },
       wait: Object.keys(files),
     }),
-    gitTicket: ({ id: machine, origin, user }, ticket, expiresAt) => gitTicket(
+    accessTicket: ({ id: machine, origin, user }, ticket, expiresAt) => accessTicket(
       secret, { origin, account: user, machine, expiresAt }, ticket,
     ),
     github: github.server,

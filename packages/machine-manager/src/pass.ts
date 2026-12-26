@@ -24,10 +24,17 @@ export function machinePass(secret: string, { origin, account, machine, expiresA
   return `${signed}@machine.invalid`;
 }
 
-/** What a machine swaps for a token of its repository, once. */
-export function gitTicket(secret: string, { origin, account, machine, expiresAt }: PassFor, ticket: string): string {
-  return sign(secret, 'agentuplink-machine-git-v1', origin, {
+/** What a machine swaps for its tokens, once. */
+export function accessTicket(secret: string, { origin, account, machine, expiresAt }: PassFor, ticket: string): string {
+  return sign(secret, 'agentuplink-machine-access-v1', origin, {
     account, machine, ticket, expires_at: Math.ceil(expiresAt / 1000),
+  });
+}
+
+/** What a machine shows with each request to an AI provider, while the run lasts that began at `run`. */
+export function aiToken(secret: string, { origin, account, machine, expiresAt }: PassFor, run: number): string {
+  return sign(secret, 'agentuplink-machine-ai-v1', origin, {
+    account, machine, run, expires_at: Math.floor(expiresAt / 1000),
   });
 }
 

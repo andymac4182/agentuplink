@@ -8,6 +8,9 @@ export interface Limits {
   runningPerUser: number | null;
   running: number | null;
   monthlyUsd: number | null;
+  /** In tokens of input, as `weigh` counts them (ai.ts). */
+  monthlyAiTokens: number | null;
+  monthlyAiTokensPerMachine: number | null;
 }
 
 export interface CustomerSettings {
@@ -25,7 +28,9 @@ export const DEFAULTS: Omit<CustomerSettings, 'image'> = {
   sizes: { standard: { cpus: 4, memoryGb: 8, diskGb: 20, arch: 'x64' } },
   repositories: [],
   worktreesPerMachine: 1,
-  limits: { runningPerUser: null, running: null, monthlyUsd: null },
+  limits: {
+    runningPerUser: null, running: null, monthlyUsd: null, monthlyAiTokens: null, monthlyAiTokensPerMachine: null,
+  },
   idleMinutes: 30,
   keepDays: 7,
 };
@@ -114,7 +119,9 @@ export function settingsOf(value: unknown): CustomerSettings {
   if (!Array.isArray(repositories) || repositories.length > 1000) {
     throw bad('repositories must be a list of at most 1000');
   }
-  const limits = fields(given['limits'] ?? {}, 'limits', ['runningPerUser', 'running', 'monthlyUsd']);
+  const limits = fields(given['limits'] ?? {}, 'limits', [
+    'runningPerUser', 'running', 'monthlyUsd', 'monthlyAiTokens', 'monthlyAiTokensPerMachine',
+  ]);
   return {
     sizes: Object.fromEntries(sizes.map(([name, size]) => {
       if (!NAME.test(name)) {
@@ -134,6 +141,8 @@ export function settingsOf(value: unknown): CustomerSettings {
       runningPerUser: limit(limits['runningPerUser'], 'runningPerUser'),
       running: limit(limits['running'], 'running'),
       monthlyUsd: amount(limits['monthlyUsd'], 'monthlyUsd'),
+      monthlyAiTokens: amount(limits['monthlyAiTokens'], 'monthlyAiTokens'),
+      monthlyAiTokensPerMachine: amount(limits['monthlyAiTokensPerMachine'], 'monthlyAiTokensPerMachine'),
     },
     idleMinutes: whole(given['idleMinutes'] ?? DEFAULTS.idleMinutes, 'idleMinutes', 5, 1440),
     keepDays: whole(given['keepDays'] ?? DEFAULTS.keepDays, 'keepDays', 1, 365),

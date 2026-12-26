@@ -3,8 +3,8 @@
  * once, and then serves it.
  *
  * `AGENTUPLINK_BOOT` is JSON with `join`, a pass that the relay takes once in
- * place of a person's yes, `env`, T3 Code's settings for the server, `git`, its
- * repository (git-access.mjs), and `wait`, files that have to be there first.
+ * place of a person's yes, `env`, T3 Code's settings for the server, `git`, what
+ * access.mjs has to know, and `wait`, files that have to be there first.
  * T3 Code never gets the account's sign-in.
  */
 
@@ -55,8 +55,8 @@ function holdGit() {
   if (boot.git === undefined || isEnding) {
     return;
   }
-  git = spawn(process.execPath, [join(import.meta.dirname, 'git-access.mjs'), 'serve'], {
-    env: { ...env, AGENTUPLINK_GIT: JSON.stringify(boot.git) }, stdio: 'inherit',
+  git = spawn(process.execPath, [join(import.meta.dirname, 'access.mjs'), 'serve'], {
+    env: { ...env, AGENTUPLINK_ACCESS: JSON.stringify(boot.git) }, stdio: 'inherit',
   });
   git.once('exit', () => setTimeout(holdGit, 1000));
 }

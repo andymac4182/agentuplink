@@ -238,7 +238,7 @@ async fn an_apps_requests_go_to_the_manager_with_who_asks() {
         "/v1/machines/other/pause".to_owned(),
         format!("/v1/machines/{MACHINE}/report"),
         format!("/internal/machines/{MACHINE}/report"),
-        format!("/internal/machines/{MACHINE}/token"),
+        format!("/internal/machines/{MACHINE}/access"),
     ] {
         let answer = bob.call(&home, "POST", &path, json!({})).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
@@ -378,18 +378,19 @@ async fn a_machine_shows_a_ticket_of_the_manager_for_its_repository() {
             "expires_at": chrono::Utc::now().timestamp() + seconds,
         });
         let ticket = signed(secret, purpose, &home.relay_url, &what);
-        let request = Request::post("/v1/machine-git").header("content-type", "application/json");
+        let request =
+            Request::post("/v1/machine-access").header("content-type", "application/json");
         tenant
             .send(request, &json!({ "ticket": ticket }).to_string())
             .await
     };
-    const GIT: &str = "agentuplink-machine-git-v1";
+    const GIT: &str = "agentuplink-machine-access-v1";
 
     manager.answers(StatusCode::OK, json!({"token": "for one repository"}));
     let answer = show(&home, SECRET, GIT, 60).await;
     assert_eq!(answer.json(), json!({"token": "for one repository"}));
     let heard = manager.next().await;
-    assert_eq!(heard.target, format!("/internal/machines/{MACHINE}/token"));
+    assert_eq!(heard.target, format!("/internal/machines/{MACHINE}/access"));
     assert_eq!(heard.body, json!({"ticket": "once"}));
     assert_eq!(heard.headers["x-agentuplink-account"], "acct_ann");
     assert_eq!(heard.headers["x-agentuplink-origin"], *home.relay_url);

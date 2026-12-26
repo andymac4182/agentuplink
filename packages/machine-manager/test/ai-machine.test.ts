@@ -1,0 +1,320 @@
+/**
+ * A machine asks an AI provider with a token of its own, by the door that the
+ * relay uses.  Who may, for how long, and what never gets out.
+ */
+
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
+import { type TestContext, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+import { type Caller, aiToken, anthropic, serve } from '../src/index.ts';
+import type { Limits } from '../src/customer.ts';
+import { PretendAnthropic } from '../src/testing/anthropic.ts';
+import { DAY, MINUTE, REDIS_URL, SETTINGS, World } from './support.ts';
+
+const SECRET = 'the relay and the manager know this one';
+
+/** Two customers, each with a key of their own, and what stands before the manager. */
+async function begin(t: TestContext) {
+  const provider = await PretendAnthropic.start();
+  const w = await World.start();
+  w.ai = {
+    ai: { anthropic: anthropic(provider.server) },
+    aiToken: ({ id, origin, user, runningSince = 0 }, expiresAt) => (
+      aiToken(SECRET, { origin, account: user, machine: id, expiresAt }, runningSince)
+    ),
+    lookAgainMs: 20,
+  };
+  w.open();
+  await w.setUp('bravo');
+  const give = async (tenant: string, key: string) => {
+    provider.keys.add(key);
+    const sealedKey = w.vault.seal(tenant, 'ai:anthropic', key);
+    await w.store.changeCustomer(tenant, (it) => ({ ...it, ai: { anthropic: { sealedKey, keyHint: '', checkedAt: 0 } } }));
+  };
+  await give('acme', 'key-of-acme');
+  await give('bravo', 'key-of-bravo');
+  const server = serve({ manager: new Proxy(w.manager, {
+    get: (_, name) => {
+      const found = Reflect.get(w.manager, name) as (...args: unknown[]) => unknown;
+      return found.bind(w.manager);
+    },
+  }), secret: SECRET });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.close();
+    server.closeAllConnections();
+    provider.stop();
+    await w.stop();
+  });
+
+  /** The manager swaps a ticket of the machine for its token. */
+  const tokens = new Map<string, string>();
+  w.provider.answers = async (command) => {
+    const [, program, what = '', shown] = command;
+    if (program !== '/opt/agentuplink/access.mjs') {
+      return { exitCode: 0, output: '{"unsaved":0}' };
+    }
+    if (what !== 'give' || shown === undefined) {
+      return { exitCode: 0, output: '{"checkout":"ready"}' };
+    }
+    const { id, user, tenant, ticket } = JSON.parse(shown) as Record<'id' | 'user' | 'tenant' | 'ticket', string>;
+    const got = await w.manager.takeAccess({ tenant, user }, id, ticket).catch(() => undefined);
+    if (got?.ai === undefined) {
+      tokens.delete(id);
+    } else {
+      tokens.set(id, got.ai.token);
+    }
+    return { exitCode: 0, output: JSON.stringify({ checkout: 'ready', hasAccess: got !== undefined }) };
+  };
+
+  /** As the relay does it: it believes nothing but the signature. */
+  const ask = async (
+    token: string | undefined, { tenant = 'acme', path = '/v1/messages?beta=true', body = {}, method = 'POST', signal }: {
+      tenant?: string; path?: string; body?: object; method?: string; signal?: AbortSignal;
+    } = {},
+  ): Promise<Response> => {
+    const [payload = '', signature] = (token ?? '').split('.');
+    const origin = `https://${tenant}.s1.example.com`;
+    const right = createHmac('sha256', SECRET).update(`agentuplink-machine-ai-v1\n${origin}\n${payload}`).digest('base64url');
+    const said = signature === right
+      ? JSON.parse(Buffer.from(payload, 'base64url').toString()) as { account: string; machine: string; run: number; expires_at: number }
+      : undefined;
+    if (said === undefined || w.now >= said.expires_at * 1000) {
+      return new Response('{}', { status: 401 });
+    }
+    return fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/internal/machines/${said.machine}/ai/anthropic${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${SECRET}`, 'content-type': 'application/json', 'x-agentuplink-tenant': tenant,
+        'x-agentuplink-origin': origin, 'x-agentuplink-account': said.account, 'x-agentuplink-run': String(said.run),
+      },
+      ...(method === 'GET' ? {} : { body: JSON.stringify({ model: 'm', stream: true, ...body }) }),
+      ...(signal === undefined ? {} : { signal }),
+    });
+  };
+  const running = async (caller: Caller): Promise<string> => {
+    const { id } = await w.running(caller);
+    await w.after(1000);
+    assert.ok(tokens.has(id));
+    return id;
+  };
+  const kind = async (answer: Response): Promise<string> => (
+    `${answer.status} ${((await answer.json()) as { error?: { type?: string } }).error?.type ?? ''}`
+  );
+  return { w, provider, tokens, ask, running, give, kind, ann: w.person('ann') };
+}
+
+const until = async (what: string, holds: () => boolean | Promise<boolean>): Promise<void> => {
+  for (let tries = 0; !await holds(); tries += 1) {
+    assert.ok(tries < 200, what);
+    await sleep(10);
+  }
+};
+
+describe('a machine and an AI provider', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is not set', concurrency: 8, timeout: 30_000 }, () => {
+  it('asks with its own token, and the provider gets the key of its own customer', async (t) => {
+    const { w, provider, tokens, ask, running, ann } = await begin(t);
+    const here = await running(ann);
+    const there = await running(w.person('zoe', 'bravo'));
+    assert.equal((await ask(tokens.get(here))).status, 200);
+    assert.equal((await ask(tokens.get(there), { tenant: 'bravo' })).status, 200);
+    assert.deepEqual(provider.asked.map(({ headers }) => headers['x-api-key']), ['key-of-acme', 'key-of-bravo']);
+    // At another customer's address it is nothing.
+    assert.equal((await ask(tokens.get(there))).status, 401);
+    assert.equal((await ask(tokens.get(here), { tenant: 'bravo' })).status, 401);
+    assert.equal(provider.asked.length, 2);
+    // Neither is anywhere that is kept, shown or handed to a provider of machines.
+    await until('it is counted', async () => (await w.store.aiTokens('acme', '2026-12', here)).all > 0);
+    const kept = JSON.stringify([
+      await w.store.machines('acme', null), await w.store.customer('acme'), await w.manager.customer(w.admin()),
+      await w.manager.list(w.admin(), true), w.logs, [...w.provider.held.values()],
+    ]);
+    for (const secret of ['key-of-acme', ...tokens.values()]) {
+      assert.ok(!kept.includes(secret));
+    }
+    assert.ok(kept.includes('ai_asked'));
+  });
+
+  it('is over with the run: a pause, a delete, and a run after that', async (t) => {
+    const { w, tokens, ask, running, provider, ann, kind } = await begin(t);
+    const id = await running(ann);
+    const first = tokens.get(id);
+    await w.manager.pause(ann, id);
+    // Not when the provider has paused it, but now.
+    assert.equal(await kind(await ask(first)), '401 authentication_error');
+    await w.after(1000);
+    assert.equal(await kind(await ask(first)), '401 authentication_error');
+    await w.manager.resume(ann, id);
+    assert.equal(await kind(await ask(first)), '401 authentication_error');
+    await w.after(2000);
+    await w.after(2000);
+    assert.equal((await w.one(ann, id)).state, 'running');
+    // One that somebody copied before the pause stays worth nothing.
+    assert.equal(await kind(await ask(first)), '401 authentication_error');
+    assert.notEqual(tokens.get(id), first);
+    assert.equal((await ask(tokens.get(id))).status, 200);
+    await w.manager.remove(ann, id, { confirmed: ['unsaved_work'] });
+    assert.equal(await kind(await ask(tokens.get(id))), '401 authentication_error');
+    assert.equal(provider.asked.length, 1);
+  });
+
+  it('cuts what goes on when the machine stops, its person leaves, or the key is taken away or replaced', async (t) => {
+    const { w, tokens, ask, running, provider, give, ann } = await begin(t);
+    provider.pauseMs = 300;
+    const ways: Record<string, (id: string) => Promise<unknown>> = {
+      pause: (id) => w.manager.pause(ann, id),
+      delete: (id) => w.manager.remove(ann, id, { confirmed: ['unsaved_work'] }),
+      replaced: () => give('acme', 'key-of-acme-2'),
+      'taken away': () => w.store.changeCustomer('acme', ({ ai: _, ...it }) => it),
+      left: () => w.manager.personLeft('acme', 'ann'),
+    };
+    for (const [name, end] of Object.entries(ways)) {
+      await give('acme', 'key-of-acme');
+      const id = await running(ann);
+      const answer = await ask(tokens.get(id));
+      const reader = answer.body?.getReader() ?? assert.fail();
+      await reader.read();
+      const asked = provider.asked.at(-1) ?? assert.fail();
+      const began = performance.now();
+      await end(id);
+      await assert.rejects(async () => { while (!(await reader.read()).done); }, () => true, name);
+      await until(`${name}: the provider hears of it`, () => asked.isLeft);
+      assert.ok(performance.now() - began < 1500, name);
+    }
+  });
+
+  it('uses a new key from the next question on, and says what is wrong with an old one', async (t) => {
+    const { w, tokens, ask, running, provider, give, kind, ann } = await begin(t);
+    const id = await running(ann);
+    await give('acme', 'key-of-acme-2');
+    await ask(tokens.get(id));
+    assert.equal(provider.asked.at(-1)?.headers['x-api-key'], 'key-of-acme-2');
+    provider.keys.clear();
+    const refused = await ask(tokens.get(id));
+    // Not 401, which would have Claude Code ask for another token and try for ever.
+    assert.equal(refused.status, 403);
+    assert.match(await refused.text(), /An admin has to give a new one/u);
+    await w.store.changeCustomer('acme', ({ ai: _, ...it }) => it);
+    assert.equal(await kind(await ask(tokens.get(id))), '403 permission_error');
+    // The machine hears that it is over, so its person can sign in themselves.
+    await w.manager.report('acme', id, { busy: true });
+    for (let minute = 0; minute < 41; minute += 1) {
+      await w.after(MINUTE);
+      await w.manager.report('acme', id, { busy: true });
+    }
+    assert.ok(!tokens.has(id));
+  });
+
+  it('stops at a limit, whoever set it, and counts what went on when it was reached', async (t) => {
+    const { w, tokens, ask, running, provider, kind, ann } = await begin(t);
+    const limit = (limits: Partial<Limits>) => w.manager.changeSettings(w.admin(), { ...SETTINGS, limits });
+    const [one, two] = [await running(ann), await running(w.person('bob'))];
+    // 100 of input, 20 kept, 1000 read back and 10 of output.
+    const each = Math.ceil(100 + 25 + 100 + 50);
+    const used = async (id: string) => w.store.aiTokens('acme', '2026-12', id);
+    await limit({ monthlyAiTokensPerMachine: each + 1 });
+    for (const count of [1, 2]) {
+      assert.equal((await (await ask(tokens.get(one))).text()).includes('message_stop'), true);
+      await until('it is counted', async () => (await used(one)).machine === count * each);
+    }
+    assert.equal(await kind(await ask(tokens.get(one))), '403 permission_error');
+    assert.equal((await ask(tokens.get(two))).status, 200);
+    await until('it is counted', async () => (await used(two)).all === 3 * each);
+    await limit({ monthlyAiTokens: 3 * each });
+    assert.equal(await kind(await ask(tokens.get(two))), '403 permission_error');
+    await limit({});
+    assert.equal((await ask(tokens.get(two))).status, 200);
+    // The next month begins with nothing.
+    w.now = Date.UTC(2027, 0, 1);
+    await limit({ monthlyAiTokens: 1 });
+    assert.equal((await used(one)).all, 4 * each);
+    assert.equal((await w.store.aiTokens('acme', '2027-01', one)).all, 0);
+    assert.equal(provider.asked.length, 4);
+  });
+
+  it('keeps a machine running while its agent only waits for an answer', async (t) => {
+    const { w, tokens, ask, running, provider, ann } = await begin(t);
+    const id = await running(ann);
+    provider.pauseMs = 100_000;
+    const leaves = new AbortController();
+    const answer = await ask(tokens.get(id), { signal: leaves.signal });
+    for (let minute = 0; minute < 50; minute += 1) {
+      await w.after(MINUTE);
+      await sleep(40);
+    }
+    assert.equal((await w.one(ann, id)).state, 'running');
+    leaves.abort();
+    await answer.body?.cancel().catch(() => {});
+    await until('the provider hears of it', () => provider.asked[0]?.isLeft === true);
+    for (let minute = 0; minute < 33; minute += 1) {
+      await w.after(MINUTE);
+    }
+    assert.equal((await w.one(ann, id)).state, 'paused');
+  });
+
+  it('a question that nobody told of keeps a clean machine that was to be deleted', async (t) => {
+    const { w, tokens, ask, running, ann } = await begin(t);
+    const id = await running(ann);
+    await w.after(MINUTE);
+    const { answers } = w.provider;
+    let asked: Promise<Response> | undefined;
+    // The look finds nothing, and the agent begins right then.
+    w.provider.answers = async (command, on) => {
+      if (command[1] !== '/opt/agentuplink/access.mjs' && asked === undefined) {
+        asked = ask(tokens.get(id));
+        await (await asked).text();
+      }
+      return answers?.(command, on) ?? { exitCode: 1, output: '' };
+    };
+    await w.manager.remove(ann, id).catch(() => {});
+    await w.after(MINUTE);
+    assert.equal((await asked)?.status, 200);
+    assert.equal(w.provider.held.size, 1);
+    assert.notEqual((await w.one(ann, id)).state, 'deleted');
+  });
+
+  it('asks nothing that is not for machines, and not too much at once', async (t) => {
+    const { tokens, ask, running, provider, kind, ann } = await begin(t);
+    const id = await running(ann);
+    const token = tokens.get(id);
+    for (const [method, path] of [
+      ['POST', '/v1/messages/batches'], ['POST', '/v1/files'], ['GET', '/v1/organizations/me'], ['DELETE', '/v1/messages'],
+      ['POST', '/v1/complete'], ['GET', '/v1/files'],
+    ] as const) {
+      assert.equal(await kind(await ask(token, { method, path })), '404 not_found_error', path);
+    }
+    assert.equal(provider.asked.length, 0);
+    assert.equal((await ask(token, { method: 'GET', path: '/v1/models?limit=1' })).status, 200);
+    provider.pauseMs = 300;
+    const answers = await Promise.all(Array.from({ length: 80 }, () => ask(token)));
+    const statuses = answers.map(({ status }) => status);
+    assert.equal(statuses.filter((it) => it === 200).length, 64);
+    assert.equal(statuses.filter((it) => it === 429).length, 16);
+    await Promise.all(answers.map((it) => it.text()));
+    provider.pauseMs = 0;
+    assert.equal((await ask(token)).status, 200);
+  });
+
+  it('gets another token before its own ends', async (t) => {
+    const { w, tokens, ask, running, ann } = await begin(t);
+    const id = await running(ann);
+    const all = new Set<string>();
+    for (let minute = 0; minute < 130; minute += 1) {
+      await w.manager.report('acme', id, { busy: true });
+      await w.after(MINUTE);
+      const token = tokens.get(id);
+      all.add(token ?? '');
+      if (minute % 10 === 0) {
+        assert.equal((await ask(token)).status, 200, `at ${minute}`);
+      }
+    }
+    assert.equal(all.size, 4);
+    w.now += DAY;
+    assert.deepEqual(await Promise.all([...all].map(async (it) => (await ask(it)).status)), [401, 401, 401, 401]);
+  });
+});

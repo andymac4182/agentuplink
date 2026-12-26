@@ -32,6 +32,8 @@ export interface Tokens {
 }
 
 export interface AiProvider {
+  /** As people know it. */
+  title: string;
   /** Where it is, without a slash at its end. */
   server: string;
   mayAsk(method: string, path: string): boolean;
@@ -44,12 +46,13 @@ export interface AiProvider {
 }
 
 /** `token`: another one may do.  `stopped`: nothing will, until a person does something. */
-export type Refusal = 'token' | 'stopped' | 'limit' | 'unknown' | 'too_large' | 'unavailable';
+export type Refusal = 'token' | 'stopped' | 'limit' | 'busy' | 'unknown' | 'too_large' | 'unavailable';
 
 const ANTHROPIC_ERRORS = {
   token: [401, 'authentication_error'],
   stopped: [403, 'permission_error'],
   limit: [403, 'permission_error'],
+  busy: [429, 'rate_limit_error'],
   unknown: [404, 'not_found_error'],
   too_large: [413, 'request_too_large'],
   unavailable: [503, 'overloaded_error'],
@@ -66,6 +69,7 @@ function numbers(from: unknown): Record<string, number> {
 
 export function anthropic(server = 'https://api.anthropic.com'): AiProvider {
   return {
+    title: 'Anthropic',
     server,
     mayAsk: (method, path) => ANTHROPIC_MAY.has(`${method} ${path}`),
     credentials: (key) => ({ 'x-api-key': key }),
@@ -173,8 +177,46 @@ export interface Passed {
   isCut: boolean;
 }
 
+/** Said to the machine in the provider's own way. */
+export class AiRefused extends Error {
+  readonly kind: Refusal;
+
+  constructor(kind: Refusal, message: string) {
+    super(message);
+    this.name = 'AiRefused';
+    this.kind = kind;
+  }
+}
+
 /** The provider does not take the customer's key. */
 export class KeyRefused extends Error {}
+
+/**
+ * Answers without the provider.  The question is read to its end first, as far
+ * as it comes: whoever still sends one does not listen.
+ */
+export async function answerInFull(
+  request: IncomingMessage, response: ServerResponse, status: number, body: unknown,
+): Promise<void> {
+  if (response.headersSent || response.destroyed) {
+    response.destroy();
+    return;
+  }
+  if (!request.readableEnded && !request.destroyed) {
+    await new Promise<void>((resolve) => {
+      const enough = setTimeout(resolve, 10 * SECOND);
+      for (const event of ['end', 'close', 'error']) {
+        request.once(event, () => {
+          clearTimeout(enough);
+          resolve();
+        });
+      }
+      request.resume();
+    });
+  }
+  response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  response.end(JSON.stringify(body));
+}
 
 const TO_PROVIDER = /^(?:accept|content-type|content-length|user-agent|anthropic-.*|x-claude-code-.*)$/u;
 /** Not whose account the key is of. */

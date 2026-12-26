@@ -2,7 +2,7 @@
 
 import { randomBytes } from 'node:crypto';
 
-import { type Caller, type GitHubServer, Manager, type MachineView, RedisStore, Vault } from '../src/index.ts';
+import { type Caller, type GitHubServer, Manager, type MachineView, type ManagerOptions, RedisStore, Vault } from '../src/index.ts';
 import { FakeDriver, FakeProvider } from '../src/testing/index.ts';
 
 export const REDIS_URL = process.env['TEST_REDIS_URL'];
@@ -22,6 +22,7 @@ export class World {
   readonly ended: string[] = [];
   relayAnswers = true;
   github?: GitHubServer;
+  ai: Pick<ManagerOptions, 'ai' | 'aiToken' | 'lookAgainMs'> = {};
   readonly namespace: string;
   readonly vault = new Vault(randomBytes(32));
   readonly store: RedisStore;
@@ -56,7 +57,8 @@ export class World {
       installation: 'test',
       drivers: { fake: { needsKey: true, open: (key) => wrap(new FakeDriver(this.provider, key)) } },
       boot: ({ id }, git) => JSON.stringify({ machine: id, git }),
-      gitTicket: ({ id, user }, ticket, expiresAt) => JSON.stringify({ id, user, ticket, expiresAt }),
+      accessTicket: ({ id, user, tenant }, ticket, expiresAt) => JSON.stringify({ id, user, tenant, ticket, expiresAt }),
+      ...this.ai,
       ...(this.github === undefined ? {} : { github: this.github }),
       ended: async ({ origin, environmentId }) => {
         if (!this.relayAnswers) {

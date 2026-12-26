@@ -87,7 +87,7 @@ T3 Code and the connector. Its build folder needs a Linux build of T3 Code from
 server, and the `tunnel-exit-node` of this repository:
 
 ```sh
-cp packages/machine-manager/machine/{Dockerfile,start.mjs,git-access.mjs} target/debug/tunnel-exit-node "$BUILD"
+cp packages/machine-manager/machine/{Dockerfile,start.mjs,access.mjs} target/debug/tunnel-exit-node "$BUILD"
 docker build -t agentuplink-t3-machine "$BUILD"      # which also has t3/, unpacked
 TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379 \
   node scripts/t3-connect/machine.mjs agentuplink-t3-machine
@@ -145,9 +145,9 @@ GitHub accounts. So list only repositories that the whole team may have.
 
 - The manager signs a *ticket* and hands it to the machine through the provider. It works once
   and for a minute, so one that a provider logs is worth nothing. The machine shows it at the
-  customer's own address (`POST /v1/machine-git`), the relay checks who signed it, and the
+  customer's own address (`POST /v1/machine-access`), the relay checks who signed it, and the
   manager asks GitHub for the token only then.
-- [`git-access.mjs`](../packages/machine-manager/machine/git-access.mjs) holds the token, and
+- [`access.mjs`](../packages/machine-manager/machine/access.mjs) holds the token, and
   git asks it, as a credential helper, for this one repository. The next token comes after 40
   minutes, while the old one still works.
 - Before a pause, after the look for unsaved work, and before a delete, the machine ends its

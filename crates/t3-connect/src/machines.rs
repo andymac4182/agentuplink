@@ -2,7 +2,7 @@
 //! of them.  An app's request goes on to the machine manager with who asks,
 //! which is checked here, and a machine's link is told to it.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -14,7 +14,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use http::{HeaderValue, Method, Request, StatusCode, Uri, header};
-use http_body_util::Limited;
+use http_body_util::{BodyExt, Limited};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tunnel_public::{
@@ -40,7 +40,7 @@ struct Ended {
     ended: String,
 }
 
-/// What a machine shows to reach its repository.
+/// What a machine shows for its tokens.
 #[derive(Deserialize)]
 struct Shown {
     ticket: String,
@@ -88,7 +88,7 @@ pub(crate) fn router() -> Router<Arc<App>> {
             get(pass_on).put(pass_on).delete(pass_on),
         )
         .route("/v1/machine-ended", post(ended))
-        .route("/v1/machine-git", post(git))
+        .route("/v1/machine-access", post(access))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(from_fn(finish_machines))
         // An answer goes on for minutes, and no browser asks for one.
@@ -310,12 +310,12 @@ async fn ended(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, Fai
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// A machine swaps a ticket for a token of its repository.  Nobody is signed
+/// A machine swaps a ticket for its tokens.  Nobody is signed
 /// in: the manager signed the ticket, gave it to that machine and takes it once.
-async fn git(State(app): State<Arc<App>>, body: Bytes) -> Response {
+async fn access(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let shown = serde_json::from_slice::<Shown>(&body).ok().and_then(|it| {
         let machines = app.service.machines.as_ref()?;
-        machines.read_git(&app.origin, &it.ticket, Utc::now().timestamp())
+        machines.read_access(&app.origin, &it.ticket, Utc::now().timestamp())
     });
     let (Some(shown), Some(manager)) = (shown, manager(&app)) else {
         return refusal(
@@ -330,7 +330,7 @@ async fn git(State(app): State<Arc<App>>, body: Bytes) -> Response {
         account: &shown.account,
         admin: false,
     };
-    let target = format!("/internal/machines/{}/token", shown.machine);
+    let target = format!("/internal/machines/{}/access", shown.machine);
     let body = json!({ "ticket": shown.ticket }).to_string().into();
     answer_of(manager, asker, Method::POST, &target, body).await
 }
@@ -347,6 +347,7 @@ async fn ai(
         machines.read_ai(&app.origin, token, Utc::now().timestamp())
     });
     let (Some(token), Some(manager)) = (token, manager(&app)) else {
+        read_out(request.into_body()).await;
         // Claude Code asks for another token then, and tries again.
         return ai_refusal(
             StatusCode::UNAUTHORIZED,
@@ -402,6 +403,13 @@ async fn ai(
             )
         }
     }
+}
+
+/// Whoever still sends their question does not listen for the answer.
+async fn read_out(body: Body) {
+    let mut body = Limited::new(body, MAX_AI_BODY);
+    let read = async { while let Some(Ok(_)) = body.frame().await {} };
+    let _ = tokio::time::timeout(Duration::from_secs(10), read).await;
 }
 
 /// Neither the machine's token nor what is about the connection to the relay.

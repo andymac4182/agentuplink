@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 /**
- * Git on a cloud machine: fetches its repository once, and answers git with a
- * token for that repository alone.
+ * What a cloud machine may reach: its repository, which this fetches once, and
+ * its customer's AI provider.  Git gets a token for that repository alone, and
+ * Claude Code one of this machine, which the customer's key is put to elsewhere.
  *
- *   serve          runs beside T3 Code and holds the token, in memory only
- *   give [TICKET]  from the manager: swaps the ticket for a token, says how far it is
- *   forget         from the manager, before a pause: ends the token at GitHub too
+ *   serve          runs beside T3 Code and holds the tokens, in memory only
+ *   give [TICKET]  from the manager: swaps the ticket for tokens, says how far it is
+ *   forget         from the manager, before a pause: ends git's token at GitHub too
  *   get            from git, which takes this for a credential helper
+ *   ai             from Claude Code, as its `apiKeyHelper`
  *
  * A ticket works once and for a minute, so one that shows up in a provider's log
  * is worth nothing.  Whatever runs on the machine as this user can ask for the
- * token, as git does: it is for that repository only, and for an hour at most.
+ * tokens, as git and Claude Code do.  They are for that repository only, and for
+ * as long as this machine runs, and for an hour at most.
  */
 
 import { spawn } from 'node:child_process';
@@ -21,11 +24,13 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const STATE = join(homedir(), '.agentuplink');
-const SOCKET = join(STATE, 'git.sock');
+const SOCKET = join(STATE, 'access.sock');
 const FETCHED = join(STATE, 'fetched');
 const WORKSPACE = '/workspace';
 const T3_CODE = 'http://127.0.0.1:3773/.well-known/t3/environment';
 const ANSWER_WITHIN_MS = 15_000;
+/** Goes before whatever a repository says, which could send the token elsewhere. */
+const CLAUDE_CODE = '/etc/claude-code/managed-settings.json';
 
 /** One question and one answer, each a line of JSON. */
 async function ask(question) {
@@ -63,11 +68,16 @@ async function credential() {
 }
 
 class Holder {
-  /** `origin`: the customer's own address.  `url`, `branch`: what to fetch.  `waits`: a token is to come. */
-  constructor({ origin, url, branch, waits }) {
-    Object.assign(this, { origin, url, branch, waits });
+  /**
+   * `origin`: the customer's own address.  `url`, `branch`: what to fetch.
+   * `waits`: git's token is to come.  `ai`: so is one for the AI provider.
+   */
+  constructor({ origin, url, branch, waits, ai = false }) {
+    Object.assign(this, { origin, url, branch, waits, waitsForAi: ai });
+    this.setUpAi(ai);
     this.checkout = existsSync(FETCHED) ? 'ready' : 'waiting';
     this.access = undefined;
+    this.ai = undefined;
     this.listeners = [];
   }
 
@@ -77,7 +87,7 @@ class Holder {
   }
 
   async give(ticket) {
-    const response = await fetch(`${this.origin}/v1/machine-git`, {
+    const response = await fetch(`${this.origin}/v1/machine-access`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ ticket }),
@@ -86,18 +96,55 @@ class Holder {
     });
     const said = await response.json();
     if (response.ok) {
-      const before = this.access;
-      this.access = said;
-      await this.end(before);
+      this.ai = said.ai;
+      this.setUpAi(said.ai !== undefined);
+      if (said.isPart !== true) {
+        const before = this.access;
+        this.access = said.git;
+        await this.end(before);
+      }
     }
     this.waits = false;
+    this.waitsForAi = false;
     this.listeners.splice(0).forEach((resolve) => resolve());
-    return response.ok;
+    return response.ok && said.isPart !== true;
+  }
+
+  /** Without a key of the customer's, whoever uses the machine can sign in to Claude Code themselves. */
+  setUpAi(isThere) {
+    const settings = {
+      apiKeyHelper: `${process.execPath} ${import.meta.filename} ai`,
+      env: {
+        ANTHROPIC_BASE_URL: `${this.origin}/v1/machine-ai/anthropic`,
+        // Nor may a repository name another service, which would get the token too.
+        ...Object.fromEntries(['BEDROCK', 'VERTEX', 'FOUNDRY', 'ANTHROPIC_AWS'].map((it) => [`CLAUDE_CODE_USE_${it}`, '0'])),
+        DISABLE_AUTOUPDATER: '1',
+      },
+    };
+    try {
+      if (isThere) {
+        writeFileSync(`${CLAUDE_CODE}.new`, JSON.stringify(settings, undefined, 2));
+        renameSync(`${CLAUDE_CODE}.new`, CLAUDE_CODE);
+      } else {
+        rmSync(CLAUDE_CODE, { force: true });
+      }
+    } catch (error) {
+      // An image without a place for it.
+      console.error(`Claude Code was not set up: ${error.code}`);
+    }
+  }
+
+  async aiToken() {
+    if (this.ai === undefined && this.waitsForAi) {
+      await this.settled(30_000);
+    }
+    return this.ai === undefined || Date.now() >= this.ai.expiresAt ? {} : { token: this.ai.token };
   }
 
   async forget() {
     const { access } = this;
     this.access = undefined;
+    this.ai = undefined;
     return this.end(access);
   }
 
@@ -124,7 +171,10 @@ class Holder {
     return this.access === undefined || Date.now() >= this.access.expiresAt ? {} : { token: this.access.token };
   }
 
-  async answer({ give, forget, get }) {
+  async answer({ give, forget, get, ai }) {
+    if (ai !== undefined) {
+      return this.aiToken();
+    }
     if (get !== undefined) {
       return this.get(get);
     }
@@ -195,8 +245,8 @@ async function run(command, options) {
 const git = (...options) => run('git', options);
 
 async function serve() {
-  const about = JSON.parse(process.env.AGENTUPLINK_GIT);
-  delete process.env.AGENTUPLINK_GIT;
+  const about = JSON.parse(process.env.AGENTUPLINK_ACCESS);
+  delete process.env.AGENTUPLINK_ACCESS;
   const holder = new Holder(about);
   mkdirSync(STATE, { recursive: true, mode: 0o700 });
   if (existsSync(SOCKET)) {
@@ -240,6 +290,16 @@ switch (what) {
     // Without a token git asks for none either, and a public repository needs none.
     await credential().catch(() => {});
     break;
+  case 'ai': {
+    const { token } = await ask({ ai: true }).catch(() => ({}));
+    if (token === undefined) {
+      console.error('This machine has no way to the AI provider now.');
+      process.exitCode = 1;
+    } else {
+      process.stdout.write(token);
+    }
+    break;
+  }
   default:
     // `store` and `erase`: there is nothing to keep.
 }

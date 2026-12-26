@@ -33,7 +33,7 @@ use crate::{config, digest::from_base64url};
 const DOMAIN: &str = "@machine.invalid";
 const PASS: &str = "agentuplink-machine-pass-v1";
 const ENDED: &str = "agentuplink-machine-ended-v1";
-const GIT: &str = "agentuplink-machine-git-v1";
+const ACCESS: &str = "agentuplink-machine-access-v1";
 const AI: &str = "agentuplink-machine-ai-v1";
 /// The manager gives them an hour.
 const LONGEST_SECONDS: i64 = 24 * 60 * 60;
@@ -67,11 +67,11 @@ pub struct MachineEnded {
     pub expires_at: i64,
 }
 
-/// What a machine shows for access to its repository.  The manager takes the
+/// What a machine shows for the tokens that it may have.  The manager takes the
 /// ticket in it once.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct GitTicket {
+pub struct AccessTicket {
     pub account: String,
     pub machine: String,
     pub ticket: String,
@@ -285,10 +285,10 @@ impl Machines {
         holds(ended.expires_at, now).then_some(ended)
     }
 
-    /// As [`Self::read`], for a machine that wants to reach its repository.
+    /// As [`Self::read`], for a machine that wants its tokens.
     #[must_use]
-    pub fn read_git(&self, origin: &str, said: &str, now: i64) -> Option<GitTicket> {
-        let ticket: GitTicket = self.signed(GIT, origin, said)?;
+    pub fn read_access(&self, origin: &str, said: &str, now: i64) -> Option<AccessTicket> {
+        let ticket: AccessTicket = self.signed(ACCESS, origin, said)?;
         holds(ticket.expires_at, now).then_some(ticket)
     }
 

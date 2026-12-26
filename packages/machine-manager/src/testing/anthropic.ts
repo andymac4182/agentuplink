@@ -148,7 +148,7 @@ export class PretendAnthropic {
       }
       response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...more })}\n\n`);
       if (this.pauseMs > 0) {
-        await sleep(this.pauseMs);
+        await sleep(this.pauseMs, undefined, { ref: false });
       }
     }
     asked.isDone = true;

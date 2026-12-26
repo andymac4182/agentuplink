@@ -1,18 +1,20 @@
-/** What the manager and a machine say to each other about its repository (machine/git-access.mjs). */
+/** What the manager and a machine say to each other about its repository (machine/access.mjs). */
 
 /** Where a machine image has it. */
-export const GIT_ACCESS: readonly string[] = ['node', '/opt/agentuplink/git-access.mjs'];
+export const MACHINE_ACCESS: readonly string[] = ['node', '/opt/agentuplink/access.mjs'];
 
 /** `no_access`: there is no such repository for this customer's GitHub App. */
 export type Checkout = 'waiting' | 'ready' | 'no_access' | 'failed';
 
-/** What a machine needs to know to fetch its repository. */
-export interface GitBoot {
+/** What a machine needs to know to fetch its repository, and to use its customer's AI key. */
+export interface AccessBoot {
   origin: string;
   url: string;
   branch?: string;
   /** A token is on its way, so there is no point in trying before. */
   waits: boolean;
+  /** So is one for an AI provider. */
+  ai?: true;
 }
 
 export interface GitSaid {
