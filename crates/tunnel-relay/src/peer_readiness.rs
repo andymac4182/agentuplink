@@ -339,6 +339,8 @@ struct RequiredRoute {
     state: PeerProbeState,
     /// When the last probe found the peer there, with room or without.
     last_probe: Option<Instant>,
+    /// The same, and a later failure does not end it.
+    answered: Option<Instant>,
     available_capacity: Option<usize>,
     /// The approved SPKI digest the last successful probe authenticated, when
     /// the prober reported it.
@@ -759,6 +761,7 @@ impl RouteTable {
                             PeerProbeState::Reachable | PeerProbeState::CapacityExhausted
                         )
                         .then(Instant::now);
+                        required.answered = required.last_probe.or(required.answered);
                         required.available_capacity = match probe {
                             PeerProbeState::Reachable => Some(1),
                             PeerProbeState::CapacityExhausted => Some(0),
@@ -966,6 +969,7 @@ impl RouteTable {
             let previous = installed.filter(|previous| previous.survives(&target));
             let route_state = previous.map_or(untried, |previous| previous.state);
             let last_probe = previous.and_then(|previous| previous.last_probe);
+            let answered = previous.and_then(|previous| previous.answered);
             let available_capacity = previous.and_then(|previous| previous.available_capacity);
             let proven_spki = previous.and_then(|previous| previous.proven_spki.clone());
             // Absence evidence follows the same rule as probe evidence: it
@@ -981,6 +985,7 @@ impl RouteTable {
                 target,
                 state: route_state,
                 last_probe,
+                answered,
                 available_capacity,
                 proven_spki,
                 marks,
@@ -1089,6 +1094,24 @@ impl RouteTable {
                 .available_capacity
                 .is_some_and(|available| available >= self.required_capacity)
     }
+}
+
+/// How long after a peer last answered a probe a request waits for the way to
+/// it to come back.  Most breaks of a link are over by then, and a request for
+/// a peer that stays away longer is refused at once again.
+const WAY_LOST_LATELY: Duration = Duration::from_secs(12);
+
+/// What this relay knows of the way to a peer that it refuses requests for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WayTo {
+    /// Nothing speaks against another try.
+    Open,
+    /// The peer answered a moment ago and may do so again.
+    LostLately,
+    /// The peer has not answered for a while.
+    Lost,
+    /// The peer has stopped, or its beacon has lapsed.
+    Gone,
 }
 
 /// Why requests for a peer are refused without a dial.
@@ -1757,6 +1780,27 @@ impl PeerReadiness {
     /// Tells of every published change to the routes.
     pub(crate) fn route_changes(&self) -> watch::Receiver<impl Sized + use<>> {
         self.shared.table.subscribe()
+    }
+
+    /// The way to `node_id`, for a request that was refused for want of one.
+    pub(crate) fn way_to(&self, node_id: &str) -> WayTo {
+        let table = self.current_table();
+        let route = (table.routes.values()).find(|route| route.target.node_id == node_id);
+        let Some(route) = route else {
+            return WayTo::Open;
+        };
+        if route.excused(table.probe_ttl) {
+            WayTo::Gone
+        } else if table.refuses(route) != Some(RouteRefusal::Gone) {
+            WayTo::Open
+        } else if route
+            .answered
+            .is_some_and(|answered| answered.elapsed() < WAY_LOST_LATELY)
+        {
+            WayTo::LostLately
+        } else {
+            WayTo::Lost
+        }
     }
 
     /// Publish a bounded route-specific capacity observation.

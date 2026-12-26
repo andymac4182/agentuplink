@@ -17,12 +17,18 @@
 //! deadline for all of this, two seconds after its first try. It gives its
 //! relay-wide permit back before it waits for anything, so a device on its way
 //! takes no place from another. The calls for one device share one look for it.
+//!
+//! A call whose way to the owner's relay broke a moment ago waits in the same
+//! way for as long at most (task row M7-C263). Nothing was dialled for it.
+//! When the way is back, the owner is read again. A relay that has stopped, or
+//! is known to be gone, has let its devices go, so a call for one of those
+//! looks for where it went.
 
 use tokio::time::{Instant, sleep, timeout_at};
 
 use super::super::exit_node_group::select_device;
 use super::*;
-use crate::peer_runtime::PeerExchange;
+use crate::peer_runtime::{PeerExchange, peer_readiness::WayTo};
 use crate::routing::{MAX_MOVE_WAIT, OwnerRoutingError, Whereabouts};
 use tunnel_catalog::OwnerToken;
 
@@ -123,6 +129,12 @@ impl OpenRefusal {
                         | PeerRuntimeError::Routing(OwnerRoutingError::NoLiveOwner(_))
                 )
         )
+    }
+
+    /// Whether this relay did not even try, because the owner's relay does not
+    /// answer.
+    fn way_broke(&self) -> bool {
+        matches!(self, Self::Peer(PeerRuntimeError::PeerAbsent { .. }))
     }
 
     /// Whether the owner that was asked said that it has the exit no more.
@@ -386,7 +398,8 @@ impl Retry {
         Err(refusal.into_response())
     }
 
-    /// The next try of a call whose exit is on its way to another relay.
+    /// The next try of a call whose exit is on its way to another relay, or
+    /// whose way to that relay broke.
     async fn after_move(
         &mut self,
         state: &HttpState,
@@ -399,11 +412,16 @@ impl Retry {
             owner,
             refusal,
         } = refused;
-        let peer = state.peer.as_ref().filter(|_| refusal.while_moving());
-        let Some(peer) = peer else {
+        let broke = owner.as_ref().filter(|_| refusal.way_broke());
+        let waits = broke.is_some() || refusal.while_moving();
+        let Some(peer) = state.peer.as_ref().filter(|_| waits) else {
             return Err(refusal.into_response());
         };
-        let Some(_place) = peer.waiting_place() else {
+        let place = match broke {
+            Some(_) => peer.waiting_place_for_a_way(),
+            None => peer.waiting_place(),
+        };
+        let Some(_place) = place else {
             return Err(refusal.into_response());
         };
         held.slot.after_wait = None;
@@ -411,7 +429,16 @@ impl Retry {
         let deadline = self.began + MAX_MOVE_WAIT;
         self.until = Some(deadline);
         let whereabouts = async {
-            if let (true, Some(owner)) = (refusal.ends_owner(), &owner) {
+            if let Some(owner) = broke {
+                match peer.way_to(&owner.node_id).await {
+                    WayTo::Open => {
+                        peer.forget_route(scope).await;
+                        return Whereabouts::Here { new: true };
+                    }
+                    WayTo::Gone => peer.left(owner).await,
+                    WayTo::LostLately | WayTo::Lost => return Whereabouts::Unknown,
+                }
+            } else if let (true, Some(owner)) = (refusal.ends_owner(), &owner) {
                 peer.left(owner).await;
             }
             peer.whereabouts(scope).await

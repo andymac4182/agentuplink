@@ -16,8 +16,8 @@ use super::{
     group::{Group, Shared, metrics, private_directory, value},
     hold::{Holder, Plan},
     load::{self, Caller, Sample},
-    script::{self, Witness},
     machines,
+    script::{self, Witness},
     streams::{self, Front, Users},
 };
 

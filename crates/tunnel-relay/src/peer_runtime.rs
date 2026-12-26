@@ -61,7 +61,7 @@ use uuid::Uuid;
 use self::peer_readiness::{
     AbsenceChange, DepartureLook, MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT,
     PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerReadinessRevision,
-    PeerRouteTarget, ProbeFailure, RETURNED_PEER_PROBE_TIMEOUT, RouteRefusal,
+    PeerRouteTarget, ProbeFailure, RETURNED_PEER_PROBE_TIMEOUT, RouteRefusal, WayTo,
 };
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
@@ -2316,6 +2316,44 @@ impl PeerRuntime {
     /// relay to another.  They hold no relay-wide permit meanwhile.
     pub(crate) fn waiting_place(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.waiting_places).try_acquire_owned().ok()
+    }
+
+    /// [`Self::waiting_place`] for a request whose way to the owner's relay
+    /// broke.  Half of the places stay free for devices on their way.
+    pub(crate) fn waiting_place_for_a_way(&self) -> Option<OwnedSemaphorePermit> {
+        (self.waiting_places.available_permits() > MOVE_WAITING_PLACES / 2)
+            .then(|| self.waiting_place())
+            .flatten()
+    }
+
+    /// What is known of the way to this relay, once it is not
+    /// [`WayTo::LostLately`] any more.
+    pub(crate) async fn way_to(&self, node_id: &str) -> WayTo {
+        let Some(readiness) = &self.readiness else {
+            return WayTo::Open;
+        };
+        let mut changes = readiness.route_changes();
+        loop {
+            changes.borrow_and_update();
+            let way = readiness.way_to(node_id);
+            // Nobody is told when time alone makes it `Lost`: a request waits
+            // for less than that.
+            if way != WayTo::LostLately || changes.changed().await.is_err() {
+                return way;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_readiness_for_test(mut self, readiness: Arc<PeerReadiness>) -> Self {
+        self.readiness = Some(readiness);
+        self
+    }
+
+    /// Drop the cached route to a device, so that the next look for its owner
+    /// reads the directory.
+    pub(crate) async fn forget_route(&self, scope: OwnerScope) {
+        self.router.invalidate(scope).await;
     }
 
     /// Route to the owner that the caller's own authority read returned,
