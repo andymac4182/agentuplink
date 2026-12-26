@@ -11,9 +11,14 @@
 //! application effect automatically.
 
 use core::fmt;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    hash::{BuildHasher, RandomState},
+    sync::LazyLock,
+};
 
-use sha2::{Digest, Sha256};
+use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use crate::frame::{Frame, FrameError, FrameKind};
 
@@ -2139,6 +2144,10 @@ impl fmt::Display for SequenceError {
 
 impl std::error::Error for SequenceError {}
 
+/// Fingerprints never leave this process, so each process picks its own seed.
+/// A peer then can't prepare two payloads that this process takes for one.
+static FINGERPRINT_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0_u8));
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FrameFingerprint {
     kind: FrameKind,
@@ -2146,14 +2155,15 @@ struct FrameFingerprint {
     ack: u64,
     window: u64,
     payload_len: usize,
-    payload_hash: [u8; 32],
+    payload_hash: u128,
 }
 
 impl FrameFingerprint {
     fn of(frame: &Frame) -> Self {
-        // SHA-256 is used only to avoid retaining application bytes in
-        // bounded duplicate metadata; it is not an authentication primitive.
-        let payload_hash: [u8; 32] = Sha256::digest(&frame.payload).into();
+        // The hash only spares keeping application bytes to tell a repeated
+        // frame from a changed one.  It authenticates nothing: whichever
+        // way the comparison goes, a repeat is never delivered.
+        let payload_hash = xxh3_128_with_seed(&frame.payload, *FINGERPRINT_SEED);
         Self {
             kind: frame.kind,
             flags: frame.flags,

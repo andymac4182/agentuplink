@@ -41,7 +41,7 @@ fn key(tenant_id: Uuid, device_id: Uuid, session_id: &str) -> SessionKey {
     }
 }
 
-fn take_session(identity: DeviceIdentity, key: &SessionKey) -> super::DeviceSession {
+fn take_session(identity: DeviceIdentity, key: &SessionKey) -> Box<super::DeviceSession> {
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     actor
         .sessions

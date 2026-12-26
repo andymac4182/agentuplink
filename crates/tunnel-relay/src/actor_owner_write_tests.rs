@@ -75,9 +75,12 @@ struct LostReplyCatalog {
     owner_read: AtomicU8,
     /// The authority is away for owner releases: each one fails.
     release_away: AtomicBool,
+    /// How long the authority takes for one, in ms.
+    release_takes: AtomicU64,
     release_calls: AtomicUsize,
-    /// Device lookups get no answer.
+    /// Device lookups get no answer until `lookups_go`.
     lookups_hang: AtomicBool,
+    lookups_go: tokio::sync::Notify,
     lookup_calls: AtomicUsize,
     /// Those that wait now.
     lookups_waiting: AtomicUsize,
@@ -100,8 +103,10 @@ impl LostReplyCatalog {
             current_owner_calls: AtomicUsize::new(0),
             owner_read: AtomicU8::new(OwnerReadMode::Authoritative as u8),
             release_away: AtomicBool::new(false),
+            release_takes: AtomicU64::new(0),
             release_calls: AtomicUsize::new(0),
             lookups_hang: AtomicBool::new(false),
+            lookups_go: tokio::sync::Notify::new(),
             lookup_calls: AtomicUsize::new(0),
             lookups_waiting: AtomicUsize::new(0),
             change_number: AtomicU64::new(0),
@@ -163,7 +168,7 @@ impl Catalog for LostReplyCatalog {
             }
             self.lookups_waiting.fetch_add(1, Ordering::AcqRel);
             let _gone = Gone(&self.lookups_waiting);
-            std::future::pending::<()>().await;
+            self.lookups_go.notified().await;
         }
         self.inner.resolve_device(spki_fingerprint, at).await
     }
@@ -306,6 +311,10 @@ impl Catalog for LostReplyCatalog {
 
     async fn release_owner(&self, token: &OwnerToken) -> Result<bool, CatalogError> {
         self.release_calls.fetch_add(1, Ordering::AcqRel);
+        let takes = Duration::from_millis(self.release_takes.load(Ordering::Acquire));
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         if self.release_away.load(Ordering::Acquire) {
             return Err(CatalogError::Database(
                 std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
@@ -1335,6 +1344,37 @@ async fn a_release_the_authority_could_not_take_is_retried_until_it_answers() {
     );
 }
 
+/// A crowd of devices that lost their sessions waits for its claims to go.
+#[tokio::test(start_paused = true)]
+async fn many_claims_are_released_together() {
+    const LEFT: usize = 60;
+    let (catalog, _request, claim) = claimed_owner("crowd").await;
+    catalog.release_takes.store(200, Ordering::Release);
+    catalog.release_away.store(true, Ordering::Release);
+    let worker = super::CleanupWorker::spawn(Arc::clone(&catalog) as SharedCatalog);
+    let calls = || catalog.release_calls.load(Ordering::Acquire);
+    for _ in 0..LEFT {
+        worker.enqueue(claim.token.clone());
+    }
+    // One after the other they would take 12 s, away or not.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(calls(), LEFT);
+
+    // All are kept.  Away, each pass costs one attempt.
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert!((LEFT + 2..LEFT + 5).contains(&calls()), "{}", calls());
+    let before = calls();
+    catalog.release_away.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // One may have been under way.
+    assert!(calls() >= before + LEFT - 1, "{}", calls());
+    assert!(
+        worker
+            .shutdown_until(tokio::time::Instant::now() + super::CLEANUP_SHUTDOWN_TIMEOUT)
+            .await
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_release_is_given_up_once_its_lease_would_have_lapsed() {
     let (catalog, request, claim) = claimed_owner("retry-window").await;
@@ -1458,9 +1498,10 @@ async fn a_release_waiting_on_the_authority_does_not_hold_relay_shutdown() {
 
 #[tokio::test]
 async fn joining_devices_take_turns_and_one_that_leaves_gives_its_turn_up() {
-    let turns = Arc::new(tokio::sync::Semaphore::new(1));
+    let turns = Arc::new(super::AdmissionTurns::of(1));
+    let shutdown = tokio_util::sync::CancellationToken::new();
     let (mut first, _first_waits) = oneshot::channel::<()>();
-    let held = super::admission_turn(Arc::clone(&turns), &mut first)
+    let held = super::admission_turn(Arc::clone(&turns), &mut first, &shutdown)
         .await
         .expect("a free turn");
 
@@ -1471,8 +1512,9 @@ async fn joining_devices_take_turns_and_one_that_leaves_gives_its_turn_up() {
         let (mut response, receiver) = oneshot::channel::<()>();
         receivers.push(Some(receiver));
         let (turns, order) = (Arc::clone(&turns), order_tx.clone());
+        let shutdown = shutdown.clone();
         waiting.push(tokio::spawn(async move {
-            let turn = super::admission_turn(turns, &mut response).await;
+            let turn = super::admission_turn(turns, &mut response, &shutdown).await;
             if turn.is_ok() {
                 order.try_send(index).expect("room for each");
             }
@@ -1491,6 +1533,94 @@ async fn joining_devices_take_turns_and_one_that_leaves_gives_its_turn_up() {
         assert!((&mut waiting[index]).await.expect("a turn"));
         assert_eq!(order.try_recv(), Ok(index), "first come, first served");
     }
+
+    // A relay that stops gives none of those still in line a turn, free or not.
+    shutdown.cancel();
+    let (mut late, _late_waits) = oneshot::channel::<()>();
+    assert!(matches!(
+        super::admission_turn(turns, &mut late, &shutdown).await,
+        Err(super::RelayError::Shutdown)
+    ));
+}
+
+fn relay_over(catalog: &Arc<LostReplyCatalog>) -> crate::RelayHandle {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC key");
+    let approved =
+        tunnel_catalog::ApprovedJwk::from_ed25519_der("lost-claim", key.public_key_raw())
+            .expect("OIDC verification key");
+    let oidc = tunnel_catalog::OidcConfig::new(
+        "https://lost-claim.example",
+        ["lost-claim".to_owned()],
+        vec![approved],
+    )
+    .expect("OIDC config");
+    let oidc = tunnel_catalog::OidcVerifier::new(oidc).expect("OIDC verifier");
+    crate::RelayHandle::spawn(
+        crate::config::RelayOptions::new(Arc::new(oidc)),
+        Arc::clone(catalog) as SharedCatalog,
+    )
+}
+
+fn hello(name: &str, device_id: Uuid) -> tunnel_protocol::Hello {
+    let mut hello = tunnel_protocol::Hello::new(name, device_id.to_string(), 1, 0);
+    hello.features = vec![
+        super::wire::M1_PROFILE_FEATURE.to_owned(),
+        super::wire::ORDERED_ROTATION_FEATURE.to_owned(),
+        "echo".to_owned(),
+    ];
+    hello
+}
+
+/// A relay that stops while the catalog looks a device up claims no owner for
+/// it afterwards, though the device still waits.
+#[tokio::test]
+async fn a_relay_that_stops_during_a_lookup_claims_no_owner_after_it() {
+    let (mut fixture, device_id, _tenant, _tenant_b, spki, _spki_b) = shared_device_fixture();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("key");
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
+    let role = format!("urn:agent-tunnel:device:{device_id}");
+    let role = rcgen::SanType::URI(role.try_into().expect("URI"));
+    params.subject_alt_names.push(role);
+    let certificate = params.self_signed(&key).expect("certificate");
+    let identity = tunnel_transport::leaf_identity_from_der(certificate.der()).expect("identity");
+    for credential in &mut fixture.credentials {
+        if credential.spki_fingerprint == spki {
+            credential.spki_fingerprint = identity.spki_sha256().to_hex();
+        }
+    }
+    let catalog = Arc::new(LostReplyCatalog::new());
+    catalog.seed_fixture(&fixture).await.expect("seed");
+    let handle = relay_over(&catalog);
+    catalog.lookups_hang.store(true, Ordering::Release);
+    let joining = tokio::spawn({
+        let handle = handle.clone();
+        async move {
+            handle
+                .register_control(
+                    identity,
+                    tunnel_protocol::ControlMessage::Hello(hello("stopping", device_id)),
+                )
+                .await
+        }
+    });
+    let looked_up = async {
+        while catalog.lookups_waiting.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), looked_up)
+        .await
+        .expect("the lookup is asked for");
+    let stopping = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.shutdown().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    catalog.lookups_go.notify_one();
+    let stopped = stopping.await.expect("the stop is joined");
+    assert!(stopped.is_ok(), "{stopped:?}");
+    assert!(joining.await.expect("the join is joined").is_err());
+    assert_eq!(catalog.claim_calls.load(Ordering::Acquire), 0);
 }
 
 /// M6-C892: Redis ran a claim, and its answer was lost with the rest of its
@@ -1510,29 +1640,9 @@ async fn a_claim_whose_answer_was_lost_costs_one_admission_and_one_release() {
         .await
         .expect("resolve")
         .expect("device");
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC key");
-    let approved =
-        tunnel_catalog::ApprovedJwk::from_ed25519_der("lost-claim", key.public_key_raw())
-            .expect("OIDC verification key");
-    let oidc = tunnel_catalog::OidcConfig::new(
-        "https://lost-claim.example",
-        ["lost-claim".to_owned()],
-        vec![approved],
-    )
-    .expect("OIDC config");
-    let oidc = tunnel_catalog::OidcVerifier::new(oidc).expect("OIDC verifier");
-    let handle = crate::RelayHandle::spawn(
-        crate::config::RelayOptions::new(Arc::new(oidc)),
-        Arc::clone(&catalog) as SharedCatalog,
-    );
+    let handle = relay_over(&catalog);
     let join = |name: &str| {
-        let mut hello = tunnel_protocol::Hello::new(name, device_id.to_string(), 1, 0);
-        hello.features = vec![
-            super::wire::M1_PROFILE_FEATURE.to_owned(),
-            super::wire::ORDERED_ROTATION_FEATURE.to_owned(),
-            "echo".to_owned(),
-        ];
-        handle.register_forwarded_control(identity.clone(), spki.clone(), hello)
+        handle.register_forwarded_control(identity.clone(), spki.clone(), hello(name, device_id))
     };
     catalog.lose_claim_replies.store(1, Ordering::Release);
     let lost = join("lost").await;

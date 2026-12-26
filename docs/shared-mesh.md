@@ -1,6 +1,6 @@
 # Shared mesh components
 
-Agent Uplink owns four small workspace crates also usable from mount-rs
+Agent Uplink owns five small workspace crates also usable from mount-rs
 with Cargo Git dependencies pinned to an immutable revision. Keep their
 manifests independent of workspace inheritance and check the Rust 1.95
 consumer before advancing the pin. These packages are unpublished.
@@ -9,17 +9,25 @@ The first three crates landed in `768a63f7`. At Agent Uplink `2a3905c7`
 only mount-rs consumed those three, starting at `af25669f`. The Agent
 Uplink integration connects the transport, HTTP adapters, public edge and
 test fixtures. Relay ownership and Redis queries remain separate. The
-owned send API lets a caller supply a bounded buffer. The relay still
-uses borrowed sends until its record storage carries a reservation through
-the last pending write. The two 9P adapters use `ninep-wire` from
+owned send API lets a caller supply a bounded buffer. The relay sends its
+records that way: each record's reservation lives as long as the bytes
+behind it, through the last pending write (MPATH-03). The two 9P adapters use `ninep-wire` from
 `5ed7cb5c` (mount-rs `f7214173`).
 
 | Crate | Responsibility |
 | --- | --- |
 | `mesh-http` | Remove connection-specific headers, collect a bounded body, slice large owned records and reserve stream and connection bytes together. |
-| `mesh-transport` | Listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots and QUIC connection credit. |
+| `mesh-transport` | Listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots, QUIC credit and HTTP/3 DATA transfers. |
 | `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
 | `ninep-wire` | Borrowed reads, little-endian fields, qid and counted string encoding. Each product keeps its own error, name and session policy. |
+| `mesh-redis` | RESP2 command size and encoding, decimal fields, short bulk headers and an optional Tokio partial write and flush step. Both callers supply storage. |
+
+A frame write can yield while earlier replies are drained. Resume it at
+the same offset, even when only the flush remains. The shared code has
+no queue or connection policy. Each consumer owns admission, deadlines,
+server error handling and the decision about whether an operation may
+be repeated. The [client comparison](../tests/redis-transport-contract/race/README.md)
+keeps the two experimental clients and the catalog batcher separate.
 
 ## Ownership and trust
 
@@ -51,6 +59,18 @@ HTTP/3 write may retain that allocation past cancellation. Drop the send
 half on cancellation. Returning application credit does not prove delivery.
 
 ## HTTP/3 under pressure
+
+Use `mesh_transport::flow::PeerWindows` for the initial receive offer
+and the live per-stream limits. The peer adapter owns overload decisions,
+connection liveness and error classification. The two `h3_body` modules
+accept an absolute deadline and one application budget. Dropping a pending
+send resets that direction before the reservation is released, even when
+the stream itself stays alive. Ending the stream partway through a DATA
+frame could otherwise also interrupt unrelated requests.
+
+Keep single-owner inbound charges inline with `mesh_http::ReceivedChunk`.
+Transferring a chunk to a shared body promotes the charge to a shared
+reservation only if needed. No additional receive credit is acquired.
 
 Apply both windows before the handshake. The default connection keeps
 8 MiB plus 3 KiB for control traffic. At 128 bidirectional and 16

@@ -363,6 +363,31 @@ relay to itself, set the reserve to `0`, or raise `max_pending_operations`.
 The reserve is not a limit for each tenant. One tenant can still fill the relay
 with calls to many exits that are not full.
 
+When permits run short, the last ones go to exits with few open calls. An exit
+gets another call only while it has at most eight open for each permit that is
+still free, and one with no open call needs only a free permit. Without this,
+two exits that stopped answering took all 128 permits, and calls to every other
+exit got `429` until those calls ended. No running call is ended for it, so a
+slow exit keeps its long calls. By default one busy exit still runs its 64 calls,
+and two run about 60 each. Further calls wait like those for a full exit. Raise
+`max_pending_operations` if several busy exits need all their slots.
+
+One busy exit alone runs at most eight ninths of `max_pending_operations`,
+whatever its own limit: 113 of 128, 227 of 256 or 455 of 512. An exit with 256
+slots needs 288 permits to use them all, and one with 512 slots needs 576.
+
+A call whose caller has left gives its permit back, but the relay waits for its
+exit until the deadline. Up to four such calls for each permit are kept that way.
+Each holds 35 to 70 KiB.
+
+Callers that open a connection for each call can meet
+`listener_max_connections` first, 64 by default. The relay answers those with
+`503 CONNECTION_LIMIT` before it knows which exit they want, so the rule above
+cannot help them. Callers with HTTP/2 share one connection.
+
+Public addresses have permits of their own, and their edge decides who gets a
+stream. It leaves a quarter of them free, so this rule refuses none of its calls.
+
 If an exit disconnects while calls wait for it, each call gets an answer. Calls
 that name the exit get `503 DEVICE_OFFLINE` once they reach the front of the
 queue. Group calls go to another permitted exit when there is one.
@@ -454,9 +479,9 @@ Bodies cross the tunnel compressed with zstd. The origin and the caller still se
 | Catalog service record | `http_body_zstd = false` | on |
 | Exit configuration, `[limits]` | `http_body_zstd = false` | on |
 
-> **Turn it off for a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. An example is a page that shows a visitor's search text beside a session token. The tunnel cannot detect this.
+> **Turn it off for a service whose bodies mix secrets with text that an outsider can choose.** The length of a compressed piece depends on both. Someone who can see tunnel traffic sizes, choose the text and repeat the call can learn the secret. An example is a page that shows a visitor's search text beside a session token. The tunnel cannot detect this, and since large `no-store` answers are compressed, `no-store` does not prevent it. [Which services should turn it off](compression.md#which-services-should-turn-it-off).
 
-Bodies that are likely to hold a password, a session or a token always stay plain: every call whose path is about signing in, tokens or keys, and every answer with `Set-Cookie` or `Cache-Control: no-store`. [The rule](compression.md#why-each-piece-stands-alone) goes by names, so it misses a token on a path that does not say so.
+Bodies that are likely to hold a password, a session or a token always stay plain: every call whose path is about signing in, tokens or keys, every answer with `Set-Cookie`, and every answer with `Cache-Control: no-store` that is shorter than 64 KiB. [The rule](compression.md#why-each-piece-stands-alone) goes by names, so it misses a token on a path that does not say so. It sees through a path that is encoded two or three times, and leaves one that is encoded more often plain.
 
 Turn it off for one service, while the relay runs:
 

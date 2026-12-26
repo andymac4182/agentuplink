@@ -948,6 +948,12 @@ impl Connection {
 
         self.app_limited = buf.is_empty() && !congestion_blocked;
 
+        // The caller keeps this buffer, which has room for a whole batch of
+        // datagrams. Free it while the connection has nothing on its way.
+        if buf.is_empty() && self.path.in_flight.bytes == 0 {
+            *buf = Vec::new();
+        }
+
         // Send MTU probe if necessary
         if buf.is_empty() && self.state.is_established() {
             let space_id = SpaceId::Data;
@@ -1836,6 +1842,8 @@ impl Connection {
     fn pto_time_and_space(&self, now: Instant) -> Option<(Instant, SpaceId)> {
         let backoff = 2u32.pow(self.pto_count.min(MAX_BACKOFF_EXPONENT));
         let mut duration = self.path.rtt.pto_base() * backoff;
+        let max_wait = self.config.max_probe_wait;
+        let capped = |wait: Duration| max_wait.map_or(wait, |max| wait.min(max.max(wait / backoff)));
 
         if self.path.in_flight.ack_eliciting == 0 {
             debug_assert!(!self.peer_completed_address_validation());
@@ -1843,7 +1851,7 @@ impl Connection {
                 SpaceId::Handshake => SpaceId::Handshake,
                 _ => SpaceId::Initial,
             };
-            return Some((now + duration, space));
+            return Some((now + capped(duration), space));
         }
 
         let mut result = None;
@@ -1863,7 +1871,7 @@ impl Connection {
                 Some(time) => time,
                 None => continue,
             };
-            let pto = last_ack_eliciting + duration;
+            let pto = last_ack_eliciting + capped(duration);
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
                 result = Some((pto, space));
             }

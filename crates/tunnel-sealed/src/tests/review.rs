@@ -93,9 +93,14 @@ async fn an_approval_is_announced_after_a_restart() {
 /// at once.  Whichever of the two uses it, the other is the same app.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_is_not_told_that_it_used_its_own_invite() {
+    // Few at once: with all 200 the slowest one takes as long as the test, and
+    // on a slow disk that is more than a machine waits for an app.
+    let few = Arc::new(tokio::sync::Semaphore::new(16));
     let mut rounds = tokio::task::JoinSet::new();
     for round in 0..200 {
+        let few = few.clone();
         rounds.spawn(async move {
+            let _one = few.acquire_owned().await.unwrap();
             let home = Home::new().await;
             let (invite, key) = (home.invite(), AppKey::generate().unwrap());
             let come = |after, key| {
@@ -159,7 +164,9 @@ async fn come(stranger: Stranger, machine: Fingerprint, io: DuplexStream) {
 }
 
 /// Strangers that come back faster than a far app can finish its handshake.
-async fn crowded(size: usize, stranger: Stranger, one_way: u64) -> (usize, usize) {
+/// `asked` is whether the app's request is there when its connection opens, as
+/// behind a relay.
+async fn crowded(size: usize, stranger: Stranger, one_way: u64, asked: bool) -> (usize, usize) {
     let home = Home::new().await;
     let key = home.approved().await;
     let stop = Arc::new(AtomicBool::new(false));
@@ -185,7 +192,11 @@ async fn crowded(size: usize, stranger: Stranger, one_way: u64) -> (usize, usize
         let (app, near) = duplex(1 << 16);
         let (far, end) = duplex(1 << 16);
         late(near, far, Duration::from_millis(one_way));
-        once_asked(&home, end);
+        if asked {
+            once_asked(&home, end);
+        } else {
+            home.serve(end);
+        }
         let got = async {
             let mut http = open(app, home.machine.fingerprint(), &key, None)
                 .await
@@ -201,16 +212,42 @@ async fn crowded(size: usize, stranger: Stranger, one_way: u64) -> (usize, usize
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crowd_that_comes_back_keeps_no_app_out() {
-    for (size, stranger, one_way) in [
-        (160, Stranger::Silent, 85),
-        (160, Stranger::Silent, 10),
-        (160, Stranger::WithPass, 85),
-        (64, Stranger::Handshakes, 85),
+    for (size, stranger, one_way, asked) in [
+        (160, Stranger::Silent, 85, true),
+        (160, Stranger::Silent, 10, true),
+        (160, Stranger::Silent, 85, false),
+        (600, Stranger::Silent, 85, false),
+        (160, Stranger::WithPass, 85, true),
+        (64, Stranger::Handshakes, 85, true),
     ] {
-        let (inside, tries) = crowded(size, stranger, one_way).await;
+        let (inside, tries) = crowded(size, stranger, one_way, asked).await;
         assert!(tries > 0);
-        assert_eq!(inside, tries, "{size} of {stranger:?}, {one_way} ms away");
+        assert_eq!(
+            inside, tries,
+            "{size} of {stranger:?}, {one_way} ms away, {asked}"
+        );
     }
+}
+
+/// Such a connection goes by its age, with or without part of a request.
+#[tokio::test(start_paused = true)]
+async fn who_asks_for_nothing_is_gone_soon() {
+    let home = Home::new().await;
+    let mut silent = Vec::new();
+    for number in 0..200 {
+        let (mut one, end) = duplex(1 << 14);
+        home.serve(end);
+        if number % 2 == 0 {
+            one.write_all(b"GET /agentuplink/sealed/0 HTTP/1.1\r\n")
+                .await
+                .unwrap();
+        }
+        silent.push(one);
+    }
+    tokio::time::sleep(crate::machine::ASK / 2).await;
+    assert_eq!(home.machine.room.guests(), 200);
+    tokio::time::sleep(crate::machine::ASK).await;
+    assert_eq!(home.machine.room.guests(), 0);
 }
 
 /// Someone who has read an app's request can repeat its pass.  That is worth

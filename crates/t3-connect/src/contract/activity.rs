@@ -63,6 +63,13 @@ pub fn aggregate(states: &[AgentActivityState], now: DateTime<Utc>) -> Option<Ac
     })
 }
 
+/// Whether an agent works, and does not wait for a person.
+pub fn is_working(states: &[AgentActivityState], now: DateTime<Utc>) -> bool {
+    states.iter().any(|state| {
+        matches!(state.phase, Phase::Starting | Phase::Running) && !is_expired(state, now)
+    })
+}
+
 fn is_expired(state: &AgentActivityState, now: DateTime<Utc>) -> bool {
     let hours = match state.phase {
         Phase::Running | Phase::Starting => RUNNING_TTL_HOURS,

@@ -15,13 +15,16 @@
 //! secrets are derived, and signing keys never reach Redis.
 
 mod batch;
+mod copy;
 mod directory;
+mod door;
 mod held;
 mod limits;
 mod managed_device;
 mod record;
 
 pub use batch::Batch;
+pub use copy::Copied;
 pub use directory::{Directory, TenantEntry, TenantState};
 pub use held::{HeldRequest, HoldOutcome, MAX_HELD, MAX_HELD_BYTES, MAX_HELD_PER_GROUP, Queued};
 pub use managed_device::{EnrollOutcome, EnrolledKey, MAX_MANAGED_DEVICES, ManagedDevice};
@@ -98,6 +101,24 @@ pub struct Loaded<T> {
     pub raw: Option<String>,
 }
 
+impl<T: DeserializeOwned> Loaded<T> {
+    fn decode(raw: Option<String>, what: &'static str) -> Result<Self, StoreError> {
+        let value = raw
+            .as_deref()
+            .map(|raw| serde_json::from_str(raw).map_err(|_| StoreError::Corrupt(what)))
+            .transpose()?;
+        Ok(Loaded { value, raw })
+    }
+}
+
+// Size the command before writing the verb. Document keys include a
+// namespace and typically a digest, so they outgrow a verb-only buffer.
+fn document_get(key: &str) -> redis::Cmd {
+    let mut command = redis::Cmd::with_capacity(2, "GET".len() + key.len());
+    command.arg("GET").arg(key);
+    command
+}
+
 impl Store {
     pub async fn connect(url: &str, namespace: &str, tls: StoreTls) -> Result<Self, StoreError> {
         if namespace.is_empty()
@@ -171,12 +192,32 @@ impl Store {
         key: &str,
         what: &'static str,
     ) -> Result<Loaded<T>, StoreError> {
-        let raw: Option<String> = self.query(redis::cmd("GET").arg(key)).await?;
-        let value = raw
-            .as_deref()
-            .map(|raw| serde_json::from_str(raw).map_err(|_| StoreError::Corrupt(what)))
-            .transpose()?;
-        Ok(Loaded { value, raw })
+        let raw: Option<String> = self.query(&document_get(key)).await?;
+        Loaded::decode(raw, what)
+    }
+
+    /// Read two independent documents in one pipeline. As with two calls
+    /// to `load`, writers must compare both original texts when committing.
+    pub async fn load_pair<A: DeserializeOwned, B: DeserializeOwned>(
+        &self,
+        first: (&str, &'static str),
+        second: (&str, &'static str),
+    ) -> Result<(Loaded<A>, Loaded<B>), StoreError> {
+        let mut pipeline = redis::Pipeline::with_capacity(2);
+        // Keep each GET's error in its slot. Decode the first before
+        // inspecting the second, as a later error must not mask it.
+        pipeline
+            .add_command(document_get(first.0))
+            .add_command(document_get(second.0))
+            .ignore_errors();
+        let (a, b): (redis::Value, redis::Value) = self.query_all(&pipeline).await?;
+        let text = |reply: redis::Value| -> redis::RedisResult<Option<String>> {
+            redis::from_redis_value(reply.extract_error()?).map_err(Into::into)
+        };
+        Ok((
+            Loaded::decode(text(a)?, first.1)?,
+            Loaded::decode(text(b)?, second.1)?,
+        ))
     }
 
     /// Several documents, each as [`Self::load`] gives it, in one round trip
@@ -189,9 +230,9 @@ impl Store {
         let mut found = Vec::with_capacity(keys.len());
         for keys in keys.chunks(100) {
             // Not MGET, which takes a key of another type for a missing one.
-            let mut pipeline = redis::pipe();
+            let mut pipeline = redis::Pipeline::with_capacity(keys.len());
             for key in keys {
-                pipeline.get(key);
+                pipeline.add_command(document_get(key));
             }
             let raw: Vec<Option<String>> = self.query_all(&pipeline).await?;
             for raw in raw {
@@ -236,4 +277,26 @@ pub fn digest(parts: &[&str]) -> String {
 
 pub fn encode<T: Serialize>(value: &T) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|_| StoreError::Corrupt("new"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_get_preserves_the_exact_key_and_each_reply_slot() {
+        let long = "a".repeat(2048);
+        let keys = ["", "a\0b\r\n", "clé", long.as_str(), "clé"];
+        let mut pipeline = redis::Pipeline::with_capacity(keys.len());
+        let mut ordinary = redis::pipe();
+        for key in keys {
+            pipeline.add_command(document_get(key));
+            ordinary.get(key);
+        }
+        assert_eq!(pipeline.cmd_iter().count(), keys.len());
+        assert_eq!(
+            pipeline.get_packed_pipeline(),
+            ordinary.get_packed_pipeline()
+        );
+    }
 }

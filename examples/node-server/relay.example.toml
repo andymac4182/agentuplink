@@ -85,6 +85,10 @@ deployment_id = "production"
 # relays: it joins a device's sockets when they land on different
 # instances).  Never exposed to the internet.
 peer_bind = "10.0.0.11:7443"
+# What the instances use between them: one or a list, the preferred one first.
+# http2 and http1 use the TCP port of the same number.  See
+# docs/relay-mesh-http.md.
+# peer_transport = ["http3", "http2"]
 
 # This instance's peer identity: its own certificate and key, issued by the
 # peer CA.  The membership authority's inventory approves this key by its

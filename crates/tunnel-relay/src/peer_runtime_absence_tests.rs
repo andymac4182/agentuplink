@@ -183,17 +183,18 @@ async fn e1_14_silent_peer_without_a_beacon_is_excused_after_two_passes_and_rest
     assert_eq!(snapshot.capacity_ready_routes, 0);
     assert_eq!(fixture.read_failures(), 0);
 
-    // The blackholed peer is alive and now answers with GOAWAY.  A peer
+    // The blackholed peer is alive and now refuses: the two probes before
+    // this one hold every place of the connection.  A peer
     // that answers is not absent, whatever its beacon says.
     let third = fixture.pass().await;
     assert!(
         matches!(
             third,
-            Err(PeerRuntimeError::Transport(PeerTransportError::GoAway))
+            Err(PeerRuntimeError::Transport(PeerTransportError::Capacity))
         ),
-        "control: the live peer answered with GOAWAY: {third:?}"
+        "control: the live peer refused for want of a place: {third:?}"
     );
-    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    assert_eq!(fixture.state(), PeerProbeState::CapacityExhausted);
     assert!(!fixture.is_ready(), "an answering peer stayed excused");
 
     fixture.h3.set_mode(ProbeMode::Runtime);
@@ -381,7 +382,11 @@ const OPEN_PUBLISHER: &str = "e1-14-open-publisher";
 
 /// A verified binding for the fixture's destination relay, from a signed
 /// membership record generated for this test.
-fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
+pub(super) fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
+    binding(DESTINATION_NODE, DESTINATION_BOOT, target)
+}
+
+pub(super) fn binding(node: &str, boot: &str, target: &PeerRouteTarget) -> VerifiedPeerBinding {
     let address: SocketAddr = target.peer_endpoint().parse().expect("endpoint");
     let endpoint_policy =
         PrivateEndpointPolicy::allowlisted(["127.0.0.1"], [target.server_name()], [address.port()])
@@ -400,7 +405,7 @@ fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
         deployment_incarnation: TEST_OPEN_INCARNATION.to_owned(),
         checkpoint_version: 1,
         nonce: "e1-14-open-nonce".to_owned(),
-        minimum_versions: BTreeMap::from([(DESTINATION_NODE.to_owned(), 1)]),
+        minimum_versions: BTreeMap::from([(node.to_owned(), 1)]),
         issued_at: now - chrono::Duration::seconds(1),
         not_before: now - chrono::Duration::seconds(1),
         expires_at: now + window,
@@ -416,7 +421,7 @@ fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
         schema_version: MEMBERSHIP_SCHEMA_VERSION,
         deployment_id: OPEN_DEPLOYMENT.to_owned(),
         deployment_incarnation: TEST_OPEN_INCARNATION.to_owned(),
-        node_id: DESTINATION_NODE.to_owned(),
+        node_id: node.to_owned(),
         record_version: 1,
         roles: vec![RELAY_PEER_ROLE.to_owned()],
         peer_endpoint: target.peer_endpoint().to_owned(),
@@ -436,13 +441,13 @@ fn destination_binding(target: &PeerRouteTarget) -> VerifiedPeerBinding {
     verifier
         .verify_membership(&signed, now)
         .expect("record verification")
-        .bind_peer(DESTINATION_NODE, DESTINATION_BOOT, &spki, now)
+        .bind_peer(node, boot, &spki, now)
         .expect("peer binding")
 }
 
 const TEST_OPEN_INCARNATION: &str = "e1-14-open-incarnation";
 
-fn open_owner_token() -> OwnerToken {
+pub(super) fn open_owner_token() -> OwnerToken {
     OwnerToken {
         deployment_incarnation: TEST_OPEN_INCARNATION.to_owned(),
         tenant_id: Uuid::from_u128(0xe114_0000_0000_0000_0000_0000_0000_0001),
@@ -619,6 +624,89 @@ async fn e1_33_a_departed_peer_is_excused_on_the_first_pass() {
     fixture.shutdown_stopped().await;
 }
 
+/// MPATH-07: a request that finds a stopped peer settles its departure at
+/// once, so this relay does not refuse every caller until its next refresh
+/// pass.  Only the marker of the boot last seen running does that, and a live
+/// beacon never does.
+#[tokio::test]
+async fn mpath07_a_failed_request_excuses_a_peer_that_announced_its_stop() {
+    let cases = [
+        (Some(DESTINATION_BEACON_BOOT), true, true),
+        (Some("predecessor-boot"), true, false),
+        (Some("predecessor-boot"), false, false),
+        (None, true, false),
+        (None, false, false),
+    ];
+    let cases = cases.map(|(marker, beacon_gone, excused)| async move {
+        let mut fixture = AbsenceFixture::ready().await;
+        fixture.publish_destination_beacon().await;
+        fixture.pass().await.expect("control: the peer answers");
+        let binding = destination_binding(&fixture.h3.target);
+        if beacon_gone {
+            fixture.withdraw_destination_beacon().await;
+        }
+        if let Some(boot) = marker {
+            fixture
+                .beacons
+                .depart(DESTINATION_NODE, boot, Duration::from_secs(60))
+                .await;
+        }
+        fixture.stop_peer_listener().await;
+        // Many callers find out together, once the pooled connection that the
+        // stopped listener closed is gone.  Until then a call ends at the
+        // fixture's empty bindings, which says nothing about the route.
+        let label = format!("{marker:?} {beacon_gone}");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let calls = (0..8).map(|_| open_to_destination(&fixture, &binding, "mpath07"));
+                let results = futures_util::future::join_all(calls).await;
+                if results
+                    .iter()
+                    .any(|(result, _)| matches!(result, Err(PeerRuntimeError::Transport(_))))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a call to the stopped listener failed on the wire");
+        let waited = timeout(Duration::from_secs(2), async {
+            while !(fixture.is_ready() && fixture.state() == PeerProbeState::Absent) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert_eq!(waited.is_ok(), excused, "{label}");
+        let observed = fixture.runtime.relay_liveness().expect("liveness");
+        assert_eq!(
+            observed.diagnostics().peer_departures_observed,
+            u64::from(excused),
+            "{label}"
+        );
+        if excused {
+            assert_eq!(fixture.state(), PeerProbeState::Absent);
+            assert!(matches!(
+                open_to_destination(&fixture, &binding, "mpath07-after")
+                    .await
+                    .0,
+                Err(PeerRuntimeError::PeerAbsent { .. })
+            ));
+        } else {
+            // Nor did it count as one of the two confirming passes.
+            assert_eq!(fixture.state(), PeerProbeState::Unreachable, "{label}");
+            if beacon_gone {
+                fixture.unanswered_pass().await;
+                assert_eq!(fixture.state(), PeerProbeState::Unreachable, "{label}");
+                fixture.unanswered_pass().await;
+                assert_eq!(fixture.state(), PeerProbeState::Absent, "{label}");
+            }
+        }
+        fixture.shutdown_stopped().await;
+    });
+    futures_util::future::join_all(cases).await;
+}
+
 /// E1-33: a marker left by a boot this relay did not see running excuses
 /// nothing by itself.  Here the survivor read boot B's beacon; the marker is
 /// boot A's (B's predecessor), and B, which is up but has no beacon at this
@@ -740,4 +828,21 @@ async fn e1_33_a_hung_boot_read_does_not_delay_a_reachable_result() {
         1
     );
     fixture.shutdown_stopped().await;
+}
+
+/// **M7-C225.** A full link is no lost relay, and a lost one is not full.
+#[test]
+fn only_what_the_peer_did_not_answer_makes_it_unreachable() {
+    use super::super::says_nothing_of_peer;
+    assert!(says_nothing_of_peer(&PeerTransportError::Capacity, false));
+    assert!(says_nothing_of_peer(&PeerTransportError::Capacity, true));
+    assert!(says_nothing_of_peer(&PeerTransportError::Timeout, true));
+    for (error, connected) in [
+        (PeerTransportError::Timeout, false),
+        (PeerTransportError::Silent, true),
+        (PeerTransportError::GoAway, true),
+        (PeerTransportError::Quic("lost".to_owned()), true),
+    ] {
+        assert!(!says_nothing_of_peer(&error, connected), "{error:?}");
+    }
 }

@@ -442,6 +442,13 @@ enum RouteCacheCommand {
     },
     /// This owner no longer has the device, as it said itself.
     Leave(Box<OwnerToken>),
+    /// The device registers here.  Answers whether this owner is known to be
+    /// the one it registers as: `read` just now, or a moment ago.
+    Come {
+        owner: Box<OwnerToken>,
+        read: bool,
+        reply: oneshot::Sender<bool>,
+    },
     /// A read that began at `asked` found the device at no relay.
     Unowned {
         scope: OwnerScope,
@@ -455,12 +462,33 @@ enum RouteCacheCommand {
     },
     Invalidate(OwnerScope),
     Clear,
+    /// Answer nothing from the next [`Self::Leave`] or [`Self::Unowned`] on.
+    #[cfg(test)]
+    Stall(Stall),
     /// The stored entry, untouched.
     #[cfg(test)]
     Peek {
         scope: OwnerScope,
         reply: oneshot::Sender<Option<CachedOwner>>,
     },
+}
+
+/// A test's hold on the route-cache task.
+#[cfg(test)]
+struct Stall {
+    /// Fill the queue as well.
+    queue: Option<mpsc::Sender<RouteCacheCommand>>,
+    until: oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl Stall {
+    async fn over(self, scope: OwnerScope) {
+        if let Some(queue) = self.queue {
+            while queue.try_send(RouteCacheCommand::Invalidate(scope)).is_ok() {}
+        }
+        let _ = self.until.await;
+    }
 }
 
 /// The bounded route cache.  One task owns the map, so every lookup and
@@ -479,7 +507,15 @@ impl RouteCache {
 
     async fn run(mut commands: mpsc::Receiver<RouteCacheCommand>) {
         let mut cache: HashMap<OwnerScope, CachedOwner> = HashMap::new();
+        #[cfg(test)]
+        let mut stall: Option<Stall> = None;
         while let Some(command) = commands.recv().await {
+            #[cfg(test)]
+            if let RouteCacheCommand::Leave(_) | RouteCacheCommand::Unowned { .. } = command
+                && let Some(stall) = stall.take()
+            {
+                stall.over(OwnerScope::new(Uuid::nil(), Uuid::nil())).await;
+            }
             match command {
                 RouteCacheCommand::Lookup { scope, now, reply } => {
                     let entry = cache.get(&scope).cloned();
@@ -502,6 +538,19 @@ impl RouteCache {
                         entry.leave();
                     }
                 }
+                RouteCacheCommand::Come { owner, read, reply } => {
+                    let scope = OwnerScope::new(owner.tenant_id, owner.device_id);
+                    let entry = cache.get_mut(&scope);
+                    let entry = entry.filter(|it| it.owner.token == *owner);
+                    let known = entry.is_some_and(|entry| {
+                        let known = entry.came.is_some_and(moments_ago);
+                        if read && !known {
+                            entry.came = Some(Instant::now());
+                        }
+                        known
+                    });
+                    let _ = reply.send(read || known);
+                }
                 RouteCacheCommand::Unowned { scope, asked } => {
                     let entry = cache.get_mut(&scope);
                     if let Some(entry) = entry.filter(|it| it.stored <= asked) {
@@ -519,6 +568,8 @@ impl RouteCache {
                     cache.remove(&scope);
                 }
                 RouteCacheCommand::Clear => cache.clear(),
+                #[cfg(test)]
+                RouteCacheCommand::Stall(next) => stall = Some(next),
                 #[cfg(test)]
                 RouteCacheCommand::Peek { scope, reply } => {
                     let _ = reply.send(cache.get(&scope).cloned());
@@ -567,6 +618,11 @@ impl RouteCache {
 /// that the device had.
 type Look = (watch::Sender<bool>, u64);
 
+/// Whether a device that left or came then may still be on its way.
+fn moments_ago(then: Instant) -> bool {
+    then.elapsed() < MAX_MOVE_WAIT
+}
+
 impl CachedOwner {
     /// Go by this route no more, and remember since when.
     fn leave(&mut self) {
@@ -576,12 +632,11 @@ impl CachedOwner {
     }
 
     fn whereabouts(&mut self) -> (Whereabouts, Option<Look>) {
-        let recent = |since: Instant| since.elapsed() < MAX_MOVE_WAIT;
         let Some(left) = self.left else {
-            let new = self.came.is_some_and(recent);
+            let new = self.came.is_some_and(moments_ago);
             return (Whereabouts::Here { new }, None);
         };
-        if !recent(left) {
+        if !moments_ago(left) {
             return (Whereabouts::Unknown, None);
         }
         let until = left + MAX_MOVE_WAIT;
@@ -757,6 +812,22 @@ where
             .current_owner(scope.tenant_id, scope.device_id, now)
             .await?;
         let lookup_now = wall_after(now, lookup_started.elapsed());
+        let route = self
+            .route_read(scope, owner, lookup_now, destination)
+            .await?;
+        Ok((route, lookup_now))
+    }
+
+    /// Route to the owner a directory read returned, and cache it through the
+    /// same epoch fence whichever read it was.  `lookup_now` is the caller's
+    /// wall time before the read plus the monotonic time since.
+    pub(crate) async fn route_read(
+        &self,
+        scope: OwnerScope,
+        owner: Option<OwnerClaim>,
+        lookup_now: DateTime<Utc>,
+        destination: Option<&VerifiedPeerBinding>,
+    ) -> Result<OwnerRoute, OwnerRoutingError> {
         let owner = owner.ok_or(OwnerRoutingError::NoLiveOwner(scope))?;
         let route = self.classify(scope, owner, lookup_now, destination)?;
 
@@ -779,7 +850,7 @@ where
             self.cache_owner(scope, route.owner().clone(), lookup_now, None)
                 .await;
         }
-        Ok((route, lookup_now))
+        Ok(route)
     }
 
     /// Attach a verified peer binding to a remote owner the caller has just
@@ -843,6 +914,28 @@ where
         self.cache.send(RouteCacheCommand::Leave(owner)).await;
     }
 
+    /// [`Self::leave`] for a caller that must not wait.  The router may not
+    /// learn it then, and the next refusal says it again.
+    pub(crate) fn offer_leave(&self, owner: &OwnerToken) {
+        let command = RouteCacheCommand::Leave(Box::new(owner.clone()));
+        self.cache
+            .owner
+            .offer(ROUTE_CACHE_COMMANDS, RouteCache::run, command);
+    }
+
+    /// The device registers here, and this owner has no session.  False if
+    /// that owner may be an earlier one, so its claim must be read again.
+    pub(crate) async fn comes_as(&self, owner: &OwnerToken, read: bool) -> bool {
+        let owner = Box::new(owner.clone());
+        self.cache
+            .owner
+            .request(ROUTE_CACHE_COMMANDS, RouteCache::run, |reply| {
+                RouteCacheCommand::Come { owner, read, reply }
+            })
+            .await
+            .unwrap_or(read)
+    }
+
     /// A read that began at `asked` found the device at no relay.
     pub(crate) async fn unowned(&self, scope: OwnerScope, asked: Instant) {
         self.cache
@@ -870,6 +963,19 @@ where
             tokio::spawn(look_for_arrival(directory, scope, epoch, *until, came));
         }
         whereabouts
+    }
+
+    /// Once a device is seen to have left, answer nothing until the sender
+    /// is dropped, and take no more commands either if `full`.
+    #[cfg(test)]
+    pub(crate) async fn stall(&self, full: bool) -> oneshot::Sender<()> {
+        self.invalidate(OwnerScope::new(Uuid::nil(), Uuid::nil()))
+            .await;
+        let (release, until) = oneshot::channel();
+        let queue = full.then(|| self.cache.owner.queue());
+        let stall = Stall { queue, until };
+        self.cache.send(RouteCacheCommand::Stall(stall)).await;
+        release
     }
 
     /// The owner epoch this router currently goes by for `scope`, if any.
@@ -1021,6 +1127,34 @@ fn validate_owner(
 
 fn binding_matches(owner: &OwnerToken, binding: &VerifiedPeerBinding) -> bool {
     owner.node_id == binding.node_id() && owner.boot_id == binding.boot_id()
+}
+
+/// When an authority read was started, by the wall clock and by one that
+/// never steps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AuthorityReadStart {
+    wall: DateTime<Utc>,
+    monotonic: Instant,
+}
+
+impl AuthorityReadStart {
+    pub(crate) fn here() -> Self {
+        Self {
+            wall: Utc::now(),
+            monotonic: Instant::now(),
+        }
+    }
+
+    /// The start plus the time since, so a read that waited is judged as old
+    /// as it is.
+    pub(crate) fn now(self) -> DateTime<Utc> {
+        wall_after(self.wall, self.monotonic.elapsed())
+    }
+
+    /// The start by the clock that never steps.
+    pub(crate) const fn asked(self) -> Instant {
+        self.monotonic
+    }
 }
 
 fn wall_after(now: DateTime<Utc>, elapsed: Duration) -> DateTime<Utc> {

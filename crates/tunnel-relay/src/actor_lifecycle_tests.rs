@@ -415,6 +415,7 @@ async fn prepared_lifecycle_catalog() -> (HeldCatalog, Uuid, Uuid, DeviceIdentit
 
 #[tokio::test]
 async fn listener_failure_cancels_shared_relay_and_sibling() {
+    let fault = CancellationToken::new();
     let cancel = CancellationToken::new();
     let sibling_cancelled = Arc::new(AtomicBool::new(false));
     let sibling_seen = Arc::clone(&sibling_cancelled);
@@ -427,39 +428,45 @@ async fn listener_failure_cancels_shared_relay_and_sibling() {
     let failure = tunnel_transport::TransportError::Accept(std::io::Error::other(
         "synthetic listener failure",
     ));
-    let listener = spawn_transport_listener(cancel.clone(), async move { Err(failure) });
+    let listener =
+        spawn_transport_listener(cancel.clone(), fault.clone(), async move { Err(failure) });
     assert!(listener.await.expect("listener task joined").is_err());
     timeout(Duration::from_secs(1), sibling)
         .await
         .expect("sibling observed cancellation")
         .expect("sibling task joined");
+    assert!(fault.is_cancelled(), "not a planned stop");
     assert!(cancel.is_cancelled());
     assert!(sibling_cancelled.load(Ordering::Acquire));
 }
 
 #[tokio::test]
 async fn listener_unexpected_exit_is_typed_and_cancels_shared_relay() {
+    let fault = CancellationToken::new();
     let cancel = CancellationToken::new();
-    let listener = spawn_transport_listener(cancel.clone(), async { Ok(()) });
+    let listener = spawn_transport_listener(cancel.clone(), fault.clone(), async { Ok(()) });
     let result = listener.await.expect("listener task joined");
     assert!(matches!(
         result,
         Err(tunnel_transport::TransportError::Http(message))
             if message == "listener stopped unexpectedly"
     ));
+    assert!(fault.is_cancelled(), "not a planned stop");
     assert!(cancel.is_cancelled());
 }
 
 #[tokio::test]
 async fn listener_panic_is_typed_and_cancels_shared_relay() {
+    let fault = CancellationToken::new();
     let cancel = CancellationToken::new();
-    let listener = spawn_transport_listener(cancel.clone(), panic_listener());
+    let listener = spawn_transport_listener(cancel.clone(), fault.clone(), panic_listener());
     let result = listener.await.expect("listener task joined");
     assert!(matches!(
         result,
         Err(tunnel_transport::TransportError::Http(message))
             if message == "listener task panicked"
     ));
+    assert!(fault.is_cancelled(), "not a planned stop");
     assert!(cancel.is_cancelled());
 }
 
@@ -482,6 +489,7 @@ async fn dropping_running_relay_stops_actor_and_maintenance_sender() {
         peer_planned_cancel: None,
         peer_stop: None,
         readiness: crate::health::ReadinessChecks::default(),
+        device_tcp_start: Default::default(),
         consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
         device_addr: "127.0.0.1:0".parse().expect("device address"),
         embedded: None,
@@ -558,6 +566,7 @@ async fn shutdown_joins_siblings_after_first_listener_error() {
         peer_planned_cancel: None,
         peer_stop: None,
         readiness: crate::health::ReadinessChecks::default(),
+        device_tcp_start: Default::default(),
         consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
         device_addr: "127.0.0.1:0".parse().expect("device address"),
         embedded: None,
@@ -1167,11 +1176,18 @@ async fn a_command_goes_before_the_second_batch_of_ended_sockets() {
     let _ = handle.shutdown().await;
 }
 
-/// Sockets end without a pause, as fast as four tasks can end them, and
-/// ordinary commands are answered all the same.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Sockets end without a pause, and ordinary commands are answered all the
+/// same.  Everything takes turns on one thread, and four tasks end a batch
+/// each at every turn, so the relay finds more ended sockets than it can clear
+/// away whenever it looks.  What a command waits is counted in sockets that
+/// ended meanwhile, not in time, so a busy computer changes nothing.
+#[tokio::test]
 async fn a_command_does_not_wait_for_an_endless_row_of_ended_sockets() {
     const COMMANDS: usize = 200;
+    const TASKS: u64 = 4;
+    const TURN: u64 = TASKS * super::TERMINAL_CLEANUP_BATCH as u64;
+    // A few turns for the question and the answer.
+    const MOST: u64 = 8 * TURN;
     let cancel = CancellationToken::new();
     let handle = test_handle_with_catalog(
         cancel.clone(),
@@ -1180,7 +1196,7 @@ async fn a_command_does_not_wait_for_an_endless_row_of_ended_sockets() {
     );
     let stop = CancellationToken::new();
     let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let churn: Vec<_> = (0..4)
+    let churn: Vec<_> = (0..TASKS)
         .map(|_| {
             let (handle, stop, ended) = (handle.clone(), stop.clone(), ended.clone());
             tokio::spawn(async move {
@@ -1203,25 +1219,39 @@ async fn a_command_does_not_wait_for_an_endless_row_of_ended_sockets() {
             })
         })
         .collect();
-
-    let mut waits = Vec::with_capacity(COMMANDS);
-    for _ in 0..COMMANDS {
-        let asked = std::time::Instant::now();
-        timeout(Duration::from_secs(10), handle.snapshot())
-            .await
-            .expect("a command is answered")
-            .expect("snapshot");
-        waits.push(asked.elapsed());
+    while ended.load(Ordering::Relaxed) < TURN {
+        tokio::task::yield_now().await;
     }
-    waits.sort_unstable();
-    let p99 = waits[COMMANDS * 99 / 100 - 1];
-    let ended = ended.load(Ordering::Relaxed);
-    println!(
-        "p99 {p99:?}, longest {:?}, {ended} ended",
-        waits[COMMANDS - 1]
-    );
-    assert!(ended > 10_000, "only {ended} ended meanwhile");
-    assert!(p99 < Duration::from_millis(250), "p99 {p99:?}");
+
+    let room = handle.terminal_cleanup.tx.max_capacity();
+    let mut longest = 0;
+    for command in 0..COMMANDS {
+        let before = ended.load(Ordering::Relaxed);
+        let answer = handle.snapshot();
+        let mut answer = std::pin::pin!(answer);
+        loop {
+            tokio::select! {
+                biased;
+                snapshot = &mut answer => {
+                    snapshot.expect("snapshot");
+                    break;
+                }
+                () = tokio::task::yield_now() => {}
+            }
+            let meanwhile = ended.load(Ordering::Relaxed) - before;
+            assert!(
+                meanwhile <= MOST,
+                "command {command} has no answer after {meanwhile} ended sockets"
+            );
+        }
+        longest = longest.max(ended.load(Ordering::Relaxed) - before);
+        assert!(
+            handle.terminal_cleanup.tx.capacity() < room,
+            "there is always one more"
+        );
+    }
+    println!("a command waits for {longest} ended sockets at most");
+    assert!(longest > 0, "sockets ended meanwhile");
 
     // And it stops, with the row still growing.
     let stopped = timeout(Duration::from_secs(10), handle.shutdown()).await;
@@ -1828,6 +1858,7 @@ async fn e1_33_shutdown_stops_accepting_before_the_actor_is_asked() {
         peer_planned_cancel: None,
         peer_stop: None,
         readiness: crate::health::ReadinessChecks::default(),
+        device_tcp_start: Default::default(),
         consumer_addr: "127.0.0.1:0".parse().expect("consumer address"),
         device_addr: "127.0.0.1:0".parse().expect("device address"),
         embedded: None,
