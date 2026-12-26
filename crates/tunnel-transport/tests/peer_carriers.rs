@@ -643,22 +643,29 @@ async fn two_relays_that_stop_together_both_stop() -> TestResult {
     Ok(())
 }
 
-/// Twenty device sockets that nobody reads must not hold back a call on the
-/// same connection, in either direction.
+/// Device sockets that nobody reads must not hold back a call on the same
+/// connection, in either direction, and what they may keep is counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
-    const UNREAD: usize = 20;
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
     let limits = PeerTransportLimits::default();
     for carrier in PeerCarrier::ALL {
+        let (unread, window) = if carrier == PeerCarrier::Http3 {
+            // QUIC's own window.
+            (20, 1_250_000)
+        } else {
+            (100, limits.stream_window_bytes)
+        };
+        let counted = || limits.unread.total().load(Ordering::Acquire);
+        assert_eq!(counted(), 0, "{carrier}");
         let server =
             Server::start(&pki, &b, pins(&[&a]), limits.clone(), &PeerCarrier::ALL).await?;
         let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
         let address = server.address(carrier);
         let mut stuck = tokio::task::JoinSet::new();
         let sent = Arc::new(AtomicUsize::new(0));
-        for index in 0..UNREAD {
+        for index in 0..unread {
             // Half stop at the owner, half at the relay that asked.
             let path = if index % 2 == 0 { "/hold" } else { "/echo" };
             let destination = PeerDestination::new(address, SERVER_NAME);
@@ -690,11 +697,19 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
         assert_eq!(sent.load(Ordering::Relaxed), full, "{carrier}");
         let connections = server.stats.snapshot().connections;
         assert_eq!(connections.len(), 1, "{carrier}");
-        assert!(connections[0].active_streams >= UNREAD as u64, "{carrier}");
+        assert!(connections[0].active_streams >= unread as u64, "{carrier}");
         // Each way: a window at the reader, and what the writer has queued.
-        let most = UNREAD * 2 * (limits.stream_window_bytes + 512 * 1024);
+        let most = unread * 2 * (window + 512 * 1024);
         assert!(full <= most, "{carrier}: {full} of {most}");
+        // Both relays of this test count here, HTTP/3 not at all.
+        let streams = if carrier == PeerCarrier::Http3 {
+            0
+        } else {
+            2 * unread
+        };
+        assert_eq!(counted(), (streams * window) as u64, "{carrier}");
         stuck.abort_all();
+        while stuck.join_next().await.is_some() {}
         drop(client);
         server.stop().await?;
     }
@@ -951,6 +966,72 @@ fn carriers_are_named_in_configuration() {
     assert_eq!(PeerCarrier::default(), PeerCarrier::Http3);
 }
 
+/// Closing a peer closes the connection that is just being made to it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_peer_gets_no_late_connection() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let (client, _identity) = client(&pki, &a, pins(&[&b]), limits.clone(), PeerCarrier::Http2)?;
+    let client = client.with_connections(2);
+    let destination = PeerDestination::new(server.tcp, SERVER_NAME);
+    for delay in 0..20 {
+        // The first request also starts the second connection.
+        exchange(&client, server.tcp, "/echo", b"x").await?;
+        sleep(Duration::from_micros(delay * 300)).await;
+        client.close_peer(&destination).await?;
+        sleep(Duration::from_millis(30)).await;
+        let pooled = client.pool_stats().await.pooled_connections;
+        assert!(pooled.is_empty(), "round {delay}: {pooled:?}");
+    }
+    client.shutdown().await?;
+    server.stop().await
+}
+
+/// A second connection that has ended is made again when the first is busy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_second_connection_is_replaced() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        idle_timeout: Duration::from_millis(400),
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let (client, _identity) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http2)?;
+    let client = client.with_connections(2);
+    let destination = PeerDestination::new(server.tcp, SERVER_NAME);
+    let mut stream = client.open(destination, post("/echo")).await?;
+    timeout(PATIENCE, stream.recv_response()).await??;
+    let open = async || {
+        let pooled = client.pool_stats().await.pooled_connections;
+        pooled
+            .iter()
+            .filter(|connection| !connection.closed)
+            .count()
+    };
+    // The second one is made, then unused for too long, and then needed.
+    for (pieces, connections) in [(1, 2), (1, 1), (32, 2)] {
+        timeout(PATIENCE, async {
+            while open().await != connections {
+                for _ in 0..pieces {
+                    stream
+                        .send_chunk(Bytes::from_static(&[7; 16 * 1024]))
+                        .await?;
+                    stream.recv_chunk().await?;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, PeerTransportError>(())
+        })
+        .await??;
+    }
+    drop(stream);
+    client.shutdown().await?;
+    server.stop().await
+}
+
 /// A transfer fills its connection, and other requests go to another one. Each
 /// connection after the second is opened when those before it are busy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1019,6 +1100,8 @@ async fn requests_beside_a_transfer_get_a_connection_of_their_own() -> TestResul
                 };
                 tokio::try_join!(sending, receiving).map(|_| ())
             }));
+            // The next one finds the first at work.
+            sleep(Duration::from_millis(200)).await;
         }
         let in_use = |stats: &tunnel_transport::PeerPoolStats| {
             let pooled = stats.pooled_connections.iter();
@@ -1053,6 +1136,39 @@ async fn requests_beside_a_transfer_get_a_connection_of_their_own() -> TestResul
             client.pool_stats().await.available_connection_permits,
             limits.max_connections
         );
+    }
+    server.stop().await
+}
+
+/// Streams that nobody reads fill one connection after the other. With room
+/// left on any of them, a new one is opened there, also when many come at once
+/// for the last places of a connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stuck_streams_fill_every_connection_before_one_is_refused() -> TestResult {
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 16,
+        stream_timeout: Duration::from_secs(2),
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    for carrier in TCP {
+        let (client, _identity) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let client = client.with_connections(4);
+        let destination = PeerDestination::new(server.tcp, SERVER_NAME);
+        let opened = futures_util::stream::iter(0..60)
+            .map(|_| client.open(destination.clone(), post("/hold")))
+            .buffer_unordered(10)
+            .try_collect::<Vec<_>>()
+            .await;
+        let stats = client.pool_stats().await;
+        let opened = opened.map_err(|error| format!("{carrier}: {error}, {stats:?}"))?;
+        assert_eq!(stats.pooled_connections.len(), 4, "{carrier}");
+        assert_eq!(exchange(&client, server.tcp, "/echo", b"x").await?, b"x");
+        drop(opened);
+        client.shutdown().await?;
     }
     server.stop().await
 }

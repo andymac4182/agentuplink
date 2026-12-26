@@ -357,6 +357,9 @@ pub struct RelayOptions {
     /// it in without adding a second configuration path.
     pub cluster: Option<ClusterConfig>,
     pub limits: RelayLimits,
+    /// What the other relays may send on open streams before this one reads
+    /// it. `http_wide_credit_mib` leaves room for it.
+    pub peer_unread: tunnel_transport::PeerUnread,
     pub oidc: Arc<OidcVerifier>,
     /// Lets the public edge of every relay in the cluster reach this one's
     /// devices.  `None` when no relay of the deployment has such an edge.
@@ -386,6 +389,7 @@ impl RelayOptions {
             deployment_incarnation: "m1-local".into(),
             cluster: None,
             limits: RelayLimits::default(),
+            peer_unread: tunnel_transport::PeerUnread::default(),
             oidc,
             public_edge: None,
             challenge_interval: Duration::from_secs(2),

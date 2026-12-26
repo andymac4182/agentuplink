@@ -34,7 +34,7 @@ pub use peer::{
     PeerPinSnapshot, PeerPolicyRejected, PeerPoolConnectionStats, PeerPoolStats,
     PeerRequestHandler, PeerRequestPolicy, PeerServer, PeerServerConnectionStats,
     PeerServerDiagnostics, PeerServerRecv, PeerServerSend, PeerServerStats, PeerServerStream,
-    PeerTcpListener, PeerTransportError, PeerTransportLimits, PeerTransportOpenStage,
+    PeerTcpListener, PeerTransportError, PeerTransportLimits, PeerTransportOpenStage, PeerUnread,
     SharedPeerPins, UnknownPeerCarrier, serve_peer,
 };
 pub use peer_identity::{PeerIdentityError, RotatingPeerIdentity, StagedPeerIdentity};

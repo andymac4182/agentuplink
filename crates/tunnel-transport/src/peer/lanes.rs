@@ -9,23 +9,26 @@
 //! The second lane is dialed with the first: a handshake takes several round
 //! trips, so one that began with a transfer would come too late for the calls
 //! that wait longest, those in the transfer's first second. Each later lane is
-//! dialed when the one before it is busy.
+//! dialed when the one before it is busy or has few places left for requests.
 //!
 //! A stream stays on the connection it was opened on.
 
 use std::{
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{Notify, Semaphore},
+    time::Instant,
+};
 
 use super::{
-    ClientConnection, PeerClient, PeerConnectionHandle, PeerDestination, PeerPoolShared,
-    PeerTransportError, PoolCommand,
+    ClientConnection, MAX_ROTATION_DRAINING_CONNECTIONS, PeerClient, PeerConnectionHandle,
+    PeerDestination, PeerPoolShared, PeerTransportError, PoolCommand,
 };
 
 /// The most connections a client keeps to one peer.
@@ -40,22 +43,52 @@ const BUSY: u64 = 256 * 1024;
 
 /// What a connection carried lately, both ways.
 pub(super) struct Load {
+    /// Only a client with several lanes ever asks.
+    counting: bool,
     began: Instant,
     period: AtomicU64,
     now: AtomicU64,
     before: AtomicU64,
-    /// Told once a period when the connection becomes busy.
+    /// Told once a period when the connection becomes busy, and when it has
+    /// few places left.
     busy: Notify,
+    /// Places kept for requests that are about to be opened.
+    kept: AtomicUsize,
+}
+
+/// A place on a connection, kept from choosing the connection until its
+/// request is opened. Without it, requests that come at once would all wait
+/// for the last place, with room on the next connection.
+pub(super) struct Place {
+    load: Arc<Load>,
+    used: AtomicBool,
+}
+
+impl Place {
+    /// The request has its own permit now.
+    pub(super) fn used(&self) {
+        if !self.used.swap(true, Ordering::AcqRel) {
+            self.load.kept.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.used();
+    }
 }
 
 impl Load {
-    pub(super) fn new() -> Arc<Self> {
+    pub(super) fn new(counting: bool) -> Arc<Self> {
         Arc::new(Self {
+            counting,
             began: Instant::now(),
             period: AtomicU64::new(0),
             now: AtomicU64::new(0),
             before: AtomicU64::new(0),
             busy: Notify::new(),
+            kept: AtomicUsize::new(0),
         })
     }
 
@@ -66,6 +99,9 @@ impl Load {
     /// Count `bytes`. Two callers that meet at the end of a period can count
     /// a few bytes in the wrong one, which changes nothing that matters.
     pub(super) fn moved(&self, bytes: usize) {
+        if !self.counting {
+            return;
+        }
         let period = self.period();
         let last = self.period.load(Ordering::Acquire);
         if period != last
@@ -87,7 +123,9 @@ impl Load {
     /// Bytes in this period and the one before.
     fn recent(&self) -> u64 {
         let now = self.now.load(Ordering::Acquire);
-        match self.period() - self.period.load(Ordering::Acquire).min(self.period()) {
+        // The counted period may be newer than the one just read.
+        let counted = self.period.load(Ordering::Acquire);
+        match self.period().saturating_sub(counted) {
             0 => now + self.before.load(Ordering::Acquire),
             1 => now,
             _ => 0,
@@ -96,12 +134,34 @@ impl Load {
 }
 
 impl ClientConnection {
+    fn is_open(&self) -> bool {
+        !self.connection.is_closed() && !self.cancel.is_cancelled()
+    }
+
     /// Whether a new request can go here without waiting.
     fn takes_requests(&self) -> bool {
-        !self.connection.is_closed()
-            && !self.cancel.is_cancelled()
+        self.is_open()
             && !self.phase().remote_goaway()
-            && self.stream_permits.available_permits() > 0
+            && self.stream_permits.available_permits() > self.load.kept.load(Ordering::Acquire)
+    }
+
+    /// Keep a place for one request, if there is one.
+    fn keep_place(&self) -> Option<Place> {
+        let free = || self.stream_permits.available_permits();
+        let kept = self
+            .load
+            .kept
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |kept| {
+                (kept < free()).then_some(kept + 1)
+            })
+            .ok()?;
+        if free().saturating_sub(kept) <= self.limits.max_streams_per_connection / 4 {
+            self.load.busy.notify_one();
+        }
+        Some(Place {
+            load: self.load.clone(),
+            used: AtomicBool::new(false),
+        })
     }
 }
 
@@ -118,6 +178,12 @@ impl PeerClient {
         self
     }
 
+    /// The most connections this client keeps to one destination.
+    #[must_use]
+    pub fn connections(&self) -> usize {
+        self.pools.len()
+    }
+
     /// This client, on one lane.
     fn on(&self, lane: &Arc<PeerPoolShared>) -> Self {
         let mut client = self.clone();
@@ -131,50 +197,75 @@ impl PeerClient {
         &self,
         destination: PeerDestination,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
-        if self.pools.len() > 1
-            && let Some(lane) = self.quiet_lane(&destination).await
-            && let Ok(connection) = self.on(&lane).connect_here(destination.clone()).await
-        {
-            return Ok(connection);
+        if self.pools.len() > 1 {
+            // Whoever is faster can take the last place of a connection.
+            for _ in 0..self.pools.len() {
+                let Some(lane) = self.quiet_lane(&destination).await else {
+                    break;
+                };
+                let Ok(mut handle) = self.on(&lane).connect_here(destination.clone()).await else {
+                    break;
+                };
+                if let Some(place) = handle.inner.keep_place() {
+                    handle.place = Some(Arc::new(place));
+                    return Ok(handle);
+                }
+            }
         }
         self.connect_here(destination).await
     }
 
-    /// The connected lane after the first to use, if that one is busy.
+    /// The lane to use: the first one that is quiet, or else the quietest one,
+    /// of those with room. With no room on any, the next one to dial.
     async fn quiet_lane(&self, destination: &PeerDestination) -> Option<Arc<PeerPoolShared>> {
         let mut least = None;
+        let mut undialed = None;
         for (n, lane) in self.pools.iter().enumerate() {
             let Some(connection) = self.on(lane).pooled(destination).await else {
                 // Without a first connection there is nothing to spare.
                 if n == 0 {
                     return None;
                 }
+                undialed = undialed.or(Some(lane));
                 continue;
             };
-            let recent = if connection.takes_requests() {
-                connection.load.recent()
-            } else if n == 0 {
-                u64::MAX
-            } else {
+            if !connection.takes_requests() {
                 continue;
-            };
-            if least.as_ref().is_none_or(|(least, _, _)| recent < *least) {
-                least = Some((recent, n, lane));
+            }
+            let recent = connection.load.recent();
+            if least.is_none_or(|(least, _)| recent < least) {
+                least = Some((recent, lane));
             }
             if recent < BUSY {
                 break;
             }
         }
-        least.and_then(|(_, n, lane)| (n > 0).then(|| lane.clone()))
+        least.map(|(_, lane)| lane).or(undialed).cloned()
     }
 
-    /// This lane's connection to `destination`, if it has one.
+    /// This lane's open connection to `destination`, if it has one.
     async fn pooled(&self, destination: &PeerDestination) -> Option<Arc<ClientConnection>> {
         self.state.commands.get()?;
         let destination = destination.clone();
         self.ask_pool(|reply| PoolCommand::Get { destination, reply })
             .await
             .flatten()
+            .filter(|connection| connection.is_open())
+    }
+
+    /// Close and join this lane's connection to `destination`.
+    async fn close_lane(&self, destination: PeerDestination) -> Result<(), PeerTransportError> {
+        let taken = self
+            .ask_pool(|reply| PoolCommand::Take { destination, reply })
+            .await
+            .flatten();
+        match taken {
+            Some(connection) => {
+                let deadline = Instant::now() + self.limits.drain_timeout;
+                connection.shutdown_until(deadline).await
+            }
+            None => Ok(()),
+        }
     }
 
     /// Dial the lane after this connection's: the second at once, a later one
@@ -207,10 +298,22 @@ impl PeerClient {
                 let Some(pools) = pools.upgrade() else { return };
                 let mut lane = client.on(&pools[next]);
                 lane.pools = pools;
-                if lane.pooled(&destination).await.is_none()
-                    && let Err(error) = lane.connect_here(destination.clone()).await
-                {
-                    tracing::debug!(%error, "no further connection to this relay");
+                if lane.pooled(&destination).await.is_none() {
+                    let dialed = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => None,
+                        dialed = lane.connect_here(destination.clone()) => Some(dialed),
+                    };
+                    // The peer was closed while this connection was made, so
+                    // whoever closed it could not find this one. It can be in
+                    // the pool even when the dial did not come to its end.
+                    if cancel.is_cancelled() {
+                        let _ = lane.close_lane(destination).await;
+                        return;
+                    }
+                    if let Some(Err(error)) = dialed {
+                        tracing::debug!(%error, "no further connection to this relay");
+                    }
                 }
                 drop(lane);
                 // Not again at once when the peer has no room.
@@ -221,7 +324,10 @@ impl PeerClient {
 }
 
 pub(super) fn fresh_pools(connections: usize) -> Arc<[Arc<PeerPoolShared>]> {
-    (0..connections).map(|_| PeerPoolShared::new()).collect()
+    let drains = Arc::new(Semaphore::new(MAX_ROTATION_DRAINING_CONNECTIONS));
+    (0..connections)
+        .map(|_| PeerPoolShared::new(drains.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -230,7 +336,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_connection_is_busy_while_it_carries_much() {
-        let load = Load::new();
+        let load = Load::new(true);
         assert_eq!(load.recent(), 0);
         load.moved(BUSY as usize - 1);
         assert!(load.recent() < BUSY);

@@ -110,10 +110,12 @@ impl H2Body {
     /// window for every stream. What a stream may really send is up to the
     /// credit above it.
     fn raise_window(&self, bytes: usize) {
+        // HTTP/2 may hold back credit for half of its window.
+        let needed = bytes.saturating_mul(2);
         self.receive.window.send_if_modified(|window| {
-            let raised = bytes > *window;
+            let raised = needed > *window;
             if raised {
-                *window = bytes.checked_next_power_of_two().unwrap_or(bytes);
+                *window = needed.checked_next_power_of_two().unwrap_or(needed);
             }
             raised
         });

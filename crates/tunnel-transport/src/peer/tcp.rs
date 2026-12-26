@@ -1173,7 +1173,10 @@ where
                     ServerTx::H2(H2Reply::Head(reply)),
                     ServerRx::H2(Some(H2Body::new(body, receive.clone()))),
                     body_budget(limits, connection_bytes.clone()),
-                    Arc::new(StreamLease { _permit: permit }),
+                    Arc::new(StreamLease {
+                        _permit: permit,
+                        _unread: Some(limits.unread.open(limits.stream_window_bytes)),
+                    }),
                     limits.idle_timeout,
                 );
                 streams.spawn(serve_stream(

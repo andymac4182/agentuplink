@@ -529,6 +529,7 @@ pub async fn start_cluster(
         MasqueCongestion::Bbr => PeerCongestion::Bbr,
     };
     peer_limits.max_connections *= cluster.peer_connections;
+    peer_limits.unread = options.peer_unread.clone();
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.

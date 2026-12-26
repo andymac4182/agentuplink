@@ -52,9 +52,11 @@ pub const DEFAULT_PEER_STREAM_BODY_BYTES: usize = 256 * 1024;
 /// The default maximum body bytes counted across one HTTP/3 connection.
 pub const DEFAULT_PEER_CONNECTION_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// The default receive window of one stream: how much a peer may send on it
-/// before this side has read any. It is what QUIC uses when nothing is set.
-pub const DEFAULT_PEER_STREAM_WINDOW_BYTES: usize = 1_250_000;
+/// The default receive window of one stream over TCP: how much a peer may send
+/// on it before this side has read any. A forwarded request has at most
+/// 192 KiB on the way before its own window grows, and HTTP/2 may hold back
+/// credit for half of this one.
+pub const DEFAULT_PEER_STREAM_WINDOW_BYTES: usize = 384 * 1024;
 
 /// The default number of simultaneously admitted peer connections.
 pub const DEFAULT_PEER_CONNECTIONS: usize = 16;
@@ -182,9 +184,11 @@ pub struct PeerTransportLimits {
     /// [`PEER_KEEP_ALIVE_INTERVAL`] by default.  The value in force is
     /// [`Self::effective_keep_alive_interval`].
     pub keep_alive_interval: Duration,
-    /// Receive window of one stream. Streams do not share a smaller one: a few
-    /// that nobody reads would then hold back all the others.
+    /// Receive window of one stream over TCP. Streams do not share a smaller
+    /// one: a few that nobody reads would then hold back all the others.
     pub stream_window_bytes: usize,
+    /// Counts the windows of all open streams over TCP.
+    pub unread: PeerUnread,
     /// How this side's sending reacts to loss.
     pub congestion: PeerCongestion,
 }
@@ -220,6 +224,7 @@ impl Default for PeerTransportLimits {
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
+            unread: PeerUnread::default(),
             congestion: PeerCongestion::default(),
         }
     }
@@ -277,6 +282,7 @@ impl PeerTransportLimits {
             liveness_timeout: PEER_LIVENESS_TIMEOUT,
             keep_alive_interval: PEER_KEEP_ALIVE_INTERVAL,
             stream_window_bytes: DEFAULT_PEER_STREAM_WINDOW_BYTES,
+            unread: PeerUnread::default(),
             congestion: PeerCongestion::default(),
         };
         limits.validate()?;
@@ -383,15 +389,12 @@ impl PeerTransportLimits {
         // unidirectional streams.  Advertise that same bounded value during
         // the handshake instead of briefly exposing Quinn's default of 100.
         let uni_streams = quinn::VarInt::from_u32(16);
-        let stream_window = quinn::VarInt::from_u64(self.stream_window_bytes as u64)
-            .map_err(|_| PeerTransportError::InvalidLimits)?;
         let mut transport = quinn::TransportConfig::default();
         if self.congestion == PeerCongestion::Bbr {
             transport
                 .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         }
         transport
-            .stream_receive_window(stream_window)
             // Liveness, not stream quietness: with keep-alive on both ends a
             // healthy connection never reaches this, however quiet its
             // streams are.  An unused pooled connection is closed by the
@@ -1003,6 +1006,49 @@ impl PeerLink {
 
 struct StreamLease {
     _permit: OwnedSemaphorePermit,
+    _unread: Option<UnreadWindow>,
+}
+
+/// What the peers may send on all open streams over TCP before anyone reads
+/// it. Each stream counts with its first window. Credit that a request earns
+/// beyond that is counted by whoever grants it.
+#[derive(Clone, Debug, Default)]
+pub struct PeerUnread(Arc<AtomicU64>);
+
+/// One total, whoever holds it: it is no part of what makes limits equal.
+impl PartialEq for PeerUnread {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for PeerUnread {}
+
+impl PeerUnread {
+    /// The total, for a budget that has to leave room for it.
+    #[must_use]
+    pub fn total(&self) -> Arc<AtomicU64> {
+        self.0.clone()
+    }
+
+    fn open(&self, window: usize) -> UnreadWindow {
+        self.0.fetch_add(window as u64, Ordering::AcqRel);
+        UnreadWindow {
+            total: self.0.clone(),
+            window: window as u64,
+        }
+    }
+}
+
+struct UnreadWindow {
+    total: Arc<AtomicU64>,
+    window: u64,
+}
+
+impl Drop for UnreadWindow {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.window, Ordering::AcqRel);
+    }
 }
 
 struct BodyBudget {
@@ -2363,14 +2409,6 @@ impl ClientConnection {
         let _ = self.shutdown_until(deadline).await;
     }
 
-    async fn open(
-        self: &Arc<Self>,
-        request: Request<()>,
-    ) -> Result<PeerClientStream, PeerTransportError> {
-        self.open_until(request, Instant::now() + self.limits.stream_timeout)
-            .await
-    }
-
     /// Open a request stream before an absolute caller-owned deadline.
     ///
     /// The permit wait has its own configured stream checkout bound, clipped
@@ -2378,19 +2416,13 @@ impl ClientConnection {
     /// [`PeerTransportError::Capacity`] on expiry.  The H3 request dispatch
     /// retains the ordinary [`PeerTransportError::Timeout`] classification
     /// when its deadline expires.
-    async fn open_until(
-        self: &Arc<Self>,
-        request: Request<()>,
-        deadline: Instant,
-    ) -> Result<PeerClientStream, PeerTransportError> {
-        self.open_until_with_progress(request, deadline, None).await
-    }
-
+    /// `place` is what the chosen connection kept for this request.
     async fn open_until_with_progress(
         self: &Arc<Self>,
         request: Request<()>,
         deadline: Instant,
         progress: Option<&PeerOpenProgress>,
+        place: Option<&lanes::Place>,
     ) -> Result<PeerClientStream, PeerTransportError> {
         self.pin_provider
             .snapshot()
@@ -2417,6 +2449,9 @@ impl ClientConnection {
         let permit =
             acquire_stream_permit_until(&self.cancel, permit_deadline, self.stream_permits.clone())
                 .await?;
+        if let Some(place) = place {
+            place.used();
+        }
         // `SenderLock` is never recorded: dispatch is no longer serialised
         // per connection, so no open waits for a sender.
         if let Some(progress) = progress {
@@ -2444,7 +2479,11 @@ impl ClientConnection {
             send,
             recv,
             budget,
-            Arc::new(StreamLease { _permit: permit }),
+            Arc::new(StreamLease {
+                _permit: permit,
+                _unread: matches!(self.sender, RequestSender::Http2 { .. })
+                    .then(|| self.limits.unread.open(self.limits.stream_window_bytes)),
+            }),
             self.clone(),
             self.limits.idle_timeout,
         ))
@@ -2720,6 +2759,9 @@ impl Drop for ConnectionHandleLease {
 pub struct PeerConnectionHandle {
     inner: Arc<ClientConnection>,
     _lease: Arc<ConnectionHandleLease>,
+    /// The stream slot kept for this handle's first request, where the client
+    /// chose between several connections.
+    place: Option<Arc<lanes::Place>>,
 }
 
 impl PeerConnectionHandle {
@@ -2746,7 +2788,8 @@ impl PeerConnectionHandle {
 
     /// Open one request stream on this reusable connection.
     pub async fn open(&self, request: Request<()>) -> Result<PeerClientStream, PeerTransportError> {
-        self.inner.open(request).await
+        self.open_until(request, Instant::now() + self.inner.limits.stream_timeout)
+            .await
     }
 
     /// Open one request stream before an absolute transport deadline.
@@ -2760,7 +2803,9 @@ impl PeerConnectionHandle {
         request: Request<()>,
         deadline: Instant,
     ) -> Result<PeerClientStream, PeerTransportError> {
-        self.inner.open_until(request, deadline).await
+        self.inner
+            .open_until_with_progress(request, deadline, None, self.place.as_deref())
+            .await
     }
 
     /// Open one request stream while recording the bounded transport stage.
@@ -2777,6 +2822,7 @@ impl PeerConnectionHandle {
                 request,
                 Instant::now() + self.inner.limits.stream_timeout,
                 Some(progress),
+                self.place.as_deref(),
             )
             .await
     }
@@ -2796,7 +2842,7 @@ impl PeerConnectionHandle {
         if !policy.authorize(&self.inner.identity, &request) {
             return Err(PeerTransportError::PolicyRejected);
         }
-        self.inner.open(request).await
+        self.open(request).await
     }
 
     /// Cancel and join the connection's HTTP/3 driver task.
@@ -2816,13 +2862,17 @@ struct PeerPoolShared {
     /// published by the pool task, its only writer.  Read synchronously by
     /// [`PeerClient::draining_connection_count`].
     draining: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+    /// One permit for each connection that drains, of
+    /// [`MAX_ROTATION_DRAINING_CONNECTIONS`] for all pools of the client.
+    drains: Arc<Semaphore>,
 }
 
 impl PeerPoolShared {
-    fn new() -> Arc<Self> {
+    fn new(drains: Arc<Semaphore>) -> Arc<Self> {
         Arc::new(Self {
             commands: OnceLock::new(),
             draining: watch::Sender::new(Vec::new()),
+            drains,
         })
     }
 }
@@ -3006,6 +3056,7 @@ struct PeerPool {
     draining: Vec<DrainingConnection>,
     /// Where `draining` is published for synchronous readers.
     draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+    drains: Arc<Semaphore>,
 }
 
 impl PeerPool {
@@ -3013,6 +3064,7 @@ impl PeerPool {
         limits: PeerTransportLimits,
         cancel: CancellationToken,
         draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
+        drains: Arc<Semaphore>,
     ) -> Self {
         Self {
             limits,
@@ -3021,6 +3073,7 @@ impl PeerPool {
             dials: HashMap::new(),
             draining: Vec::new(),
             draining_view,
+            drains,
         }
     }
 
@@ -3212,6 +3265,7 @@ impl PeerPool {
                     let _ = reply.send(Ok(Checkout::Reuse(PeerConnectionHandle {
                         inner: connection,
                         _lease: lease,
+                        place: None,
                     })));
                     return Served::Reused;
                 }
@@ -3247,10 +3301,10 @@ impl PeerPool {
             self.publish_draining();
             return true;
         }
-        if self.draining.len() >= MAX_ROTATION_DRAINING_CONNECTIONS {
+        let Ok(drain) = self.drains.clone().try_acquire_owned() else {
             self.publish_draining();
             return false;
-        }
+        };
         self.draining.push(DrainingConnection {
             connection: Arc::downgrade(connection),
             local_generation: connection.local_generation,
@@ -3273,6 +3327,7 @@ impl PeerPool {
                     .shutdown_until(Instant::now() + Duration::from_secs(1))
                     .await;
             }
+            drop(drain);
         });
         true
     }
@@ -3466,6 +3521,7 @@ impl PeerClient {
                     self.limits.clone(),
                     self.cancel.clone(),
                     self.state.draining.clone(),
+                    self.state.drains.clone(),
                 ),
             ));
             commands
@@ -3592,6 +3648,7 @@ impl PeerClient {
             Ok(true) | Err(_) => Ok(PeerConnectionHandle {
                 _lease: lease,
                 inner: dialed,
+                place: None,
             }),
             Ok(false) => {
                 let _ = dialed
@@ -3700,7 +3757,7 @@ impl PeerClient {
             uses,
             handles,
             connection_bytes: Arc::new(AtomicUsize::new(0)),
-            load: lanes::Load::new(),
+            load: lanes::Load::new(self.pools.len() > 1),
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
@@ -4037,16 +4094,25 @@ impl PeerClient {
         &self,
         destination: &PeerDestination,
     ) -> Result<(), PeerTransportError> {
-        let connections = self
-            .ask_pools(|reply| PoolCommand::Take {
-                destination: destination.clone(),
-                reply,
-            })
-            .await;
         let deadline = Instant::now() + self.limits.drain_timeout;
         let mut result = Ok(());
-        for connection in connections.into_iter().flatten() {
-            result = result.and(connection.shutdown_until(deadline).await);
+        // A connection can start the next one, which may be ready only after
+        // the pools were asked and before the first is closed.
+        for _ in 0..=self.pools.len() {
+            let connections = self
+                .ask_pools(|reply| PoolCommand::Take {
+                    destination: destination.clone(),
+                    reply,
+                })
+                .await;
+            let mut closed = false;
+            for connection in connections.into_iter().flatten() {
+                closed = true;
+                result = result.and(connection.shutdown_until(deadline).await);
+            }
+            if !closed || self.pools.len() == 1 {
+                break;
+            }
         }
         result
     }
@@ -5750,7 +5816,10 @@ where
             ServerTx::H3(send),
             ServerRx::H3(recv),
             budget,
-            Arc::new(StreamLease { _permit: permit }),
+            Arc::new(StreamLease {
+                _permit: permit,
+                _unread: None,
+            }),
             limits.idle_timeout,
         );
         let handler_future = handler.handle(identity, request, stream);
@@ -6011,6 +6080,7 @@ mod tests {
             },
             CancellationToken::new(),
             watch::Sender::new(Vec::new()),
+            Arc::new(Semaphore::new(MAX_ROTATION_DRAINING_CONNECTIONS)),
         )
     }
 

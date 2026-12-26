@@ -273,6 +273,8 @@ pub struct ResourceUsage {
 
 #[derive(Debug)]
 struct ConnectionState {
+    /// How many connections share this budget: each limit counts that often.
+    connections: usize,
     bytes: AtomicUsize,
     records: AtomicUsize,
     data_records: AtomicUsize,
@@ -282,8 +284,9 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
-    fn new() -> Self {
+    fn new(connections: usize) -> Self {
         Self {
+            connections,
             bytes: AtomicUsize::new(0),
             records: AtomicUsize::new(0),
             data_records: AtomicUsize::new(0),
@@ -351,8 +354,15 @@ impl ConnectionBudget {
     /// Construct an empty peer-connection budget.
     #[must_use]
     pub fn new() -> Self {
+        Self::for_connections(1)
+    }
+
+    /// One budget for all of several connections to the same peer. Each of
+    /// them brings the allowance of one.
+    #[must_use]
+    pub fn for_connections(connections: usize) -> Self {
         Self {
-            inner: Arc::new(ConnectionState::new()),
+            inner: Arc::new(ConnectionState::new(connections.max(1))),
         }
     }
 
@@ -360,7 +370,7 @@ impl ConnectionBudget {
     pub fn open_stream(&self) -> Result<StreamBudget, ResourceError> {
         acquire(
             &self.inner.active_streams,
-            MAX_CONCURRENT_STREAMS,
+            MAX_CONCURRENT_STREAMS * self.inner.connections,
             1,
             ResourceLimit::ConcurrentStreams,
         )?;
@@ -400,7 +410,7 @@ impl ConnectionBudget {
     /// Return the remaining connection byte capacity.
     #[must_use]
     pub fn remaining_bytes(&self) -> usize {
-        CONNECTION_BYTE_BUDGET.saturating_sub(self.reserved_bytes())
+        (CONNECTION_BYTE_BUDGET * self.inner.connections).saturating_sub(self.reserved_bytes())
     }
 }
 
@@ -471,7 +481,7 @@ impl StreamBudget {
 
         acquire(
             &held.connection.records,
-            MAX_RECORDS_PER_CONNECTION,
+            MAX_RECORDS_PER_CONNECTION * held.connection.connections,
             1,
             ResourceLimit::ConnectionRecords,
         )?;
@@ -501,7 +511,7 @@ impl StreamBudget {
         if kind.is_control() {
             if let Err(error) = acquire(
                 &held.connection.control_records,
-                MAX_CONTROL_RECORDS,
+                MAX_CONTROL_RECORDS * held.connection.connections,
                 1,
                 ResourceLimit::ControlRecords,
             ) {
@@ -511,7 +521,7 @@ impl StreamBudget {
             held.control_records = true;
             if let Err(error) = acquire(
                 &held.connection.control_bytes,
-                MAX_CONTROL_BYTES,
+                MAX_CONTROL_BYTES * held.connection.connections,
                 charged,
                 ResourceLimit::ControlBytes,
             ) {
@@ -523,7 +533,7 @@ impl StreamBudget {
 
         if let Err(error) = acquire(
             &held.connection.bytes,
-            CONNECTION_BYTE_BUDGET,
+            CONNECTION_BYTE_BUDGET * held.connection.connections,
             charged,
             ResourceLimit::ConnectionBytes,
         ) {
@@ -578,14 +588,14 @@ impl StreamBudget {
         let connection = Arc::clone(&self.inner.connection);
         acquire(
             &connection.bytes,
-            CONNECTION_BYTE_BUDGET,
+            CONNECTION_BYTE_BUDGET * connection.connections,
             bytes,
             ResourceLimit::ConnectionBytes,
         )?;
         let control_bytes = if kind.is_some_and(PeerRecordKind::is_control) {
             if let Err(error) = acquire(
                 &connection.control_bytes,
-                MAX_CONTROL_BYTES,
+                MAX_CONTROL_BYTES * connection.connections,
                 bytes,
                 ResourceLimit::ControlBytes,
             ) {
@@ -2356,5 +2366,39 @@ mod tests {
             Err(PeerFrameError::OutputLimit { .. })
         ));
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    /// Several connections to one peer share a budget, and each brings what
+    /// one allows. Otherwise the second would add no room at all.
+    #[test]
+    fn each_connection_brings_its_own_allowance() {
+        for connections in [1, 4] {
+            let budget = ConnectionBudget::for_connections(connections);
+            let streams: Vec<_> = (0..MAX_CONCURRENT_STREAMS * connections)
+                .map(|_| budget.open_stream().expect("a place"))
+                .collect();
+            assert!(matches!(
+                budget.open_stream(),
+                Err(ResourceError::Exhausted {
+                    limit: ResourceLimit::ConcurrentStreams,
+                    maximum,
+                    ..
+                }) if maximum == MAX_CONCURRENT_STREAMS * connections
+            ));
+            let body = Bytes::from(vec![0; MAX_CONSUMER_CHUNK_BODY]);
+            let held: Vec<_> = streams
+                .iter()
+                .map_while(|stream| {
+                    let body = body.clone();
+                    stream.record(PeerRecordKind::ConsumerChunk, body).ok()
+                })
+                .collect();
+            // A whole chunk with its prefix is a little more than 64 KiB.
+            assert_eq!(held.len(), MAX_CONCURRENT_STREAMS * connections - 1);
+            assert_eq!(
+                budget.remaining_bytes(),
+                connections * CONNECTION_BYTE_BUDGET - budget.reserved_bytes()
+            );
+        }
     }
 }
