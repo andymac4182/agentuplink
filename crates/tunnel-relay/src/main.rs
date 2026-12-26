@@ -1271,8 +1271,8 @@ async fn start_with(
     if config.cluster.is_some() && config.public.is_some() {
         options.public_edge = Some(tunnel_relay::public::public_edge(config).map_err(boxed)?);
     }
-    let consumer_listener = TcpListener::bind(config.consumer_bind).await?;
-    let device_listener = TcpListener::bind(config.device_bind).await?;
+    let consumer_listener = tunnel_transport::listen(config.consumer_bind)?;
+    let device_listener = tunnel_transport::listen(config.device_bind)?;
     // M6-C155: an open-file limit below what the listeners can hold turns a
     // connection flood into EMFILE at accept; say so before serving.
     if let Some(warning) = config.descriptor_limit_warning(soft_descriptor_limit()) {

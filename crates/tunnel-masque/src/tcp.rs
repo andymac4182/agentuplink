@@ -294,12 +294,14 @@ pub async fn connect_h2_with_profile(
     Ok(socket)
 }
 
-/// Serve one authenticated relay-side HTTP/2 connection.
+/// Serve one authenticated relay-side HTTP/2 connection.  `place` is dropped
+/// when the handler accepts the association or the connection ends.
 pub async fn serve_h2<IO>(
     io: IO,
     identity: tunnel_identity::TlsIdentity,
     local_addr: SocketAddr,
     handler: crate::Handler,
+    place: crate::Place,
 ) -> Result<(), Error>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -381,6 +383,7 @@ where
             upgrade: upgrade_tx,
         },
         handshake::large_flow_requested(connect_request.headers()),
+        place,
     );
 
     // The handler and h2 connection must be driven by the same task.  A

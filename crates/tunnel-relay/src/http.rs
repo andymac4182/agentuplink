@@ -36,7 +36,7 @@ use tunnel_protocol::{
     CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
     DEVICE_CONTROL_IDLE_TIMEOUT, DEVICE_CONTROL_PING_INTERVAL,
 };
-use tunnel_transport::{PeerTransportError, TlsIdentity};
+use tunnel_transport::{OnKeyProven, PeerTransportError, TlsIdentity};
 
 pub use device_proof::{
     DeviceKeyProofConfig, DeviceKeyProofConfigError, MAX_KEY_PROOF_HOSTNAMES,
@@ -745,9 +745,14 @@ async fn run_scoped_admission(
         };
         // Drop idle entries.  Only this task acquires, so an entry with its
         // full allowance available has no holder and none can appear before
-        // the request below is served.  A permit dropped after the flag was
-        // cleared sets it again, so its entry is reclaimed next time.
-        if signal.released.swap(false, Ordering::AcqRel) {
+        // the request below is served.  Waiting until half as many permits
+        // came back as there are entries keeps the walk's cost at a few
+        // entries for each request, also while thousands of devices hold a
+        // stream; idle entries never outnumber the others by more than that.
+        let returned = signal.released.load(Ordering::Acquire);
+        if returned > 0 && returned * 2 >= scopes.len() {
+            // A permit dropped from here on counts for the next walk.
+            signal.released.fetch_sub(returned, Ordering::AcqRel);
             scopes.retain(|_, semaphore| semaphore.available_permits() < permits);
         }
         if signal.departed.swap(false, Ordering::AcqRel) {
@@ -826,7 +831,7 @@ impl Drop for ScopedAdmissionPermit {
         if self.permit.take().is_none() {
             return;
         }
-        self.signal.released.store(true, Ordering::Release);
+        self.signal.released.fetch_add(1, Ordering::Release);
         self.signal.wake.notify_one();
     }
 }
@@ -1188,12 +1193,11 @@ fn device_routes_and_state(
             peer_admits_public_work(Some(&peer))
         }));
     }
-    let steady_device_capacity = limits.max_devices.saturating_mul(2);
     // Data sockets need headroom even when all steady pairs are live. A
     // control cannot spend it. The actor still validates every opaque ticket.
-    let admission = device_proof::device_socket_pool(steady_device_capacity);
+    let admission = device_proof::device_socket_pool(limits.max_devices);
     let device_key_proof = device_key_proof
-        .map(|config| device_proof::DeviceKeyProof::new(config, steady_device_capacity));
+        .map(|config| device_proof::DeviceKeyProof::new(config, limits.max_devices));
     let state = HttpState {
         handle,
         catalog,
@@ -3227,6 +3231,7 @@ fn parse_uuid(value: &str) -> Result<Uuid, ()> {
 async fn control(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    proven: Option<Extension<OnKeyProven>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -3262,6 +3267,9 @@ async fn control(
             let Some((identity, _permit)) = authentication.await else {
                 return;
             };
+            if let Some(Extension(proven)) = proven {
+                proven.notify();
+            }
             handle_control_ingress(
                 masque::DeviceSocket::WebSocket(Box::new(socket)),
                 identity,
@@ -3275,6 +3283,7 @@ async fn control(
 async fn data(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    proven: Option<Extension<OnKeyProven>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -3345,6 +3354,9 @@ async fn data(
             let Some((identity, _permit)) = authentication.await else {
                 return;
             };
+            if let Some(Extension(proven)) = proven {
+                proven.notify();
+            }
             handle_data_ingress(
                 masque::DeviceSocket::WebSocket(Box::new(socket)),
                 identity,
@@ -3432,7 +3444,8 @@ impl DeviceSocketAdmission {
         let held = state.handle.device_ingress_permits();
         let reserved = match authentication {
             DeviceAuthentication::Tls(identity) => {
-                device_proof::try_device_socket_permit(&state.admission, role)
+                let overlap = crate::actor::scheduled_rotations_preparing(state.limits.max_devices);
+                device_proof::try_device_socket_permit(&state.admission, role, overlap)
                     .map(|permit| Self::Tls(identity, DeviceIngressPermit::new(permit, held)))
                     .ok_or("device socket capacity exhausted")
             }
@@ -3709,7 +3722,7 @@ async fn handle_control_ingress(
                 state.handle,
                 control_attach_barrier,
                 operation_timeout,
-            )
+            ))
             .await;
         }
         Err(DeviceRouteError::UnknownCredential) => {

@@ -196,7 +196,7 @@ pub async fn start_with_store(
     // The public listener decides itself which client may have how many streams.
     // These are its own routes' semaphores, so what it holds is nothing the
     // relay's own consumers wait for.
-    limits.max_pending_operations = HTTP_OPEN_SMALL_256_PENDING_OPERATIONS;
+    limits.max_pending_operations = public.max_streams(config.max_devices);
     limits.max_pending_operations_per_owner = HTTP_OPEN_SMALL_256_PENDING_PER_OWNER;
     let consumer = http::consumer_router_with_peer_and_barriers(
         running.handle.clone(),
@@ -227,6 +227,7 @@ pub async fn start_with_store(
         } else {
             config.max_devices
         },
+        max_streams: public.max_streams(config.max_devices),
     };
     Ok(Service::start(public.clone(), state, store, relay, adapters()).await?)
 }

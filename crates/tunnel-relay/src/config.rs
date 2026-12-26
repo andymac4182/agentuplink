@@ -1942,7 +1942,7 @@ impl ServeConfig {
     /// and metrics connections need additional descriptors.
     pub fn upgraded_device_descriptor_demand(&self) -> u64 {
         let steady = self.max_devices.saturating_mul(2) as u64;
-        let rotation = crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING as u64;
+        let rotation = crate::actor::scheduled_rotations_preparing(self.max_devices) as u64;
         steady.saturating_add(rotation)
     }
 
@@ -1976,7 +1976,7 @@ impl ServeConfig {
                 self.listener_max_connections,
                 self.listener_refusal_margin,
                 self.max_devices,
-                crate::actor::MAX_SCHEDULED_ROTATIONS_PREPARING,
+                crate::actor::scheduled_rotations_preparing(self.max_devices),
             )
         })
     }
@@ -3059,8 +3059,9 @@ consumer_tls_private_key = "consumer-key.pem"
 
         let fleet = ServeConfig::parse(&format!("max_devices = 25000\n{}", valid_toml()))
             .expect("fleet-sized device limit");
-        assert_eq!(fleet.upgraded_device_descriptor_demand(), 50_008);
-        assert_eq!(fleet.listener_descriptor_demand(), 50_168);
+        // Two sockets for each, and as many more as may rotate at once.
+        assert_eq!(fleet.upgraded_device_descriptor_demand(), 50_196);
+        assert_eq!(fleet.listener_descriptor_demand(), 50_356);
 
         let mut masque = config;
         masque.device_masque = true;
