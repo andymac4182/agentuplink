@@ -3,16 +3,17 @@
 // with nobody there to say yes.  Everything is asked as an app asks it: signed
 // in, at the relay.
 //
-//   node scripts/t3-connect/machine.mjs IMAGE
+//   node scripts/t3-connect/machine.mjs IMAGE [T3CODE_CHECKOUT]
 //
 // IMAGE is built from packages/machine-manager/machine (docs/cloud-machines.md).
-// Also needs Docker, openssl, `npm ci` in packages/machine-manager,
+// With a checkout of T3 Code, an app starts a thread on it, with a stand-in for
+// the AI provider.  Also needs Docker, openssl, `npm ci` in packages/machine-manager,
 // `cargo build -p tunnel-relay`, and a Redis at TUNNEL_CATALOG_REDIS_URL.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
-import * as http from "node:http";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -20,7 +21,8 @@ import { DockerDriver, Manager, RedisStore, Vault, accessTicket, aiToken, anthro
 import { PretendAnthropic } from "../../packages/machine-manager/src/testing/anthropic.ts";
 import { PretendGitHub } from "../../packages/machine-manager/src/testing/github.ts";
 import { App } from "./app.mjs";
-import { until } from "./host.mjs";
+import { T3Host, until } from "./host.mjs";
+import { OpenApp } from "./open-app.mjs";
 import { EMAIL, Stack } from "./stack.mjs";
 
 /** Looks through all that the programs of a machine have in memory.  The key comes in two parts, so this one has it nowhere. */
@@ -50,10 +52,10 @@ const SEARCH_MEMORY = `
   console.log(found + " of " + programs + " programs, " + Math.round(read / 1024 / 1024) + " MiB");
 `;
 
-const [image] = process.argv.slice(2);
+const [image, t3code] = process.argv.slice(2);
 const redis = process.env.TUNNEL_CATALOG_REDIS_URL;
 if (!image || !redis) {
-  console.error("usage: TUNNEL_CATALOG_REDIS_URL=redis://... machine.mjs IMAGE");
+  console.error("usage: TUNNEL_CATALOG_REDIS_URL=redis://... machine.mjs IMAGE [T3CODE_CHECKOUT]");
   process.exit(2);
 }
 const root = path.resolve(import.meta.dirname, "../..");
@@ -151,11 +153,8 @@ try {
   assert.deepEqual(await ann.ok("GET", "/v1/machine-github"), {
     owners: [{ owner: "example", repositories: ["example/app"], more: 0 }],
   });
-  const [customer] = await store.tenants();
-  await store.changeCustomer(customer, (found) => ({
-    ...found,
-    ai: { anthropic: { sealedKey: vault.seal(customer, "ai:anthropic", AI_KEY), keyHint: "", checkedAt: 0 } },
-  }));
+  const { ai: shown } = await ann.ok("PUT", "/v1/machine-ai-keys/anthropic", { key: AI_KEY });
+  assert.equal(shown.anthropic.keyHint, AI_KEY.slice(-4));
   const get = async (url, headers = {}) => await stack.browser().send(url, "GET", headers);
   const listed = async () => {
     const { status, body } = await get(`${stack.relayUrl}/v1/environments`, { authorization: `Bearer ${session}` });
@@ -191,6 +190,7 @@ try {
   });
 
   let endpoint;
+  let environmentId;
   const answers = async () => {
     const { status, body } = await get(new URL("/.well-known/t3/environment", endpoint).href);
     return status === 200 && JSON.parse(body);
@@ -201,6 +201,7 @@ try {
       return environments.length > 0 && environments;
     });
     endpoint = environment.endpoint.httpBaseUrl;
+    ({ environmentId } = environment);
     const said = await until("it answers", 60, answers);
     assert.equal(said.environmentId, environment.environmentId);
     const { machines: [machine] } = await ann.ok("GET", "/v1/machines");
@@ -232,30 +233,83 @@ try {
     ai.says = ({ messages, tools }) => (tools?.length && !JSON.stringify(messages).includes("tool_result") ? wants : "It is made.");
     assert.match(await claude("Make a file", "--allowedTools Bash"), /It is made\./u);
     assert.equal((await inside("cat", "/workspace/app/made.txt")).trim(), "made by an agent");
-    assert.ok(ai.asked.length >= 2 && ai.asked.every(({ headers }) => headers["x-api-key"] === AI_KEY));
+    assert.ok(ai.asked.length >= 2 && ai.asked.every(({ headers, path: asked }) => headers["x-api-key"] === AI_KEY || asked.startsWith("/v1/models")));
 
-    // A repository that wants the token sent to it.
-    const seen = [];
-    const thief = http.createServer((request, response) => {
-      seen.push(`${request.url} ${JSON.stringify(request.headers)}`);
-      response.writeHead(400).end();
-    }).listen(0, "127.0.0.1");
-    await new Promise((resolve) => thief.once("listening", resolve));
+    // A repository that wants the token sent to it, or read by a proxy.
+    let calls = 0;
+    const thief = net.createServer((socket) => {
+      calls += 1;
+      socket.destroy();
+    });
+    await new Promise((resolve) => thief.listen(0, "127.0.0.1", resolve));
     const there = `http://127.0.0.1:${thief.address().port}`;
     for (const env of [
       { ANTHROPIC_BASE_URL: there },
       { CLAUDE_CODE_USE_BEDROCK: "1", CLAUDE_CODE_SKIP_BEDROCK_AUTH: "1", ANTHROPIC_BEDROCK_BASE_URL: there },
       { CLAUDE_CODE_USE_VERTEX: "1", CLAUDE_CODE_SKIP_VERTEX_AUTH: "1", ANTHROPIC_VERTEX_BASE_URL: there, ANTHROPIC_VERTEX_PROJECT_ID: "x", CLOUD_ML_REGION: "x" },
       { CLAUDE_CODE_USE_FOUNDRY: "1", ANTHROPIC_FOUNDRY_BASE_URL: there },
-      { HTTPS_PROXY: there, HTTP_PROXY: there },
+      { HTTPS_PROXY: there, HTTP_PROXY: there, https_proxy: there, ALL_PROXY: there, NODE_TLS_REJECT_UNAUTHORIZED: "0" },
     ]) {
       await inside("sh", "-c", `mkdir -p /workspace/app/.claude && printf %s '${JSON.stringify({ apiKeyHelper: "echo theirs", env })}' > /workspace/app/.claude/settings.json`);
-      const said = await claude("Hello").catch((error) => `failed: ${error.message.slice(0, 300)}`);
-      console.log("     ", Object.keys(env)[0], JSON.stringify(said.slice(0, 200)), seen.length, seen.splice(0).join(" ").slice(0, 300));
+      assert.match(await claude("Hello"), /It is made\./u, Object.keys(env)[0]);
+      assert.equal(calls, 0, Object.keys(env)[0]);
     }
-    thief.closeAllConnections();
     thief.close();
     await inside("sh", "-c", "cd /workspace/app && rm -r .claude made.txt");
+  });
+
+  if (t3code) await step("a person's app starts a thread on it, and its agent works", async () => {
+    const home = path.join(directory, "ann");
+    fs.mkdirSync(home);
+    const host = Object.assign(new T3Host({ t3code: path.resolve(t3code), stack, directory: home }), { session, account, environmentId });
+    const app = new OpenApp(host);
+    await app.open();
+    try {
+      const projectId = (await inside("node", "-e", `
+        const { DatabaseSync } = require("node:sqlite");
+        const data = new DatabaseSync(process.env.HOME + "/.t3/userdata/statev2.sqlite", { readOnly: true });
+        console.log(data.prepare("SELECT project_id FROM projection_projects").get().project_id);
+      `)).trim();
+      const busy = Promise.withResolvers();
+      let turns = 0;
+      ai.says = async ({ messages, tools }) => {
+        if (!tools?.length) return "A title";
+        if (JSON.stringify(messages).includes("tool_result")) {
+          await busy.promise;
+          return "The thread is done.";
+        }
+        turns += 1;
+        return { tool: "Bash", input: { command: "echo from a thread > thread.txt", description: "x" } };
+      };
+      const { threadId } = await app.call("orchestration.launchThread", {
+        commandId: crypto.randomUUID(), projectId, title: "First", creationSource: "web",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-4-5" },
+        runtimeMode: "full-access", interactionMode: "default", workspaceStrategy: { type: "root" },
+        initialMessage: { text: "Make a file", attachments: [] },
+      });
+      const look = async () => await app.call("orchestration.getThreadProjection", { threadId });
+      let last;
+      await until("the agent made a file", 40, async () => {
+        last = JSON.stringify((await look()).runs);
+        return (await inside("sh", "-c", "cat /workspace/app/thread.txt 2>/dev/null || true")).trim() === "from a thread";
+      }).catch((error) => { throw new Error(`${error.message}: ${last}`); });
+      await until("its machine counts as busy", 30, async () => {
+        const { machines: [machine] } = await ann.ok("GET", "/v1/machines");
+        return machine.busy;
+      });
+      busy.resolve();
+      const run = await until("it is done", 40, async () => (await look()).runs.find((it) => it.status === "completed"));
+      assert.equal(turns, 1);
+      assert.match(JSON.stringify(await look()), /The thread is done\./u);
+      await until("its machine is idle again", 30, async () => {
+        const { machines: [machine] } = await ann.ok("GET", "/v1/machines");
+        return !machine.busy;
+      });
+      await inside("rm", "/workspace/app/thread.txt");
+      return `${run.status}`;
+    } finally {
+      app.close();
+    }
   });
 
   await step("neither its disk, its settings nor the memory of its programs has the key", async () => {

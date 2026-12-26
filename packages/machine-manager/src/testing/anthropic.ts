@@ -32,7 +32,7 @@ export class PretendAnthropic {
   readonly keys = new Set<string>();
   readonly asked: Asked[] = [];
   /** What to say to a request with these messages. */
-  says: (body: Record<string, unknown>) => Said = () => 'Done.';
+  says: (body: Record<string, unknown>) => Said | Promise<Said> = () => 'Done.';
   /** Between two parts of an answer. */
   pauseMs = 0;
   /** Instead of an answer. */
@@ -109,7 +109,7 @@ export class PretendAnthropic {
         return fail(404, 'not_found_error');
     }
 
-    const said = this.says(asked.body);
+    const said = await this.says(asked.body);
     const isTool = typeof said !== 'string';
     const message = {
       id: `msg_${this.asked.length}`, type: 'message', role: 'assistant', model: asked.body['model'],
