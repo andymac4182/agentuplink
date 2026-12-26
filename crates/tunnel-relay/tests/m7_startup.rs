@@ -1152,9 +1152,9 @@ impl FakeRedisTls {
                         _ = sleep(Duration::from_millis(10)) => {}
                         accepted = listener.accept() => {
                             let Ok((stream, _)) = accepted else { break };
-                            // One base connection and the relay's lanes, ten of
-                            // them today, with some room for teardown.
-                            if connections.len() >= 16 {
+                            // The relay's primary connection and its lanes, and a
+                            // small fixed allowance for teardown.
+                            if connections.len() >= 1 + tunnel_catalog::LANE_CONNECTIONS + 3 {
                                 drop(stream);
                                 continue;
                             }
