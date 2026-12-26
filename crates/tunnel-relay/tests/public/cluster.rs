@@ -782,6 +782,9 @@ async fn an_upload_is_never_repeated_or_cut_short_by_a_move() {
             let left = began.elapsed();
             steer.send_replace(ports[next]);
             running.stop().await;
+            // Long enough for some uploads to begin: a move alone takes less
+            // than the 50 ms between two of them.
+            tokio::time::sleep(Duration::from_millis(150)).await;
             running = connector(&home, &linked);
             running.ready().await;
             away.push((left, began.elapsed()));

@@ -59,6 +59,7 @@ impl ProxyIngress {
     async fn with_body_zstd(label: &str, wait: Duration) -> Self {
         let owner = crate::RelayLimits {
             http_body_zstd: true,
+            http_body_zstd_max_busy_percent: 100,
             ..crate::RelayLimits::default()
         };
         Self::build(label, wait, 1, owner).await
@@ -106,6 +107,8 @@ impl ProxyIngress {
             http_body_zstd,
             exit_groups,
             operation_timeout,
+            // A busy test machine must change nothing.
+            http_body_zstd_max_busy_percent: 100,
             ..crate::config::RelayLimits::default()
         };
         let admission = Arc::new(Semaphore::new(PERMITS));
