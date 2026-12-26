@@ -1372,15 +1372,16 @@ async fn refused_request_outcome(
     Ok(response)
 }
 
-/// An owner that refuses a raced stream with `H3_REQUEST_REJECTED` did not
-/// process it (RFC 9114 §8.1), so the pooled client must report the typed
-/// pre-dispatch `GoAway` that the relay maps to `PEER_UNAVAILABLE` /
-/// `not_dispatched`, not a generic HTTP/3 error with `unknown` certainty.
+/// An owner that refuses a stream with `H3_REQUEST_REJECTED` did not process it
+/// (RFC 9114 §8.1), so the pooled client must report a typed pre-dispatch
+/// outcome that the relay maps to `PEER_UNAVAILABLE` / `not_dispatched`, not a
+/// generic HTTP/3 error with `unknown` certainty.  Without a GOAWAY the owner
+/// only had no place for it, and the connection stays in use.
 #[tokio::test]
-async fn peer_client_types_request_rejected_reset_as_goaway_not_dispatched() -> TestResult {
+async fn peer_client_types_request_rejected_reset_as_not_dispatched() -> TestResult {
     match refused_request_outcome("reject-reset", h3::error::Code::H3_REQUEST_REJECTED).await? {
-        Err(PeerTransportError::GoAway) => Ok(()),
-        Err(error) => Err(format!("H3_REQUEST_REJECTED was not typed as GoAway: {error}").into()),
+        Err(PeerTransportError::Capacity) => Ok(()),
+        Err(error) => Err(format!("H3_REQUEST_REJECTED was not typed as Capacity: {error}").into()),
         Ok(_) => Err("refused request unexpectedly received a response".into()),
     }
 }

@@ -406,6 +406,16 @@ where
         future::poll_fn(|cx| self.poll_remote_goaway(cx)).await
     }
 
+    /// Resolve once the peer has sent its SETTINGS, the first thing it says in
+    /// HTTP/3. Building a client only sends this side's own.
+    pub async fn wait_for_peer_settings(&mut self) -> Result<(), ConnectionError> {
+        future::poll_fn(|cx| {
+            // The control stream accepts no other frame before SETTINGS.
+            self.inner.poll_control(cx).map_ok(|_first| ())
+        })
+        .await
+    }
+
     fn poll_remote_goaway(
         &mut self,
         cx: &mut Context<'_>,
