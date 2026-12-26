@@ -891,6 +891,8 @@ pub struct PeerRuntime {
     links: Option<PeerLinks>,
     /// When the log last said that there is no place to another relay.
     said_full: Arc<Throttle>,
+    /// When a device last found none.
+    device_refused: Arc<Throttle>,
 }
 
 /// Lets one line through in a while, whoever comes first.
@@ -906,6 +908,18 @@ impl Throttle {
             began: std::time::Instant::now(),
             last: AtomicU64::new(0),
         })
+    }
+
+    /// Whether this was marked a short while ago.
+    fn is_recent(&self) -> bool {
+        const FOR: u64 = 15_000;
+        let last = self.last.load(Ordering::Acquire);
+        last != 0 && self.began.elapsed().as_millis() as u64 <= last + FOR
+    }
+
+    fn mark(&self) {
+        let now = self.began.elapsed().as_millis() as u64 + 1;
+        self.last.store(now, Ordering::Release);
     }
 
     fn passes(&self) -> bool {
@@ -1287,6 +1301,7 @@ impl PeerRuntime {
             budgets: Arc::new(DestinationBudgets::new()),
             links: None,
             said_full: Throttle::new(),
+            device_refused: Throttle::new(),
         }
     }
 
@@ -1542,6 +1557,25 @@ impl PeerRuntime {
     /// relay opens to the others, and how many requests found none.
     pub(crate) async fn places(&self) -> (PeerPlaces, PeerRefusals) {
         (self.client.places().await, self.client.refusals())
+    }
+
+    /// Whether a device was refused lately because the connections to its
+    /// owner's relay have no place left for devices.
+    pub(crate) fn refuses_devices(&self) -> bool {
+        self.device_refused.is_recent()
+    }
+
+    /// Whether one more device can be carried to this owner now.
+    pub(crate) async fn has_place_for_device(&self, route: &OwnerRoute) -> bool {
+        let Some(Ok(destination)) = route.peer_binding().map(peer_destination) else {
+            return true;
+        };
+        let place = self.client.connect_for(destination, PeerUse::Device).await;
+        let full = matches!(place, Err(PeerTransportError::Capacity));
+        if full {
+            self.device_refused.mark();
+        }
+        !full
     }
 
     /// What this relay may reach the others over, the preferred one first.
@@ -2162,6 +2196,9 @@ impl PeerRuntime {
                 // that would clear it again needs the same missing evidence.
                 // Nor does having no place left for one more request: the
                 // others are being served.
+                if matches!(error, PeerTransportError::Capacity) && used_for == PeerUse::Device {
+                    self.device_refused.mark();
+                }
                 if matches!(error, PeerTransportError::Capacity) && self.said_full.passes() {
                     tracing::warn!(
                         node_id = binding.node_id(),

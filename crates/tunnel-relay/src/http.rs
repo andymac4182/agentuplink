@@ -3338,6 +3338,11 @@ async fn data(
             "not_dispatched",
         );
     }
+    if let DeviceAuthentication::Tls(identity) = &authentication
+        && let Some(refusal) = no_place_for_data(&state, identity).await
+    {
+        return refusal;
+    }
     // `429 SOCKET_LIMIT`: the ticket has been parsed from the header above
     // and not redeemed (see the note at the top of this handler).
     let admission =
@@ -3572,6 +3577,41 @@ impl From<PeerRuntimeError> for DeviceRouteError {
     fn from(error: PeerRuntimeError) -> Self {
         Self::Peer(error)
     }
+}
+
+/// Refuses a data socket before its upgrade while the connections to its
+/// owner's relay are full.
+///
+/// After the upgrade the device waits on its control socket for ten seconds
+/// and doesn't see that this one was closed. A refused upgrade it sees at
+/// once, and it keeps to the delay. This costs a second lookup of the owner,
+/// so it is only asked while devices are being refused.
+async fn no_place_for_data(state: &HttpState, identity: &TlsIdentity) -> Option<Response> {
+    if !state.peer.as_ref()?.refuses_devices() {
+        return None;
+    }
+    let route = Box::pin(remote_device_route(state, identity, false)).await;
+    let Ok(Some((peer, route))) = route else {
+        return None;
+    };
+    if peer.has_place_for_device(&route).await {
+        return None;
+    }
+    log_device_refusal(
+        "data_upgrade",
+        "no_place_between_relays",
+        identity.role_id(),
+    );
+    let mut response = error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        NO_PLACE_CLOSE_REASON,
+        "the connections to the relay that owns this device are full",
+        "not_dispatched",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    Some(response)
 }
 
 async fn remote_device_route(
