@@ -11,7 +11,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
-use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_protocol::{
+    HttpWindow,
+    congestion::{MasqueCongestion, TcpCongestion},
+};
 use tunnel_tcp_start::{Mode, TcpStart};
 use tunnel_transport::PeerCarrier;
 
@@ -383,6 +386,8 @@ pub struct RelayOptions {
     pub public_edge: Option<PublicEdge>,
     pub challenge_interval: Duration,
     pub owner_lease: Duration,
+    /// See [`ServeConfig::device_follow_network`].
+    pub device_follow_network: bool,
     pub rotation: RotationConfig,
     pub shutdown: CancellationToken,
     /// Where the task that owns every session runs, and all that it starts.
@@ -414,6 +419,7 @@ impl RelayOptions {
             public_edge: None,
             challenge_interval: Duration::from_secs(2),
             owner_lease: Duration::from_secs(30),
+            device_follow_network: false,
             rotation: RotationConfig::default(),
             shutdown: CancellationToken::new(),
             session_runtime: None,
@@ -1062,6 +1068,17 @@ pub struct ServeConfig {
     /// (default) or the opt-in `"bbr"`.
     #[serde(default)]
     pub device_masque_congestion: MasqueCongestion,
+    /// How the relay's operating system paces WebSocket and HTTP/2 replies to
+    /// exits on the relay's own device listener: `"system"` (default),
+    /// `"cubic"` or the opt-in `"bbr"`. Linux only.
+    #[serde(default)]
+    pub device_tcp_congestion: TcpCongestion,
+    /// Keep up with a device that changes network. An HTTP/3 connection may
+    /// move to the device's new address. A device that has to connect again is
+    /// let in as soon as its old session fails to answer for three seconds,
+    /// instead of after 30 seconds of silence. Off by default.
+    #[serde(default)]
+    pub device_follow_network: bool,
     /// How accepted TCP device sockets start: `"system"` (default) or the
     /// opt-in `"until-loss"`, which keeps a socket of a long link on Reno
     /// until its first confirmed loss. Linux only
@@ -1681,6 +1698,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
     }
 
     pub(crate) fn apply_limits(&self, limits: &mut RelayLimits) {
@@ -1856,6 +1874,11 @@ impl ServeConfig {
             ));
         }
         let own_listeners = self.has_own_listeners();
+        if !own_listeners && self.device_tcp_congestion != TcpCongestion::System {
+            return Err(ConfigError::Invalid(
+                "device_tcp_congestion requires the relay's own device listener",
+            ));
+        }
         if own_listeners && (self.oidc_issuer.trim().is_empty() || self.oidc_audience.is_empty())
             || self.redis_namespace.trim().is_empty()
             || self.deployment_incarnation.trim().is_empty()
@@ -2202,6 +2225,7 @@ impl ServeConfig {
         Ok(crate::ListenerSocketOptions {
             device_masque: self.device_masque,
             device_masque_congestion: self.device_masque_congestion,
+            device_follow_network: self.device_follow_network,
             device_masque_restart: self.device_masque_restart(),
             // M6-C193: only consumer HTTP connections turn over; device
             // control and data sockets never do.
@@ -2212,6 +2236,7 @@ impl ServeConfig {
             },
             device: tunnel_transport::AcceptedSocketOptions {
                 capacity,
+                congestion: self.device_tcp_congestion.kernel_name(),
                 tcp_start: TcpStart::new(self.device_tcp_slow_start),
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
@@ -2263,6 +2288,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
         let listener_options = self
             .listener_options()
             .map_err(|error| crate::RelayError::Config(error.to_string()))?;
@@ -2354,6 +2380,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
         options.cluster = self.cluster.clone();
         crate::Relay::start_with_peer_and_listener_options(
             options,
@@ -2416,6 +2443,7 @@ impl ServeConfig {
         }
         self.apply_limits(&mut options.limits);
         options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
         options.cluster = self.cluster.clone();
         crate::Relay::start_embedded(
             options,

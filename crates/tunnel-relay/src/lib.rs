@@ -46,6 +46,7 @@ mod round_trip;
 pub mod routing;
 mod runtime;
 pub mod session_threads;
+mod silence;
 pub mod startup;
 mod wire;
 

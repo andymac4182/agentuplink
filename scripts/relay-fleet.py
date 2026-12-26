@@ -69,6 +69,7 @@ def arguments():
                         "redis-pause:2,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500")
     parser.add_argument("--revoke-with", type=Path, help="another release's tunnel-relay to revoke with")
     parser.add_argument("--settings", default="", help="lines for the top of the relay's configuration")
+    parser.add_argument("--device-host", default="", help="another name of this computer at which exits reach the relay")
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
     parser.add_argument("--program", type=Path, default=ROOT / "target/release/examples/relay_fleet")
     parser.add_argument("--saves", type=Path, help="scripts/count-saves.c, built: counts Redis's disk saves")
@@ -124,7 +125,8 @@ class Fleet:
                 out.write(line + "\n")
 
     def prepare(self):
-        self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n")
+        self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n",
+                 "--device-host", self.options.device_host)
         self.plan = json.loads((self.directory / "plan.json").read_text())
         environment = {**os.environ}
         if self.options.saves:
@@ -138,7 +140,7 @@ class Fleet:
         if self.options.hostile:
             wanted["ws"] += self.options.hostiles
         counts = [word for kind in KINDS for word in (f"--{kind}", str(wanted[kind]))]
-        self.run("prepare", "--step", "catalog", *counts)
+        self.run("prepare", "--step", "catalog", "--device-host", self.options.device_host, *counts)
         self.report("prepared", seconds=round(time.monotonic() - started, 1))
         self.origin = self.spawn("origin", self.program("origin"))
         self.start_relay()

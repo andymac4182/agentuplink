@@ -200,6 +200,9 @@ fn target(port: u16) -> String {
 pub struct QuicProfile {
     pub windows: WindowProfile,
     pub congestion: MasqueCongestion,
+    /// On a client, move the connection when this host changes network. On a
+    /// server, let a client move its connection. Both ends have to agree.
+    pub follow_network: bool,
 }
 
 impl From<WindowProfile> for QuicProfile {
@@ -207,6 +210,7 @@ impl From<WindowProfile> for QuicProfile {
         Self {
             windows,
             congestion: MasqueCongestion::default(),
+            follow_network: false,
         }
     }
 }

@@ -1244,6 +1244,7 @@ async fn try_open_masque_socket(
                 max_message_size,
                 tunnel_masque::H2Profile {
                     windows: transport.masque_windows,
+                    congestion: transport.tcp_congestion,
                     tcp_start: transport.tcp_start.clone(),
                 },
             )
@@ -1259,6 +1260,7 @@ async fn try_open_masque_socket(
                 tunnel_masque::QuicProfile {
                     windows: transport.masque_windows,
                     congestion: transport.masque_congestion,
+                    follow_network: transport.follow_network,
                 },
             )
             .await
@@ -1433,6 +1435,8 @@ async fn open_socket_noting_refusal(
         };
         Ok::<_, ClientError>(match stream {
             Ok(stream) => {
+                // First: `tcp_slow_start` acts only on a socket that uses `cubic`.
+                choose_tcp_congestion(&stream, dialer.tcp_congestion);
                 let stream = dialer.tcp_start.wrap(stream);
                 client_async_tls_with_config(request, stream, Some(config), Some(connector)).await
             }
@@ -1508,6 +1512,83 @@ async fn open_socket_noting_refusal(
     Ok(socket)
 }
 
+/// The far and near addresses of a connection.
+type TcpPath = (std::net::SocketAddr, std::net::IpAddr);
+
+/// The path of a socket that runs on TCP. HTTP/3 has none here: it moves with
+/// the host by itself.
+fn tcp_path(socket: &ClientWebSocket) -> Option<TcpPath> {
+    #[cfg(feature = "masque")]
+    let socket = match socket {
+        ClientWebSocket::WebSocket(socket) => socket,
+        ClientWebSocket::Masque(socket) => return socket.tcp_path(),
+    };
+    let tcp = match socket.get_ref() {
+        MaybeTlsStream::Plain(stream) => stream,
+        MaybeTlsStream::Rustls(stream) => stream.get_ref().0,
+        _ => return None,
+    };
+    Some((tcp.peer_addr().ok()?, tcp.local_addr().ok()?.ip()))
+}
+
+/// Apply `[connection] tcp_congestion`. A host that does not offer it keeps
+/// its own controller, and `connect` has already said so at startup.
+#[cfg(target_os = "linux")]
+fn choose_tcp_congestion(
+    tcp: &tokio::net::TcpStream,
+    choice: tunnel_protocol::congestion::TcpCongestion,
+) {
+    if let Some(name) = choice.kernel_name() {
+        let _ = socket2::SockRef::from(tcp).set_tcp_congestion(name.as_bytes());
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn choose_tcp_congestion(_: &tokio::net::TcpStream, _: tunnel_protocol::congestion::TcpCongestion) {
+}
+
+/// Ask the relay for a Pong, which every relay sends. From here on silence
+/// means that the path is gone. The relay's own Pings say the same, but the
+/// first may have been taken by the handshake or not have come before the path
+/// went (task row LOSS-05).
+async fn ask_for_a_sign_of_life(
+    socket: &mut ClientWebSocket,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
+    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let ping = send_message(socket, Message::Ping(Default::default()), "control ping");
+    while_connecting(ping, deadline, cancellation).await
+}
+
+async fn send_message(
+    socket: &mut ClientWebSocket,
+    message: Message,
+    scope: &'static str,
+) -> Result<(), ClientError> {
+    socket
+        .send(message)
+        .await
+        .map_err(|error| ClientError::Transport {
+            scope,
+            detail: sanitize_error(&error.to_string()),
+        })
+}
+
+/// Bound a write made before the session's own tasks run, which watch over
+/// later ones. A path that takes nothing more must not hold the exit for good.
+async fn while_connecting(
+    write: impl Future<Output = Result<(), ClientError>>,
+    deadline: tokio::time::Instant,
+    cancellation: &CancellationToken,
+) -> Result<(), ClientError> {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(ClientError::Cancelled),
+        written = write => written,
+        () = tokio::time::sleep_until(deadline) => Err(ClientError::HandshakeTimeout),
+    }
+}
+
 async fn send_control_direct(
     socket: &mut ClientWebSocket,
     message: &ControlMessage,
@@ -1516,13 +1597,7 @@ async fn send_control_direct(
         encode_control(message).map_err(|error| ClientError::Protocol(error.to_string()))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| ClientError::Protocol("control codec produced non-UTF-8 JSON".to_owned()))?;
-    socket
-        .send(Message::Text(text.into()))
-        .await
-        .map_err(|error| ClientError::Transport {
-            scope: "control write",
-            detail: sanitize_error(&error.to_string()),
-        })
+    send_message(socket, Message::Text(text.into()), "control write").await
 }
 
 async fn receive_welcome(
@@ -1567,7 +1642,8 @@ async fn receive_welcome(
                             ping.epoch,
                             ping.nonce,
                         ));
-                        send_control_direct(socket, &pong).await?;
+                        let pong = send_control_direct(socket, &pong);
+                        while_connecting(pong, deadline.deadline(), cancellation).await?;
                     }
                     other => {
                         return Err(ClientError::Protocol(format!(
@@ -1578,12 +1654,8 @@ async fn receive_welcome(
                 }
             }
             Some(Ok(Message::Ping(payload))) => {
-                socket.send(Message::Pong(payload)).await.map_err(|error| {
-                    ClientError::Transport {
-                        scope: "control pong",
-                        detail: sanitize_error(&error.to_string()),
-                    }
-                })?;
+                let pong = send_message(socket, Message::Pong(payload), "control pong");
+                while_connecting(pong, deadline.deadline(), cancellation).await?;
             }
             Some(Ok(Message::Close(Some(frame)))) => {
                 if let Some(error) = classify_initial_control_close(&frame) {
@@ -1669,7 +1741,8 @@ async fn receive_data_ready(
                             ping.epoch,
                             ping.nonce,
                         ));
-                        send_control_direct(socket, &pong).await?;
+                        let pong = send_control_direct(socket, &pong);
+                        while_connecting(pong, deadline.deadline(), cancellation).await?;
                     }
                     // The relay ends the session it has just admitted: its
                     // Redis was away for a moment, or another relay took the
@@ -1691,12 +1764,8 @@ async fn receive_data_ready(
                 }
             }
             Some(Ok(Message::Ping(payload))) => {
-                socket.send(Message::Pong(payload)).await.map_err(|error| {
-                    ClientError::Transport {
-                        scope: "control pong",
-                        detail: sanitize_error(&error.to_string()),
-                    }
-                })?;
+                let pong = send_message(socket, Message::Pong(payload), "control pong");
+                while_connecting(pong, deadline.deadline(), cancellation).await?;
             }
             Some(Ok(Message::Close(_))) | None => {
                 return Err(ClientError::Transport {
@@ -2269,6 +2338,15 @@ pub const DEVICE_KEY_PROOF_UNEXPECTED_SCOPE: &str = "device key proof exchange";
 /// [`DEVICE_SOCKET_RECEIVE_TIMEOUT`] after the relay's keepalive had
 /// started on it.  Retryable: the path is dead, not the device.
 pub const DEVICE_SOCKET_SILENT_SCOPE: &str = "device socket receive deadline";
+
+/// The scope of the [`ClientError::Transport`] that ends a session on TCP
+/// because this host lost the address it connected from
+/// (`[connection] follow_network`). Retryable.
+pub const NETWORK_CHANGED: &str = "this host changed network";
+
+/// The same for a session that this host slept through
+/// (`[connection] follow_network`). Retryable.
+pub const HOST_SLEPT: &str = "this host slept";
 
 /// `Transport` scope of a `STREAM_FORGET` whose terminal proof was still
 /// waiting for the relay's final data-channel ACK when its bounded
@@ -2862,6 +2940,8 @@ impl ClientError {
                     || *scope == RELAY_CERTIFICATE_NOT_CURRENT_SCOPE
                     || *scope == DEVICE_KEY_PROOF_UNEXPECTED_SCOPE
                     || *scope == DEVICE_SOCKET_SILENT_SCOPE
+                    || *scope == NETWORK_CHANGED
+                    || *scope == HOST_SLEPT
                     || *scope == STREAM_FORGET_PROOF_SCOPE =>
             {
                 detail.clone()
@@ -3107,6 +3187,20 @@ mod tests {
     /// by `open_socket`, which must leave `TCP_NODELAY` set on the socket.
     // The handshake callback's error type is tungstenite's, not ours.
     #[allow(clippy::result_large_err)]
+    /// The carrier has no credit left, or the path is gone. Nothing else
+    /// watches yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_waits_while_connecting_ends_in_time() {
+        let began = tokio::time::Instant::now();
+        let deadline = began + super::HANDSHAKE_TIMEOUT;
+        let cancellation = CancellationToken::new();
+        let write = || super::while_connecting(std::future::pending(), deadline, &cancellation);
+        assert!(matches!(write().await, Err(ClientError::HandshakeTimeout)));
+        assert_eq!(began.elapsed(), super::HANDSHAKE_TIMEOUT);
+        cancellation.cancel();
+        assert!(matches!(write().await, Err(ClientError::Cancelled)));
+    }
+
     #[tokio::test]
     async fn open_socket_sets_tcp_nodelay() {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -3160,6 +3254,38 @@ mod tests {
         );
         drop(socket);
         server.await.expect("server task");
+    }
+
+    /// The exit's own TCP connection takes the chosen controller, or keeps
+    /// the host's where this process may not have it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_device_socket_takes_the_chosen_tcp_congestion() {
+        use tunnel_protocol::congestion::{TcpCongestion, tcp_warning};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        for choice in [TcpCongestion::Cubic, TcpCongestion::Bbr] {
+            let tcp = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
+            let name = |tcp: &tokio::net::TcpStream| {
+                let name = socket2::SockRef::from(tcp).tcp_congestion().expect("name");
+                String::from_utf8_lossy(&name)
+                    .trim_end_matches('\0')
+                    .to_owned()
+            };
+            let before = name(&tcp);
+            choose_tcp_congestion(&tcp, choice);
+            let after = name(&tcp);
+            if tcp_warning("test", choice).is_none() {
+                assert_eq!(Some(after.as_str()), choice.kernel_name());
+            } else {
+                // An administrator may still set it.
+                assert!(after == before || Some(after.as_str()) == choice.kernel_name());
+            }
+        }
     }
 
     /// Task row M6-C194 (a): a device upgrade refused by a relay listener

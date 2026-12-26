@@ -5,6 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
+import sys
 import tempfile
 import tomllib
 from types import SimpleNamespace
@@ -147,6 +150,42 @@ class Plans(unittest.TestCase):
         for transport in ("websocket", "masque-h2"):
             with self.assertRaises(load.LoadError):
                 load.plan(parse("local", "--tunnel-transport", transport, "--masque-congestion", "bbr"))
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("ss"), "asks Linux's ss")
+    def test_the_congestion_in_use_comes_from_the_kernel(self):
+        def choose(sock, name):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, name.encode())
+
+        with socket.create_server(("127.0.0.1", 0)) as listener, tempfile.TemporaryDirectory() as directory:
+            port = listener.getsockname()[1]
+            config = Path(directory) / "client.toml"
+            config.write_text(f'relay_url = "wss://127.0.0.1:{port}/v1/tunnel/control"\n')
+            layout = SimpleNamespace(device_port=port, client_a_config=config)
+            with socket.create_connection(("127.0.0.1", port)) as dialled, listener.accept()[0] as accepted:
+                choose(dialled, "reno")
+                choose(accepted, "cubic")
+                self.assertEqual(load.tcp_congestion_in_use(layout), {"relay": ["cubic"], "exit": ["reno"]})
+
+    def test_tcp_congestion_selects_both_ends_and_requires_tcp(self):
+        for transport, extra in (("websocket", {}), ("masque-h2", {"device_masque": True})):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                layout = SimpleNamespace(root=root, device_port=8443, client_a_config=root / "a.toml",
+                                         client_b_config=root / "b.toml")
+                (root / "relay").mkdir()
+                relay = root / "relay/relay.toml"
+                relay.write_text('consumer_bind = "127.0.0.1:1"\n')
+                for path in (layout.client_a_config, layout.client_b_config):
+                    path.write_text('relay_url = "wss://127.0.0.1:8443/v1/tunnel/control"\n'
+                                    '[connection]\ntransport = "websocket"\ndevice_auth = "mtls"\n')
+                load.configure_local_transport(layout, transport, tcp_congestion="bbr")
+                for path in (layout.client_a_config, layout.client_b_config):
+                    self.assertEqual(tomllib.loads(path.read_text())["connection"],
+                                     {"transport": transport, "tcp_congestion": "bbr", "device_auth": "mtls"})
+                self.assertEqual(tomllib.loads(relay.read_text()),
+                                 {"consumer_bind": "127.0.0.1:1", "device_tcp_congestion": "bbr", **extra})
+        with self.assertRaises(load.LoadError):
+            load.plan(parse("local", "--tunnel-transport", "masque", "--tcp-congestion", "bbr"))
 
     def test_recovery_is_one_bounded_local_burst(self):
         for payload in ("upload", "download"):
