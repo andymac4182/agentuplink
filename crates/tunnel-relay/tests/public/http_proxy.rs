@@ -208,7 +208,8 @@ pub async fn is_proxied(deployment: &Deployment) -> bool {
     let request = Request::get("/seen")
         .header("connection", "upgrade")
         .header("upgrade", "a-protocol");
-    let seen = deployment.tenant("home").at("app", request).await.ok();
+    let host = format!("app--home.{DOMAIN}");
+    let seen = deployment.send_past_the_edge(&host, request).await.ok();
     seen["headers"]["upgrade"].is_null()
 }
 

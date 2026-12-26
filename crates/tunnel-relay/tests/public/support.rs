@@ -488,7 +488,30 @@ web_origins = ["https://app.example.test"]
         // As browsers do, and CloudFront insists.
         let reads = request.method_ref() == Some(&http::Method::GET);
         let body = if reads { "" } else { body };
-        let stream = TokioIo::new(self.dial_at(address, name).await);
+        let stream = self.dial_at(address, name).await;
+        Self::send_over(stream, request, body).await
+    }
+
+    /// As [`Self::send`], to the relay itself, also where the tests go through
+    /// CloudFront, which passes on no upgrade but a WebSocket's.
+    pub async fn send_past_the_edge(&self, host: &str, request: http::request::Builder) -> Answer {
+        let edge = self.edge.as_ref().map(|edge| edge.cloudfront.clone());
+        let tls = edge.unwrap_or_else(|| self.client_tls.clone());
+        let tcp = TcpStream::connect(self.origin()).await.expect("dial");
+        let stream = tokio_rustls::TlsConnector::from(tls)
+            .connect(host.to_owned().try_into().expect("name"), tcp)
+            .await
+            .expect("TLS");
+        let request = request.header(header::HOST, host);
+        Self::send_over(stream, request, "").await
+    }
+
+    async fn send_over(
+        stream: tokio_rustls::client::TlsStream<TcpStream>,
+        request: http::request::Builder,
+        body: &str,
+    ) -> Answer {
+        let stream = TokioIo::new(stream);
         let (mut sender, connection) = hyper::client::conn::http1::handshake(stream)
             .await
             .expect("HTTP");
