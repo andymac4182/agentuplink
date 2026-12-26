@@ -34,6 +34,7 @@ impl Fixture {
             warm: None,
             disconnecting: Arc::clone(&active.disconnecting),
             ended: Default::default(),
+            draining: Default::default(),
             place: None,
         };
         Self {

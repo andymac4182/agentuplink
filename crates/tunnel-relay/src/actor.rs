@@ -3283,6 +3283,9 @@ pub(crate) struct DataRegistration {
     /// Cancelled when the session ends. What is still queued then must not
     /// be written any more.
     pub(crate) ended: CancellationToken,
+    /// Cancelled first when the relay stops as planned: what is queued is
+    /// still written, and nothing is read any more.
+    pub(crate) draining: CancellationToken,
     /// For the guard of this socket.
     pub(crate) place: Option<CleanupPlace>,
 }
@@ -4998,15 +5001,19 @@ struct RecoveryRuntime {
 /// that was asked for is the one end that lets the queue out, for the time
 /// that the stop may take.
 #[derive(Debug, Default)]
-struct SessionEnd(CancellationToken);
+struct SessionEnd {
+    ended: CancellationToken,
+    /// The queue goes out, and nothing that the exit says counts any more.
+    draining: CancellationToken,
+}
 
 impl SessionEnd {
-    fn token(&self) -> CancellationToken {
-        self.0.clone()
+    fn drain(&self) {
+        self.draining.cancel();
     }
 
     fn now(&self) {
-        self.0.cancel();
+        self.ended.cancel();
     }
 }
 
@@ -5749,6 +5756,8 @@ pub struct RelayHandle {
     http_hop_aggregates: crate::http::forward::HopAggregates,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
+    /// See [`RelayActor::fault`].
+    fault: CancellationToken,
     background_failure: Arc<AtomicBool>,
     /// Set by `close_all` when every owner release it had to run ran inside
     /// the shutdown deadline (task row E1-33).
@@ -5949,6 +5958,12 @@ impl RelayHandle {
         .await;
     }
 
+    /// Stop the relay as a listener that ended by itself does.
+    pub(crate) fn fail_elsewhere_for_test(&self) {
+        self.fault.cancel();
+        self.cancel.cancel();
+    }
+
     /// Let a background task panic, but only once the actor is stopping and
     /// has closed its sessions.
     pub(crate) async fn fail_while_stopping_for_test(&self) {
@@ -6053,6 +6068,7 @@ impl RelayHandle {
         let actor_completion = ActorCompletion::default();
         let maintenance_completion = ActorCompletion::default();
         let background_failure = Arc::new(AtomicBool::new(false));
+        let fault = CancellationToken::new();
         let owner_release_complete = Arc::new(AtomicBool::new(false));
         let consumer_chunk_reads = Arc::new(AtomicU64::new(0));
         let claim_handoffs = ClaimHandoffs::default();
@@ -6086,6 +6102,7 @@ impl RelayHandle {
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
+            fault: fault.clone(),
             owner_release_complete: owner_release_complete.clone(),
             candidate_attach_readiness: watch::channel(None).0,
             node_fence: node_fence.clone(),
@@ -6107,7 +6124,7 @@ impl RelayHandle {
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: terminal_cleanup.overflowed.clone(),
             draining: Vec::new(),
-            drain_fault: CancellationToken::new(),
+            fault: fault.clone(),
             terminal_cleanup_notify: terminal_cleanup.notify.clone(),
             sessions: HashMap::new(),
             active_sessions_by_user: HashMap::new(),
@@ -6223,6 +6240,7 @@ impl RelayHandle {
             .await
             .is_err();
             if failed && !maintenance_shared_cancel.is_cancelled() {
+                fault.cancel();
                 maintenance_shared_cancel.cancel();
             }
             completion.completion.mark_done(failed);
@@ -7450,8 +7468,10 @@ struct RelayActor {
     /// Sessions that a planned stop has closed and whose sockets still write
     /// what was queued. Dropping an entry ends that.
     draining: Vec<SessionEnd>,
-    /// Ends them early, see [`Self::end_draining_at_fault`].
-    drain_fault: CancellationToken,
+    /// A fault anywhere in this relay. Whoever stops the relay because of one
+    /// cancels this before the shared token, which looks the same for every
+    /// stop. It ends `draining` too.
+    fault: CancellationToken,
     terminal_cleanup_notify: Arc<Notify>,
     sessions: HashMap<DeviceScope, DeviceSession>,
     /// Exact active-session counts keyed by tenant and device owner user.
@@ -7750,6 +7770,7 @@ impl RelayActor {
     /// meanwhile that its loop had not come to yet.
     fn stops_as_planned(&self) -> bool {
         self.lifecycle == ActorLifecycle::Closing(StopCause::Requested)
+            && !self.fault.is_cancelled()
             && !self.terminal_cleanup_overflowed.load(Ordering::Acquire)
             && !self.background_failure.load(Ordering::Acquire)
     }
@@ -7758,7 +7779,7 @@ impl RelayActor {
     /// sessions still have queued is not to be trusted then either.
     fn end_draining_at_fault(&self) {
         if !self.stops_as_planned() {
-            self.drain_fault.cancel();
+            self.fault.cancel();
         }
     }
 
@@ -8447,6 +8468,9 @@ impl RelayActor {
                 if response.is_closed() {
                     return Err(DEVICE_LEFT.into());
                 }
+                if cancel.is_cancelled() {
+                    return Err(RelayError::Shutdown.into());
+                }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
                     Ok(claim) => {
@@ -8620,6 +8644,9 @@ impl RelayActor {
                 };
                 if response.is_closed() {
                     return Err(DEVICE_LEFT.into());
+                }
+                if cancel.is_cancelled() {
+                    return Err(RelayError::Shutdown.into());
                 }
                 owner_cleanup.arm_request(owner_request.clone());
                 let claim = match catalog.claim_owner(&owner_request).await {
@@ -9690,7 +9717,7 @@ impl RelayActor {
             connection_id: ticket.connection_id.clone(),
         };
         let context = carrier.context();
-        let ended = session.end.token();
+        let (ended, draining) = (session.end.ended.clone(), session.end.draining.clone());
         if let Some(purpose) = ticket.kind.candidate_purpose() {
             let Some(rotation) = session.rotation.as_mut() else {
                 return Err(RelayError::Conflict("rotation candidate is not expected"));
@@ -9790,6 +9817,7 @@ impl RelayActor {
             warm: None,
             disconnecting,
             ended,
+            draining,
             place: None,
         })
     }
@@ -22994,6 +23022,13 @@ impl RelayActor {
             );
         }
         let deadline = tokio::time::Instant::now() + CLEANUP_SHUTDOWN_TIMEOUT;
+        // From here on no exit is listened to. Otherwise its last words could
+        // cost it what is still queued for it.
+        if self.stops_as_planned() {
+            for session in self.sessions.values() {
+                session.end.drain();
+            }
+        }
         let refused_count = owner_cleanup_dispatcher(&self.cleanup)
             .map(|dispatcher| dispatcher.refused_count.clone());
         // Stop every background result sender before the actor stops draining
@@ -23029,7 +23064,7 @@ impl RelayActor {
         // all of them are at the first fault that shows up until then.
         let draining = std::mem::take(&mut self.draining);
         if !draining.is_empty() {
-            let fault = self.drain_fault.clone();
+            let fault = self.fault.clone();
             tokio::spawn(async move {
                 let _ = tokio::time::timeout_at(deadline, fault.cancelled()).await;
                 drop(draining);
@@ -24443,8 +24478,12 @@ fn drop_embedded_request_headers(router: Router, names: &[String]) -> Router {
 /// relay task.  A listener returning while the shared token is still live is
 /// itself a failure: keeping sibling listeners alive would leave a partially
 /// serving relay with inconsistent ownership state.
+///
+/// `fault` is marked first, so that the actor knows such a stop from one that
+/// was asked for.
 fn spawn_transport_listener<F>(
     cancel: CancellationToken,
+    fault: CancellationToken,
     serve: F,
 ) -> JoinHandle<Result<(), tunnel_transport::TransportError>>
 where
@@ -24465,6 +24504,7 @@ where
             result
         };
         if !cancel.is_cancelled() {
+            fault.cancel();
             cancel.cancel();
         }
         result
@@ -25526,6 +25566,7 @@ impl Relay {
                 let peer_planned_for_task = peer_planned_cancel.clone();
                 let peer_state = peer_runtime.clone();
                 let peer_shared_cancel = cancel.clone();
+                let peer_fault = handle.fault.clone();
                 let task = tokio::spawn(async move {
                     let serve = async {
                         // Catch a supervisor panic in this task so the
@@ -25569,6 +25610,7 @@ impl Relay {
                     };
                     peer_state.set_peer_listener_state(PeerListenerState::Draining);
                     if !peer_shared_cancel.is_cancelled() && !planned {
+                        peer_fault.cancel();
                         peer_shared_cancel.cancel();
                     }
                     result
@@ -25650,71 +25692,76 @@ impl Relay {
                         .as_ref()
                         .is_some_and(http::forward::is_http_proxy_only),
                 );
-                let consumer_task = spawn_transport_listener(cancel.clone(), async move {
-                    tunnel_transport::serve_with_http2_window(
-                        consumer_listener,
-                        consumer_router,
-                        consumer_tls,
-                        consumer_cancel,
-                        consumer_socket_options,
-                        request_window,
-                    )
-                    .await
-                });
-                let stop_masque = stop_accepting.clone();
-                let device_task = spawn_transport_listener(cancel.clone(), async move {
-                    if let Some(origin) = listener_options.cloudfront {
-                        return tunnel_transport::serve_with_pinned_origin(
-                            device_listener,
-                            http::cloudfront::with_cloudfront_viewer(device_router, origin.viewer),
-                            device_tls,
-                            device_cancel,
-                            device_socket_options,
-                            origin.pins,
+                let consumer_task =
+                    spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
+                        tunnel_transport::serve_with_http2_window(
+                            consumer_listener,
+                            consumer_router,
+                            consumer_tls,
+                            consumer_cancel,
+                            consumer_socket_options,
+                            request_window,
                         )
-                        .await;
-                    }
-                    let h2 = masque_server.as_ref().map(|_| {
-                        let handler = masque_handler.clone();
-                        let serve: tunnel_transport::AuthenticatedH2 =
-                            Arc::new(move |io, identity, place| {
-                                let handler = handler.clone();
-                                Box::pin(async move {
-                                    let _ = tunnel_masque::serve_h2(
-                                        io,
-                                        identity,
-                                        device_addr,
-                                        handler,
-                                        Box::new(place),
-                                    )
-                                    .await;
-                                })
-                            });
-                        serve
+                        .await
                     });
-                    let tcp = tunnel_transport::serve_with_authenticated_h2(
-                        device_listener,
-                        device_router,
-                        device_tls,
-                        device_cancel.clone(),
-                        device_socket_options,
-                        h2,
-                    );
-                    if let Some(server) = masque_server {
-                        let udp = async move {
-                            server
-                                .serve(masque_handler, stop_masque, device_cancel)
-                                .await
-                                .map_err(|error| {
-                                    tunnel_transport::TransportError::Http(error.to_string())
-                                })
-                        };
-                        tokio::try_join!(tcp, udp)?;
-                        Ok(())
-                    } else {
-                        tcp.await
-                    }
-                });
+                let stop_masque = stop_accepting.clone();
+                let device_task =
+                    spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
+                        if let Some(origin) = listener_options.cloudfront {
+                            return tunnel_transport::serve_with_pinned_origin(
+                                device_listener,
+                                http::cloudfront::with_cloudfront_viewer(
+                                    device_router,
+                                    origin.viewer,
+                                ),
+                                device_tls,
+                                device_cancel,
+                                device_socket_options,
+                                origin.pins,
+                            )
+                            .await;
+                        }
+                        let h2 = masque_server.as_ref().map(|_| {
+                            let handler = masque_handler.clone();
+                            let serve: tunnel_transport::AuthenticatedH2 =
+                                Arc::new(move |io, identity, place| {
+                                    let handler = handler.clone();
+                                    Box::pin(async move {
+                                        let _ = tunnel_masque::serve_h2(
+                                            io,
+                                            identity,
+                                            device_addr,
+                                            handler,
+                                            Box::new(place),
+                                        )
+                                        .await;
+                                    })
+                                });
+                            serve
+                        });
+                        let tcp = tunnel_transport::serve_with_authenticated_h2(
+                            device_listener,
+                            device_router,
+                            device_tls,
+                            device_cancel.clone(),
+                            device_socket_options,
+                            h2,
+                        );
+                        if let Some(server) = masque_server {
+                            let udp = async move {
+                                server
+                                    .serve(masque_handler, stop_masque, device_cancel)
+                                    .await
+                                    .map_err(|error| {
+                                        tunnel_transport::TransportError::Http(error.to_string())
+                                    })
+                            };
+                            tokio::try_join!(tcp, udp)?;
+                            Ok(())
+                        } else {
+                            tcp.await
+                        }
+                    });
                 (consumer_task, device_task, None)
             }
             PublicListeners::Embedded(embedded) => {
@@ -26745,7 +26792,7 @@ mod stream_identity_tests {
             terminal_cleanup_rx,
             terminal_cleanup_overflowed: dispatcher.overflowed.clone(),
             draining: Vec::new(),
-            drain_fault: tokio_util::sync::CancellationToken::new(),
+            fault: tokio_util::sync::CancellationToken::new(),
             terminal_cleanup_notify: dispatcher.notify.clone(),
             sessions,
             active_sessions_by_user,
@@ -28966,6 +29013,7 @@ mod stream_identity_tests {
         let data_registration = DataRegistration {
             disconnecting: Default::default(),
             ended: Default::default(),
+            draining: Default::default(),
             carrier: carrier.clone(),
             rx: data_rx,
             warm: None,

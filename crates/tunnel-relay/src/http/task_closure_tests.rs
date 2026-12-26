@@ -659,16 +659,24 @@ enum End {
     PlannedStop,
     /// The same, and the exit never reads again.
     PlannedStopStuck,
-    /// The same as a planned stop, and the exit sends an ACK and then something
-    /// that would end its socket.
-    PlannedStopNoise,
+    /// The same as a planned stop, and the exit sends this, which would end its
+    /// socket at any other time.
+    PlannedStopNoise(tokio_tungstenite::tungstenite::Message),
     /// A planned stop during which a background task panics.
     FaultWhileStopping,
-    /// The relay stops by itself: a background task panicked, or if `false`
-    /// its list of cleanups overflowed.
-    Fault {
-        panic: bool,
-    },
+    /// The relay stops by itself.
+    Fault(Fault),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// A background task of the actor.
+    Panic,
+    /// Its list of cleanups.
+    Overflow,
+    /// A listener or the maintenance task, which stop the relay by the same
+    /// token as a planned stop.
+    Elsewhere,
 }
 
 /// How many of `frames` reach an exit that reads nothing until its session
@@ -728,7 +736,7 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
     }
     let budget = handle.queue_budget_for_test(key.clone()).await;
     let written = handle.queue_barrier_for_test(key.clone()).await;
-    let forced = !matches!(end, End::PlannedStop | End::PlannedStopNoise);
+    let forced = !matches!(end, End::PlannedStop | End::PlannedStopNoise(_));
     let faulty = matches!(end, End::FaultWhileStopping);
     if faulty {
         handle.fail_while_stopping_for_test().await;
@@ -742,13 +750,17 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
                 .expect("revoke the device");
             None
         }
-        End::Fault { panic } => {
-            handle.fail_for_test(panic).await;
+        End::Fault(fault) => {
+            match fault {
+                Fault::Panic => handle.fail_for_test(true).await,
+                Fault::Overflow => handle.fail_for_test(false).await,
+                Fault::Elsewhere => handle.fail_elsewhere_for_test(),
+            }
             None
         }
         End::PlannedStop
         | End::PlannedStopStuck
-        | End::PlannedStopNoise
+        | End::PlannedStopNoise(_)
         | End::FaultWhileStopping => {
             let handle = handle.clone();
             Some(tokio::spawn(async move { handle.shutdown().await }))
@@ -759,15 +771,10 @@ async fn frames_after(end: End, frames: usize) -> (usize, usize, bool) {
     })
     .await
     .expect("the relay ends the session");
-    if matches!(end, End::PlannedStopNoise) {
+    if let End::PlannedStopNoise(message) = &end {
         use futures_util::SinkExt as _;
-        use tokio_tungstenite::tungstenite::Message;
-        for message in [
-            Message::Binary(vec![1; 64].into()),
-            Message::Text("not a data frame".into()),
-        ] {
-            exit.send(message).await.expect("the exit still writes");
-        }
+        let sent = exit.send(message.clone()).await;
+        sent.expect("the exit still writes");
     }
     let patience = match end {
         End::PlannedStopStuck => Duration::from_secs(8),
@@ -828,9 +835,16 @@ async fn a_planned_stop_still_sends_what_was_queued() {
 #[tokio::test]
 async fn a_planned_stop_sends_everything_whatever_the_exit_says_meanwhile() {
     const FRAMES: usize = 40;
-    let (received, waiting, _) = frames_after(End::PlannedStopNoise, FRAMES).await;
-    assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
-    assert_eq!(received, FRAMES, "{waiting} were queued at the stop");
+    use tokio_tungstenite::tungstenite::Message;
+    for says in [
+        Message::Text("not a data frame".into()),
+        Message::Close(None),
+    ] {
+        let end = End::PlannedStopNoise(says.clone());
+        let (received, waiting, _) = frames_after(end, FRAMES).await;
+        assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
+        assert_eq!(received, FRAMES, "{says:?}: {waiting} were queued");
+    }
 }
 
 /// The sockets already drain when the fault shows up. It ends them all.
@@ -859,12 +873,12 @@ async fn a_planned_stop_does_not_wait_for_an_exit_that_reads_nothing() {
 #[tokio::test]
 async fn a_relay_that_stops_because_of_a_fault_sends_nothing_queued() {
     const FRAMES: usize = 40;
-    for panic in [true, false] {
-        let (received, waiting, ended) = frames_after(End::Fault { panic }, FRAMES).await;
+    for fault in [Fault::Panic, Fault::Overflow, Fault::Elsewhere] {
+        let (received, waiting, ended) = frames_after(End::Fault(fault), FRAMES).await;
         assert!(waiting > FRAMES / 2, "the test needs a queue: {waiting}");
         assert!(
             received <= FRAMES - waiting,
-            "panic {panic}: {waiting} of {FRAMES} frames were queued, and {received} arrived"
+            "{fault:?}: {waiting} of {FRAMES} frames were queued, and {received} arrived"
         );
         assert!(ended, "a blocked write must not outlive the session");
     }
