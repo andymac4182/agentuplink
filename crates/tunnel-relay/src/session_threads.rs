@@ -1,5 +1,5 @@
 //! Threads of their own for the task that owns every session and for Redis
-//! (M6-C915).
+//! (M6-C926).
 //!
 //! That task needs less than 0.1 ms for a device that joins. On the shared
 //! workers it waited its turn behind thousands of handshakes, each of which

@@ -12,7 +12,7 @@ measurements, every limit on the way, and what a small server can hold.
 max_devices = 21000
 max_devices_per_user = 64
 max_pending_operations = 4096
-listener_max_connections = 4096
+listener_max_connections = 1024
 http_wide_credit_mib = 2048
 ```
 
@@ -37,9 +37,11 @@ sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608
   still gets no more than `max_pending_operations_per_owner`.
 * `listener_max_connections` is for connections that are being set up. It
   sets how many exits can come back at once after a restart. With 1,024, 2,515
-  connections were refused while 11,000 HTTP/3 exits joined, and none with 4,096.
-  Strangers can fill these places too, so set no more than the relay has MiB of
-  memory: 1,024 for 1 GB. See [strangers](#strangers-beside-real-exits).
+  connections were refused while 11,000 HTTP/3 exits joined on four cores that
+  they shared with the relay, and none with 4,096. But with 4,096 and 600 joins a
+  second for 20,000 exits, handshakes ran out of time and only 3,900 got in, so
+  keep 1,024. Strangers can fill these places too, so never set more than the
+  relay has MiB of memory. See [strangers](#strangers-beside-real-exits).
 * `http_wide_credit_mib` bounds the memory that the relay promises to HTTP
   bodies beyond 128 KiB each way. A stream that finds it used up runs with the
   ordinary window, so nothing fails; long links get slower.
