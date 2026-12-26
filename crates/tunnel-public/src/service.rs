@@ -33,7 +33,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
 use tunnel_connector::{TICKET_HEADER, Ticket};
-use tunnel_identity::OnKeyProven;
+use tunnel_identity::{OnKeyProven, rush::HANDSHAKES};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -58,6 +58,8 @@ use crate::{
 /// The sockets of connectors that have are bounded by their own share.
 pub(crate) const MAX_CONNECTIONS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// For a handshake to start, after a place was found for its connection.
+const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(3);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Requests still running when the relay stops get this long.
 const DRAIN: Duration = Duration::from_secs(5);
@@ -430,26 +432,29 @@ async fn accept(
             Listens::ToAll => front.service.config.client_ip_header.is_some(),
             Listens::ToConnect => false,
         };
-        let held = match terminated {
-            false => match front.service.shares.connection(peer.ip()) {
-                Some(held) => Some(held),
-                None => continue,
-            },
-            true => None,
-        };
         let _ = socket.set_nodelay(true);
         if front.service.config.connect.is_some() {
             keep_asking(&socket);
         }
-        let places = Arc::new(Places {
-            listener: watch::Sender::new(Some((permit, held))),
-            proven: Notify::new(),
-            connector: OnceLock::new(),
-        });
         let front = front.clone();
         let tls = tls.as_ref().map(|tls| tls.borrow().clone());
         let stop = stop.clone();
         tasks.spawn(async move {
+            let held = if terminated {
+                None
+            } else {
+                let place = tokio::select! {
+                    () = stop.cancelled() => return,
+                    place = front.service.shares.connection(peer.ip()) => place,
+                };
+                let Some(place) = place else { return };
+                Some(place)
+            };
+            let places = Arc::new(Places {
+                listener: watch::Sender::new(Some((permit, held))),
+                proven: Notify::new(),
+                connector: OnceLock::new(),
+            });
             match (listens, tls) {
                 (Listens::ToConnect, Some(tls)) => {
                     to_connect(socket, peer, tls, front, places, stop).await;
@@ -458,6 +463,14 @@ async fn accept(
             }
         });
     }
+}
+
+/// Whether there is time for one more handshake, or will be soon.
+async fn may_start() -> bool {
+    let came = tokio::time::Instant::now();
+    // How long this takes shows how far behind the relay is.
+    tokio::task::yield_now().await;
+    HANDSHAKES.may_start(came, HANDSHAKE_PATIENCE).await
 }
 
 /// A connection to the listener that is for CONNECT alone.
@@ -469,7 +482,10 @@ async fn to_connect(
     places: Arc<Places>,
     stop: CancellationToken,
 ) {
-    let handshake = TlsAcceptor::from(tls).accept(socket);
+    if !may_start().await {
+        return;
+    }
+    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
     };
@@ -512,7 +528,10 @@ async fn connection(
     let Some(tls) = tls else {
         return http(socket, peer, None, front, places, stop).await;
     };
-    let handshake = TlsAcceptor::from(tls).accept(socket);
+    if !may_start().await {
+        return;
+    }
+    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
     };
@@ -751,7 +770,7 @@ impl Front {
             return self.route(client, request, places).await;
         }
         // The proxy's connections say nothing about who holds how many.
-        match self.service.shares.connection(client.0) {
+        match self.service.shares.connection(client.0).await {
             Some(held) => held.until_sent(self.route(client, request, places).await),
             None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
@@ -900,12 +919,17 @@ impl Front {
         if !request.uri().path().starts_with(DEVICE_SOCKETS) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let Some(socket) = self.service.shares.device_socket(client.0) else {
+        let Some(socket) = self.service.shares.device_socket(client.0).await else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let DeviceSocket { place, unproven } = socket;
         let proving = Arc::downgrade(places);
+        let service = Arc::downgrade(&self.service);
         request.extensions_mut().insert(OnKeyProven::new(move || {
+            // After a restart no network is known, and all of them come back.
+            if let Some(service) = service.upgrade() {
+                service.shares.enrolled(client.0);
+            }
             if let Some(places) = proving.upgrade() {
                 places.proven();
             }
@@ -998,6 +1022,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_a_proof_gives_an_unproven_place_back_early() {
+        use futures_util::FutureExt as _;
         let shares = Shares::new(10, crate::share::DEFAULT_STREAMS);
         let stranger = "203.0.113.7".parse().unwrap();
         let open = || {
@@ -1006,7 +1031,7 @@ mod tests {
                 proven: Notify::new(),
                 connector: OnceLock::new(),
             });
-            let socket = shares.device_socket(stranger)?;
+            let socket = shares.device_socket(stranger).now_or_never()??;
             let _ = places.connector.set(socket.place);
             tokio::spawn(until_proven(places.clone(), socket.unproven));
             Some(places)
