@@ -309,7 +309,7 @@ impl RedisTlsMaterialPaths {
     /// Validate the path selection without opening any file.
     ///
     /// The serve configuration uses this check so a malformed client
-    /// identity is rejected by `check-config`, while file ownership,
+    /// identity is rejected by `check-serve-config`, while file ownership,
     /// symlink, permission, and size checks remain startup checks.
     pub fn validate_shape(&self) -> Result<(), &'static str> {
         if self
