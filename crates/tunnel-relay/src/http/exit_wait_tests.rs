@@ -532,6 +532,50 @@ async fn a_token_is_checked_again_after_the_wait_for_a_full_relay() {
     }
 }
 
+/// The newest call of the caller with the most gives way to another caller,
+/// and is told the same as a call that finds the line full.
+#[tokio::test]
+async fn a_call_that_gives_way_is_refused_like_one_at_a_full_line() {
+    let mut stage = Stage::with_limits(RelayLimits {
+        max_pending_operations: 8,
+        max_pending_operations_per_owner: 8,
+        max_waiting_calls: 3,
+        ..RelayLimits::default()
+    })
+    .await;
+    stage.held.clear();
+    let all = Arc::clone(&stage.admission)
+        .try_acquire_many_owned(8)
+        .expect("every permit");
+    let waits = |stage: &Stage| stage.diagnostics.call_waits().totals();
+    let mut calls = Vec::new();
+    for waiting in 1..=3 {
+        calls.push(stage.call().await);
+        while waits(&stage).current != waiting {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    let at_a_full_line = stage.call().await.await.expect("an answer");
+    let other = stage.signer.bearer("another-caller");
+    let other = stage.connect_as(&other, stage.device, stage.service).await;
+    let gave_way = calls.pop().expect("the newest call");
+    let gave_way = gave_way.await.expect("an answer");
+    assert_refused(&gave_way, 429, "ADMISSION_LIMIT", "");
+    assert_eq!(gave_way.1["retryable"], true);
+    assert!(gave_way.1["retry_after_ms"].as_u64() > Some(0));
+    assert_eq!(gave_way, at_a_full_line);
+    assert_eq!(waits(&stage).current, 3);
+    drop(all);
+    for call in calls {
+        let reply = call.await.expect("an answer");
+        assert_refused(&reply, 503, "DEVICE_OFFLINE", "");
+    }
+    // It had its turn, and only then is found to be unknown.
+    let (status, body) = read(other).await;
+    assert_eq!(status, 401, "{body}");
+    stage.assert_nothing_is_held(&[]).await;
+}
+
 /// The settings of a service are read again after the wait, as its grant is.
 #[tokio::test]
 async fn a_websocket_that_waited_needs_a_service_that_still_allows_it() {
