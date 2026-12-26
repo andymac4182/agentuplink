@@ -429,11 +429,12 @@ mod tests {
     impl Kernel {
         fn new(room: usize, socket: Option<Arc<dyn AsyncUdpSocket>>) -> (Self, Taken) {
             let (taken, sends) = mpsc::unbounded_channel();
+            let segments = socket.as_ref().map_or(64, |s| s.max_transmit_segments());
             let kernel = Self {
                 socket,
                 room: AtomicUsize::new(room),
                 full: AtomicUsize::new(0),
-                segments: AtomicUsize::new(64),
+                segments: AtomicUsize::new(segments),
                 fails: None,
                 taken,
             };
