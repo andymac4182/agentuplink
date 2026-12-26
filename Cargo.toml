@@ -1,5 +1,8 @@
 [workspace]
 members = [
+    "crates/mesh-http",
+    "crates/mesh-transport",
+    "crates/mesh-test-support",
     "crates/t3-connect",
     "crates/tunnel-acp",
     "crates/tunnel-acp-export",

@@ -1,0 +1,17 @@
+[package]
+name = "mesh-test-support"
+description = "Loopback fixtures shared by Agent Uplink and mount-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[features]
+quic = ["dep:quinn"]
+
+[dependencies]
+quinn = { version = "0.11.11", default-features = false, optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
