@@ -64,6 +64,9 @@ impl OwnerReadMode {
 struct LostReplyCatalog {
     inner: MemoryCatalog,
     lose_renew_reply: AtomicBool,
+    /// The next claims commit and report an unknown outcome.
+    lose_claim_replies: AtomicUsize,
+    claim_calls: AtomicUsize,
     renew_calls: AtomicUsize,
     current_owner_calls: AtomicUsize,
     /// An [`OwnerReadMode`] discriminant.
@@ -78,6 +81,8 @@ impl LostReplyCatalog {
         Self {
             inner: MemoryCatalog::new(),
             lose_renew_reply: AtomicBool::new(false),
+            lose_claim_replies: AtomicUsize::new(0),
+            claim_calls: AtomicUsize::new(0),
             renew_calls: AtomicUsize::new(0),
             current_owner_calls: AtomicUsize::new(0),
             owner_read: AtomicU8::new(OwnerReadMode::Authoritative as u8),
@@ -210,7 +215,19 @@ impl Catalog for LostReplyCatalog {
     }
 
     async fn claim_owner(&self, request: &OwnerClaimRequest) -> Result<OwnerClaim, CatalogError> {
-        self.inner.claim_owner(request).await
+        self.claim_calls.fetch_add(1, Ordering::AcqRel);
+        let claim = self.inner.claim_owner(request).await?;
+        let lost =
+            self.lose_claim_replies
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                });
+        if lost.is_ok() {
+            return Err(CatalogError::WriteOutcomeUnknown(
+                UnknownWriteCause::ReplyTimeout,
+            ));
+        }
+        Ok(claim)
     }
 
     async fn renew_owner(
@@ -1222,4 +1239,83 @@ async fn a_release_waiting_on_the_authority_does_not_hold_relay_shutdown() {
         current_session(&catalog, &request).await.as_deref(),
         Some("retry-shutdown")
     );
+}
+
+/// M6-C892: Redis ran a claim, and its answer was lost with the rest of its
+/// batch.  What that costs is one admission: the relay does not take the
+/// device for admitted, does not claim again, finds the claim by its exact
+/// identity, releases it, and admits the device when it comes back.  The
+/// costs of a renewal whose answer was lost are in
+/// `lost_renewal_reply_keeps_the_session_unready_without_replay_until_the_owner_is_read_back`
+/// and `failed_owner_read_keeps_the_session_unready_until_the_confirmed_lease_runs_out`.
+#[tokio::test]
+async fn a_claim_whose_answer_was_lost_costs_one_admission_and_one_release() {
+    let (fixture, device_id, tenant_id, _tenant_b, spki, _spki_b) = shared_device_fixture();
+    let catalog = Arc::new(LostReplyCatalog::new());
+    catalog.seed_fixture(&fixture).await.expect("seed");
+    let identity = catalog
+        .resolve_device(&spki, Utc::now())
+        .await
+        .expect("resolve")
+        .expect("device");
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC key");
+    let approved =
+        tunnel_catalog::ApprovedJwk::from_ed25519_der("lost-claim", key.public_key_raw())
+            .expect("OIDC verification key");
+    let oidc = tunnel_catalog::OidcConfig::new(
+        "https://lost-claim.example",
+        ["lost-claim".to_owned()],
+        vec![approved],
+    )
+    .expect("OIDC config");
+    let oidc = tunnel_catalog::OidcVerifier::new(oidc).expect("OIDC verifier");
+    let handle = crate::RelayHandle::spawn(
+        crate::config::RelayOptions::new(Arc::new(oidc)),
+        Arc::clone(&catalog) as SharedCatalog,
+    );
+    let join = |name: &str| {
+        let mut hello = tunnel_protocol::Hello::new(name, device_id.to_string(), 1, 0);
+        hello.features = vec![
+            super::wire::M1_PROFILE_FEATURE.to_owned(),
+            super::wire::ORDERED_ROTATION_FEATURE.to_owned(),
+            "echo".to_owned(),
+        ];
+        handle.register_forwarded_control(identity.clone(), spki.clone(), hello)
+    };
+    catalog.lose_claim_replies.store(1, Ordering::Release);
+    let lost = join("lost").await;
+    assert!(
+        matches!(lost, Err(crate::RelayError::Catalog(_))),
+        "an unknown claim admits nobody"
+    );
+    assert_eq!(catalog.claim_calls.load(Ordering::Acquire), 1, "no replay");
+
+    // The release runs by itself, with nothing else to wake it.
+    let released = async {
+        while catalog
+            .inner
+            .current_owner(tenant_id, device_id, Utc::now())
+            .await
+            .expect("owner read")
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), released)
+        .await
+        .expect("the claim is released long before its lease ends");
+    assert_eq!(catalog.current_owner_calls.load(Ordering::Acquire), 1);
+    assert_eq!(catalog.release_calls.load(Ordering::Acquire), 1);
+
+    let back = join("back").await.expect("nothing in its way");
+    let owner = catalog
+        .inner
+        .current_owner(tenant_id, device_id, Utc::now())
+        .await
+        .expect("owner read")
+        .expect("one owner");
+    assert_eq!(owner.token.session_id, back.key.session_id);
+    assert_eq!(catalog.claim_calls.load(Ordering::Acquire), 2);
+    let _ = handle.shutdown().await;
 }
