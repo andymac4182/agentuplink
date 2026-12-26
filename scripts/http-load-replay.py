@@ -28,8 +28,8 @@ def build_pairs(work):
     target = work / "target"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="0")
     builds = {}
-    for name in ("sha256", "blake3"):
-        if name == "blake3":
+    for name in ("xxh3", "sha256"):
+        if name == "sha256":
             subprocess.run(["git", "apply", "--no-index", HERE / "http-load-replay.patch"],
                            cwd=source, check=True)
         subprocess.run(["cargo", "test", "--locked", "-p", "tunnel-protocol"],
@@ -44,7 +44,7 @@ def build_pairs(work):
             shutil.copy2(target / "release" / binary, dest)
             with (dest / binary).open("rb") as handle:
                 builds[name][binary] = hashlib.file_digest(handle, "sha256").hexdigest()
-    if any(builds["sha256"][b] == builds["blake3"][b] for b in BINARIES):
+    if any(builds["sha256"][b] == builds["xxh3"][b] for b in BINARIES):
         raise RuntimeError("comparison did not change both executables")
     return builds
 
@@ -53,7 +53,7 @@ def trials():
     # Balance build and profile order independently over each group of four pairs.
     for i in range(8):
         profiles = "upload,download" if i % 4 < 2 else "download,upload"
-        for name in (("sha256", "blake3") if i % 2 == 0 else ("blake3", "sha256")):
+        for name in (("sha256", "xxh3") if i % 2 == 0 else ("xxh3", "sha256")):
             yield f"pair-{i + 1:02d}-{name}", name, profiles
 
 
