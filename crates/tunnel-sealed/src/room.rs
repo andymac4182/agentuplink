@@ -7,9 +7,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Fingerprint;
 
-/// Whose request is not read yet.  A relay has one before it opens a
-/// connection, so that takes no time and these are gone again at once.
-const ARRIVING: usize = 128;
+/// Whose request is not read yet.  Nothing tells an app from a stranger here,
+/// so these go by their age ([`crate::machine::ASK`]).  This is only a bound on
+/// what they hold, far above the 48 streams that a relay carries to a machine.
+const ARRIVING: usize = 1024;
 /// Those that nothing is known of.  An app that the machine knows says so with
 /// its request ([`crate::pass`]) and is none of them, so this is far fewer
 /// than the relay carries to one machine at once: a crowd of them never takes

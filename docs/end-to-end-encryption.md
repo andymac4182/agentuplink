@@ -133,14 +133,16 @@ because a machine that knew it could make passes for another one.
 
 The relay carries only 48 streams to one machine at once, for everybody. It takes a stranger's back as soon as the
 machine has ended it, even if the stranger ignores that. Someone with enough addresses can still fill those 48
-faster than they are given back, as they can for any address of the relay's.
+faster than they are given back, as they can for any address of the relay's. [Places at the relay for apps that a
+machine knows](sealed-crowds.md) is a design against that.
 
 | Limit | Value |
 | --- | --- |
 | Connections of strangers | 16. One more, and the longest there leaves |
 | Connections that came with one app's or link's pass, before the handshake is done | 32. One more, and the longest there leaves |
 | Connections of one app | 32. One more, and its oldest leaves |
-| Time for each step before `welcome` | 15 seconds |
+| Connections whose request is not there yet | They end after 5 seconds. Beyond 1,024 the longest there leaves |
+| Time for TLS, for the hello and for `welcome`, each | 15 seconds |
 | The first bytes of a stream from the relay | 30 seconds |
 | A service's answer to a WebSocket | 30 seconds, then 504 |
 | The other side of a WebSocket after one side ended | 5 seconds |
