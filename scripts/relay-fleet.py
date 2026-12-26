@@ -62,7 +62,7 @@ def arguments():
                         help="end one process with all its exits at once, as when a network goes")
     parser.add_argument("--restart-seconds", type=int, default=600)
     parser.add_argument("--faults", default="", help="after the calls, one after another, like "
-                        "redis-pause:2,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500")
+                        "redis-pause:2,redis-flap:60,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500")
     parser.add_argument("--revoke-with", type=Path, help="another release's tunnel-relay to revoke with")
     parser.add_argument("--settings", default="", help="lines for the top of the relay's configuration")
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
@@ -332,6 +332,14 @@ class Fleet:
             child.send_signal(signal.SIGSTOP)
             time.sleep(amount)
             child.send_signal(signal.SIGCONT)
+        elif name in ("redis-flap", "redis-flap-slow"):
+            # Silent, back for less than a third of a second, and silent again.
+            # Only the slow one outlasts the relay's patience with a reply.
+            while time.monotonic() - started < amount:
+                self.redis.send_signal(signal.SIGSTOP)
+                time.sleep(1 if name == "redis-flap" else 3)
+                self.redis.send_signal(signal.SIGCONT)
+                time.sleep(0.3)
         elif name == "redis-restart":
             self.children.remove(self.redis)
             self.redis.kill()
@@ -357,7 +365,7 @@ class Fleet:
         target = counted["ready"] - more.get("revoked", 0)
         time.sleep(1.5)
         lowest = target
-        while time.monotonic() - started < 90:
+        while time.monotonic() - started < amount + 90:
             ready = self.counts()["ready"]
             lowest = min(lowest, ready)
             # Exits notice a lost relay after some seconds only.

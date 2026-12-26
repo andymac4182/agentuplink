@@ -6,14 +6,14 @@ use std::time::{Duration, Instant};
 use http::{Request, StatusCode};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
 };
 use tunnel_exit_node::connector::Event;
 
 use super::{
     addresses,
     failures::{Gate, Redis, until_redis_answers},
-    support::{Connector, Deployment, Host},
+    support::{Connector, DOMAIN, Deployment, Host},
 };
 
 /// Answers `/drip` with a byte each 50 ms and no end, and the rest at once.
@@ -80,6 +80,20 @@ impl Bed {
         home.at("site", Request::get("/")).await.status
     }
 
+    /// An open download, some way in.
+    async fn drip(&self) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let name = format!("site--home.{DOMAIN}");
+        let mut stream = self.deployment.dial(&name).await;
+        let request = format!("GET /drip HTTP/1.1\r\nhost: {name}\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.expect("ask");
+        let mut chunk = [0; 1024];
+        let mut read = 0;
+        while read < 300 {
+            read += stream.read(&mut chunk).await.expect("it drips");
+        }
+        stream
+    }
+
     /// Whether the machine lost its session since the last look.
     fn lost(&mut self) -> bool {
         let mut lost = false;
@@ -101,15 +115,8 @@ impl Bed {
 /// machine keeps its session, so the next request needs no new one.
 async fn a_machine_in_use_outlives(gap: Redis) {
     let mut bed = Bed::new().await;
-    let name = format!("site--home.{}", super::support::DOMAIN);
-    let mut stream = bed.deployment.dial(&name).await;
-    let request = format!("GET /drip HTTP/1.1\r\nhost: {name}\r\n\r\n");
-    stream.write_all(request.as_bytes()).await.expect("ask");
+    let mut stream = bed.drip().await;
     let mut chunk = [0; 1024];
-    let mut read = 0;
-    while read < 300 {
-        read += stream.read(&mut chunk).await.expect("it drips");
-    }
     assert!(!bed.lost());
     bed.gate.set(gap);
     let since = Instant::now();
@@ -160,4 +167,41 @@ async fn a_machine_revoked_in_the_gap_ends_with_the_first_answer() {
     assert_ne!(bed.ask().await, StatusCode::OK);
     bed.serving.abort();
     bed.host.stop();
+}
+
+/// As above, and Redis stays away for the relay. What the machine can still
+/// do then: finish what its last permission covers, and hold a connection
+/// that nothing new goes over, for as long as its lease.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_machine_revoked_while_redis_stays_away_ends_with_its_lease() {
+    for gap in [Redis::Gone, Redis::Silent] {
+        let mut bed = Bed::new().await;
+        let mut stream = bed.drip().await;
+        assert!(!bed.lost());
+        bed.gate.set(gap);
+        let ended = bed.deployment.operator.end_address("home", "site").await;
+        ended.expect("end the address");
+        let since = Instant::now();
+        let mut chunk = [0; 1024];
+        let end = tokio::time::timeout(Duration::from_millis(3_500), async {
+            while stream.read(&mut chunk).await.is_ok_and(|read| read > 0) {}
+        });
+        end.await.expect("the download ends with its permission");
+        let download = since.elapsed();
+        let mut asked = 0;
+        while !bed.lost() {
+            assert!(since.elapsed() < Duration::from_millis(31_500));
+            assert_ne!(bed.ask().await, StatusCode::OK, "nothing new gets in");
+            asked += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(asked > 0);
+        println!(
+            "{gap:?}: download {download:?}, session {:?}",
+            since.elapsed()
+        );
+        bed.serving.abort();
+        bed.host.stop();
+    }
 }
