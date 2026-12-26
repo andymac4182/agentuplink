@@ -80,7 +80,14 @@ uses. Nothing needs to be set. Memory decides how many there can be:
 - Every relay tells each of the others, with the answer to the health probe
   every few seconds, how many connections it takes from it: an equal share. The
   shares change when relays join or leave.
+- None of this memory is set aside. A connection with 128 places that move
+  nothing takes about 1.4 MiB at each end; a device takes ten times as much as
+  its place. When devices or anything else have used up the memory, a relay
+  lets the others keep what they have open, and an eighth of what is left
+  decides how many more they get.
 - An older relay says nothing and gets one connection, as before.
+
+A relay with 1 GiB takes 8 connections from each of two others, 1,008 places.
 
 Three relays with 4 GiB each can so forward 6,600 devices and 2,200 calls from
 each one to each other one. 20,000 devices behind such a load balancer need
@@ -89,8 +96,9 @@ each one to each other one. 20,000 devices behind such a load balancer need
 **When all places are taken:**
 
 - Devices take three quarters of the places at most, so calls to them still get
-  through. A device that finds none is closed at once with code 1013 and
-  `NO_PLACE_BETWEEN_RELAYS`, and tries again later.
+  through. A device that finds none is answered `503 NO_PLACE_BETWEEN_RELAYS`
+  with a `Retry-After` of 5 seconds, or closed with code 1013 and the same
+  reason, and tries again later.
 - A call waits 2 seconds for a place. Then the caller gets `503
   PEER_UNAVAILABLE` with `not_dispatched`.
 - On the first connection 16 places are only for the relays themselves, so a

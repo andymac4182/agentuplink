@@ -16,7 +16,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
@@ -52,8 +52,8 @@ use tunnel_cluster::{
 use tunnel_transport::{
     PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
     PeerHandlerFuture, PeerOpenProgress, PeerPlaces, PeerRefusals, PeerRequestHandler,
-    PeerRequestPolicy, PeerServerRecv, PeerServerSend, PeerServerStream, PeerTransportError,
-    PeerTransportOpenStage, PeerUse, TlsIdentity,
+    PeerRequestPolicy, PeerServerDiagnostics, PeerServerRecv, PeerServerSend, PeerServerStream,
+    PeerTransportError, PeerTransportOpenStage, PeerUse, TlsIdentity,
 };
 use uuid::Uuid;
 
@@ -422,6 +422,9 @@ pub enum PeerRuntimeError {
     PeerIdentityMismatch,
     /// A private peer transport operation failed.
     Transport(PeerTransportError),
+    /// There was no connection to the peer and none could be made, so nothing
+    /// was sent and nothing ran.
+    NotReached(PeerTransportError),
     /// The bounded envelope codec rejected the request.
     Envelope(tunnel_cluster::envelope::EnvelopeError),
     /// The bounded peer-record codec rejected a message.
@@ -470,7 +473,9 @@ impl fmt::Display for PeerRuntimeError {
             Self::PeerIdentityMismatch => {
                 formatter.write_str("peer identity does not match membership")
             }
-            Self::Transport(_) => formatter.write_str("peer transport failed"),
+            Self::Transport(_) | Self::NotReached(_) => {
+                formatter.write_str("peer transport failed")
+            }
             Self::Envelope(_) => formatter.write_str("peer envelope is invalid"),
             Self::Frame(_) => formatter.write_str("peer record is invalid"),
             Self::RemoteStatus(status) => {
@@ -578,6 +583,7 @@ fn attribute_admission_failure<T>(
                 | PeerTransportError::Quic(_)
                 | PeerTransportError::Cancelled,
             )
+            | PeerRuntimeError::NotReached(PeerTransportError::H3(_) | PeerTransportError::Quic(_))
             | PeerRuntimeError::Closed,
         ) if cancellation.trust_expired() => Err(PeerRuntimeError::MembershipExpired),
         other => other,
@@ -588,7 +594,7 @@ fn attribute_admission_failure<T>(
 /// without forwarding credentials, envelopes, or catalog details to a peer.
 fn peer_transport_error(error: PeerRuntimeError) -> PeerTransportError {
     match error {
-        PeerRuntimeError::Transport(error) => error,
+        PeerRuntimeError::Transport(error) | PeerRuntimeError::NotReached(error) => error,
         PeerRuntimeError::Closed | PeerRuntimeError::MembershipExpired => {
             PeerTransportError::Cancelled
         }
@@ -890,6 +896,9 @@ pub struct PeerRuntime {
     /// How many connections this relay takes from the others. `None` says
     /// nothing to them, and they open one.
     links: Option<PeerLinks>,
+    /// The connections that the others have open to this relay, once its
+    /// listener runs.
+    taken: Arc<OnceLock<Arc<PeerServerDiagnostics>>>,
     /// When the log last said that there is no place to another relay.
     said_full: Arc<Throttle>,
     /// When a device last found none.
@@ -1306,6 +1315,7 @@ impl PeerRuntime {
             liveness: None,
             budgets: Arc::new(DestinationBudgets::new()),
             links: None,
+            taken: Arc::default(),
             said_full: Throttle::new(),
             device_refused: Throttle::new(),
             waiting_places: Arc::new(Semaphore::new(MOVE_WAITING_PLACES)),
@@ -1332,6 +1342,11 @@ impl PeerRuntime {
     pub const fn with_peer_links(mut self, links: PeerLinks) -> Self {
         self.links = Some(links);
         self
+    }
+
+    /// Let this runtime see the connections that its listener has.
+    pub(crate) fn watch_listener(&self, listener: Arc<PeerServerDiagnostics>) {
+        let _ = self.taken.set(listener);
     }
 
     /// The relay liveness state behind the absent-peer excuse, when
@@ -1949,7 +1964,12 @@ impl PeerRuntime {
             .map_or(1, |readiness| readiness.snapshot().required_routes);
         let mut response = Response::new(());
         if let Some(links) = self.links {
-            let takes = axum::http::HeaderValue::from(links.from_each(peers));
+            let open = self
+                .taken
+                .get()
+                .map_or(0, |listener| listener.connections_from(identity.role_id()));
+            let takes = links.from_one(peers, open, crate::peer_links::memory_left());
+            let takes = axum::http::HeaderValue::from(takes);
             response
                 .headers_mut()
                 .insert(PEER_CONNECTIONS_HEADER, takes);
@@ -2296,7 +2316,12 @@ impl PeerRuntime {
                 {
                     readiness.mark_route_unreachable(&readiness_target).await;
                 }
-                return Err(error.into());
+                return Err(match error {
+                    PeerTransportError::Timeout
+                    | PeerTransportError::Quic(_)
+                    | PeerTransportError::H3(_) => PeerRuntimeError::NotReached(error),
+                    error => error.into(),
+                });
             }
         };
         let identity = connection.peer_identity();

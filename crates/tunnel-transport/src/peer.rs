@@ -2957,8 +2957,8 @@ enum Checkout {
         lane: u16,
         /// The caller's own, back to it.
         place: Option<lanes::Kept>,
-        /// The pooled connection still works, but its peer has said that it
-        /// closes and takes no more requests.
+        /// A connection to this peer is still finishing its requests, and the
+        /// peer has said that it closes and takes no more.
         peer_closes: bool,
         turn: DialTurn,
     },
@@ -3361,7 +3361,6 @@ impl PeerPool {
                 ConnectionHandleLease::checkout(&connection.uses, &connection.handles)
                     .map(|lease| (connection.clone(), lease, peer_closes))
             });
-        let mut replaces_closing = false;
         let previous = match usable {
             Some((connection, lease, peer_closes)) => {
                 // Same local identity: reuse.  A superseded local identity, or
@@ -3396,13 +3395,22 @@ impl PeerPool {
                     return Served::Reused;
                 }
                 self.remove(destination);
-                replaces_closing = peer_closes;
                 None
             }
             // An unusable pooled connection is replaced: the turn holder
             // shuts it down before it dials.
             None => self.remove(destination),
         };
+        // This request may not be the first that looks for the successor of a
+        // relay that is closing.
+        let peer_closes = self
+            .draining
+            .iter()
+            .filter_map(|draining| draining.connection.upgrade())
+            .any(|draining| {
+                draining.destination.on_lane(0) == destination.on_lane(0)
+                    && draining.peer_closes_over_tcp()
+            });
         let (outcome, turn_ended) = oneshot::channel();
         match reply.send(Ok(Checkout::Dial {
             previous,
@@ -3410,7 +3418,7 @@ impl PeerPool {
             begin_with: self.choices.begin_with(destination),
             lane: destination.lane,
             place,
-            peer_closes: replaces_closing,
+            peer_closes,
             turn: DialTurn { outcome },
         })) {
             Ok(()) => Served::TurnGranted(turn_ended),
@@ -5276,6 +5284,19 @@ impl PeerServerDiagnostics {
             free_slots,
         });
         (diagnostics, free)
+    }
+
+    /// How many open connections a relay has to this one.
+    #[must_use]
+    pub fn connections_from(&self, peer_node_id: &str) -> usize {
+        self.slots
+            .iter()
+            .filter(|cell| {
+                cell.borrow().as_ref().is_some_and(|connection| {
+                    connection.peer_node_id == peer_node_id && !connection.connection.is_closed()
+                })
+            })
+            .count()
     }
 
     /// Return a bounded snapshot without exposing request payloads.

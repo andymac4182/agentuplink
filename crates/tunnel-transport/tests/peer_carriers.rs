@@ -793,12 +793,15 @@ async fn a_call_that_finds_only_a_closing_peer_is_told_that_it_never_ran() -> Te
             .await?;
         }
         sleep(Duration::from_millis(100)).await;
-        let late = exchange(&client, address, "/echo", b"late");
-        let late = timeout(PATIENCE, late).await?;
-        assert!(
-            matches!(late, Err(PeerTransportError::GoAway)),
-            "{carrier}: {late:?}"
-        );
+        // The second one hears the same as the first.
+        for _ in 0..2 {
+            let late = exchange(&client, address, "/echo", b"late");
+            let late = timeout(PATIENCE, late).await?;
+            assert!(
+                matches!(late, Err(PeerTransportError::GoAway)),
+                "{carrier}: {late:?}"
+            );
+        }
 
         server.release.send_replace(true);
         held.finish().await?;
@@ -948,8 +951,19 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
                 }
             });
         }
-        sleep(Duration::from_secs(1)).await;
-        let full = sent.load(Ordering::Relaxed);
+        // A busy machine takes longer to fill them all.
+        let full = timeout(PATIENCE, async {
+            let mut before = 0;
+            loop {
+                sleep(Duration::from_millis(500)).await;
+                let now = sent.load(Ordering::Relaxed);
+                if now > 0 && now == before {
+                    break now;
+                }
+                before = now;
+            }
+        })
+        .await?;
         let body = vec![5; 200 * 1024];
         let answer = timeout(PATIENCE, exchange(&client, address, "/echo", &body)).await;
         assert!(

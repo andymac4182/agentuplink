@@ -8,6 +8,10 @@
 //! itself and tells the others how many it takes from each of them, with the
 //! answer to every health probe. So the shares change when relays join and
 //! leave, and a relay that says nothing, an older one, gets one connection.
+//!
+//! None of this memory is set aside. When something else has used it, mostly
+//! devices at about ten times the memory of a place, the others may keep what
+//! they have open and get fewer new ones.
 
 use tunnel_transport::MAX_PEER_LANES;
 
@@ -56,45 +60,95 @@ impl PeerLinks {
     pub fn from_each(self, relays: usize) -> usize {
         ((self.all - FIRST) / relays.max(1)).clamp(1, self.to_each)
     }
+
+    /// How many this relay takes now from one of so many others, which has
+    /// `open` already, with so much memory left.
+    #[must_use]
+    pub fn from_one(self, relays: usize, open: usize, left: Option<u64>) -> usize {
+        let share = self.from_each(relays);
+        let Some(left) = left else {
+            return share;
+        };
+        let more = left / PART_OF_MEMORY / CONNECTION_BYTES / relays.max(1) as u64;
+        let more = usize::try_from(more).unwrap_or(MOST);
+        share.min(open.saturating_add(more)).max(1)
+    }
 }
 
 /// The memory this process may use, where the system says so: that of the
 /// machine, or less in a container or a service with a limit.
 #[must_use]
 pub fn memory() -> Option<u64> {
-    let read = |path: &str| std::fs::read_to_string(path).ok();
-    let machine = read("/proc/meminfo").and_then(|text| total_of(&text));
-    let own = read("/proc/self/cgroup")
-        .and_then(|text| {
-            Some(
-                text.lines()
-                    .find_map(|line| line.strip_prefix("0::"))?
-                    .to_owned(),
-            )
-        })
-        .map(|group| format!("/sys/fs/cgroup{}/memory.max", group.trim_end_matches('/')));
-    let limits = own.into_iter().chain([
-        "/sys/fs/cgroup/memory.max".to_owned(),
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes".to_owned(),
-    ]);
-    limits
-        .filter_map(|path| read(&path)?.trim().parse().ok())
-        .chain(machine)
-        .min()
+    let machine = read("/proc/meminfo").and_then(|text| machine_has(&text, "MemTotal:"));
+    let limits = groups().filter_map(|group| number(&format!("{group}/{}", names(&group)[0])));
+    limits.chain(machine).min()
 }
 
-/// The `MemTotal` of `/proc/meminfo`, in bytes.
-fn total_of(meminfo: &str) -> Option<u64> {
-    let line = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+/// How much of it is left. The files that the system keeps in memory count as
+/// left, because it drops them when a program needs the room.
+#[must_use]
+pub fn memory_left() -> Option<u64> {
+    let machine = read("/proc/meminfo").and_then(|text| machine_has(&text, "MemAvailable:"));
+    let groups = groups().filter_map(|group| {
+        let [limit, used, files] = names(&group);
+        let limit = number(&format!("{group}/{limit}"))?;
+        let used = number(&format!("{group}/{used}"))?;
+        let files = read(&format!("{group}/memory.stat"))
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(files)?.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        Some(limit.saturating_sub(used.saturating_sub(files)))
+    });
+    groups.chain(machine).min()
+}
+
+fn read(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+fn number(path: &str) -> Option<u64> {
+    read(path)?.trim().parse().ok()
+}
+
+/// Where a limit for this process may stand: its own group, and in a
+/// container the topmost one.
+fn groups() -> impl Iterator<Item = String> {
+    let own = read("/proc/self/cgroup").and_then(|text| {
+        let group = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+        Some(format!("/sys/fs/cgroup{}", group.trim_end_matches('/')))
+    });
+    own.into_iter()
+        .chain(["/sys/fs/cgroup".to_owned(), OLD_GROUP.to_owned()])
+}
+
+const OLD_GROUP: &str = "/sys/fs/cgroup/memory";
+
+/// The files of a group with its limit and its use, and the line in
+/// `memory.stat` with the files in memory that nobody has used lately.
+fn names(group: &str) -> [&'static str; 3] {
+    if group == OLD_GROUP {
+        [
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            "total_inactive_file ",
+        ]
+    } else {
+        ["memory.max", "memory.current", "inactive_file "]
+    }
+}
+
+/// A line of `/proc/meminfo`, in bytes.
+fn machine_has(meminfo: &str, name: &str) -> Option<u64> {
+    let line = meminfo.lines().find_map(|line| line.strip_prefix(name))?;
     let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
     kib.checked_mul(1024)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FIRST, PeerLinks, memory, total_of};
+    use super::{FIRST, PeerLinks, machine_has, memory, memory_left};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -130,11 +184,30 @@ mod tests {
 
     #[test]
     fn the_memory_is_read_where_the_system_says_it() {
-        let meminfo = "MemTotal:       16384 kB\nMemFree: 1 kB\n";
-        assert_eq!(total_of(meminfo), Some(16 * 1024 * 1024));
-        assert_eq!(total_of("MemTotal: lots\n"), None);
+        let meminfo = "MemTotal:       16384 kB\nMemFree: 1 kB\nMemAvailable: 2 kB\n";
+        assert_eq!(machine_has(meminfo, "MemTotal:"), Some(16 * 1024 * 1024));
+        assert_eq!(machine_has(meminfo, "MemAvailable:"), Some(2048));
+        assert_eq!(machine_has("MemTotal: lots\n", "MemTotal:"), None);
         if cfg!(target_os = "linux") {
-            assert!(memory().is_some_and(|bytes| bytes > 1024 * 1024));
+            let (all, left) = (memory().expect("all"), memory_left().expect("left"));
+            assert!(left > 1024 * 1024 && left <= all, "{left} of {all}");
         }
+    }
+
+    #[test]
+    fn a_relay_whose_memory_is_used_takes_few_more() {
+        let links = PeerLinks::for_memory(Some(4 * GIB), None);
+        // With enough left it is the share, and it never goes below one.
+        assert_eq!(links.from_one(2, 0, Some(4 * GIB)), 69);
+        assert_eq!(links.from_one(2, 0, None), 69);
+        assert_eq!(links.from_one(2, 0, Some(0)), 1);
+        // What is open stays, and a few can be added.
+        assert_eq!(links.from_one(2, 20, Some(0)), 20);
+        assert_eq!(links.from_one(2, 20, Some(GIB / 4)), 25);
+        assert_eq!(links.from_one(2, 68, Some(GIB / 4)), 69);
+        // A machine with 1 GiB, empty and nearly full.
+        let small = PeerLinks::for_memory(Some(GIB), None);
+        assert_eq!(small.from_one(2, 0, Some(GIB * 3 / 4)), 8);
+        assert_eq!(small.from_one(2, 3, Some(GIB / 16)), 4);
     }
 }
