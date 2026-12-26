@@ -139,7 +139,7 @@ use rotation_attempt_state::{AbortEvent, AbortExchange, PeerPhasePins, RotationF
 #[path = "actor_http_open.rs"]
 mod reserved_open;
 pub(crate) use reserved_open::{HttpOpening, HttpRoute};
-use reserved_open::{ReclaimWindow, Reservations};
+use reserved_open::{ReclaimWindow, RenewedOffer, Reservations, WarmExits};
 
 #[path = "actor_http_stream.rs"]
 mod http_stream;
@@ -8243,6 +8243,7 @@ impl RelayActor {
             // harmless, but retaining it would keep a stale fleet-map entry
             // after the keyed retry path stopped doing global scans.
             self.http_maintenance.writer_held.remove(&previous.key);
+            self.http_maintenance.warm_exits.forget(&previous.key);
             if !previous.closed {
                 self.remove_active_session_for_user(&previous.identity);
             }
@@ -8916,6 +8917,12 @@ impl RelayActor {
                 &hello.features,
                 tunnel_protocol::http_open::FEATURE,
             );
+        let http_open_renew = http_open_reservations
+            && self.options.limits.http_open_renew
+            && tunnel_protocol::http_open::advertised_once(
+                &hello.features,
+                tunnel_protocol::http_open::RENEW_FEATURE,
+            );
         let http_open_256 = http_open_reservations
             && self.options.limits.http_open_profile == crate::HttpOpenProfile::Small256
             && selected_http_window == tunnel_protocol::HttpWindow::MiB1
@@ -8997,6 +9004,7 @@ impl RelayActor {
                 candidate_failure_reports: advertises_candidate_failure,
                 warm_candidate: advertises_warm_candidate,
                 http_open_reservations,
+                http_open_renew,
                 http_open_256,
                 http_open_uploads,
                 http_open_reclaim: http_reclaim.enabled(),
@@ -9215,7 +9223,8 @@ impl RelayActor {
                     } else {
                         http_open_256.into()
                     },
-                ),
+                )
+                .with_renewal(http_open_renew),
                 max_roster_entries,
                 // Only the M2 WELCOME lists the feature back.
                 candidate_failure_reports: advertises_candidate_failure
@@ -10345,7 +10354,13 @@ impl RelayActor {
         // The permit never authorizes bytes. The catalog must still answer
         // the exact context below before the writer is allowed to run.
         let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response {
-            session.reserve_http_open(&mut open, *opening, &digest, grant.revision)
+            session.reserve_http_open(
+                &mut open,
+                *opening,
+                &digest,
+                grant.revision,
+                &mut self.http_maintenance.warm_exits,
+            )
         } else {
             None
         };
@@ -18713,6 +18728,18 @@ impl RelayActor {
             ControlMessage::Resumed(resumed) => {
                 self.handle_resumed(&key, resumed).await;
             }
+            ControlMessage::HttpOpenOffer(offer) => {
+                let now = Instant::now();
+                let asked = self.http_maintenance.warm_exits.holds(&key, now);
+                if offer.session_id != key.session_id || offer.epoch != key.epoch {
+                    self.protocol_failure(&key, "STALE_CONTROL").await;
+                } else if let Some(session) = self.session_mut(&key)
+                    && session.take_renewed_offer(&offer, asked, now) == RenewedOffer::Unexpected
+                {
+                    self.protocol_failure(&key, "UNEXPECTED_HTTP_OPEN_OFFER")
+                        .await;
+                }
+            }
             ControlMessage::StreamReclaimed(report) => {
                 if report.session_id != key.session_id || report.epoch != key.epoch {
                     self.protocol_failure(&key, "STALE_CONTROL").await;
@@ -22778,6 +22805,7 @@ impl RelayActor {
         self.deadline_wakes.remove(key);
         self.http_maintenance.status_wakes.remove(key);
         self.http_maintenance.writer_held.remove(key);
+        self.http_maintenance.warm_exits.forget(key);
         if let Some(event) = unregister {
             self.retain_owner_unregister_event(event);
         }

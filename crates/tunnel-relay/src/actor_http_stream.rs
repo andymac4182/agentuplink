@@ -712,6 +712,8 @@ pub(crate) struct HttpResetOutcome {
 pub(crate) struct HttpMaintenance {
     /// Earliest outstanding data-before-control deadline per session.
     pub(super) status_wakes: deadline_wake::DeadlineWakes,
+    /// Exits asked to keep an opening offer fresh.
+    pub(super) warm_exits: super::WarmExits<SessionKey>,
     /// Sessions whose required HTTP `CANCEL` could not be queued, collected
     /// where the send was refused and fenced after the command.
     cancel_undeliverable: Vec<(SessionKey, CancelRefusal)>,

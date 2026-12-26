@@ -982,6 +982,11 @@ pub struct LimitsConfig {
     /// compressed until the relay and the service also turn it on. Set it to
     /// false to keep the decompressor out of use on this exit.
     pub http_body_zstd: bool,
+    /// Offer to keep a permission offer fresh for 30 seconds after a call,
+    /// with one small message a second. On by default, because nothing is
+    /// sent until the relay also turns it on and asks. Set it to false on a
+    /// machine that should not send anything of its own.
+    pub http_open_renew: bool,
     pub grant_timeout_ms: u64,
     pub operation_timeout_ms: u64,
 }
@@ -996,6 +1001,7 @@ impl Default for LimitsConfig {
             http_window_large_pool: false,
             http_open_profile: HttpOpenProfile::Standard,
             http_body_zstd: true,
+            http_open_renew: true,
             grant_timeout_ms: DEFAULT_GRANT_TIMEOUT_MS,
             operation_timeout_ms: 30_000,
         }

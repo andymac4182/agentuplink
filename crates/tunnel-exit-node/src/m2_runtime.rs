@@ -548,6 +548,9 @@ fn m2_hello(config: &RuntimeConfig) -> ControlMessage {
     // bounded opening anchors.  Absence in WELCOME keeps the old challenge
     // round trip exactly unchanged.
     features.push(tunnel_protocol::http_open::FEATURE.to_owned());
+    if config.limits.http_open_renew {
+        features.push(tunnel_protocol::http_open::RENEW_FEATURE.to_owned());
+    }
     // The 256-stream profile is never inferred from a larger local queue. It
     // is advertised only by an exit explicitly configured for the profile;
     // the relay must list it back before any session receives the larger cap.
@@ -1489,6 +1492,9 @@ struct HttpOpenAnchor {
     generation: u64,
     issuing_stream_id: u64,
     expires: DualDeadline,
+    /// Sent on its own while the session is quiet. Nothing has to wake up
+    /// to forget it: it is checked again before any use.
+    renewed: bool,
 }
 
 #[derive(Debug)]
@@ -1513,7 +1519,9 @@ struct HttpOpenings {
     /// random OPENED message ID, never a caller-controlled reservation.
     anchors: BTreeMap<String, HttpOpenAnchor>,
     /// Issuing stream index for O(log n) future-slot lookup and eviction.
-    anchor_by_stream: BTreeMap<u64, String>,
+    /// Offers with the same stream ID are in the order they were made: the
+    /// one on an OPENED, then those sent on their own.
+    anchor_by_stream: BTreeMap<u64, Vec<String>>,
     /// Dual-clock expiry indexes. The actor samples each clock once per
     /// maintenance/open turn and visits only due anchors.
     anchor_expiry_mono: BTreeMap<Instant, BTreeSet<String>>,
@@ -1552,6 +1560,10 @@ struct HttpOpenings {
     ready: BTreeSet<u64>,
     /// The stream-ID monotonicity fence for reservations consumed by OPENs.
     last_reserved_stream: u64,
+    /// Offers sent on their own after a call that asked for them.
+    renewal: offer_renewal::Renewal,
+    /// The highest stream ID that an OPEN has named.
+    last_opened_stream: u64,
 }
 
 /// An owned reservation in the parsed-OPEN pool. Keeping the reservation on
@@ -2598,6 +2610,7 @@ struct PendingCriticalControl {
 mod admission;
 mod authorization_refresh;
 use authorization_refresh::{DueRefreshes, wait_for_refresh_capacity};
+mod offer_renewal;
 mod reserved_openings;
 use admission::{Admission, AdmissionEvent};
 mod recovery_state;
@@ -2634,6 +2647,12 @@ async fn run_m2_session(
         &welcome.supported_features,
         tunnel_protocol::http_open::FEATURE,
     );
+    let http_open_renew = config.limits.http_open_renew
+        && http_open_enabled
+        && tunnel_protocol::http_open::advertised_once(
+            &welcome.supported_features,
+            tunnel_protocol::http_open::RENEW_FEATURE,
+        );
     let http_open_256_enabled =
         accepted_small_256(&config, &welcome, http_window, http_window_large_pool);
     let (http_reclaim_enabled, http_terminal_ack_enabled) =
@@ -2827,7 +2846,10 @@ async fn run_m2_session(
         pending_open_budget,
         pending_open: None,
         pending_open_queue: VecDeque::new(),
-        openings: HttpOpenings::default(),
+        openings: HttpOpenings {
+            renewal: offer_renewal::Renewal::negotiated(http_open_renew),
+            ..HttpOpenings::default()
+        },
         pending_authorization_refresh: None,
         remaining_http_refreshes: None,
         admission: Admission::Open,
@@ -2982,6 +3004,11 @@ async fn run_m2_session(
                     // The relay's keepalive stopped arriving and nothing
                     // else did: the path is dead and no close will come.
                     Received::Silent => break Err(actor.control_silent_error()),
+                }
+            }
+            () = offer_renewal::sleep_until(actor.openings.renewal.next()) => {
+                if let Err(error) = actor.renew_http_open_offer() {
+                    break Err(error);
                 }
             }
             // Critical control reads and the deadline tick stay ahead of
@@ -3586,7 +3613,7 @@ impl M2Actor {
         self.streams.is_empty()
             && self.pending_open.is_none()
             && self.pending_open_queue.is_empty()
-            && self.openings.anchors.is_empty()
+            && self.openings.anchors.values().all(|anchor| anchor.renewed)
             && self.openings.escrow.is_empty()
             && self.openings.pending_resets.is_empty()
             && self.openings.ready.is_empty()
@@ -5100,6 +5127,9 @@ impl M2Actor {
             ControlMessage::StreamReclaimed(_) => Err(ClientError::Protocol(
                 "connector received an unsolicited STREAM_RECLAIMED".to_owned(),
             )),
+            ControlMessage::HttpOpenOffer(_) => Err(ClientError::Protocol(
+                "connector received an HTTP_OPEN_OFFER".to_owned(),
+            )),
             ControlMessage::PrincipalSessionsEnd(end) => {
                 // M3-16: advisory and idempotent.  A message for another
                 // session or epoch is stale and ignored; authorization itself
@@ -5847,6 +5877,7 @@ impl M2Actor {
 
     fn handle_open(&mut self, open: Open) -> Result<(), ClientError> {
         self.validate_open_context(&open)?;
+        self.openings.last_opened_stream = self.openings.last_opened_stream.max(open.stream_id);
         // Past the OPEN retry horizon this connector holds no entry for the
         // request, so journaling the refusal would retain a fresh entry for a
         // stream the owner has already forgotten and will never forget again:
@@ -6452,6 +6483,15 @@ impl M2Actor {
                 self.active.key.generation,
                 expires,
             );
+            if open
+                .metadata
+                .get(tunnel_protocol::http_open::RENEW_KEY)
+                .is_some_and(|value| value == tunnel_protocol::http_open::RENEW)
+            {
+                self.openings
+                    .renewal
+                    .asked(Instant::now(), SystemTime::now());
+            }
         }
         self.streams.insert(open.stream_id, stream);
         if pending.http_open.is_some() && self.openings.escrow.contains_key(&open.stream_id) {
