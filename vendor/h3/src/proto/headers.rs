@@ -22,6 +22,9 @@ pub struct Header {
 
 #[allow(clippy::len_without_is_empty)]
 impl Header {
+    /// Room for the encoded fields of most messages, so that it need not grow.
+    pub const USUAL_BLOCK: usize = 256;
+
     /// Creates a new `Header` frame data suitable for sending a request
     pub fn request(
         method: Method,
@@ -121,6 +124,30 @@ impl Header {
         self.fields
     }
 
+    /// The fields in the order in which they are sent. A field with several
+    /// values comes once for each.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let pseudo = &self.pseudo;
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+        //# All pseudo-header fields MUST appear in the header section before
+        //# regular header fields.
+        [
+            (":method", pseudo.method.as_ref().map(Method::as_str)),
+            (":scheme", pseudo.scheme.as_ref().map(Scheme::as_str)),
+            (":authority", pseudo.authority.as_ref().map(Authority::as_str)),
+            (":path", pseudo.path.as_ref().map(PathAndQuery::as_str)),
+            (":status", pseudo.status.as_ref().map(StatusCode::as_str)),
+            (":protocol", pseudo.protocol.as_ref().map(Protocol::as_str)),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.as_bytes(), value?.as_bytes())))
+        .chain(
+            self.fields
+                .iter()
+                .map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())),
+        )
+    }
+
     pub fn len(&self) -> usize {
         self.pseudo.len() + self.fields.len()
     }
@@ -135,6 +162,7 @@ impl Header {
     }
 }
 
+#[cfg(test)]
 impl IntoIterator for Header {
     type Item = HeaderField;
     type IntoIter = HeaderIter;
@@ -147,12 +175,14 @@ impl IntoIterator for Header {
     }
 }
 
+#[cfg(test)]
 pub struct HeaderIter {
     pseudo: Option<Pseudo>,
     last_header_name: Option<HeaderName>,
     fields: header::IntoIter<HeaderValue>,
 }
 
+#[cfg(test)]
 impl Iterator for HeaderIter {
     type Item = HeaderField;
 

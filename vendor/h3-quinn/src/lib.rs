@@ -496,6 +496,8 @@ fn convert_write_error_to_stream_error(error: quinn::WriteError) -> StreamErrorI
 pub struct SendStream<B: Buf> {
     stream: quinn::SendStream,
     writing: Option<WriteBuf<B>>,
+    /// The frame's header and payload, as far as quinn has not taken them yet.
+    frame: Bytes,
 }
 
 impl<B> SendStream<B>
@@ -506,6 +508,7 @@ where
         Self {
             stream,
             writing: None,
+            frame: Bytes::new(),
         }
     }
 }
@@ -528,11 +531,18 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         if let Some(ref mut data) = self.writing {
-            while data.has_remaining() {
-                let stream = Pin::new(&mut self.stream);
-                let written = ready!(stream.poll_write(cx, data.chunk()))
-                    .map_err(convert_write_error_to_stream_error)?;
-                data.advance(written);
+            // Quinn takes its connection's lock for each write and wakes the
+            // connection after it, so give it the whole frame at once. Always
+            // a copy: quinn keeps what it is given until the peer has
+            // acknowledged it, and the payload's owner may count it as in use
+            // for as long as it lives.
+            if data.has_remaining() {
+                self.frame = data.copy_to_bytes(data.remaining());
+            }
+            while !self.frame.is_empty() {
+                let frame = std::slice::from_mut(&mut self.frame);
+                let mut write = std::pin::pin!(self.stream.write_chunks(frame));
+                ready!(write.as_mut().poll(cx)).map_err(convert_write_error_to_stream_error)?;
             }
         }
         // all data is written
@@ -555,6 +565,7 @@ where
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn reset(&mut self, reset_code: u64) {
         self.writing = None;
+        self.frame = Bytes::new();
         let _ = self
             .stream
             .reset(VarInt::from_u64(reset_code).unwrap_or(VarInt::MAX));
