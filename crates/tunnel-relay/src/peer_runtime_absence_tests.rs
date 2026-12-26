@@ -569,6 +569,33 @@ async fn e1_14_open_toward_an_excused_peer_fails_at_once_and_resumes_after_its_r
     fixture.shutdown().await;
 }
 
+/// Without a connection nothing was sent, and the caller is told so. The route
+/// is withdrawn all the same.
+#[tokio::test]
+async fn a_request_that_finds_nobody_was_not_sent() {
+    let mut fixture = AbsenceFixture::ready().await;
+    let binding = destination_binding(&fixture.h3.target);
+    fixture.stop_peer_listener().await;
+    timeout(Duration::from_secs(5), async {
+        let client = &fixture.runtime.client;
+        let open = |stats: tunnel_transport::PeerPoolStats| {
+            stats.pooled_connections.iter().any(|one| !one.closed)
+        };
+        while open(client.pool_stats().await) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the listener closes its connections");
+    let (nobody, _) = open_to_destination(&fixture, &binding, "nobody").await;
+    assert!(
+        matches!(nobody, Err(PeerRuntimeError::NotReached(_))),
+        "{nobody:?}"
+    );
+    assert_eq!(fixture.state(), PeerProbeState::Unreachable);
+    fixture.shutdown_stopped().await;
+}
+
 /// E1-33: a stopped listener whose relay announced its departure is excused
 /// on the first pass, through the real probe and the real refresh pass, when
 /// the marker names the boot whose beacon this relay read while the peer
@@ -618,6 +645,91 @@ async fn e1_33_a_departed_peer_is_excused_on_the_first_pass() {
     assert_eq!(diagnostics.peer_departures_observed, 1);
     assert_eq!(diagnostics.beacon_read_failures, 0);
     fixture.shutdown_stopped().await;
+}
+
+/// MPATH-07: a request that finds a stopped peer settles its departure at
+/// once, so this relay does not refuse every caller until its next refresh
+/// pass.  Only the marker of the boot last seen running does that, and a live
+/// beacon never does.
+#[tokio::test]
+async fn mpath07_a_failed_request_excuses_a_peer_that_announced_its_stop() {
+    let cases = [
+        (Some(DESTINATION_BEACON_BOOT), true, true),
+        (Some("predecessor-boot"), true, false),
+        (Some("predecessor-boot"), false, false),
+        (None, true, false),
+        (None, false, false),
+    ];
+    let cases = cases.map(|(marker, beacon_gone, excused)| async move {
+        let mut fixture = AbsenceFixture::ready().await;
+        fixture.publish_destination_beacon().await;
+        fixture.pass().await.expect("control: the peer answers");
+        let binding = destination_binding(&fixture.h3.target);
+        if beacon_gone {
+            fixture.withdraw_destination_beacon().await;
+        }
+        if let Some(boot) = marker {
+            fixture
+                .beacons
+                .depart(DESTINATION_NODE, boot, Duration::from_secs(60))
+                .await;
+        }
+        fixture.stop_peer_listener().await;
+        // Many callers find out together, once the pooled connection that the
+        // stopped listener closed is gone.  Until then a call ends at the
+        // fixture's empty bindings, which says nothing about the route.
+        let label = format!("{marker:?} {beacon_gone}");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let calls = (0..8).map(|_| open_to_destination(&fixture, &binding, "mpath07"));
+                let results = futures_util::future::join_all(calls).await;
+                if results.iter().any(|(result, _)| {
+                    matches!(
+                        result,
+                        Err(PeerRuntimeError::Transport(_) | PeerRuntimeError::NotReached(_))
+                    )
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a call to the stopped listener failed on the wire");
+        let waited = timeout(Duration::from_secs(2), async {
+            while !(fixture.is_ready() && fixture.state() == PeerProbeState::Absent) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert_eq!(waited.is_ok(), excused, "{label}");
+        let observed = fixture.runtime.relay_liveness().expect("liveness");
+        assert_eq!(
+            observed.diagnostics().peer_departures_observed,
+            u64::from(excused),
+            "{label}"
+        );
+        if excused {
+            assert_eq!(fixture.state(), PeerProbeState::Absent);
+            assert!(matches!(
+                open_to_destination(&fixture, &binding, "mpath07-after")
+                    .await
+                    .0,
+                Err(PeerRuntimeError::PeerAbsent { .. })
+            ));
+        } else {
+            // Nor did it count as one of the two confirming passes.
+            assert_eq!(fixture.state(), PeerProbeState::Unreachable, "{label}");
+            if beacon_gone {
+                fixture.unanswered_pass().await;
+                assert_eq!(fixture.state(), PeerProbeState::Unreachable, "{label}");
+                fixture.unanswered_pass().await;
+                assert_eq!(fixture.state(), PeerProbeState::Absent, "{label}");
+            }
+        }
+        fixture.shutdown_stopped().await;
+    });
+    futures_util::future::join_all(cases).await;
 }
 
 /// E1-33: a marker left by a boot this relay did not see running excuses

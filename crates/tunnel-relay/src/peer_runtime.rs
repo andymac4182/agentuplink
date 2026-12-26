@@ -58,8 +58,9 @@ use tunnel_transport::{
 use uuid::Uuid;
 
 use self::peer_readiness::{
-    MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT, PeerListenerState, PeerProbeState,
-    PeerReadiness, PeerReadinessError, PeerRouteTarget,
+    AbsenceChange, DepartureLook, MAX_CONCURRENT_PEER_PROBES, PEER_PROBE_TIMEOUT,
+    PeerListenerState, PeerProbeState, PeerReadiness, PeerReadinessError, PeerRouteTarget,
+    ProbeFailure,
 };
 use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
@@ -1251,11 +1252,102 @@ fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
         error,
         PeerRuntimeError::Transport(
             PeerTransportError::Timeout | PeerTransportError::Quic(_) | PeerTransportError::H3(_)
-        )
+        ) | PeerRuntimeError::NotReached(_)
     )
 }
 
+/// The pauses before each read of a [`look_for_departure`].
+const DEPARTURE_LOOK_PAUSES: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
+
+/// Withdraw a route on which a request just failed, and look at once whether
+/// its relay announced an ordered stop (task row MPATH-07).
+///
+/// The withdrawal comes first and does not wait.  Every relay that sent a
+/// stopping one a last request lost its own readiness here, and refused all
+/// its callers until its next refresh pass, up to five seconds later plus
+/// that pass's probe.
+async fn withdraw_failed_route(
+    readiness: &Arc<PeerReadiness>,
+    liveness: Option<&Arc<RelayLiveness>>,
+    target: &PeerRouteTarget,
+    error: &PeerRuntimeError,
+) {
+    // A peer that says goodbye and has announced its stop is gone as well.
+    let may_have_stopped = probe_failure_may_be_absence(error)
+        || matches!(
+            error,
+            PeerRuntimeError::Transport(PeerTransportError::GoAway)
+        );
+    let Some(liveness) = liveness.filter(|_| may_have_stopped) else {
+        readiness.mark_route_unreachable(target).await;
+        return;
+    };
+    let (table, liveness) = (Arc::clone(readiness), Arc::clone(liveness));
+    readiness
+        .withdraw_and_look(target, |look| look_for_departure(table, liveness, look))
+        .await;
+}
+
+/// Read a withdrawn peer's presence until its departure marker excuses the
+/// route, under the rules of a pass: no beacon, and a marker that names the
+/// boot whose beacon was last read beside an answered probe.  Anything else
+/// leaves the route as withdrawn as it is.
+///
+/// A relay of a release before MPATH-07 closes its connections shortly before
+/// it writes its marker, so one read can come too early.  A look at a killed
+/// relay takes 1.55 s of pauses and six reads, each of at most
+/// `RELAY_BEACON_OPERATION_DEADLINE`.  While requests go on failing there,
+/// another begins 200 ms after it.  Each peer has one look at a time, and news
+/// of the peer makes room for a new one at once.
+async fn look_for_departure(
+    readiness: Arc<PeerReadiness>,
+    liveness: Arc<RelayLiveness>,
+    mut look: DepartureLook,
+) {
+    for pause in DEPARTURE_LOOK_PAUSES {
+        tokio::time::sleep(pause).await;
+        if !readiness.renew_departure_look(&mut look) {
+            break;
+        }
+        let presence = liveness.observe_peer_presence(look.node_id()).await;
+        // Present only without a beacon beside the marker.
+        let Some(boot) = presence.departed_boot else {
+            continue;
+        };
+        if matches!(
+            readiness.record_departure_of_withdrawn(&look, &boot).await,
+            Ok(true)
+        ) {
+            liveness.note_peer_departure_excuse();
+            tracing::warn!(
+                node_id = %look.node_id(),
+                excused_by = "departure",
+                "a request found a peer that announced its stop; its route is excused from readiness and is not routable"
+            );
+            return;
+        }
+    }
+    // Requests that fail right after this one do not each start another.
+    tokio::time::sleep(DEPARTURE_LOOK_PAUSES[3]).await;
+}
+
 impl PeerRuntime {
+    async fn withdraw_route(
+        &self,
+        readiness: &Arc<PeerReadiness>,
+        target: &PeerRouteTarget,
+        error: &PeerRuntimeError,
+    ) {
+        withdraw_failed_route(readiness, self.liveness.as_ref(), target, error).await;
+    }
+
     /// Construct a peer runtime around an already configured HTTP/3 client.
     ///
     /// The client must use the relay peer mTLS configuration.  Membership is
@@ -1716,71 +1808,56 @@ impl PeerRuntime {
                     } else {
                         PeerProbeState::Unreachable
                     };
-                    let was_absent = readiness
-                        .route_readiness(target.node_id())
-                        .is_some_and(|route| route.state == PeerProbeState::Absent);
                     // Keep the publication fence: an older refresh must not
                     // overwrite a newer route revision.  Its transport
                     // outcome still belongs to this caller, though.  Dropping
                     // a stale Capacity error here turns an overlapping
                     // refresh into a false Ok(()) and hides the real probe
                     // failure from readiness reconciliation.
-                    let _published = if beacon == Some(PeerBeaconObservation::Departed) {
+                    let failure = match beacon {
                         // No answer, no beacon, and the peer's own
                         // graceful-departure marker in the same read: the
                         // route is excused on this pass (E1-33).
-                        let marker_boot = presence
-                            .as_ref()
-                            .and_then(|presence| presence.departed_boot.as_deref())
-                            .unwrap_or_default();
-                        readiness
-                            .record_departure_at(revision, &target, marker_boot)
-                            .await
-                            .map_err(peer_readiness_error)?
-                    } else if beacon == Some(PeerBeaconObservation::Absent) {
+                        Some(PeerBeaconObservation::Departed) => ProbeFailure::Departed(
+                            presence
+                                .as_ref()
+                                .and_then(|presence| presence.departed_boot.as_deref())
+                                .unwrap_or_default(),
+                        ),
                         // The probe got no answer and the authority, read
                         // successfully just now, holds no beacon for the
                         // peer.  The table counts the confirmations; the
                         // route is excused only after consecutive passes.
-                        readiness
-                            .record_absence_at(revision, &target)
-                            .await
-                            .map_err(peer_readiness_error)?
-                    } else {
+                        Some(PeerBeaconObservation::Absent) => ProbeFailure::Absent,
                         // Capacity, an answer from the peer, a live beacon
                         // (the peer is running, so the fault is here or on
                         // the path) and a failed beacon read all fail closed.
-                        readiness
-                            .record_probe_at(revision, &target, probe_state)
-                            .await
-                            .map_err(peer_readiness_error)?
+                        _ => ProbeFailure::Other(probe_state),
                     };
-                    let is_absent = readiness
-                        .route_readiness(target.node_id())
-                        .is_some_and(|route| route.state == PeerProbeState::Absent);
-                    let by_departure = readiness.route_excused_by_departure(&target);
-                    if is_absent
-                        && !was_absent
-                        && by_departure
-                        && let Some(liveness) = &self.liveness
-                    {
-                        liveness.note_peer_departure_excuse();
-                    }
-                    if is_absent && !was_absent {
-                        tracing::warn!(
-                            node_id = %target.node_id(),
-                            excused_by = if by_departure {
-                                "departure"
-                            } else {
-                                "confirmations"
-                            },
-                            "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
-                        );
-                    } else if was_absent && !is_absent {
-                        tracing::warn!(
+                    let absence = readiness
+                        .record_probe_failure(revision, &target, failure)
+                        .await
+                        .map_err(peer_readiness_error)?;
+                    match absence {
+                        Some(AbsenceChange::Began { by_departure }) => {
+                            if by_departure && let Some(liveness) = &self.liveness {
+                                liveness.note_peer_departure_excuse();
+                            }
+                            tracing::warn!(
+                                node_id = %target.node_id(),
+                                excused_by = if by_departure {
+                                    "departure"
+                                } else {
+                                    "confirmations"
+                                },
+                                "required peer is unreachable and has no liveness beacon; its route is excused from readiness and is not routable"
+                            );
+                        }
+                        Some(AbsenceChange::Ended) => tracing::warn!(
                             node_id = %target.node_id(),
                             "required peer is unreachable but no longer confirmed absent; its route is required again"
-                        );
+                        ),
+                        None => {}
                     }
                     first_error.get_or_insert(error);
                 }
@@ -2308,20 +2385,23 @@ impl PeerRuntime {
                 }
                 // Every other transport error did reach, or fail to reach,
                 // the peer, and still marks the route.
-                if let Some(readiness) = &self.readiness
-                    && !matches!(
-                        error,
-                        PeerTransportError::PinsUnavailable | PeerTransportError::Capacity
-                    )
-                {
-                    readiness.mark_route_unreachable(&readiness_target).await;
-                }
-                return Err(match error {
+                let says_nothing = matches!(
+                    error,
+                    PeerTransportError::PinsUnavailable | PeerTransportError::Capacity
+                );
+                let error = match error {
                     PeerTransportError::Timeout
                     | PeerTransportError::Quic(_)
                     | PeerTransportError::H3(_) => PeerRuntimeError::NotReached(error),
                     error => error.into(),
-                });
+                };
+                if let Some(readiness) = &self.readiness
+                    && !says_nothing
+                {
+                    self.withdraw_route(readiness, &readiness_target, &error)
+                        .await;
+                }
+                return Err(error);
             }
         };
         let identity = connection.peer_identity();
@@ -2428,7 +2508,8 @@ impl PeerRuntime {
                         PeerRuntimeError::Transport(PeerTransportError::Capacity)
                     )
                 {
-                    readiness.mark_route_unreachable(&readiness_target).await;
+                    self.withdraw_route(readiness, &readiness_target, &error)
+                        .await;
                 }
                 return Err(error);
             }
@@ -2448,6 +2529,7 @@ impl PeerRuntime {
                 .readiness
                 .as_ref()
                 .map(|readiness| (Arc::clone(readiness), readiness_target.clone())),
+            liveness: self.liveness.clone(),
             owner_route: (Arc::clone(&self.router), owner.token.clone()),
         }));
         let exchange =
@@ -2638,6 +2720,7 @@ impl PeerRuntime {
 /// target already validated for this request.
 struct RouteUnreachableHook {
     readiness: Option<(Arc<PeerReadiness>, PeerRouteTarget)>,
+    liveness: Option<Arc<RelayLiveness>>,
     /// The owner route cache this exchange was resolved through and the
     /// owner it named (task row M7-C110).
     owner_route: (Arc<OwnerRouter<dyn Catalog>>, tunnel_catalog::OwnerToken),
@@ -2651,7 +2734,7 @@ impl RouteUnreachableHook {
                 PeerRuntimeError::Transport(PeerTransportError::GoAway)
             )
         {
-            readiness.mark_route_unreachable(target).await;
+            withdraw_failed_route(readiness, self.liveness.as_ref(), target, error).await;
         }
     }
 
