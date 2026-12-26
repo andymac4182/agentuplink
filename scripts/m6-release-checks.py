@@ -9,7 +9,7 @@ Five checks cover the following release requirements.
                 allowlist, provenance (`sources`), and `bans`.  A *list* of
                 licences is not evidence; a policy that rejects an unknown one
                 is.
-  `provenance`  The lockfile and the three patched crates under `vendor/`.
+  `provenance`  The lockfile and the four patched crates under `vendor/`.
                 A registry crate's provenance is its checksum in `Cargo.lock`;
                 a vendored crate's is its `.cargo_vcs_info.json` commit and
                 the licence text actually sitting in the directory.
@@ -123,10 +123,11 @@ OFFLINE: list[str] = ["--offline"]
 CRATES_FLOOR = 300
 HISTORY_BLOBS_FLOOR = 1500
 
-# The three patched crates. `[patch.crates-io]` in Cargo.toml redirects these
+# The four patched crates. `[patch.crates-io]` in Cargo.toml redirects these
 # to `vendor/`, so their provenance is a vendored directory rather than a
 # registry checksum and has to be checked by hand.
-VENDORED = ("h3", "h3-quinn", "quinn-proto")
+VENDORED = ("h3", "h3-quinn", "quinn-proto", "tungstenite")
+VENDORED_PATHS = {"tungstenite": ""}
 
 # Size cap for a single blob, and exceeding it is a **FAIL**, not a skip.
 #
@@ -1021,10 +1022,11 @@ def vendored_vcs_verdict(directory: Path, crate: str) -> tuple[str, str | None]:
         return "malformed", (
             f"vendor/{crate}/.cargo_vcs_info.json records no 40-hex sha1 ({sha!r})"
         )
-    if info.get("path_in_vcs") != crate:
+    # A crate at the top of its repository records an empty path.
+    if info.get("path_in_vcs") != VENDORED_PATHS.get(crate, crate):
         return sha, (
             f"vendor/{crate}/.cargo_vcs_info.json names path_in_vcs "
-            f"{info.get('path_in_vcs')!r}, not {crate!r}: it describes another crate"
+            f"{info.get('path_in_vcs')!r}, not {VENDORED_PATHS.get(crate, crate)!r}: it describes another crate"
         )
     return sha, None
 

@@ -160,6 +160,8 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"
 h3 = { path = "vendor/h3" }
 h3-quinn = { path = "vendor/h3-quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
+# Our patch: a WebSocket on which nothing moves keeps no buffers.
+tungstenite = { path = "vendor/tungstenite" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

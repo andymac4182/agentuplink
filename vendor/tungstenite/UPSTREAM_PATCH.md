@@ -1,0 +1,23 @@
+# Local tungstenite 0.29.0 patch
+
+The upstream crates.io package [`tungstenite 0.29.0`](https://crates.io/crates/tungstenite/0.29.0)
+has archive SHA-256 `6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8`.
+The unmodified `.cargo_vcs_info.json` records upstream commit
+`c2921718b76f0ed8c69a895397ed981e4a321f6f`. The upstream license files are retained.
+
+axum's WebSockets, and so every device socket of the relay, use this version.
+The exit's own client uses 0.30 from crates.io, unpatched.
+
+Upstream gives each connection its read buffer at the start and never takes one
+back that a large message has grown, nor the write buffer. A relay holds
+thousands of exits on which nothing moves. With the patch, in
+`src/protocol/frame/mod.rs`:
+
+* While no frame is on its way a connection has no read buffer. The first read
+  of a frame goes to one buffer for the thread and only what arrived is copied.
+* A write buffer over 1 KiB is freed once it is empty.
+
+Limits on frames and messages are checked as before. Benches, examples and the
+TLS features are left out of `Cargo.toml`, with what only they needed.
+Recheck an idle connection's buffers after a large message before dropping
+this patch.

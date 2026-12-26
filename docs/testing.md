@@ -2965,7 +2965,7 @@ The M6-04 release gate supports five checks. Run one with
 | --- | --- | --- |
 | `deps` | `cargo-deny` **0.19.6** checks licences, sources and bans against `deny.toml`. | An unsatisfied licence, an unexpected registry or Git source, fewer than 300 resolved crates, a missing patch or workspace member, or a tool version mismatch. |
 | `packaging` | The release matrix, packager and website follow the platform sets in `Cargo.toml`. | A missing or extra target, a hard-coded platform list in the packager or an unreadable declaration. |
-| `provenance` | `Cargo.lock` integrity and the three patched crates under `vendor/`. | A registry package without a checksum, any Git source or a missing licence or patch record. |
+| `provenance` | `Cargo.lock` integrity and the four patched crates under `vendor/`. | A registry package without a checksum, any Git source or a missing licence or patch record. |
 | `secrets` | 18 credential patterns across **every blob reachable from every local ref** and changed, untracked and renamed working-tree files. | Unknown or shallow checkout depth, fewer than 1,500 historical blobs, an unexpected match, a blob over the 64 MiB cap or a stale or unexplained allowlist entry. |
 | `visibility` | A read-only comparison of GitHub visibility with `workspace.metadata.release.repository-visibility` in `Cargo.toml` (currently `public`). | Either direction of disagreement fails. A missing token or `gh` yields DID NOT RUN and exit 2. |
 
