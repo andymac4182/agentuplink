@@ -170,6 +170,8 @@ pub enum ResourceLimit {
     StreamBytes,
     /// Per-connection encoded bytes.
     ConnectionBytes,
+    /// Encoded bytes of all connections with one [`TotalBytes`].
+    TotalBytes,
     /// Per-stream record metadata entries.
     StreamRecords,
     /// Per-connection record metadata entries.
@@ -191,6 +193,7 @@ impl fmt::Display for ResourceLimit {
         let name = match self {
             Self::StreamBytes => "stream bytes",
             Self::ConnectionBytes => "connection bytes",
+            Self::TotalBytes => "bytes of all connections",
             Self::StreamRecords => "stream records",
             Self::ConnectionRecords => "connection records",
             Self::StreamDataRecords => "stream data records",
@@ -271,8 +274,34 @@ pub struct ResourceUsage {
     pub active_streams: usize,
 }
 
+/// What all the budgets made with [`ConnectionBudget::within`] may hold
+/// together, so that many connections have one bound.
+#[derive(Clone, Debug)]
+pub struct TotalBytes {
+    held: Arc<AtomicUsize>,
+    maximum: usize,
+}
+
+impl TotalBytes {
+    /// A total with nothing charged to it.
+    #[must_use]
+    pub fn new(maximum: usize) -> Self {
+        Self {
+            held: Arc::default(),
+            maximum,
+        }
+    }
+
+    /// Bytes charged now.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Debug)]
 struct ConnectionState {
+    total: Option<TotalBytes>,
     bytes: AtomicUsize,
     records: AtomicUsize,
     data_records: AtomicUsize,
@@ -282,14 +311,39 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
-    fn new() -> Self {
+    fn new(total: Option<TotalBytes>) -> Self {
         Self {
+            total,
             bytes: AtomicUsize::new(0),
             records: AtomicUsize::new(0),
             data_records: AtomicUsize::new(0),
             control_records: AtomicUsize::new(0),
             control_bytes: AtomicUsize::new(0),
             active_streams: AtomicUsize::new(0),
+        }
+    }
+
+    fn take_bytes(&self, charged: usize) -> Result<(), ResourceError> {
+        let limit = ResourceLimit::ConnectionBytes;
+        acquire(&self.bytes, CONNECTION_BYTE_BUDGET, charged, limit)?;
+        if let Some(total) = &self.total
+            && let Err(error) = acquire(
+                &total.held,
+                total.maximum,
+                charged,
+                ResourceLimit::TotalBytes,
+            )
+        {
+            self.bytes.fetch_sub(charged, Ordering::AcqRel);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn give_bytes(&self, charged: usize) {
+        self.bytes.fetch_sub(charged, Ordering::AcqRel);
+        if let Some(total) = &self.total {
+            total.held.fetch_sub(charged, Ordering::AcqRel);
         }
     }
 
@@ -352,7 +406,15 @@ impl ConnectionBudget {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(ConnectionState::new()),
+            inner: Arc::new(ConnectionState::new(None)),
+        }
+    }
+
+    /// An empty budget whose bytes also count for `total`.
+    #[must_use]
+    pub fn within(total: &TotalBytes) -> Self {
+        Self {
+            inner: Arc::new(ConnectionState::new(Some(total.clone()))),
         }
     }
 
@@ -521,12 +583,7 @@ impl StreamBudget {
             held.control_bytes = true;
         }
 
-        if let Err(error) = acquire(
-            &held.connection.bytes,
-            CONNECTION_BYTE_BUDGET,
-            charged,
-            ResourceLimit::ConnectionBytes,
-        ) {
+        if let Err(error) = held.connection.take_bytes(charged) {
             held.release();
             return Err(error);
         }
@@ -709,9 +766,7 @@ impl HeldReservation {
             self.stream.bytes.fetch_sub(self.charged, Ordering::AcqRel);
         }
         if self.connection_bytes {
-            self.connection
-                .bytes
-                .fetch_sub(self.charged, Ordering::AcqRel);
+            self.connection.give_bytes(self.charged);
         }
         if self.stream_records {
             self.stream.records.fetch_sub(1, Ordering::AcqRel);
@@ -807,9 +862,7 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.stream.bytes.fetch_sub(self.charged, Ordering::AcqRel);
-        self.connection
-            .bytes
-            .fetch_sub(self.charged, Ordering::AcqRel);
+        self.connection.give_bytes(self.charged);
         self.stream.records.fetch_sub(1, Ordering::AcqRel);
         self.connection.records.fetch_sub(1, Ordering::AcqRel);
         if self.kind == PeerRecordKind::CompleteDeviceData {
@@ -2226,6 +2279,38 @@ mod tests {
         drop(close_records);
         assert_eq!(budget.usage().control_bytes, 0);
         assert_eq!(budget.usage().control_records, 0);
+    }
+
+    #[test]
+    fn many_connections_hold_no_more_than_their_total() {
+        let total = TotalBytes::new(3 * MAX_DEVICE_DATA_RECORD);
+        let kind = PeerRecordKind::CompleteDeviceData;
+        let budgets: Vec<_> = (0..4).map(|_| ConnectionBudget::within(&total)).collect();
+        let streams: Vec<_> = budgets.iter().map(|it| it.open_stream().unwrap()).collect();
+        let mut held: Vec<_> = streams[..3]
+            .iter()
+            .map(|it| it.reserve(kind, MAX_DEVICE_DATA_BODY).unwrap())
+            .collect();
+        assert_eq!(total.held(), 3 * MAX_DEVICE_DATA_RECORD);
+        assert!(matches!(
+            streams[3].reserve(kind, 1),
+            Err(ResourceError::Exhausted {
+                limit: ResourceLimit::TotalBytes,
+                ..
+            })
+        ));
+        // What was refused is charged nowhere, and what ends is given back.
+        assert_eq!(
+            budgets[3].usage(),
+            ResourceUsage {
+                active_streams: 1,
+                ..Default::default()
+            }
+        );
+        held.pop();
+        let last = streams[3].reserve(kind, MAX_DEVICE_DATA_BODY).unwrap();
+        drop((held, last));
+        assert_eq!(total.held(), 0);
     }
 
     #[test]

@@ -74,6 +74,19 @@ pub enum HttpOpenProfile {
     Small256,
 }
 
+/// How a relay learns that a connected device was revoked, between the lease
+/// renewals that check each device every ten seconds either way.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdentityChecks {
+    /// Ask about a quarter of the connected devices every half second.
+    #[default]
+    Sweep,
+    /// Read the log of revoked devices every half second, and ask about those.
+    /// For many devices on one Redis.
+    OnChange,
+}
+
 /// Runtime limits enforced before a request or WebSocket message allocates
 /// payload storage.  These are hard upper bounds for the M1 profile.
 #[derive(Clone, Debug)]
@@ -112,6 +125,7 @@ pub struct RelayLimits {
     pub new_call_reserve: Option<usize>,
     pub max_devices: usize,
     pub max_devices_per_user: usize,
+    pub identity_checks: IdentityChecks,
     pub max_queue_messages: usize,
     pub max_queue_bytes: usize,
     /// Per-stream ceiling, negotiated independently with each exit.
@@ -149,6 +163,7 @@ impl Default for RelayLimits {
             new_call_reserve: None,
             max_devices: 1_024,
             max_devices_per_user: 16,
+            identity_checks: IdentityChecks::default(),
             max_queue_messages: 128,
             max_queue_bytes: 4 * 1024 * 1024,
             http_window_kib: HttpWindow::default(),
@@ -612,6 +627,22 @@ pub struct ClusterConfig {
     #[serde(default = "default_cluster_clock_skew_seconds")]
     pub max_clock_skew_seconds: u64,
 
+    /// How many peers may stop answering before this relay stops serving
+    /// (task row M7-C225).  0, the default, stops all public work while one
+    /// running peer cannot be reached.  Above 0, only requests for that
+    /// peer's devices are refused, as long as this relay reaches at least as
+    /// many peers as it misses.
+    #[serde(default)]
+    pub tolerated_unreachable_peers: usize,
+
+    /// Up to how many connections this relay opens to its peers, and how many
+    /// it takes from them (task row M7-C223).  Not set, there is one to each
+    /// peer and room for 16.  Set, a relay opens another one to a peer when
+    /// the 128 streams of the others are nearly used: every device whose data
+    /// socket arrived at another relay than its session holds one.
+    #[serde(default)]
+    pub peer_links: Option<usize>,
+
     /// Optional successor peer certificate chain and private key for a live
     /// peer-key rotation (task row M8-C46).  Both or neither.  The relay reads
     /// them only when the operator sends `SIGHUP`, validates them against
@@ -821,6 +852,17 @@ impl ClusterConfig {
             return Err(ConfigError::Invalid(
                 "cluster.max_clock_skew_seconds must be 0..=5",
             ));
+        }
+        if self.tolerated_unreachable_peers >= tunnel_cluster::membership::MAX_AUTHORIZED_NODES {
+            return Err(ConfigError::Invalid(
+                "cluster.tolerated_unreachable_peers must be 0..=31",
+            ));
+        }
+        if self
+            .peer_links
+            .is_some_and(|links| !PEER_LINKS.contains(&links))
+        {
+            return Err(ConfigError::Invalid("cluster.peer_links must be 16..=512"));
         }
         if self.membership_refresh_seconds > self.membership_record_lifetime_seconds {
             return Err(ConfigError::Invalid(
@@ -1098,6 +1140,10 @@ pub struct ServeConfig {
     pub max_devices: usize,
     #[serde(default = "default_max_devices_per_user")]
     pub max_devices_per_user: usize,
+    /// How a relay learns, between two lease renewals, that a connected
+    /// device was revoked.
+    #[serde(default)]
+    pub identity_checks: IdentityChecks,
     /// Maximum live streams for the ordinary profile, or exactly 256 for the
     /// explicit `small-256` owner-local HTTP profile.
     #[serde(default = "default_max_streams_per_device")]
@@ -1641,6 +1687,7 @@ impl ServeConfig {
     pub(crate) fn apply_limits(&self, limits: &mut RelayLimits) {
         limits.max_devices = self.max_devices;
         limits.max_devices_per_user = self.max_devices_per_user;
+        limits.identity_checks = self.identity_checks;
         // Older embedders set these caps directly in RelayOptions. A
         // defaulted TOML field must not silently raise a tighter process
         // limit. Only an unmodified option takes the full configured cap.
@@ -2435,6 +2482,8 @@ const MAX_CLUSTER_RECONCILE_SECONDS: u64 = 5;
 const MAX_CLUSTER_IDLE_TIMEOUT_SECONDS: u64 = 60;
 const MAX_CLUSTER_DRAIN_SECONDS: u64 = 30;
 const MAX_CLUSTER_CHECKPOINT_TIMEOUT_SECONDS: u64 = 2;
+/// What `cluster.peer_links` may be.
+const PEER_LINKS: std::ops::RangeInclusive<usize> = 16..=512;
 /// The one cluster-internal skew bound (M7-C173); the refusal text above
 /// names it, so a change to it must change that text.
 const MAX_CLUSTER_CLOCK_SKEW_SECONDS: u64 = tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS;
@@ -4349,6 +4398,31 @@ profiles = ["http-proxy-v1"]
             MAX_CLUSTER_CLOCK_SKEW_SECONDS,
             tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS
         );
+    }
+
+    /// M7-C223 and M7-C225: both are as before unless they are set, and
+    /// neither takes a number that no cluster can use.
+    #[test]
+    fn a_cluster_tolerates_and_widens_nothing_unless_told_to() {
+        let with = |line: &str| {
+            let toml = valid_cluster_toml().replace("[cluster]\n", &format!("[cluster]\n{line}\n"));
+            ServeConfig::parse(&toml).map(|config| config.cluster.expect("cluster"))
+        };
+        let unset = with("").expect("neither");
+        assert_eq!(unset.tolerated_unreachable_peers, 0);
+        assert_eq!(unset.peer_links, None);
+        for links in [16, 96, 512] {
+            let set = with(&format!("peer_links = {links}")).expect("in bounds");
+            assert_eq!(set.peer_links, Some(links));
+        }
+        for refused in [
+            "peer_links = 0",
+            "peer_links = 15",
+            "peer_links = 513",
+            "tolerated_unreachable_peers = 32",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

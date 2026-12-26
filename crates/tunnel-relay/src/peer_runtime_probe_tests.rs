@@ -318,6 +318,18 @@ pub(crate) async fn peer_route_parts(
     stream_timeout: Duration,
     idle_timeout: Duration,
 ) -> PeerRouteParts {
+    let streams = max_streams_per_connection;
+    peer_route_parts_with(streams, streams, stream_timeout, idle_timeout).await
+}
+
+/// `client_streams` is what the asking side has permits for, whatever the
+/// other one offers.
+async fn peer_route_parts_with(
+    max_streams_per_connection: usize,
+    client_streams: usize,
+    stream_timeout: Duration,
+    idle_timeout: Duration,
+) -> PeerRouteParts {
     let pki = FixturePki::new();
     let source_leaf = pki.issue_peer(SOURCE_NODE);
     let destination_leaf = pki.issue_peer(DESTINATION_NODE);
@@ -330,12 +342,25 @@ pub(crate) async fn peer_route_parts(
         .expect("destination SPKI")
         .to_hex();
 
-    let server_config = load_peer_server_config_from_pem(
+    let limits = PeerTransportLimits {
+        max_streams_per_connection,
+        stream_timeout,
+        idle_timeout,
+        drain_timeout: Duration::from_secs(1),
+        ..PeerTransportLimits::default()
+    };
+
+    let mut server_config = load_peer_server_config_from_pem(
         destination_chain.as_bytes(),
         destination_leaf.private_key_pem.as_bytes(),
         pki.ca_pem.as_bytes(),
     )
     .expect("probe server TLS");
+    if client_streams != max_streams_per_connection {
+        limits
+            .apply_to_server_config(&mut server_config)
+            .expect("offered streams");
+    }
     let server_endpoint =
         quinn::Endpoint::server(server_config, SocketAddr::from(([127, 0, 0, 1], 0)))
             .expect("probe server endpoint");
@@ -361,14 +386,6 @@ pub(crate) async fn peer_route_parts(
     )
     .expect("server runtime client TLS");
     server_client_endpoint.set_default_client_config(server_client_config);
-
-    let limits = PeerTransportLimits {
-        max_streams_per_connection,
-        stream_timeout,
-        idle_timeout,
-        drain_timeout: Duration::from_secs(1),
-        ..PeerTransportLimits::default()
-    };
 
     let client_readiness = readiness(PeerRouteTarget::for_test(
         DESTINATION_NODE,
@@ -396,7 +413,10 @@ pub(crate) async fn peer_route_parts(
             spki_sha256_from_der(&destination_leaf.der).expect("destination pin")
         ])
         .expect("client pins"),
-        limits.clone(),
+        PeerTransportLimits {
+            max_streams_per_connection: client_streams,
+            ..limits.clone()
+        },
     )
     .expect("peer client");
     let server_client = PeerClient::new(
@@ -488,6 +508,7 @@ impl H3Fixture {
             stream_timeout,
             idle_timeout,
             None,
+            max_streams_per_connection,
         )
         .await
     }
@@ -499,6 +520,7 @@ impl H3Fixture {
             Duration::from_secs(2),
             Duration::from_secs(2),
             Some(handler),
+            4,
         )
         .await
     }
@@ -509,6 +531,7 @@ impl H3Fixture {
         stream_timeout: Duration,
         idle_timeout: Duration,
         handler_override: Option<Arc<dyn PeerRequestHandler>>,
+        client_streams: usize,
     ) -> Self {
         let PeerRouteParts {
             server_endpoint,
@@ -522,7 +545,13 @@ impl H3Fixture {
             server_provider,
             server_route,
             target,
-        } = peer_route_parts(max_streams_per_connection, stream_timeout, idle_timeout).await;
+        } = peer_route_parts_with(
+            max_streams_per_connection,
+            client_streams,
+            stream_timeout,
+            idle_timeout,
+        )
+        .await;
         let mode = Arc::new(AtomicU8::new(mode as u8));
         let customer_started = Arc::new(tokio::sync::Notify::new());
         let release_customer = Arc::new(tokio::sync::Notify::new());
@@ -1016,6 +1045,46 @@ async fn real_h3_full_stream_checkout_is_typed_capacity() {
         .await
         .expect("probe after releasing all stream permits");
     assert!(fixture.client_readiness.is_ready());
+    fixture.shutdown().await;
+}
+
+/// **M7-C225.** A probe that finds no stream before its deadline met a full
+/// link, not a peer that is gone: the route is out of capacity, so requests
+/// are not refused as if nobody were there.
+#[tokio::test]
+async fn real_h3_probe_that_gets_no_stream_does_not_make_the_peer_unreachable() {
+    // This side has permits for four streams, and the peer offers one.
+    let second = Duration::from_secs(1);
+    let fixture =
+        H3Fixture::new_with_optional_handler(ProbeMode::Runtime, 1, second, 20 * second, None, 4)
+            .await;
+    let connection = fixture
+        .client_runtime
+        .client
+        .connect(fixture.destination())
+        .await
+        .expect("connection");
+    let held = connection
+        .open(H3Fixture::customer_request())
+        .await
+        .expect("the only stream");
+    let pass = fixture
+        .client_runtime
+        .refresh_required_routes(vec![fixture.target.clone()])
+        .await;
+    assert!(
+        matches!(
+            pass,
+            Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
+        ),
+        "{pass:?}"
+    );
+    let state = |fixture: &H3Fixture| {
+        let route = fixture.client_readiness.route_readiness(DESTINATION_NODE);
+        route.expect("route").state
+    };
+    assert_eq!(state(&fixture), PeerProbeState::CapacityExhausted);
+    drop(held);
     fixture.shutdown().await;
 }
 

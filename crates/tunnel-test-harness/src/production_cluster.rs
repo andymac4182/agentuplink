@@ -6165,6 +6165,8 @@ async fn start_relay(
         membership_refresh_seconds: 20,
         membership_reconcile_seconds: 1,
         peer_idle_timeout_seconds: 60,
+        tolerated_unreachable_peers: 0,
+        peer_links: None,
         peer_drain_timeout_seconds: 5,
         checkpoint_timeout_seconds: 2,
         max_clock_skew_seconds: tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS,
@@ -6466,6 +6468,7 @@ async fn start_relay(
         deployment_incarnation: fixture.deployment_incarnation.clone(),
         max_devices: 1024,
         max_devices_per_user: 16,
+        identity_checks: Default::default(),
         // The production fixture keeps the documented per-owner consumer
         // admission bound; scenarios that need a narrower relay-global bound
         // override `limits.max_pending_operations` below, and the effective

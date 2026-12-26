@@ -35,14 +35,16 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
     ApprovedPeerPins, PEER_KEEP_ALIVE_INTERVAL, PEER_LIVENESS_TIMEOUT, PeerClient, PeerDestination,
-    PeerServer, PeerServerStream, PeerTransportError, PeerTransportLimits, SharedPeerPins,
-    TlsIdentity, load_peer_client_config_from_pem, load_peer_server_config_from_pem,
-    spki_sha256_from_der,
+    PeerServer, PeerServerStream, PeerSilence, PeerTransportError, PeerTransportLimits,
+    SharedPeerPins, TlsIdentity, load_peer_client_config_from_pem,
+    load_peer_server_config_from_pem, spki_sha256_from_der,
 };
 
 const SERVER_NAME: &str = "localhost";
 const QUIET_PATH: &str = "/e1/quiet";
 const ECHO_PATH: &str = "/e1/echo";
+/// Answers with more than one stream may hold unread.
+const FLOOD_PATH: &str = "/e1/flood";
 const RESPONSE: &[u8] = b"synthetic-liveness-response";
 
 /// The quiet-stream allowance: the per-operation idle timeout.
@@ -176,6 +178,10 @@ impl Path {
     fn cut(&self) {
         self.cut.store(true, Ordering::Release);
     }
+
+    fn mend(&self) {
+        self.cut.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for Path {
@@ -284,6 +290,11 @@ impl Server {
                     .body(())
                     .map_err(|_| PeerTransportError::H3("test response build failed".to_owned()))?;
                 stream.send_response(response).await?;
+                if request.uri().path() == FLOOD_PATH {
+                    loop {
+                        stream.send_chunked(&[0; 16 * 1024]).await?;
+                    }
+                }
                 if request.uri().path() == DELAY_PATH {
                     let (mut send, _recv) = stream.split();
                     send.send_body_until(
@@ -1013,5 +1024,256 @@ async fn checked_out_connection_is_not_evicted_before_its_open() -> TestResult {
     .await?;
 
     let _ = client.shutdown().await;
+    Ok(())
+}
+
+/// The production liveness with the peer's silence noticed as well.
+fn silence_limits() -> PeerTransportLimits {
+    PeerTransportLimits {
+        handshake_timeout: SETUP_TIMEOUT,
+        stream_timeout: SETUP_TIMEOUT,
+        drain_timeout: Duration::from_secs(1),
+        ..PeerTransportLimits::default()
+    }
+    .noticing_silence(PeerSilence::default())
+}
+
+/// M7-C237: a request toward a peer that has just vanished fails after about
+/// a second, everything else on the connection after about four, and a new
+/// connection is not waited for longer than three.  The liveness timeout is
+/// the production 15 s throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vanished_peer_costs_a_new_request_about_a_second() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("silence-client");
+    let server_leaf = pki.issue_peer("silence-server");
+    let limits = silence_limits();
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let path = Path::start(server.address).await?;
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let destination = PeerDestination::new(path.address, SERVER_NAME);
+
+    let connection = client.connect(destination.clone()).await?;
+    let mut admitted = connection.open(request(ECHO_PATH)).await?;
+    admitted.finish().await?;
+    assert_eq!(admitted.recv_response().await?.status(), StatusCode::OK);
+    while admitted.recv_chunk().await?.is_some() {}
+    // Its request body stays open, so it is still in use when the peer goes.
+    let mut open = connection.open(request(QUIET_PATH)).await?;
+
+    path.cut();
+    let cut_at = Instant::now();
+    let mut stream = connection.open(request(ECHO_PATH)).await?;
+    stream.finish().await?;
+    let error = stream.recv_response().await.expect_err("nobody answers");
+    let noticed = cut_at.elapsed();
+    assert!(matches!(error, PeerTransportError::Silent), "{error}");
+    assert!(
+        noticed >= Duration::from_secs(1) && noticed < Duration::from_millis(2_500),
+        "{noticed:?}"
+    );
+    // One more while the silence lasts does not wait at all.
+    let mut stream = connection.open(request(ECHO_PATH)).await?;
+    let asked = Instant::now();
+    let error = stream.recv_response().await.expect_err("nobody answers");
+    assert!(matches!(error, PeerTransportError::Silent), "{error}");
+    assert!(asked.elapsed() < Duration::from_millis(200));
+
+    let error = open.recv_chunk().await.expect_err("the connection ends");
+    let closed = cut_at.elapsed();
+    assert!(matches!(error, PeerTransportError::Silent), "{error}");
+    assert!(
+        closed >= Duration::from_secs(4) && closed < Duration::from_millis(6_500),
+        "{closed:?}"
+    );
+    drop((admitted, open, stream, connection));
+
+    let asked = Instant::now();
+    let error = client.connect(destination).await.err();
+    assert!(error.is_some(), "a vanished peer was reached");
+    let dialled = asked.elapsed();
+    assert!(dialled < Duration::from_secs(4), "{dialled:?}");
+    eprintln!("noticed after {noticed:?}, closed after {closed:?}, dialled for {dialled:?}");
+    // Nothing reached the peer after it was gone, and nothing was repeated.
+    assert_eq!(server.handlers_completed.load(Ordering::Acquire), 1);
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
+/// M7-C237: a peer that is held up and comes back keeps its connection and
+/// the requests on it, and a quiet healthy one is never taken for silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_is_quiet_or_held_up_keeps_its_connection() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("pause-client");
+    let server_leaf = pki.issue_peer("pause-server");
+    let limits = silence_limits();
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let path = Path::start(server.address).await?;
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let destination = PeerDestination::new(path.address, SERVER_NAME);
+
+    let connection = client.connect(destination.clone()).await?;
+    let mut quiet = connection.open(request(QUIET_PATH)).await?;
+    quiet.finish().await?;
+    timeout(SETUP_TIMEOUT, server.admitted.notified())
+        .await
+        .map_err(|_| "the quiet handler did not admit the request")?;
+    // Longer than the silence that ends a connection, with a keep-alive in it.
+    let waited = timeout(Duration::from_secs(7), quiet.recv_response()).await;
+    assert!(waited.is_err(), "the quiet request ended: {waited:?}");
+    drop(quiet);
+
+    let mut body = connection.open(request(ECHO_PATH)).await?;
+    path.cut();
+    let mut stream = connection.open(request(ECHO_PATH)).await?;
+    stream.finish().await?;
+    let error = stream.recv_response().await.expect_err("nobody answers");
+    assert!(matches!(error, PeerTransportError::Silent), "{error}");
+    path.mend();
+    // The request that was open before the pause goes on.
+    sleep(Duration::from_millis(2_500)).await;
+    body.finish().await?;
+    assert_eq!(body.recv_response().await?.status(), StatusCode::OK);
+    let stats = client.pool_stats_for(&destination).await;
+    assert!(stats.is_some_and(|stats| !stats.closed));
+    assert_eq!(server.connections(), 1);
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
+/// Streams that stay open, as a forwarded device socket does.
+async fn hold(client: &PeerClient, to: &PeerDestination, path: &str) -> TestResult<Held> {
+    let connection = client.connect_for_request(to.clone()).await?;
+    let mut stream = connection.open(request(path)).await?;
+    stream.finish().await?;
+    Ok((connection.destination().clone(), stream))
+}
+
+type Held = (PeerDestination, tunnel_transport::PeerClientStream);
+
+/// M7-C223: requests go over as many connections as they need, each with the
+/// bounds it began with, and the probe always finds room on the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_requests_to_one_relay_are_spread_over_connections() -> TestResult {
+    const LINKS: usize = 16;
+    // An eighth of the links and of each one's 128 streams a sixteenth stay free.
+    const MOST: usize = (LINKS - LINKS / 8) * 120;
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("links-client");
+    let server_leaf = pki.issue_peer("links-server");
+    let limits = PeerTransportLimits {
+        handshake_timeout: SETUP_TIMEOUT,
+        stream_timeout: SETUP_TIMEOUT,
+        drain_timeout: Duration::from_secs(1),
+        ..PeerTransportLimits::default()
+    }
+    .spreading_over(LINKS);
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let to = PeerDestination::new(server.address, SERVER_NAME);
+
+    // One that nobody reads, until its 256 KiB are full.
+    let (first, mut stalled) = hold(&client, &to, FLOOD_PATH).await?;
+    assert_eq!(stalled.recv_response().await?.status(), StatusCode::OK);
+    assert_eq!(first, to, "the first link");
+    let mut held = Vec::new();
+    for _ in 0..255 {
+        held.push(hold(&client, &to, QUIET_PATH).await?);
+    }
+    // 64 and 128 streams were no moment at which anything had to grow.
+    // The other end lists a connection a moment after its first request.
+    wait_until("three links", SETUP_TIMEOUT, || server.connections() == 3).await?;
+    let on_the_first = held.iter().filter(|(link, _)| *link == to).count();
+    assert_eq!(on_the_first, 119);
+    for _ in 0..8 {
+        let asked = Instant::now();
+        echo("the probe", client.connect(to.clone()).await?).await?;
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    // Many at once, and the last ones singly: between its checkout and its
+    // stream a request counts twice.
+    while held.len() + 1 < MOST {
+        let left = MOST - 1 - held.len();
+        let at_once = if left > 300 { 100 } else { 1 };
+        let more = (0..at_once).map(|_| hold(&client, &to, QUIET_PATH));
+        for one in futures_util::future::join_all(more).await {
+            held.push(one?);
+        }
+    }
+    let all = LINKS - LINKS / 8;
+    wait_until("every link", SETUP_TIMEOUT, || server.connections() == all).await?;
+    let asked = Instant::now();
+    let refused = client.connect_for_request(to.clone()).await.err();
+    assert!(
+        matches!(refused, Some(PeerTransportError::Capacity)),
+        "{refused:?}"
+    );
+    assert!(
+        asked.elapsed() < Duration::from_millis(100),
+        "it did not wait"
+    );
+    echo(
+        "the probe beside them all",
+        client.connect(to.clone()).await?,
+    )
+    .await?;
+
+    // What ends makes room where it was.
+    let freed = held
+        .iter()
+        .position(|(link, _)| *link != to)
+        .expect("another link");
+    let (link, stream) = held.swap_remove(freed);
+    drop(stream);
+    sleep(Duration::from_millis(100)).await;
+    let (again, stream) = hold(&client, &to, QUIET_PATH).await?;
+    assert_eq!(again, link);
+    drop((stream, held, stalled));
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
+/// M7-C223: a relay at the other end that does not keep to it costs this one
+/// no more than the bounds say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_takes_more_than_its_part_is_refused() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("greedy-client");
+    let server_leaf = pki.issue_peer("greedy-server");
+    let ours = PeerTransportLimits {
+        handshake_timeout: SETUP_TIMEOUT,
+        stream_timeout: Duration::from_millis(300),
+        drain_timeout: Duration::from_secs(1),
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(
+        &pki,
+        &server_leaf,
+        &client_leaf,
+        &ours.clone().spreading_over(3),
+    );
+    let to = PeerDestination::new(server.address, SERVER_NAME);
+    // It opens twenty times the links, and believes in more streams on each.
+    let theirs = PeerTransportLimits {
+        max_streams_per_connection: 500,
+        ..ours.spreading_over(64)
+    };
+    let greedy = client(&pki, &client_leaf, &server_leaf, &theirs);
+    let opened = futures_util::future::join_all(
+        (0..2_000).map(|_| async { timeout(SETUP_TIMEOUT, hold(&greedy, &to, QUIET_PATH)).await }),
+    )
+    .await;
+    let held: Vec<_> = opened.into_iter().filter_map(|it| it.ok()?.ok()).collect();
+    sleep(Duration::from_millis(500)).await;
+    let seen = server.diagnostics.snapshot().connections;
+    assert!(seen.len() <= 3, "{} connections", seen.len());
+    assert!(!seen.is_empty());
+    for connection in &seen {
+        assert!(connection.active_streams <= 128, "{connection:?}");
+    }
+    drop(held);
+    let _ = greedy.shutdown().await;
     Ok(())
 }

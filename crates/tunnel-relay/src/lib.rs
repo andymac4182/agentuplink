@@ -55,7 +55,7 @@ pub use cloudfront::{CloudFrontConfig, CloudFrontOptions};
 pub use config::{
     ClusterConfig, DEFAULT_HTTP_WIDE_CREDIT_MIB, DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER,
     EmbeddedConfig, HTTP_OPEN_SMALL_256_PENDING_OPERATIONS, HTTP_OPEN_SMALL_256_PENDING_PER_OWNER,
-    HTTP_OPEN_SMALL_256_STREAMS, HttpForwardServeConfig, HttpOpenProfile,
+    HTTP_OPEN_SMALL_256_STREAMS, HttpForwardServeConfig, HttpOpenProfile, IdentityChecks,
     MAX_PENDING_OPERATIONS_PER_OWNER_CEILING, OidcJwksSource, PrivateEndpointPolicyConfig,
     PublicEdge, RecoveryConfig, RelayLimits, RelayOptions, ServeConfig,
 };

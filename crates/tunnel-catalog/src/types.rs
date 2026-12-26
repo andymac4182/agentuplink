@@ -126,6 +126,16 @@ pub struct DeviceIdentity {
     pub last_seen_at: Option<DateTime<Utc>>,
 }
 
+/// What [`crate::Catalog::identity_changes`] found.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IdentityChanges {
+    /// What the next call gives as `after`: the authority's clock.
+    pub read_at: u64,
+    /// `None` when any device may have changed: at a first call, after a long
+    /// gap, or when there are more changes than fit an answer.
+    pub devices: Option<Vec<(TenantId, DeviceId)>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServiceRecord {
     pub tenant_id: TenantId,

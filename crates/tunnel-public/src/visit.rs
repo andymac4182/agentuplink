@@ -12,7 +12,7 @@ use tunnel_catalog::{AddressAccess, PublicAddress};
 use uuid::Uuid;
 
 use crate::{
-    config::split_label,
+    config::Place,
     digest::{base64url, sha256},
     edge::mark_error,
     grants::random_id,
@@ -70,9 +70,12 @@ fn redirect_uri(tenant: &Tenant, name: &str) -> String {
 pub async fn may_answer_at(tenant: &Tenant, uri: &str) -> Result<bool, AccessError> {
     let name = uri
         .strip_prefix("https://")
-        .and_then(|rest| rest.split('.').next())
-        .and_then(split_label)
-        .map(|(name, _)| name);
+        .and_then(|rest| rest.split(['/', ':']).next())
+        .and_then(|host| tenant.service.config.place(host))
+        .and_then(|place| match place {
+            Place::Address { name, .. } => Some(name),
+            Place::Tenant(_) => None,
+        });
     let Some(name) = name.filter(|name| redirect_uri(tenant, name) == uri) else {
         return Ok(false);
     };

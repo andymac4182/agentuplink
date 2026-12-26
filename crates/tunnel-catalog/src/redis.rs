@@ -8,7 +8,7 @@ use crate::{
     AttachmentTicket, AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest,
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, ConsumedAttachmentTicket,
     CredentialRecord, DeviceChallengeSnapshot, DeviceIdentity, DeviceKeyReplacement,
-    DeviceListFilter, DeviceSummary, FixtureDevice, GrantSnapshot, GrantSpec,
+    DeviceListFilter, DeviceSummary, FixtureDevice, GrantSnapshot, GrantSpec, IdentityChanges,
     MAX_SIGNED_MEMBERSHIP_RECORDS, MembershipRecord, OwnerClaim, OwnerClaimRequest, OwnerToken,
     PrincipalIdentity, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantRecord,
     UserRecord,
@@ -98,6 +98,13 @@ fn bound_run_id() -> &'static str {
 /// The first character of [`bound_run_id`].
 const BOUND_RUN_MARKER: char = '\u{1}';
 
+/// How long the log of changed identities keeps an entry, and how long a
+/// relay may go without reading it before it has to check every device.
+const IDENTITY_CHANGES_KEPT: Duration = Duration::from_secs(60);
+/// More changes than this are answered with "any device".  The log itself
+/// keeps four times as many, for relays that read at different times.
+const MAX_IDENTITY_CHANGES: usize = 256;
+
 /// The Redis script identifier and its only valid fallback source. Neither
 /// caches a query result. The redis-rs invocation helper would need SCRIPT
 /// LOAD permission on a cache miss, so the lane issues the commands itself.
@@ -117,6 +124,8 @@ impl CachedReadOnlyScript {
 
 static RESOLVE_DEVICE_SCRIPT: LazyLock<CachedReadOnlyScript> =
     LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_RESOLVE_DEVICE));
+static IDENTITY_CHANGES_SCRIPT: LazyLock<CachedReadOnlyScript> =
+    LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_IDENTITY_CHANGES));
 static RESOLVE_CONSUMER_SCRIPT: LazyLock<CachedReadOnlyScript> =
     LazyLock::new(|| CachedReadOnlyScript::new(SCRIPT_RESOLVE_CONSUMER));
 static AUTHORIZE_SCRIPT: LazyLock<CachedReadOnlyScript> =
@@ -1567,7 +1576,7 @@ impl RedisCatalog {
         let reply: Vec<String> = self
             .eval_durable_write(
                 &format!(
-                    "{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_REPLACE_DEVICE_KEY_BODY}"
+                    "{LUA_DECIMAL_HELPERS}{LUA_IDENTITY_CHANGED}{LUA_DAY2_PRECONDITIONS}{SCRIPT_REPLACE_DEVICE_KEY_BODY}"
                 ),
                 &[
                     self.fixture_seed_guard_key(),
@@ -1579,6 +1588,7 @@ impl RedisCatalog {
                     self.credential_key(tenant, device, credential.credential_id),
                     self.fingerprint_index(&credential.spki_fingerprint),
                     self.credentials_index(tenant, device),
+                    self.identity_changes_key(incarnation),
                 ],
                 &[
                     incarnation.to_owned(),
@@ -2420,6 +2430,11 @@ impl RedisCatalog {
         format!("{}membership:operator:directory", self.prefix)
     }
 
+    /// The log of devices whose identity stopped counting in the last minute.
+    fn identity_changes_key(&self, incarnation: &str) -> String {
+        format!("{}coord:changes:{incarnation}", self.prefix)
+    }
+
     fn fingerprint_index(&self, fingerprint: &str) -> String {
         format!("{}idx:fingerprint:{fingerprint}", self.prefix)
     }
@@ -2816,6 +2831,26 @@ fn parse_consumer_reply(reply: &[String]) -> Result<Option<AuthenticatedConsumer
     }
 }
 
+fn parse_identity_changes(reply: &[String]) -> Result<IdentityChanges, CatalogError> {
+    let invalid = || CatalogError::Serialization("invalid Redis identity changes reply".into());
+    let [code, read_at, changed @ ..] = reply else {
+        return Err(invalid());
+    };
+    let read_at = parse_u64_decimal(read_at)?;
+    let devices = match code.as_str() {
+        "any" if changed.is_empty() => None,
+        "ok" => {
+            let devices = changed.iter().map(|member| {
+                let (tenant, device) = member.split_once(':')?;
+                Some((tenant.parse().ok()?, device.parse().ok()?))
+            });
+            Some(devices.collect::<Option<Vec<_>>>().ok_or_else(invalid)?)
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(IdentityChanges { read_at, devices })
+}
+
 fn parse_identity_reply(reply: &[String]) -> Result<Option<DeviceIdentity>, CatalogError> {
     match reply.first().map(String::as_str) {
         Some("none") => Ok(None),
@@ -2854,6 +2889,22 @@ impl Catalog for RedisCatalog {
             )
             .await?;
         parse_identity_reply(&reply)
+    }
+
+    async fn identity_changes(&self, after: Option<u64>) -> Result<IdentityChanges, CatalogError> {
+        let reply: Vec<String> = self
+            .maintenance_lane()
+            .query_evalsha(
+                &IDENTITY_CHANGES_SCRIPT,
+                &[self.identity_changes_key(self.configured_incarnation()?)],
+                &[
+                    after.map_or_else(String::new, |after| after.to_string()),
+                    IDENTITY_CHANGES_KEPT.as_micros().to_string(),
+                    MAX_IDENTITY_CHANGES.to_string(),
+                ],
+            )
+            .await?;
+        parse_identity_changes(&reply)
     }
 
     async fn resolve_consumer(
@@ -3220,7 +3271,7 @@ impl Catalog for RedisCatalog {
         let at_us = datetime_micros(at)?;
         let reply: Vec<String> = self
             .eval(
-                &format!("{LUA_DECIMAL_HELPERS}{SCRIPT_REVOKE_DEVICE_BODY}"),
+                &format!("{LUA_DECIMAL_HELPERS}{LUA_IDENTITY_CHANGED}{SCRIPT_REVOKE_DEVICE_BODY}"),
                 &[
                     self.device_key(tenant_id, device_id),
                     self.credentials_index(tenant_id, device_id),
@@ -3230,6 +3281,7 @@ impl Catalog for RedisCatalog {
                     self.catalog_generation_key(),
                     self.address_key(tenant_id, device_id),
                     self.addresses_index(tenant_id),
+                    self.identity_changes_key(self.configured_incarnation()?),
                 ],
                 &[
                     self.prefix.clone(),
@@ -3260,13 +3312,20 @@ impl Catalog for RedisCatalog {
         let at_us = datetime_micros(at)?;
         let reply: Vec<String> = self
             .eval(
-                &format!("{LUA_DECIMAL_HELPERS}{SCRIPT_REVOKE_CREDENTIAL_BODY}"),
+                &format!(
+                    "{LUA_DECIMAL_HELPERS}{LUA_IDENTITY_CHANGED}{SCRIPT_REVOKE_CREDENTIAL_BODY}"
+                ),
                 &[
                     self.device_key(tenant_id, device_id),
                     self.credential_key(tenant_id, device_id, credential_id),
                     self.catalog_generation_key(),
+                    self.identity_changes_key(self.configured_incarnation()?),
                 ],
-                &[at_us.to_string()],
+                &[
+                    at_us.to_string(),
+                    tenant_id.to_string(),
+                    device_id.to_string(),
+                ],
             )
             .await?;
         match reply.first().map(String::as_str) {
@@ -4836,6 +4895,21 @@ return {
 }
 "#;
 
+/// KEYS[1] the log. ARGV[1] the clock at the last read or empty, [2] how long
+/// entries stay, [3] how many fit an answer.  The clock is read before the
+/// log, so whatever is written later has a score that is not lower.
+const SCRIPT_IDENTITY_CHANGES: &str = r#"
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
+local after = tonumber(ARGV[1])
+local read_at = string.format('%.0f', now)
+if not after or after > now or after < now - tonumber(ARGV[2]) then return {'any', read_at} end
+local limit = tonumber(ARGV[3])
+local changed = redis.call('ZRANGEBYSCORE', KEYS[1], ARGV[1], '+inf', 'LIMIT', 0, limit + 1)
+if #changed > limit or changed[1] == 'dropped' then return {'any', read_at} end
+return {'ok', read_at, unpack(changed)}
+"#;
+
 const SCRIPT_RESOLVE_CONSUMER: &str = r#"
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
@@ -5079,6 +5153,30 @@ return {'ok', next_revision}
 /// ARGV[1] namespace prefix, [2] tenant, [3] device, [4] now, [5] what the
 /// keys of the tenant's address names start with.  A device that never joined
 /// has version 0.
+/// Log a device whose identity stops counting, in the script that ends it.  The
+/// log expires with its last entry, and scores never go back, also when the
+/// clock does.  It keeps the newest entries only.  In place of what it dropped
+/// stands `dropped`, scored like the last of them, so a reader that starts
+/// there or before knows that it can't have seen everything.
+const LUA_IDENTITY_CHANGED: &str = r#"
+local MOST_CHANGES = 1024
+local function identity_changed(key, tenant_id, device_id)
+  local clock = redis.call('TIME')
+  local now = tonumber(clock[1]) * 1000000 + tonumber(clock[2])
+  local newest = redis.call('ZREVRANGE', key, 0, 0, 'WITHSCORES')
+  local score = math.max(now, tonumber(newest[2] or '0') + 1)
+  redis.call('ZADD', key, string.format('%.0f', score), tenant_id .. ':' .. device_id)
+  redis.call('ZREMRANGEBYSCORE', key, '-inf', string.format('(%.0f', now - 60000000))
+  local over = redis.call('ZCARD', key) - MOST_CHANGES
+  if over > 0 then
+    local last = redis.call('ZRANGE', key, over - 1, over - 1, 'WITHSCORES')
+    redis.call('ZREMRANGEBYRANK', key, 0, over - 1)
+    redis.call('ZADD', key, last[2], 'dropped')
+  end
+  redis.call('PEXPIRE', key, 60000)
+end
+"#;
+
 const SCRIPT_REVOKE_DEVICE_BODY: &str = r#"
 local function h(key, field)
   return redis.call('HGET', key, field) or ''
@@ -5120,6 +5218,7 @@ for _, grant_key in ipairs(grants) do
   redis.call('HSET', grant_key, 'revision', next_revisions[grant_key], 'active', '0', 'revoked_at_us', ARGV[4])
 end
 end_address()
+identity_changed(KEYS[9], ARGV[2], ARGV[3])
 return {'ok', device_version}
 "#;
 
@@ -5134,6 +5233,7 @@ if not next_generation then return {'overflow'} end
 redis.call('HSET', KEYS[2], 'active', '0', 'revoked_at_us', ARGV[1])
 redis.call('HSET', KEYS[1], 'device_version', next_revision)
 commit_generation(KEYS[3], next_generation, group_index)
+identity_changed(KEYS[4], ARGV[2], ARGV[3])
 return {'ok', next_revision}
 "#;
 
@@ -5783,6 +5883,7 @@ redis.call('SET', KEYS[8], KEYS[7])
 redis.call('SADD', KEYS[9], ARGV[5])
 redis.call('HSET', KEYS[6], 'device_version', device_version)
 commit_generation(KEYS[4], next_generation, group_index)
+identity_changed(KEYS[10], ARGV[3], ARGV[4])
 return {'ok'}
 "#;
 

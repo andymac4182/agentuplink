@@ -3693,17 +3693,27 @@ async fn handle_control_ingress(
             // transport failure while a local one reported the exact terminal
             // diagnostic, for the same condition.
             let device = identity.role_id().to_owned();
+            let tolerant = peer.tolerates_unreachable();
+            let mut answered = false;
             let forwarded = Box::pin(handle_remote_device_control(
                 &mut socket,
                 identity,
                 peer,
                 route,
+                &mut answered,
             ))
             .await;
             if let Err(error) = forwarded {
                 // M6-C38/M6-C43: every owner refusal no retry can fix reaches
                 // the device typed, exactly as the owner-local path closes it.
-                if let Some((close, refusal)) = remote_control_refusal_close(&error) {
+                // M7-C237: so does the claim of a relay that is gone.  It holds
+                // for up to 30 s, and a device that is told so asks again
+                // within five; an untyped close it takes for an outage, and
+                // waits up to a minute.
+                let lost_owner = tolerant && !answered && is_unreachable_owner(&error);
+                if let Some((close, refusal)) = remote_control_refusal_close(&error)
+                    .or_else(|| lost_owner.then(|| (owner_busy_close(), "owner_unreachable")))
+                {
                     log_device_refusal("control_forwarded", refusal, &device);
                     let _ = send_device_socket(&mut socket, close).await;
                 }
@@ -3776,11 +3786,22 @@ fn is_no_live_owner(error: &PeerRuntimeError) -> bool {
     )
 }
 
+/// Whether the relay that holds a device's claim did not answer at all.
+fn is_unreachable_owner(error: &PeerRuntimeError) -> bool {
+    match error {
+        PeerRuntimeError::PeerAbsent { .. } => true,
+        PeerRuntimeError::Transport(error) => !matches!(error, PeerTransportError::Capacity),
+        _ => false,
+    }
+}
+
+/// `answered` is set when the owner has sent anything.
 async fn handle_remote_device_control(
     socket: &mut masque::DeviceSocket,
     identity: TlsIdentity,
     peer: Arc<PeerRuntime>,
     route: OwnerRoute,
+    answered: &mut bool,
 ) -> Result<(), PeerRuntimeError> {
     let request_id = Uuid::new_v4().to_string();
     let destination = Destination::new(route.owner_token().clone(), Uuid::nil());
@@ -3830,6 +3851,7 @@ async fn handle_remote_device_control(
                 }
                 ForwardedControlEvent::Peer(remote) => {
                     let Some(record) = remote? else { break; };
+                    *answered = true;
                     match record.kind() {
                         PeerRecordKind::CompleteControlText => {
                             let text = record.as_text().map_err(PeerRuntimeError::Frame)?;
@@ -5942,7 +5964,9 @@ where
 fn peer_transport_diagnostic_outcome(error: &PeerRuntimeError) -> PeerTransportDiagnosticOutcome {
     match error {
         PeerRuntimeError::Transport(error) => match error {
-            PeerTransportError::Timeout => PeerTransportDiagnosticOutcome::TimedOut,
+            PeerTransportError::Timeout | PeerTransportError::Silent => {
+                PeerTransportDiagnosticOutcome::TimedOut
+            }
             PeerTransportError::GoAway => PeerTransportDiagnosticOutcome::GoAway,
             PeerTransportError::Cancelled => PeerTransportDiagnosticOutcome::Cancelled,
             PeerTransportError::H3(_) => PeerTransportDiagnosticOutcome::H3Error,
@@ -7545,6 +7569,29 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "{error}: a new owner never sends the old catch-all"
             );
+        }
+    }
+
+    /// M7-C237: only an owner that did not answer is told to the device as a
+    /// claim that will end, and never one that refused or a relay that is full.
+    #[test]
+    fn only_a_relay_that_did_not_answer_leaves_a_claim_to_wait_out() {
+        for lost in [
+            PeerRuntimeError::PeerAbsent { retry_after_ms: 1 },
+            PeerRuntimeError::Transport(super::PeerTransportError::Silent),
+            PeerRuntimeError::Transport(super::PeerTransportError::Timeout),
+        ] {
+            assert!(super::is_unreachable_owner(&lost), "{lost}");
+        }
+        for other in [
+            PeerRuntimeError::Transport(super::PeerTransportError::Capacity),
+            PeerRuntimeError::Membership("not ready".to_owned()),
+            PeerRuntimeError::PeerIdentityMismatch,
+            PeerRuntimeError::Capacity { retry_after_ms: 1 },
+            PeerRuntimeError::RemoteStatus(StatusCode::SERVICE_UNAVAILABLE),
+            PeerRuntimeError::RemoteStatus(StatusCode::UNAUTHORIZED),
+        ] {
+            assert!(!super::is_unreachable_owner(&other), "{other}");
         }
     }
 

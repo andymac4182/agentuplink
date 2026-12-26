@@ -741,3 +741,20 @@ async fn e1_33_a_hung_boot_read_does_not_delay_a_reachable_result() {
     );
     fixture.shutdown_stopped().await;
 }
+
+/// **M7-C225.** A full link is no lost relay, and a lost one is not full.
+#[test]
+fn only_what_the_peer_did_not_answer_makes_it_unreachable() {
+    use super::super::says_nothing_of_peer;
+    assert!(says_nothing_of_peer(&PeerTransportError::Capacity, false));
+    assert!(says_nothing_of_peer(&PeerTransportError::Capacity, true));
+    assert!(says_nothing_of_peer(&PeerTransportError::Timeout, true));
+    for (error, connected) in [
+        (PeerTransportError::Timeout, false),
+        (PeerTransportError::Silent, true),
+        (PeerTransportError::GoAway, true),
+        (PeerTransportError::Quic("lost".to_owned()), true),
+    ] {
+        assert!(!says_nothing_of_peer(&error, connected), "{error:?}");
+    }
+}
