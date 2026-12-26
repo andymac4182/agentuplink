@@ -844,7 +844,9 @@ impl M2Actor {
         let freeze = self.exchange_freeze();
         let pause = freeze.signal();
         let live_grant = reserved.as_ref().map(|(_, grant)| grant.clone());
-        let task = tokio::spawn(async move {
+        // Boxed first: starting a task moves its future several times, and
+        // this one is about 10 KB.
+        let task = tokio::spawn(Box::pin(async move {
             let serving = serve_prepared(
                 profile,
                 config,
@@ -896,7 +898,7 @@ impl M2Actor {
                     fs_accounted: None,
                 })
                 .await;
-        });
+        }));
         let mut state = DeviceHttpState::new(notifier, receive_window, freeze, Some(task));
         state.response_limit = Some(response_limit);
         state.dispatch_grant = dispatch_grant;

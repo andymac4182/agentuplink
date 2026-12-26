@@ -5780,7 +5780,7 @@ impl M2Actor {
         for window in self
             .streams
             .values()
-            .filter_map(M2Stream::active_http_receive_window)
+            .filter_map(|stream| stream.active_http_receive_window())
         {
             budget.reserve(window);
         }
@@ -9347,7 +9347,7 @@ impl M2Actor {
             && self
                 .streams
                 .get(&stream_id)
-                .is_some_and(M2Stream::is_streaming)
+                .is_some_and(|stream| stream.is_streaming())
         {
             return Err(ClientError::Protocol(
                 "echo record output exceeded bound".to_owned(),
@@ -11385,7 +11385,7 @@ impl M2Actor {
             && self
                 .streams
                 .get(&stream_id)
-                .is_some_and(M2Stream::awaiting_initial_http_grant);
+                .is_some_and(|stream| stream.awaiting_initial_http_grant());
         // A stream may be invalidated while its bounded first-flight frames
         // still await the actor's escrow-drain turn.  The terminal RESET
         // below is the visible refusal; clear private escrow without emitting
