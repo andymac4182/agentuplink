@@ -158,13 +158,7 @@ A relay has one runtime with a thread for each processor it may use, and one
 thread without a scheduler if that is a single one. A container's limit and the
 process's affinity count. `TOKIO_WORKER_THREADS` sets another number.
 
-TLS and QUIC handshakes have as many threads of their own, because each holds
-its thread for about a millisecond. On Linux these have a `nice` of 5: on a
-processor that is full they get about a quarter of it, so calls go first and
-handshakes still go on. Every process may lower its own priority; where a
-sandbox refuses even that, and on macOS and Windows, the threads are equal to
-the others: a rush of handshakes on a single processor then gets half of it. A
-program that embeds the relay keeps its own runtime for both.
+A program that embeds the relay keeps its own runtime.
 
 Two threads for the sessions' owner and Redis alone, as before (M6-C926), made
 a small call wake a sleeping thread for each of its 25 steps. Processor time of

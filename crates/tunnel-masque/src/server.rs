@@ -482,10 +482,7 @@ async fn associate(
     server_profile: WindowProfile,
     occupied: Occupied,
 ) -> Result<Ready, Error> {
-    let quic = HANDSHAKES
-        .apart(async { incoming.await })
-        .await
-        .map_err(|_| Error::Transport)?;
+    let quic = incoming.await.map_err(|_| Error::Transport)?;
     let identity = quic
         .peer_identity()
         .and_then(|identity| identity.downcast::<TlsIdentity>().ok())

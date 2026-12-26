@@ -7,9 +7,9 @@
 //! shares one runtime, and on one processor that runtime has one thread and
 //! no scheduler that would share work with others.
 //!
-//! Handshakes are the exception. Each holds its thread for a millisecond, and
-//! a rush of them has threads of its own ([`tunnel_rush::threads`]), so that
-//! calls and the sessions' owner don't wait behind it.
+//! Handshakes share it too. On threads of their own, thousands of them ran as
+//! fast as the system let them, and all that a join needs after its handshake
+//! piled up in front of the calls. In one queue they hold each other back.
 
 use std::{env, io, thread};
 

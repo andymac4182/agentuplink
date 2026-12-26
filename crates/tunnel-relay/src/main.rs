@@ -80,7 +80,6 @@ fn run_on_unix() -> ExitCode {
         }
     };
     let status = runtime.block_on(async_main());
-    tunnel_rush::threads::end();
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
     status
 }
@@ -1248,7 +1247,6 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     // refused: a deploy of the wrong commit is found in the first log line.
     eprintln!("{} starting", tunnel_relay::build_identity::line());
     let config = ServeConfig::parse(&fs::read_to_string(path)?)?;
-    tunnel_rush::threads::start(threads::processors())?;
     if config.embedded.is_some() {
         return Err(
             "this configuration has an [embedded] table: it is for a relay embedded in a host process and opens no public listener; `serve` cannot run it"

@@ -23,8 +23,6 @@ use std::{
 use mesh_cache::expiry::ExpiryHint;
 use tokio::{sync::watch, time::Instant};
 
-pub mod threads;
-
 /// So many start at any moment without a wait.
 const AT_ONCE: u64 = 64;
 /// The time between two handshakes, at first and at least.
@@ -92,9 +90,6 @@ impl Rush {
     /// Wait for the time to start a handshake that came at `came`.  `false`,
     /// mostly at once, when that is more than `patience` away: the caller is
     /// better off asking again than waiting for an answer that comes too late.
-    ///
-    /// Called where the connection goes on after its handshake: most of the
-    /// work of a join is done there, so how late that runtime is counts.
     pub async fn may_start(&self, came: Instant, patience: Duration) -> bool {
         let mut due = came;
         loop {
@@ -149,37 +144,7 @@ impl Rush {
 
     /// Run one, and learn from it what they cost: the time in which it did not
     /// wait for the other side.
-    pub async fn run<T, E>(
-        &'static self,
-        handshake: impl Future<Output = Result<T, E>> + Send + 'static,
-    ) -> Result<T, E>
-    where
-        T: Send + 'static,
-        E: Send + 'static,
-    {
-        self.apart(self.run_and_learn(handshake)).await
-    }
-
-    /// Run a part of a handshake on the threads that are for it. When they
-    /// come to it late, the relay is behind too.
-    pub async fn apart<T: Send + 'static>(
-        &'static self,
-        work: impl Future<Output = T> + Send + 'static,
-    ) -> T {
-        let due = Instant::now();
-        threads::apart(async move {
-            if due.elapsed() >= LATE {
-                self.change(Instant::now(), true);
-            }
-            work.await
-        })
-        .await
-    }
-
-    async fn run_and_learn<T, E>(
-        &self,
-        handshake: impl Future<Output = Result<T, E>>,
-    ) -> Result<T, E> {
+    pub async fn run<T, E>(&self, handshake: impl Future<Output = Result<T, E>>) -> Result<T, E> {
         let mut handshake = std::pin::pin!(handshake);
         let mut spent = Duration::ZERO;
         let done = std::future::poll_fn(|context| {
@@ -356,13 +321,13 @@ mod tests {
         }
         assert_eq!(rush.longest(), 2_000_000);
         // Whoever fails tells nothing.  The wait for the other side is none.
-        let failed: Result<(), ()> = rush.run_and_learn(async { Err(()) }).await;
+        let failed: Result<(), ()> = rush.run(async { Err(()) }).await;
         assert!(failed.is_err() && rush.costs.load(Relaxed) == 800_000);
         let slow = async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             Ok::<_, ()>(())
         };
-        rush.run_and_learn(slow).await.unwrap();
+        rush.run(slow).await.unwrap();
         assert!(rush.costs.load(Relaxed) < 800_000);
     }
 

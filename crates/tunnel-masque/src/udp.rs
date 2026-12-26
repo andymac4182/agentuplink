@@ -18,7 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
-use tunnel_rush::threads::FirstTurns;
 
 /// Room for about a third of a second at 100 Mbit/s. The kernel caps this at
 /// its own ceiling, `net.core.rmem_max` on Linux.
@@ -219,8 +218,6 @@ struct OwnThread {
     reader: mpsc::Sender<Task>,
     /// How far the reader is ahead of the connections.
     ahead: Arc<Ahead>,
-    /// Where they are after their handshakes.
-    home: tokio::runtime::Handle,
 }
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -244,16 +241,12 @@ impl OwnThread {
             reads: AtomicBool::new(false),
             reader,
             ahead: Arc::default(),
-            home: tokio::runtime::Handle::current(),
         })
     }
 }
 
 impl quinn::Runtime for OwnThread {
     fn new_timer(&self, at: Instant) -> Pin<Box<dyn quinn::AsyncTimer>> {
-        // A timer stays where it was made, and a connection is made where its
-        // handshake runs.
-        let _home = self.home.enter();
         self.connections.new_timer(at)
     }
 
@@ -269,11 +262,7 @@ impl quinn::Runtime for OwnThread {
                 .map(mpsc::error::TrySendError::into_inner)
         };
         if let Some(task) = task {
-            let (home, connections) = (self.home.clone(), self.connections.clone());
-            FirstTurns::spawn(task, move |task| {
-                let _home = home.enter();
-                connections.spawn(task);
-            });
+            self.connections.spawn(task);
         }
     }
 
@@ -283,7 +272,7 @@ impl quinn::Runtime for OwnThread {
     ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
         Ok(Arc::new(Paced {
             socket: self.connections.wrap_udp_socket(socket)?,
-            connections: self.home.clone(),
+            connections: tokio::runtime::Handle::current(),
             ahead: self.ahead.clone(),
         }))
     }
