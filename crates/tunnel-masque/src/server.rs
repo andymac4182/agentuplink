@@ -23,10 +23,8 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
-use tunnel_identity::{
-    TlsIdentity,
-    rush::{Expected, HANDSHAKES},
-};
+use tunnel_identity::TlsIdentity;
+use tunnel_rush::{Expected, HANDSHAKES};
 
 /// Invoked only after TLS and the fixed destination, method and profile have
 /// been checked. The application makes its own capacity and readiness checks.

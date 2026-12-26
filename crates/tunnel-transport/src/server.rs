@@ -1,7 +1,7 @@
 //! Bounded TLS acceptor and Axum connection supervisor.
 
 use std::{sync::Arc, time::Duration};
-use tunnel_identity::rush::{Expected, HANDSHAKES};
+use tunnel_rush::{Expected, HANDSHAKES};
 
 use axum::{Extension, Router};
 use hyper_util::{
