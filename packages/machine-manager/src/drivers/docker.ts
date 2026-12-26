@@ -12,12 +12,13 @@ import { request as httpRequest } from 'node:http';
 
 import {
   type CreateRequest, type DriverDescription, DriverError, MAX_OUTPUT_BYTES, type Machine, type MachineDriver,
-  type MachinePage, type MachineState, type Ran, checkCreate,
+  type MachinePage, type MachineState, type Ran, type Size, checkCreate,
 } from '../driver.ts';
 
 const API = '/v1.44';
 const OWNER = 'dev.agentuplink.owner';
 const OPERATION = 'dev.agentuplink.operation';
+const SIZE = 'dev.agentuplink.size';
 const NAME = 'agentuplink-machine-';
 const ENDS_AT = '.agentuplink-ends-at';
 
@@ -66,6 +67,11 @@ interface Reply {
   body: string;
   raw: Buffer;
 }
+
+/** A container from before the label has none. */
+const sizeOf = (labels: Record<string, string>): { size?: Size } => (
+  labels[SIZE] === undefined ? {} : { size: JSON.parse(labels[SIZE]) as Size }
+);
 
 /** Docker sends a program's output in pieces, each after eight bytes that end with its length. */
 function unframed(raw: Buffer): string {
@@ -166,7 +172,9 @@ export class DockerDriver implements MachineDriver {
       Entrypoint: ['/bin/sh', '-c', GUARD, 'machine'],
       Cmd: command,
       Env: [`AGENTUPLINK_BOOT=${request.boot}`],
-      Labels: { [OWNER]: request.owner, [OPERATION]: request.operationId },
+      Labels: {
+        [OWNER]: request.owner, [OPERATION]: request.operationId, [SIZE]: JSON.stringify(request.size),
+      },
       HostConfig: {
         Init: true,
         NanoCpus: Math.round(request.size.cpus * 1e9),
@@ -207,6 +215,7 @@ export class DockerDriver implements MachineDriver {
         operationId: it.Labels[OPERATION] ?? '',
         state: stateOf(it.State),
         createdAt: new Date(it.Created * 1000),
+        ...sizeOf(it.Labels),
       })),
     };
   }
@@ -333,6 +342,7 @@ export class DockerDriver implements MachineDriver {
       operationId: found.Config.Labels?.[OPERATION] ?? '',
       state,
       createdAt: new Date(found.Created),
+      ...sizeOf(found.Config.Labels ?? {}),
       ...(found.State.Status === 'exited' ? { reason: `stopped with code ${found.State.ExitCode}` } : {}),
     };
   }

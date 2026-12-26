@@ -3,6 +3,8 @@
 import assert from 'node:assert/strict';
 import { type TestContext, describe, it } from 'node:test';
 
+import { createClient } from '@redis/client';
+
 import { MachinesError, type MachinesErrorCode, RedisStore } from '../src/index.ts';
 import { DAY, MINUTE, REDIS_URL, World } from './support.ts';
 
@@ -487,7 +489,7 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     assert.ok(found.estimatedCostUsd <= 0.21, 'the time after it stopped was counted');
   });
 
-  it('pauses a machine that nobody knows, and deletes it a day later', async (t) => {
+  it('pauses a machine that nobody knows, and never deletes it by itself', async (t) => {
     const w = await world(t);
     const request = {
       operationId: 'm-unknown', owner: 'test.acme', image: { kind: 'oci' as const, ref: 'x' },
@@ -497,9 +499,104 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
     w.provider.make({ ...request, operationId: 'theirs', owner: 'someone' });
     await w.manager.sweep();
     assert.deepEqual([w.provider.held.size, w.provider.countRunning()], [2, 1]);
-    w.now += DAY;
+    w.now += 30 * DAY;
     await w.manager.sweep();
+    assert.equal(w.provider.held.size, 2);
+    const admin = w.admin();
+    const [found] = (await w.manager.unknown(admin)).machines;
+    assert.ok(found !== undefined);
+    assert.deepEqual([found.size?.cpus, found.kept], [1, false]);
+    await assert.rejects(w.manager.unknown(w.person('ann')), refused('forbidden'));
+    await assert.rejects(w.manager.removeUnknown(admin, found.id), refused('unsaved_work', { unsaved: null }));
+    await assert.rejects(w.manager.removeProvider(admin), refused('machines_exist'));
+    assert.equal((await w.manager.keepUnknown(admin, found.id)).kept, true);
+    await w.manager.sweep();
+    assert.equal((await w.manager.unknown(admin)).machines[0]?.kept, true);
+    await w.manager.removeUnknown(admin, found.id, { confirmed: ['unsaved_work'] });
     assert.deepEqual([...w.provider.held.values()].map(({ owner }) => owner), ['someone']);
+    assert.deepEqual((await w.manager.unknown(admin)).machines, []);
+  });
+
+  it('deletes nothing when it is given an empty Redis', async (t) => {
+    const w = await world(t);
+    const people = ['ann', 'bob', 'cat'].map((name) => w.person(name));
+    for (let count = 0; count < 20; count += 1) {
+      await w.running(people[count % 3] ?? w.admin());
+    }
+    const startedAt = new Date(w.now).toISOString();
+    const right = w.store;
+    const wrong = await RedisStore.connect(REDIS_URL ?? '', `${w.namespace}-wrong`, () => {});
+    t.after(() => wrong.close());
+    w.open(wrong);
+    await w.setUp('acme');
+    for (let day = 0; day < 10; day += 1) {
+      await w.after(DAY);
+      await w.manager.sweep();
+    }
+    assert.deepEqual([w.provider.held.size, w.provider.countRunning()], [20, 0]);
+    assert.ok(!w.provider.calls.includes('delete'));
+    const { machines } = await w.manager.unknown(w.admin());
+    assert.equal(machines.length, 20);
+    assert.ok(machines.every(({ createdAt, size }) => createdAt === startedAt && size?.memoryGb === 8));
+    const { unknownMachines } = await w.manager.customer(w.admin()) as { unknownMachines: number };
+    assert.equal(unknownMachines, 20);
+
+    // With the right one again, everybody has their machines back.
+    await w.open(right).sweep();
+    const { machines: back } = await w.manager.list(w.admin(), true);
+    assert.equal(back.filter(({ state }) => state === 'paused').length, 20);
+    assert.deepEqual((await w.manager.unknown(w.admin())).machines, []);
+  });
+
+  it('believes no look that an older copy of the list holds', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    finds(w, () => 0);
+    await w.manager.pause(ann, id);
+    await w.after(MINUTE);
+    assert.equal((await w.one(ann, id)).unsaved, 0);
+    const redis = createClient({ url: REDIS_URL ?? '' });
+    await redis.connect();
+    t.after(() => redis.close());
+    const keys = await redis.keys(`*machines:${w.namespace}:*`);
+    await Promise.all(keys.map((key) => redis.copy(key, `copy:${key}`)));
+
+    // Someone works on it after the copy was made.
+    await w.manager.resume(ann, id);
+    await w.after(MINUTE);
+    finds(w, () => 3);
+    await w.manager.pause(ann, id);
+    await w.after(MINUTE);
+    assert.equal((await w.one(ann, id)).unsaved, 3);
+
+    await Promise.all(keys.map((key) => redis.copy(`copy:${key}`, key, { REPLACE: true })));
+    await redis.del(keys.map((key) => `copy:${key}`));
+    await w.manager.tick();
+    assert.equal((await w.one(ann, id)).unsaved, null);
+    await w.after(8 * DAY);
+    await w.manager.tick();
+    assert.equal(w.provider.held.size, 1);
+  });
+
+  it('does not take the key of another account for the end of every machine', async (t) => {
+    const w = await world(t);
+    const ann = w.person('ann');
+    const { id } = await w.running(ann);
+    const there = [...w.provider.held];
+    w.provider.held.clear();
+    const change = { driver: 'fake', key: 'good-key-of-another-account' };
+    await assert.rejects(w.manager.changeProvider(w.admin(), change), refused('machines_exist', { machines: 1 }));
+
+    // An admin insists, and sees the mistake later.
+    await w.manager.changeProvider(w.admin(), { ...change, otherAccount: true });
+    w.now += MINUTE;
+    await w.manager.sweep();
+    assert.equal((await w.one(ann, id)).reason, 'removed_at_provider');
+    there.forEach(([name, held]) => w.provider.held.set(name, held));
+    await w.after(2 * DAY);
+    await w.manager.sweep();
+    assert.deepEqual([w.provider.held.size, (await w.manager.unknown(w.admin())).machines.length], [1, 1]);
   });
 
   it('pauses and resumes before the longest run ends', async (t) => {
@@ -553,6 +650,7 @@ describe('the manager', { skip: REDIS_URL === undefined && 'TEST_REDIS_URL is no
   it('lets no customer’s slow provider hold up another', async (t) => {
     const w = await world(t);
     await w.setUp('other');
+    await w.manager.tick();
     const { promise, resolve } = Promise.withResolvers<void>();
     w.provider.slow = { key: 'good-key-of-acme', until: promise };
     await w.start(w.person('ann'));

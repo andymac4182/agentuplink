@@ -6,14 +6,14 @@
  * and what was begun goes on after a restart.
  */
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 
 import {
   type CustomerSettings, type Limits, allows, fields, settingsOf, startOf, text,
 } from './customer.ts';
 import {
-  type DriverDescription, DriverError, type Machine, type MachineDriver, listAll,
+  type DriverDescription, DriverError, type Machine, type MachineDriver, type Size, listAll,
 } from './driver.ts';
 import { MachinesError } from './errors.ts';
 import {
@@ -21,7 +21,7 @@ import {
 } from './machine.ts';
 import type { Vault } from './secrets.ts';
 import { type Findings, LOOK, findingsOf } from './unsaved.ts';
-import { NO_LIMITS, type Provider, type Save, type SaveLimits, type Store } from './store.ts';
+import { NO_LIMITS, type Provider, type Save, type SaveLimits, type Store, type Unknown } from './store.ts';
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -32,8 +32,12 @@ const DAY = 24 * HOUR;
 const BUSY_FOR = 10 * MINUTE;
 /** A provider that has no room, or does not answer, gets this long. */
 const GIVE_UP_AFTER = 30 * MINUTE;
-/** An unknown machine with our label is paused, and deleted after this. */
-const ORPHAN_KEPT = DAY;
+/**
+ * After this long with no manager, or whenever Redis goes back in time, the
+ * list may be an older copy, and what a pause found on a machine may be old.
+ */
+const AWAY = 2 * MINUTE;
+const BEAT = 10 * SECOND;
 /** How long an app can still learn that a machine is gone. */
 const RECORD_KEPT = DAY;
 /** For the look for unsaved work: before a pause, and while a person waits. */
@@ -110,6 +114,27 @@ function driverError(error: unknown): DriverError {
   return error instanceof DriverError ? error : new DriverError('unavailable', 'the provider could not be asked');
 }
 
+/** An operation's name holds the ID that its machine has in the list. */
+const idOf = (operationId: string): string => operationId.replace(/^m-/u, '');
+
+/** What an admin sees of a machine that the list does not have. */
+export interface UnknownView {
+  id: string;
+  createdAt: string;
+  seenAt: string;
+  size: Size | null;
+  kept: boolean;
+}
+
+const unknownView = ({ id, createdAt, seenAt, size, kept }: Unknown): UnknownView => ({
+  // A provider's own name can have any form.
+  id: createHash('sha256').update(id).digest('hex').slice(0, 20),
+  createdAt: new Date(createdAt).toISOString(),
+  seenAt: new Date(seenAt).toISOString(),
+  size: size ?? null,
+  kept: kept === true,
+});
+
 /** A record without the fields named. */
 function without<K extends keyof MachineRecord>(record: MachineRecord, ...names: K[]): Omit<MachineRecord, K> {
   const copy = { ...record };
@@ -132,6 +157,8 @@ export class Manager {
   /** Customers whose turn is not over, so that a slow provider holds up only its own. */
   readonly #turns = new Set<string>();
   readonly #created = new Map<string, number[]>();
+  /** The newest that this manager has seen of what managers write while at work. */
+  #beatAt = 0;
 
   constructor(options: ManagerOptions) {
     this.#options = options;
@@ -380,6 +407,8 @@ export class Manager {
         keyHint: provider.keyHint ?? null,
         checkedAt: new Date(provider.checkedAt).toISOString(),
       },
+      // An admin has to look at these.
+      unknownMachines: (await this.#store.unknown(caller.tenant)).filter(({ kept }) => kept !== true).length,
       bookedThisMonthUsd: (await this.#store.bookedMicros(caller.tenant, monthOf(this.#now()))) / 1_000_000,
     };
   }
@@ -395,7 +424,7 @@ export class Manager {
   /** The key is tried before it takes over from the one there is. */
   async changeProvider(caller: Caller, body: unknown): Promise<unknown> {
     this.#adminOnly(caller);
-    const given = fields(body, 'the provider', ['driver', 'key']);
+    const given = fields(body, 'the provider', ['driver', 'key', 'otherAccount']);
     const name = text(given['driver'], 'driver', 40);
     const factory = Object.hasOwn(this.#options.drivers, name) ? this.#options.drivers[name] : undefined;
     if (factory === undefined) {
@@ -409,14 +438,25 @@ export class Manager {
     if (customer.provider !== undefined && customer.provider.driver !== name) {
       await this.#noMachines(caller.tenant);
     }
+    let there: Machine[];
     try {
       // Free, and changes nothing.
-      await factory.open(key).list({ owner: this.#owner(caller.tenant) });
+      there = await listAll(factory.open(key), this.#owner(caller.tenant));
     } catch (error) {
       const { code } = driverError(error);
       throw FINAL.has(code)
         ? new MachinesError('provider_refused', 'The provider refused this key.')
         : new MachinesError('provider_unavailable', 'The provider did not answer. The key was not saved.');
+    }
+    if (given['otherAccount'] !== true) {
+      const { machines } = await this.#store.machines(caller.tenant, null);
+      const ours = machines.flatMap(({ record }) => (record.cleaned === true ? [] : record.providerId ?? []));
+      // Else every machine would count as gone, and leave its person's list.
+      if (ours.length > 0 && !there.some(({ id }) => ours.includes(id))) {
+        throw new MachinesError('machines_exist', 'This key shows none of the machines there are. Is it from another account?', {
+          machines: ours.length,
+        });
+      }
     }
     const provider: Provider = {
       driver: name,
@@ -430,6 +470,54 @@ export class Manager {
     return this.customer(caller);
   }
 
+  /** Machines at the provider that the list does not have. */
+  async unknown(caller: Caller): Promise<{ machines: UnknownView[] }> {
+    this.#adminOnly(caller);
+    const found = await this.#store.unknown(caller.tenant);
+    return { machines: found.sort((a, b) => a.createdAt - b.createdAt).map(unknownView) };
+  }
+
+  async keepUnknown(caller: Caller, id: string): Promise<UnknownView> {
+    const found = await this.#unknownOne(caller, id);
+    const kept = { ...found, kept: true };
+    await this.#store.saveUnknown(caller.tenant, kept);
+    return unknownView(kept);
+  }
+
+  /** Nobody can say what is on it, so an admin has to say that it may go. */
+  async removeUnknown(caller: Caller, id: string, asked: Asked = {}): Promise<void> {
+    const found = await this.#unknownOne(caller, id);
+    if (!asked.confirmed?.includes('unsaved_work')) {
+      throw new MachinesError('unsaved_work', 'This machine may hold work that is nowhere else.', {
+        unsaved: null, work: [],
+      });
+    }
+    const listed = await this.#store.machine(caller.tenant, idOf(found.operationId));
+    const account = await this.#account(caller.tenant);
+    if (account === null || (listed !== null && listed.record.cleaned !== true)) {
+      throw new MachinesError('changed', 'The list has this machine again.');
+    }
+    try {
+      await account.driver.delete(found.id);
+      if (await this.#exists(account.driver, found.id)) {
+        throw new DriverError('unavailable', 'the machine is still there');
+      }
+    } catch (error) {
+      this.#log('provider_error', { tenant: caller.tenant, state: 'unknown', code: driverError(error).code });
+      throw new MachinesError('provider_unavailable', 'The provider did not delete it. Try again.');
+    }
+    await this.#store.forgetUnknown(caller.tenant, found.id);
+  }
+
+  async #unknownOne(caller: Caller, id: string): Promise<Unknown> {
+    this.#adminOnly(caller);
+    const found = (await this.#store.unknown(caller.tenant)).find((it) => unknownView(it).id === id);
+    if (found === undefined) {
+      throw new MachinesError('not_found', 'There is no such machine.');
+    }
+    return found;
+  }
+
   async removeProvider(caller: Caller): Promise<void> {
     this.#adminOnly(caller);
     await this.#noMachines(caller.tenant);
@@ -439,7 +527,8 @@ export class Manager {
 
   async #noMachines(tenant: string): Promise<void> {
     const { machines } = await this.#store.machines(tenant, null);
-    const left = machines.filter(({ record }) => record.cleaned !== true).length;
+    const left = machines.filter(({ record }) => record.cleaned !== true).length
+      + (await this.#store.unknown(tenant)).length;
     if (left > 0) {
       throw new MachinesError('machines_exist', 'Machines of this account still exist.', { machines: left });
     }
@@ -449,7 +538,33 @@ export class Manager {
 
   /** Do everything that is due.  Resolves when it has been tried once. */
   async tick(): Promise<void> {
+    await this.#checkList();
     await this.#eachTenant('tick', (tenant) => this.#tickOf(tenant));
+  }
+
+  /** Believe no look for unsaved work that an older copy of the list may hold. */
+  async #checkList(): Promise<void> {
+    const now = this.#now();
+    const before = await this.#store.lastBeat();
+    if (before === null || before < this.#beatAt || now - before > AWAY) {
+      for (const tenant of await this.#store.tenants()) {
+        const { machines } = await this.#store.machines(tenant, null);
+        for (const { record } of machines) {
+          if (record.state === 'paused' && record.unsaved === 0) {
+            await this.#change(tenant, record.id, ({ record: found }) => (found.state === 'paused'
+              ? { record: without(found, 'unsaved', 'work') as MachineRecord }
+              : null));
+          }
+        }
+      }
+      this.#log('list_may_be_old', { seconds: before === null ? -1 : Math.round((now - before) / SECOND) });
+    } else if (now - before < BEAT) {
+      this.#beatAt = before;
+      return;
+    }
+    // Written last, so that one that dies on the way starts over.
+    await this.#store.beat(now);
+    this.#beatAt = now;
   }
 
   async #eachTenant(name: string, work: (tenant: string) => Promise<void>): Promise<void> {
@@ -872,10 +987,14 @@ export class Manager {
     for (const machine of there) {
       const record = known.get(machine.operationId)
         // It may have been asked for since the list was read.
-        ?? (await this.#store.machine(tenant, machine.operationId.replace(/^m-/u, '')))?.record;
+        ?? (await this.#store.machine(tenant, idOf(machine.operationId)))?.record;
       if (record === undefined) {
         strangers.add(machine.id);
-        await this.#orphan(tenant, driver, machine);
+        await this.#stranger(tenant, driver, machine);
+      } else if (record.cleaned === true && record.reason === 'removed_at_provider') {
+        // The provider did not show it for a while.  Nobody asked to delete it.
+        strangers.add(machine.id);
+        await this.#stranger(tenant, driver, machine);
       } else if (record.cleaned === true && record.state === 'failed') {
         // The provider made it after all, so its clean-up starts again.
         await this.#save(record, { ...without(record, 'cleaned') as MachineRecord, dueAt: startedAt });
@@ -891,9 +1010,9 @@ export class Manager {
         }
       }
     }
-    for (const { id } of await this.#store.orphans(tenant)) {
+    for (const { id } of await this.#store.unknown(tenant)) {
       if (!strangers.has(id)) {
-        await this.#store.forgetOrphan(tenant, id);
+        await this.#store.forgetUnknown(tenant, id);
       }
     }
     const listed = new Set(there.map(({ operationId }) => operationId));
@@ -906,14 +1025,23 @@ export class Manager {
     }
   }
 
-  async #orphan(tenant: string, driver: MachineDriver, machine: Machine): Promise<void> {
-    const now = this.#now();
-    await this.#store.noteOrphan(tenant, machine.id, now);
-    const seen = (await this.#store.orphans(tenant)).find(({ id }) => id === machine.id)?.seenAt ?? now;
-    this.#log('orphan', { tenant, provider: machine.id.slice(0, 12) });
-    if (now - seen >= ORPHAN_KEPT) {
-      await driver.delete(machine.id);
-    } else if (machine.state === 'running') {
+  /**
+   * A machine with our label that the list does not have.  The list may be an
+   * empty or an older one, so only an admin decides that it goes.
+   */
+  async #stranger(tenant: string, driver: MachineDriver, machine: Machine): Promise<void> {
+    const known = (await this.#store.unknown(tenant)).some(({ id }) => id === machine.id);
+    if (!known) {
+      await this.#store.saveUnknown(tenant, {
+        id: machine.id,
+        operationId: machine.operationId,
+        seenAt: this.#now(),
+        createdAt: machine.createdAt.getTime(),
+        ...(machine.size === undefined ? {} : { size: machine.size }),
+      });
+      this.#log('unknown_machine', { tenant, provider: machine.id.slice(0, 12) });
+    }
+    if (machine.state === 'running') {
       await driver.pause?.(machine.id);
     }
   }
