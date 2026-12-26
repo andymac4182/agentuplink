@@ -488,39 +488,6 @@ impl RedisMembershipPublisher {
         })
     }
 
-    pub async fn publish_signed_membership(
-        &self,
-        record: &SignedMembershipRecord,
-    ) -> Result<(), CatalogError> {
-        cluster::validate_membership_bytes(&record.bytes)?;
-        if record.version == 0 {
-            return Err(CatalogError::InvalidInput("signed membership version"));
-        }
-        // SignedMembershipRecord is intentionally opaque at the catalog
-        // boundary.  We inspect only the bounded node_id field to select a
-        // directory slot; the cluster verifier still authenticates every
-        // signed field before admission.  Keep the legacy path for old
-        // publisher fixtures that contain arbitrary opaque bytes.
-        if let Ok(node_id) = membership_node_id(&record.bytes) {
-            return self
-                .publish_signed_membership_for_node(&node_id, record)
-                .await;
-        }
-        let version = record.version.to_string();
-        let reply: Vec<String> = self
-            .catalog
-            .eval_membership_publish(&version, &record.bytes)
-            .await?;
-        match reply.first().map(String::as_str) {
-            Some("ok") => Ok(()),
-            Some("stale") => Err(CatalogError::Conflict("signed membership version")),
-            Some("conflict") => Err(CatalogError::Conflict("signed membership contents")),
-            _ => Err(CatalogError::Serialization(
-                "invalid Redis membership publish reply".into(),
-            )),
-        }
-    }
-
     /// Publish one independently signed relay record into the bounded
     /// operator directory.
     ///
@@ -1659,6 +1626,55 @@ impl RedisCatalog {
         ))
     }
 
+    /// Replace the capabilities of an existing service of an active device
+    /// (M6-C867), and return its new version. `read` is the record the new
+    /// capabilities were made from; if another writer changed it since,
+    /// nothing is written. The exit group is indexed, so it cannot change
+    /// here.
+    pub async fn replace_service_capabilities(
+        &self,
+        read: &ServiceSpec,
+        capabilities: &serde_json::Value,
+    ) -> Result<u64, CatalogError> {
+        if !capabilities.is_object()
+            || capabilities.get("exit_node_group_id") != read.capabilities.get("exit_node_group_id")
+        {
+            return Err(CatalogError::InvalidInput("service capabilities"));
+        }
+        let reply: Vec<String> = self
+            .eval(
+                &format!(
+                    "{LUA_DECIMAL_HELPERS}{LUA_DAY2_PRECONDITIONS}{SCRIPT_REPLACE_SERVICE_CAPABILITIES_BODY}"
+                ),
+                &[
+                    self.fixture_seed_guard_key(),
+                    self.active_incarnation_key(),
+                    self.redis_run_id_key(),
+                    self.catalog_generation_key(),
+                    self.tenant_key(read.tenant_id),
+                    self.device_key(read.tenant_id, read.device_id),
+                    self.service_key(read.tenant_id, read.device_id, read.service_id),
+                ],
+                &[
+                    self.configured_incarnation()?.to_owned(),
+                    bound_run_id().to_owned(),
+                    read.version.to_string(),
+                    serde_json::to_string(capabilities)?,
+                ],
+            )
+            .await?;
+        match reply.first().map(String::as_str) {
+            Some("none") => Err(CatalogError::NotFound),
+            Some("changed") => Err(CatalogError::Conflict(
+                "the service changed while this command ran; run it again",
+            )),
+            Some("ok") if reply.len() == 2 => parse_u64_decimal(&reply[1]),
+            _ => Err(day2_reply(&reply).err().unwrap_or_else(|| {
+                CatalogError::Serialization("invalid Redis service change reply".into())
+            })),
+        }
+    }
+
     /// Whether a device record exists and is active (M6-C31): `None` when it
     /// does not exist.  `set-grant` refuses a device that is not active,
     /// because `upsert_grant` requires only that the device exists and a
@@ -1952,30 +1968,14 @@ impl RedisCatalog {
         self.connection.query_eval(script, keys, args, true).await
     }
 
-    async fn eval_membership_publish(
-        &self,
-        version: &str,
-        bytes: &[u8],
-    ) -> Result<Vec<String>, CatalogError> {
-        // Not by hash, here and below: the publisher's Redis user, as the
-        // guide sets it up, may run EVAL and not EVALSHA.
-        let mut command = redis::cmd("EVAL");
-        command
-            .arg(format!("{LUA_DECIMAL_HELPERS}{SCRIPT_PUBLISH_MEMBERSHIP}"))
-            .arg(1_i64)
-            .arg(self.signed_membership_key())
-            .arg(version)
-            .arg(bytes)
-            .arg(cluster::MEMBERSHIP_TTL_SECONDS.to_string());
-        self.connection.query_write(&command).await
-    }
-
     async fn eval_membership_publish_directory(
         &self,
         node_id: &str,
         version: &str,
         envelope: &[u8],
     ) -> Result<Vec<String>, CatalogError> {
+        // Not by hash: the publisher's Redis user, as the guide sets it up, may
+        // run EVAL and not EVALSHA.
         let mut command = redis::cmd("EVAL");
         command
             .arg(format!(
@@ -2044,34 +2044,6 @@ impl RedisCatalog {
             });
         }
         Ok(records)
-    }
-
-    async fn read_legacy_signed_membership(
-        &self,
-    ) -> Result<Option<SignedMembershipRecord>, CatalogError> {
-        let key = self.signed_membership_key();
-        let mut pipeline = redis::pipe();
-        pipeline.atomic();
-        pipeline.cmd("HGET").arg(&key).arg("version");
-        pipeline.cmd("HGET").arg(&key).arg("bytes");
-        let reply: (Option<String>, Option<Vec<u8>>) =
-            self.connection.query_pipeline(&pipeline).await?;
-        match reply {
-            (None, None) => Ok(None),
-            (Some(version), Some(bytes)) => {
-                cluster::validate_membership_bytes(&bytes)?;
-                let version = parse_u64_decimal(&version)?;
-                if version == 0 {
-                    return Err(CatalogError::Serialization(
-                        "invalid Redis membership version".into(),
-                    ));
-                }
-                Ok(Some(SignedMembershipRecord { version, bytes }))
-            }
-            _ => Err(CatalogError::Serialization(
-                "partial Redis membership record".into(),
-            )),
-        }
     }
 
     /// Every write of an already-validated seed, encoded for
@@ -2410,10 +2382,6 @@ impl RedisCatalog {
 
     fn fixture_seed_guard_key(&self) -> String {
         format!("{}meta:fixture_seeded", self.prefix)
-    }
-
-    fn signed_membership_key(&self) -> String {
-        format!("{}membership:operator:current", self.prefix)
     }
 
     fn signed_membership_directory_key(&self) -> String {
@@ -3621,27 +3589,15 @@ impl Catalog for RedisCatalog {
     }
 
     async fn read_signed_membership(&self) -> Result<Option<SignedMembershipRecord>, CatalogError> {
-        if let Some(record) = self
+        Ok(self
             .read_signed_membership_directory()
             .await?
             .into_iter()
-            .next()
-        {
-            return Ok(Some(record));
-        }
-        self.read_legacy_signed_membership().await
+            .next())
     }
 
     async fn read_signed_memberships(&self) -> Result<Vec<SignedMembershipRecord>, CatalogError> {
-        let records = self.read_signed_membership_directory().await?;
-        if !records.is_empty() {
-            return Ok(records);
-        }
-        Ok(self
-            .read_legacy_signed_membership()
-            .await?
-            .into_iter()
-            .collect())
+        self.read_signed_membership_directory().await
     }
 
     /// The startup active-incarnation and Redis-run check (read-only), on the
@@ -5461,26 +5417,6 @@ return {
 }
 "#;
 
-const SCRIPT_PUBLISH_MEMBERSHIP: &str = r#"
-local current = redis.call('HGET', KEYS[1], 'version')
-if current then
-  local ordering = decimal_compare(current, ARGV[1])
-  if not ordering then return {'invalid'} end
-  if ordering > 0 then return {'stale'} end
-  if ordering == 0 then
-    local existing = redis.call('HGET', KEYS[1], 'bytes')
-    if existing == ARGV[2] then
-      redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
-      return {'ok'}
-    end
-    return {'conflict'}
-  end
-end
-redis.call('HSET', KEYS[1], 'version', ARGV[1], 'bytes', ARGV[2])
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
-return {'ok'}
-"#;
-
 const SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY: &str = r#"
 local current = redis.call('HGET', KEYS[1], ARGV[1])
 if current then
@@ -5801,6 +5737,20 @@ redis.call('HSET', KEYS[7], 'tenant_id', ARGV[3], 'device_id', ARGV[4], 'service
 redis.call('SADD', KEYS[8], ARGV[5])
 commit_generation(KEYS[4], next_generation, group_index)
 return {'ok'}
+"#;
+
+/// KEYS[5] tenant, [6] device, [7] service. ARGV[3] the version that was
+/// read, [4] capabilities JSON.
+const SCRIPT_REPLACE_SERVICE_CAPABILITIES_BODY: &str = r#"
+if h(KEYS[5], 'active') ~= '1' then return {'tenant'} end
+if h(KEYS[6], 'active') ~= '1' then return {'device'} end
+if h(KEYS[7], 'active') ~= '1' then return {'none'} end
+if decimal_compare(h(KEYS[7], 'version'), ARGV[3]) ~= 0 then return {'changed'} end
+local version = decimal_increment(ARGV[3])
+if not version then return {'overflow'} end
+redis.call('HSET', KEYS[7], 'capabilities', ARGV[4], 'version', version)
+commit_generation(KEYS[4], next_generation, group_index)
+return {'ok', version}
 "#;
 
 /// The record rules of [`RedisCatalog::add_user`], applied before any Redis

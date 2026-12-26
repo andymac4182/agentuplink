@@ -30,7 +30,7 @@ use tunnel_catalog::Catalog;
 use tunnel_core::RotationConfig;
 use tunnel_exit_node::{
     ClientError, ConnectConfig, ConnectOptions, ConnectionHandle, ConnectionStatus,
-    ConnectionTransport, Readiness, TransportProfile,
+    ConnectionTransport, Readiness,
 };
 use tunnel_relay::{RelaySessionSnapshot, RelaySnapshot, RelayStreamSnapshot};
 use uuid::Uuid;
@@ -248,7 +248,6 @@ async fn run_scenario(harness: &mut RunningHarness, plan: RunPlan) -> Result<()>
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: cancellation.clone(),
-            profile: TransportProfile::M2,
         }),
     )
     .await
@@ -1628,7 +1627,6 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
         tunnel_exit_node::connect(ConnectOptions {
             config: config.clone(),
             cancellation: cancel_token.clone(),
-            profile: TransportProfile::M2,
         }),
     )
     .await
@@ -1720,7 +1718,6 @@ async fn run_fault_sequence(context: FaultScenario<'_>) -> Result<M2FaultEvidenc
         tunnel_exit_node::connect(ConnectOptions {
             config: config.clone(),
             cancellation: CancellationToken::new(),
-            profile: TransportProfile::M2,
         }),
     )
     .await
