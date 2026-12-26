@@ -4258,6 +4258,7 @@ dependencies = [
  "jsonwebtoken",
  "mesh-test-support",
  "redis",
+ "redis-transport",
  "ring",
  "rustls",
  "serde",
@@ -4266,6 +4267,7 @@ dependencies = [
  "tokio",
  "tunnel-authority-core",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

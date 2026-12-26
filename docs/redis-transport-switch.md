@@ -1,6 +1,6 @@
 # Plan: let the relay use redis-transport
 
-Status: proposed, not built. Off by default, one kind of lane at a time.
+Status: agreed, being built. Off by default, one kind of lane at a time.
 
 The relay talks to Redis over seven connections, called lanes: four that
 authorize, two for maintenance (renewals of owners, checks of devices) and one
@@ -43,10 +43,17 @@ same, and get a test for each.
 ## The setting
 
 `redis_transport = "off"` in the relay's file, with `"maintenance"` and
-`"authorization"` (both kinds) after it. It is read at the start. Going back is
-the setting and a restart: Redis holds the same data either way, and relays of a
-group can differ. The lane for the rest stays on redis-rs: it has a `MULTI`,
-which a shared connection of ours refuses, and it is not busy.
+`"authorization"` (both kinds) after it. Redis holds the same data either way,
+and relays of a group can differ. The lane for the rest stays on redis-rs: it
+has a `MULTI`, which a shared connection of ours refuses, and it is not busy.
+
+**It changes in a running relay, both ways, and no machine is disconnected.**
+The relay reads this one setting again on `SIGHUP`. Each lane then opens a
+connection of the other kind beside its own and checks it as at a start. Only
+when it has passed do new commands go there, and the old connection ends once
+its last answer is in. If it does not pass, the lane keeps what it has and says
+so. If an answer of ours cannot be read, that lane goes back by itself, logs it
+once and stays there until someone sets it again.
 
 ## Order
 
@@ -68,6 +75,11 @@ which a shared connection of ours refuses, and it is not busy.
 three times each. 1,000 exits first, then 20,000: idle, joins, 1,000 calls a
 second spread and on a few exits, and
 `--faults redis-restart,redis-cut,redis-pause:2,redis-pause:4,redis-full:3`.
+
+Then the case with the most to gain: Redis 2 ms away, and a crowd that joins
+at once after the relay was killed. There "on" should have everybody back
+sooner. And a switch on and back off with 20,000 exits connected and calls
+running: not one session may end and no call may fail for it.
 
 It passes if, on against off:
 

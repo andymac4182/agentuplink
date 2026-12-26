@@ -22,7 +22,7 @@ mod atomics {
 }
 
 pub use connect::{ConnectConfig, Dial, Endpoint, Factory, Fresh, Login, Stream, Verified, Verify};
-pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, Violation};
+pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, TlsFailure, Violation};
 pub use lease::{LeaseConfig, Leased, Leases};
 pub use reply::{ReplyLimits, Value, Values};
 pub use request::{Place, Reply, Request};

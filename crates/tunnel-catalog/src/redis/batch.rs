@@ -44,7 +44,12 @@ use tokio::{
     time::{Duration, Instant, sleep_until},
 };
 
-use super::{REDIS_OPERATION_TIMEOUT, lane::lane_lost, redis_timeout};
+use super::{
+    REDIS_OPERATION_TIMEOUT,
+    lane::lane_lost,
+    redis_timeout,
+    transport::{self, Transport},
+};
 
 /// Batches on their way at once.  With a second one Redis has work while the
 /// answer to the first travels.
@@ -117,11 +122,24 @@ struct Waiting {
 /// its own handle.
 #[derive(Clone)]
 pub(super) struct BatchedConnection {
+    carrier: Carrier,
+    database: i64,
+    deadline: Option<Instant>,
+}
+
+/// What carries the commands: redis-rs with the task here, or
+/// `redis-transport`, which has a task of its own with the same rules.
+#[derive(Clone)]
+enum Carrier {
+    Batches(Batches),
+    Transport(Transport),
+}
+
+#[derive(Clone)]
+struct Batches {
     commands: mpsc::Sender<Waiting>,
     /// Since when Redis has owed an answer without sending one.
     silent: watch::Receiver<Option<Instant>>,
-    database: i64,
-    deadline: Option<Instant>,
     /// The ticket of the last command of this handle.
     ticket: Arc<Ticket>,
 }
@@ -133,44 +151,95 @@ impl BatchedConnection {
         let database = connection.get_db();
         tokio::spawn(run(connection, waiting, silent_tx));
         Self {
-            commands,
-            silent,
+            carrier: Carrier::Batches(Batches {
+                commands,
+                silent,
+                ticket: Arc::default(),
+            }),
             database,
             deadline: None,
-            ticket: Arc::default(),
+        }
+    }
+
+    /// The same over a connection of `redis-transport`.
+    pub(super) fn over(shared: redis_transport::Shared, database: i64) -> Self {
+        Self {
+            carrier: Carrier::Transport(Transport::new(shared)),
+            database,
+            deadline: None,
         }
     }
 
     /// Send none of this handle's commands from `deadline` on.
     pub(super) fn send_before(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
-        self.ticket = Arc::default();
+        match &mut self.carrier {
+            Carrier::Batches(batches) => batches.ticket = Arc::default(),
+            Carrier::Transport(transport) => transport.forget(),
+        }
+    }
+
+    /// How long after a deadline its caller waits for word of its command.
+    pub(super) fn patience(&self) -> Duration {
+        match self.carrier {
+            Carrier::Batches(_) => Duration::ZERO,
+            Carrier::Transport(_) => transport::PATIENCE,
+        }
     }
 
     /// Whether the last command of this handle has left.  If not, it never
     /// will.
     pub(super) fn has_sent(&self) -> bool {
-        !self.ticket.settle(Ticket::GIVEN_UP)
-            && self.ticket.0.load(Ordering::Acquire) == Ticket::SENT
+        match &self.carrier {
+            Carrier::Batches(batches) => {
+                !batches.ticket.settle(Ticket::GIVEN_UP)
+                    && batches.ticket.0.load(Ordering::Acquire) == Ticket::SENT
+            }
+            Carrier::Transport(transport) => transport.may_have_run(),
+        }
     }
 
     /// Whether the connection is of no more use: it broke, or Redis has been
     /// silent on it for too long.  One that is only slow is neither.
     pub(super) fn is_lost(&self) -> bool {
-        self.commands.is_closed()
-            || self
-                .silent
-                .borrow()
-                .is_some_and(|since| since.elapsed() + HANDOVER >= REDIS_OPERATION_TIMEOUT)
+        match &self.carrier {
+            Carrier::Batches(batches) => {
+                batches.commands.is_closed()
+                    || batches
+                        .silent
+                        .borrow()
+                        .is_some_and(|since| since.elapsed() + HANDOVER >= REDIS_OPERATION_TIMEOUT)
+            }
+            Carrier::Transport(transport) => transport.is_lost(),
+        }
     }
 
-    async fn ask(&mut self, work: impl FnOnce() -> Work) -> RedisResult<Vec<Value>> {
+    #[cfg(test)]
+    pub(super) fn is_transport(&self) -> bool {
+        matches!(self.carrier, Carrier::Transport(_))
+    }
+
+    /// Whether `redis-transport` could not read an answer here.
+    pub(super) fn is_unreadable(&self) -> bool {
+        match &self.carrier {
+            Carrier::Batches(_) => false,
+            Carrier::Transport(transport) => transport.is_unreadable(),
+        }
+    }
+}
+
+impl Batches {
+    async fn ask(
+        &mut self,
+        deadline: Option<Instant>,
+        work: impl FnOnce() -> Work,
+    ) -> RedisResult<Vec<Value>> {
         self.ticket = Arc::default();
         let place = self.commands.reserve().await.map_err(|_| closed())?;
         let (reply, answer) = oneshot::channel();
         place.send(Waiting {
             work: work(),
-            deadline: self.deadline,
+            deadline,
             ticket: Arc::clone(&self.ticket),
             reply,
         });
@@ -181,7 +250,13 @@ impl BatchedConnection {
 impl ConnectionLike for BatchedConnection {
     fn req_packed_command<'a>(&'a mut self, command: &'a Cmd) -> RedisFuture<'a, Value> {
         Box::pin(async move {
-            let mut values = self.ask(|| Work::One(command.clone())).await?;
+            let mut values = match &mut self.carrier {
+                Carrier::Batches(batches) => {
+                    let work = || Work::One(command.clone());
+                    batches.ask(self.deadline, work).await?
+                }
+                Carrier::Transport(transport) => transport.command(command, self.deadline).await?,
+            };
             values.pop().ok_or_else(closed)
         })
     }
@@ -192,11 +267,21 @@ impl ConnectionLike for BatchedConnection {
         offset: usize,
         count: usize,
     ) -> RedisFuture<'a, Vec<Value>> {
-        Box::pin(self.ask(move || Work::Pipeline {
-            pipeline: pipeline.clone(),
-            offset,
-            count,
-        }))
+        Box::pin(async move {
+            match &mut self.carrier {
+                Carrier::Batches(batches) => {
+                    let work = || Work::Pipeline {
+                        pipeline: pipeline.clone(),
+                        offset,
+                        count,
+                    };
+                    batches.ask(self.deadline, work).await
+                }
+                Carrier::Transport(transport) => {
+                    transport.pipeline(pipeline, offset, self.deadline).await
+                }
+            }
+        })
     }
 
     fn get_db(&self) -> i64 {
@@ -396,17 +481,41 @@ async fn request(
 
 #[cfg(test)]
 mod tests {
+    use super::super::connector::{Over, with_each_carrier};
+    use redis_transport::SharedConfig;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     use super::*;
 
     const DEADLINE: Duration = Duration::from_secs(5);
 
+    with_each_carrier! {
+        #[tokio::test(start_paused = true)]
+        commands_that_wait_go_out_together,
+        a_quiet_lane_waits_for_nothing,
+        a_batch_keeps_its_callers_apart,
+        a_caller_that_leaves_takes_no_other_reply_with_it,
+        a_caller_behind_large_commands_gives_up_unsent,
+        an_answer_just_before_the_end_is_still_an_answer,
+        a_pipeline_waits_its_turn_in_a_batch_of_its_own,
+        a_part_of_the_replies_and_then_silence_is_silence,
+        silence_is_noticed_without_a_caller,
+        an_earlier_answer_puts_the_end_off_once,
+        a_lost_connection_fails_every_caller,
+    }
+
     /// A connection to a Redis that takes one write in each turn of its loop,
     /// as it does over TLS, and `turn` for a turn.
-    async fn connect(turn: Duration) -> (BatchedConnection, tokio::task::JoinHandle<Vec<usize>>) {
+    async fn connect(
+        over: Over,
+        turn: Duration,
+    ) -> (BatchedConnection, tokio::task::JoinHandle<Vec<usize>>) {
         let (ours, theirs) = tokio::io::duplex(256 * 1024);
         let redis = tokio::spawn(serve(theirs, turn));
+        if over == Over::Transport {
+            let shared = redis_transport::share_verified(ours, SharedConfig::default());
+            return (BatchedConnection::over(shared, 0), redis);
+        }
         let (opened, connection) = oneshot::channel();
         tokio::spawn(async move {
             // redis-rs keeps the information borrowed as long as it runs.
@@ -478,10 +587,17 @@ mod tests {
             .await
     }
 
+    /// Out of time, whether the wait itself ended or word came that it did.
+    fn is_late(answer: &Option<RedisResult<String>>) -> bool {
+        match answer {
+            None => true,
+            Some(answer) => answer.as_ref().is_err_and(RedisError::is_timeout),
+        }
+    }
+
     /// 300 callers at once: each had cost a turn of its own.
-    #[tokio::test(start_paused = true)]
-    async fn commands_that_wait_go_out_together() {
-        let (connection, redis) = connect(Duration::from_millis(10)).await;
+    async fn commands_that_wait_go_out_together(over: Over) {
+        let (connection, redis) = connect(over, Duration::from_millis(10)).await;
         let started = tokio::time::Instant::now();
         let callers: Vec<_> = (0..300)
             .map(|number| {
@@ -506,9 +622,8 @@ mod tests {
     }
 
     /// One command goes at once, and the second does not wait for it.
-    #[tokio::test(start_paused = true)]
-    async fn a_quiet_lane_waits_for_nothing() {
-        let (connection, _redis) = connect(Duration::from_millis(10)).await;
+    async fn a_quiet_lane_waits_for_nothing(over: Over) {
+        let (connection, _redis) = connect(over, Duration::from_millis(10)).await;
         let started = tokio::time::Instant::now();
         echo(&connection, "one").await.unwrap();
         assert_eq!(started.elapsed().as_millis(), 10);
@@ -518,9 +633,8 @@ mod tests {
     }
 
     /// An error is its own caller's, and a caller that has gone is skipped.
-    #[tokio::test(start_paused = true)]
-    async fn a_batch_keeps_its_callers_apart() {
-        let (connection, redis) = connect(Duration::from_millis(10)).await;
+    async fn a_batch_keeps_its_callers_apart(over: Over) {
+        let (connection, redis) = connect(over, Duration::from_millis(10)).await;
         let first = tokio::join!(echo(&connection, "a"), echo(&connection, "b"));
         assert!(first.0.is_ok() && first.1.is_ok());
         let (a, b, good, bad, last) = tokio::join!(
@@ -554,9 +668,8 @@ mod tests {
 
     /// A caller that goes after its command went out: Redis runs it, its reply
     /// goes nowhere, and the others in the batch have theirs.
-    #[tokio::test(start_paused = true)]
-    async fn a_caller_that_leaves_takes_no_other_reply_with_it() {
-        let (connection, redis) = connect(Duration::from_millis(10)).await;
+    async fn a_caller_that_leaves_takes_no_other_reply_with_it(over: Over) {
+        let (connection, redis) = connect(over, Duration::from_millis(10)).await;
         let ask = |word: &'static str| {
             let connection = connection.clone();
             tokio::spawn(async move { echo(&connection, word).await })
@@ -594,16 +707,16 @@ mod tests {
         connection.send_before(deadline);
         let mut command = redis::cmd("ECHO");
         command.arg(word);
-        let answer = tokio::time::timeout_at(deadline, command.query_async(&mut connection)).await;
+        let until = deadline + connection.patience();
+        let answer = tokio::time::timeout_at(until, command.query_async(&mut connection)).await;
         (answer.ok(), connection.has_sent())
     }
 
     /// Commands that fill a batch each, 300 of them on a Redis that takes
     /// 100 ms for a turn: those that still wait at their deadline hear in
     /// time that they were never sent, and they never are.
-    #[tokio::test(start_paused = true)]
-    async fn a_caller_behind_large_commands_gives_up_unsent() {
-        let (connection, redis) = connect(Duration::from_millis(100)).await;
+    async fn a_caller_behind_large_commands_gives_up_unsent(over: Over) {
+        let (connection, redis) = connect(over, Duration::from_millis(100)).await;
         let started = Instant::now();
         let callers: Vec<_> = (0..300)
             .map(|_| {
@@ -618,19 +731,21 @@ mod tests {
         let (mut answered, mut unknown, mut unsent) = (0, 0, 0);
         for caller in callers {
             let ((answer, sent), ended) = caller.await.unwrap();
-            assert!(ended <= started + REDIS_OPERATION_TIMEOUT);
+            // The clock of a timer has whole milliseconds.
+            assert!(ended <= started + REDIS_OPERATION_TIMEOUT + Duration::from_millis(1));
             match (answer, sent) {
                 (Some(Ok(word)), true) => {
                     assert_eq!(word.len(), BYTES);
                     answered += 1;
                 }
-                (None, true) => unknown += 1,
+                (answer, sent) if is_late(&answer) && sent => unknown += 1,
                 (None | Some(Err(_)), false) => unsent += 1,
                 other => panic!("{other:?}"),
             }
         }
         assert!(
-            answered > 0 && unknown <= OUTSTANDING,
+            // The transport tries now and then whether one batch more pays.
+            answered > 0 && unknown <= OUTSTANDING + usize::from(over == Over::Transport),
             "{answered} {unknown}"
         );
         assert!(!connection.is_lost(), "slow, not lost");
@@ -676,10 +791,9 @@ mod tests {
 
     /// Nobody new is given a connection that is about to be given up, and a
     /// late answer still reaches the caller that waits for it.
-    #[tokio::test(start_paused = true)]
-    async fn an_answer_just_before_the_end_is_still_an_answer() {
+    async fn an_answer_just_before_the_end_is_still_an_answer(over: Over) {
         let late = REDIS_OPERATION_TIMEOUT - HANDOVER / 2;
-        let (connection, _redis) = connect(late).await;
+        let (connection, _redis) = connect(over, late).await;
         let waits = connection.clone();
         let caller = tokio::spawn(async move { echo_before(&waits, "late", DEADLINE).await });
         tokio::time::sleep(REDIS_OPERATION_TIMEOUT - HANDOVER * 2).await;
@@ -693,9 +807,8 @@ mod tests {
 
     /// A pipeline takes its place in the queue like any command, and keeps its
     /// values together.
-    #[tokio::test(start_paused = true)]
-    async fn a_pipeline_waits_its_turn_in_a_batch_of_its_own() {
-        let (connection, redis) = connect(Duration::from_millis(10)).await;
+    async fn a_pipeline_waits_its_turn_in_a_batch_of_its_own(over: Over) {
+        let (connection, redis) = connect(over, Duration::from_millis(10)).await;
         let ask = |word: &'static str| {
             let connection = connection.clone();
             tokio::spawn(async move { echo(&connection, word).await })
@@ -730,9 +843,8 @@ mod tests {
     /// Redis answers a part of a batch and hangs: the callers of that batch
     /// know that their commands left and not what became of them, and the
     /// connection is given up in time.
-    #[tokio::test(start_paused = true)]
-    async fn a_part_of_the_replies_and_then_silence_is_silence() {
-        let (connection, _redis) = connect(Duration::from_millis(10)).await;
+    async fn a_part_of_the_replies_and_then_silence_is_silence(over: Over) {
+        let (connection, _redis) = connect(over, Duration::from_millis(10)).await;
         let started = Instant::now();
         let mut callers = Vec::new();
         for word in ["a", "b", "c", "d", "hang", "e"] {
@@ -757,12 +869,11 @@ mod tests {
 
     /// Silence is noticed when no caller is left to report it, and what comes
     /// after was never sent.
-    #[tokio::test(start_paused = true)]
-    async fn silence_is_noticed_without_a_caller() {
-        let (connection, _redis) = connect(Duration::from_millis(10)).await;
+    async fn silence_is_noticed_without_a_caller(over: Over) {
+        let (connection, _redis) = connect(over, Duration::from_millis(10)).await;
         for word in ["hang", "a"] {
             let (answer, sent) = echo_before(&connection, word, Duration::from_millis(5)).await;
-            assert!(answer.is_none() && sent);
+            assert!(is_late(&answer) && sent);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!connection.is_lost());
@@ -774,25 +885,23 @@ mod tests {
 
     /// The first is answered after the second went out.  That is progress, but
     /// it saves the connection for one more limit and not for good.
-    #[tokio::test(start_paused = true)]
-    async fn an_earlier_answer_puts_the_end_off_once() {
-        let (connection, _redis) = connect(Duration::from_millis(1_500)).await;
+    async fn an_earlier_answer_puts_the_end_off_once(over: Over) {
+        let (connection, _redis) = connect(over, Duration::from_millis(1_500)).await;
         let (first, second) = tokio::join!(echo_before(&connection, "a", DEADLINE), async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             echo_before(&connection, "hang", REDIS_OPERATION_TIMEOUT).await
         },);
         assert!(first.0.unwrap().is_ok());
         // At 2.2 s Redis had answered 0.7 s before.
-        assert!(second.0.is_none() && second.1 && !connection.is_lost());
+        assert!(is_late(&second.0) && second.1 && !connection.is_lost());
         tokio::time::sleep(Duration::from_millis(1_310)).await;
         assert!(connection.is_lost());
     }
 
     /// The connection ends with commands on their way and in the queue: each
     /// caller hears of it, and at once.
-    #[tokio::test(start_paused = true)]
-    async fn a_lost_connection_fails_every_caller() {
-        let (connection, redis) = connect(Duration::from_secs(3)).await;
+    async fn a_lost_connection_fails_every_caller(over: Over) {
+        let (connection, redis) = connect(over, Duration::from_secs(3)).await;
         let callers: Vec<_> = (0..200)
             .map(|_| {
                 let connection = connection.clone();

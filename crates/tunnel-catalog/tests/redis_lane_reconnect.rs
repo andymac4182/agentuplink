@@ -32,7 +32,7 @@ use tokio::{
 use tunnel_catalog::{
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice,
     GrantSpec, MembershipRecord, MembershipRole, PermissionSet, PrincipalIdentity, RedisCatalog,
-    ServiceSpec, TenantRecord, UserRecord,
+    RedisTransport, ServiceSpec, TenantRecord, UserRecord,
 };
 use uuid::Uuid;
 
@@ -416,9 +416,66 @@ async fn run_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
     assert_eq!(proxy.accepted(), reconnected, "no further reconnects");
 }
 
+/// A running catalog's lanes change to `redis-transport` and back.  There an
+/// idle lane has seen that its connection ended, so its next caller waits
+/// for a new one and doesn't fail.
+async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
+    let (fixture, tenant_id, user_id, device_id, service_id, fingerprint) = fixture_values();
+    proxied.seed_fixture(&fixture).await.expect("seed");
+    let consumer = AuthenticatedConsumer {
+        tenant_id,
+        principal_id: user_id,
+    };
+    let use_every_lane = async || {
+        for lane in 0..MAINTENANCE_LANES {
+            let device = proxied.resolve_device(&fingerprint, Utc::now()).await;
+            let device = device.unwrap_or_else(|error| panic!("maintenance {lane}: {error}"));
+            assert_eq!(device.map(|device| device.device_id), Some(device_id));
+        }
+        for lane in 0..AUTHORIZATION_LANES {
+            let now = Utc::now();
+            let grant = proxied.authorize(&consumer, device_id, service_id, now, now);
+            let grant = grant.await;
+            assert!(
+                grant
+                    .unwrap_or_else(|error| panic!("authorization {lane}: {error}"))
+                    .is_some()
+            );
+        }
+    };
+    const CHANGED: usize = MAINTENANCE_LANES + AUTHORIZATION_LANES;
+    use_every_lane().await;
+    assert_eq!(proxy.accepted(), LANES);
+    let change = async |which| proxied.use_transport(which).await.expect("change");
+    change(RedisTransport::Authorization).await;
+    use_every_lane().await;
+    assert_eq!(proxy.accepted(), LANES + CHANGED);
+
+    proxy.sever_all().await;
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
+    use_every_lane().await;
+    assert_eq!(proxy.accepted(), LANES + 2 * CHANGED, "each once");
+
+    change(RedisTransport::Maintenance).await;
+    use_every_lane().await;
+    change(RedisTransport::Off).await;
+    use_every_lane().await;
+    assert_eq!(proxy.accepted(), LANES + 4 * CHANGED);
+}
+
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn m7_severed_redis_lanes_fail_once_then_reconnect_to_the_same_primary() {
+    with_a_severing_proxy(run_scenario).await;
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn lanes_change_to_the_transport_and_back_and_no_caller_fails() {
+    with_a_severing_proxy(run_transport_scenario).await;
+}
+
+async fn with_a_severing_proxy(scenario: impl AsyncFnOnce(RedisCatalog, &SeveringProxy)) {
     let upstream_url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
         .expect("lane reconnect test requires TUNNEL_CATALOG_REDIS_URL");
     let (upstream, db) = upstream_address(&upstream_url);
@@ -436,7 +493,7 @@ async fn m7_severed_redis_lanes_fail_once_then_reconnect_to_the_same_primary() {
     let proxied = RedisCatalog::connect_for_recovery(&proxy.url, &namespace, INCARNATION)
         .await
         .expect("connect proxied catalog");
-    let scenario = timeout(SCENARIO_DEADLINE, run_scenario(proxied, &proxy)).await;
+    let scenario = timeout(SCENARIO_DEADLINE, scenario(proxied, &proxy)).await;
     proxy.shutdown().await;
     let cleanup = timeout(
         OPERATION_DEADLINE,

@@ -13,7 +13,7 @@ use std::{
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use redis_transport::{
     ConnectConfig, Endpoint, Error, Factory, Fresh, Kind, LeaseConfig, Leases, Login, Place,
-    Request, Script, SharedConfig, Stage, Value, Verify,
+    Request, Script, SharedConfig, Stage, TlsFailure, Value, Verify,
 };
 use tokio::time::{Instant, sleep};
 use tokio_rustls::rustls::{
@@ -206,13 +206,19 @@ async fn only_the_right_certificates_get_a_connection() {
         // Another name than the certificate has.
         let factory = server.encrypted("127.0.0.1", good);
         let error = factory.connect(soon()).await.unwrap_err();
-        assert_eq!((error.kind(), error.stage()), (&Kind::Tls, Stage::Tls));
+        assert_eq!(
+            (error.kind(), error.stage()),
+            (&Kind::Tls(TlsFailure::Certificate), Stage::Tls)
+        );
 
         // Another authority than the server's.
         let other = Authority::new().client(Some(&mine), version);
         let factory = server.encrypted("localhost", other);
         let error = factory.connect(soon()).await.unwrap_err();
-        assert_eq!((error.kind(), error.stage()), (&Kind::Tls, Stage::Tls));
+        assert_eq!(
+            (error.kind(), error.stage()),
+            (&Kind::Tls(TlsFailure::Certificate), Stage::Tls)
+        );
 
         // No certificate, or one of somebody else.  With TLS 1.3 the server
         // says so only after the handshake.
@@ -224,6 +230,7 @@ async fn only_the_right_certificates_get_a_connection() {
                 matches!(error.stage(), Stage::Tls | Stage::Setup),
                 "{error}"
             );
+            assert_eq!(error.kind(), &Kind::Tls(TlsFailure::Alert), "{error}");
         }
     }
     // A server that does not speak TLS.

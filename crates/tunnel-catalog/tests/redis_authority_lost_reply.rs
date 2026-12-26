@@ -33,15 +33,15 @@ use tokio::{
 use tunnel_catalog::{
     Catalog, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec,
     MembershipRecord, MembershipRole, OwnerClaimRequest, PermissionSet, PrincipalIdentity,
-    RedisCatalog, RedisMembershipPublisher, ServiceSpec, SignedMembershipRecord, TenantRecord,
-    UnknownWriteCause, UserRecord,
+    RedisCatalog, RedisMembershipPublisher, RedisTransport, ServiceSpec, SignedMembershipRecord,
+    TenantRecord, UnknownWriteCause, UserRecord,
 };
 use uuid::Uuid;
 
 const INCARNATION: &str = "m7-ec014-lost-reply";
 const MAX_RESP_FRAME: usize = 8 * 1024 * 1024;
 const MAX_RESP_ITEMS: usize = 16_384;
-const MAX_PROXY_CONNECTIONS: usize = 8;
+const MAX_PROXY_CONNECTIONS: usize = 16;
 const PROXY_IO_DEADLINE: StdDuration = StdDuration::from_secs(5);
 
 #[derive(Clone)]
@@ -666,6 +666,7 @@ async fn run_renew_scenario(
     upstream_url: String,
     namespace: String,
     fault: RenewalFault,
+    transport: RedisTransport,
 ) {
     catalog
         .activate_deployment_incarnation()
@@ -694,6 +695,10 @@ async fn run_renew_scenario(
     let proxied = RedisCatalog::connect_for_recovery(&proxy.url, &namespace, INCARNATION)
         .await
         .expect("connect proxied catalog");
+    proxied
+        .use_transport(transport)
+        .await
+        .expect("change the lanes");
     control.malformed.store(
         matches!(fault, RenewalFault::GroupMalformed),
         Ordering::Release,
@@ -799,6 +804,12 @@ async fn one_malformed_group_reply_cannot_confirm_or_reject_any_renewal() {
 }
 
 async fn check_withheld_renewal(fault: RenewalFault) {
+    for transport in [RedisTransport::Off, RedisTransport::Maintenance] {
+        check_withheld_renewal_over(fault, transport).await;
+    }
+}
+
+async fn check_withheld_renewal_over(fault: RenewalFault, transport: RedisTransport) {
     let upstream_url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
         .expect("EC-020 lost-reply test requires TUNNEL_CATALOG_REDIS_URL");
     let namespace = format!("test-ec020-lost-renew-{}", Uuid::new_v4());
@@ -815,6 +826,7 @@ async fn check_withheld_renewal(fault: RenewalFault) {
             scenario_upstream,
             scenario_namespace,
             fault,
+            transport,
         )
         .await;
     });
@@ -843,7 +855,9 @@ async fn check_withheld_renewal(fault: RenewalFault) {
     match (primary, cleanup) {
         (Ok(()), Ok(())) => {}
         (primary, cleanup) => {
-            panic!("EC-020 lost-renewal scenario failed: primary={primary:?}; cleanup={cleanup:?}")
+            panic!(
+                "EC-020 lost-renewal scenario failed ({transport:?}): primary={primary:?}; cleanup={cleanup:?}"
+            )
         }
     }
 }

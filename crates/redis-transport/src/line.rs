@@ -16,10 +16,10 @@ use tokio::{
 };
 
 use crate::{
-    error::{Error, Kind, Sent, Stage, Violation},
+    error::{Error, Kind, Sent, Stage, Violation, broken},
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Parcel, Place, Reply, Request},
-    shared::{AHEAD, broken, make_room},
+    shared::{AHEAD, make_room},
 };
 
 /// Least room for one look at the stream.

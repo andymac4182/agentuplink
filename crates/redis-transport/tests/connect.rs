@@ -116,11 +116,11 @@ async fn a_refusal_on_the_way_says_where_and_nothing_secret() {
         (
             "+OK\r\n+OK\r\n",
             "-NOPERM hunter2\r\n",
-            Stage::Verify,
+            Stage::Verify(0),
             Some("NOPERM"),
         ),
-        ("+OK\r\n+OK\r\n", "$3\r\ntwo\r\n", Stage::Verify, None),
-        ("+OK\r\n+OK\r\n", "!what\r\n", Stage::Verify, None),
+        ("+OK\r\n+OK\r\n", "$3\r\ntwo\r\n", Stage::Verify(1), None),
+        ("+OK\r\n+OK\r\n", "!what\r\n", Stage::Verify(0), None),
         ("+OK\r\n+OK\r\n+more\r\n", "", Stage::Setup, None),
     ] {
         let (factory, mut peers) = factory(login());
@@ -188,7 +188,7 @@ async fn a_silent_server_costs_a_step_and_a_slow_one_the_budget() {
     });
     let start = Instant::now();
     let error = factory.connect(far()).await.unwrap_err();
-    assert_eq!((error.timed_out(), error.stage()), (true, Stage::Verify));
+    assert_eq!((error.timed_out(), error.stage()), (true, Stage::Verify(6)));
     assert_eq!(start.elapsed().as_secs(), 10);
 }
 

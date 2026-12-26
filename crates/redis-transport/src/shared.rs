@@ -41,7 +41,7 @@ use tokio::{
 };
 
 use crate::{
-    error::{Error, Kind, Sent, Stage, Violation},
+    error::{Error, Kind, Sent, Stage, Violation, broken},
     inbox::Inbox,
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
     request::{Caller, Parcel, Place, Reply, Request},
@@ -1019,13 +1019,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {
 /// as anybody has a sender.
 fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -> Poll<Option<T>> {
     mailbox.poll_recv(context)
-}
-
-pub(crate) fn broken(error: &std::io::Error) -> Kind {
-    match error.kind() {
-        std::io::ErrorKind::UnexpectedEof => Kind::Closed,
-        kind => Kind::Io(kind),
-    }
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 mod addresses;
 mod batch;
+mod connector;
 mod device_changes;
 #[cfg(feature = "fleet-fixture")]
 mod fleet_fixture;
@@ -40,8 +41,10 @@ mod recovery_scanner;
 mod recovery_schema;
 mod renewals;
 mod service_owners;
+mod transport;
 mod witness;
 pub use addresses::{AddressAccess, AddressAddition, MAX_ADDRESS_NAME, PublicAddress};
+use connector::Connector;
 use lane::{AuthorityLane, LaneGroup, RebindScope};
 pub(crate) use lane::{
     CONTINUITY_MISMATCH, NAMESPACE_UNBOUND, PERSISTENCE_UNSOUND, RUN_BINDING_CHANGED,
@@ -300,6 +303,20 @@ pub enum RedisRunRebind {
     },
 }
 
+/// Which lanes `redis-transport` carries in place of redis-rs.
+///
+/// The lane for everything else stays with redis-rs: it runs transactions,
+/// which a shared connection of the transport refuses.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RedisTransport {
+    #[default]
+    Off,
+    /// Renewals of owners and checks of devices.
+    Maintenance,
+    /// Those, and the lanes that authorize.
+    Authorization,
+}
+
 /// The authoritative M1 catalog. Redis is the only durable state authority;
 /// this type deliberately uses plain multiplexed connections and does not
 /// enable redis-rs' reconnecting `ConnectionManager`. A connection error is
@@ -312,6 +329,10 @@ pub enum RedisRunRebind {
 #[derive(Clone)]
 pub struct RedisCatalog {
     client: redis::Client,
+    /// Opens a lane's connections with redis-rs.
+    connector: Connector,
+    /// The same with `redis-transport`, or why it can't.
+    transport: Result<Connector, CatalogError>,
     connection: Arc<AuthorityLane>,
     /// Authorization snapshots use a bounded set of separate physical
     /// connections so a delayed atomic authorization EVAL cannot
@@ -607,8 +628,17 @@ impl RedisCatalog {
                 CatalogError::InvalidInput("redis URL"),
             ));
         }
+        // A failure here is told where it matters: to redis-rs first, which
+        // reads the same, and to whoever asks for the transport.
+        let transport = tls
+            .clone()
+            .map(RedisTlsOptions::into_redis_certificates)
+            .transpose()
+            .and_then(|files| Connector::transport(redis_url, files.as_ref()));
         let client = build_catalog_client(redis_url, tls)?;
-        let (connection, redis_run_id) = open_verified_connection(&client).await?;
+        let connector =
+            Connector::redis_rs(client.clone(), connection_config(REDIS_CONNECT_TIMEOUT));
+        let (connection, redis_run_id) = connector.open().await?;
         let lane_group = Arc::new(LaneGroup::default());
         // Lanes are numbered 1..=LANE_CONNECTIONS in opening order so a
         // failure after the primary connection names the lane that failed.
@@ -621,7 +651,8 @@ impl RedisCatalog {
                     index: u8::try_from(first + offset).unwrap_or(u8::MAX),
                     total: u8::try_from(LANE_CONNECTIONS).unwrap_or(u8::MAX),
                 };
-                let (lane_connection, lane_run_id) = open_verified_connection(&client)
+                let (lane_connection, lane_run_id) = connector
+                    .open()
                     .await
                     .map_err(|error| error.with_lane(lane_number))?;
                 if lane_run_id != redis_run_id {
@@ -633,7 +664,7 @@ impl RedisCatalog {
                     .with_lane(lane_number));
                 }
                 lanes.push(AuthorityLane::new(
-                    client.clone(),
+                    connector.clone(),
                     lane_connection,
                     redis_run_id.clone(),
                     Arc::clone(&lane_group),
@@ -652,13 +683,15 @@ impl RedisCatalog {
         );
         let connection_group = Arc::clone(&lane_group);
         let connection = Arc::new(AuthorityLane::new(
-            client.clone(),
+            connector.clone(),
             connection,
             redis_run_id,
             lane_group,
         ));
         Ok(Self {
             client,
+            connector,
+            transport,
             connection,
             authorization_connections: Arc::new(authorization_connections),
             authorization_next: Arc::new(AtomicUsize::new(0)),
@@ -673,6 +706,44 @@ impl RedisCatalog {
             fleet_recovery: false,
             unpublished_group_index: false,
         })
+    }
+
+    /// Change what carries the lanes of this catalog and all its clones, now
+    /// and for every later connection.
+    ///
+    /// Each lane opens a connection beside its own, checks it as at a start
+    /// and then changes over.  Commands under way end where they began, and
+    /// no caller fails for it.  A lane whose new connection isn't good keeps
+    /// what it has.  The others change all the same, and the first failure
+    /// is returned.
+    pub async fn use_transport(&self, which: RedisTransport) -> Result<(), CatalogError> {
+        let mut result = Ok(());
+        for (lanes, over) in [
+            (&self.maintenance_connections, which != RedisTransport::Off),
+            (
+                &self.authorization_connections,
+                which == RedisTransport::Authorization,
+            ),
+        ] {
+            let connector = if over {
+                self.transport.clone()?
+            } else {
+                self.connector.clone()
+            };
+            for lane in lanes.iter() {
+                let changed = lane.change(connector.clone()).await;
+                result = result.and(changed);
+            }
+        }
+        result
+    }
+
+    /// How many times a lane of this catalog went back to redis-rs by itself,
+    /// because an answer could not be read.  It stays there until
+    /// [`Self::use_transport`] is called again.
+    #[must_use]
+    pub fn lanes_gone_back(&self) -> u64 {
+        self.lane_group.went_back()
     }
 
     /// Connect with the operator-provisioned incarnation used for owner
@@ -4185,14 +4256,7 @@ async fn connect_within(
     })
 }
 
-/// Open one lane connection and verify the primary's identity.
-async fn open_verified_connection(
-    client: &redis::Client,
-) -> Result<(MultiplexedConnection, String), CatalogConnectionError> {
-    open_verified_connection_with(client, &connection_config(REDIS_CONNECT_TIMEOUT)).await
-}
-
-/// [`open_verified_connection`] with an explicit redis-rs configuration.
+/// Open one lane connection with redis-rs and verify the primary's identity.
 /// Production passes [`connection_config`]`(`[`REDIS_CONNECT_TIMEOUT`]`)`;
 /// the lane tests substitute a slow resolver (M6-C74).  The outer budget is
 /// always [`REDIS_CONNECT_TIMEOUT`].
