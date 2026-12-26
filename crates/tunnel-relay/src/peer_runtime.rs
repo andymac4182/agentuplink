@@ -4117,6 +4117,64 @@ mod tests {
     };
     use tunnel_transport::DEFAULT_PEER_BODY_CHUNK_BYTES;
 
+    /// Send a record and read one on a stream that has no room for either, and
+    /// say how each wait ended and after how long.
+    async fn waits_without_room(
+        admission: Option<&PeerAdmissionCancellation>,
+    ) -> [(PeerRuntimeError, std::time::Duration); 2] {
+        let kind = PeerRecordKind::CompleteDeviceData;
+        let body = vec![7; MAX_DEVICE_DATA_BODY];
+        let sender = ConnectionBudget::new().open_stream().unwrap();
+        let wire = sender.encode_parts(kind, &[&body]).unwrap().wire();
+        let budget = ConnectionBudget::new().open_stream().unwrap();
+        let mut decoder = PeerRecordDecoder::new(budget.clone());
+        let held = [(); 3].map(|()| decoder.push(&wire).expect("room for three"));
+
+        let began = TokioInstant::now();
+        let deadline = record_send_deadline(&budget, admission);
+        let sent = encode_when_room(&budget, kind, &[&body], deadline, admission).await;
+        let sent = (sent.unwrap_err(), began.elapsed());
+
+        let chunk = PeerBodyChunk::with_limit(wire.clone(), wire.len()).unwrap();
+        let mut unread = Some(Unread::from(chunk));
+        let began = TokioInstant::now();
+        let deadline = record_send_deadline(&budget, admission);
+        let read = decode_when_room(&mut decoder, &mut unread, deadline, admission).await;
+        let read = (read.unwrap_err(), began.elapsed());
+        drop(held);
+        [sent, read]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_room_ends_after_five_seconds() {
+        for (error, after) in waits_without_room(None).await {
+            assert!(
+                matches!(
+                    error,
+                    PeerRuntimeError::Transport(PeerTransportError::Timeout)
+                ),
+                "{error:?}"
+            );
+            assert_eq!(after.as_secs(), 5);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_for_room_ends_with_the_admission() {
+        let permission = CancellationToken::new();
+        let admission = PeerAdmissionCancellation::from_token(permission.clone());
+        let withdraw = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            permission.cancel();
+        };
+        let (waits, ()) = tokio::join!(waits_without_room(Some(&admission)), withdraw);
+        // The second one begins without a permission.
+        for ((error, after), seconds) in waits.into_iter().zip([1, 0]) {
+            assert!(matches!(error, PeerRuntimeError::Closed), "{error:?}");
+            assert_eq!(after.as_secs(), seconds);
+        }
+    }
+
     /// The relays' own hint is read once and taken off, so that nothing behind
     /// this point can pass it on. Anything odd counts as no hint.
     #[test]
