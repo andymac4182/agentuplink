@@ -169,10 +169,12 @@ const PEER_RETRY_AFTER_MS_HEADER: &str = "x-agent-tunnel-retry-after-ms";
 /// so the stream then stays plain.
 pub(crate) const PEER_BODY_ZSTD_HEADER: &str = "x-agent-tunnel-body-zstd";
 const PEER_BODY_ZSTD_V1: &str = "v1";
-/// On the owner's acceptance of a forwarded HTTP request: how many calls its
-/// exit has not answered yet, whichever relay they came through. A hint for
-/// the choice of an exit in a group, which an older relay ignores.
-pub(crate) const PEER_EXIT_LOAD_HEADER: &str = "x-agent-tunnel-exit-unanswered";
+/// On the owner's acceptance of a forwarded HTTP request: the calls that its
+/// exit has not answered yet and all that it runs, whichever relay they came
+/// through, as `unanswered,open`. A hint for the choice of an exit in a
+/// group, which an older relay ignores. It ends here: only
+/// [`PeerExchangeRecv::accept_response`] reads it, and takes it off.
+pub(crate) const PEER_EXIT_LOAD_HEADER: &str = "x-agent-tunnel-exit-load";
 /// On a forwarded HTTP request: what the request will be, so that the owner
 /// can open it on an exit's offer without waiting for the head
 /// ([`HttpOpening::peer_value`]). It grants nothing. An older relay ignores
@@ -2711,7 +2713,7 @@ impl PeerExchangeRecv {
 
     /// Accept the owner's response headers before reading records.
     pub async fn accept_response(&mut self) -> Result<Response<()>, PeerRuntimeError> {
-        let response =
+        let mut response =
             match recv_client_response(&mut self.recv, self.admission_context.as_ref()).await {
                 Ok(response) => response,
                 Err(error) => {
@@ -2719,6 +2721,7 @@ impl PeerExchangeRecv {
                     return Err(error);
                 }
             };
+        take_exit_load(&mut response);
         if !response.status().is_success() {
             if let Some(retry_after_ms) = owner_not_ready_retry_after(&response) {
                 return Err(PeerRuntimeError::OwnerNotReady { retry_after_ms });
@@ -3072,18 +3075,23 @@ impl ForwardHints {
     }
 }
 
-/// What an owner says of its exit in the head that accepts a forwarded call.
-/// Only that head is ever asked, which the relays' own link carries: the
-/// caller's and the exit's headers travel as records behind it.  `None` from
-/// an older owner, and for anything but one plain number.
-pub(crate) fn exit_load(accepted: &Response<()>) -> Option<Told> {
-    let mut values = accepted.headers().get_all(PEER_EXIT_LOAD_HEADER).iter();
-    let (Some(value), None) = (values.next(), values.next()) else {
-        return None;
+/// Take what an owner says of its exit off the head that answers a forwarded
+/// call, and keep it beside the head as a [`Told`].  Only the relays' own link
+/// carries that head: the caller's and the exit's headers travel as records
+/// behind it.  An older owner says nothing, and anything but one pair of
+/// plain numbers counts as nothing.
+fn take_exit_load(response: &mut Response<()>) {
+    let told = {
+        let mut values = response.headers().get_all(PEER_EXIT_LOAD_HEADER).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => value.to_str().ok().and_then(Told::read),
+            _ => None,
+        }
     };
-    let digits = value.as_bytes().iter().all(u8::is_ascii_digit);
-    let unanswered = value.to_str().ok().filter(|_| digits)?.parse().ok()?;
-    Some(Told { unanswered })
+    response.headers_mut().remove(PEER_EXIT_LOAD_HEADER);
+    if let Some(told) = told {
+        response.extensions_mut().insert(told);
+    }
 }
 
 fn set_body_zstd(headers: &mut axum::http::HeaderMap) {
@@ -3123,11 +3131,8 @@ impl InboundPeerSend {
         if body_zstd {
             set_body_zstd(response.headers_mut());
         }
-        if let Some(told) = exit {
-            response.headers_mut().insert(
-                PEER_EXIT_LOAD_HEADER,
-                axum::http::HeaderValue::from(told.unanswered),
-            );
+        if let Some(value) = exit.and_then(|told| told.to_string().try_into().ok()) {
+            response.headers_mut().insert(PEER_EXIT_LOAD_HEADER, value);
         }
         self.respond_with_headers(response).await
     }

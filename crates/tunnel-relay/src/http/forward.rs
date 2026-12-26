@@ -3985,8 +3985,8 @@ struct PendingAnswer {
 
 /// Keep what an owner says of its exit, where calls are counted.
 fn hear_exit(watch: Option<&Arc<CallWatch>>, accepted: &http::Response<()>) {
-    if let (Some(watch), Some(told)) = (watch, crate::peer_runtime::exit_load(accepted)) {
-        watch.exit().hear(told);
+    if let (Some(watch), Some(told)) = (watch, accepted.extensions().get()) {
+        watch.hear(*told);
     }
 }
 
@@ -4277,10 +4277,7 @@ pub(crate) async fn handle_peer_http_stream(
     );
     let (mut send, recv) = request.split();
     if let Err(error) = send
-        .accept_http_stream(
-            body_zstd,
-            watch_exit.as_ref().map(|watch| watch.exit().tell()),
-        )
+        .accept_http_stream(body_zstd, watch_exit.as_ref().map(|watch| watch.tell()))
         .await
     {
         let _ = handle

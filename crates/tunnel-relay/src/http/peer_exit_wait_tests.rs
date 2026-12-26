@@ -21,6 +21,9 @@ use crate::{
 };
 use tokio::{sync::Semaphore, task::JoinHandle, time::Instant};
 
+#[path = "peer_exit_group_tests.rs"]
+mod group;
+
 /// Long enough to see that nothing more happens.
 const QUIET: Duration = Duration::from_millis(600);
 const PERMITS: usize = 8;

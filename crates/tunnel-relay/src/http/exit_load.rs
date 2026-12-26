@@ -24,10 +24,12 @@ use uuid::Uuid;
 
 use super::OwnerScope;
 
-/// Fewer unanswered calls than this are never a reason to leave this relay.
+/// Fewer unanswered calls than this are no reason to leave this relay, unless
+/// they fill half of what its exit may run.
 const DEEP: u32 = 4;
 /// How long news of an exit elsewhere counts, and the least silence with
-/// calls unanswered that makes an exit look dead.
+/// calls unanswered that makes an exit look dead. An owner's lease is always
+/// longer, and an exit whose lease has ended is no member of the choice.
 const NEWS: Duration = Duration::from_secs(1);
 /// After this long without a call, what is known of an exit's speed is old.
 const MEMORY: Duration = Duration::from_secs(10);
@@ -42,11 +44,36 @@ const SWEEP: usize = 256;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Told {
     pub(crate) unanswered: u32,
+    pub(crate) open: u32,
+}
+
+impl Told {
+    /// Two plain numbers, or nothing.
+    pub(crate) fn read(value: &str) -> Option<Self> {
+        let number = |text: &str| {
+            let plain = !text.is_empty() && text.bytes().all(|it| it.is_ascii_digit());
+            plain.then(|| text.parse().ok()).flatten()
+        };
+        let (unanswered, open) = value.split_once(',')?;
+        Some(Self {
+            unanswered: number(unanswered)?,
+            open: number(open)?,
+        })
+    }
+}
+
+impl std::fmt::Display for Told {
+    fn fmt(&self, to: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(to, "{},{}", self.unanswered, self.open)
+    }
 }
 
 /// One exit's calls and how they went lately.
 pub(crate) struct ExitLoad {
     base: Instant,
+    /// The owner epoch that all but the two counts below is about. An exit
+    /// that connected again may be another process on another relay.
+    epoch: AtomicU64,
     /// Calls that run, and those of them without a first byte.
     open: AtomicU32,
     unanswered: AtomicU32,
@@ -59,8 +86,11 @@ pub(crate) struct ExitLoad {
     failing: AtomicU32,
     /// The calls of others there, as the owner said, and when.
     others: AtomicU32,
+    others_open: AtomicU32,
     told_at: AtomicU64,
-    heard_at: AtomicU64,
+    /// When the call began whose answer said so: an answer to an older call
+    /// may arrive later, and is then older news.
+    told_began: AtomicU64,
     used_at: AtomicU64,
     /// A call finds out whether an exit that seemed dead works again.
     trying: AtomicBool,
@@ -79,6 +109,8 @@ struct View {
     /// Microseconds to the first byte, or the present silence if longer.
     /// `None` when nothing recent is known.
     first_byte: Option<u64>,
+    /// It runs as many calls as it may.
+    full: bool,
     standing: Standing,
 }
 
@@ -100,14 +132,16 @@ impl ExitLoad {
     fn new(base: Instant) -> Self {
         Self {
             base,
+            epoch: AtomicU64::new(0),
             open: AtomicU32::new(0),
             unanswered: AtomicU32::new(0),
             silent_from: AtomicU64::new(0),
             first_byte: AtomicU32::new(0),
             failing: AtomicU32::new(0),
             others: AtomicU32::new(0),
+            others_open: AtomicU32::new(0),
             told_at: AtomicU64::new(0),
-            heard_at: AtomicU64::new(0),
+            told_began: AtomicU64::new(0),
             used_at: AtomicU64::new(0),
             trying: AtomicBool::new(false),
             tried_at: AtomicU64::new(0),
@@ -129,6 +163,7 @@ impl ExitLoad {
         Arc::new(CallWatch {
             exit: Arc::clone(self),
             began: now,
+            epoch: self.epoch.load(Relaxed),
             answered: AtomicBool::new(false),
             tries: AtomicBool::new(false),
         })
@@ -145,21 +180,16 @@ impl ExitLoad {
         (at != 0).then(|| now.saturating_sub(at))
     }
 
-    /// The owner's count includes this relay's calls. Only the others' are
-    /// kept, since this relay knows its own better.
-    pub(crate) fn hear(&self, told: Told) {
-        let now = self.now();
-        let own = self.unanswered.load(Relaxed);
-        self.others
-            .store(told.unanswered.saturating_sub(own), Relaxed);
-        self.told_at.store(now, Relaxed);
-        self.heard_at.store(now, Relaxed);
-    }
-
-    /// What to say of an exit of this relay.
-    pub(crate) fn tell(&self) -> Told {
-        Told {
-            unanswered: self.unanswered.load(Relaxed),
+    /// Forget what was known when the exit has a new owner.
+    fn belongs_to(&self, epoch: u64) {
+        if self.epoch.swap(epoch, Relaxed) != epoch {
+            self.first_byte.store(0, Relaxed);
+            self.failing.store(0, Relaxed);
+            self.told_at.store(0, Relaxed);
+            self.told_began.store(0, Relaxed);
+            self.silent_from.store(self.now(), Relaxed);
+            self.trying.store(false, Relaxed);
+            self.tried_at.store(0, Relaxed);
         }
     }
 
@@ -170,15 +200,21 @@ impl ExitLoad {
             .try_update(Relaxed, Relaxed, |old| Some((old * 4 + to) / 5));
     }
 
-    fn view(&self, here: bool) -> View {
+    /// How long an exit that fails or is silent rests before the next try:
+    /// about a second, and not the same at every relay.
+    fn rest(&self) -> u64 {
+        let half = micros(NEWS) / 2;
+        micros(NEWS) - half / 2 + self.tried_at.load(Relaxed) % half
+    }
+
+    fn view(&self, here: bool, places: u32) -> View {
         let now = self.now();
         let own = self.unanswered.load(Relaxed);
         let within = |at, limit: u64| Self::since(at, now).is_some_and(|age| age < limit);
-        let others = if !here && within(&self.told_at, micros(NEWS)) {
-            self.others.load(Relaxed)
-        } else {
-            0
-        };
+        let told = !here && within(&self.told_at, micros(NEWS));
+        let of_others = |count: &AtomicU32| if told { count.load(Relaxed) } else { 0 };
+        let open = self.open.load(Relaxed);
+        let open = open.saturating_add(of_others(&self.others_open));
         let silence = if own == 0 {
             0
         } else {
@@ -190,19 +226,22 @@ impl ExitLoad {
         let recent = within(&self.used_at, micros(MEMORY));
         let bad = silence > self.patience() || (recent && self.failing.load(Relaxed) > WHOLE / 2);
         let standing = if bad {
-            let rested = !within(&self.tried_at, micros(NEWS));
+            let rested = !within(&self.tried_at, self.rest());
             Standing::Bad {
                 due: rested && !self.trying.load(Relaxed),
             }
-        } else if here || within(&self.heard_at, micros(NEWS).max(2 * usual)) {
+        } else if here || told {
             Standing::Good
         } else {
+            // Also every exit of an owner that says nothing.
+
             Standing::Unknown { free: own == 0 }
         };
         View {
-            unanswered: own.saturating_add(others),
-            open: self.open.load(Relaxed),
+            unanswered: own.saturating_add(of_others(&self.others)),
+            open,
             first_byte,
+            full: open >= places,
             standing,
         }
     }
@@ -212,13 +251,39 @@ impl ExitLoad {
 pub(crate) struct CallWatch {
     exit: Arc<ExitLoad>,
     began: u64,
+    epoch: u64,
     answered: AtomicBool,
     tries: AtomicBool,
 }
 
 impl CallWatch {
-    pub(crate) fn exit(&self) -> &ExitLoad {
-        &self.exit
+    /// What the owner said of its exit when it took this call. That includes
+    /// this relay's calls, and only the others' are kept: this relay knows
+    /// its own better.
+    pub(crate) fn hear(&self, told: Told) {
+        let exit = &self.exit;
+        if !self.is_news() || exit.told_began.fetch_max(self.began, Relaxed) > self.began {
+            return;
+        }
+        let without = |all: u32, own: &AtomicU32| all.saturating_sub(own.load(Relaxed));
+        let unanswered = without(told.unanswered, &exit.unanswered);
+        exit.others.store(unanswered, Relaxed);
+        let open = without(told.open, &exit.open);
+        exit.others_open.store(open, Relaxed);
+        exit.told_at.store(exit.now(), Relaxed);
+    }
+
+    /// What to say of an exit of this relay, this call included.
+    pub(crate) fn tell(&self) -> Told {
+        Told {
+            unanswered: self.exit.unanswered.load(Relaxed),
+            open: self.exit.open.load(Relaxed),
+        }
+    }
+
+    /// The exit still has the owner that it had when this call began.
+    fn is_news(&self) -> bool {
+        self.exit.epoch.load(Relaxed) == self.epoch
     }
 
     /// The first byte came, or a refusal in place of it. Only the first call
@@ -229,8 +294,10 @@ impl CallWatch {
         }
         let now = self.exit.now();
         self.exit.unanswered.fetch_sub(1, Relaxed);
+        if !self.is_news() {
+            return;
+        }
         self.exit.silent_from.store(now, Relaxed);
-        self.exit.heard_at.store(now, Relaxed);
         self.exit.note(failed);
         if !failed {
             // What a refusal took says nothing about the service.
@@ -256,7 +323,7 @@ impl CallWatch {
     }
 
     fn done_trying(&self) {
-        if self.tries.swap(false, Relaxed) {
+        if self.tries.swap(false, Relaxed) && self.is_news() {
             self.exit.trying.store(false, Relaxed);
         }
     }
@@ -270,7 +337,7 @@ impl Drop for CallWatch {
         if !*self.answered.get_mut() {
             self.exit.unanswered.fetch_sub(1, Relaxed);
             // The caller gave up. After a long wait the exit is to blame.
-            if now.saturating_sub(self.began) > self.exit.patience() {
+            if self.is_news() && now.saturating_sub(self.began) > self.exit.patience() {
                 self.exit.note(true);
             }
         }
@@ -284,6 +351,8 @@ pub(super) struct Member {
     pub(super) device: Uuid,
     /// It is connected to this relay.
     pub(super) here: bool,
+    /// Its owner's epoch.
+    pub(super) epoch: u64,
 }
 
 /// Every exit that a group call could have used lately. The task that hands
@@ -347,8 +416,9 @@ impl Loads {
     /// whether the call then finds out about its exit. `members` are in turn.
     ///
     /// 1. A member of this relay that is due for a new try.
-    /// 2. The member of this relay with the fewest unanswered calls, unless it
-    ///    is overloaded beside the better one of two others at random.
+    /// 2. The member of this relay with the fewest unanswered calls and a free
+    ///    place, unless it is overloaded beside the better one of two others
+    ///    at random.
     /// 3. The other members of this relay, then those elsewhere.
     /// 4. Members that fail or are silent.
     pub(super) fn order(&mut self, tenant: Uuid, members: &[Member]) -> Vec<(Uuid, bool)> {
@@ -357,8 +427,16 @@ impl Loads {
         let mut unknown = Vec::new();
         let mut bad = Vec::new();
         let mut first = None;
-        for &Member { device, here } in members {
-            let view = self.exit(OwnerScope::new(tenant, device)).view(here);
+        let places = self.places;
+        for &Member {
+            device,
+            here,
+            epoch,
+        } in members
+        {
+            let exit = self.exit(OwnerScope::new(tenant, device));
+            exit.belongs_to(epoch);
+            let view = exit.view(here, places);
             match view.standing {
                 Standing::Good if here => good_here.push((device, view)),
                 Standing::Good | Standing::Unknown { free: true } => {
@@ -372,14 +450,15 @@ impl Loads {
             }
         }
         // Stable, so that equal ones keep their turn.
-        let fewest = |of: &mut Vec<(Uuid, View)>| of.sort_by_key(|(_, view)| view.unanswered);
+        let busy = |(_, view): &(Uuid, View)| (view.full, view.unanswered);
+        let fewest = |of: &mut Vec<(Uuid, View)>| of.sort_by_key(busy);
         fewest(&mut good_here);
         let other = match good_there.len() {
             0 => None,
             count => {
                 let one = self.throw(count);
                 let two = (one + 1 + self.throw(count - 1)) % count;
-                let better = if good_there[two].1.unanswered < good_there[one].1.unanswered {
+                let better = if busy(&good_there[two]) < busy(&good_there[one]) {
                     two
                 } else {
                     one
@@ -422,9 +501,13 @@ impl Loads {
 }
 
 /// Whether a call should leave this relay's exit for the other one: this one
-/// must be deeper in work, and slower or near its limit.
+/// must have no place left, or be deeper in work and slower or near its limit.
 fn overloaded(here: &View, there: &View, places: u32) -> bool {
-    let deeper = here.unanswered >= DEEP && here.unanswered > 2 * there.unanswered + 1;
+    if here.full || there.full {
+        return !there.full;
+    }
+    let deep = DEEP.min(places / 2).max(1);
+    let deeper = here.unanswered >= deep && here.unanswered > 2 * there.unanswered + 1;
     let slower = match (here.first_byte, there.first_byte) {
         (Some(here), Some(there)) => here > there,
         _ => true,

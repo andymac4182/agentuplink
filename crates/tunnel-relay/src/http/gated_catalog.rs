@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -17,7 +17,8 @@ use tunnel_catalog::{
     AttachmentTicket, AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest,
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, ConsumedAttachmentTicket,
     DeviceIdentity, DeviceListFilter, DeviceSummary, GrantSnapshot, GrantSpec, MemoryCatalog,
-    NodeFenceState, OwnerClaim, OwnerClaimRequest, OwnerToken, RelayBeacon, SignedMembershipRecord,
+    NodeFenceState, OwnerClaim, OwnerClaimRequest, OwnerToken, RelayBeacon, ServiceCandidates,
+    ServiceQuery, ServiceRead, SignedMembershipRecord,
 };
 use uuid::Uuid;
 
@@ -31,6 +32,10 @@ pub(super) struct GatedCatalog {
     reads: watch::Sender<usize>,
     /// Reads of an owner by itself.
     owner_reads: AtomicUsize,
+    /// Reads of a grant by itself.
+    grant_reads: AtomicUsize,
+    /// Read the exits of a group together, as Redis does.
+    reads_groups: AtomicBool,
     /// Every read of a consumer fails.
     fails_consumers: bool,
 }
@@ -42,6 +47,8 @@ impl GatedCatalog {
             held: watch::Sender::new(BTreeMap::new()),
             reads: watch::Sender::new(0),
             owner_reads: AtomicUsize::new(0),
+            grant_reads: AtomicUsize::new(0),
+            reads_groups: AtomicBool::new(false),
             fails_consumers: false,
         }
     }
@@ -56,6 +63,15 @@ impl GatedCatalog {
 
     pub(super) fn owner_reads(&self) -> usize {
         self.owner_reads.load(Ordering::Acquire)
+    }
+
+    pub(super) fn grant_reads(&self) -> usize {
+        self.grant_reads.load(Ordering::Acquire)
+    }
+
+    /// From now on, one read answers for a caller and a whole group.
+    pub(super) fn read_groups_together(&self) {
+        self.reads_groups.store(true, Ordering::Release);
     }
 
     /// Hold this tenant's grant reads until [`Self::release`].
@@ -112,6 +128,7 @@ impl Catalog for GatedCatalog {
         read_started_at: DateTime<Utc>,
         at: DateTime<Utc>,
     ) -> Result<Option<GrantSnapshot>> {
+        self.grant_reads.fetch_add(1, Ordering::AcqRel);
         let mut held = self.held.subscribe();
         let mut hold = false;
         self.held.send_modify(|held| {
@@ -151,6 +168,43 @@ impl Catalog for GatedCatalog {
             ));
         }
         self.inner.resolve_consumer(issuer, subject, tenant).await
+    }
+
+    async fn resolve_consumer_for_service(
+        &self,
+        issuer: &str,
+        subject: &str,
+        tenant: Option<Uuid>,
+        query: ServiceQuery<'_>,
+        started: DateTime<Utc>,
+    ) -> Result<Option<(AuthenticatedConsumer, Option<ServiceRead>)>> {
+        let Some(consumer) = self.resolve_consumer(issuer, subject, tenant).await? else {
+            return Ok(None);
+        };
+        let ServiceQuery::Group(query) = query else {
+            return Ok(Some((consumer, None)));
+        };
+        if !self.reads_groups.load(Ordering::Acquire) {
+            return Ok(Some((consumer, None)));
+        }
+        let (service, group) = (query.service_id, query.group_id.expect("a group"));
+        let inner = &self.inner;
+        let visible = inner
+            .exit_group_candidates(&consumer, service, group, started)
+            .await?;
+        let mut authorized = BTreeMap::new();
+        for device in &visible {
+            let id = device.device_id;
+            let read = inner
+                .authorized_owner(&consumer, id, service, query.operation, started)
+                .await?;
+            authorized.extend(read.map(|read| (id, read)));
+        }
+        let read = ServiceCandidates {
+            visible,
+            authorized: Some(authorized),
+        };
+        Ok(Some((consumer, Some(ServiceRead::Group(read)))))
     }
 
     async fn list_devices_filtered(

@@ -7,7 +7,7 @@ use super::{
     parse_authorized_owner, parse_visibility_reply,
 };
 use crate::{Catalog, ServiceCandidates, ServiceOwnerQuery};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 // Check at most the 32 members that a group may have inside one Redis command.
@@ -20,6 +20,7 @@ use uuid::Uuid;
 // discovery to a group. No policy decisions depend on Lua parsing the capability JSON.
 static SOURCE: LazyLock<String> = LazyLock::new(|| {
     [
+        READ_ONCE,
         "local function visible(KEYS, ARGV)\n",
         SCRIPT_LIST_DEVICES,
         "end\nlocal function check(KEYS, ARGV)\n",
@@ -58,6 +59,50 @@ return result
     ]
     .concat()
 });
+// The listing and the check of each member read many of the same fields, and
+// each check reads the caller, the tenant and the authority again. Nothing
+// changes while a script runs, so read each record once, in one command with
+// a fixed set of fields, and answer the later reads from it.
+const READ_ONCE: &str = r#"
+local asked = redis.call
+local fields = {'active', 'owner_user_id', 'display_name', 'last_seen_at_us', 'expires_at_us',
+  'revision', 'permissions', 'constraints', 'service_type', 'capabilities', 'version', 'node_id',
+  'boot_id', 'session_id', 'owner_epoch', 'lease_expires_at_us'}
+local place = {}
+for i, field in ipairs(fields) do place[field] = i end
+local records, values, clock = {}, {}, nil
+local function record(key)
+  local found = records[key]
+  if not found then
+    found = asked('HMGET', key, unpack(fields))
+    records[key] = found
+  end
+  return found
+end
+local redis = {}
+function redis.call(command, key, ...)
+  if command == 'HGET' then
+    local at = place[...]
+    if at then return record(key)[at] end
+  elseif command == 'HMGET' then
+    local found = {}
+    for i, field in ipairs({...}) do
+      if not place[field] then return asked(command, key, ...) end
+      found[i] = record(key)[place[field]]
+    end
+    return found
+  elseif command == 'GET' then
+    if values[key] == nil then values[key] = asked(command, key) end
+    return values[key]
+  elseif command == 'TIME' then
+    clock = clock or asked(command)
+    return clock
+  end
+  if key == nil then return asked(command) end
+  return asked(command, key, ...)
+end
+"#;
+
 // Resolve the identity first, including the ambiguous-membership check.
 // Build the visibility keys only from that live result. ARGV[2] initially
 // holds the requested tenant (empty for automatic resolution). ARGV[3]
@@ -349,7 +394,7 @@ fn parse_candidates(
         return Err(invalid());
     }
     let mut authorized = BTreeMap::new();
-    let mut previous = None;
+    let mut seen = BTreeSet::new();
     for (device, reply) in visible.iter().zip(checks) {
         let ([id], checked) = reply
             .split_first()
@@ -362,7 +407,7 @@ fn parse_candidates(
             return Err(invalid());
         };
         if id != &device.device_id.to_string()
-            || previous == Some(device.device_id)
+            || !seen.insert(device.device_id)
             || !device.lists_service(principal.tenant_id, device.device_id, query.service_id)
             || service.service_type != query.service_type
             || !(query.capabilities.is_empty()
@@ -370,7 +415,6 @@ fn parse_candidates(
         {
             return Err(invalid());
         }
-        previous = Some(device.device_id);
         if let Some(pair) = parse_authorized_owner(
             checked,
             principal,
