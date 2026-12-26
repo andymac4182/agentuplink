@@ -407,6 +407,13 @@ const CONTROL_CLOSED_REASON: &str = "CONTROL_CLOSED";
 /// separates them by asking the sender directly rather than by reading this
 /// string. See M4-35.
 const REVERSE_CHANNEL_UNAVAILABLE_REASON: &str = "REVERSE_CHANNEL_UNAVAILABLE";
+
+/// Whether an echo record has to wait for slots in a live data writer.  One
+/// that is closed, or could never hold the record, refuses it as before.
+fn echo_waits_for_writer(writer: &mpsc::Sender<DataOutbound>, record_len: usize) -> bool {
+    let slots = record_len.div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN);
+    !writer.is_closed() && writer.capacity() < slots && slots <= writer.max_capacity()
+}
 /// Typed session close reason when a relay flow-control frame (`ACK`,
 /// `WINDOW_UPDATE`, or the `RESET` answering a connector `RESET`) cannot enter
 /// a **live** data carrier's queue even from the reserved capacity: the relay's
@@ -12134,6 +12141,30 @@ impl RelayActor {
         let StreamWriteReply::Echo(response) = response else {
             return;
         };
+        // MPATH-06: a live writer that is only full for a moment is back
+        // pressure for an echo record too, as it is for a raw chunk above
+        // (M6-C190).  Refusing it closed the consumer's stream when many
+        // records were due at once, as after a handover on a busy machine.
+        // Nothing is sequenced for a parked record.
+        if echo_waits_for_writer(data_tx, record_len) {
+            if stream.pending_records.len() < max_pending_operations
+                && stream.pending_record_bytes.saturating_add(body.len()) <= max_queue_bytes
+                && reserve_m2_bytes(&queue_budget, stream, body.len())
+            {
+                stream.pending_record_bytes =
+                    stream.pending_record_bytes.saturating_add(body.len());
+                stream
+                    .pending_records
+                    .push_front((body, StreamWriteReply::Echo(response)));
+                self.http_maintenance.note_writer_held(&key, stream_id);
+            } else {
+                let _ = response.send(Err(EchoOutcome::Failure {
+                    code: "RESOURCE_EXHAUSTED",
+                    execution: "not_dispatched",
+                }));
+            }
+            return;
+        }
         let mut record = Vec::with_capacity(record_len);
         record.extend_from_slice(&record_len_u32.to_be_bytes());
         record.extend_from_slice(&body);
@@ -12308,8 +12339,8 @@ impl RelayActor {
                     // A parked body is already charged. Keep it in place
                     // until its encoding would also fit. Never return a
                     // parked record to the pump or let a FIN pass it.
-                    let needs_writer = raw
-                        && (writer.capacity()
+                    let needs_writer = if raw {
+                        writer.capacity()
                             < record_len.div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN).max(1)
                             || (matches!(response, StreamWriteReply::Http(_))
                                 && !writer.is_closed()
@@ -12317,7 +12348,10 @@ impl RelayActor {
                                     &session.queue_budget,
                                     record_len,
                                     body.len(),
-                                )));
+                                ))
+                    } else {
+                        echo_waits_for_writer(writer, record_len)
+                    };
                     let record_len = u64::try_from(record_len).ok()?;
                     Some((
                         body.len(),
@@ -12374,8 +12408,8 @@ impl RelayActor {
         }
     }
 
-    /// Retry every HTTP stream whose head record a full writer queue parked
-    /// (M6-C190), data first and then any terminal waiting behind it.  A
+    /// Retry every stream whose head record a full writer queue parked
+    /// (M6-C190, MPATH-06), data first and then any terminal waiting behind it.  A
     /// no-op when nothing is parked.  This is the explicit fleet-wide pass;
     /// ordinary command and tick paths use [`Self::retry_writer_held_http_for`]
     /// so a parked session is not rescanned once per sibling session.
