@@ -757,6 +757,46 @@ mod tests {
         assert!(!crate::config::caller_may_take(0, 0));
     }
 
+    /// LOSS-08 beside M6-C915. One caller has calls that never end on as many
+    /// exits as it can. A few calls to other exits then leave the relay nearly
+    /// full. Another caller still gets places on each of the first exits.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_calls_on_many_exits_leave_places_for_others_on_each() {
+        let limits = crate::config::RelayLimits {
+            max_pending_operations: 512,
+            max_pending_operations_per_owner: 256,
+            max_streams_per_device: 256,
+            http_open_profile: crate::HttpOpenProfile::Small256,
+            ..Default::default()
+        };
+        let relay = Arc::new(Semaphore::new(limits.max_pending_operations));
+        let registry = ScopedAdmission::for_limits(&limits, Arc::clone(&relay));
+        let take = |device: u128, principal: u128| {
+            let (relay, registry) = (Arc::clone(&relay), &registry);
+            async move {
+                let permit = relay.try_acquire_owned().ok()?;
+                let slot = registry.try_acquire(exit(device), id(principal)).await?;
+                Some((permit, slot))
+            }
+        };
+        let mut stalled = Vec::new();
+        for device in 1..=8 {
+            while let Some(call) = take(device, 100).await {
+                stalled.push(call);
+            }
+        }
+        let mut healthy = Vec::new();
+        for device in 1..=8 {
+            for call in 0..12 {
+                let place = take(device, 200).await;
+                let (held, free) = (stalled.len(), relay.available_permits());
+                healthy.push(place.unwrap_or_else(|| {
+                    panic!("exit {device}, call {call}: {held} stalled, {free} permits free")
+                }));
+            }
+        }
+    }
+
     /// One caller holds its share and fills its part of the queue. Another one
     /// still gets a slot at once, and the first gets one when its own ends.
     #[tokio::test(start_paused = true)]

@@ -796,10 +796,37 @@ impl ScopedAdmission {
 /// The places of one exit, and who holds them.
 struct ExitPlaces {
     free: Arc<Semaphore>,
-    /// Each permit holds a clone of its caller's entry, so the count of clones
-    /// is the caller's calls, whatever way one ends. Empty when exits are not
-    /// shared.
+    /// Empty when exits are not shared.
+    callers: OpenCalls,
+}
+
+/// How many calls each caller has open. Each permit holds a clone of its
+/// caller's entry, so the count of clones is the caller's calls, whatever way
+/// one ends.
+#[derive(Default)]
+struct OpenCalls {
     callers: HashMap<Uuid, Arc<()>>,
+    /// Entries after which those without calls are dropped.
+    crowded: usize,
+}
+
+impl OpenCalls {
+    fn held(&self, caller: Uuid) -> usize {
+        self.callers
+            .get(&caller)
+            .map_or(0, |calls| Arc::strong_count(calls) - 1)
+    }
+
+    /// Count one more call of `caller`.
+    fn count(&mut self, caller: Uuid) -> Arc<()> {
+        // Twice as many entries as the last walk left means that a walk costs
+        // each new caller a few steps, however many there are.
+        if self.callers.len() > self.crowded {
+            self.callers.retain(|_, calls| Arc::strong_count(calls) > 1);
+            self.crowded = 2 * self.callers.len() + 8;
+        }
+        Arc::clone(self.callers.entry(caller).or_default())
+    }
 }
 
 /// Why a caller got no place now.
@@ -815,28 +842,12 @@ impl ExitPlaces {
     fn new(places: usize) -> Self {
         Self {
             free: Arc::new(Semaphore::new(places)),
-            callers: HashMap::new(),
+            callers: OpenCalls::default(),
         }
-    }
-
-    /// Calls that `caller` has open here.
-    fn held(&self, caller: Uuid) -> usize {
-        self.callers
-            .get(&caller)
-            .map_or(0, |calls| Arc::strong_count(calls) - 1)
     }
 
     fn may_take(&self, caller: Uuid) -> bool {
-        crate::config::caller_may_take(self.held(caller), self.free.available_permits())
-    }
-
-    /// Count one more call of `caller`. `open` calls hold a place now.
-    fn count(&mut self, caller: Uuid, open: usize) -> Arc<()> {
-        // Forget callers without calls once they may be half of the entries.
-        if self.callers.len() > 2 * open + 8 {
-            self.callers.retain(|_, calls| Arc::strong_count(calls) > 1);
-        }
-        Arc::clone(self.callers.entry(caller).or_default())
+        crate::config::caller_may_take(self.callers.held(caller), self.free.available_permits())
     }
 }
 
@@ -851,6 +862,8 @@ async fn run_scoped_admission(
     let mut turns = exit_node_group::Turns::default();
     let mut waiters = waiting::Waiters::default();
     let mut scopes: HashMap<OwnerScope, ExitPlaces> = HashMap::new();
+    // The calls of each caller on all exits of this relay, when they share.
+    let mut callers = OpenCalls::default();
     // Set while a call may be waiting for a relay-wide permit to come free.
     let short = std::cell::Cell::new(false);
     loop {
@@ -897,13 +910,23 @@ async fn run_scoped_admission(
             if open < permits && shared && !exit.may_take(caller) {
                 return Err(NoPlace::Caller);
             }
+            // The same rule for the relay's own permits. Without it a caller
+            // whose calls hang on a few exits holds them all, and the rule
+            // above then closes those exits to everyone (LOSS-08).
+            if open < permits
+                && shared
+                && !crate::config::caller_may_take(callers.held(caller), relay.available_permits())
+            {
+                short.set(true);
+                return Err(NoPlace::Caller);
+            }
             let permit = Arc::clone(&exit.free)
                 .try_acquire_owned()
                 .map_err(|_| NoPlace::Exit)?;
             Ok(ScopedAdmissionPermit {
                 signal: Arc::clone(&signal),
                 permit: Some(permit),
-                caller: shared.then(|| exit.count(caller, open)),
+                caller: shared.then(|| [exit.callers.count(caller), callers.count(caller)]),
                 after_wait: None,
             })
         };
@@ -961,8 +984,8 @@ async fn run_scoped_admission(
 pub(crate) struct ScopedAdmissionPermit {
     signal: Arc<waiting::Signal>,
     permit: Option<OwnedSemaphorePermit>,
-    /// Counts this call for its caller, see [`ExitPlaces`].
-    caller: Option<Arc<()>>,
+    /// Counts this call for its caller, on its exit and on the relay.
+    caller: Option<[Arc<()>; 2]>,
     /// Held for as long as a call that waited runs.
     after_wait: Option<OwnedSemaphorePermit>,
 }

@@ -353,8 +353,8 @@ permits for calls that did not wait. The cost is that several exits with a
 backlog together run at most the other seven eighths. If one tenant has the
 relay to itself, set the reserve to `0`, or raise `max_pending_operations`.
 
-The reserve is not a limit for each tenant. One tenant can still fill the relay
-with calls to many exits that are not full.
+The reserve is not a limit for each tenant. With 64 places one tenant can still
+fill the relay with calls to many exits that are not full.
 
 With `small-256` callers share an exit. A caller is one user of the catalog. It
 gets another place only while it holds fewer than three times the places that are
@@ -363,10 +363,17 @@ more join. So a caller whose calls hang, or who sends hundreds at once, cannot
 take the exit from the others. Its further calls wait like those for a full exit,
 calls of other callers pass them, and one caller gets at most 15 of 16 waiting
 places.
-The exit's owner applies it once more to the calls that come through all relays.
+
+The same share holds for `max_pending_operations`, over all exits: 384 of 512 for
+one caller. Without it a caller whose calls hang on three or four exits would hold
+every permit of the relay.
+
+The exit's owner applies the share of the exit once more to the calls that come through all relays.
 No running call is ended. Set `share_exit_between_callers = false` where one
 account makes the calls of many people, for example a gateway in front of the
-relay. Calls through [public addresses](public-services.md) are not counted this
+relay. A caller that opens a connection for each call can still use up
+`listener_max_connections`, which counts before the relay knows who calls. Set it
+well above `max_pending_operations`. Calls through [public addresses](public-services.md) are not counted this
 way, because all their clients are one catalog user, and the edge has a limit for
 each client.
 
