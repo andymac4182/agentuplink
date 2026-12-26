@@ -28,6 +28,7 @@ basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = clientAuth
 subjectAltName = DNS:t3-connect-cloudfront.invalid
+authorityKeyIdentifier = keyid:always
 EOF
 for key in ca client; do
     openssl ecparam -genkey -name prime256v1 -noout -out "$key.ec"
@@ -35,7 +36,10 @@ for key in ca client; do
 done
 openssl req -new -x509 -sha256 -config openssl.cnf -extensions ca -days "$days" \
     -key ca-key.pem -out ca.pem
-openssl req -new -sha256 -config openssl.cnf -key client-key.pem -out client.csr
+# A subject of its own.  OpenSSL 4.1 takes a certificate that names itself as
+# its issuer for a self-signed one, and refuses it.
+openssl req -new -sha256 -config openssl.cnf -key client-key.pem -out client.csr \
+    -subj '/CN=Agent Uplink T3 Connect CloudFront client'
 openssl x509 -req -sha256 -in client.csr -CA ca.pem -CAkey ca-key.pem \
     -set_serial "0x$(openssl rand -hex 8)" -days "$days" \
     -extfile openssl.cnf -extensions client -out client.pem 2>/dev/null

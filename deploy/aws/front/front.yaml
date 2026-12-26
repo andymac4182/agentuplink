@@ -1,0 +1,174 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One CloudFront front for every shard of Agent Uplink, in us-east-1. Customers are added with customer.yaml.
+Metadata:
+  com.aws.cloudformation.Context:
+    ref:
+      - at: deploy/aws/front/README.md
+        has: The runbook, its costs and what is not proven.
+      - at: docs/shards.md
+        has: What a shard is.
+    must:
+      - Never put a private key, client secret or token in this stack.
+
+Parameters:
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: The public Route 53 zone of PublicDomain.
+  PublicDomain:
+    Type: String
+    MinLength: 3
+    MaxLength: 180
+    AllowedPattern: '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+    Description: What customers' names are below, for example t3.example.com. The same as public.domain at every shard.
+  ShardDomain:
+    Type: String
+    MinLength: 3
+    MaxLength: 44
+    AllowedPattern: '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+    Description: What the shards' own names are below, for example shards.example.com. CloudFront reaches a shard at origin.SHARD.ShardDomain, which may have 64 characters.
+  OriginClientCertificateArn:
+    Type: String
+    AllowedPattern: 'arn:aws:acm:us-east-1:[0-9]{12}:certificate/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    Description: The client certificate that every shard accepts, as t3-origin.sh imports one.
+  Port:
+    Type: Number
+    Default: 9444
+    MinValue: 1024
+    MaxValue: 65535
+    Description: The port of every shard for CloudFront. No address contains it.
+  PassHost:
+    Type: String
+    AllowedValues: ['yes', 'no']
+    Default: 'yes'
+    Description: For the trial alone. With no, a shard is told its own name in place of the customer's, which no relay can use, and no function is needed.
+
+Conditions:
+  PassesHost: !Equals [!Ref PassHost, 'yes']
+
+Resources:
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: A distribution of this kind takes its TLS settings from here. A customer's own certificate goes before it.
+    Properties:
+      DomainName: !Sub '*.${PublicDomain}'
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Sub '*.${PublicDomain}'
+          HostedZoneId: !Ref HostedZoneId
+
+  ShardName:
+    Type: AWS::CloudFront::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The relay needs the customer's Host, and CloudFront then asks the shard for a certificate for that Host. A shard has one for its own name alone, so this says which name to ask for and to accept. Without it every answer is 502.
+        must:
+          - Set no hostHeader and no domainName. The customer's Host and the template's origin stay as they are.
+    Properties:
+      Name: !Sub '${AWS::StackName}-shard-name'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: The name on the shard's certificate
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        import cf from 'cloudfront';
+
+        function handler(event) {
+            const shard = cf.distributionTenant.parameters.get('shard');
+            const name = 'origin.' + shard + '.${ShardDomain}';
+            cf.updateRequestOrigin({ sni: name, allowedCertificateNames: [name] });
+            return event.request;
+        }
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: The template of every customer's front. Which shard a customer is on is the one value that differs.
+        must:
+          - Keep managed CachingDisabled on every behavior. Responses belong to one person, and it is also what stops one viewer's response from answering another's request.
+          - Keep the managed AllViewer policy. The relay routes by Host, checks Origin and Sec-Fetch-Site, and needs cookies, queries and the Authorization header.
+          - Let no function change X-Forwarded-For. The relay believes its last address.
+    Properties:
+      DistributionConfig:
+        Comment: Agent Uplink shards
+        Enabled: true
+        ConnectionMode: tenant-only
+        TenantConfig:
+          ParameterDefinitions:
+            - Name: shard
+              Definition:
+                StringSchema:
+                  Comment: The shard that has the customer
+                  Required: true
+        HttpVersion: http2
+        ViewerCertificate:
+          AcmCertificateArn: !Ref Certificate
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        Origins:
+          - Id: Shard
+            DomainName: !Join ['', ['origin.{{shard}}.', !Ref ShardDomain]]
+            # Another attempt would repeat a proof that counts once.
+            ConnectionAttempts: 1
+            CustomOriginConfig:
+              HTTPSPort: !Ref Port
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              # The most there is. It is the longest silence in a response.
+              OriginReadTimeout: 120
+              # Less than the 30 seconds after which the relay closes.
+              OriginKeepaliveTimeout: 20
+              OriginMtlsConfig:
+                ClientCertificateArn: !Ref OriginClientCertificateArn
+        DefaultCacheBehavior:
+          TargetOriginId: Shard
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: false
+          # AWS managed CachingDisabled
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          # AWS managed AllViewer, or for the trial AllViewerExceptHostHeader
+          OriginRequestPolicyId: !If
+            - PassesHost
+            - 216adef6-5c7f-47e4-b989-5492eafa07d3
+            - b689b0a8-53d0-40ab-baf2-68738e2966ac
+          FunctionAssociations: !If
+            - PassesHost
+            - - EventType: viewer-request
+                FunctionARN: !GetAtt ShardName.FunctionARN
+            - !Ref AWS::NoValue
+        # CloudFront would otherwise repeat an error for ten seconds.
+        CustomErrorResponses:
+          - { ErrorCode: 400, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 403, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 404, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 405, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 414, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 416, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 500, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 501, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 502, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 503, ErrorCachingMinTTL: 0 }
+          - { ErrorCode: 504, ErrorCachingMinTTL: 0 }
+
+  ConnectionGroup:
+    Type: AWS::CloudFront::ConnectionGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Where customers' DNS records lead. Moving a customer to another shard changes none of them.
+    Properties:
+      Name: !Sub '${AWS::StackName}'
+      Enabled: true
+      Ipv6Enabled: true
+
+Outputs:
+  DistributionId:
+    Value: !Ref Distribution
+  ConnectionGroupId:
+    Value: !GetAtt ConnectionGroup.Id
+  RoutingEndpoint:
+    Description: What customers' names lead to
+    Value: !GetAtt ConnectionGroup.RoutingEndpoint

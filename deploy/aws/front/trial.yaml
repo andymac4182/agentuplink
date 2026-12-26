@@ -1,0 +1,151 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Two stand-in shards for a few hours, to see what CloudFront does in front of shards. Delete it the same day.
+Metadata:
+  com.aws.cloudformation.Context:
+    ref:
+      - at: deploy/aws/front/README.md
+        has: The steps, the cost and what each answer decides.
+    must:
+      - Hold nothing of anyone's. The hosts run trial.py and nothing else.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: A public subnet of the VPC.
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+  ShardDomain:
+    Type: String
+    AllowedPattern: '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
+    Description: The ShardDomain of the trial's front.yaml, a name nothing uses.
+  CloudFrontPrefixListId:
+    Type: String
+    AllowedPattern: 'pl-[0-9a-f]{8,17}'
+    Description: The managed list com.amazonaws.global.cloudfront.origin-facing.
+  CheckFrom:
+    Type: String
+    AllowedPattern: '([0-9]{1,3}\.){3}[0-9]{1,3}/32'
+    Description: The address of the machine that runs trial.sh, which looks at the stand-ins without CloudFront.
+  OriginClientCa:
+    Type: String
+    MaxLength: 2000
+    AllowedPattern: '[A-Za-z0-9+/=]+'
+    Description: The T3_ORIGIN_CA value that t3-origin.sh prints. It is no secret.
+  SourceCommit:
+    Type: String
+    AllowedPattern: '[0-9a-f]{40}'
+    Description: The commit of the public repository to take trial.py from.
+  SourceSha256:
+    Type: String
+    AllowedPattern: '[0-9a-f]{64}'
+    Description: The SHA-256 of trial.py there.
+  LetsEncryptTerms:
+    Type: String
+    AllowedValues: [accepted]
+    Description: Whoever deploys this accepts the terms of Let's Encrypt for the two names. There is no default.
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+
+Resources:
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Stand-in shards for the CloudFront trial
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: The stand-ins, from CloudFront
+          IpProtocol: tcp
+          FromPort: 9444
+          ToPort: 9444
+          SourcePrefixListId: !Ref CloudFrontPrefixListId
+        - Description: The stand-ins, from the machine that runs the trial
+          IpProtocol: tcp
+          FromPort: 9444
+          ToPort: 9444
+          CidrIp: !Ref CheckFrom
+        - Description: The proof for the certificate. Nothing listens there afterwards.
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  Template:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: t4g.nano
+        MetadataOptions: { HttpTokens: required, InstanceMetadataTags: enabled }
+        InstanceInitiatedShutdownBehavior: terminate
+        # How trial.sh sees at the end that no disk is left.
+        TagSpecifications:
+          - ResourceType: volume
+            Tags: [{ Key: Trial, Value: front-trial }]
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            SubnetId: !Ref SubnetId
+            Groups: [!Ref SecurityGroup]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/sh
+            set -eu
+            test "${LetsEncryptTerms}" = accepted
+            # Gone after six hours, also if nobody deletes the stack.  The
+            # console output shows the time.
+            shutdown -h +360
+            shutdown --show || true
+            metadata=http://169.254.169.254/latest
+            token=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' "$metadata/api/token")
+            shard=$(curl -fsS -H "X-aws-ec2-metadata-token: $token" "$metadata/meta-data/tags/instance/Shard")
+            name=origin.$shard.${ShardDomain}
+            apt-get update -q
+            apt-get install -yq --no-install-recommends ca-certificates curl certbot
+            curl -fsS -o /root/trial.py "https://raw.githubusercontent.com/andymac4182/agentuplink/${SourceCommit}/deploy/aws/front/trial.py"
+            echo "${SourceSha256}  /root/trial.py" | sha256sum -c
+            echo "${OriginClientCa}" | base64 -d >/root/ca.pem
+            # The record for this host is made after the host.
+            for attempt in 1 2 3 4; do
+                sleep 60
+                certbot certonly --standalone --non-interactive --agree-tos \
+                    --register-unsafely-without-email -d "$name" && break
+            done
+            # The certificate stays good without the account that asked for it.
+            certbot unregister --non-interactive && echo "trial: certificate account closed"
+            exec python3 -I /root/trial.py shard --name "$shard" --client-ca /root/ca.pem \
+                --chain "/etc/letsencrypt/live/$name/fullchain.pem" \
+                --key "/etc/letsencrypt/live/$name/privkey.pem"
+
+  First:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Template
+        Version: !GetAtt Template.LatestVersionNumber
+      Tags: [{ Key: Shard, Value: one }]
+  Second:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref Template
+        Version: !GetAtt Template.LatestVersionNumber
+      Tags: [{ Key: Shard, Value: two }]
+  FirstRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub 'origin.one.${ShardDomain}'
+      Type: A
+      TTL: '60'
+      ResourceRecords: [!GetAtt First.PublicIp]
+  SecondRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub 'origin.two.${ShardDomain}'
+      Type: A
+      TTL: '60'
+      ResourceRecords: [!GetAtt Second.PublicIp]

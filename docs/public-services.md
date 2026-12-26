@@ -109,6 +109,15 @@ only the terminator can reach, and set `client_ip_header` to the header it puts
 the client's address in. The terminator must pass WebSockets through and keep
 the `Host` header. For CloudFront, see [Behind CloudFront](#behind-cloudfront).
 
+Two more settings are for several servers that share a domain, with something in
+front that sends each tenant's names to the one that has it. See
+[Shards](shards.md):
+
+| Setting | What it does |
+| --- | --- |
+| `relay_name` | The host name that connectors open their sessions at, instead of `relay.example.com`. It leads to this server alone. |
+| `nested_addresses` | With `true`, an address is `<name>.<tenant>.example.com` instead of `<name>--<tenant>.example.com`, so one wildcard covers all of a tenant's. The other form goes on working. It needs DNS and a certificate for `*.<tenant>.example.com`, for each tenant. Apps show the new form once a machine is linked again. |
+
 ### A tenant
 
 A tenant is a group of people with their own address, sign-in, keys and devices.
@@ -299,7 +308,10 @@ What CloudFront changes. T3 Code is the example, because it was tried:
 | `add`, `update` `--config … --tenant FILE` | Adds a tenant, or replaces its settings. `update` also makes the relay read the secret files again. |
 | `suspend`, `resume` `--config … --label NAME` | Stops and starts serving a tenant. Its devices keep their addresses. |
 | `remove --config … --label NAME` | Deletes a suspended tenant with every account, address and session. |
-| `list --config …` | Shows every tenant with its state and address. |
+| `export --config … --label NAME --out FILE` | Writes a suspended tenant with its keys and records to a file, for [another server](shards.md#move-a-customer). This one no longer serves it. |
+| `import --config … --in FILE` | Takes it in, suspended. Run it at every relay of a cluster. |
+| `take-back --config … --label NAME` | Serves an exported tenant here again, when it was not resumed elsewhere. |
+| `list --config …` | Shows every tenant: its label, state, address, ID and number of addresses. |
 | `addresses --config … --label NAME` | Shows the addresses in a tenant, their owners and who may open them. |
 | `remove-address --config … --label NAME --name ADDRESS` | Ends an address and revokes its device. |
 | `invite --config … --label NAME --person NAME [--email ADDRESS]` | Prints a link that adds one passkey for a person, new or known. A newer link replaces it. |
