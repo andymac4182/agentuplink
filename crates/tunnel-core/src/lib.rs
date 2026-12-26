@@ -6,4 +6,4 @@
 
 pub mod config;
 
-pub use config::{ClientConfig, ConfigError, RelayConfig, RotationConfig};
+pub use config::{ConfigError, RotationConfig};

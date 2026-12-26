@@ -286,7 +286,9 @@ async fn socket_pair() -> (ClientWebSocket, WebSocketStream<TcpStream>) {
         let stream = client.connect(address).await.expect("connect");
         tokio_tungstenite::client_async(
             format!("ws://{address}"),
-            tokio_tungstenite::MaybeTlsStream::Plain(stream),
+            tokio_tungstenite::MaybeTlsStream::Plain(
+                tunnel_tcp_start::TcpStart::default().wrap(stream),
+            ),
         )
         .await
         .expect("client handshake")

@@ -5,7 +5,7 @@ or Cargo patches.** Enabling the [MASQUE client](device-transports.md)
 or embedding a relay requires [three root overrides](#distribution). To build a smaller endpoint, start with
 `tunnel-protocol` and choose the supporting libraries below.
 
-The workspace has 40 members. Six libraries separate device signing, identity,
+The workspace has 45 members. Six libraries separate device signing, identity,
 authority values, device-side computer-use dispatch, CONNECT-UDP and direct
 service calling
 from the runtimes and fixtures. HTTP profiles and filesystem records now
@@ -33,8 +33,7 @@ fit together and where each service crosses the private HTTP/3 link.
 | A T3 Connect server or client | [`t3-connect`](../crates/t3-connect/src/lib.rs) is such an adapter. Its `contract` module has T3 Code's wire types, signed tokens and DPoP proofs. | As above. |
 
 [`tunnel-core`](../crates/tunnel-core/src/lib.rs) is a small configuration
-library. It holds the bootstrap `ClientConfig` and `RelayConfig`, rotation
-settings and socket counts. The production configurations live with their
+library. It holds the rotation settings. The production configurations live with their
 runtimes. Adding every shared type to core would force a codec user to carry
 TOML parsing and couple unrelated release decisions. For relay or MASQUE builds outside
 this workspace, include the [transport patches](#distribution).

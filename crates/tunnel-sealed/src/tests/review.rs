@@ -93,9 +93,14 @@ async fn an_approval_is_announced_after_a_restart() {
 /// at once.  Whichever of the two uses it, the other is the same app.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_is_not_told_that_it_used_its_own_invite() {
+    // Few at once: with all 200 the slowest one takes as long as the test, and
+    // on a slow disk that is more than a machine waits for an app.
+    let few = Arc::new(tokio::sync::Semaphore::new(16));
     let mut rounds = tokio::task::JoinSet::new();
     for round in 0..200 {
+        let few = few.clone();
         rounds.spawn(async move {
+            let _one = few.acquire_owned().await.unwrap();
             let home = Home::new().await;
             let (invite, key) = (home.invite(), AppKey::generate().unwrap());
             let come = |after, key| {

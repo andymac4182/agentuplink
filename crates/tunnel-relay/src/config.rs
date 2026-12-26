@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{OidcVerifier, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{HttpWindow, congestion::MasqueCongestion};
+use tunnel_tcp_start::{Mode, TcpStart};
 use tunnel_transport::PeerCarrier;
 
 use crate::redis_connection::RedisTlsMaterialPaths;
@@ -537,46 +538,27 @@ impl PrivateEndpointPolicyConfig {
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     pub deployment_id: String,
-    #[serde(alias = "peer_udp_bind", alias = "private_peer_bind")]
     pub peer_bind: SocketAddr,
-    #[serde(alias = "peer_cert_chain", alias = "peer_certificate")]
+    #[serde(alias = "peer_certificate")]
     pub peer_tls_cert_chain: PathBuf,
-    #[serde(alias = "peer_private_key", alias = "peer_key")]
+    #[serde(alias = "peer_key")]
     pub peer_tls_private_key: PathBuf,
-    #[serde(alias = "peer_client_ca", alias = "peer_ca")]
+    #[serde(alias = "peer_ca")]
     pub peer_tls_client_ca: PathBuf,
 
     /// At least one operator-installed public-key or trust-bundle path is
     /// required.  Both may be supplied during a signer rotation overlap.
-    #[serde(
-        default,
-        alias = "membership_signer_public_key",
-        alias = "membership_public_key_path"
-    )]
+    #[serde(default)]
     pub membership_signer_public_key_path: Option<PathBuf>,
     /// Identifier paired with the raw/hex public key at
     /// `membership_signer_public_key_path`.  A trust document containing
     /// named keys does not need this field.
-    #[serde(
-        default,
-        alias = "membership_signer_public_key_id",
-        alias = "membership_publisher_key_id"
-    )]
+    #[serde(default)]
     pub membership_signer_key_id: Option<String>,
-    #[serde(
-        default,
-        alias = "membership_signer_trust_bundle",
-        alias = "membership_signer_trust_bundle_path",
-        alias = "membership_trust_bundle_path"
-    )]
+    #[serde(default)]
     pub membership_signer_trust_path: Option<PathBuf>,
 
-    #[serde(alias = "checkpoint_authority_url")]
     pub checkpoint_authority_endpoint: String,
-    #[serde(
-        alias = "checkpoint_authority_trust_bundle",
-        alias = "checkpoint_authority_trust_bundle_path"
-    )]
     pub checkpoint_authority_trust_path: PathBuf,
 
     /// Optional HTTPS client identity, separate from membership signing trust.
@@ -588,47 +570,30 @@ pub struct ClusterConfig {
 
     /// Required local high-water fence file.  The relay opens this path in
     /// persisted cluster mode and never silently creates an empty state.
-    #[serde(
-        alias = "membership_state_path",
-        alias = "membership_version_state_file"
-    )]
     pub membership_version_state_path: PathBuf,
 
-    #[serde(
-        default,
-        alias = "private_endpoint_policy",
-        alias = "signed_endpoint_policy"
-    )]
+    #[serde(default)]
     pub endpoint_policy: PrivateEndpointPolicyConfig,
 
     /// When present, the cluster section repeats the top-level node identity
     /// and is checked against it.  Omitting it uses the existing `node_id`
     /// field, avoiding a breaking change to M1/M2 configuration.
-    #[serde(default, alias = "node_identity")]
+    #[serde(default)]
     pub node_id: Option<String>,
 
     /// Bounds from the M7 membership and peer contracts.  They are exposed as
     /// seconds so the TOML representation stays simple and deterministic.
     #[serde(default = "default_membership_record_lifetime_seconds")]
     pub membership_record_lifetime_seconds: u64,
-    #[serde(
-        default = "default_membership_refresh_seconds",
-        alias = "membership_refresh_interval_seconds"
-    )]
+    #[serde(default = "default_membership_refresh_seconds")]
     pub membership_refresh_seconds: u64,
-    #[serde(
-        default = "default_membership_reconcile_seconds",
-        alias = "membership_revalidation_seconds"
-    )]
+    #[serde(default = "default_membership_reconcile_seconds")]
     pub membership_reconcile_seconds: u64,
     #[serde(default = "default_peer_idle_timeout_seconds")]
     pub peer_idle_timeout_seconds: u64,
     #[serde(default = "default_peer_drain_timeout_seconds")]
     pub peer_drain_timeout_seconds: u64,
-    #[serde(
-        default = "default_checkpoint_timeout_seconds",
-        alias = "checkpoint_request_timeout_seconds"
-    )]
+    #[serde(default = "default_checkpoint_timeout_seconds")]
     pub checkpoint_timeout_seconds: u64,
     #[serde(default = "default_cluster_clock_skew_seconds")]
     pub max_clock_skew_seconds: u64,
@@ -1081,6 +1046,12 @@ pub struct ServeConfig {
     /// (default) or the opt-in `"bbr"`.
     #[serde(default)]
     pub device_masque_congestion: MasqueCongestion,
+    /// How accepted TCP device sockets start: `"system"` (default) or the
+    /// opt-in `"until-loss"`, which keeps a socket of a long link on Reno
+    /// until its first confirmed loss. Linux only
+    /// (docs/long-distance-links.md).
+    #[serde(default)]
+    pub device_tcp_slow_start: Mode,
     /// Opt in to CloudFront viewer mTLS passthrough on the device listener.
     /// The origin connection uses a second, pinned client identity.
     #[serde(default)]
@@ -1855,6 +1826,13 @@ impl ServeConfig {
                 "device_masque_congestion requires device_masque = true",
             ));
         }
+        if self.device_tcp_slow_start != Mode::System
+            && (self.embedded.is_some() || !self.has_own_listeners())
+        {
+            return Err(ConfigError::Invalid(
+                "device_tcp_slow_start requires the relay's own device listener",
+            ));
+        }
         let own_listeners = self.has_own_listeners();
         if own_listeners && (self.oidc_issuer.trim().is_empty() || self.oidc_audience.is_empty())
             || self.redis_namespace.trim().is_empty()
@@ -2212,6 +2190,7 @@ impl ServeConfig {
             },
             device: tunnel_transport::AcceptedSocketOptions {
                 capacity,
+                tcp_start: TcpStart::new(self.device_tcp_slow_start),
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             http_forward: self
@@ -2233,8 +2212,8 @@ impl ServeConfig {
 
     /// Start both listener roles after the caller has constructed the durable
     /// catalog and OIDC verifier.  This helper is intentionally separate from
-    /// `check-config`; no command silently starts networking while checking a
-    /// file.
+    /// `check-serve-config`; no command silently starts networking while
+    /// checking a file.
     pub async fn start(
         &self,
         options: RelayOptions,
@@ -3022,6 +3001,47 @@ consumer_tls_private_key = "consumer-key.pem"
         ] {
             assert!(cluster(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn device_tcp_slow_start_is_opt_in_and_needs_the_own_listener() {
+        for text in [
+            valid_toml().to_owned(),
+            format!("device_tcp_slow_start = \"system\"\n{}", valid_toml()),
+        ] {
+            let config = ServeConfig::parse(&text).unwrap();
+            assert_eq!(config.device_tcp_slow_start, Mode::System);
+            let options = config.listener_options().unwrap();
+            assert!(!options.device.tcp_start.is_configured());
+        }
+        let on = format!("device_tcp_slow_start = \"until-loss\"\n{}", valid_toml());
+        let options = ServeConfig::parse(&on).unwrap().listener_options().unwrap();
+        assert!(options.device.tcp_start.is_configured());
+        assert!(!options.consumer.tcp_start.is_configured());
+        assert!(ServeConfig::parse(&on.replace("until-loss", "reno")).is_err());
+        let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
+        let error = ServeConfig::parse(&format!(
+            "device_tcp_slow_start = \"until-loss\"\n{embedded}"
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("device_tcp_slow_start"),
+            "{error}"
+        );
+    }
+
+    /// A relay with `[public]` alone has no device listener.
+    #[cfg(feature = "public")]
+    #[test]
+    fn device_tcp_slow_start_is_refused_with_public_alone() {
+        let public = include_str!("../../../examples/public-relay.toml");
+        ServeConfig::parse(public).expect("the example");
+        let on = format!("device_tcp_slow_start = \"until-loss\"\n{public}");
+        let error = ServeConfig::parse(&on).unwrap_err();
+        assert!(
+            error.to_string().contains("device_tcp_slow_start"),
+            "{error}"
+        );
     }
 
     fn origin_profile(pins: &str) -> String {
@@ -4629,5 +4649,48 @@ profiles = ["http-proxy-v1"]
             cluster.checkpoint_authority_client_private_key.as_deref(),
             Some(Path::new("client.key"))
         );
+    }
+
+    /// Second spellings of `[cluster]` settings, which nothing shipped or
+    /// documented used, are refused by name instead of read or ignored.
+    #[test]
+    fn a_removed_cluster_setting_name_is_refused_by_name() {
+        let input = include_str!("../../../examples/m7-cluster-relay.toml");
+        ServeConfig::parse(input).expect("the example is valid");
+        for name in [
+            "peer_udp_bind",
+            "private_peer_bind",
+            "peer_cert_chain",
+            "peer_private_key",
+            "peer_client_ca",
+            "membership_signer_public_key",
+            "membership_public_key_path",
+            "membership_signer_public_key_id",
+            "membership_publisher_key_id",
+            "membership_signer_trust_bundle",
+            "membership_signer_trust_bundle_path",
+            "membership_trust_bundle_path",
+            "checkpoint_authority_url",
+            "checkpoint_authority_trust_bundle",
+            "checkpoint_authority_trust_bundle_path",
+            "membership_state_path",
+            "membership_version_state_file",
+            "private_endpoint_policy",
+            "signed_endpoint_policy",
+            "node_identity",
+            "membership_refresh_interval_seconds",
+            "membership_revalidation_seconds",
+            "checkpoint_request_timeout_seconds",
+        ] {
+            let error = ServeConfig::parse(
+                &input.replace("\n[cluster]\n", &format!("\n[cluster]\n{name} = \"x\"\n")),
+            )
+            .expect_err(name)
+            .to_string();
+            assert!(
+                error.contains(&format!("unknown field `{name}`")),
+                "{name}: {error}"
+            );
+        }
     }
 }
