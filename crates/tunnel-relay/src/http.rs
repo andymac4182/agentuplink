@@ -6036,6 +6036,12 @@ struct DataSocketTask {
     cleanup: TerminalCleanupGuard,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often a data socket of this test has gone quiet.
+    static TIMES_QUIET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a data socket has no filler to write, and none of its writes needs
 /// a limit. Only an event of the socket itself changes that again.
 fn warm_rests(warm: Option<&warm::WarmSocket>) -> bool {
@@ -6077,6 +6083,8 @@ impl DataSocketTask {
 
     /// Wait for the next event, and hold nothing but the wait.
     async fn quiet(&mut self) -> DataEvent {
+        #[cfg(test)]
+        TIMES_QUIET.with(|times| times.set(times.get() + 1));
         let registration = &mut self.registration;
         tokio::select! {
             () = registration.ended.cancelled() => DataEvent::Ended,
@@ -6120,6 +6128,8 @@ impl DataSocketTask {
         // socket.
         let mut after_frames = None;
         // Keepalives alone don't keep the task busy.
+        let mut awake = false;
+        // Whether something has moved since the last look.
         let mut moved = false;
         let mut looks = tokio::time::interval_at(
             tokio::time::Instant::now() + DATA_QUIET_AFTER,
@@ -6129,7 +6139,7 @@ impl DataSocketTask {
         loop {
             let event = match woken.take() {
                 Some(event) => event,
-                None if !moved
+                None if !awake
                     && warm_rests(warm.as_deref())
                     && after_batch.is_none()
                     && after_frames.is_none() =>
@@ -6160,7 +6170,10 @@ impl DataSocketTask {
                 },
             };
             match event {
-                DataEvent::Look => moved = false,
+                DataEvent::Look => {
+                    awake = moved;
+                    moved = false;
+                }
                 DataEvent::Ended => {
                     let close = send_device_socket(socket, Message::Close(None));
                     *write_abandoned = !warm::within_limit(close).await;
@@ -6175,7 +6188,7 @@ impl DataSocketTask {
                         Some(Ok(Message::Binary(bytes)))
                             if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN =>
                         {
-                            moved = true;
+                            (awake, moved) = (true, true);
                             if let Some(warm) = warm.as_mut() {
                                 deliver(warm.inbound(&bytes), bytes).await;
                                 continue;
@@ -6226,7 +6239,7 @@ impl DataSocketTask {
                     }
                 }
                 DataEvent::Outbound(outbound) => {
-                    moved = true;
+                    (awake, moved) = (true, true);
                     // Both can be ready at once. Nothing that was queued counts
                     // any more, a barrier least of all: it would vouch for frames
                     // that were never written.
