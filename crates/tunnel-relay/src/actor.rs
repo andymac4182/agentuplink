@@ -4962,12 +4962,14 @@ struct RotationRuntime {
     /// The size of the phase message that the control queue refused last, so
     /// that it is built again only when it fits. Every inbound frame asks.
     refused_control_bytes: Option<usize>,
-    pending_ticket: Option<PendingCatalogTicket>,
+    /// Boxed, like `recovery`: no quiet session has either, and the two were
+    /// half of what this state takes for each exit.
+    pending_ticket: Option<Box<PendingCatalogTicket>>,
     journal: ControlJournal,
     /// The carrier has closed and writes are frozen. No recovery roster
     /// exists until all earlier OPENs have an outcome on the control FIFO.
     pending_recovery: Option<Box<PendingRecovery>>,
-    recovery: Option<RecoveryRuntime>,
+    recovery: Option<Box<RecoveryRuntime>>,
     /// Last attempt proof retained through COMPLETE for bounded diagnostics.
     /// It is captured with the exact drain set at COMMIT, then latched with
     /// both old-carrier closure bits before the pure state clears its attempt.
@@ -13751,14 +13753,14 @@ impl RelayActor {
                 &attempt.new_connection_id,
                 &catalog_purpose,
             );
-            rotation.pending_ticket = Some(PendingCatalogTicket {
+            rotation.pending_ticket = Some(Box::new(PendingCatalogTicket {
                 attempt: attempt.clone(),
                 purpose: DataAttachmentPurpose::RotationCandidate,
                 catalog_purpose,
                 binding_digest,
                 reply_to: reply_to.clone().unwrap_or_default(),
                 request,
-            });
+            }));
             rotation.attempt = Some(attempt.clone());
             rotation.completed_rotation_diagnostics = None;
             rotation.snapshot_id.clear();
@@ -14531,7 +14533,7 @@ impl RelayActor {
         rotation.snapshot_id = snapshot_id;
         rotation.prepare_message_id = begin_id.clone();
         rotation.last_message_id = begin_id;
-        rotation.recovery = Some(RecoveryRuntime {
+        rotation.recovery = Some(Box::new(RecoveryRuntime {
             episode_id: local_closed.episode_id.clone(),
             attempt_no: 1,
             episode_deadline_ms,
@@ -14552,7 +14554,7 @@ impl RelayActor {
             deferred_frames: VecDeque::new(),
             deferred_bytes: 0,
             unclassified_frames: VecDeque::new(),
-        });
+        }));
         for (permit, item) in permits.zip(items) {
             permit.send(ControlOutbound::Text(item));
             budget.pressure().record_control_enqueue();
@@ -14890,7 +14892,7 @@ impl RelayActor {
             rotation.peer_message_id.clear();
             Self::clear_phase_message_ids(rotation);
             rotation.snapshot_id = roster.snapshot_id.clone();
-            rotation.recovery = Some(RecoveryRuntime {
+            rotation.recovery = Some(Box::new(RecoveryRuntime {
                 episode_id: previous_episode_id,
                 attempt_no,
                 episode_deadline_ms: previous_deadline,
@@ -14911,7 +14913,7 @@ impl RelayActor {
                 deferred_frames: VecDeque::new(),
                 deferred_bytes: 0,
                 unclassified_frames: VecDeque::new(),
-            });
+            }));
             if let Ok(journal) = ControlJournal::new(
                 tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
                 journal_bytes,
@@ -17565,14 +17567,14 @@ impl RelayActor {
                     })
                     .is_ok()
             {
-                rotation.pending_ticket = Some(PendingCatalogTicket {
+                rotation.pending_ticket = Some(Box::new(PendingCatalogTicket {
                     attempt: attempt.clone(),
                     purpose,
                     catalog_purpose,
                     binding_digest: binding_digest.clone(),
                     reply_to: closed.message_id.clone(),
                     request: None,
-                });
+                }));
             } else {
                 return;
             }
@@ -34053,8 +34055,8 @@ mod stream_identity_tests {
         session.rotation = Some(rotation);
     }
 
-    pub(super) fn test_recovery_runtime(now: u64, stream_id: u64) -> RecoveryRuntime {
-        RecoveryRuntime {
+    pub(super) fn test_recovery_runtime(now: u64, stream_id: u64) -> Box<RecoveryRuntime> {
+        Box::new(RecoveryRuntime {
             episode_id: "recovery-episode".to_owned(),
             attempt_no: 1,
             episode_deadline_ms: now.saturating_add(20_000),
@@ -34075,7 +34077,7 @@ mod stream_identity_tests {
             deferred_frames: VecDeque::new(),
             deferred_bytes: 0,
             unclassified_frames: VecDeque::new(),
-        }
+        })
     }
 
     fn attach_ready_recovery_candidate(actor: &mut RelayActor, key: &SessionKey) -> (u64, String) {
@@ -34298,14 +34300,14 @@ mod stream_identity_tests {
             desired_interval_ms: None,
             reason: Some("data_loss".to_owned()),
         };
-        rotation.pending_ticket = Some(super::PendingCatalogTicket {
+        rotation.pending_ticket = Some(Box::new(super::PendingCatalogTicket {
             attempt: attempt.clone(),
             purpose: DataAttachmentPurpose::RotationCandidate,
             catalog_purpose: "rotation-candidate".to_owned(),
             binding_digest: "bounded-test-binding".to_owned(),
             reply_to: "client-request-loss-race".to_owned(),
             request: Some(ControlMessage::RotateRequest(request.clone())),
-        });
+        }));
         let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         if let Some(session) = actor.sessions.get_mut(&key.scope()) {
             session.profile = super::RuntimeProfile::M2;
