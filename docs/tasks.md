@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T05:57:12+10:00
+Last updated: 2026-12-27T06:47:05+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -5519,3 +5519,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T05:56:56+10:00 | PERF-06 | implementation and regression | An outdated cleanup could delete an active thread after a concurrent delete. The isolated Redis case failed before the capacity check and passed after it. A refresh keeps its raw value. Warm activity updates count fields in the commit. Each export turn keeps at most one value and uses Redis 7 PEXPIRETIME to preserve the absolute deadline. |
 | 2026-12-27T05:57:12+10:00 | PERF-07 | fixture and regression | Keep flow-control settings when selecting QUIC experiments. Check upload and reply lengths, time only the requested call window and record late samples separately. The link simulator dropped IP packets over 1,536 bytes without reporting them. Its replacement passed 20,000 threaded packets and boundary cases on macOS and Linux. Live loopback ran 72 balanced phase rows across three carriers plus nine UDP path controls. Linux TUN runs remain separate. |
 | 2026-12-27T05:57:12+10:00 | PERF-05 | implementation and comparison | Share RESP2 framing in mesh-redis. Bound publication, waiter cancellation and retained replies. Preserve wire order across grouped and scripted calls. Both clients passed the same 78 contract cases. The [common harness](../tests/redis-transport-contract/race/README.md) can interleave like cells across backend orders. Time variation in the first six rounds warrants adjacent comparisons and delayed hosts. |
+| 2026-12-27T06:47:05+10:00 | PERF-05 | verification | Fragmented mixed bulk arrays now reuse a validated payload boundary. The existing instruction caps caught 10,835 and 170,047 instructions at 32 and 514 fields with 17-byte splits. The same optimized checks measured 7,778 and 118,161 on the local arm64 host. Both pinned and 1.95 release checks pass. Verified the matching transport fixtures, real Redis cases, incomplete headers, invalid terminators, nested arrays, and command deadlines. Repeat the head-to-head throughput comparison under isolated load before choosing a client. |

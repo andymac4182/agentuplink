@@ -393,8 +393,25 @@ impl Decoder {
     fn scan<'a>(&mut self, src: &'a [u8]) -> Result<Option<(Frame<'a>, usize)>, Error> {
         loop {
             // A complete bulk header gives us an absolute wake-up position.
-            if self.bulk_end > src.len() {
-                return Ok(None);
+            if self.bulk_end != 0 {
+                if self.bulk_end > src.len() {
+                    return Ok(None);
+                }
+                // A mixed array needs only the end of an already checked
+                // bulk. Its header and extent were validated before pausing.
+                // Leave standalone values, first children and equal runs
+                // to the ordinary paths that also derive their layout.
+                if self.array.stride == 0 && self.depth != 0 && self.start != self.array_start {
+                    if !src[..self.bulk_end].ends_with(b"\r\n") {
+                        return Err(Error::OutcomeUnknown);
+                    }
+                    self.start = std::mem::take(&mut self.bulk_end);
+                    self.search = 0;
+                    if self.finished_array() {
+                        break;
+                    }
+                    continue;
+                }
             }
             if self.array.stride != 0 && self.start <= src.len() {
                 self.bulk_end = 0;
@@ -436,20 +453,41 @@ impl Decoder {
             };
             if tag == b'$'
                 && self.limits.line >= 3
-                && let Some((item, used)) = short_bulk::<true>(&src[start..], self.limits.bulk)
+                && let Some((header, len)) = mesh_redis::short_bulk_header(&src[start..])
             {
-                if self.depth == 1
-                    && self.array_start == start
-                    && let Frame::Bulk(data) = item
-                {
+                // The length line is complete even when the payload is
+                // split. Preserve the exact wake-up boundary instead of
+                // scanning and parsing the same decimal line again.
+                let used = if let Some(n) = len {
+                    if n > self.limits.bulk {
+                        return Err(Error::OutcomeUnknown);
+                    }
+                    let span = header + n + 2;
+                    let Some(cell) = src[start..].get(..span) else {
+                        if span > self.limits.frame - start {
+                            return Err(Error::OutcomeUnknown);
+                        }
+                        self.search = start + header - 2;
+                        self.bulk_end = start + span;
+                        return Ok(None);
+                    };
+                    if !cell.ends_with(b"\r\n") {
+                        return Err(Error::OutcomeUnknown);
+                    }
+                    span
+                } else {
+                    header
+                };
+                if self.depth == 1 && self.array_start == start {
                     self.array.stride = used as u16;
-                    self.array.payload = data.map_or(0, |bytes| (used - bytes.len() - 2) as u16);
+                    self.array.payload = len.map_or(0, |_| header as u16);
                 }
                 self.search = 0;
                 self.bulk_end = 0;
                 self.start += used;
                 if self.depth == 0 {
-                    return Ok(Some((item, self.start)));
+                    let data = len.map(|n| &src[start + header..start + header + n]);
+                    return Ok(Some((Frame::Bulk(data), self.start)));
                 }
                 if self.finished_array() {
                     break;

@@ -188,6 +188,8 @@ pub fn decimal_bytes(mut n: usize, buffer: &mut [u8; 20]) -> &[u8] {
 #[inline(always)]
 pub fn short_bulk_header(input: &[u8]) -> Option<(usize, Option<usize>)> {
     let (header, len) = match input {
+        [b'$', b'-', b'1', b'\r', b'\n', ..] => return Some((5, None)),
+        [b'$', a, b'\r', b'\n', ..] if a.is_ascii_digit() => (4, usize::from(*a - b'0')),
         [b'$', a, b, c, b'\r', b'\n', ..]
             if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() =>
         {
@@ -196,11 +198,9 @@ pub fn short_bulk_header(input: &[u8]) -> Option<(usize, Option<usize>)> {
                 usize::from(*a - b'0') * 100 + usize::from(*b - b'0') * 10 + usize::from(*c - b'0'),
             )
         }
-        [b'$', b'-', b'1', b'\r', b'\n', ..] => return Some((5, None)),
         [b'$', a, b, b'\r', b'\n', ..] if a.is_ascii_digit() && b.is_ascii_digit() => {
             (5, usize::from(*a - b'0') * 10 + usize::from(*b - b'0'))
         }
-        [b'$', a, b'\r', b'\n', ..] if a.is_ascii_digit() => (4, usize::from(*a - b'0')),
         _ => return None,
     };
     Some((header, Some(len)))
@@ -317,6 +317,21 @@ mod tests {
             b"*\r\n",
         ] {
             assert_eq!(short_bulk_header(miss), None);
+        }
+    }
+
+    #[test]
+    fn every_short_length_and_each_incomplete_header_agree() {
+        for n in 0..1000 {
+            let header = format!("${n}\r\n");
+            for cut in 0..header.len() {
+                assert_eq!(short_bulk_header(&header.as_bytes()[..cut]), None);
+            }
+            let stream = format!("{header}$-1\r\n");
+            assert_eq!(
+                short_bulk_header(stream.as_bytes()),
+                Some((header.len(), Some(n)))
+            );
         }
     }
 

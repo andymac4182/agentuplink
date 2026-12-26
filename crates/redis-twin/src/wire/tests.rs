@@ -308,6 +308,45 @@ fn fragmented_mget_and_renewal_iterate_the_original_bytes() {
 }
 
 #[test]
+fn a_completed_mixed_bulk_ends_exactly_its_ancestors() {
+    for len in [0, 9, 10, 999, 1000, 4096] {
+        let mut wire = format!("*2\r\n:7\r\n*1\r\n*1\r\n${len}\r\n").into_bytes();
+        let start = wire.len();
+        wire.resize(start + len, b'\n');
+        wire.extend_from_slice(b"\r\n");
+        let end = wire.len();
+        wire.extend_from_slice(b":11\r\n");
+        let mut decoder = Decoder::default();
+        assert_eq!(decoder.decode_ref(&wire[..start]), Ok(None));
+        assert_eq!(decoder.bulk_end, end);
+        assert_eq!(decoder.decode_ref(&wire[..end - 1]), Ok(None));
+        let (frame, used) = decoder.decode_ref(&wire).unwrap().unwrap();
+        assert_eq!(used, end);
+        assert_eq!(
+            frame.into_owned(),
+            Value::Array(vec![
+                Value::Integer(7),
+                Value::Array(vec![Value::Array(vec![Value::Bulk(Some(vec![
+                    b'\n';
+                    len
+                ]))])])
+            ])
+        );
+        assert_eq!(
+            decoder.decode_ref(&wire[used..]),
+            Ok(Some((Frame::Integer(11), 5)))
+        );
+        for bad in [end - 2, end - 1] {
+            let mut invalid = wire.clone();
+            invalid[bad] = b'?';
+            let mut decoder = Decoder::default();
+            assert_eq!(decoder.decode_ref(&invalid[..start]), Ok(None));
+            assert_eq!(decoder.decode_ref(&invalid), Err(Error::OutcomeUnknown));
+        }
+    }
+}
+
+#[test]
 fn unfinished_lines_and_bulk_data_resume_where_they_stopped() {
     let mut src = vec![b'+'; 4097];
     src.extend(b"\r\n");
@@ -628,6 +667,58 @@ fn a_changed_bulk_header_resumes_at_the_first_different_item() {
         Decoder::new(too_small).decode_ref(input),
         Err(Error::OutcomeUnknown)
     );
+}
+
+#[test]
+fn mixed_short_headers_checkpoint_incomplete_bodies_without_reparsing_lines() {
+    for (head, size) in [
+        (b"$0\r\n".as_slice(), 0),
+        (b"$9\r\n", 9),
+        (b"$09\r\n", 9),
+        (b"$009\r\n", 9),
+        (b"$100\r\n", 100),
+        (b"$999\r\n", 999),
+    ] {
+        let mut stream = b"*3\r\n$-1\r\n".to_vec();
+        stream.extend_from_slice(head);
+        let begin = stream.len();
+        stream.resize(begin + size, b'\r');
+        stream.extend_from_slice(b"\r\n");
+        let end = stream.len();
+        stream.extend_from_slice(b":7\r\n:8\r\n");
+        let mut decoder = Decoder::default();
+        for n in begin..end {
+            assert_eq!(decoder.decode_ref(&stream[..n]), Ok(None));
+            assert_eq!(decoder.bulk_end, end);
+            assert_eq!(decoder.search, begin - 2);
+        }
+        let (frame, used) = decoder.decode_ref(&stream).unwrap().unwrap();
+        assert_eq!(used, end + 4);
+        assert_eq!(
+            frame.into_owned(),
+            Value::Array(vec![
+                Value::Bulk(None),
+                Value::Bulk(Some(vec![b'\r'; size])),
+                Value::Integer(7),
+            ])
+        );
+        assert_eq!(
+            decoder.decode_ref(&stream[used..]),
+            Ok(Some((Frame::Integer(8), 4)))
+        );
+        let cap = Limits {
+            frame: end - 1,
+            ..Limits::default()
+        };
+        assert_eq!(
+            Decoder::new(cap).decode_ref(&stream[..begin]),
+            Err(Error::OutcomeUnknown)
+        );
+        stream[end - 1] = b'!';
+        let mut decoder = Decoder::default();
+        assert_eq!(decoder.decode_ref(&stream[..begin]), Ok(None));
+        assert_eq!(decoder.decode_ref(&stream), Err(Error::OutcomeUnknown));
+    }
 }
 
 #[test]
