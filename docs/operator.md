@@ -2142,6 +2142,11 @@ Start the authority again. The relays follow without a restart and devices join
 again by themselves. A relay of a version from before these commands stays out
 until you restart it.
 
+A relay that could not give a device free while Redis was away ends with exit
+status 1 when it is stopped later, and logs `left an owner release unsettled`:
+an alarm from its supervisor then is no new fault, since the lease ended that
+ownership within 30 seconds.
+
 **If the second statement is wrong**, some relays work with one Redis and some
 with the other. Two relays can then own the same device, and a device or a
 person you revoke in one is still let in through the other. **If the first is
