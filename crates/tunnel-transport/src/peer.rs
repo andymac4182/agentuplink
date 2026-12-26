@@ -49,6 +49,10 @@ pub const DEFAULT_PEER_CONNECTIONS: usize = 16;
 /// connection.
 pub const DEFAULT_PEER_STREAMS_PER_CONNECTION: usize = 128;
 
+/// The most request streams [`PeerTransportLimits::with_cluster_room`] admits
+/// on one peer connection.
+pub const MAX_PEER_STREAMS_PER_CONNECTION: usize = 65_536;
+
 /// The default number of distinct destinations retained by a client pool.
 pub const DEFAULT_PEER_DESTINATIONS: usize = 32;
 
@@ -291,6 +295,31 @@ impl PeerTransportLimits {
         Ok(self)
     }
 
+    /// Return these limits with room for a whole cluster: `members` relays,
+    /// each with up to `devices` device sessions.
+    ///
+    /// A device's data socket often arrives at another relay than the one
+    /// that owns its session, and then holds one request stream between the
+    /// two for as long as it is open, with a second one while the socket is
+    /// replaced.  All of an owner's sockets can arrive at one relay.  With
+    /// fewer streams than that, devices that connect use up what requests and
+    /// the readiness probe need, and every relay of the cluster stops
+    /// serving.  The byte ceilings do not change.
+    #[must_use]
+    pub fn with_cluster_room(mut self, members: usize, devices: usize) -> Self {
+        // A member is met twice while its key or its process is replaced.
+        self.max_connections = self.max_connections.max(members.saturating_mul(2));
+        self.max_destinations = self.max_destinations.max(members);
+        self.max_streams_per_connection = devices
+            .saturating_mul(2)
+            .saturating_add(DEFAULT_PEER_STREAMS_PER_CONNECTION)
+            .clamp(
+                self.max_streams_per_connection,
+                MAX_PEER_STREAMS_PER_CONNECTION,
+            );
+        self
+    }
+
     /// Apply this peer policy to a QUIC server configuration before creating
     /// its endpoint. QUIC idle timeout and stream ceilings are negotiated
     /// during the handshake and cannot be added after a connection is
@@ -334,13 +363,22 @@ impl PeerTransportLimits {
         )
     }
 
+    /// The request streams a new connection offers its peer.  QUIC keeps an
+    /// entry for each stream it has offered, so the offer starts small and
+    /// [`StreamOffer`] raises it as the peer opens streams.
+    fn first_offered_streams(&self) -> quinn::VarInt {
+        let first = self
+            .max_streams_per_connection
+            .min(DEFAULT_PEER_STREAMS_PER_CONNECTION);
+        quinn::VarInt::from_u32(u32::try_from(first).unwrap_or(u32::MAX))
+    }
+
     fn quic_transport_config(&self) -> Result<Arc<quinn::TransportConfig>, PeerTransportError> {
         self.validate()?;
         let idle_timeout = quinn::IdleTimeout::try_from(self.effective_liveness_timeout())
             .map_err(|_| PeerTransportError::InvalidLimits)?;
         let keep_alive = self.effective_keep_alive_interval();
-        let streams = quinn::VarInt::from_u64(self.max_streams_per_connection as u64)
-            .map_err(|_| PeerTransportError::InvalidLimits)?;
+        let streams = self.first_offered_streams();
         // `configure_quic_connection` already uses 16 for H3 control/QPACK
         // unidirectional streams.  Advertise that same bounded value during
         // the handshake instead of briefly exposing Quinn's default of 100.
@@ -1239,8 +1277,7 @@ fn configure_quic_connection(
 ) -> Result<(), PeerTransportError> {
     let window = quinn::VarInt::from_u64(limits.max_connection_body_bytes as u64)
         .map_err(|_| PeerTransportError::InvalidLimits)?;
-    let streams = quinn::VarInt::from_u64(limits.max_streams_per_connection as u64)
-        .map_err(|_| PeerTransportError::InvalidLimits)?;
+    let streams = limits.first_offered_streams();
     let uni_streams = quinn::VarInt::from_u64(16).map_err(|_| PeerTransportError::InvalidLimits)?;
     // These connection-local settings cap QUIC's receive and stream windows
     // independently of application frame budgets.  The HTTP/3 implementation
@@ -1250,6 +1287,35 @@ fn configure_quic_connection(
     connection.set_max_concurrent_bi_streams(streams);
     connection.set_max_concurrent_uni_streams(uni_streams);
     Ok(())
+}
+
+/// How many request streams one connection offers its peer now.
+///
+/// The offer doubles once half of it is open, up to the connection's
+/// ceiling, and never shrinks.  A peer that opens streams faster than that
+/// waits for the next offer under its own checkout deadline.
+struct StreamOffer {
+    offered: usize,
+    ceiling: usize,
+}
+
+impl StreamOffer {
+    fn new(limits: &PeerTransportLimits) -> Self {
+        Self {
+            offered: usize::try_from(limits.first_offered_streams().into_inner())
+                .unwrap_or(usize::MAX),
+            ceiling: limits.max_streams_per_connection,
+        }
+    }
+
+    /// The new offer to announce when `open` streams call for one.
+    fn raise_for(&mut self, open: usize) -> Option<quinn::VarInt> {
+        if self.offered >= self.ceiling || open < self.offered.div_ceil(2) {
+            return None;
+        }
+        self.offered = self.offered.saturating_mul(2).min(self.ceiling);
+        quinn::VarInt::from_u64(self.offered as u64).ok()
+    }
 }
 
 /// Server-side stream with a request body and response body on the same
@@ -3393,6 +3459,12 @@ impl PeerClient {
         self
     }
 
+    /// The bounds every connection of this client has.
+    #[must_use]
+    pub const fn limits(&self) -> &PeerTransportLimits {
+        &self.limits
+    }
+
     /// The way to this client's pool task, which the first use spawns.
     fn pool(&self) -> &mpsc::Sender<PoolCommand> {
         self.state.commands.get_or_init(|| {
@@ -5120,6 +5192,7 @@ where
         )
     });
     let connection_bytes = Arc::new(AtomicUsize::new(0));
+    let mut stream_offer = StreamOffer::new(limits);
     let mut stream_tasks = JoinSet::new();
     let stream_cancel = cancel.child_token();
     let mut connection_error = None;
@@ -5166,6 +5239,12 @@ where
                         continue;
                     }
                 };
+                let open_streams = limits
+                    .max_streams_per_connection
+                    .saturating_sub(stream_permits.available_permits());
+                if let Some(offer) = stream_offer.raise_for(open_streams) {
+                    connection.set_max_concurrent_bi_streams(offer);
+                }
                 let identity = identity.clone();
                 let policy = policy.clone();
                 let handler = handler.clone();
@@ -5514,6 +5593,39 @@ mod resolver_lifecycle_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cluster_room_fits_every_member_and_every_device() {
+        let limits = PeerTransportLimits::default().with_cluster_room(32, 1_000);
+        limits.validate().expect("valid limits");
+        assert_eq!(limits.max_connections, 64);
+        assert_eq!(limits.max_destinations, 32);
+        assert_eq!(limits.max_streams_per_connection, 2_128);
+
+        // It never lowers a limit, and has a ceiling of its own.
+        let few = PeerTransportLimits::default().with_cluster_room(1, 0);
+        assert_eq!(few, PeerTransportLimits::default());
+        let many = PeerTransportLimits::default().with_cluster_room(32, usize::MAX);
+        assert_eq!(
+            many.max_streams_per_connection,
+            MAX_PEER_STREAMS_PER_CONNECTION
+        );
+    }
+
+    #[test]
+    fn the_stream_offer_starts_small_and_doubles_to_the_ceiling() {
+        let limits = PeerTransportLimits::default().with_cluster_room(3, 100);
+        let mut offer = StreamOffer::new(&limits);
+        assert_eq!(offer.raise_for(63), None);
+        assert_eq!(offer.raise_for(64), Some(quinn::VarInt::from_u32(256)));
+        assert_eq!(offer.raise_for(64), None);
+        assert_eq!(offer.raise_for(128), Some(quinn::VarInt::from_u32(328)));
+        assert_eq!(offer.raise_for(328), None);
+
+        // A connection at the default limit offers all of it from the start.
+        let mut fixed = StreamOffer::new(&PeerTransportLimits::default());
+        assert_eq!(fixed.raise_for(DEFAULT_PEER_STREAMS_PER_CONNECTION), None);
+    }
 
     #[tokio::test]
     async fn dialling_with_no_published_pins_is_its_own_typed_refusal() {

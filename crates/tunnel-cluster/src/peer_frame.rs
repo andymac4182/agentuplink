@@ -273,6 +273,7 @@ pub struct ResourceUsage {
 
 #[derive(Debug)]
 struct ConnectionState {
+    max_streams: usize,
     bytes: AtomicUsize,
     records: AtomicUsize,
     data_records: AtomicUsize,
@@ -282,8 +283,9 @@ struct ConnectionState {
 }
 
 impl ConnectionState {
-    fn new() -> Self {
+    fn new(max_streams: usize) -> Self {
         Self {
+            max_streams,
             bytes: AtomicUsize::new(0),
             records: AtomicUsize::new(0),
             data_records: AtomicUsize::new(0),
@@ -351,8 +353,15 @@ impl ConnectionBudget {
     /// Construct an empty peer-connection budget.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_max_streams(MAX_CONCURRENT_STREAMS)
+    }
+
+    /// An empty budget for a connection whose transport admits this many
+    /// streams at once.  The byte and record ceilings stay the same.
+    #[must_use]
+    pub fn with_max_streams(max_streams: usize) -> Self {
         Self {
-            inner: Arc::new(ConnectionState::new()),
+            inner: Arc::new(ConnectionState::new(max_streams)),
         }
     }
 
@@ -360,7 +369,7 @@ impl ConnectionBudget {
     pub fn open_stream(&self) -> Result<StreamBudget, ResourceError> {
         acquire(
             &self.inner.active_streams,
-            MAX_CONCURRENT_STREAMS,
+            self.inner.max_streams,
             1,
             ResourceLimit::ConcurrentStreams,
         )?;
@@ -2226,6 +2235,24 @@ mod tests {
         drop(close_records);
         assert_eq!(budget.usage().control_bytes, 0);
         assert_eq!(budget.usage().control_records, 0);
+    }
+
+    #[test]
+    fn a_budget_admits_as_many_streams_as_its_transport() {
+        let held: Vec<_> = {
+            let budget = ConnectionBudget::with_max_streams(MAX_CONCURRENT_STREAMS + 1);
+            let held = (0..=MAX_CONCURRENT_STREAMS).map(|_| budget.open_stream());
+            let held = held.collect::<Result<_, _>>().expect("streams");
+            assert!(matches!(
+                budget.open_stream(),
+                Err(ResourceError::Exhausted {
+                    limit: ResourceLimit::ConcurrentStreams,
+                    ..
+                })
+            ));
+            held
+        };
+        assert_eq!(held.len(), MAX_CONCURRENT_STREAMS + 1);
     }
 
     #[test]
