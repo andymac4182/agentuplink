@@ -20,7 +20,10 @@ async fn a_blocked_lookup_leaves_cubic() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap());
     let (client, server) = tokio::join!(client, listener.accept());
-    let (mut client, mut server) = (start.wrap(client.unwrap()), server.unwrap().0);
+    let client = client.unwrap();
+    // The host's default may be another, as `bbr`.
+    rustix::net::sockopt::set_tcp_congestion(&client, "cubic").unwrap();
+    let (mut client, mut server) = (start.wrap(client), server.unwrap().0);
     server.write_all(b"hello").await.unwrap();
     client.read_exact(&mut [0; 5]).await.unwrap();
 

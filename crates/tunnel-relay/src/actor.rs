@@ -104,6 +104,10 @@ mod freeze_hold;
 mod idle_identity;
 #[path = "actor_late_resets.rs"]
 mod late_resets;
+#[path = "actor_pause.rs"]
+mod pause;
+#[path = "actor_renewal_repeat.rs"]
+mod renewal_repeat;
 use freeze_hold::sleep_until_hold_deadline;
 pub(crate) use freeze_hold::{ROTATION_FREEZE_ECHO_CODE, ROTATION_FREEZE_RETRY_AFTER_MS};
 
@@ -162,6 +166,9 @@ const AUTHORIZATION_LIFETIME: Duration = Duration::from_secs(5);
 /// narrower reasons mapped in `authorization_failure_code`, so it carries the
 /// existing `AUTHORIZATION_INVALIDATED` code rather than adding a new one.
 const CHALLENGE_MISMATCH_REASON: &str = "challenge mismatch";
+/// How long after a stream's permission ran out the relay ends it, while Redis
+/// is silent: a new permission may be on its way.
+const PERMISSION_GRACE: Duration = Duration::from_millis(500);
 /// Reason returned for a device authorization request whose stream reached a
 /// terminal state while the request was outstanding.  The stream is already
 /// terminal here, so this answer changes no relay stream state; it exists so
@@ -487,7 +494,10 @@ impl MaintenanceAuthorityOperation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MaintenanceAuthorityCategory {
     Timeout,
+    /// The connection was refused or lost.
     RedisIo,
+    /// Redis is up and still reads its data after a restart.
+    RedisLoading,
     RedisBackend,
     WrongType,
     Serialization,
@@ -507,6 +517,7 @@ impl MaintenanceAuthorityCategory {
         match self {
             Self::Timeout => "timeout",
             Self::RedisIo => "redis_io",
+            Self::RedisLoading => "redis_loading",
             Self::RedisBackend => "redis_backend",
             Self::WrongType => "wrongtype",
             Self::Serialization => "serialization",
@@ -517,6 +528,14 @@ impl MaintenanceAuthorityCategory {
             Self::RevisionOverflow => "revision_overflow",
             Self::OutcomeUnknown => "outcome_unknown",
         }
+    }
+
+    /// Redis said nothing, neither yes nor no, so asking again may tell
+    /// (T3C-67). What proved to be another Redis, or is not understood, is not
+    /// among these. A write that failed so was never sent: one that was sent
+    /// and lost its answer is `OutcomeUnknown`.
+    fn is_silence(self) -> bool {
+        matches!(self, Self::Timeout | Self::RedisIo | Self::RedisLoading)
     }
 }
 
@@ -737,21 +756,24 @@ impl MaintenanceAuthorityFailure {
 
 fn maintenance_authority_category(error: &CatalogError) -> MaintenanceAuthorityCategory {
     match error {
-        CatalogError::Database(error) => {
+        CatalogError::Database(redis) => {
             // redis-rs wraps the I/O error behind a shared pointer, so the
             // `source()` chain never downcasts to `std::io::Error`; ask the
             // library directly whether this was a reply deadline.
-            if error.is_timeout() {
+            if redis.is_timeout() {
                 MaintenanceAuthorityCategory::Timeout
-            } else if error
+            } else if redis
                 .detail()
                 .is_some_and(|detail| detail.contains("WRONGTYPE"))
-                || error.category() == "type error"
+                || redis.category() == "type error"
             {
                 MaintenanceAuthorityCategory::WrongType
-            } else if error.is_io_error() {
+            } else if redis.code() == Some("LOADING") {
+                MaintenanceAuthorityCategory::RedisLoading
+            } else if error.is_no_answer() {
                 MaintenanceAuthorityCategory::RedisIo
             } else {
+                // A certificate that is not accepted among them.
                 MaintenanceAuthorityCategory::RedisBackend
             }
         }
@@ -3971,15 +3993,13 @@ enum ResponseFrameUpdate {
     Invalid,
 }
 
-type ChallengeAuthorizationResult = Result<
-    (
-        Option<GrantSnapshot>,
-        Option<tunnel_catalog::OwnerClaim>,
-        Option<DeviceIdentity>,
-        Option<Instant>,
-    ),
-    String,
->;
+type ChallengeAuthority = (
+    Option<GrantSnapshot>,
+    Option<tunnel_catalog::OwnerClaim>,
+    Option<DeviceIdentity>,
+    Option<Instant>,
+);
+type ChallengeAuthorizationResult = Result<ChallengeAuthority, String>;
 
 type RegisterResolvedResult = Result<
     (
@@ -4342,12 +4362,25 @@ impl DeviceSession {
     /// preparing rotation, unflushed frame, open handshake, armed deadline
     /// or uncertain owner always takes the full ordered path below.
     fn only_authority_due(&self, now: Instant) -> bool {
-        !self.closed
-            && !self.http_freeze_published
-            && self.owner_fencing.is_settled()
-            && !self.lease_maintenance.is_outcome_unknown()
+        self.only_authority_or_rotation_due()
+            && !self.rotation_is_due(now)
+            && self.rotation_deferred_since.is_none()
+            && self.rotation_unready_since.is_none()
+            && self.freeze_timing.is_idle()
+    }
+
+    fn rotation_is_due(&self, now: Instant) -> bool {
+        self.rotation.as_ref().is_some_and(|rotation| {
+            now.saturating_duration_since(self.last_rotation)
+                >= Duration::from_millis(rotation.state.config().rotation_interval_ms)
+        })
+    }
+
+    /// As [`Self::only_authority_due`], and a rotation that has not begun may
+    /// be due too: it can wait.
+    fn only_authority_or_rotation_due(&self) -> bool {
+        self.only_authority_streams_or_rotation_due()
             && self.streams.is_empty()
-            && self.pending.is_empty()
             && self.unary_tombstones.is_empty()
             && self.owed_acks.is_empty()
             && self.late_resets.is_empty()
@@ -4356,9 +4389,17 @@ impl DeviceSession {
             && !self.owner_forget_deadline.is_armed()
             && !self.flow_control_owed_deadline.is_armed()
             && !self.terminal_fin_failure_deadline.is_armed()
-            && self.rotation_deferred_since.is_none()
-            && self.rotation_unready_since.is_none()
-            && self.freeze_timing.is_idle()
+    }
+
+    /// As [`Self::only_authority_or_rotation_due`], but the session may have
+    /// streams, and what is owed for them. A unary echo is none: it takes its
+    /// answer without a permission.
+    fn only_authority_streams_or_rotation_due(&self) -> bool {
+        !self.closed
+            && !self.http_freeze_published
+            && self.owner_fencing.is_settled()
+            && !self.lease_maintenance.is_outcome_unknown()
+            && self.pending.is_empty()
             && self.rotation.as_ref().is_none_or(|rotation| {
                 rotation.state.phase() == RotationPhase::Active
                     && rotation.attempt.is_none()
@@ -4366,9 +4407,34 @@ impl DeviceSession {
                     && rotation.barrier_rx.is_none()
                     && rotation.recovery.is_none()
                     && rotation.candidate.is_none()
-                    && now.saturating_duration_since(self.last_rotation)
-                        < Duration::from_millis(rotation.state.config().rotation_interval_ms)
             })
+    }
+
+    /// Whether a check of this session may be asked again if it got no answer
+    /// and the session can't be held just then, mostly because its data
+    /// connection is being replaced. Not with a unary echo, which takes its
+    /// answer without a permission, nor in a recovery or an owner change.
+    ///
+    /// A new phase or fence has to be judged here before it compiles.
+    fn may_be_checked_again(&self) -> bool {
+        let owned = match self.owner_fencing {
+            OwnerFencing::NotRequired | OwnerFencing::Fenced { .. } => true,
+            OwnerFencing::AwaitingAck { .. } => false,
+        };
+        let recovers = self.rotation.as_ref().is_some_and(|rotation| {
+            rotation.recovery.is_some()
+                || match rotation.state.phase() {
+                    RotationPhase::Active
+                    | RotationPhase::Preparing
+                    | RotationPhase::Quiescing
+                    | RotationPhase::Draining
+                    | RotationPhase::Committing
+                    | RotationPhase::Retiring
+                    | RotationPhase::Aborting => false,
+                    RotationPhase::Recovering | RotationPhase::Closed => true,
+                }
+        });
+        !self.closed && owned && !recovers && self.pending.is_empty()
     }
 
     fn mark_freeze(&mut self, step: FreezeStep) {
@@ -4582,7 +4648,30 @@ struct M2Stream {
 pub(crate) struct StreamOpenRefusalState {
     open: std::sync::OnceLock<&'static str>,
     terminal: std::sync::OnceLock<StreamTerminalCause>,
-    refused: tokio::sync::Notify,
+    /// Request bytes went ahead of an OPENED that has yet to come, so a
+    /// refusal can still arrive after the reset of those bytes.  True while
+    /// an [`UndecidedOpen`] lives.
+    undecided: AtomicBool,
+    /// When every wait for a word about a RESET ends, whoever waits.
+    grace: std::sync::OnceLock<tokio::time::Instant>,
+    decided: tokio::sync::Notify,
+}
+
+/// Held by a stream whose request left ahead of its OPENED.  Dropped at the
+/// OPENED, and with the stream.
+pub(crate) struct UndecidedOpen(StreamOpenRefusal);
+
+impl UndecidedOpen {
+    pub(crate) fn new(refusal: &StreamOpenRefusal) -> Self {
+        refusal.undecided.store(true, Ordering::Release);
+        Self(Arc::clone(refusal))
+    }
+}
+
+impl Drop for UndecidedOpen {
+    fn drop(&mut self) {
+        self.0.decide();
+    }
 }
 
 impl StreamOpenRefusalState {
@@ -4595,20 +4684,52 @@ impl StreamOpenRefusalState {
 
     pub(crate) fn set(&self, code: &'static str) -> Result<(), &'static str> {
         self.open.set(code)?;
-        self.refused.notify_waiters();
+        self.decide();
         Ok(())
     }
 
-    /// Wait a bounded time for a refusal still in flight on the control
-    /// socket. The exit resets held early DATA on the other socket, and
-    /// that reset can arrive first.
-    pub(crate) async fn wait(&self, grace: Duration) -> Option<&'static str> {
-        let refused = self.refused.notified();
-        tokio::pin!(refused);
-        // Register before the check, so a refusal between them is not lost.
-        refused.as_mut().enable();
-        if self.open.get().is_none() {
-            let _ = tokio::time::timeout(grace, refused).await;
+    fn decide(&self) {
+        self.undecided.store(false, Ordering::Release);
+        self.decided.notify_waiters();
+    }
+
+    /// The one deadline of every wait for a word about this stream's RESET.
+    /// The first to ask starts it.
+    pub(crate) fn grace_ends(&self) -> tokio::time::Instant {
+        *self
+            .grace
+            .get_or_init(|| tokio::time::Instant::now() + crate::http::forward::RESULT_STATUS_GRACE)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_undecided(&self) -> bool {
+        self.undecided.load(Ordering::Acquire)
+    }
+
+    /// Resolves once this OPEN has been refused.
+    pub(crate) async fn refused(&self) {
+        loop {
+            let decided = self.decided.notified();
+            tokio::pin!(decided);
+            decided.as_mut().enable();
+            if self.open.get().is_some() {
+                return;
+            }
+            decided.await;
+        }
+    }
+
+    /// Wait for a refusal still in flight on the control socket. The exit
+    /// resets held early DATA on the other socket, and that reset can arrive
+    /// first. There is nothing to wait for unless request bytes went ahead
+    /// of an OPENED that has yet to come.
+    pub(crate) async fn wait(&self) -> Option<&'static str> {
+        let decided = self.decided.notified();
+        tokio::pin!(decided);
+        // Register before the check, so a decision between them is not lost.
+        decided.as_mut().enable();
+        if self.undecided.load(Ordering::Acquire) {
+            let _ = tokio::time::timeout_at(self.grace_ends(), decided).await;
         }
         self.open.get().copied()
     }
@@ -5179,8 +5300,6 @@ struct DeviceSession {
     last_activated_recovery_reason: Option<&'static str>,
     queued_bytes: usize,
     queue_budget: QueueBudget,
-    /// Ends the checks of a held idle session with the session itself.
-    identity_recheck: Option<tokio_util::sync::DropGuard>,
     /// Whether this session's device needs to be read again (M6-C900).
     settled: device_changes::Settled,
     last_lease_renewal: Instant,
@@ -5406,7 +5525,7 @@ enum Command {
     CatalogTicketResolved {
         key: SessionKey,
         attempt: RotationAttemptIdentity,
-        result: Result<AttachmentTicket, String>,
+        result: Result<AttachmentTicket, CatalogError>,
     },
     ChallengeAuthorized {
         key: SessionKey,
@@ -5428,10 +5547,9 @@ enum Command {
         asked: Instant,
         answer: Box<device_changes::Answer>,
     },
-    IdentityRechecked {
-        key: SessionKey,
-        deadline: Instant,
-        read: Box<idle_identity::ReadResult>,
+    HeldDevicesRead {
+        group: Vec<idle_identity::HeldDevice>,
+        read: Box<idle_identity::GroupRead>,
     },
     /// The authoritative owner read issued for a session whose renewal has
     /// an unknown outcome.
@@ -5575,7 +5693,6 @@ impl Command {
             | Self::CatalogTicketResolved { key, .. }
             | Self::ChallengeAuthorized { key, .. }
             | Self::MaintenanceResult { key, .. }
-            | Self::IdentityRechecked { key, .. }
             | Self::OwnerWriteReconciled { key, .. }
             | Self::WriteEchoStream { key, .. }
             | Self::CloseEchoStream { key, .. }
@@ -5592,7 +5709,9 @@ impl Command {
             | Self::DisconnectData(carrier) => {
                 HttpMaintenanceScope::Session(carrier.session.scope())
             }
+            // The read of held devices maintains each of them itself.
             Self::Snapshot { .. }
+            | Self::HeldDevicesRead { .. }
             | Self::DeviceChanges { .. }
             | Self::MetricsSnapshot { .. }
             | Self::RecordConsumerResponseTimeout { .. }
@@ -5717,6 +5836,12 @@ pub(crate) struct ActorLoad {
     maintenance_oldest_confirmed_lease_age_millis: AtomicU64,
     maintenance_queued: AtomicU64,
     maintenance_in_flight: AtomicU64,
+    pauses: AtomicU64,
+    longest_pause_millis: AtomicU64,
+    /// Renewals of a stream's permission whose first read got no answer, and
+    /// those of them that a later read answered (T3C-67).
+    renewals_unanswered: AtomicU64,
+    renewals_answered_late: AtomicU64,
 }
 
 impl ActorLoad {
@@ -5782,6 +5907,14 @@ impl ActorLoad {
         );
     }
 
+    fn record_pause(&self, pause: Duration) {
+        self.pauses.fetch_add(1, Ordering::Relaxed);
+        self.longest_pause_millis.fetch_max(
+            u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
     fn record_maintenance_state(&self, queued: usize, in_flight: usize) {
         self.maintenance_queued
             .store(u64::try_from(queued).unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -5824,6 +5957,13 @@ pub(crate) struct ActorLoadSnapshot {
     /// Current actor-owned maintenance backlog and authority in-flight count.
     pub(crate) maintenance_queued: u64,
     pub(crate) maintenance_in_flight: u64,
+    /// Times the relay stood still, and the longest of them.
+    pub(crate) pauses: u64,
+    pub(crate) longest_pause_millis: u64,
+    /// Renewals of a stream's permission whose first read got no answer, and
+    /// those of them that a later read answered.
+    pub(crate) renewals_unanswered: u64,
+    pub(crate) renewals_answered_late: u64,
 }
 
 /// A read-only hint. Only normal stream admission can reserve a slot.
@@ -6237,6 +6377,11 @@ impl RelayHandle {
             owner_backlog: owner_backlog.clone(),
         };
         let wide_credit = http_stream::WideCredit::new(options.limits.http_wide_credit_mib);
+        if options.limits.http_body_zstd {
+            let switch = handle.http_forward_diagnostics.body_zstd().busy();
+            let max_percent = options.limits.http_body_zstd_max_busy_percent;
+            switch.watch(max_percent, options.shutdown.clone());
+        }
         let actor = RelayActor {
             #[cfg(test)]
             dispatch_race_delay: None,
@@ -6261,11 +6406,13 @@ impl RelayHandle {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
-            idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
-                idle_identity::RECHECKS_IN_FLIGHT,
+            held_checks: Default::default(),
+            renewal_repeat_turns: Arc::new(tokio::sync::Semaphore::new(
+                renewal_repeat::REPEATS_IN_FLIGHT,
             )),
             admission_turns: Arc::default(),
             maintenance_cursor: None,
+            pause_watch: Default::default(),
             device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
@@ -6761,7 +6908,7 @@ impl RelayHandle {
     ) -> Result<HttpStreamRegistration, RelayError> {
         let (mut request_id, opening) = match route {
             HttpRoute::Local(kind) => (None, kind),
-            HttpRoute::Forwarded(id) => (Some(id), HttpOpening::Ordinary),
+            HttpRoute::Forwarded(id, kind) => (Some(id), kind),
         };
         let mut expected = None;
         let mut wait_deadline = None;
@@ -7285,6 +7432,13 @@ impl RelayHandle {
                 .actor_load
                 .maintenance_in_flight
                 .load(Ordering::Relaxed),
+            pauses: self.actor_load.pauses.load(Ordering::Relaxed),
+            longest_pause_millis: self.actor_load.longest_pause_millis.load(Ordering::Relaxed),
+            renewals_unanswered: self.actor_load.renewals_unanswered.load(Ordering::Relaxed),
+            renewals_answered_late: self
+                .actor_load
+                .renewals_answered_late
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -7660,6 +7814,8 @@ struct RelayActor {
     /// bounded maintenance tick; the next tick resumes after it so identity
     /// re-checks rotate fairly when sessions exceed the per-tick bound.
     maintenance_cursor: Option<DeviceScope>,
+    /// Whether the relay stood still between two ticks.
+    pause_watch: pause::PauseWatch,
     /// Whether any known device changed (M6-C900).
     device_watch: device_changes::DeviceWatch,
     /// Exact keys waiting for a maintenance round.  The entry set is bounded
@@ -7670,8 +7826,9 @@ struct RelayActor {
     /// includes a round whose session was closed or replaced before its stale
     /// result arrives, so the hard cap cannot be exceeded during churn.
     maintenance_in_flight: usize,
-    /// [`idle_identity::RECHECKS_IN_FLIGHT`] turns.
-    idle_rechecks: Arc<tokio::sync::Semaphore>,
+    held_checks: idle_identity::HeldChecks,
+    /// [`renewal_repeat::REPEATS_IN_FLIGHT`] turns.
+    renewal_repeat_turns: Arc<tokio::sync::Semaphore>,
     /// The line of devices that wait to ask Redis.
     admission_turns: Arc<AdmissionTurns>,
     /// Bounded relay-local latches for rotation deadlines that caused a
@@ -8219,13 +8376,8 @@ impl RelayActor {
             Command::DeviceChanges { asked, answer } => {
                 self.finish_device_changes(asked, *answer);
             }
-            Command::IdentityRechecked {
-                key,
-                deadline,
-                read,
-            } => {
-                self.finish_idle_identity_recheck(key, deadline, *read)
-                    .await;
+            Command::HeldDevicesRead { group, read } => {
+                self.finish_held_devices_read(group, *read).await;
             }
             Command::OwnerWriteReconciled { key, read } => {
                 self.finish_owner_write_reconciliation(key, read).await;
@@ -9434,7 +9586,6 @@ impl RelayActor {
                 last_activated_recovery_reason: None,
                 queued_bytes: 0,
                 queue_budget: queue_budget.clone(),
-                identity_recheck: None,
                 settled: Default::default(),
                 last_lease_renewal: Instant::now(),
                 lease_maintenance: crate::actor::LeaseMaintenance::Idle,
@@ -10579,6 +10730,9 @@ impl RelayActor {
                 session
                     .round_trip
                     .is_below(self.options.limits.http_body_zstd_min_rtt),
+                // The relay in front of this one does the work of a call
+                // that it forwards, and has asked its own switch.
+                request_id.is_none() && self.http_forward_diagnostics.body_zstd().busy().is_busy(),
             )),
             StreamAdmissionReply::Echo(_) | StreamAdmissionReply::Fs { .. } => None,
         };
@@ -10589,12 +10743,11 @@ impl RelayActor {
                 tunnel_protocol::HTTP_BODY_ZSTD_V1.to_owned(),
             );
         }
-        // Only an eligible owner-local proxy request can consume a slot.
+        // Only a request whose shape is known, here or from the ingress relay
+        // that forwarded it, can consume a slot.
         // The permit never authorizes bytes. The catalog must still answer
         // the exact context below before the writer is allowed to run.
-        let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response
-            && request_id.is_none()
-        {
+        let reserved = if let StreamAdmissionReply::Http { opening, .. } = &response {
             session.reserve_http_open(&mut open, *opening, &digest, grant.revision)
         } else {
             None
@@ -10704,6 +10857,7 @@ impl RelayActor {
                 operation,
             );
             state.reserved_open = reserved.as_ref().map(|(_, _, shape)| *shape);
+            state.undecided = reserved.as_ref().map(|_| UndecidedOpen::new(&open_refusal));
             state.wide_credit = wide_credit;
             (Some(state), Some(watchers))
         } else {
@@ -12957,6 +13111,10 @@ impl RelayActor {
                     close_terminal = Terminal::Reset(tunnel_protocol::reset_reason::CANCELLED);
                     http.mark_local_reset(tunnel_protocol::reset_reason::CANCELLED);
                 }
+                if cause == Some(StreamTerminalCause::PermissionRanOut) {
+                    let reason = tunnel_protocol::reset_reason::AUTHORIZATION_STALE;
+                    close_terminal = Terminal::Reset(reason);
+                }
             }
             if !writer_deferred
                 && Self::queue_stream_terminal_frame_mode(
@@ -13366,6 +13524,10 @@ impl RelayActor {
         self.scheduled_rotation_refill.take_wake();
         let now = Instant::now();
         let mut failed = Vec::new();
+        if self.device_watch.is_silent(now) {
+            // No ticket could be issued. They stay due.
+            self.scheduled_rotation_refill.stop_episode();
+        }
         while let Some(entry) = self
             .scheduled_rotation_refill
             .pop_if_slot(self.rotation_slots())
@@ -13383,6 +13545,10 @@ impl RelayActor {
             if session.key != entry.key
                 || !session.profile.supports_rotation()
                 || session.data_tx().is_none()
+                || session
+                    .lease_maintenance
+                    .identity_recheck_deadline()
+                    .is_some()
                 || rotation.state.phase() != RotationPhase::Active
                 || current_due_at != entry.due_at
                 || now < current_due_at
@@ -13696,8 +13862,7 @@ impl RelayActor {
                     binding_digest,
                     expires_at,
                 })
-                .await
-                .map_err(|error| error.to_string());
+                .await;
             send_background_command(
                 &cancel,
                 &command_tx,
@@ -13903,11 +14068,34 @@ impl RelayActor {
     /// across the Redis await.  The prepare message and local expected
     /// binding are published together, so no candidate can be admitted with a
     /// ticket whose authoritative record has not been created.
+    /// Redis gave no answer about the ticket of a scheduled rotation, which
+    /// the exit has not heard of (M6-C906). The data connection it would have
+    /// replaced still works, so only the attempt ends, and the next one starts
+    /// after an interval. A ticket that Redis did write is never published.
+    fn retire_rotation_without_ticket(&mut self, key: &SessionKey) -> bool {
+        let mut retired = false;
+        let _ = self.with_rotation_mut(key, |session, rotation| {
+            retired = Self::retire_unpublished_attempt(session, rotation, monotonic_millis());
+            Ok::<(), tunnel_protocol::rotation::RotationError>(())
+        });
+        if retired {
+            self.scheduled_rotation_refill
+                .reconcile_preparing(key, false, self.rotation_slots());
+            tracing::info!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                phase = "rotation_without_ticket_retired",
+            );
+        }
+        retired
+    }
+
     async fn finish_catalog_ticket(
         &mut self,
         key: &SessionKey,
         attempt: &RotationAttemptIdentity,
-        result: Result<AttachmentTicket, String>,
+        result: Result<AttachmentTicket, CatalogError>,
     ) {
         let Some(pending) = self
             .session_for(key)
@@ -13964,6 +14152,14 @@ impl RelayActor {
         }
         let ticket = match result {
             Ok(ticket) => ticket,
+            Err(error)
+                if (error.is_no_answer()
+                    || matches!(error, CatalogError::WriteOutcomeUnknown(_)))
+                    && pending.reply_to.is_empty()
+                    && self.retire_rotation_without_ticket(key) =>
+            {
+                return;
+            }
             Err(_) => {
                 self.close_session(key, "ATTACHMENT_TICKET_UNAVAILABLE")
                     .await;
@@ -17473,8 +17669,7 @@ impl RelayActor {
                         binding_digest,
                         expires_at,
                     })
-                    .await
-                    .map_err(|error| error.to_string());
+                    .await;
                 send_background_command(
                     &cancel,
                     &command_tx,
@@ -18568,6 +18763,9 @@ impl RelayActor {
                         && stream.open_message_id == opened.reply_to
                     {
                         let newly_admitted = stream.admission.apply(AdmissionEvent::Admitted);
+                        if let Some(http) = &mut stream.http {
+                            http.undecided = None;
+                        }
                         if newly_admitted && stream.reserved_http() && !detached {
                             self.retry_pending_echo_records(&key, opened.stream_id);
                         }
@@ -19339,9 +19537,8 @@ impl RelayActor {
         self.spawn_challenge_read(key, challenge, consumer, service_id, read_started_at, spki);
     }
 
-    /// Read the grant, owner and identity for one challenge. Redis takes
-    /// one snapshot, anchored at the original read start even on a cold
-    /// script cache. The actor still checks all three before confirming.
+    /// Read the grant, owner and identity for one challenge. The actor still
+    /// checks all three before confirming.
     fn spawn_challenge_read(
         &mut self,
         key: SessionKey,
@@ -19351,47 +19548,18 @@ impl RelayActor {
         read_started_at: chrono::DateTime<Utc>,
         spki: String,
     ) {
-        let catalog = self.catalog.clone();
+        let read = renewal_repeat::ChallengeRead {
+            catalog: self.catalog.clone(),
+            consumer,
+            device_id: key.device_id,
+            service_id,
+            spki,
+        };
+        let repeats = self.renewal_repeats(&key, &challenge);
         let command_tx = self.command_tx.clone();
         let cancel = self.options.shutdown.clone();
         self.spawn_background(async move {
-            let result = async {
-                let started = Instant::now();
-                let at = tunnel_catalog::wall_clock_since(read_started_at);
-                let snapshot = catalog
-                    .authorize_device_challenge(
-                        &consumer,
-                        key.device_id,
-                        service_id,
-                        &spki,
-                        read_started_at,
-                        at,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let Some(snapshot) = snapshot else {
-                    return Ok((None, None, None, None));
-                };
-                let owner_deadline = snapshot.owner.as_ref().and_then(|claim| {
-                    // Neither queueing nor a wall clock adjustment during
-                    // the read may extend the owner's usable lease.
-                    let deadline = |anchor: Instant, wall: chrono::DateTime<Utc>| {
-                        (claim.lease_expires_at - wall)
-                            .to_std()
-                            .ok()?
-                            .checked_sub(OWNER_LEASE_SAFETY_MARGIN)
-                            .and_then(|remaining| anchor.checked_add(remaining))
-                    };
-                    Some(deadline(started, at)?.min(deadline(Instant::now(), Utc::now())?))
-                });
-                Ok((
-                    Some(snapshot.grant),
-                    snapshot.owner,
-                    snapshot.identity,
-                    owner_deadline,
-                ))
-            }
-            .await;
+            let result = read.answer(read_started_at, repeats).await;
             send_background_command(
                 &cancel,
                 &command_tx,
@@ -21748,12 +21916,21 @@ impl RelayActor {
         let mut keys = Vec::new();
         let mut maintenance_epoch = Vec::with_capacity(self.sessions.len());
         let mut oldest_confirmed_lease_age = Duration::ZERO;
+        if let Some(pause) = self.pause_watch.tick(now, wall) {
+            self.stood_still(pause, now);
+        }
+        let mut lease_ended = Vec::new();
         for session in self.sessions.values() {
-            if !session.lease_maintenance.is_outcome_unknown() {
-                let age = now.saturating_duration_since(session.last_lease_renewal);
-                if age > oldest_confirmed_lease_age {
-                    oldest_confirmed_lease_age = age;
-                }
+            let age = now.saturating_duration_since(session.last_lease_renewal);
+            if !session.lease_maintenance.is_outcome_unknown() && age > oldest_confirmed_lease_age {
+                oldest_confirmed_lease_age = age;
+            }
+            // Its renewal got no turn or no answer in all that time. One that
+            // is still under way is not waited for: it could take seconds,
+            // and Redis has let go of the lease by now.
+            if age >= self.options.owner_lease {
+                lease_ended.push(session.key.clone());
+                continue;
             }
             if session
                 .lease_maintenance
@@ -21775,11 +21952,24 @@ impl RelayActor {
                 keys.push(session.key.clone());
             }
         }
+        for key in lease_ended {
+            tracing::warn!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                reason = AUTHORITY_UNAVAILABLE,
+                phase = "owner_lease_ran_out",
+            );
+            self.actor_load
+                .record_maintenance_authority_session_closure();
+            self.close_session(&key, AUTHORITY_UNAVAILABLE).await;
+        }
         // E1-34: the due scheduled rotations this relay's readiness lets
         // start, with when each became due; started under the cap, longest
         // due first, once every session has been visited.
         let mut due_rotations: Vec<(Instant, SessionKey)> = Vec::new();
         for key in &keys {
+            let mut held = false;
             if let Some(deadline) = self
                 .session_for(key)
                 .and_then(|session| session.lease_maintenance.identity_recheck_deadline())
@@ -21789,8 +21979,17 @@ impl RelayActor {
                 if now >= deadline {
                     self.close_idle_identity_recheck(key, AUTHORITY_UNAVAILABLE)
                         .await;
+                    continue;
                 }
-                continue;
+                held = true;
+                if self
+                    .session_for(key)
+                    .is_some_and(|session| session.only_authority_due(now))
+                {
+                    continue;
+                }
+                // Its streams go on as far as their permissions, and what
+                // they owe is due as ever.
             }
             let owner_fence_expired = self
                 .session_for(key)
@@ -21815,6 +22014,7 @@ impl RelayActor {
                 continue;
             }
             self.expire_unclaimed_echo_streams(key, now);
+            self.end_streams_without_permission(key, now, held);
             let owner_forgets_ready = self.flush_owner_stream_forgets(key);
             let retry_quiesce = owner_forgets_ready
                 && self.session_for(key).is_some_and(|session| {
@@ -21929,7 +22129,11 @@ impl RelayActor {
             // its own candidate, or while enough rotations are still
             // preparing.  The session stays due, so a later tick starts it;
             // nothing is skipped.
-            if let Some(due_at) = self.scheduled_rotation_candidate(key, rotation_due_at) {
+            // The same goes while Redis is silent, which could give no ticket.
+            if !held
+                && !self.device_watch.is_silent(now)
+                && let Some(due_at) = self.scheduled_rotation_candidate(key, rotation_due_at)
+            {
                 due_rotations.push((due_at, key.clone()));
             }
             self.expire_pending_echoes(key);
@@ -21994,6 +22198,31 @@ impl RelayActor {
         self.actor_load
             .record_oldest_confirmed_lease_age(oldest_confirmed_lease_age);
         self.actor_load.record_policy_tick(tick_started.elapsed());
+    }
+
+    /// Say that the relay stood still, and what that did to its leases.
+    fn stood_still(&self, pause: pause::Pause, now: Instant) {
+        let owner_lease = self.options.owner_lease;
+        // What the steady clock slept through, Redis did not.
+        let unseen = pause.wall.saturating_sub(pause.steady);
+        let (mut ended, mut due) = (0_usize, 0_usize);
+        for session in self.sessions.values() {
+            let age = now.saturating_duration_since(session.last_lease_renewal) + unseen;
+            if age >= owner_lease {
+                ended += 1;
+            } else if age >= owner_lease / 3 {
+                due += 1;
+            }
+        }
+        self.actor_load.record_pause(pause.longest());
+        tracing::warn!(
+            phase = "relay_stood_still",
+            steady_ms = u64::try_from(pause.steady.as_millis()).unwrap_or(u64::MAX),
+            wall_ms = u64::try_from(pause.wall.as_millis()).unwrap_or(u64::MAX),
+            sessions = self.sessions.len(),
+            leases_ended = ended,
+            leases_due = due,
+        );
     }
 
     /// One maintenance epoch contributes due work and at least a quarter of
@@ -22135,6 +22364,8 @@ impl RelayActor {
                     if session.closed
                         || session.key != key
                         || session.lease_maintenance.is_in_flight()
+                        // There is no lease left to renew: the next tick ends it.
+                        || session.last_lease_renewal.elapsed() >= self.options.owner_lease
                     {
                         return None;
                     }
@@ -22421,6 +22652,54 @@ impl RelayActor {
         }
     }
 
+    /// While Redis is silent, end what goes on without its word (M6-C906).
+    ///
+    /// The exit asks for a new permission long before the last one ends, and
+    /// the relay refuses it when Redis does not answer. That leaves a device
+    /// that keeps sending and does not ask. It is of no matter while Redis
+    /// answers, since the session's own check or the change number then ends
+    /// a revoked device; without an answer, nothing else would.
+    fn end_streams_without_permission(&mut self, key: &SessionKey, now: Instant, held: bool) {
+        if !self.device_watch.is_silent(now) {
+            return;
+        }
+        let Some(session) = self.session_for(key) else {
+            return;
+        };
+        let ended: Vec<_> = session
+            .streams
+            .iter()
+            .filter(|(_, stream)| {
+                !stream.terminal
+                    && stream
+                        .authorized_until
+                        .map_or(held, |end| now >= end + PERMISSION_GRACE)
+            })
+            .map(|(stream_id, stream)| (*stream_id, stream.operation_id.clone()))
+            .collect();
+        for (stream_id, operation_id) in ended {
+            if let Some(session) = self.session_mut(key) {
+                let queue_budget = session.queue_budget.clone();
+                if let Some(stream) = session.streams.get_mut(&stream_id) {
+                    stream.authorization_failure_code = Some("AUTHORIZATION_STALE");
+                    if let Some(http) = stream.http.as_mut() {
+                        let reason = tunnel_protocol::reset_reason::AUTHORIZATION_STALE;
+                        http.mark_local_reset(reason);
+                        // The caller may ask again, on the same session.
+                        let discarded = http.accept_reset(reason);
+                        release_m2_bytes(&queue_budget, stream, discarded);
+                    }
+                }
+            }
+            let _ = self.close_echo_stream_with_cause(
+                key,
+                stream_id,
+                &operation_id,
+                Some(StreamTerminalCause::PermissionRanOut),
+            );
+        }
+    }
+
     #[cfg(test)]
     async fn finish_maintenance(
         &mut self,
@@ -22439,15 +22718,21 @@ impl RelayActor {
         identity: Option<Result<Option<DeviceIdentity>, MaintenanceAuthorityFailure>>,
     ) {
         self.maintenance_round_returned();
-        // A renewal that timed out before it was sent changed nothing, and the
+        // A renewal that could not be sent changed nothing, and the
         // lease of the last one stands (M6-C894).  One whose reply was lost
         // has its own state, and a refusal ends the session below.
         let renewal_not_sent = matches!(
             &renewed,
-            Some((_, Err(error))) if error.category == MaintenanceAuthorityCategory::Timeout
+            Some((_, Err(error))) if error.category.is_silence()
+        );
+        // The checks of a held session read the owner too, so they also tell
+        // what became of a renewal that was sent.
+        let renewal_lost = matches!(
+            &renewed,
+            Some((_, Err(error))) if error.category == MaintenanceAuthorityCategory::OutcomeUnknown
         );
         if let Some(Err(error)) = &identity
-            && (renewal_not_sent || matches!(renewed, None | Some((_, Ok(true)))))
+            && (renewal_not_sent || renewal_lost || matches!(renewed, None | Some((_, Ok(true)))))
         {
             if let Some((asked, Ok(true))) = renewed
                 && let Some(session) = self.session_mut(&key)
@@ -22457,6 +22742,9 @@ impl RelayActor {
             if self.start_idle_identity_recheck(&key, *error) {
                 if renewal_not_sent {
                     self.actor_load.record_maintenance_renew_error();
+                }
+                if renewal_lost {
+                    self.actor_load.record_maintenance_unknown_owner_write();
                 }
                 self.pump_maintenance();
                 return;
@@ -22493,6 +22781,11 @@ impl RelayActor {
                 }
                 _ => None,
             };
+            if lost_reply.is_some() {
+                // Only the owner is read until it is confirmed, and then the
+                // device, whatever this round read of it.
+                session.settled.unsettle();
+            }
             let _ = session
                 .lease_maintenance
                 .on_event(LeaseEvent::RoundFinished { lost_reply });
@@ -22565,6 +22858,24 @@ impl RelayActor {
                     // authorized (task row M6-C31 review).  An owner fence
                     // with a still-authorized identity stays OWNER_FENCED.
                     close_reason = Some("AUTHORIZATION_REVOKED");
+                }
+                // It can't be held just now, mostly because of a rotation.
+                // It goes on, and the next tick asks again, as long as the
+                // lease lasts (M6-C906). Nothing new gets in without Redis,
+                // and the first answer ends a revoked one. As for a hold,
+                // streams need a relay that notices silence.
+                Some(Err(error))
+                    if error.operation == MaintenanceAuthorityOperation::ResolveDevice
+                        && error.category.is_silence()
+                        && close_reason.is_none()
+                        && session.may_be_checked_again()
+                        && (session.streams.is_empty() || device_watch.notices_silence())
+                        && session.last_lease_renewal.elapsed() < lease
+                        && session.identity.expires_at > Utc::now() =>
+                {
+                    session.settled.unsettle();
+                    identity_lookup_timeout =
+                        Some(error.category == MaintenanceAuthorityCategory::Timeout);
                 }
                 Some(Err(error)) => {
                     if error.operation == MaintenanceAuthorityOperation::ResolveDevice {
@@ -27055,7 +27366,6 @@ mod stream_identity_tests {
             last_activated_recovery_reason: None,
             queued_bytes: 0,
             queue_budget: queue_budget.clone(),
-            identity_recheck: None,
             settled: Default::default(),
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
@@ -27114,11 +27424,13 @@ mod stream_identity_tests {
             control_registration_conflicts: 0,
             maintenance_backlog: MaintenanceBacklog::default(),
             maintenance_in_flight: 0,
-            idle_rechecks: Arc::new(tokio::sync::Semaphore::new(
-                super::idle_identity::RECHECKS_IN_FLIGHT,
+            held_checks: Default::default(),
+            renewal_repeat_turns: Arc::new(tokio::sync::Semaphore::new(
+                super::renewal_repeat::REPEATS_IN_FLIGHT,
             )),
             admission_turns: Arc::default(),
             maintenance_cursor: None,
+            pause_watch: Default::default(),
             device_watch: Default::default(),
             rotation_deadline_events: VecDeque::new(),
             owner_unregister_events: VecDeque::new(),
@@ -29275,7 +29587,6 @@ mod stream_identity_tests {
                     last_activated_recovery_reason: None,
                     queued_bytes: 0,
                     queue_budget: queue_budget.clone(),
-                    identity_recheck: None,
                     settled: Default::default(),
                     last_lease_renewal: std::time::Instant::now(),
                     lease_maintenance: crate::actor::LeaseMaintenance::Idle,
@@ -33503,7 +33814,7 @@ mod stream_identity_tests {
             (
                 Some(Err(MaintenanceAuthorityFailure {
                     operation: MaintenanceAuthorityOperation::RenewOwner,
-                    category: MaintenanceAuthorityCategory::RedisIo,
+                    category: MaintenanceAuthorityCategory::RedisBackend,
                     elapsed_ms: 2_000,
                     unknown_cause: None,
                 })),
@@ -33513,7 +33824,7 @@ mod stream_identity_tests {
             (
                 Some(Err(MaintenanceAuthorityFailure {
                     operation: MaintenanceAuthorityOperation::RenewOwner,
-                    category: MaintenanceAuthorityCategory::RedisIo,
+                    category: MaintenanceAuthorityCategory::RedisBackend,
                     elapsed_ms: 2_001,
                     unknown_cause: None,
                 })),
@@ -33643,7 +33954,6 @@ mod stream_identity_tests {
             last_activated_recovery_reason: None,
             queued_bytes: 0,
             queue_budget,
-            identity_recheck: None,
             settled: Default::default(),
             last_lease_renewal: std::time::Instant::now(),
             lease_maintenance: crate::actor::LeaseMaintenance::Idle,
@@ -33827,6 +34137,32 @@ mod stream_identity_tests {
                 MaintenanceAuthorityCategory::RedisIo,
                 "{kind:?} is a transport loss, not a timeout"
             );
+        }
+    }
+
+    /// Streams and sessions take the same errors for silence (T3C-67). What
+    /// is not an I/O error is in `only_silence_is_no_answer` of the catalog.
+    #[test]
+    fn a_session_and_its_streams_agree_on_what_is_no_answer() {
+        use std::io::ErrorKind;
+        let io = |kind| CatalogError::Database(std::io::Error::from(kind).into());
+        for (silent, error) in [
+            (true, io(ErrorKind::TimedOut)),
+            (true, io(ErrorKind::ConnectionRefused)),
+            (true, io(ErrorKind::ConnectionReset)),
+            (true, io(ErrorKind::UnexpectedEof)),
+            (false, CatalogError::Conflict("another Redis run")),
+            (false, CatalogError::StaleOwner),
+            (
+                false,
+                CatalogError::WriteOutcomeUnknown(
+                    tunnel_catalog::UnknownWriteCause::ConnectionLost,
+                ),
+            ),
+        ] {
+            let category = maintenance_authority_category(&error);
+            assert_eq!(category.is_silence(), silent, "{error}: {category:?}");
+            assert_eq!(error.is_no_answer(), silent, "{error}");
         }
     }
 
@@ -34296,7 +34632,11 @@ mod stream_identity_tests {
             expires_at: Utc::now() + chrono::Duration::seconds(5),
         };
         actor
-            .finish_catalog_ticket(&key, &attempt, Err("late canceled error".to_owned()))
+            .finish_catalog_ticket(
+                &key,
+                &attempt,
+                Err(CatalogError::Conflict("late canceled error")),
+            )
             .await;
         actor
             .finish_catalog_ticket(&key, &attempt, Ok(stale_ticket))
@@ -34427,7 +34767,11 @@ mod stream_identity_tests {
             expires_at: Utc::now() + chrono::Duration::seconds(5),
         };
         actor
-            .finish_catalog_ticket(&key, &attempt, Err("late queued-prepare error".to_owned()))
+            .finish_catalog_ticket(
+                &key,
+                &attempt,
+                Err(CatalogError::Conflict("late queued-prepare error")),
+            )
             .await;
         actor
             .finish_catalog_ticket(&key, &attempt, Ok(stale_ticket))
@@ -37455,6 +37799,10 @@ mod challenge_mismatch_tests;
 #[cfg(test)]
 #[path = "actor_clean_close_refresh_tests.rs"]
 mod clean_close_refresh_tests;
+
+#[cfg(test)]
+#[path = "actor_renewal_repeat_tests.rs"]
+mod renewal_repeat_tests;
 
 #[cfg(test)]
 #[path = "actor_unary_challenge_freshness_tests.rs"]

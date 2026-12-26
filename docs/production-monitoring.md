@@ -362,6 +362,21 @@ response head count, including application errors. Check refusals and
 timeouts separately. To measure a download after headers, use the
 [local caller and origin timing test](http-load.md#follow-a-call-from-the-generator-to-the-origin-and-back).
 
+### Calls that wait for a full relay
+
+A call that finds `max_pending_operations` used up [waits up to 2
+seconds](http-proxy.md#when-the-relay-itself-is-full). It adds one to one
+outcome of `tunnel_relay_call_wait_total` when that wait ends:
+
+| Outcome | What it means | What to do |
+| --- | --- | --- |
+| `admitted` | It got a place. | Nothing for short bursts. If the count keeps rising, raise `max_pending_operations`. |
+| `timed_out` | No place came free within 2 seconds. | Check Redis and the exits first: calls that wait for them hold the places. |
+| `line_full` | Calls that go first filled the line, or `max_waiting_calls` is 0. | As above. One caller can fill the line, and then loses its own newest calls. |
+| `caller_left` | The caller disconnected first. | Check the caller's timeout. |
+
+`tunnel_relay_call_wait_current` is the number of calls waiting now.
+
 ### Calls that wait for a full exit
 
 A proxy call to a full exit [waits briefly](http-proxy.md#when-an-exit-is-full).
@@ -620,6 +635,16 @@ tunnel_relay_actor_maintenance_queued
 tunnel_relay_actor_maintenance_in_flight
 ```
 
+Open streams renew their permission in Redis about every second. These two
+count the renewals that got no answer at first, and those of them that a
+repeated read answered in time. The difference is the streams that ended for
+want of an answer:
+
+```promql
+tunnel_relay_actor_stream_renewals_unanswered_total
+tunnel_relay_actor_stream_renewals_answered_late_total
+```
+
 The `AgentUplinkLeaseRenewalLate` warning flags a reachable relay when
 any sample in the last minute shows a confirmed lease at least 22 s old.
 This threshold leaves 8 s on the standard 30 s lease at the instant of
@@ -650,6 +675,15 @@ The oldest confirmed lease gauge excludes uncertain writes. Monitor both.
 | `unknown_owner_writes_total` | Renewals whose result could not be confirmed |
 | `unknown_owner_readbacks_total` | Exact, live owner claims confirmed after an uncertain renewal |
 | `authority_session_closures_total` | Live sessions closed on a maintenance authority result |
+
+A relay that stood still renews nothing meanwhile. When its tick comes 5 s
+late or more, by the steady clock or by the time of day, it adds one to
+`tunnel_relay_actor_pauses_total`, keeps the longest delay in
+`tunnel_relay_actor_longest_pause_milliseconds` and logs one warning with the
+phase `relay_stood_still`. The log line counts the sessions whose lease had
+ended by then (`leases_ended`) and those due for renewal (`leases_due`). A
+jump of the time of day counts too: then only `wall_ms` is large. If sessions
+end soon after a pause, look at the relay's computer before Redis.
 
 Count the work at dispatch. If a queued identity check becomes due for
 renewal, it contributes one due dispatch. That round still checks the

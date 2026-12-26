@@ -1,9 +1,7 @@
 //! Configuration owned by the runnable client.
 //!
-//! `tunnel_core::ClientConfig` is retained for the bootstrap `check-config`
-//! compatibility command.  A live connector uses [`RuntimeConfig`] instead:
-//! it contains the endpoint and credential references that are required to
-//! establish both mutually authenticated WebSockets.  The validated rotation
+//! [`RuntimeConfig`] contains the endpoint and credential references that are
+//! required to establish both mutually authenticated WebSockets.  The validated rotation
 //! policy is carried for the pending M2 runtime integration; this module does
 //! not itself schedule or perform data-socket handover.
 
@@ -95,18 +93,6 @@ impl<'de> Deserialize<'de> for RuntimeConfig {
     {
         let raw = RawRuntimeConfig::deserialize(deserializer)?;
         Self::try_from(raw).map_err(serde::de::Error::custom)
-    }
-}
-
-/// Warn, once per process, that an ACP export uses the deprecated
-/// `[deadlines] subscribe_ms` alias (task row M8-C12).  Names the key only.
-fn warn_deprecated_acp_subscribe_ms() {
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        eprintln!(
-            "tunnel-exit-node: warning: acp.deadlines.subscribe_ms is deprecated and will be removed \
-             in v0.3.0; set connection_subscribe_ms and session_subscribe_ms instead"
-        );
     }
 }
 
@@ -321,9 +307,6 @@ impl RuntimeConfig {
                 }
                 acp.validate()
                     .map_err(|error| RuntimeConfigError::Invalid(error.0))?;
-                if acp.uses_deprecated_subscribe_ms() {
-                    warn_deprecated_acp_subscribe_ms();
-                }
             }
             if let Some(cua) = &export.cua {
                 if export.kind != ExportKind::HttpForward {
@@ -2210,32 +2193,20 @@ env = { SYNTHETIC_SECRET = "synthetic-env-value" }
 
     const ACP_EXPORT: &str = "[exports.33333333-3333-4333-8333-333333333333]\ntype = \"http-forward\"\n\n[exports.33333333-3333-4333-8333-333333333333.acp]\nprofile = \"acp-http-v1\"\n\n[exports.33333333-3333-4333-8333-333333333333.acp.agent]\ncommand = \"/opt/synthetic/acp-agent\"\nargs = [\"agent\"]\nworkspace = \"/srv/synthetic-workspace\"\n";
 
-    /// M8-C12: a v0.1.0 configuration's `subscribe_ms` still parses, as a
-    /// deprecated alias; combined with a new key it is refused as ambiguous.
+    /// The single `subscribe_ms` of v0.1.0 is refused, with its line. The error
+    /// never copies a name out of the file.
     #[test]
-    fn a_v0_1_acp_subscribe_ms_is_accepted_as_a_deprecated_alias() {
-        let with_deadlines = |deadlines: &str| {
-            host(&valid_toml().replace(
-                "[exports.echo]\ntype = \"echo\"\ndevice_canary = \"fixture-one\"\n",
-                &format!(
-                    "{ACP_EXPORT}\n[exports.33333333-3333-4333-8333-333333333333.acp.deadlines]\n{deadlines}"
-                ),
-            ))
-        };
-        let config = RuntimeConfig::parse(&with_deadlines("subscribe_ms = 5000\n"))
-            .expect("the alias alone parses");
-        let acp = config.exports["33333333-3333-4333-8333-333333333333"]
-            .acp
-            .as_ref()
-            .expect("acp export");
-        assert!(acp.uses_deprecated_subscribe_ms());
-        assert!(
-            RuntimeConfig::parse(&with_deadlines(
-                "subscribe_ms = 5000\nsession_subscribe_ms = 300\n"
-            ))
-            .is_err(),
-            "the alias beside a new key is ambiguous"
-        );
+    fn a_v0_1_acp_subscribe_ms_is_refused_with_its_line() {
+        let error = RuntimeConfig::parse(&host(&valid_toml().replace(
+            "[exports.echo]\ntype = \"echo\"\ndevice_canary = \"fixture-one\"\n",
+            &format!(
+                "{ACP_EXPORT}\n[exports.33333333-3333-4333-8333-333333333333.acp.deadlines]\nsubscribe_ms = 5000\n"
+            ),
+        )))
+        .expect_err("the old name is refused")
+        .to_string();
+        assert!(error.contains("unknown field at line "), "{error}");
+        assert!(!error.contains("subscribe_ms"), "{error}");
     }
 
     #[test]

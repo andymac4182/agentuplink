@@ -247,7 +247,7 @@ class CheckDeployment(unittest.TestCase):
         status, out, _ = self.run_check("--binary", old)
         self.assertEqual(status, 1)
         self.assertIn("1 commit(s) behind origin/main", out)
-        usage = self.binary("usage: tunnel-relay [--help | check-config [PATH]]")
+        usage = self.binary("usage: tunnel-relay [--help | --version]")
         status, _, err = self.run_check("--binary", usage)
         self.assertEqual(status, 2)
         self.assertIn("did not print `tunnel-relay VERSION commit=COMMIT`", err)

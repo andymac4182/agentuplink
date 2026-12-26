@@ -32,6 +32,8 @@ tunnel-tcp-start = { path = "../tunnel-tcp-start" }
 
 [dev-dependencies]
 rcgen.workspace = true
+# Drivers of two connections that really run at once.
+tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

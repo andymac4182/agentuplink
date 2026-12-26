@@ -300,7 +300,9 @@ pub enum ServiceRead {
 }
 
 /// An indexed device and its grant read in the same operation as the
-/// consumer. They retain the ordinary visibility and grant semantics.
+/// consumer. They retain the ordinary visibility and grant semantics. With a
+/// live grant the device lists the requested service alone, so its
+/// `services` and `grant_revision` say nothing about its other services.
 #[derive(Debug)]
 pub struct DeviceService {
     pub device_id: DeviceId,
@@ -374,6 +376,25 @@ pub struct RelayBeacon {
     pub deployment_incarnation: String,
     pub node_id: String,
     pub boot_id: String,
+}
+
+/// Most devices in one [`crate::Catalog::device_standings`].
+pub const MAX_DEVICE_STANDINGS: usize = 64;
+
+/// A device that a relay has a session for.
+#[derive(Clone, Debug)]
+pub struct DeviceQuery {
+    pub tenant_id: Uuid,
+    pub device_id: Uuid,
+    pub spki_fingerprint: String,
+}
+
+/// What [`crate::Catalog::resolve_device`] and
+/// [`crate::Catalog::current_owner`] say of one device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceStanding {
+    pub identity: Option<DeviceIdentity>,
+    pub owner: Option<OwnerClaim>,
 }
 
 /// How far a reader of [`crate::Catalog::device_changes`] has come.
