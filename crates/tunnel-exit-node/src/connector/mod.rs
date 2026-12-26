@@ -45,7 +45,7 @@ const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Between attempts with a token the relay rejected.
 const REJECTED_DELAY: Duration = Duration::from_secs(60);
-/// A session this old resets the backoff.
+/// A session this old is no part of a row of short ones.
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 const STOP_BUDGET: Duration = Duration::from_secs(4);
 const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -185,16 +185,13 @@ async fn serve(
         proxy: options.proxy.clone(),
     };
 
-    let mut backoff = BACKOFF_BASE;
+    let mut waits = Waits::default();
     while !stop.is_cancelled() {
-        let started = Instant::now();
-        let ended = connector.one_session(shared, stop).await;
+        let mut connected = None;
+        let ended = connector.one_session(shared, &mut connected, stop).await;
         shared.connected.send_replace(false);
         if stop.is_cancelled() {
             break;
-        }
-        if started.elapsed() >= STABLE_SESSION {
-            backoff = BACKOFF_BASE;
         }
         let delay = match ended {
             Ended::Rejected(code) => {
@@ -202,8 +199,7 @@ async fn serve(
                 jittered(REJECTED_DELAY)
             }
             Ended::Disconnected(code, detail) => {
-                let delay = jittered(backoff);
-                backoff = (backoff * 2).min(BACKOFF_MAX);
+                let delay = jittered(waits.next(connected.map(|since| since.elapsed())));
                 shared.observer.note(&detail);
                 shared.observer.event(&Event::Disconnected {
                     code,
@@ -227,6 +223,40 @@ fn jittered(delay: Duration) -> Duration {
     delay / 2 + (delay / 2).mul_f64(f64::from(random) / 255.0)
 }
 
+/// How long to wait after each try.  Tries that fail in a row wait longer and
+/// longer, and so do sessions that end soon in a row, each for itself: a relay
+/// that serves again owes nothing to the time when it did not (M6-C913).
+struct Waits {
+    failed: Duration,
+    ended_soon: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            failed: BACKOFF_BASE,
+            ended_soon: BACKOFF_BASE,
+        }
+    }
+}
+
+impl Waits {
+    /// After a try whose session served for `served`, if it came to one.
+    fn next(&mut self, served: Option<Duration>) -> Duration {
+        let wait = match served {
+            None => &mut self.failed,
+            Some(served) => {
+                self.failed = BACKOFF_BASE;
+                if served >= STABLE_SESSION {
+                    self.ended_soon = BACKOFF_BASE;
+                }
+                &mut self.ended_soon
+            }
+        };
+        std::mem::replace(wait, (*wait * 2).min(BACKOFF_MAX))
+    }
+}
+
 enum Ended {
     Rejected(Rejection),
     Disconnected(Disconnect, String),
@@ -245,14 +275,25 @@ struct Connector {
 }
 
 impl Connector {
-    async fn one_session(&self, shared: &Arc<Shared>, stop: &CancellationToken) -> Ended {
-        match self.session(shared, stop).await {
+    /// Sets `connected` to when the relay began to serve it.
+    async fn one_session(
+        &self,
+        shared: &Arc<Shared>,
+        connected: &mut Option<Instant>,
+        stop: &CancellationToken,
+    ) -> Ended {
+        match self.session(shared, connected, stop).await {
             Ok(()) => Ended::Disconnected(Disconnect::SessionEnded, "the session ended".into()),
             Err(ended) => ended,
         }
     }
 
-    async fn session(&self, shared: &Arc<Shared>, stop: &CancellationToken) -> Result<(), Ended> {
+    async fn session(
+        &self,
+        shared: &Arc<Shared>,
+        connected: &mut Option<Instant>,
+        stop: &CancellationToken,
+    ) -> Result<(), Ended> {
         let connection = ConnectionConfig {
             device_auth: DeviceAuth::KeyProof,
             proxy: self.proxy.clone(),
@@ -298,6 +339,7 @@ impl Connector {
             ready = connection.wait_ready() => ready.map_err(failed)?,
         };
         shared.connected.send_replace(true);
+        *connected = Some(Instant::now());
         // The relay may have moved it since the device joined.
         let origin = shared.origin.borrow().unwrap_or(configuration.origin);
         shared.observer.event(&Event::Connected {
@@ -387,6 +429,39 @@ mod tests {
             &[b"http/1.1"],
         )
         .expect("public CAs");
+    }
+
+    #[test]
+    fn an_old_outage_does_not_hold_up_the_next_return() {
+        let mut waits = Waits::default();
+        let outage: Vec<_> = (0..8).map(|_| waits.next(None).as_secs()).collect();
+        assert_eq!(outage, [1, 2, 4, 8, 16, 30, 30, 30]);
+        // It is served again, and five seconds later there is a short break.
+        let served = Some(Duration::from_secs(5));
+        assert_eq!(waits.next(served), BACKOFF_BASE);
+        assert_eq!(waits.next(None), BACKOFF_BASE);
+        // Sessions that keep ending soon still wait longer each time.
+        let soon: Vec<_> = (0..5).map(|_| waits.next(served).as_secs()).collect();
+        assert_eq!(soon, [2, 4, 8, 16, 30]);
+        assert_eq!(waits.next(Some(STABLE_SESSION)), BACKOFF_BASE);
+    }
+
+    /// 20,000 machines at a relay that turns them all away, and at one that
+    /// lets them in and drops them after a second.
+    #[test]
+    fn a_fleet_does_not_knock_all_at_once_on_a_relay_that_keeps_failing() {
+        for served in [None, Some(Duration::from_secs(1))] {
+            let mut knocks = vec![0_u32; 300];
+            for _ in 0..20_000 {
+                let (mut waits, mut now) = (Waits::default(), Duration::ZERO);
+                while let Some(knocks) = knocks.get_mut(now.as_secs() as usize) {
+                    *knocks += 1;
+                    now += served.unwrap_or_default() + jittered(waits.next(served));
+                }
+            }
+            let busiest = knocks[120..].iter().max().expect("seconds");
+            assert!(*busiest < 2_000, "{busiest} in one second, {served:?}");
+        }
     }
 
     #[test]
