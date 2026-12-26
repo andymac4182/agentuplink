@@ -215,6 +215,15 @@ impl Server {
                             let _ = released.wait_for(|released| *released).await;
                             result
                         }
+                        "/break" => {
+                            // An owner that gives up in the middle of its
+                            // answer, without a word.
+                            let (mut send, _recv) = stream.split();
+                            send.send_response(Response::new(())).await?;
+                            send.send_chunk(Bytes::from_static(b"a part")).await?;
+                            let _ = released.wait_for(|released| *released).await;
+                            Ok(())
+                        }
                         "/cancel" => {
                             stream.cancel();
                             Ok(())
@@ -657,6 +666,39 @@ async fn other_traffic_on_the_port_gets_nowhere() -> TestResult {
     let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http2)?;
     assert_eq!(exchange(&client, server.tcp, "/echo", b"x").await?, b"x");
     server.stop().await
+}
+
+/// Whoever stops in the middle of a request or an answer has not finished it,
+/// and the other side does not take the part for the whole.
+#[tokio::test]
+async fn what_breaks_off_does_not_look_complete() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    for carrier in PeerCarrier::ALL {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+
+        let mut request = client.open(destination.clone(), post("/hold")).await?;
+        request.send_chunk(Bytes::from_static(b"a part")).await?;
+        timeout(PATIENCE, server.held.notified()).await?;
+        let mut answer = client.open(destination, post("/break")).await?;
+        timeout(PATIENCE, answer.recv_response()).await??;
+        let part = timeout(PATIENCE, answer.recv_chunk()).await??;
+        assert_eq!(part.expect("a part").len(), 6, "{carrier}");
+
+        drop(request);
+        let mut whole = server.whole.clone();
+        server.release.send_replace(true);
+        let ended = timeout(PATIENCE, answer.recv_chunk()).await?;
+        assert!(ended.is_err(), "{carrier}: {ended:?}");
+        let whole = timeout(PATIENCE, whole.wait_for(Option::is_some)).await??;
+        assert_eq!(*whole, Some(false), "{carrier}");
+        drop(whole);
+        server.stop().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
