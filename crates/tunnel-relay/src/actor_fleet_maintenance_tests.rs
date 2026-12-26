@@ -786,8 +786,8 @@ async fn promoted_recheck_is_counted_by_operation_and_preserves_cursor_semantics
     actor.maintenance_cursor = Some(previous_cursor.clone());
 
     let renewal_at = Instant::now()
-        .checked_sub(actor.options.owner_lease)
-        .expect("test instant can represent one owner lease ago");
+        .checked_sub(actor.options.owner_lease / 2)
+        .expect("test instant can represent half an owner lease ago");
     actor
         .sessions
         .get_mut(&promoted_key.scope())

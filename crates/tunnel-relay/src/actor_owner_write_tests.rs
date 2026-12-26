@@ -1230,14 +1230,15 @@ async fn after_a_lost_renewal_both_the_device_and_the_owner_must_be_confirmed() 
     }
 }
 
-/// The renewal of a session never got a turn. Its lease is over, and so is it;
-/// one whose renewal is under way waits for that answer.
+/// The renewal of a session never got a turn, or no answer. Its lease is over,
+/// and so is it.
 #[tokio::test]
 async fn a_lease_that_ran_out_in_the_queue_ends_the_session() {
     for (age, in_flight, kept) in [
         (OWNER_LEASE - Duration::from_secs(1), false, true),
+        (OWNER_LEASE - Duration::from_secs(1), true, true),
         (OWNER_LEASE, false, false),
-        (OWNER_LEASE, true, true),
+        (OWNER_LEASE, true, false),
     ] {
         let mut fixture = owned_session_fixture("lease-queued").await;
         let key = fixture.key.clone();

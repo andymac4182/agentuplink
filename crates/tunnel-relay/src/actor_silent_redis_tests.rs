@@ -209,3 +209,48 @@ async fn a_device_revoked_in_the_gap_ends_with_the_first_answer() {
     assert!(fixture.actor.sessions.is_empty());
     assert_eq!(fixture.last_reason(), Some(AUTHORITY_UNAVAILABLE));
 }
+
+/// No session outlives its lease, whatever is under way for it, and no
+/// renewal starts for a lease that has ended.
+#[tokio::test]
+async fn a_session_ends_with_its_lease_whatever_is_under_way() {
+    use crate::actor::{LeaseEvent, UnknownOwnerWrite};
+    let lost = || LeaseEvent::RoundFinished {
+        lost_reply: Some(UnknownOwnerWrite {
+            since: Instant::now(),
+            cause: None,
+        }),
+    };
+    let states: [Vec<LeaseEvent>; 4] = [
+        vec![],
+        vec![LeaseEvent::RoundStarted],
+        vec![LeaseEvent::RoundStarted, lost()],
+        vec![LeaseEvent::RoundStarted, lost(), LeaseEvent::RoundStarted],
+    ];
+    for (state, events) in states.into_iter().enumerate() {
+        for (left, ends) in [(SECOND, false), (StdDuration::ZERO, true)] {
+            let mut fixture = HttpFixture::new(1).await;
+            fixture.redis_answered(SECOND * 2);
+            let lease = fixture.actor.options.owner_lease;
+            let session = fixture.actor.session_mut(&fixture.key).unwrap();
+            session.last_lease_renewal = ago(lease - left);
+            for event in events.clone() {
+                session.lease_maintenance.on_event(event).unwrap();
+            }
+            if ends {
+                let key = fixture.key.clone();
+                let asked = session.last_lease_renewal;
+                fixture.actor.maintenance_backlog.enqueue_due(key, asked, 8);
+                let before = fixture.actor.maintenance_in_flight;
+                fixture.actor.pump_maintenance();
+                assert_eq!(fixture.actor.maintenance_in_flight, before, "{state}");
+            }
+            fixture.actor.tick().await;
+            let gone = fixture.actor.session_for(&fixture.key).is_none();
+            assert_eq!(gone, ends, "{state}, {left:?} left");
+            if ends {
+                assert_eq!(fixture.last_reason(), Some(AUTHORITY_UNAVAILABLE));
+            }
+        }
+    }
+}

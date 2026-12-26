@@ -522,6 +522,12 @@ Only an identity read gets this extra check. It never repeats a renewal
 or replays an application request. A lost renewal reply uses the
 separate owner reconciliation path below.
 
+No session outlives its lease, whatever is under way for it: 30 s after the
+last renewal that Redis confirmed, counted from when it was asked for, the next
+tick ends the session, and no renewal starts from then on. A device revoked
+while its relay hears nothing from Redis can stay connected that long, with no
+new request let through and its open streams ended with their permission.
+
 ## Atomic leases and device fencing
 
 Use a Redis key hash tag derived from the canonical tenant/device scope for every key participating in an ownership script. Planned keys are `at:{scope}:owner`, `at:{scope}:epoch`, and bounded ticket nonce records. Include deployment incarnation in these ephemeral coordination keys; durable catalog keys must not be incarnation-namespaced. The relay liveness beacon, `coord:beacon:{incarnation}:{node}`, is one more such ephemeral, incarnation-scoped key; it takes part in no ownership script and grants nothing. The node boot fence, `coord:fence:{incarnation}:{node}`, is another; every owner script reads it ("Node boot fence" below). Never trust a raw consumer-provided key fragment. The initial profile uses one authoritative Redis primary; Redis Cluster topology and automatic promotion are not supported authority paths. Redis hash tags are retained only for a future explicitly redesigned deployment. [Redis Cluster key placement](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags)

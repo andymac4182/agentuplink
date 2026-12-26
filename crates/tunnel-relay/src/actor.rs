@@ -21518,17 +21518,16 @@ impl RelayActor {
         let mut oldest_confirmed_lease_age = Duration::ZERO;
         let mut lease_ended = Vec::new();
         for session in self.sessions.values() {
-            if !session.lease_maintenance.is_outcome_unknown() {
-                let age = now.saturating_duration_since(session.last_lease_renewal);
-                if age > oldest_confirmed_lease_age {
-                    oldest_confirmed_lease_age = age;
-                }
-                // Its renewal got no turn in all that time. One that is under
-                // way tells by itself what became of the lease.
-                if age >= self.options.owner_lease && !session.lease_maintenance.is_in_flight() {
-                    lease_ended.push(session.key.clone());
-                    continue;
-                }
+            let age = now.saturating_duration_since(session.last_lease_renewal);
+            if !session.lease_maintenance.is_outcome_unknown() && age > oldest_confirmed_lease_age {
+                oldest_confirmed_lease_age = age;
+            }
+            // Its renewal got no turn or no answer in all that time. One that
+            // is still under way is not waited for: it could take seconds,
+            // and Redis has let go of the lease by now.
+            if age >= self.options.owner_lease {
+                lease_ended.push(session.key.clone());
+                continue;
             }
             if session
                 .lease_maintenance
@@ -21933,6 +21932,8 @@ impl RelayActor {
                     if session.closed
                         || session.key != key
                         || session.lease_maintenance.is_in_flight()
+                        // There is no lease left to renew: the next tick ends it.
+                        || session.last_lease_renewal.elapsed() >= self.options.owner_lease
                     {
                         return None;
                     }
