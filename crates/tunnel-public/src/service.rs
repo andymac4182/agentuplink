@@ -93,6 +93,9 @@ pub struct RelayAccess {
     /// Consumer routes that verify tokens with [`crate::edge_verifier`] and
     /// serve [`crate::edge_profile`].  Never reachable from outside.
     pub consumer: Router,
+    /// The routes of a relay's dedicated HTTP proxy, with the same verifier
+    /// and [`crate::proxy_profile`].  Never reachable from outside.
+    pub proxy: Router,
     /// Device sockets that take key proofs under
     /// [`State::device_ca_pem`] for [`ServiceConfig::relay_host`].
     pub devices: Router,
@@ -152,6 +155,7 @@ impl Service {
         let RelayAccess {
             catalog,
             consumer,
+            proxy,
             devices,
             max_devices,
             max_streams,
@@ -164,6 +168,7 @@ impl Service {
             relay: Arc::new(Relay {
                 catalog,
                 consumer,
+                proxy,
                 edge_key,
                 open_timeout: config.http_forward.open_timeout(),
             }),

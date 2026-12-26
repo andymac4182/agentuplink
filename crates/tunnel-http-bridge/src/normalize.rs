@@ -8,9 +8,10 @@
 //! allowlist, so an unknown header fails instead of disappearing.
 
 use core::fmt;
+use std::borrow::Cow;
 
 use bytes::Bytes;
-use http::{HeaderMap, StatusCode, Version, request, response};
+use http::{HeaderMap, HeaderValue, StatusCode, Version, request, response};
 use tunnel_http_forward::{
     CodecError, HeaderField, HttpErrorCode, HttpVersion, Method, RequestHead, RequestPolicy,
     ResponseHead, ResponsePolicy, encode_request_head, encode_response_head,
@@ -110,26 +111,46 @@ fn parse_content_length(text: &str) -> Result<u64, NormalizeError> {
         .ok_or(NormalizeError::InvalidContentLength)
 }
 
+/// A byte outside ASCII travels as the character of the same number.
+fn text_of(bytes: &[u8]) -> String {
+    bytes.iter().copied().map(char::from).collect()
+}
+
+/// The value that [`request_head`] or [`response_head`] read.
+pub(crate) fn header_value(text: &str) -> Result<HeaderValue, HttpErrorCode> {
+    if text.is_ascii() {
+        return HeaderValue::from_str(text).map_err(|_| HttpErrorCode::InvalidHead);
+    }
+    let bytes: Result<Vec<u8>, _> = text.chars().map(u8::try_from).collect();
+    bytes
+        .ok()
+        .and_then(|bytes| HeaderValue::from_bytes(&bytes).ok())
+        .ok_or(HttpErrorCode::InvalidHead)
+}
+
 fn scan_headers(
     headers: &HeaderMap,
     side: Side,
     version: Version,
+    passes: bool,
 ) -> Result<(Vec<HeaderField>, Option<u64>), NormalizeError> {
     if headers.contains_key(http::header::TRAILER) {
         return Err(NormalizeError::DeclaredTrailers);
     }
     let mut fields = Vec::new();
-    let mut lengths: Vec<&str> = Vec::new();
-    let mut codings: Vec<&str> = Vec::new();
+    let mut lengths: Vec<String> = Vec::new();
+    let mut codings: Vec<String> = Vec::new();
     for (name, value) in headers {
-        let text = value
-            .to_str()
-            .map_err(|_| NormalizeError::InvalidHeaderValue)?;
-        let text = trim_ows(text);
+        let text = match value.to_str() {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) if passes => Cow::Owned(text_of(value.as_bytes())),
+            Err(_) => return Err(NormalizeError::InvalidHeaderValue),
+        };
+        let text = trim_ows(&text);
         match (side, name.as_str()) {
-            (_, "content-length") => lengths.push(text),
-            (_, "transfer-encoding") => codings.push(text),
-            (_, "content-encoding") if !text.eq_ignore_ascii_case("identity") => {
+            (_, "content-length") => lengths.push(text.to_owned()),
+            (_, "transfer-encoding") => codings.push(text.to_owned()),
+            (_, "content-encoding") if !passes && !text.eq_ignore_ascii_case("identity") => {
                 return Err(NormalizeError::UnsupportedContentEncoding);
             }
             // Transport fields the ingress HTTP connection has consumed.  The
@@ -228,7 +249,12 @@ pub fn request_head(
         Version::HTTP_2 => HttpVersion::Http2,
         _ => return Err(NormalizeError::UnsupportedVersion),
     };
-    let (headers, body_length) = scan_headers(&parts.headers, Side::Ingress, parts.version)?;
+    let (headers, body_length) = scan_headers(
+        &parts.headers,
+        Side::Ingress,
+        parts.version,
+        policy.headers.passes_through(),
+    )?;
     let head = RequestHead {
         method,
         path: parts.uri.path().to_owned(),
@@ -273,7 +299,8 @@ impl fmt::Debug for HandlerResponse {
 
 /// Normalize an in-process handler's response head.  Only `content-length`
 /// is consumed (as `body_length`); nothing else is dropped.  For a HEAD
-/// request or a 304 it is a representation-size hint and is not forwarded;
+/// request or a 304 it is a representation-size hint and is not forwarded,
+/// except by a service that passes responses through;
 /// for 204 and 205 only `0` is accepted.  Actual body bytes are never
 /// allowed on these responses.  `exact_body_len` is the body's exact size
 /// hint, if it has one.
@@ -286,7 +313,9 @@ pub fn response_head(
     request_method: Method,
     policy: &ResponsePolicy,
 ) -> Result<HandlerResponse, NormalizeError> {
-    let (headers, declared) = scan_headers(&parts.headers, Side::Handler, Version::HTTP_11)?;
+    let passes = policy.headers.passes_through();
+    let (mut headers, declared) =
+        scan_headers(&parts.headers, Side::Handler, Version::HTTP_11, passes)?;
     let status = parts.status.as_u16();
     let zero_body = tunnel_http_forward::requires_zero_body(request_method, status);
     let body_length = if zero_body {
@@ -300,6 +329,12 @@ pub fn response_head(
         }
         if exact_body_len.is_some_and(|length| length != 0) {
             return Err(NormalizeError::Codec(CodecError::BodyForbidden));
+        }
+        if passes
+            && tunnel_http_forward::describes_a_body(request_method, status)
+            && let Some(length) = declared
+        {
+            headers.push(HeaderField::new("content-length", length.to_string()));
         }
         Some(0)
     } else {
