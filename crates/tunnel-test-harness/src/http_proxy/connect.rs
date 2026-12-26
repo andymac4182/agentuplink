@@ -15,7 +15,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use tunnel_catalog::{Catalog, GrantSpec, PermissionSet, ServiceSpec};
 use tunnel_connector::{Capsules, Piece, datagram};
-use tunnel_exit_node::HttpProxyConfig;
+use tunnel_exit_node::{HttpProxyConfig, LimitsConfig};
 use tunnel_http_forward::proxy::{EXIT_NODE_GROUP_ID, EXIT_NODE_ID, Options, SERVICE_ID};
 use uuid::Uuid;
 
