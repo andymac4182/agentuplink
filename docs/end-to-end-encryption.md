@@ -193,10 +193,11 @@ With no distance, opening took 0.10 s in place of 0.05 s, and the rest was level
 
 - **The relay read nothing.** The test records what it hands to the machine. A marker in the test data showed up 37 times today and never when encrypted.
 - **A wrong key was refused** before any request was sent.
+- **It lasts.** One connection stayed open for 11 minutes and carried 2,481 messages, none late or changed. The tunnel is set to change its own data socket every five minutes.
 - **One connection isn't enough.** With a single one, a small request waited 2.8 seconds behind the download. A second connection for large transfers fixed it.
 - **Post-quantum key exchange works in the browser,** but needed about 60 lines of our own to join two libraries. That part most needs a reviewer.
 
-**Not tested:** T3 Code itself over the encrypted connection, the Mac app, any phone, Safari and Firefox, the real AWS relay, lost packets, compression, pairing, and connections that last past the tunnel's five-minute change of sockets.
+**Not tested:** T3 Code itself over the encrypted connection, the Mac app, any phone, Safari and Firefox, the real AWS relay, lost packets, compression and pairing.
 
 The test is on the branch `claude/e2e-encryption` of agentuplink, in `experiments/e2e`.
 
