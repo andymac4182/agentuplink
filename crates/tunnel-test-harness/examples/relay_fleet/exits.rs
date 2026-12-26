@@ -27,12 +27,47 @@ use crate::{Arguments, Exit, Failure, Fleet, Kind};
 
 /// What the whole process counts, and says each second.
 #[derive(Default)]
-struct Counts {
+pub struct Counts {
     ready: AtomicI64,
     connects: AtomicU64,
     losses: AtomicU64,
     ended: AtomicU64,
-    notes: AtomicU64,
+    pub notes: AtomicU64,
+}
+
+impl Counts {
+    /// One more is in, or one fewer.
+    pub fn is_in(&self, is_in: bool) {
+        if is_in {
+            self.ready.fetch_add(1, Ordering::Relaxed);
+            self.connects.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.ready.fetch_sub(1, Ordering::Relaxed);
+            self.losses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Print them twice a second for as long as the process lives.
+    pub fn tell(self: Arc<Self>) {
+        let started = Instant::now();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                ticks.tick().await;
+                let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+                println!(
+                    "{}",
+                    json!({
+                        "seconds": started.elapsed().as_secs_f64(),
+                        "ready": self.ready.load(Ordering::Relaxed),
+                        "connects": read(&self.connects),
+                        "losses": read(&self.losses),
+                        "ended": read(&self.ended),
+                    })
+                );
+            }
+        });
+    }
 }
 
 /// Counts one exit's sessions.
@@ -172,6 +207,7 @@ async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut
                 extra_ca_file: Some(directory.join("public-ca.pem")),
                 proxy: None,
                 allow_file: None,
+                sealing: None,
             };
             let (told, mut hears) = tokio::sync::mpsc::unbounded_channel();
             let running = connector::run(options, Arc::new(Told(told)), CancellationToken::new());
@@ -199,27 +235,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     let exits = arguments.exits(kind, from, count)?;
     let ca = std::fs::read(arguments.directory.join("device-server-ca.pem"))?;
     let counts = Arc::new(Counts::default());
-    let started = Instant::now();
-    tokio::spawn({
-        let counts = counts.clone();
-        async move {
-            let mut ticks = tokio::time::interval(Duration::from_millis(500));
-            loop {
-                ticks.tick().await;
-                let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
-                println!(
-                    "{}",
-                    json!({
-                        "seconds": started.elapsed().as_secs_f64(),
-                        "ready": counts.ready.load(Ordering::Relaxed),
-                        "connects": read(&counts.connects),
-                        "losses": read(&counts.losses),
-                        "ended": read(&counts.ended),
-                    })
-                );
-            }
-        }
-    });
+    counts.clone().tell();
     let place = Arc::new((fleet, ca, arguments.directory.clone()));
     let mut ticks = tokio::time::interval(Duration::from_secs(1) / rate.max(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);

@@ -3,9 +3,12 @@
 //! command a person runs can change them at the same time, and what one
 //! removes is gone for the other.
 //!
-//! An invite in use is first renamed to a claim that names the app, then the
-//! app is approved, then the claim goes.  Whatever stops in between, that app
-//! alone can finish with the same invite, for as long as the invite is valid.
+//! Whoever uses an invite first makes a claim to it that names the app, then
+//! the app is approved, then the claim says that it is spent.  Whatever stops in
+//! between, that app alone can finish with the same invite, for as long as the
+//! invite is valid.  A claim can only be made once.  Renaming the invite would
+//! not do: on Windows several can rename one file at the same moment, and each
+//! is told that it did.
 //!
 //! An approval that nobody was told of yet has a mark beside it, made first,
 //! so that a restart in between does not hide it.
@@ -17,12 +20,20 @@ use std::{
 };
 
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData};
+use tunnel_connector::{Door, DoorKey, MOST_REFUSED, TICKET_DAYS, TICKET_LEN};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{Fingerprint, Invite};
 
 const MAX_NAME: usize = 64;
+/// What the relay checks tickets with, and what marks those of each app, which
+/// it only hears for a removed one.
+const DOOR: &str = "door.key";
+const MARKS: &str = "tickets.key";
+/// Until the last ticket of a removed app is out of date, and the clocks of
+/// machine and relay may differ.
+const REFUSED_FOR: u64 = (TICKET_DAYS as u64 + 2) * 24 * 60 * 60;
 
 /// An app that may come in.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -37,6 +48,14 @@ pub struct Approved {
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Waiting {
     until: u64,
+}
+
+/// Who uses an invite, for as long as the invite is valid.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Claim {
+    until: u64,
+    /// `None` once that is done, or is not to be done any more.
+    app: Option<String>,
 }
 
 /// A directory that only its owner can read.
@@ -75,6 +94,13 @@ fn keep_names(path: &Path) -> Result<()> {
     }
     let _ = path;
     Ok(())
+}
+
+fn claim(path: &Path) -> Result<Option<Claim>> {
+    let text = found(std::fs::read(path))?;
+    let claim = text.map(|text| serde_json::from_slice(&text));
+    let damaged = |error| Error::new(ErrorKind::InvalidData, error);
+    claim.transpose().map_err(damaged)
 }
 
 /// Until when an invite or a claim is valid.  One that cannot be read says
@@ -122,9 +148,25 @@ impl Store {
         self.0.join("claims")
     }
 
-    fn claim_at(&self, secret: &str, app: Fingerprint) -> PathBuf {
-        let invite = Fingerprint::of(secret.as_bytes());
-        self.claims().join(format!("{invite}.{app}.json"))
+    fn claim_at(&self, secret: &str) -> PathBuf {
+        let name = format!("{}.json", Fingerprint::of(secret.as_bytes()));
+        self.claims().join(name)
+    }
+
+    /// Nobody else changes who may come in until this is dropped, in this
+    /// program or another.  Without that, two that replace one file at the same
+    /// moment can fail on Windows.  Where a file cannot be locked they may.
+    fn lock(&self) -> Result<std::fs::File> {
+        private_directory(&self.0)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(self.0.join("lock"))?;
+        match file.lock() {
+            Err(error) if error.kind() != ErrorKind::Unsupported => Err(error),
+            _ => Ok(file),
+        }
     }
 
     fn unannounced_at(&self, app: Fingerprint) -> PathBuf {
@@ -193,6 +235,71 @@ impl Store {
             .map(|key| Fingerprint::of(&key.subject_public_key_info())))
     }
 
+    /// What the relay is to know the tickets of this machine's apps by.
+    ///
+    /// # Errors
+    /// Files that cannot be used.
+    pub fn door(&self) -> Result<Door> {
+        let marks = self.kept_key(MARKS)?;
+        let mut refused = self.removed()?;
+        refused.sort_unstable();
+        let mark = |app: Fingerprint| marks.mark_of(app.to_string().as_bytes());
+        Ok(Door {
+            door_key: self.kept_key(DOOR)?,
+            refused: refused.into_iter().map(mark).collect(),
+        })
+    }
+
+    /// New ones for an app that comes in.
+    pub(crate) fn tickets(&self, app: Fingerprint, count: usize) -> Result<Vec<[u8; TICKET_LEN]>> {
+        let mark = self.kept_key(MARKS)?.mark_of(app.to_string().as_bytes());
+        let door = self.kept_key(DOOR)?;
+        (0..count)
+            .map(|_| door.ticket(TICKET_DAYS, &mark))
+            .collect()
+    }
+
+    /// The apps that were removed, for as long as they may have tickets, and
+    /// not those that came in again.
+    fn removed(&self) -> Result<Vec<Fingerprint>> {
+        let mut removed = Vec::new();
+        for entry in found(std::fs::read_dir(self.0.join("removed")))?
+            .into_iter()
+            .flatten()
+        {
+            let path = entry?.path();
+            let id = path.file_stem().and_then(|name| name.to_str());
+            let Some(app) = id.and_then(Fingerprint::parse) else {
+                continue;
+            };
+            if valid_until(&path)?.is_none_or(|until| until <= now()) {
+                let _ = std::fs::remove_file(path);
+            } else if !self.is_approved(app)? {
+                removed.push(app);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// One of this machine's keys for tickets, made when there is none.
+    fn kept_key(&self, name: &str) -> Result<DoorKey> {
+        let path = self.0.join(name);
+        let read = || {
+            let Some(text) = found(read_private(&path))? else {
+                return Ok(None);
+            };
+            let key = DoorKey::decode(&text);
+            key.map(Some)
+                .ok_or_else(|| Error::other(format!("{name}: not a key")))
+        };
+        if let Some(key) = read()? {
+            return Ok(key);
+        }
+        self.write(&path, DoorKey::generate()?.encode().as_bytes(), false)?;
+        // As for the machine's key.
+        read()?.ok_or_else(|| Error::other(format!("{name} is gone")))
+    }
+
     pub(crate) fn set_hostname(&self, hostname: &str) -> Result<()> {
         self.write(&self.0.join("hostname"), hostname.as_bytes(), true)
     }
@@ -208,7 +315,7 @@ impl Store {
             return Ok(None);
         };
         self.forget_old_invites();
-        let invite = Invite::new(hostname, machine).map_err(Error::other)?;
+        let invite = Invite::new(hostname, machine, &self.kept_key(DOOR)?).map_err(Error::other)?;
         let waiting = Waiting {
             until: now() + valid.as_secs(),
         };
@@ -243,19 +350,26 @@ impl Store {
         app: Fingerprint,
         name: &str,
     ) -> Result<Option<Approved>> {
-        let (invite, claim) = (self.invite_at(secret), self.claim_at(secret, app));
+        let (invite, claimed) = (self.invite_at(secret), self.claim_at(secret));
+        // Whoever has no invite waits for nobody.
+        if !invite.exists() && !claimed.exists() {
+            return Ok(None);
+        }
+        let _lock = self.lock()?;
+        let named = Some(app.to_string());
         if let Some(until) = valid_until(&invite)?
             && until > now()
         {
-            private_directory(&self.claims())?;
-            // Whoever renames it has it, and nobody else.
-            if found(std::fs::rename(&invite, &claim))?.is_some() {
-                keep_names(&claim)?;
-            }
+            let mine = Claim {
+                until,
+                app: named.clone(),
+            };
+            // The first one stays, whoever else tries.
+            self.write(&claimed, &serde_json::to_vec(&mine)?, false)?;
         }
-        if valid_until(&claim)?.is_none_or(|until| until <= now()) {
+        let Some(mine) = claim(&claimed)?.filter(|it| it.until > now() && it.app == named) else {
             return Ok(None);
-        }
+        };
         let approved = Approved {
             id: Some(app),
             name: shown(name),
@@ -263,9 +377,17 @@ impl Store {
         };
         self.write(&self.unannounced_at(app), b"", true)?;
         self.write(&self.app(app), &serde_json::to_vec(&approved)?, true)?;
-        // One that stays lets in nobody but this app, and not for long.
-        let _ = std::fs::remove_file(&claim);
+        // It keeps the invite from being used again, also by one that looked
+        // before.  If it cannot be written, the one that is there lets in nobody
+        // but this app, and not for long.
+        let _ = self.spend(&claimed, mine.until);
+        let _ = std::fs::remove_file(&invite);
         Ok(Some(approved))
+    }
+
+    fn spend(&self, claimed: &Path, until: u64) -> Result<()> {
+        let spent = Claim { until, app: None };
+        self.write(claimed, &serde_json::to_vec(&spent)?, true)
     }
 
     /// The apps that came in and that nobody was told of.
@@ -285,10 +407,13 @@ impl Store {
     /// Every app and invite that can have made a pass.  Files that cannot be
     /// used now are nobody's.
     pub(crate) fn expected(&self) -> Vec<Fingerprint> {
-        [self.apps(), self.0.join("invites"), self.claims()]
+        let claims = self.claims();
+        let spent = |path: &Path| matches!(claim(path), Ok(Some(Claim { app: None, .. })));
+        [&self.apps(), &self.0.join("invites"), &claims]
             .iter()
             .filter_map(|directory| std::fs::read_dir(directory).ok())
             .flat_map(Iterator::flatten)
+            .filter(|entry| !entry.path().starts_with(&claims) || !spent(&entry.path()))
             .filter_map(|entry| {
                 let name = entry.file_name();
                 Fingerprint::parse(name.to_str()?.split('.').next()?)
@@ -332,19 +457,37 @@ impl Store {
     /// # Errors
     /// A file that cannot be removed.
     pub fn remove(&self, app: Fingerprint) -> Result<bool> {
+        let _lock = self.lock()?;
         // First what could bring it back.
-        let its_own = format!(".{app}.json");
-        for claim in found(std::fs::read_dir(self.claims()))?
+        for entry in found(std::fs::read_dir(self.claims()))?
             .into_iter()
             .flatten()
         {
-            let claim = claim?;
-            if claim.file_name().to_string_lossy().ends_with(&its_own) {
-                found(std::fs::remove_file(claim.path()))?;
+            let path = entry?.path();
+            let its_own = match claim(&path) {
+                Ok(claim) => claim.filter(|claim| claim.app == Some(app.to_string())),
+                // One that is damaged brings nobody back.
+                Err(error) if error.kind() == ErrorKind::InvalidData => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(claim) = its_own {
+                self.spend(&path, claim.until)?;
             }
         }
+        // Its tickets are nobody's then, and the other apps keep theirs.
+        let tickets = Waiting {
+            until: now() + REFUSED_FOR,
+        };
+        let path = self.0.join("removed").join(format!("{app}.json"));
+        self.write(&path, &serde_json::to_vec(&tickets)?, true)?;
         let removed = found(std::fs::remove_file(self.app(app)))?.is_some();
         found(std::fs::remove_file(self.unannounced_at(app)))?;
+        if self.removed()?.len() > MOST_REFUSED {
+            // More than a relay takes: nobody's are good then, until each app
+            // comes in again.
+            found(std::fs::remove_file(self.0.join(DOOR)))?;
+            found(std::fs::remove_dir_all(self.0.join("removed")))?;
+        }
         Ok(removed)
     }
 }
@@ -364,6 +507,9 @@ fn shown(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use tunnel_connector::Ticket;
+
     use super::*;
 
     fn store() -> (tempfile::TempDir, Store) {
@@ -426,17 +572,25 @@ mod tests {
 
     #[test]
     fn of_many_that_use_one_invite_at_once_one_gets_in() {
+        for _ in 0..50 {
+            many_use_one_invite();
+        }
+    }
+
+    fn many_use_one_invite() {
         let (_home, store) = store();
         let secret = store
             .invite(Duration::from_secs(60))
             .unwrap()
             .unwrap()
             .secret();
+        let together = std::sync::Barrier::new(16);
         let let_in = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..16_u8)
                 .map(|n| {
-                    let (store, secret) = (&store, &secret);
+                    let (store, secret, together) = (&store, &secret, &together);
                     scope.spawn(move || {
+                        together.wait();
                         store
                             .redeem(secret, Fingerprint::of(&[n]), "x")
                             .unwrap()
@@ -509,10 +663,38 @@ mod tests {
         assert!(!store.is_approved(app).unwrap());
         assert!(store.redeem(&secret, other, "x").unwrap().is_none());
         assert!(store.redeem(&secret, app, "x").unwrap().is_some());
-        assert!(!store.claim_at(&secret, app).exists());
+        let spent = claim(&store.claim_at(&secret)).unwrap().unwrap();
+        assert!(spent.app.is_none() && !store.invite_at(&secret).exists());
+        assert!(
+            !store
+                .expected()
+                .contains(&Fingerprint::of(secret.as_bytes()))
+        );
         // Done is done: it brings nobody back.
         assert!(store.remove(app).unwrap());
         assert!(store.redeem(&secret, app, "x").unwrap().is_none());
+    }
+
+    /// Without the lock too, which not every file system has: another app that
+    /// saw the invite before it was used comes too late.
+    #[test]
+    fn a_used_invite_that_is_still_there_lets_nobody_in() {
+        let (_home, store) = store();
+        let invite = store.invite(Duration::from_secs(60)).unwrap().unwrap();
+        let path = store.invite_at(&invite.secret());
+        let seen = std::fs::read(&path).unwrap();
+        let [app, other] = [b"1", b"2"].map(|id| Fingerprint::of(id));
+        let redeem = |app| store.redeem(&invite.secret(), app, "x").unwrap();
+        assert!(redeem(app).is_some());
+        std::fs::write(&path, seen).unwrap();
+        assert!(redeem(other).is_none());
+        store.remove(app).unwrap();
+        assert!(redeem(app).is_none() && redeem(other).is_none());
+        // Nor does a damaged claim keep an app from being removed.
+        for damaged in ["", "{", "{}"] {
+            std::fs::write(store.claims().join("damaged.json"), damaged).unwrap();
+            store.remove(app).unwrap();
+        }
     }
 
     #[test]
@@ -521,16 +703,55 @@ mod tests {
         let app = Fingerprint::of(b"1");
         let claim = |until| {
             private_directory(&store.claims()).unwrap();
-            let text = serde_json::to_vec(&Waiting { until }).unwrap();
-            std::fs::write(store.claim_at("secret", app), text).unwrap();
+            let app = Some(app.to_string());
+            let text = serde_json::to_vec(&Claim { until, app }).unwrap();
+            std::fs::write(store.claim_at("secret"), text).unwrap();
         };
         claim(now() - 1);
         assert!(store.redeem("secret", app, "x").unwrap().is_none());
         store.invite(Duration::from_secs(60)).unwrap().unwrap();
-        assert!(!store.claim_at("secret", app).exists(), "cleaned up");
+        assert!(!store.claim_at("secret").exists(), "cleaned up");
         claim(now() + 60);
         store.remove(app).unwrap();
         assert!(store.redeem("secret", app, "x").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_removed_app_loses_its_tickets_and_the_others_do_not() {
+        let (_home, store) = store();
+        let [stays, gone] = [b"1", b"2"].map(|id| Fingerprint::of(id));
+        let comes_in = |app| {
+            let invite = store.invite(Duration::from_secs(60)).unwrap().unwrap();
+            store.redeem(&invite.secret(), app, "x").unwrap().unwrap();
+        };
+        let good = |tickets: &[[u8; TICKET_LEN]]| {
+            let door = store.door().unwrap();
+            let known = |ticket: &&[u8; TICKET_LEN]| {
+                let text = URL_SAFE_NO_PAD.encode(ticket);
+                door.knows(&Ticket::read(text.as_bytes()).unwrap())
+            };
+            tickets.iter().filter(known).count()
+        };
+        comes_in(stays);
+        comes_in(gone);
+        let of = |app| store.tickets(app, 100).unwrap();
+        let (of_stays, of_gone) = (of(stays), of(gone));
+        assert_eq!((good(&of_stays), good(&of_gone)), (100, 100));
+        assert!(store.remove(gone).unwrap());
+        // One may look like the other's.
+        assert!(good(&of_stays) >= 98);
+        assert_eq!(good(&of_gone), 0);
+        assert_eq!(good(&of(gone)), 0, "nor any that it is given meanwhile");
+        // It comes in again, and what it has is good.
+        comes_in(gone);
+        assert_eq!(good(&of(gone)), 100);
+        // More than a relay takes.
+        for id in 0..=MOST_REFUSED {
+            store.remove(Fingerprint::of(&id.to_be_bytes())).unwrap();
+        }
+        assert!(store.door().unwrap().refused.is_empty());
+        assert_eq!(good(&of_gone), 0);
+        assert_eq!(good(&of(stays)), 100);
     }
 
     #[test]

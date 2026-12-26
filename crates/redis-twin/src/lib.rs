@@ -1,6 +1,6 @@
 //! RESP2 transport over caller-supplied streams. A session owns one connection.
 //! A lane takes over that connection and pipelines independent commands in order.
-//! Neither mode reconnects or retries a command.
+//! Neither mode reconnects. Only the opt-in [`Script`] helper sends source after a cache miss.
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
@@ -11,12 +11,17 @@ mod driver;
 mod handoff;
 mod lane;
 mod pool;
+mod publication;
+mod script;
 mod session;
+mod slots;
+mod window;
 pub mod wire;
 
 pub use handoff::Response;
 pub use lane::Lane;
 pub use pool::{Lease, Pool};
+pub use script::Script;
 pub use session::Session;
 use std::{fmt, time::Duration};
 
@@ -73,6 +78,9 @@ pub struct Config {
     pub batch_commands: usize,
     /// Soft target. One request may exceed this up to the hard request limit.
     pub batch_bytes: usize,
+    /// Hard ceiling on batches awaiting physical replies. Start with at most
+    /// two and allow additional batches only on a busy, distant connection.
+    /// One preserves strictly sequential batches.
     pub max_batches: usize,
     pub timeout: Duration,
     /// Maximum time from dispatch to the first complete reply or between
@@ -88,11 +96,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             limits: wire::Limits::default(),
-            queue: 256,
+            queue: 1024,
             waiting_bytes: 4 * 1024 * 1024,
             batch_commands: 64,
             batch_bytes: 16 * 1024,
-            max_batches: 2,
+            max_batches: 8,
             timeout: Duration::from_secs(2),
             watchdog: Duration::from_secs(2),
             reply_bytes: 8 * 1024 * 1024,

@@ -69,8 +69,8 @@ use tunnel_relay::{
     routing::{OwnerRouter, RelayIdentity},
 };
 use tunnel_transport::{
-    AcceptedSocketDiagnostics, AcceptedSocketOptions, PeerClient, PeerServerStats,
-    PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, SpkiSha256,
+    AcceptedSocketDiagnostics, AcceptedSocketOptions, PeerCarrier, PeerClient, PeerServerStats,
+    PeerTcpListener, PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, SpkiSha256,
     load_server_config_from_pem,
 };
 use uuid::Uuid;
@@ -6063,6 +6063,34 @@ async fn capture_c11_cluster_diagnostics(
     }
 }
 
+/// What the cluster's relays use between them: `http3`, or what
+/// `AGENTUPLINK_HARNESS_PEER_TRANSPORT` names, so every cluster check can run
+/// over each transport. `http2,http3` is a list for all relays, and
+/// `http2/http3` gives the relays different ones in turn. They accept all that
+/// are named.
+fn peer_transports_from_env() -> Result<Vec<Vec<PeerCarrier>>> {
+    let Ok(names) = std::env::var("AGENTUPLINK_HARNESS_PEER_TRANSPORT") else {
+        return Ok(vec![vec![PeerCarrier::default()]]);
+    };
+    let list = |names: &str| names.split(',').map(str::parse).collect();
+    names
+        .split('/')
+        .map(list)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|error| {
+            HarnessError::InvalidInput(format!("AGENTUPLINK_HARNESS_PEER_TRANSPORT {error}"))
+        })
+}
+
+/// Whether any of the cluster's relays uses TCP.
+pub(crate) fn peers_use_tcp() -> Result<bool> {
+    let named = peer_transports_from_env()?;
+    Ok(named
+        .iter()
+        .flatten()
+        .any(|used| *used != PeerCarrier::Http3))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_relay(
     harness: &RunningHarness,
@@ -6132,6 +6160,8 @@ async fn start_relay(
         membership_refresh_seconds: 20,
         membership_reconcile_seconds: 1,
         peer_idle_timeout_seconds: 60,
+        tolerated_unreachable_peers: 0,
+        peer_links: None,
         peer_drain_timeout_seconds: 5,
         checkpoint_timeout_seconds: 2,
         max_clock_skew_seconds: tunnel_catalog::clock::MAX_CLUSTER_CLOCK_SKEW_SECONDS,
@@ -6139,6 +6169,9 @@ async fn start_relay(
         peer_tls_next_private_key: None,
         peer_rekey_convergence_seconds: Some(FIXTURE_PEER_REKEY.convergence_hold.as_secs()),
         peer_rekey_overlap_seconds: Some(FIXTURE_PEER_REKEY.overlap.as_secs()),
+        peer_transport: vec![PeerCarrier::default()],
+        peer_accept: None,
+        peer_congestion: tunnel_protocol::congestion::MasqueCongestion::default(),
     };
     let membership_config = MembershipRuntimeConfig::from_cluster_config(
         &cluster_config,
@@ -6272,11 +6305,41 @@ async fn start_relay(
     let peer_capacity = peer_limits
         .max_connections
         .min(peer_limits.max_streams_per_connection);
+    static RELAYS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let relay = RELAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let named = peer_transports_from_env()?;
+    let peer_transport = &named[usize::from(relay) % named.len()];
+    let mut accepted: Vec<PeerCarrier> = Vec::new();
+    for transport in named.iter().flatten() {
+        if !accepted.contains(transport) {
+            accepted.push(*transport);
+        }
+    }
+    let peer_tcp = if !peers_use_tcp()? {
+        None
+    } else {
+        let listener = TcpListener::bind(node.addresses.udp)
+            .await
+            .map_err(HarnessError::Io)?;
+        let tls = peer_identity
+            .tcp_server_config(node.peer_ca_pem().as_bytes())
+            .map_err(|error| {
+                HarnessError::Pki(format!("peer server TLS {}: {error}", node.node_id))
+            })?;
+        Some(PeerTcpListener::new(listener, tls, &accepted))
+    };
     let peer_endpoint =
         crate::cluster_fixture::quic_server_on(peer_server, peer_socket).map_err(|error| {
             HarnessError::Process(format!("binding peer {}: {error}", node.node_id))
         })?;
-    let client_bind = SocketAddr::new(node.addresses.udp.ip(), 0);
+    // A cut of one relay's path finds it by its source: a UDP address, or for
+    // TCP, whose source port the dialler does not keep, a loopback IP of its own.
+    let client_ip = if !peers_use_tcp()? {
+        node.addresses.udp.ip()
+    } else {
+        std::net::Ipv4Addr::new(127, 0, 1, relay.saturating_add(1)).into()
+    };
+    let client_bind = SocketAddr::new(client_ip, 0);
     let mut client_endpoint = quinn::Endpoint::client(client_bind).map_err(|error| {
         HarnessError::Process(format!("binding peer client {}: {error}", node.node_id))
     })?;
@@ -6298,7 +6361,18 @@ async fn start_relay(
             .map_err(|error| {
                 HarnessError::Process(format!("creating peer client {}: {error}", node.node_id))
             })?
-            .with_local_identity(Arc::clone(&peer_identity));
+            .with_local_identity(Arc::clone(&peer_identity))
+            .with_carriers(
+                peer_transport,
+                peer_identity
+                    .tcp_client_config(node.peer_ca_pem().as_bytes())
+                    .map_err(|error| {
+                        HarnessError::Pki(format!("peer client TLS {}: {error}", node.node_id))
+                    })?,
+            )
+            .map_err(|error| {
+                HarnessError::Process(format!("peer transport {}: {error}", node.node_id))
+            })?;
     let rekey = tunnel_relay::peer_rekey::PeerRekey::new(
         Arc::clone(&peer_identity),
         Arc::clone(&membership),
@@ -6367,6 +6441,7 @@ async fn start_relay(
         device_bind,
         device_masque: harness.device_masque,
         device_masque_congestion: Default::default(),
+        device_tcp_slow_start: Default::default(),
         cloudfront: None,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
@@ -6491,6 +6566,7 @@ async fn start_relay(
             device_tls,
             PeerListenerConfig {
                 endpoint: peer_endpoint,
+                tcp: peer_tcp,
                 pins: pins.clone(),
                 limits: peer_limits,
             },
@@ -6498,6 +6574,7 @@ async fn start_relay(
             ListenerSocketOptions {
                 device_masque: config.device_masque,
                 device_masque_congestion: config.device_masque_congestion,
+                device_masque_restart: None,
                 cloudfront: None,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,
@@ -6506,6 +6583,7 @@ async fn start_relay(
                     capacity: Default::default(),
                     turnover: None,
                     stop_accepting: None,
+                    tcp_start: Default::default(),
                 },
                 device: AcceptedSocketOptions {
                     send_buffer_bytes: harness.device_send_buffer_bytes,
@@ -6514,6 +6592,7 @@ async fn start_relay(
                     capacity: Default::default(),
                     turnover: None,
                     stop_accepting: None,
+                    tcp_start: Default::default(),
                 },
                 consumer_upgrade_barrier,
                 consumer_peer_admission_barrier,

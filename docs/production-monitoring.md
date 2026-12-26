@@ -214,6 +214,10 @@ as the relay exposes them.
 `tunnel_relay_public_edge_total{outcome}` counts what the relay did in a
 service's place. `device_offline`, `service_unreachable`, `device_timeout` and
 `busy` are answers visitors got, by the `agent-uplink-error` they carried.
+`client_stalled` counts clients that lost their place to another while the
+service waited for them; many of them mean a device whose places are all taken.
+`place_taken_back` counts places that went to an app with a
+[ticket](sealed-crowds.md) for the same reason. More than a few mean a crowd.
 `sent_again` is no failure: the service had closed the connection without an
 answer, and the relay repeated a request that is safe to repeat. A rise in
 `service_unreachable` with devices connected points at the service behind them.
@@ -415,6 +419,25 @@ These counters say how that went on this relay:
 
 `quiet` is normal, because a session with little traffic needs no warming.
 Frequent `permits` skips mean that many busy sessions rotate at the same time.
+
+### How TCP device sockets started
+
+These series exist only on a relay with
+[`device_tcp_slow_start = "until-loss"`](long-distance-links.md#keep-a-cold-connection-ramping-up).
+They cover sockets on its device listener:
+
+| Series | Labels |
+| --- | --- |
+| `tunnel_relay_tcp_start_total` | `result`: `reno`, or why the socket was left alone: `short_rtt` (under 50 ms), `not_cubic`, `finite_ssthresh` (slow start had ended), `no_rtt`, `unsupported`, `lookup_failed`, `set_failed` |
+| `tunnel_relay_tcp_start_handover_total` | `reason` for the return to CUBIC: `loss`, `loss_slow` (not repaired after 5 s), `sample_failed` (three failed lookups), `stale` (15 s without a good lookup) |
+| `tunnel_relay_tcp_start_undo_total` | None. Losses that the kernel took back. It reads low, because most are over before the next check |
+| `tunnel_relay_tcp_start_active` | None. A gauge: sockets on Reno now |
+| `tunnel_relay_tcp_start_lookup_failed_total` | None |
+| `tunnel_relay_tcp_start_set_failed_total` | None. If a return to CUBIC fails, the relay logs a warning and changes no more sockets until it restarts |
+
+If every socket is `unsupported`, the system cannot do it, and the relay's
+startup warning says why. If every socket is `short_rtt`, the link is not long,
+or a proxy near the relay ends the connection.
 
 ### How long a rotation holds writes
 

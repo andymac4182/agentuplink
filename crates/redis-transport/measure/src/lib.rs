@@ -15,8 +15,10 @@ pub mod canned;
 pub mod live;
 
 mod today;
+mod twin;
 
 pub use today::Today;
+pub use twin::Twin;
 
 pub const WAIT: Duration = Duration::from_secs(2);
 

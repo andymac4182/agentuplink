@@ -40,6 +40,7 @@ use axum::{
     routing::get,
 };
 use tokio::sync::Semaphore;
+use tunnel_tcp_start::TcpStart;
 
 use crate::{
     RelayHandle,
@@ -367,6 +368,8 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) actor_load: crate::actor::ActorLoadSnapshot,
     /// The public listeners' pressure and turnover (M6-C193).
     pub(crate) listeners: Vec<tunnel_transport::ListenerFairnessSnapshot>,
+    /// `None` unless `device_tcp_slow_start = "until-loss"`.
+    pub(crate) tcp_start: Option<tunnel_tcp_start::Snapshot>,
     /// A cluster relay's required peer routes and liveness beacon counters
     /// (task row E1-14); `None` on a relay without peer readiness.
     pub(crate) peer_routes: Option<PeerRouteMetrics>,
@@ -384,6 +387,8 @@ pub(crate) struct PeerRouteMetrics {
     pub(crate) excused_by_departure: usize,
     /// `None` on a cluster relay without relay liveness installed.
     pub(crate) liveness: Option<crate::RelayLivenessDiagnostics>,
+    /// Open connections to other relays over each listed transport (M7-C239).
+    pub(crate) connections: Vec<(&'static str, usize)>,
 }
 
 /// The fixed `listener` label for a named public listener, or `None` for a
@@ -800,6 +805,52 @@ fn render_rotation_freeze_times(out: &mut Writer, times: &crate::actor::Rotation
     }
 }
 
+/// What `device_tcp_slow_start = "until-loss"` did to accepted device sockets.
+fn render_tcp_start(out: &mut Writer, counts: &tunnel_tcp_start::Snapshot) {
+    let name = "tunnel_relay_tcp_start_total";
+    out.family(
+        name,
+        "counter",
+        "New TCP device sockets by what the slow start check decided: reno, or why the socket was left alone.",
+    );
+    for (result, count) in counts.results {
+        out.sample(name, &[("result", result)], count);
+    }
+    let name = "tunnel_relay_tcp_start_handover_total";
+    out.family(
+        name,
+        "counter",
+        "TCP device sockets that went from Reno back to CUBIC, by reason.",
+    );
+    for (reason, count) in counts.handovers {
+        out.sample(name, &[("reason", reason)], count);
+    }
+    counter(
+        out,
+        "tunnel_relay_tcp_start_undo_total",
+        "Losses that the kernel took back while a TCP device socket was on Reno.",
+        counts.undos,
+    );
+    gauge(
+        out,
+        "tunnel_relay_tcp_start_active",
+        "TCP device sockets on Reno now.",
+        counts.active,
+    );
+    counter(
+        out,
+        "tunnel_relay_tcp_start_lookup_failed_total",
+        "Failed reads of a TCP device socket's state.",
+        counts.lookups_failed,
+    );
+    counter(
+        out,
+        "tunnel_relay_tcp_start_set_failed_total",
+        "Failed changes of a TCP device socket's algorithm.",
+        counts.sets_failed,
+    );
+}
+
 /// Body compression. Byte totals are for the whole process only: a pair for
 /// one stream or tenant would show how well its content compressed.
 fn render_body_zstd(
@@ -1038,6 +1089,18 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     }
 
     if let Some(routes) = &input.peer_routes {
+        out.family(
+            "tunnel_relay_peer_connections",
+            "gauge",
+            "Connections to other relays that take new requests, by what they run over.",
+        );
+        for (transport, connections) in &routes.connections {
+            out.sample(
+                "tunnel_relay_peer_connections",
+                &[("transport", transport)],
+                *connections as u64,
+            );
+        }
         gauge(
             &mut out,
             "tunnel_relay_peer_routes_required",
@@ -1430,6 +1493,9 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     }
 
     render_exit_waits(&mut out, &input.exit_waits);
+    if let Some(tcp_start) = &input.tcp_start {
+        render_tcp_start(&mut out, tcp_start);
+    }
     render_body_zstd(&mut out, &input.body_zstd, &input.body_zstd_outcomes);
     render_rotation_freeze_hold(&mut out, &snapshot.rotation_freeze_hold);
     render_warm_candidates(&mut out, &snapshot.warm_candidates);
@@ -1532,6 +1598,7 @@ struct MetricsState {
     handle: RelayHandle,
     peer: Option<Arc<PeerRuntime>>,
     checks: ReadinessChecks,
+    tcp_start: TcpStart,
     scrape: Arc<Semaphore>,
 }
 
@@ -1540,6 +1607,7 @@ pub(crate) fn router(
     handle: RelayHandle,
     peer: Option<Arc<PeerRuntime>>,
     checks: ReadinessChecks,
+    tcp_start: TcpStart,
 ) -> Router {
     Router::new()
         .route("/metrics", get(scrape))
@@ -1547,6 +1615,7 @@ pub(crate) fn router(
             handle,
             peer,
             checks,
+            tcp_start,
             scrape: Arc::new(Semaphore::new(1)),
         })
 }
@@ -1584,9 +1653,14 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         .peer
         .as_ref()
         .and_then(|peer| peer.membership_readiness());
+    let connections = match &state.peer {
+        Some(peer) => peer.connections_by_transport().await,
+        None => Vec::new(),
+    };
     let peer_routes = state.peer.as_ref().and_then(|peer| {
         let readiness = peer.peer_readiness()?.snapshot();
         Some(PeerRouteMetrics {
+            connections,
             required: readiness.required_routes,
             reachable: readiness.reachable_routes,
             excused: readiness.excused_routes,
@@ -1621,6 +1695,10 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         public_refusals: public_refusals(),
         actor_load: state.handle.actor_load(),
         listeners: tunnel_transport::listener_fairness(),
+        tcp_start: state
+            .tcp_start
+            .is_configured()
+            .then(|| state.tcp_start.snapshot()),
         peer_routes,
     });
     #[cfg(feature = "t3-connect")]
