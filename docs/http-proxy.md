@@ -368,9 +368,14 @@ that length. It can be 0 to 8,192. The default is 0, which refuses at once. It
 covers the HTTP proxy, MCP, the echo routes, the filesystem and the lists of
 devices and services.
 
-- A waiting call holds its request head, at most 32 KiB. The relay has read no
-  body and asked Redis nothing for it.
-- Free places go round the callers that wait, one each in turn. In a full line
+- The relay has read no body and asked Redis nothing for a waiting call. It
+  costs about 50 KiB of memory with a small head, so a full line of 1,024 costs
+  about 50 MiB. A head can be up to 32 KiB.
+- When Redis answers again, the line empties at the relay's own pace, since only
+  calls with a place ask Redis. At 1,000 calls a second and 1.2 seconds of
+  silence that took 0.9 seconds, with 2.5 times the usual commands.
+- A caller is whoever signed the token. Free places go round the callers that
+  wait, one each in turn. In a full line
   a caller with fewer waiting calls displaces the newest call of the caller with
   the most, which gets the `429`.
 - Calls that waited for a full exit get every other place while both kinds wait.
