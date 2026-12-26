@@ -7,6 +7,10 @@ use tokio::{
     task::JoinSet,
 };
 
+/// More than the exit reads ahead of its caller, and little enough for the
+/// socket.
+const LARGE: usize = 200_000;
+
 struct Fixture {
     origin: String,
     requests: Arc<AtomicUsize>,
@@ -71,10 +75,16 @@ async fn handle(socket: TcpStream, id: u8, count: Arc<AtomicUsize>) {
             "/says-5" => {
                 "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: timeout=5, max=9\r\n\r\n"
             }
+            "/large" => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 200001\r\nKeep-Alive: timeout=5\r\n\r\n"
+            }
             "/says-1" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: timeout=1\r\n\r\n",
             _ => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n",
         };
         let mut bytes = response.as_bytes().to_vec();
+        if path == "/large" {
+            bytes.resize(bytes.len() + LARGE, b'x');
+        }
         bytes.push(id);
         if socket.write_all(&bytes).await.is_err() || matches!(path, "/close" | "/broken") {
             return;
@@ -296,6 +306,47 @@ async fn a_connection_is_kept_as_long_as_the_service_or_the_owner_says() {
         .validate()
         .is_err()
     );
+}
+
+/// The service's time runs from its last byte. A caller who takes seconds to
+/// read what has long arrived must not make the exit think that it is early.
+#[tokio::test]
+async fn a_slow_reader_does_not_lengthen_the_time() {
+    let server = Fixture::start().await;
+    let export = server.export(false);
+    let pass = async |seconds| {
+        // Let the socket and its driver finish what they can.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    };
+    let read = async |before, after| {
+        let response = call(&export, get("/large", Some(1))).await;
+        let mut body = response.into_body();
+        let mut bytes = body
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .to_vec();
+        pass(before).await;
+        bytes.extend_from_slice(&body.collect().await.unwrap().to_bytes());
+        assert_eq!(bytes.len(), LARGE + 1);
+        pass(after).await;
+        bytes[LARGE]
+    };
+    // Kept for 4 seconds after the last byte: read at once, or in between.
+    let first = read(0, 3).await;
+    assert_eq!(read(1, 2).await, first);
+    assert_eq!(read(2, 2).await, first);
+    // The last answer was read 2 seconds late and then rested 2 more.
+    let second = read(5, 0).await;
+    assert_ne!(second, first);
+    // This one took longer to read than the service waits.
+    assert_ne!(read(0, 0).await, second);
 }
 
 #[tokio::test]

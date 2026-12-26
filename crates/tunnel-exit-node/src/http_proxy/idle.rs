@@ -100,27 +100,54 @@ pub(super) struct Connection {
     pub received: Received,
 }
 
-/// A count that only its connection adds to.
-#[derive(Clone, Default)]
-pub(super) struct Received(Arc<AtomicU64>);
+/// What only its connection writes: how much came from the service, and when.
+#[derive(Clone)]
+pub(super) struct Received(Arc<Arrivals>);
+
+struct Arrivals {
+    bytes: AtomicU64,
+    dialed: Instant,
+    /// Milliseconds after `dialed`.
+    latest: AtomicU64,
+}
+
+impl Default for Received {
+    fn default() -> Self {
+        Self(Arc::new(Arrivals {
+            bytes: AtomicU64::new(0),
+            dialed: Instant::now(),
+            latest: AtomicU64::new(0),
+        }))
+    }
+}
 
 impl Received {
     pub(super) fn bytes(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.bytes.load(Ordering::Acquire)
+    }
+
+    /// A time before which the service has not sent its last byte, and the
+    /// latest that is known. Bytes that are read without a wait may have lain
+    /// in the socket since the first of them, while a slow caller read on.
+    fn latest(&self) -> Instant {
+        self.0.dialed + Duration::from_millis(self.0.latest.load(Ordering::Acquire))
     }
 
     pub(super) fn on<S>(&self, stream: S) -> Counted<S> {
         Counted {
             stream,
             received: self.clone(),
+            waited: true,
         }
     }
 }
 
-/// A stream that counts what is read from it.
+/// A stream that notes what is read from it.
 pub(super) struct Counted<S> {
     stream: S,
     received: Received,
+    /// There was nothing to read the last time.
+    waited: bool,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
@@ -131,8 +158,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
     ) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let read = Pin::new(&mut self.stream).poll_read(cx, buf);
+        if read.is_pending() {
+            self.waited = true;
+            return read;
+        }
         let bytes = (buf.filled().len() - before) as u64;
-        self.received.0.fetch_add(bytes, Ordering::Release);
+        let arrivals = &self.received.0;
+        if self.waited && bytes > 0 {
+            let latest = u64::try_from(arrivals.dialed.elapsed().as_millis()).unwrap_or(u64::MAX);
+            arrivals.latest.store(latest, Ordering::Release);
+        }
+        arrivals.bytes.fetch_add(bytes, Ordering::Release);
+        self.waited = false;
         read
     }
 }
@@ -235,13 +272,15 @@ impl Pool {
         let now = Instant::now();
         // An early response can finish while hyper is still streaming the
         // upload. Do not park a connection with a live request body.
-        if !connection.viable(now) || !connection.sender.is_ready() {
+        // The service counts from its last byte, not from when it was read.
+        let expires = (connection.received.latest() + keep).min(connection.created + MAX_AGE);
+        if now >= expires || !connection.viable(now) || !connection.sender.is_ready() {
             return;
         }
         let entry = Idle {
             key,
             since: now,
-            expires: (now + keep).min(connection.created + MAX_AGE),
+            expires,
             connection,
         };
         let mut sweep = false;

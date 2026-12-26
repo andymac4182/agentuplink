@@ -587,7 +587,8 @@ ownership and stream admission.
 Each export holds at most 64 idle sockets. When it has 64, the one that
 waited longest makes room for the next.
 A socket stays idle for two seconds, or as long as the service says in
-`Keep-Alive: timeout=`, less one second, because a request that meets the
+`Keep-Alive: timeout=`, less one second. The time runs from the service's last
+byte, not from when a slow caller has read it. The second is there because a request that meets the
 service's own close is lost. A header that is doubled or isn't a whole number
 of seconds from 1 to a day counts as none. The owner can set the time for a
 service, from 0, which keeps none, to 60:
