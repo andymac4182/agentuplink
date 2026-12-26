@@ -5,9 +5,7 @@
 //! joins again whenever that ends.  Another program can run it and read
 //! [`Event`]s; nothing it prints for people has a meaning.
 
-mod allow;
 mod approval;
-mod connect;
 mod event;
 mod forward;
 mod handler;
@@ -21,20 +19,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tunnel_connector::{
     ConnectorConfiguration, ConnectorToken, LoopbackOrigin, bridge_config, certificate_pem, profile,
 };
 
-pub use allow::{Rule, Rules};
+pub use crate::connect::{Rule, Rules};
 pub use approval::{Asked, Request, ask, leave};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
 pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder, SignIn};
 
 use crate::{
-    ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, LimitsConfig,
-    LocalExport, LocalExportKind, Readiness,
+    ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth, HttpProxyConfig,
+    LimitsConfig, LocalExport, LocalExportKind, Readiness,
+    connect::{Opener, Places, follow},
     credentials::PinnedCredentials,
     http_forward::{HttpExport, HttpHandlers},
 };
@@ -71,9 +70,8 @@ struct Shared {
     observer: Arc<dyn Observer>,
     connected: watch::Sender<bool>,
     origin: watch::Sender<Option<LoopbackOrigin>>,
-    rules: watch::Sender<Rules>,
     /// For connections that people open through this device.
-    places: Arc<Semaphore>,
+    opener: Arc<Opener>,
 }
 
 /// The public CAs as one PEM bundle.
@@ -130,16 +128,20 @@ pub async fn run(
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION"),
     });
+    let (allowed, rules) = watch::channel(Rules::default());
+    let opener = Opener::new(rules, Places::default(), {
+        let observer = observer.clone();
+        move |text| observer.note(text)
+    });
     let shared = Arc::new(Shared {
         observer,
         connected: watch::Sender::new(false),
         origin: watch::Sender::new(None),
-        rules: watch::Sender::new(Rules::default()),
-        places: Arc::new(Semaphore::new(connect::MOST)),
+        opener,
     });
     let rules = async {
         if let Some(path) = &options.allow_file {
-            allow::follow(path, &shared.rules, |text| shared.observer.note(text)).await;
+            follow(path, &allowed, |text| shared.observer.note(text)).await;
         }
         std::future::pending::<()>().await;
     };
@@ -287,6 +289,10 @@ impl Connector {
                 .map_err(failed)?;
             handlers = handlers.with_export(service.service_id.to_string(), export);
         }
+        if let Some(service) = &configuration.connect {
+            let export = shared.opener.clone().export().map_err(failed)?;
+            handlers = handlers.with_export(service.service_id.to_string(), export);
+        }
         let mut connection = crate::connect_with_http_handlers(options, handlers)
             .await
             .map_err(failed)?;
@@ -349,6 +355,13 @@ impl Connector {
                         &configuration.hostname,
                         &service.options,
                     );
+                    (service.service_id, Some(proxy))
+                }))
+                .chain(configuration.connect.as_ref().map(|service| {
+                    let proxy = HttpProxyConfig {
+                        options: service.options.clone(),
+                        ..HttpProxyConfig::default()
+                    };
                     (service.service_id, Some(proxy))
                 }))
                 .map(|(service_id, proxy)| {

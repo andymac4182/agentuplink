@@ -35,6 +35,7 @@ toml.workspace = true
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.45"
 tunnel-catalog = { path = "../tunnel-catalog" }
+tunnel-connect = { path = "../tunnel-connect" }
 tunnel-connector = { path = "../tunnel-connector" }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 tunnel-http-forward = { path = "../tunnel-http-forward", features = ["serde"] }

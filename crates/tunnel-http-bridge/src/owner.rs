@@ -333,7 +333,9 @@ where
     let limit = profile.request.body_limit_for(&ingress.head);
     // A WebSocket is not compressed: what a caller sends on one is masked, so
     // it does not shrink.
-    let body_zstd = config.body_zstd() && !profile.request.opens_websocket(&ingress.head);
+    let body_zstd = config.body_zstd()
+        && !profile.request.opens_websocket(&ingress.head)
+        && method != Method::Connect;
     let private = private_path(&ingress.head.path);
     let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
     let (head, mut head_rx) = HeadSlot::new();

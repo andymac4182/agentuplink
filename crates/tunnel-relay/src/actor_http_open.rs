@@ -14,6 +14,8 @@ use super::{DeviceSession, M2Stream, RelayActor, wire};
 pub(crate) enum HttpRoute {
     Local(HttpOpening),
     Forwarded(String),
+    /// A CONNECT that arrived through another relay.
+    ForwardedConnect(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,6 +24,8 @@ pub(crate) enum HttpOpening {
     Proxy,
     BodylessRead,
     FixedPost(u64),
+    /// A connection, which takes a grant of its own.
+    Connect,
 }
 
 impl HttpOpening {

@@ -444,7 +444,7 @@ impl ResponseReader {
                     Err(error) => return Err(self.core.fail(error)),
                 };
                 let zero = requires_zero_body(self.request_method, head.status);
-                self.core.limit = self.policy.body_limit_for(&head);
+                self.core.limit = self.policy.body_limit_for(&head, self.request_method);
                 self.core.accept_head(head.body_length, zero)?;
                 Some(ResponseEvent::Head(head))
             }

@@ -15,6 +15,7 @@ members = [
     "crates/tunnel-caller",
     "crates/tunnel-catalog",
     "crates/tunnel-cluster",
+    "crates/tunnel-connect",
     "crates/tunnel-connector",
     "crates/tunnel-core",
     "crates/tunnel-cua",

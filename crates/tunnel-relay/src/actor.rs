@@ -4598,10 +4598,26 @@ impl StreamAdmissionReply {
         matches!(
             self,
             Self::Http {
-                opening: HttpOpening::Proxy | HttpOpening::BodylessRead | HttpOpening::FixedPost(_),
+                opening: HttpOpening::Proxy
+                    | HttpOpening::BodylessRead
+                    | HttpOpening::FixedPost(_)
+                    | HttpOpening::Connect,
                 ..
             }
         )
+    }
+
+    /// The operation that the grant has to name.
+    const fn operation(&self) -> &'static str {
+        match self {
+            Self::Fs { .. } => crate::FS_SESSION_OPERATION,
+            Self::Http {
+                opening: HttpOpening::Connect,
+                ..
+            } => crate::HTTP_CONNECT_OPERATION,
+            Self::Http { .. } => crate::HTTP_FORWARD_OPERATION,
+            Self::Echo(_) => crate::ECHO_OPERATION,
+        }
     }
 
     fn fs_capabilities(&self) -> Option<&str> {
@@ -6413,6 +6429,7 @@ impl RelayHandle {
         let (mut request_id, opening) = match route {
             HttpRoute::Local(kind) => (None, kind),
             HttpRoute::Forwarded(id) => (Some(id), HttpOpening::Ordinary),
+            HttpRoute::ForwardedConnect(id) => (Some(id), HttpOpening::Connect),
         };
         let mut expected = None;
         let mut wait_deadline = None;
@@ -9906,13 +9923,7 @@ impl RelayActor {
         let http = response.is_http();
         let fs = response.is_fs();
         let fs_capabilities = response.fs_capabilities().map(str::to_owned);
-        let required_operation = if fs {
-            crate::FS_SESSION_OPERATION
-        } else if http {
-            crate::HTTP_FORWARD_OPERATION
-        } else {
-            crate::ECHO_OPERATION
-        };
+        let required_operation = response.operation();
         if grant.valid_until <= Utc::now()
             || consumer_expires_at <= Utc::now()
             || grant.tenant_id != consumer.tenant_id

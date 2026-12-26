@@ -276,6 +276,8 @@ impl McpExportDiagnostics {
 #[derive(Debug, Default)]
 pub struct HttpHandlers {
     exports: BTreeMap<String, HttpExport>,
+    /// Of the proxy exports, together: a device has one limit.
+    connections: crate::connect::Places,
     diagnostics: DeviceHttpDiagnostics,
     /// The registered MCP exports, kept only for their payload-free counters.
     mcp: BTreeMap<String, tunnel_mcp_export::McpExport>,
@@ -366,7 +368,8 @@ impl HttpHandlers {
             {
                 return Err("an export carries one of a proxy, mcp, acp or cua table, never two");
             }
-            self.exports.insert(service_id.clone(), proxy.export()?);
+            let export = proxy.export_among(self.connections.clone())?;
+            self.exports.insert(service_id.clone(), export);
         }
         Ok(self)
     }
@@ -936,6 +939,71 @@ mod proxy_registration_tests {
             .with_proxy_exports(&config)
             .expect("proxy export registration");
         assert!(handlers.contains("44444444-4444-4444-8444-444444444444"));
+    }
+
+    /// However many of its services connect, a device opens no more than one
+    /// device may, and a place is free again once its connection has ended.
+    #[tokio::test]
+    async fn the_proxy_exports_of_a_device_share_its_connections() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let mut config = crate::RuntimeConfig::default();
+        let services = ["connects", "connects-too", "serves-as-well"];
+        for (service, upstream) in services.iter().zip(["", "", "http://127.0.0.1:9"]) {
+            let proxy = crate::HttpProxyConfig {
+                upstream: upstream.to_owned(),
+                connect_allow: vec![format!("tcp:{port}")],
+                options: tunnel_http_forward::proxy::Options {
+                    connect: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            config.exports.insert(
+                (*service).to_owned(),
+                crate::ExportConfig {
+                    kind: crate::ExportKind::HttpForward,
+                    device_canary: None,
+                    mcp: None,
+                    acp: None,
+                    fs: None,
+                    cua: None,
+                    proxy: Some(proxy),
+                },
+            );
+        }
+        let handlers = HttpHandlers::new()
+            .with_proxy_exports(&config)
+            .expect("proxy exports");
+        let open = async |service: &str| {
+            let request =
+                http::Request::connect(format!("/.well-known/masque/tcp/127.0.0.1/{port}/"))
+                    .body(tunnel_http_bridge::ChannelBody::full(bytes::Bytes::new()))
+                    .expect("request");
+            let export = handlers.export(service).expect("export");
+            export.handler.call(request).await.expect("an answer")
+        };
+        let mut connections = Vec::new();
+        for service in services.iter().cycle().take(40) {
+            let opened = open(service).await;
+            assert_eq!(opened.status(), http::StatusCode::OK);
+            connections.push(opened);
+        }
+        for service in services {
+            let refused = open(service).await;
+            assert_eq!(refused.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        connections.pop();
+        let freed = async {
+            while open(services[1]).await.status() != http::StatusCode::OK {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), freed)
+            .await
+            .expect("a place is free again");
     }
 
     #[test]

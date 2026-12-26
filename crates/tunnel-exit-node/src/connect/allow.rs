@@ -185,6 +185,12 @@ pub enum Refused {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Rules(Vec<Rule>);
 
+impl FromIterator<Rule> for Rules {
+    fn from_iter<I: IntoIterator<Item = Rule>>(rules: I) -> Self {
+        Self(rules.into_iter().collect())
+    }
+}
+
 /// The file.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -206,12 +212,7 @@ impl Rules {
     /// The first rule that is none.
     pub fn parse(text: &str) -> Result<Self, String> {
         let written: Written = toml::from_str(text).map_err(|error| error.message().to_owned())?;
-        written
-            .allow
-            .iter()
-            .map(|rule| rule.parse())
-            .collect::<Result<_, _>>()
-            .map(Self)
+        written.allow.iter().map(|rule| rule.parse()).collect()
     }
 
     /// The rules in a file; none if there is no file.
@@ -356,7 +357,7 @@ impl Rules {
 
 /// Keep `rules` as the file has them.  A file that cannot be used allows
 /// nothing.
-pub(super) async fn follow(path: &Path, rules: &watch::Sender<Rules>, mut note: impl FnMut(&str)) {
+pub(crate) async fn follow(path: &Path, rules: &watch::Sender<Rules>, mut note: impl FnMut(&str)) {
     let mut said = None;
     loop {
         let from = path.to_owned();

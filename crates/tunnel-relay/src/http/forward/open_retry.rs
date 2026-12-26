@@ -145,6 +145,7 @@ pub(super) async fn open_exchange(
         request_id.clone(),
         fault.diagnostic(),
         ask_body_zstd,
+        prepared.ask.operation(),
     );
     match timeout(state.limits.operation_timeout, open).await {
         Ok(Ok((admission, body_zstd))) => {
@@ -254,7 +255,7 @@ impl Retry {
             &target.validated.consumer,
             group,
             service,
-            target.workload,
+            target.ask,
             Some(target.device_id),
             None,
         );

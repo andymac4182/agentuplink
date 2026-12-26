@@ -35,7 +35,7 @@ use crate::{
     },
 };
 
-const NODES: [&str; 2] = ["relay-a", "relay-b"];
+pub const NODES: [&str; 2] = ["relay-a", "relay-b"];
 
 struct Peer {
     chain: String,
@@ -44,7 +44,7 @@ struct Peer {
     endpoint: quinn::Endpoint,
 }
 
-fn boot(node: &str) -> String {
+pub fn boot(node: &str) -> String {
     format!("{node}-boot")
 }
 

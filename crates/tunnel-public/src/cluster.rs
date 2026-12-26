@@ -7,10 +7,9 @@
 //! nobody sends a request that way to one that has not.  While some relays of
 //! a cluster are older, their devices go on with byte streams.
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use tokio::sync::watch;
-use tunnel_connector::HTTP_PROXY;
 use uuid::Uuid;
 
 use crate::{
@@ -18,6 +17,10 @@ use crate::{
     store::{Store, StoreError},
 };
 
+/// What a relay knows of the proxy, as it says it: 1 for requests, 2 for
+/// connections as well.
+const REQUESTS: u32 = 1;
+const CONNECTIONS: u32 = 2;
 const KNOWN_FOR: i64 = 60;
 const SAY_AGAIN: Duration = Duration::from_secs(20);
 /// More processes than a cluster has in the life of one of them.
@@ -35,9 +38,9 @@ pub struct Cluster {
     store: Store,
     name: String,
     whereabouts: Arc<dyn Whereabouts>,
-    /// Relays that know the proxy.  A process never unlearns it, and its name
-    /// is never used again.
-    known: watch::Sender<BTreeSet<String>>,
+    /// What relays that know the proxy said.  A process never unlearns it, and
+    /// its name is never used again.
+    known: watch::Sender<BTreeMap<String, u32>>,
 }
 
 impl Cluster {
@@ -57,7 +60,7 @@ impl Cluster {
     /// Say that this relay knows the proxy.
     pub async fn say(&self) -> Result<(), StoreError> {
         let mut say = redis::cmd("SET");
-        say.arg(self.key(&self.name)).arg(HTTP_PROXY);
+        say.arg(self.key(&self.name)).arg(CONNECTIONS);
         say.arg("EX").arg(KNOWN_FOR);
         self.store.query(&say).await
     }
@@ -73,24 +76,33 @@ impl Cluster {
 
     /// Whether requests for a device can go through the proxy.
     pub async fn can_proxy(&self, tenant: Uuid, device: Uuid) -> bool {
+        self.knows(tenant, device, REQUESTS).await
+    }
+
+    /// Whether the proxy can have a device open connections.
+    pub async fn can_connect(&self, tenant: Uuid, device: Uuid) -> bool {
+        self.knows(tenant, device, CONNECTIONS).await
+    }
+
+    async fn knows(&self, tenant: Uuid, device: Uuid, wanted: u32) -> bool {
         let Some(relay) = self.whereabouts.elsewhere(tenant, device).await else {
             return true;
         };
-        if self.known.borrow().contains(&relay) {
-            return true;
+        if let Some(known) = self.known.borrow().get(&relay) {
+            return *known >= wanted;
         }
         let mut ask = redis::cmd("GET");
         ask.arg(self.key(&relay));
         let said: Result<Option<u32>, _> = self.store.query(&ask).await;
-        let knows = said.is_ok_and(|said| said.is_some_and(|version| version >= HTTP_PROXY));
-        if knows {
+        let said = said.ok().flatten().unwrap_or_default();
+        if said >= REQUESTS {
             self.known.send_modify(|known| {
                 if known.len() >= MAX_KNOWN {
                     known.clear();
                 }
-                known.insert(relay);
+                known.insert(relay, said);
             });
         }
-        knows
+        said >= wanted
     }
 }

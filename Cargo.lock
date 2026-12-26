@@ -4246,6 +4246,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tunnel-connect"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "http",
+ "hyper",
+ "hyper-util",
+ "tokio",
+ "tokio-util",
+ "tunnel-connector",
+]
+
+[[package]]
 name = "tunnel-connector"
 version = "0.1.0"
 dependencies = [
@@ -4583,6 +4599,7 @@ dependencies = [
  "tower",
  "tracing",
  "tunnel-catalog",
+ "tunnel-connect",
  "tunnel-connector",
  "tunnel-http-bridge",
  "tunnel-http-forward",
@@ -4638,6 +4655,7 @@ dependencies = [
  "tunnel-acp",
  "tunnel-catalog",
  "tunnel-cluster",
+ "tunnel-connect",
  "tunnel-connector",
  "tunnel-core",
  "tunnel-cua",

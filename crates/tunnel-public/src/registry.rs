@@ -273,7 +273,13 @@ impl Registry {
             None => adapter.as_ref().and_then(|adapter| adapter.http_proxy()),
         };
         let body_zstd = settings.http_body_zstd != Some(false);
-        let tunnels = Tunnels::new(service.relay.clone(), entry.id, http_proxy, body_zstd);
+        let tunnels = Tunnels::new(
+            service.relay.clone(),
+            entry.id,
+            http_proxy,
+            body_zstd,
+            service.config.connect.is_some(),
+        );
         let tunnels = Arc::new(tunnels);
         let tenant = Arc::new(Tenant {
             origin: service.config.origin(&settings.label),

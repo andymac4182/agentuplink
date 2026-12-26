@@ -41,7 +41,7 @@ const MAX_WRITE: usize = 32 * 1024;
 const INBOUND: usize = 2;
 const OUTBOUND: usize = 8;
 
-pub(super) fn limits(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
+pub(crate) fn limits(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
     upgrade
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
@@ -172,10 +172,10 @@ async fn pump(
 
 /// The subprotocol whose bytes are connect-tcp's capsules.  They say which
 /// side is done, which a WebSocket alone cannot.
-pub(super) const CAPSULES: &str = tunnel_connector::Protocol::Tcp.upgrade_token();
+pub(crate) const CAPSULES: &str = tunnel_connector::Protocol::Tcp.upgrade_token();
 
 /// A connection.  Where messages end means nothing.
-pub(super) struct Bytes {
+pub(crate) struct Bytes {
     socket: Socket,
     unread: Buffer,
     /// Whether something inside says that one side is done.  The WebSocket
@@ -243,7 +243,7 @@ impl AsyncWrite for Bytes {
 
 /// UDP, one datagram in each message.  Towards the device it reads and writes
 /// the capsules that the device takes.
-pub(super) struct Datagrams {
+pub(crate) struct Datagrams {
     socket: Socket,
     unread: Buffer,
     capsules: Capsules,

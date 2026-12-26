@@ -38,6 +38,8 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 tunnel-core.workspace = true
 tunnel-catalog = { path = "../tunnel-catalog" }
 tunnel-cluster = { path = "../tunnel-cluster" }
+tunnel-connect = { path = "../tunnel-connect" }
+tunnel-connector = { path = "../tunnel-connector" }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 tunnel-acp = { path = "../tunnel-acp" }
 # M5: the `computer-v1` profile tables (pure; no screen or input dependency).
@@ -116,7 +118,6 @@ rustls.workspace = true
 serde_urlencoded = "0.7.1"
 t3-connect = { path = "../t3-connect" }
 tunnel-public = { path = "../tunnel-public" }
-tunnel-connector = { path = "../tunnel-connector" }
 tunnel-exit-node = { path = "../tunnel-exit-node" }
 tunnel-identity = { path = "../tunnel-identity" }
 
