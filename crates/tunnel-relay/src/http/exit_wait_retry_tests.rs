@@ -61,23 +61,27 @@ impl Exit {
     ) -> Self {
         let spki = device.simple().to_string().repeat(2);
         let now = Utc::now();
-        catalog
-            .seed_fixture(&CatalogFixture {
-                credentials: vec![CredentialRecord {
-                    tenant_id: tenant,
-                    device_id: device,
-                    credential_id: Uuid::new_v4(),
-                    spki_fingerprint: spki.clone(),
-                    serial: None,
-                    not_before: now - ChronoDuration::seconds(1),
-                    expires_at: now + ChronoDuration::minutes(5),
-                    revoked_at: None,
-                    active: true,
-                }],
-                ..CatalogFixture::default()
-            })
-            .await
-            .expect("seed the credential");
+        // An exit that connects again has one already.
+        let known = catalog.resolve_device(&spki, now).await;
+        if known.expect("resolve device").is_none() {
+            catalog
+                .seed_fixture(&CatalogFixture {
+                    credentials: vec![CredentialRecord {
+                        tenant_id: tenant,
+                        device_id: device,
+                        credential_id: Uuid::new_v4(),
+                        spki_fingerprint: spki.clone(),
+                        serial: None,
+                        not_before: now - ChronoDuration::seconds(1),
+                        expires_at: now + ChronoDuration::minutes(5),
+                        revoked_at: None,
+                        active: true,
+                    }],
+                    ..CatalogFixture::default()
+                })
+                .await
+                .expect("seed the credential");
+        }
         let identity = || async {
             let found = catalog.resolve_device(&spki, Utc::now()).await;
             found.expect("resolve device").expect("device identity")

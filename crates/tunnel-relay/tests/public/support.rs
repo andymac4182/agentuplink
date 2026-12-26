@@ -29,6 +29,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
+use futures_util::StreamExt;
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
@@ -444,6 +445,41 @@ web_origins = ["https://app.example.test"]
         self.send_to(self.address, host, request, body).await
     }
 
+    /// Upload `pieces`, one every `gap`, and give the answer if one comes.
+    pub async fn upload_to(
+        &self,
+        address: SocketAddr,
+        name: &str,
+        path: &str,
+        pieces: Vec<Bytes>,
+        gap: Duration,
+    ) -> Option<Answer> {
+        let stream = TokioIo::new(self.dial_at(address, name).await);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(stream)
+            .await
+            .expect("HTTP");
+        let driver = tokio::spawn(connection);
+        let pieces = futures_util::stream::iter(pieces).then(move |piece| async move {
+            tokio::time::sleep(gap).await;
+            Ok::<_, std::convert::Infallible>(http_body::Frame::data(piece))
+        });
+        let request = Request::post(path)
+            .header(header::HOST, name)
+            .body(http_body_util::StreamBody::new(Box::pin(pieces)))
+            .expect("request");
+        let answer = async {
+            let (parts, body) = sender.send_request(request).await.ok()?.into_parts();
+            Some(Answer {
+                status: parts.status,
+                headers: parts.headers,
+                body: body.collect().await.ok()?.to_bytes(),
+            })
+        }
+        .await;
+        driver.abort();
+        answer
+    }
+
     /// Send a request, with the `Host` it already has, to any listener.
     pub async fn send_to(
         &self,
@@ -672,6 +708,7 @@ impl Host {
             .route("/seen", any(seen))
             .route("/large", post(|body: Bytes| async move { body }))
             .route("/api/hooks/{hook}/{token}", any(hook))
+            .route("/upload/{id}", post(upload))
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(state);
         let task = tokio::spawn(async move {
@@ -825,6 +862,27 @@ async fn hook(
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     seen(request).await
+}
+
+/// Note when an upload arrives, and again when all of it has.
+async fn upload(
+    State(state): State<HostState>,
+    Path(id): Path<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let note = |what: String| state.hooks.send_modify(|hooks| hooks.push(what));
+    note(format!("{id} began"));
+    match request.into_body().collect().await {
+        Ok(body) => {
+            let body = body.to_bytes();
+            note(format!("{id} whole {}", body.len()));
+            base64url(&sha256(&body)).into_response()
+        }
+        Err(_) => {
+            note(format!("{id} broke off"));
+            StatusCode::BAD_REQUEST.into_response()
+        }
+    }
 }
 
 /// Repeat what arrived.

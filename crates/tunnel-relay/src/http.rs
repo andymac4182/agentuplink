@@ -3767,14 +3767,15 @@ async fn handle_data_ingress(
     }
 }
 
-/// Where a consumer's request goes, now that it may be sent.
+/// Where a consumer's request goes, now that it may be sent.  It waits for
+/// nothing.
 async fn consumer_route(
     state: &HttpState,
     peer: &PeerRuntime,
     scope: OwnerScope,
 ) -> Result<OwnerRoute, PeerRuntimeError> {
-    let holds = |owner| state.handle.holds_session(owner);
-    peer.resolve_for_request(scope, holds).await
+    peer.locate(scope, |owner| state.handle.holds_session(owner))
+        .await
 }
 
 fn is_no_live_owner(error: &PeerRuntimeError) -> bool {

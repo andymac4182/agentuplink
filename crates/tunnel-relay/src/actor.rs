@@ -5092,6 +5092,15 @@ pub(crate) const fn scheduled_rotations_preparing(max_devices: usize) -> usize {
     }
 }
 
+/// Whether this relay has the session behind a claim of its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Custody {
+    Held,
+    /// The device is registering here. Its claim comes before its session.
+    Coming,
+    Gone,
+}
+
 /// Decode on the authenticated carrier's reader. Hashing a large DATA
 /// payload here shares work across exits without queueing another task.
 /// The frame and fingerprint travel together, even through recovery.
@@ -5307,7 +5316,7 @@ enum Command {
     /// Ask whether the session behind this claim is still open here.
     HoldsSession {
         owner: OwnerToken,
-        response: oneshot::Sender<bool>,
+        response: oneshot::Sender<Custody>,
     },
     /// Ask for the signal that this device can take an OPEN again.
     HttpOpenReady {
@@ -6831,12 +6840,15 @@ impl RelayHandle {
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
     }
 
-    /// Whether the session behind `owner` is still open here.  A relay that
-    /// stops does not know, and its next step says so.
-    pub(crate) async fn holds_session(&self, owner: OwnerToken) -> bool {
+    /// Whether the session behind `owner` is open here.  A relay that stops
+    /// does not know, and its next step says so.
+    pub(crate) async fn holds_session(&self, owner: OwnerToken) -> Custody {
         let (response, receiver) = oneshot::channel();
         let command = Command::HoldsSession { owner, response };
-        self.tx.send(command).await.is_err() || self.reply(receiver).await.unwrap_or(true)
+        if self.tx.send(command).await.is_err() {
+            return Custody::Held;
+        }
+        self.reply(receiver).await.unwrap_or(Custody::Held)
     }
 
     /// Wait until this device can take an OPEN again, or has no session here.
@@ -7991,7 +8003,13 @@ impl RelayActor {
             Command::HoldsSession { owner, response } => {
                 let scope = DeviceScope::new(owner.tenant_id, owner.device_id);
                 let session = self.sessions.get(&scope);
-                let held = session.is_some_and(|it| !it.closed && it.owner == owner);
+                let held = if session.is_some_and(|it| !it.closed && it.owner == owner) {
+                    Custody::Held
+                } else if self.registering.contains(&scope) {
+                    Custody::Coming
+                } else {
+                    Custody::Gone
+                };
                 let _ = response.send(held);
             }
             Command::HttpOpenReady { scope, response } => {

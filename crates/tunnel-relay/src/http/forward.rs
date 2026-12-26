@@ -82,7 +82,7 @@ mod websocket;
 pub use aggregate::HOP_AGGREGATE_BYTES;
 pub(crate) use aggregate::{HopAggregate, HopAggregates};
 pub use hold::{HttpRelayHoldPoint, HttpRelayInterposer};
-use open_retry::{Opened, Retry, open_exchange};
+use open_retry::{Held, OpenRefusal, Opened, Refused, Retry, open_exchange};
 use owner_relay::{OwnerRequestWriter, OwnerResponseWriter, OwnerVerdict};
 
 /// The peer hop's per-direction window, in encoded record bytes: three
@@ -2905,14 +2905,15 @@ fn prepare_forward(
 /// Which relay owns the exit. `None` on a relay without peers.
 type ForwardRoute = Option<(Arc<PeerRuntime>, OwnerRoute)>;
 
-async fn owner_route(state: &HttpState, scope: OwnerScope) -> Result<ForwardRoute, Response> {
+async fn owner_route(
+    state: &HttpState,
+    scope: OwnerScope,
+) -> Result<ForwardRoute, PeerRuntimeError> {
     let Some(peer) = state.peer.clone() else {
         return Ok(None);
     };
-    match super::consumer_route(state, &peer, scope).await {
-        Ok(route) => Ok(Some((peer, route))),
-        Err(error) => Err(peer_failure_response(error)),
-    }
+    let route = super::consumer_route(state, &peer, scope).await?;
+    Ok(Some((peer, route)))
 }
 
 async fn http_forward_route_inner(
@@ -3207,28 +3208,29 @@ async fn http_forward_route_inner(
             };
         let route = match known_route.take() {
             Some(route) => route,
-            None => match owner_route(&state, prepared.scope).await {
-                Ok(route) => route,
-                Err(response) => {
-                    if let Some(wait) = &mut wait {
-                        wait.refused(response.status());
-                    }
-                    return response;
-                }
-            },
+            None => owner_route(&state, prepared.scope).await,
         };
         admission_us += proxy_stage_us(&mut stage_start);
-        let refusal = match open_exchange(
-            &state,
-            route,
-            &prepared,
-            grant,
-            prepared.opening(is_http_proxy, &body),
-            &validated,
-            &bearer_token,
-        )
-        .await
-        {
+        let owner = match &route {
+            Ok(Some((_, route))) => Some(route.owner_token().clone()),
+            _ => None,
+        };
+        let opened = match route {
+            Ok(route) => {
+                open_exchange(
+                    &state,
+                    route,
+                    &prepared,
+                    grant,
+                    prepared.opening(is_http_proxy, &body),
+                    &validated,
+                    &bearer_token,
+                )
+                .await
+            }
+            Err(error) => Err(OpenRefusal::Peer(error)),
+        };
+        let refusal = match opened {
             Ok(opened) => {
                 if let Some(wait) = &mut wait {
                     wait.end(WaitOutcome::Admitted);
@@ -3240,20 +3242,23 @@ async fn http_forward_route_inner(
         let Some(spare) = spare else {
             return refusal.into_response();
         };
-        let next = match &mut wait {
-            Some(wait) => {
-                retry
-                    .again(&state, &mut target, &mut scope_permit, wait, refusal)
-                    .await
-            }
-            None => {
-                retry
-                    .after_move(&state, &target, prepared.scope, refusal)
-                    .await
-            }
+        let refused = Refused {
+            scope: prepared.scope,
+            owner,
+            refusal,
         };
-        match next {
-            Ok(next) => (authorized, known_route) = (next.authorized, Some(next.route)),
+        let held = Held {
+            relay: permit,
+            slot: &mut scope_permit,
+        };
+        match retry
+            .again(&state, &mut target, held, &mut wait, refused)
+            .await
+        {
+            Ok(next) => {
+                permit = next.permit;
+                (authorized, known_route) = (next.authorized, Some(next.route));
+            }
             Err(response) => return response,
         }
         parts = spare;
