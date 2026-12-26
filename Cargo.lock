@@ -2759,6 +2759,7 @@ checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
  "pem",
+ "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -2801,7 +2802,9 @@ dependencies = [
 name = "redis-transport"
 version = "0.1.0"
 dependencies = [
+ "rcgen",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -5321,6 +5324,7 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
+ "ring",
  "rusticata-macros",
  "thiserror 2.0.21",
  "time",

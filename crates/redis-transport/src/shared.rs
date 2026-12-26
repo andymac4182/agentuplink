@@ -81,7 +81,7 @@ impl Default for SharedConfig {
             far_batches: 32,
             batch_commands: 64,
             batch_bytes: 16 * 1024,
-            queue_commands: 256,
+            queue_commands: 1024,
             queue_bytes: 4 * 1024 * 1024,
             silence: Duration::from_secs(2),
             handover: Duration::from_millis(50),
@@ -512,14 +512,14 @@ const BUSY_INPUT: usize = 32 * 1024;
 /// A batch's buffer with more room than this is not kept.
 const KEPT_OUT: usize = 32 * 1024;
 /// Most room made for the rest of a value before that has come.
-const AHEAD: usize = 64 * 1024;
+pub(crate) const AHEAD: usize = 64 * 1024;
 /// The rest of an answer that is read without a stop in between.
 const STRAIGHT: usize = 4 * 1024;
 
 /// Room for `more` bytes.  A small buffer gets just that, as what is asked
 /// for is what the answer will need, and a large one grows by its double.
 #[inline]
-fn make_room(bytes: &mut Vec<u8>, more: usize) {
+pub(crate) fn make_room(bytes: &mut Vec<u8>, more: usize) {
     if bytes.capacity() - bytes.len() < more {
         if bytes.len() + more <= 2 * AHEAD {
             bytes.reserve_exact(more);
@@ -773,13 +773,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let (part, after) = rest.split_at(here);
             rest = after;
             if let Some(parcel) = &mut owed.parcel {
-                let mut room = part.len();
-                if !whole {
-                    // In one step what it will most likely need, or its next
-                    // pieces would each make it grow.
-                    room += self.scanner.likely_left().min(AHEAD);
-                }
-                make_room(&mut parcel.bytes, room);
+                // In one step what it will most likely need, or its next
+                // pieces would each make it grow.
+                let likely = if whole {
+                    part.len().saturating_mul(owed.left - 1)
+                } else {
+                    self.scanner.likely_left()
+                };
+                make_room(&mut parcel.bytes, part.len() + likely.min(AHEAD));
                 parcel.bytes.extend_from_slice(part);
             }
             if !whole {
@@ -945,7 +946,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         for parcel in self.waiting.drain(..) {
             parcel.go_back(Err(Error::unsent(Kind::Closed, Stage::Queue)));
         }
-        while let Some(parcel) = ready!(self.mailbox.poll_recv(context)) {
+        while let Some(parcel) = ready!(poll_last(&mut self.mailbox, context)) {
             if parcel.commands == 0 {
                 self.drained.push_back(parcel);
             } else {
@@ -974,9 +975,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {
     }
 }
 
-fn broken(error: &std::io::Error) -> Kind {
+/// The next one in a mailbox that is closed, or `None` when no more can come.
+///
+/// `try_recv` is not enough: it finds nothing, too, while a sender is between
+/// its permission and its message.  That message would lie there for as long
+/// as anybody has a sender.
+fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -> Poll<Option<T>> {
+    mailbox.poll_recv(context)
+}
+
+pub(crate) fn broken(error: &std::io::Error) -> Kind {
     match error.kind() {
         std::io::ErrorKind::UnexpectedEof => Kind::Closed,
         kind => Kind::Io(kind),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, task::Waker, thread};
+
+    use super::*;
+
+    /// Threads send as fast as they can while the mailbox closes.  Whatever
+    /// was accepted must come out.  With `try_recv` in [`poll_last`] a message
+    /// is lost in one round of 25 when optimized and one of some hundred here.
+    #[test]
+    fn nothing_accepted_stays_in_a_closed_mailbox() {
+        const SENDERS: usize = 6;
+        for round in 0..300 {
+            let (sender, mut mailbox) = unbounded_channel();
+            let gate = Barrier::new(SENDERS + 1);
+            let (sent, received) = thread::scope(|scope| {
+                let senders: Vec<_> = (0..SENDERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            gate.wait();
+                            (0..).take_while(|_| sender.send(()).is_ok()).count()
+                        })
+                    })
+                    .collect();
+                gate.wait();
+                for _ in 0..round % 40 * 50 {
+                    std::hint::spin_loop();
+                }
+                mailbox.close();
+                let mut context = Context::from_waker(Waker::noop());
+                let mut received = 0;
+                loop {
+                    match poll_last(&mut mailbox, &mut context) {
+                        Poll::Ready(Some(())) => received += 1,
+                        Poll::Ready(None) => break,
+                        Poll::Pending => thread::yield_now(),
+                    }
+                }
+                let sent = senders.into_iter().map(|sender| sender.join().unwrap());
+                (sent.sum::<usize>(), received)
+            });
+            assert_eq!(sent, received, "round {round}");
+        }
     }
 }

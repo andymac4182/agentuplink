@@ -17,15 +17,27 @@ use tokio::sync::Barrier;
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
-/// Allocations and bytes for each command, once everything is warm.
-async fn count<C: Client>(client: C, case: &Arc<Case>, callers: usize, rounds: usize) -> [f64; 2] {
+/// Allocations and bytes for each command, once everything is warm.  In a
+/// burst all callers ask at once and nobody asks again before all are done.
+async fn count<C: Client>(
+    client: C,
+    case: &Arc<Case>,
+    callers: usize,
+    rounds: usize,
+    burst: bool,
+) -> [f64; 2] {
     let gate = Arc::new(Barrier::new(callers + 1));
+    let together = Arc::new(Barrier::new(callers));
     let tasks: Vec<_> = (0..callers)
         .map(|_| {
             let (mut client, case, gate) = (client.clone(), Arc::clone(case), Arc::clone(&gate));
+            let together = Arc::clone(&together);
             tokio::spawn(async move {
                 for phase in [100, rounds] {
                     for _ in 0..phase {
+                        if burst {
+                            together.wait().await;
+                        }
                         assert_eq!(client.run(&case).await, (case.values, case.bytes));
                     }
                     gate.wait().await;
@@ -47,20 +59,36 @@ async fn count<C: Client>(client: C, case: &Arc<Case>, callers: usize, rounds: u
     [0, 1].map(|index| (after[index] - before[index]) as f64 / commands)
 }
 
-async fn run(client: &str, case: &Arc<Case>, callers: usize, rounds: usize) -> [f64; 2] {
+async fn run(
+    client: &str,
+    case: &Arc<Case>,
+    callers: usize,
+    rounds: usize,
+    burst: bool,
+) -> [f64; 2] {
     let stream = Canned::new(case.command().len(), case.wire.as_slice());
     match client {
-        "ours" => count(Ours::new(stream), case, callers, rounds).await,
+        "ours" => count(Ours::new(stream), case, callers, rounds, burst).await,
         "today" => {
             count(
                 Today::over(multiplexed(stream).await),
                 case,
                 callers,
                 rounds,
+                burst,
             )
             .await
         }
-        "plain" => count(Plain(multiplexed(stream).await), case, callers, rounds).await,
+        "plain" => {
+            count(
+                Plain(multiplexed(stream).await),
+                case,
+                callers,
+                rounds,
+                burst,
+            )
+            .await
+        }
         other => panic!("{other}: ours, today or plain"),
     }
 }
@@ -76,26 +104,29 @@ async fn main() {
             case,
             callers.parse().unwrap(),
             rounds.parse().unwrap(),
+            false,
         )
         .await;
         return;
     }
-    println!("Allocations (bytes) for each command, warm, by callers at once\n");
+    println!("Allocations (bytes) for each command, warm, by callers that ask at once\n");
     println!("| Case | Callers | This crate | Today's batches | redis-rs alone |");
     println!("|---|---:|---:|---:|---:|");
     let mut over = Vec::new();
     for case in &cases {
-        for callers in [1, 8, 64] {
+        for callers in [1, 8, 64, 256, 512] {
             let mut row = format!("| {} | {callers} |", case.name);
             for client in ["ours", "today", "plain"] {
-                let [calls, bytes] = run(client, case, callers, 640 / callers).await;
+                let [calls, bytes] =
+                    run(client, case, callers, (640 / callers).max(20), callers > 1).await;
                 row += &format!(" {calls:.2} ({bytes:.0}) |");
-                // A thread keeps 256 KiB for its next commands.  Answers that
-                // are more than that together need new buffers.
-                let budget = match case.wire.len().max(case.command().len()) * callers {
-                    ..=65_536 => 0.0,
-                    ..=262_144 => 1.0,
-                    _ => 8.0,
+                // A thread keeps 1 MiB for its next commands.  Those that
+                // are more than that together need some new buffers.
+                let room = case.wire.len().max(case.command().len()).max(512);
+                let budget = if room * callers <= 512 * 1024 {
+                    0.05
+                } else {
+                    6.0
                 };
                 if client == "ours" && calls > budget {
                     over.push(format!("{} {callers}: {calls:.2}", case.name));
