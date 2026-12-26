@@ -2688,7 +2688,12 @@ fn replacement_canary_requires_exact_bytes_and_never_retries_auth_or_ambiguous_r
     *altered.last_mut().unwrap() ^= 1;
     assert!(replacement_canary_response(200, &altered).is_err());
     assert!(replacement_canary_response(200, CANARY.as_bytes()).is_err());
-    for code in ["CLUSTER_UNREADY", "PEER_UNTRUSTED", "DEVICE_OFFLINE"] {
+    for code in [
+        "CLUSTER_UNREADY",
+        "PEER_UNTRUSTED",
+        "DEVICE_OFFLINE",
+        "PEER_UNAVAILABLE",
+    ] {
         let body = serde_json::json!({"code": code, "execution": "not_dispatched"});
         let bytes = serde_json::to_vec(&body).unwrap();
         assert!(!replacement_canary_response(503, &bytes).unwrap());
@@ -2704,7 +2709,7 @@ fn replacement_canary_requires_exact_bytes_and_never_retries_auth_or_ambiguous_r
     }
     for body in [
         br#"{"code":"UNAUTHORIZED","execution":"not_dispatched"}"#.as_slice(),
-        br#"{"code":"PEER_UNAVAILABLE","execution":"not_dispatched"}"#,
+        br#"{"code":"PEER_UNAVAILABLE","execution":"unknown"}"#,
         br#"{"code":"CLUSTER_UNREADY"}"#,
         b"not an error envelope",
     ] {
