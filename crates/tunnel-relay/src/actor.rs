@@ -3224,6 +3224,7 @@ pub(crate) struct ControlRegistration {
     /// socket. HELLO starts at 128; only the two-sided small-256 profile uses
     /// 256 for subsequent control decode.
     pub(crate) max_roster_entries: usize,
+    pub(crate) round_trip: Arc<crate::round_trip::RoundTrip>,
     /// For the guard of this socket.
     pub(crate) place: Option<CleanupPlace>,
 }
@@ -5048,6 +5049,8 @@ struct DeviceSession {
     /// Both peers selected BODY_ZSTD records. Each HTTP stream still needs
     /// its own OPEN marker.
     http_body_zstd: bool,
+    /// Shared with the control socket's task, which measures it.
+    round_trip: Arc<crate::round_trip::RoundTrip>,
     /// Survives data rotation, discarded with this exact control session.
     http_reclaim: ReclaimWindow,
     /// Only allocated when a negotiated busy proxy reaches its slot cap.
@@ -9015,6 +9018,7 @@ impl RelayActor {
         let last_rotation = rotation.as_ref().map_or_else(Instant::now, |rotation| {
             self.initial_last_rotation(&key, rotation.state.config().rotation_interval_ms)
         });
+        let round_trip = Arc::new(crate::round_trip::RoundTrip::new());
         self.insert_session(
             scope,
             DeviceSession {
@@ -9066,6 +9070,7 @@ impl RelayActor {
                 http_retirement: None,
                 http_response_growth,
                 http_body_zstd: http_body_zstd.selected(),
+                round_trip: round_trip.clone(),
                 http_reclaim,
                 http_openings: Reservations::negotiated_profile(
                     http_open_reservations,
@@ -9106,6 +9111,7 @@ impl RelayActor {
             welcome,
             rx,
             max_roster_entries,
+            round_trip,
             place: None,
         };
         self.send_control_registration(response, registration).await;
@@ -10185,6 +10191,9 @@ impl RelayActor {
             } => Some(crate::body_zstd::StreamOutcome::decide(
                 *allow_body_zstd,
                 session.http_body_zstd,
+                session
+                    .round_trip
+                    .is_below(self.options.limits.http_body_zstd_min_rtt),
             )),
             StreamAdmissionReply::Echo(_) | StreamAdmissionReply::Fs { .. } => None,
         };
@@ -26554,6 +26563,7 @@ mod stream_identity_tests {
             http_openings: Default::default(),
             http_response_growth: false,
             http_body_zstd: false,
+            round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
@@ -26646,6 +26656,7 @@ mod stream_identity_tests {
                 welcome: String::new(),
                 rx: control_rx,
                 max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
+                round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
                 place: None,
             },
         )
@@ -28702,6 +28713,7 @@ mod stream_identity_tests {
                     http_openings: Default::default(),
                     http_response_growth: false,
                     http_body_zstd: false,
+                    round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
                     http_reclaim: Default::default(),
                     http_retirement: None,
                     max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
@@ -33056,6 +33068,7 @@ mod stream_identity_tests {
             http_openings: Default::default(),
             http_response_growth: false,
             http_body_zstd: false,
+            round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
             http_reclaim: Default::default(),
             http_retirement: None,
             max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,

@@ -187,6 +187,7 @@ fn rendered() -> String {
             untried_short_bodies: 964,
             untried_compressed_types: 965,
             untried_short_chunks: 966,
+            untried_private_bodies: 960,
             corrupt_failures: 908,
             local_failures: 909,
             header_failures: 967,
@@ -194,7 +195,7 @@ fn rendered() -> String {
         },
         body_zstd_outcomes: crate::body_zstd::OutcomeTotals {
             sessions: [911, 912, 913, 914, 915],
-            streams: [921, 922, 923],
+            streams: [921, 922, 923, 924],
             hops: [931, 932, 933, 934, 935, 936, 937, 938, 939],
         },
         consumer_refusals: BTreeMap::from([
@@ -370,6 +371,7 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_http_body_zstd_untried_total{reason=\"short_body\"} 964",
         "tunnel_relay_http_body_zstd_untried_total{reason=\"compressed_type\"} 965",
         "tunnel_relay_http_body_zstd_untried_total{reason=\"short_chunk\"} 966",
+        "tunnel_relay_http_body_zstd_untried_total{reason=\"private\"} 960",
         "tunnel_relay_http_body_zstd_failures_total{reason=\"header\"} 967",
         "tunnel_relay_http_body_zstd_failures_total{reason=\"not_negotiated\"} 968",
         "tunnel_relay_http_body_zstd_failures_total{reason=\"corrupt\"} 908",
@@ -382,6 +384,7 @@ fn m6c24_a_scrape_reports_the_aggregates() {
         "tunnel_relay_http_body_zstd_streams_total{outcome=\"selected\"} 921",
         "tunnel_relay_http_body_zstd_streams_total{outcome=\"not_allowed\"} 922",
         "tunnel_relay_http_body_zstd_streams_total{outcome=\"session_off\"} 923",
+        "tunnel_relay_http_body_zstd_streams_total{outcome=\"near_exit\"} 924",
         "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"selected\"} 931",
         "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"not_asked\"} 932",
         "tunnel_relay_http_body_zstd_hops_total{role=\"ingress\",outcome=\"declined\"} 933",
