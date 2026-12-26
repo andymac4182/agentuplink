@@ -70,7 +70,7 @@ address, **Go on**, **Use a passkey**, compare the code, **Yes, sign in**. Then
 `./t3.sh builder connect status` says that other devices can reach this machine.
 
 These files are not signed by a registered Apple developer. A copy that a browser
-saved would be stopped by macOS; one from `gh` is not marked as downloaded. Whoever
+saved [is stopped by macOS](t3-connect-acceptance.md#the-released-files-on-a-mac); one from `gh` is not marked as downloaded. Whoever
 you invite will meet this, so note what macOS says if it says anything.
 
 ## 3. Sign in with each app, and work (lines 4 and 8, 15 minutes)

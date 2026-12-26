@@ -138,6 +138,25 @@ connector for macOS and T3 Code `459857a9`; the relay is in us-east-1. 14 of its
 
 Lines 3, 4, 6, 8, 15, 22 and 25 are open there, as is line 14.
 
+## The released files on a Mac
+
+On 26 December 2026 the connector of `v0.1.0-main.51887027534.fd4de2bdaca8` for
+Apple silicon was tried on macOS 27.0 as someone gets it who downloads it with a
+browser. **macOS did not let it run**, so line 6 stays open and no machine was
+linked.
+
+| What | Result |
+| --- | --- |
+| The checksum | matches |
+| The mark of a browser's download, set by hand on the archive | `tar` in a terminal passed it on to the programs in it |
+| Signature | ad hoc, from the linker; no Apple developer |
+| `spctl --assess --type execute` | `rejected` |
+| `tunnel-exit-node --version` | killed at once, exit 137. The log says that a prompt was shown, of the kind `NotDeveloperID` |
+
+Nobody got past the block or changed a security setting. It was not tried without
+the mark, as `gh release download` leaves a file. What helps everyone invited is a
+release that is signed and notarized, which is T3C-57 in [tasks.md](tasks.md).
+
 ## The web app on AWS
 
 On 26 December 2026 T3 Code's web app, from the fork at `c7ce4ce1`, was driven
