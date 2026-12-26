@@ -141,7 +141,8 @@ class Container(unittest.TestCase):
 
     def test_only_the_shaped_links_change_the_fixed_setup(self):
         setup = packets.SETUP
-        self.assertLess(setup.index("place=root\nlimit=16384\ndelay=100ms"), setup.index("pair()"))
+        self.assertLess(setup.index("place=root\nlimit=16384\n"), setup.index("pair()"))
+        self.assertLess(setup.index("\ndelay=100ms\n"), setup.index('case "$2" in'))
         self.assertEqual(setup.count('shape "$6" "$7" "$8" "$9" "${10}" "${11}"'), 1)
         subprocess.run(["sh", "-n"], input=setup, text=True, check=True)
 

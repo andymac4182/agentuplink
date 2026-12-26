@@ -3920,7 +3920,7 @@ mod tests {
         }));
         let answer = async |answer: Message| {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let address = listener.local_addr().unwrap();
             let (relay, exit) = tokio::join!(
                 async {
                     let (stream, _) = listener.accept().await.unwrap();
@@ -3928,7 +3928,13 @@ mod tests {
                     relay.send(answer).await.unwrap();
                     relay
                 },
-                async { tokio_tungstenite::connect_async(url).await.unwrap().0 }
+                async {
+                    let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let stream = tunnel_tcp_start::TcpStart::default().wrap(stream);
+                    let stream = tokio_tungstenite::MaybeTlsStream::Plain(stream);
+                    let opened = tokio_tungstenite::client_async(format!("ws://{address}"), stream);
+                    opened.await.unwrap().0
+                }
             );
             let mut exit = crate::ClientWebSocket::from(exit);
             let result =
