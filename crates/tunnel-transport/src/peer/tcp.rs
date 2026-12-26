@@ -615,8 +615,14 @@ struct WebSocketIo<S> {
     unread: Unread,
 }
 
+/// One TLS record. The library fills the whole buffer with zeros before every
+/// read and keeps it for as long as the connection lasts. Its default of
+/// 128 KiB carries large bodies no faster; 4 KiB costs them speed without TLS.
+const READ_BYTES: usize = 16 * 1024;
+
 fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
+        .read_buffer_size(READ_BYTES)
         .max_message_size(Some(2 * MESSAGE_BYTES))
         .max_frame_size(Some(2 * MESSAGE_BYTES))
         .write_buffer_size(0)
