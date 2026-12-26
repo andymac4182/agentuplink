@@ -63,24 +63,21 @@ try {
   });
   await stack.start();
 
-  const service = await free(), end = await free();
+  const service = await free();
   start(path.join(tools, "origin"), [`127.0.0.1:${service}`, path.join(import.meta.dirname, "page")]);
   await open(service);
-  const terminator = start(path.join(tools, "terminator"), [`127.0.0.1:${end}`, `127.0.0.1:${service}`], { pipe: true });
-  const pin = [...Buffer.from(String(await new Promise((resolve) => terminator.stdout.once("data", resolve))).trim(), "hex")];
-
-  // What the relay handed over, byte for byte: it can read exactly this.
-  const seen = { today: path.join(directory, "today.bin"), sealed: path.join(directory, "sealed.bin") };
-  const origins = { today: await line(service, 0, seen.today), sealed: await line(end, 0, seen.sealed) };
+  const origins = { today: service, sealed: service };
+  const program = path.join(root, "target/release/tunnel-exit-node");
+  const environment = (name) => ({ ...process.env, AGENT_UPLINK_HOME: path.join(directory, name), NODE_EXTRA_CA_CERTS: stack.ca, RELAY_CONNECTOR_PROXY: `http://127.0.0.1:${proxy.address().port}` });
   const nearPort = await line(stack.port, near);
   const proxy = tunnelsTo(() => ({ host: "127.0.0.1", port: nearPort }));
   await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
   const hosts = {};
   for (const [name, port] of Object.entries(origins)) {
-    const child = start(path.join(root, "target/release/tunnel-exit-node"), ["join", stack.relayUrl, "--to", `127.0.0.1:${port}`, "--name", name, "--access", "service"], {
+    const child = start(program, ["join", stack.relayUrl, "--to", `127.0.0.1:${port}`, "--name", name, "--access", "service", "--sealed", name === "sealed" ? "only" : "off"], {
       pipe: true,
       stdio: ["ignore", "ignore", "pipe"],
-      env: { ...process.env, AGENT_UPLINK_HOME: path.join(directory, name), NODE_EXTRA_CA_CERTS: stack.ca, RELAY_CONNECTOR_PROXY: `http://127.0.0.1:${proxy.address().port}` },
+      env: environment(name),
     });
     let text = "";
     const said = (pattern) => new Promise((resolve, reject) => {
@@ -99,7 +96,7 @@ try {
   }
 
   if (process.env.HOLD) {
-    console.log(JSON.stringify({ hosts, nearPort, front: stack.port, relay: stack.bind, origins, service, end, directory }));
+    console.log(JSON.stringify({ hosts, nearPort, front: stack.port, relay: stack.bind, origins, service, directory }));
     await new Promise((resolve) => setTimeout(resolve, Number(process.env.HOLD) * 1000));
   }
 
@@ -110,14 +107,22 @@ try {
     args: ["--no-sandbox", "--headless=new", "--ignore-certificate-errors", `--host-resolver-rules=MAP * 127.0.0.1:${nearPort}`],
   });
   console.error(browser.version(), hosts);
-  const sealedUrl = `${hosts.sealed.replace("https", "wss")}/`;
-  const fresh = async () => {
+  const sealedUrl = `${hosts.sealed.replace("https", "wss")}/agentuplink/sealed/0`;
+  // As a person at the machine makes it, for each new browser.
+  const invite = () => {
+    const link = execFileSync(program, ["apps", "invite", stack.relayUrl, "--name", "sealed"], { env: environment("sealed"), stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" });
+    const [, key, secret] = link.trim().match(/\/([\w-]{43})\.([\w-]{43})$/);
+    return { pin: [...Buffer.from(key, "base64url")], secret };
+  };
+  const { pin } = invite();
+  const fresh = async (pair = true) => {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
     const page = await context.newPage();
     page.on("console", (message) => process.env.VERBOSE && console.error("page:", message.text()));
     page.on("pageerror", (error) => console.error("page:", String(error)));
     await page.goto(`${hosts.today}/page/index.html`);
     await page.waitForFunction(() => window.ready);
+    if (pair) assert.equal(await page.evaluate(([...args]) => window.pair(...args), [sealedUrl, pin, invite().secret]), 200);
     return page;
   };
   if (process.env.LAST) {
@@ -143,11 +148,14 @@ try {
   const refused = await page.evaluate(([...args]) => window.refused(...args), [sealedUrl, pin.toReversed()]);
   console.log("a machine with another key:", refused);
   assert.notEqual(refused, "let in");
-  const count = (name) => Number(execFileSync("grep", ["-aoc", "MARKER-only-the-two-ends", seen[name]], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
-  const readable = (name) => { try { return count(name); } catch { return 0; } };
-  console.log("lines the relay could read:", { today: readable("today"), sealed: readable("sealed") }, "bytes:", { today: fs.statSync(seen.today).size, sealed: fs.statSync(seen.sealed).size });
-  assert.ok(readable("today") > 0);
-  assert.equal(readable("sealed"), 0);
+  // Nor does the right key help an app that nobody let in, or the relay.
+  const stranger = await fresh(false);
+  const unknown = await stranger.evaluate(([...args]) => window.refused(...args), [sealedUrl, pin]);
+  console.log("an app nobody let in:", unknown);
+  assert.notEqual(unknown, "let in");
+  const readable = await stack.browser().visit(`${hosts.sealed}/small`);
+  console.log("what the relay can ask for itself:", readable.status);
+  assert.equal(readable.status, 403);
 } catch (error) {
   console.error(error);
   console.error(`logs: ${directory}`);

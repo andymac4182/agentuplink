@@ -160,12 +160,26 @@ fn js(error: impl std::fmt::Display) -> JsValue {
 #[wasm_bindgen]
 pub struct Machine(SendRequest<Bytes>);
 
-/// Open one connection to a machine, whose certificate has this SHA-256.
+/// Open one connection to a machine whose key has this SHA-256.  `hello` gets
+/// the bytes that the app's key signs, and gives what the app says first.
 #[wasm_bindgen]
-pub async fn connect(url: String, sha256: Vec<u8>) -> Result<Machine, JsValue> {
+pub async fn connect(
+    url: String,
+    sha256: Vec<u8>,
+    hello: js_sys::Function,
+) -> Result<Machine, JsValue> {
     let pin = <[u8; 32]>::try_from(sha256).map_err(|_| js("a digest has 32 bytes"))?;
-    let (http, connection) = e2e_core::connect(Socket::new(&url)?, pin)
-        .await
+    let (http, connection) = e2e_core::connect(Socket::new(&url)?, pin, async |bytes| {
+        let failed = |_| io::Error::other("the app's key did not sign");
+        let asked = hello
+            .call1(&JsValue::NULL, &Uint8Array::from(&bytes[..]))
+            .map_err(failed)?;
+        let said = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&asked)).await;
+        said.map_err(failed)?
+            .as_string()
+            .ok_or_else(|| failed(JsValue::NULL))
+    })
+    .await
         .map_err(js)?;
     spawn_local(async move {
         let _ = connection.await;

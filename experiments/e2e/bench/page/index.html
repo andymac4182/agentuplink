@@ -29,12 +29,30 @@ const today = {
     };
   },
 };
+const text = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+// The page can use this key and cannot read it.
+const algorithm = { name: "ECDSA", namedCurve: "P-256" };
+const own = crypto.subtle.generateKey(algorithm, false, ["sign", "verify"]);
+const hello = (invite) => async (bytes) => {
+  const { privateKey, publicKey } = await own;
+  return JSON.stringify({
+    key: text(await crypto.subtle.exportKey("raw", publicKey)),
+    signature: text(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, bytes)),
+    ...(invite && { invite, name: "Chromium" }),
+  });
+};
+window.pair = async (url, pin, invite) => {
+  await init();
+  const machine = await connect(url, Uint8Array.from(pin), hello(invite));
+  const [status] = await machine.fetch("GET", "/small");
+  return status;
+};
 const sealed = (url, pin) => ({
   async open() {
-    const machine = await connect(url, pin);
+    const machine = await connect(url, pin, hello());
     // Large transfers have a connection of their own, or a small request
     // waits for what is ahead of it.
-    const large = window.one ? Promise.resolve(machine) : connect(url, pin);
+    const large = window.one ? Promise.resolve(machine) : connect(url, pin, hello());
     return {
       settled: () => large,
       async get(path) {
@@ -112,7 +130,7 @@ window.run = async (name, url, pin, big) => {
 /** One sealed WebSocket for longer than a tunnel's socket lives. */
 window.last = async (url, pin, seconds) => {
   await init();
-  const machine = await (await connect(url, Uint8Array.from(pin)));
+  const machine = await connect(url, Uint8Array.from(pin), hello());
   const socket = await machine.websocket("/echo");
   const end = now() + seconds * 1000;
   let slowest = 0, count = 0;
