@@ -8,6 +8,8 @@
  *    it goes, whatever it does by now.
  * 3. Or it ran, and they were told that nothing would be lost.  Then it is
  *    looked at once more, and goes only if that is still so and nobody used it.
+ * 4. Such a machine is paused first (`frozen`).  As long as it has not run
+ *    since, nothing can have come, and whoever looks next may go on with it.
  *
  * What a pause found is no such look: a branch that had the work then may be
  * gone from its remote since, and the machine has the only copy.  So nobody
@@ -20,12 +22,17 @@ import type { Say } from './machine.ts';
 /** `look` and ask again with what it found, `wait` until it is known what it is, or `keep` it. */
 export type Verdict = 'delete' | 'look' | 'wait' | 'keep';
 
-/**
- * `unsaved`: what a look at it just now found, or `null` when nobody could
- * tell.  `uses`: how often it was used since they said so.
- */
+export interface Known {
+  /** What a look at it just now found, or `null` when nobody could tell. */
+  unsaved?: number | null;
+  /** How often it was used since they said so. */
+  uses?: number;
+  /** It was empty when it was paused for this, and has not run since. */
+  isFrozen?: boolean;
+}
+
 export function mayGo(
-  say: Say | undefined, { state }: Pick<Machine, 'state'>, unsaved?: number | null, uses = 0,
+  say: Say | undefined, { state }: Pick<Machine, 'state'>, { unsaved, uses = 0, isFrozen = false }: Known = {},
 ): Verdict {
   if (say === undefined) {
     return 'keep';
@@ -45,6 +52,7 @@ export function mayGo(
     case 'unknown':
       return 'wait';
     case 'paused':
+      return isFrozen ? 'delete' : 'keep';
     case 'failed':
       return 'keep';
   }

@@ -43,9 +43,15 @@ export class World {
   }
 
   /** As after a restart: only Redis remembers. */
-  open(store: RedisStore = this.store, wrap: (driver: FakeDriver) => FakeDriver = (it) => it): Manager {
+  open(store: RedisStore = this.store, wrap: (driver: FakeDriver) => FakeDriver = (it) => it, ahead = 0): Manager {
     this.manager = new Manager({
-      store,
+      // Redis has a clock of its own, and here it is the test's.
+      store: new Proxy(store, {
+        get: (_, name) => {
+          const found = Reflect.get(store, name, store) as unknown;
+          return name === 'time' ? async () => this.now : typeof found === 'function' ? found.bind(store) : found;
+        },
+      }),
       vault: this.vault,
       installation: 'test',
       drivers: { fake: { needsKey: true, open: (key) => wrap(new FakeDriver(this.provider, key)) } },
@@ -58,7 +64,7 @@ export class World {
         }
         this.ended.push(`${origin} ${environmentId}`);
       },
-      now: () => this.now,
+      now: () => this.now + ahead,
       log: (event, about) => this.logs.push(JSON.stringify({ event, ...about })),
     });
     return this.manager;

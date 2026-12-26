@@ -20,7 +20,7 @@ import { MachinesError } from './errors.ts';
 import { GIT_ACCESS, type GitBoot, type GitSaid, gitSaid } from './git.ts';
 import { type AppAbout, GitHubApp, GitHubError, type Reach, fingerprintOf, isPrivateKey } from './github.ts';
 import {
-  type Event, type MachineRecord, type MachineView, type Reason, type Say, type Stored, microsFor, next, view,
+  type Event, type MachineRecord, type MachineView, type Reason, type Say, type Stored, microsFor, next, usedSince, view,
 } from './machine.ts';
 import type { Vault } from './secrets.ts';
 import { type Findings, LOOK, findingsOf } from './unsaved.ts';
@@ -50,6 +50,8 @@ const LOOK_SECONDS_ASKED = 20;
 const LOOK_GOOD_FOR = (LOOK_SECONDS + 40) * SECOND;
 /** Longer than a provider takes to pause or delete a machine, or to say that it did not. */
 const CLAIM_FOR = 2 * MINUTE;
+/** How long a machine that was paused to be deleted may go without another look: its remote may change. */
+const FROZEN_FOR = HOUR;
 const LONGEST_RETRY = 5 * MINUTE;
 const ATTEMPTS = 8;
 /** GitHub ends a token after an hour.  A machine gets the next one well before. */
@@ -345,7 +347,11 @@ export class Manager {
   async resume(caller: Caller, id: string, asked: Asked = {}): Promise<MachineView> {
     const { settings } = await this.#store.customer(caller.tenant);
     return this.#ask(caller, id, asked, ({ record }, now) => {
-      if (record.state === 'running' || record.state === 'resuming' || record.state === 'creating') {
+      if (record.state === 'running') {
+        // They are told that it runs, so nothing that was asked before may stop it now.
+        return { record: this.#scheduled(this.#used(record, now), settings) };
+      }
+      if (record.state === 'resuming' || record.state === 'creating') {
         return null;
       }
       if (record.state === 'pausing') {
@@ -365,7 +371,7 @@ export class Manager {
     const answer = await this.#ask(caller, id, asked, ({ record }, now) => {
       isTooLate = false;
       if (record.state === 'running') {
-        return { record: this.#scheduled({ ...record, activeAt: now }, settings) };
+        return { record: this.#scheduled(this.#used(record, now), settings) };
       }
       if (record.state === 'creating' || record.state === 'resuming') {
         // It counts as used from when it runs.
@@ -398,6 +404,10 @@ export class Manager {
     const found = before === null || isTold || !this.#mayTouch(caller, before.record) ? {}
       : await this.#lookNow(before.record);
     return this.#ask(caller, id, asked, ({ record }, now) => {
+      if (record.state === 'deleting' && isTold && record.said?.wasTold === false) {
+        // Now it goes whatever is on it.
+        return { record: { ...record, said: { by: caller.user, at: now, wasTold: true } } };
+      }
       if (record.state === 'deleting' || record.state === 'deleted') {
         return null;
       }
@@ -406,7 +416,9 @@ export class Manager {
         // It joined or has a name there, so it may run, though the provider has not said so yet.
         || record.environmentId !== undefined || record.providerId !== undefined;
       // It was another machine that was looked at, if this one has run or paused since.
-      const isSame = before?.record.state === record.state && before.record.pausedAt === record.pausedAt;
+      const isSame = before?.record.state === record.state && before.record.pausedAt === record.pausedAt
+        // Whoever came to it meanwhile was told that it goes on.
+        && before.record.uses === record.uses;
       // What was saved when it paused may be gone from its remote since.
       const isEmpty = isSame && record.state === 'running' && found.unsaved === 0;
       if (hasStarted && !isTold && !isEmpty) {
@@ -477,8 +489,8 @@ export class Manager {
             : { record: without(known, 'unsaved', 'work') as MachineRecord };
         case 'deleted':
           // It is there all the same, and has work that nobody was told of.
-          return record.said?.wasTold === false && record.uses === undefined
-            ? { record: { ...known, uses: 1 } } : isNews ? { record: known } : null;
+          return record.said?.wasTold === false && usedSince(record) === 0
+            ? { record: { ...this.#used(known, now), activeAt: record.activeAt } } : isNews ? { record: known } : null;
         case 'failed':
           return isNews ? { record: known } : null;
         case 'pausing': {
@@ -491,7 +503,7 @@ export class Manager {
         case 'deleting':
           return { record: { ...this.#used(known, now), busy } };
         default:
-          return { record: this.#scheduled({ ...known, busy, activeAt: now }, settings) };
+          return { record: this.#scheduled({ ...this.#used(known, now), busy }, settings) };
       }
     });
   }
@@ -515,7 +527,7 @@ export class Manager {
         }
         // One that is on its way is paused once it runs.
         return isOnItsWay
-          ? { record: { ...found, reason: 'person_left' } }
+          ? { record: { ...found, reason: 'person_left', cause: 'person_left' } }
           : { record: this.#pausing(found, 'person_left', now) };
       });
     }
@@ -761,7 +773,7 @@ export class Manager {
       await this.#later(record, new DriverError('unauthorized', 'there is no provider account'));
       return;
     }
-    if (record.claimedUntil !== undefined && now < record.claimedUntil) {
+    if (record.claimedUntil !== undefined && await this.#store.time() < record.claimedUntil) {
       // Another worker is asking the provider, or died while it did.
       return;
     }
@@ -812,10 +824,10 @@ export class Manager {
       await this.#save(record, { ...record, reason: 'provider_busy', dueAt: this.#now() + wait });
       return;
     }
-    let made = (can.repeatSafeCreate === 'none' && record.tries > 0) || record.reason === 'person_left'
+    let made = (can.repeatSafeCreate === 'none' && record.tries > 0) || record.cause === 'person_left'
       ? await this.#find(record, driver)
       : undefined;
-    if (made === undefined && record.reason === 'person_left') {
+    if (made === undefined && record.cause === 'person_left') {
       // Nobody is there to use it.
       const { record: closed, booked } = this.#closed(record, this.#now());
       await this.#save(record, this.#to(closed, 'start_failed', { tries: 0, dueAt: this.#now() }), booked);
@@ -899,7 +911,7 @@ export class Manager {
       git: { nextAt: now, tries: 0 },
     });
     // Someone left while it was on its way.
-    const leaves = record.reason === 'person_left';
+    const leaves = record.cause === 'person_left';
     await this.#save(
       record,
       leaves
@@ -1017,22 +1029,65 @@ export class Manager {
    */
   async #claim(record: MachineRecord): Promise<boolean> {
     let isMine = false;
-    let until = 0;
-    const { record: found } = await this.#change(record.tenant, record.id, ({ record: it }, now) => {
-      isMine = this.#isSameJob(it, record) && !(it.claimedUntil !== undefined && now < it.claimedUntil);
-      until = now + CLAIM_FOR;
+    const startedAt = this.#now();
+    // Processes may have clocks that differ by more than a claim lasts.
+    const time = await this.#store.time();
+    const found = await this.#change(record.tenant, record.id, ({ record: it }, now) => {
+      isMine = this.#isSameJob(it, record) && !(it.claimedUntil !== undefined && time < it.claimedUntil);
       return isMine ? { isNews: false, record: {
-        ...it, claimedUntil: until,
+        ...it, claimedUntil: time + CLAIM_FOR,
         // When it is over, someone has to see what came of it.
-        ...(it.cleaned === true ? {} : { dueAt: until }),
+        ...(it.cleaned === true ? {} : { dueAt: now + CLAIM_FOR }),
       } } : null;
     });
+    this.#becomes(record, found.record);
+    // A process that slept meanwhile no longer knows what others did.
+    return isMine && Math.abs(this.#now() - startedAt) < CLAIM_FOR / 2;
+  }
+
+  /** The caller goes on from what the list has. */
+  #becomes(record: MachineRecord, found: MachineRecord): void {
     for (const name of Object.keys(record)) {
       delete record[name as keyof MachineRecord];
     }
     Object.assign(record, found);
-    // A process that slept meanwhile no longer knows what others did.
-    return isMine && this.#now() < until - CLAIM_FOR / 2;
+  }
+
+  /**
+   * Pause an empty machine before it is deleted.  A delete can come late, and
+   * then nobody has worked on it meanwhile, or was told that it is kept.
+   * `used` when someone came to it before that, and `lost` when it is no longer
+   * this worker's to do.
+   */
+  async #freeze(record: MachineRecord, driver: MachineDriver, id: string): Promise<'frozen' | 'used' | 'lost'> {
+    const { uses, claimedUntil } = record;
+    let paused: Machine | undefined;
+    if (driver.describe().pause !== null) {
+      try {
+        paused = await driver.pause?.(id);
+      } catch (error) {
+        // One that cannot be paused goes as it is.
+        if (!FINAL.has(driverError(error).code)) {
+          throw error;
+        }
+      }
+    }
+    const startedAt = this.#now();
+    const time = await this.#store.time();
+    let is: 'frozen' | 'used' | 'lost' = 'lost';
+    const found = await this.#change(record.tenant, record.id, ({ record: it }, now) => {
+      is = !this.#isSameJob(it, record) || it.claimedUntil !== claimedUntil ? 'lost' : it.uses === uses ? 'frozen' : 'used';
+      if (is !== 'frozen') {
+        return null;
+      }
+      const { state, generation } = paused ?? {};
+      return { isNews: false, record: {
+        ...it, claimedUntil: time + CLAIM_FOR, ...(it.cleaned === true ? {} : { dueAt: now + CLAIM_FOR }),
+        ...(state === 'paused' && generation !== undefined ? { frozen: { generation, at: now } } : {}),
+      } };
+    });
+    this.#becomes(record, found.record);
+    return Math.abs(this.#now() - startedAt) < CLAIM_FOR / 2 ? is : 'lost';
   }
 
   /** What would be lost with the machine.  Empty when nobody can tell, and it is then kept. */
@@ -1311,52 +1366,55 @@ export class Manager {
   async #destroy(
     record: MachineRecord, driver: MachineDriver, there: Machine, settings?: CustomerSettings,
   ): Promise<boolean> {
-    const judged = await this.#judge(record, driver, there);
-    if (judged === null) {
-      return false;
+    const { verdict, found } = await this.#judge(record, driver, there);
+    switch (verdict) {
+      case 'delete':
+        await this.#erase(driver, there.id);
+        return true;
+      case 'keep':
+        await this.#keepStopped(record, await this.#halted(driver, there), settings, found);
+        return false;
+      case 'not_ours':
+        return false;
+      default:
+        throw new DriverError('unavailable', `the machine is ${there.state}`);
     }
-    const { verdict, found } = judged;
-    if (verdict === 'delete') {
-      await this.#erase(driver, there.id);
-      return true;
-    }
-    if (verdict !== 'keep') {
-      throw new DriverError('unavailable', `the machine is ${there.state}`);
-    }
-    await this.#keepStopped(record, await this.#halted(driver, there), settings, found);
-    return false;
   }
 
   /**
    * What is to be done with it.  To `delete` or `keep` it is then this
-   * worker's to do.  `null` when it is no longer anyone's, or another's.
+   * worker's to do.  `not_ours` when it is no longer anyone's, or another's.
    */
   async #judge(
     record: MachineRecord, driver: MachineDriver, there: Machine,
-  ): Promise<{ verdict: Verdict; found: Findings } | null> {
-    let verdict = mayGo(record.said, there, undefined, record.uses);
-    if (verdict === 'wait' || record.said === undefined) {
+  ): Promise<{ verdict: Verdict | 'not_ours'; found: Findings }> {
+    const { uses, frozen, said } = record;
+    const isFrozen = frozen !== undefined && frozen.generation === there.generation
+      && this.#now() - frozen.at < FROZEN_FOR;
+    const verdict = mayGo(said, there, { uses: usedSince(record), isFrozen });
+    if (verdict === 'wait' || said === undefined) {
       return { verdict, found: {} };
     }
-    let found: Findings = {};
     const lookedAt = this.#now();
-    const { uses } = record;
-    if (verdict === 'look') {
-      found = await this.#look({ ...record, providerId: there.id }, driver, LOOK_SECONDS);
-    }
-    if (there.state === 'running' && (verdict === 'delete' || found.unsaved === 0)) {
+    const seen = verdict === 'look' ? await this.#look({ ...record, providerId: there.id }, driver, LOOK_SECONDS) : {};
+    if (there.state === 'running' && (verdict === 'delete' || seen.unsaved === 0)) {
       // The look needed it.  It ends before the claim, so that whatever is heard meanwhile still counts.
       await this.#endAccess({ ...record, providerId: there.id }, driver);
     }
     if (!(await this.#claim(record))) {
-      return null;
+      return { verdict: 'not_ours', found: {} };
     }
-    if (verdict === 'look') {
-      const isFresh = this.#now() - lookedAt < LOOK_GOOD_FOR && record.uses === uses;
-      found = isFresh ? found : {};
-      verdict = mayGo(record.said, there, found.unsaved ?? null, record.uses);
+    if (verdict !== 'look') {
+      return { verdict, found: {} };
     }
-    return { verdict, found };
+    const isFresh = this.#now() - lookedAt < LOOK_GOOD_FOR && record.uses === uses;
+    const found = isFresh ? seen : {};
+    const now = mayGo(said, there, { unsaved: found.unsaved ?? null, uses: usedSince(record) });
+    if (now !== 'delete') {
+      return { verdict: now, found };
+    }
+    const is = await this.#freeze(record, driver, there.id);
+    return { verdict: is === 'frozen' ? 'delete' : is === 'used' ? 'keep' : 'not_ours', found: {} };
   }
 
   async #halted(driver: MachineDriver, there: Machine): Promise<Machine> {
@@ -1432,7 +1490,8 @@ export class Manager {
     const isSame = record.reason === undefined || record.reason === reason;
     // A place at the provider can be free tomorrow.  Anything else is given up.
     const over = FINAL.has(error.code)
-      || (error.code !== 'quota' && isSame && now - record.updatedAt > GIVE_UP_AFTER);
+      // Not because no manager was there to ask.
+      || (error.code !== 'quota' && isSame && record.tries >= 3 && now - record.updatedAt > GIVE_UP_AFTER);
     const detail = error.message.slice(0, 300);
     if (over && (record.state === 'creating' || record.state === 'resuming')) {
       const { record: closed, booked } = this.#closed(record, now);
@@ -1446,11 +1505,13 @@ export class Manager {
       ? Math.min(LONGEST_RETRY, SECOND * 2 ** Math.min(record.tries, 10))
       : error.retryAfterSeconds * SECOND;
     // It may still delete it, so nobody decides anew before that is over.  A pause can be asked for again.
-    const until = record.state === 'deleting' && record.said?.wasTold === false ? record.claimedUntil ?? now : now;
+    const { claimedUntil } = record;
+    const isHeld = claimedUntil !== undefined && record.state === 'deleting' && record.said?.wasTold === false
+      && record.frozen === undefined;
     // Waiting is not a change that apps have to hear of each time.
     await this.#save(record, {
-      ...record, reason, detail, tries: record.tries + 1, dueAt: Math.max(until, now + wait),
-      ...(record.claimedUntil === undefined ? {} : { claimedUntil: until }),
+      ...record, reason, detail, tries: record.tries + 1, dueAt: isHeld ? Math.max(record.dueAt ?? now, now + wait) : now + wait,
+      ...(claimedUntil === undefined ? {} : { claimedUntil: isHeld ? claimedUntil : 0 }),
     }, undefined, !isSame);
   }
 
@@ -1490,11 +1551,12 @@ export class Manager {
         // The provider made it after all.
         await this.#save(record, { ...without(record, 'cleaned') as MachineRecord, providerId: machine.id, dueAt: startedAt });
       } else if (record.cleaned === true) {
-        const judged = await this.#judge(record, driver, machine);
-        if (judged?.verdict === 'delete') {
+        const is = await this.#there({ ...record, providerId: machine.id }, driver);
+        const verdict = is === undefined ? 'not_ours' : (await this.#judge(record, driver, is)).verdict;
+        if (verdict === 'delete') {
           await this.#erase(driver, machine.id);
-        } else if (judged !== null) {
-          if (judged.verdict === 'keep' && record.said !== undefined) {
+        } else if (verdict !== 'not_ours') {
+          if (verdict === 'keep' && record.said !== undefined) {
             // From now on nobody's word counts for it but an admin's.
             await this.#save(record, without(record, 'said') as MachineRecord, undefined, false);
           }
@@ -1631,7 +1693,8 @@ export class Manager {
     }
     const isJob = event === 'pause' || event === 'delete';
     return {
-      ...without(record, 'job', 'cause', 'uses', 'claimedUntil', ...(isJob ? ['thenResume' as const] : [])) as MachineRecord,
+      ...without(record, 'job', 'cause', 'claimedUntil', 'frozen', ...(isJob ? ['thenResume' as const] : [])) as MachineRecord,
+      usesAt: record.uses ?? 0,
       ...(isJob ? { job: randomBytes(6).toString('hex') } : {}),
       ...more,
       state,
@@ -1830,7 +1893,8 @@ export class Manager {
       record: {
         ...record,
         ...(record.providerId === undefined && providerId !== undefined ? { providerId } : {}),
-        dueAt: Math.max(record.claimedUntil ?? now, Math.min(record.dueAt ?? now, now)),
+        // Nobody can do anything before the claim is over.
+        dueAt: (record.claimedUntil ?? 0) > 0 ? record.dueAt ?? now : Math.min(record.dueAt ?? now, now),
       },
     }));
   }

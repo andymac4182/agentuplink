@@ -8,7 +8,8 @@ later if nothing else happens. One word means that both are the same. A word in 
 the code of a refusal. *Empty*, *with work* and *unknown* say what the pause found. *Provider
 asked* means that a worker has asked the provider, and that the answer was lost.
 
-`packages/machine-manager/test/states.test.ts` tries every cell. After a change, write the
+`packages/machine-manager/test/states.test.ts` tries every cell, also with a provider that then
+fails each call once: that may take longer, and must end the same. After a change, write the
 tables anew with `STATES_WRITE=1` and read what is different: each cell is a decision.
 
 ## What people do
@@ -31,7 +32,7 @@ tables anew with `STATES_WRITE=1` and read what is different: each cell is a dec
 | paused, nobody could tell | paused, unknown | resuming → running | *changed* → paused, unknown | *unsaved_work* → paused, unknown | deleting → deleted | paused, unknown |
 | resuming | *changed* → running | resuming → running | resuming → running | *unsaved_work* → running | deleting → deleted | resuming → paused, empty |
 | deleting, nothing was on it | *changed* → deleted | *changed* → deleted | deleting, used → paused, unknown | deleting → deleted | deleting → deleted | deleting → deleted |
-| deleting, nothing was on it, provider asked | *changed* → deleted | *changed* → deleted | *changed* → paused, unknown | deleting → deleted | deleting → deleted | deleting → deleted |
+| deleting, nothing was on it, provider asked | *changed* → deleted | *changed* → deleted | *changed* → deleted | deleting → deleted | deleting → deleted | deleting → deleted |
 | deleting, confirmed | *changed* → deleted | *changed* → deleted | *changed* → deleted | deleting → deleted | deleting → deleted | deleting → deleted |
 | deleted | *changed* → deleted | *changed* → deleted | *changed* → deleted | deleted | deleted | deleted |
 | deleted, but there all the same | *changed* → deleted | *changed* → deleted | *changed* → deleted | deleted | deleted | deleted |
@@ -59,7 +60,7 @@ tables anew with `STATES_WRITE=1` and read what is different: each cell is a dec
 | paused, nobody could tell | paused, unknown | paused, unknown | paused, unknown |
 | resuming | resuming → running, busy | resuming → running | resuming → running |
 | deleting, nothing was on it | deleting, used → paused, unknown | deleting, used → paused, unknown | deleting → deleted |
-| deleting, nothing was on it, provider asked | deleting, used → paused, unknown | deleting, used → paused, unknown | deleting → deleted |
+| deleting, nothing was on it, provider asked | deleting, used → deleted | deleting, used → deleted | deleting → deleted |
 | deleting, confirmed | deleting, used → deleted | deleting, used → deleted | deleting → deleted |
 | deleted | deleted | deleted | deleted |
 | deleted, but there all the same | deleted → deleted, and an admin sees it | deleted → deleted, and an admin sees it | deleted |
@@ -87,7 +88,7 @@ tables anew with `STATES_WRITE=1` and read what is different: each cell is a dec
 | paused, nobody could tell | paused, unknown | paused, unknown | paused, unknown | paused, unknown → deleted | paused, unknown |
 | resuming | resuming → running | resuming → running | resuming → running | resuming → deleted | resuming → running |
 | deleting, nothing was on it | deleting → deleted | deleting → paused, unknown | deleting → paused, with work | deleting → deleted | deleting → paused, unknown |
-| deleting, nothing was on it, provider asked | deleting → deleted | deleting → paused, unknown | deleting → paused, with work | deleting → deleted | deleting → paused, unknown |
+| deleting, nothing was on it, provider asked | deleting → deleted | deleting → deleted | deleting → paused, with work | deleting → deleted | deleting → paused, unknown |
 | deleting, confirmed | deleting → deleted | deleting → deleted | deleting → deleted | deleting → deleted | deleting → deleted |
 | deleted | deleted | deleted | deleted | deleted | deleted |
 | deleted, but there all the same | deleted | deleted → deleted, and an admin sees it | deleted → deleted, and an admin sees it | deleted | deleted → deleted, and an admin sees it |
