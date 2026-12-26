@@ -133,32 +133,39 @@ get the same share, for example to spread a cost.
 The same machine, three relays 0.5 ms apart there and back with one exit each,
 150 small calls a second at random moments. Each exit's service works 5 ms on
 a call and on eight at once unless the row says otherwise. Delays are the
-median and where the slowest 1% begins, in milliseconds. The rows for uneven
-and nearly full exits are the middle one of three runs.
+median and where the slowest 1% begins, in milliseconds. Four rows are the
+middle of several runs, because calls at random moments make these differ a
+lot: eleven where all exits are nearly full, three where the callers are
+uneven or all at one relay, two where the exits are half full.
 
 | Case | `even` | `local-first` | Crossed | Relays' processor time for a call |
 | --- | --- | --- | --- | --- |
-| Callers at all relays | 11.2, 14.0 | 10.0, 12.3 | 67% → 0% | 3.4 → 2.0 ms |
-| 1 MB download, 60 a second, no work | 17.1, 48.1 | 9.0, 15.1 | 67% → 0% | 14.0 → 5.6 ms |
-| 90 open WebSockets beside 100 calls | 11.3, 14.8 | 10.1, 13.2 | 67% → 0% | 7.9 → 4.5 ms |
-| One exit takes 100 ms, four at once | 12.4, 1,615 | 10.9, 108 | 67% → 15% | 3.5 → 2.7 ms |
-| Two exits of one relay, 5 and 50 ms | 12.5, 75.5 | 10.7, 57.1 | none | 2.0 → 2.1 ms |
-| All callers at one relay, 50 ms, four at once: too much for one exit | 56.6, 69.0 | 57.6, 90.9 | 67% → 53% | 3.5 → 3.5 ms |
-| Callers 8:1:1, 20 ms, two at once | 27.1, 42.8 | 27.4, 58.8 | 67% → 26% | 3.8 → 2.7 ms |
-| 210 calls a second, 50 ms, four at once: all exits nearly full | 60.3, 107.2 | 74.6, 158.3 | 67% → 5% | 3.4 → 2.3 ms |
+| Callers at all relays | 11.3, 14.3 | 10.7, 13.9 | 67% → 1% | 3.6 → 2.5 ms |
+| 1 MB download, 60 a second, no work | 20.9, 59.2 | 10.2, 15.4 | 67% → 0% | 15.1 → 6.8 ms |
+| 90 open WebSockets beside 100 calls | 11.7, 16.0 | 10.0, 11.8 | 67% → 0% | 8.7 → 4.1 ms |
+| One exit takes 100 ms, four at once | 13.0, 1,614 | 10.7, 107 | 67% → 16% | 4.0 → 2.6 ms |
+| Two exits of one relay, 5 and 50 ms | 12.7, 77.0 | 11.5, 58.0 | none | 2.3 → 2.6 ms |
+| 120 calls a second, 50 ms, four at once: exits half full | 57.0, 70.1 | 55.4, 83.0 | 67% → 3% | 4.0 → 2.3 ms |
+| All callers at one relay, 50 ms, four at once: too much for one exit | 56.9, 76.1 | 58.3, 89.2 | 67% → 48% | 3.7 → 3.1 ms |
+| Callers 8:1:1, 20 ms, two at once | 26.8, 40.5 | 28.2, 55.5 | 67% → 21% | 3.4 → 2.7 ms |
+| 210 calls a second, 50 ms, four at once: all exits nearly full | 65.1, 129.5 | 71.3, 135.4 | 67% → 12% | 3.4 → 2.4 ms |
 
 | What goes wrong | Failed calls, `even` | `local-first` |
 | --- | --- | --- |
-| One service answers 500 at once, 4 s | 191 of 574 | 9 of 611 |
-| One service closes each connection, 4 s | 191 of 574 | 6 of 581 |
-| One service falls silent halfway through 8 s | 203 of 1,197 | 6 of 1,234 |
-| One exit is lost halfway through 6 s | 1 of 874 | 2 of 840 |
-| One relay is killed halfway through 6 s | 128 of 914 | 6 of 867 |
+| One service answers 500 at once, 4 s | 203 of 608 | 7 of 614 |
+| One service closes each connection, 4 s | 194 of 582 | 4 of 600 |
+| One service falls silent halfway through 8 s | 228 of 1,286 | 6 of 1,268 |
+| One exit is lost halfway through 6 s | 0 of 862 | 0 of 921 |
+| One relay is killed halfway through 6 s | 128 of 862 | 1 of 918 |
 
 So `local-first` is quicker and lighter where the exits keep up, and far
 better where one of them doesn't. It is slower at the end where the callers'
-own exit is nearly full: calls first wait there, about one more call's work
-for the slowest 1%, before the next ones leave.
+own exit is short of room and the others are not: 13 to 15 ms for the slowest
+1% with calls of 20 and 50 ms. Calls first have to wait there before the relay
+can tell, and the next ones leave. Where all exits are nearly full, the
+slowest 1% began between 106 and 170 ms with `even` and between 123 and 194 ms
+with `local-first`, so these runs don't tell the two apart there; the median
+is about 6 ms higher.
 
 With the relays further apart, no added work, the median for a group:
 
