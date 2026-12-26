@@ -306,16 +306,28 @@ const RUNNING_RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many ended sockets the actor looks at before its other work.
 const TERMINAL_CLEANUP_BATCH: usize = 64;
 
-/// Room for one event of every guard there can be: a device's control socket,
-/// its data socket and those of a rotation, and a stream of every admitted
-/// call.  A whole network of devices can go in one moment, and an event that
-/// found no room would end the relay for all others.  Only what is queued
-/// takes memory.
+/// The most sockets and streams that may be admitted or asked for at once,
+/// ended ones included until the actor has heard of them.  Each has a
+/// [`CleanupPlace`] in the actor's queue from before it is asked for, so
+/// nothing waits outside this bound, and an event always finds its place.
+///
+/// A session has one control socket, at most three data sockets, and
+/// `max_streams_per_device` streams, whoever admits them: a caller here, a
+/// public address or another relay.  Tasks can outlast their stream or session
+/// for a moment, so there is room for twice the streams and four sockets, and
+/// for the calls that have yet to be answered.  Past it a new one is refused.
+/// Only an event in the queue takes memory: 104 bytes and the text of its
+/// identifiers, which its guard had already.
 fn terminal_cleanup_capacity(limits: &crate::config::RelayLimits) -> usize {
     limits
         .max_devices
-        .saturating_mul(4)
-        .saturating_add(limits.max_pending_operations.saturating_mul(2))
+        .saturating_mul(
+            limits
+                .max_streams_per_device
+                .saturating_mul(2)
+                .saturating_add(4),
+        )
+        .saturating_add(limits.max_pending_operations)
         .clamp(TERMINAL_CLEANUP_BATCH, tokio::sync::Semaphore::MAX_PERMITS)
 }
 const MAX_ROTATION_DEADLINE_EVENTS: usize = 8;
@@ -2670,6 +2682,11 @@ enum TerminalCleanup {
     },
 }
 
+/// One place in the actor's queue of ended sockets and streams.  It is taken
+/// before the actor is asked to admit one, and used when that one ends.
+#[derive(Debug)]
+pub(crate) struct CleanupPlace(mpsc::OwnedPermit<TerminalCleanup>);
+
 /// Synchronous sender used by terminal cleanup guards.  The channel is
 /// deliberately independent from normal actor commands: a saturated request
 /// path cannot make a dropped transport task wait for actor capacity.
@@ -2689,50 +2706,46 @@ impl TerminalCleanupDispatcher {
         }
     }
 
-    fn guard(&self, cleanup: TerminalCleanup) -> TerminalCleanupGuard {
-        TerminalCleanupGuard {
-            dispatcher: self.clone(),
-            cleanup: Some(cleanup),
-            admission: None,
-        }
+    /// `None` when all are taken.
+    fn place(&self) -> Option<CleanupPlace> {
+        self.tx.clone().try_reserve_owned().ok().map(CleanupPlace)
     }
 
-    /// Guard a forwarded echo stream together with its membership admission
-    /// edge so a drop at the cancellation boundary can still attribute the
-    /// first terminal cause.
-    fn guard_with_admission(
+    /// Guard an admitted socket or stream with the place it was admitted
+    /// with.  A forwarded stream brings its membership admission edge, so a
+    /// drop at the cancellation boundary can still attribute the first
+    /// terminal cause.
+    fn guard(
         &self,
         cleanup: TerminalCleanup,
+        place: Option<CleanupPlace>,
         admission: Option<PeerAdmissionCancellation>,
     ) -> TerminalCleanupGuard {
         TerminalCleanupGuard {
             dispatcher: self.clone(),
+            // Every admission through `RelayHandle` brings one.
+            place: place.or_else(|| self.place()),
             cleanup: Some(cleanup),
             admission,
         }
     }
 
-    fn enqueue(&self, cleanup: TerminalCleanup) {
-        match self.tx.try_send(cleanup) {
-            Ok(()) => self.notify.notify_one(),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                // The actor has already left its joined close_all path.  Its
-                // sessions are no longer live, so a late guard has nothing
-                // to enqueue and must not create a spurious overflow signal.
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // There is no safe identity-preserving fallback once the
-                // dedicated bounded lane is full. Ask the actor to close all
-                // current sessions through its normal exact-key path instead
-                // of guessing which owner a dropped event belonged to. Notify
-                // is synchronous and wakes an idle actor even when the
-                // ordinary command lane is saturated.
-                if !self.overflowed.swap(true, Ordering::AcqRel) {
-                    tracing::error!("terminal cleanup queue saturated; failing closed");
-                }
-                self.notify.notify_one();
+    fn enqueue(&self, cleanup: TerminalCleanup, place: Option<CleanupPlace>) {
+        if let Some(CleanupPlace(permit)) = place {
+            permit.send(cleanup);
+        } else if !self.tx.is_closed() {
+            // There is no safe identity-preserving fallback for one that was
+            // admitted without a place. Ask the actor to close all current
+            // sessions through its normal exact-key path instead of guessing
+            // which owner a dropped event belonged to.
+            if !self.overflowed.swap(true, Ordering::AcqRel) {
+                tracing::error!("terminal cleanup without a place; failing closed");
             }
         }
+        // Synchronous, and wakes an idle actor even when the ordinary command
+        // lane is saturated.  Once the actor has left its joined close_all
+        // path there is nobody to wake and no session left to clean up.
+        self.notify.notify_one();
     }
 }
 
@@ -2742,6 +2755,9 @@ impl TerminalCleanupDispatcher {
 /// nonblocking actor enqueue.
 pub(crate) struct TerminalCleanupGuard {
     dispatcher: TerminalCleanupDispatcher,
+    /// Kept until the guard is dropped, so that what is live or queued never
+    /// exceeds the queue.
+    place: Option<CleanupPlace>,
     cleanup: Option<TerminalCleanup>,
     /// Membership admission edge of a forwarded echo stream.  When the
     /// handler future is dropped immediately at that edge, the first cause is
@@ -2779,7 +2795,7 @@ impl Drop for TerminalCleanupGuard {
                     *cause = Some(StreamTerminalCause::PeerMembershipExpired);
                 }
             }
-            self.dispatcher.enqueue(cleanup);
+            self.dispatcher.enqueue(cleanup, self.place.take());
         }
     }
 }
@@ -3178,6 +3194,8 @@ pub(crate) struct ControlRegistration {
     /// socket. HELLO starts at 128; only the two-sided small-256 profile uses
     /// 256 for subsequent control decode.
     pub(crate) max_roster_entries: usize,
+    /// For the guard of this socket.
+    pub(crate) place: Option<CleanupPlace>,
 }
 
 pub(crate) struct DataRegistration {
@@ -3186,6 +3204,8 @@ pub(crate) struct DataRegistration {
     /// Set only on a rotation candidate that is warmed.
     pub(crate) warm: Option<WarmCandidate>,
     disconnecting: Arc<AtomicBool>,
+    /// For the guard of this socket.
+    pub(crate) place: Option<CleanupPlace>,
 }
 
 impl DataRegistration {
@@ -4615,8 +4635,11 @@ impl StreamAdmissionReply {
     fn send_http(self, registration: HttpStreamRegistration) -> Option<HttpStreamRegistration> {
         match self {
             Self::Http { response, .. } => {
-                match send_registration(response, Ok(HttpAdmission::Admitted(registration))) {
-                    Some(HttpAdmission::Admitted(returned)) => Some(returned),
+                match send_registration(
+                    response,
+                    Ok(HttpAdmission::Admitted(Box::new(registration))),
+                ) {
+                    Some(HttpAdmission::Admitted(returned)) => Some(*returned),
                     _ => None,
                 }
             }
@@ -5410,6 +5433,8 @@ pub(crate) struct ConsumerStreamRegistration {
     pub(crate) closed: CancellationToken,
     admission_lease: CancellationToken,
     open_refusal: StreamOpenRefusal,
+    /// For the guard of this stream.
+    pub(crate) place: Option<CleanupPlace>,
 }
 
 impl ConsumerStreamRegistration {
@@ -5637,6 +5662,16 @@ pub(crate) enum ScriptedHttpOp {
 
 #[cfg(test)]
 impl RelayHandle {
+    /// Send to this actor, which the test runs by hand, from now on.
+    fn speak_to_for_test(&mut self, actor: &mut RelayActor) {
+        let (tx, rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
+        self.terminal_cleanup = TerminalCleanupDispatcher::new(tx);
+        actor.terminal_cleanup_rx = rx;
+        self.tx = actor.command_tx.clone();
+        self.cancel = CancellationToken::new();
+        self.actor_completion = ActorCompletion::default();
+    }
+
     /// M6-C190: a handle whose commands a script answers instead of an
     /// actor.  Every HTTP stream write is refused with `code` (as a full
     /// writer queue refuses it) and every HTTP RESET is accepted; both are
@@ -6048,12 +6083,34 @@ impl RelayHandle {
         self.actor_completion.reply(receiver).await
     }
 
-    pub(crate) fn control_cleanup_guard(&self, key: SessionKey) -> TerminalCleanupGuard {
-        self.terminal_cleanup.guard(TerminalCleanup::Control(key))
+    /// A place in the actor's queue for a socket or stream that it is about
+    /// to be asked to admit.
+    pub(crate) fn cleanup_place(&self, refusal: RelayError) -> Result<CleanupPlace, RelayError> {
+        self.terminal_cleanup.place().ok_or_else(|| {
+            if self.terminal_cleanup.tx.is_closed() {
+                RelayError::Shutdown
+            } else {
+                refusal
+            }
+        })
     }
 
-    pub(crate) fn data_cleanup_guard(&self, carrier: CarrierKey) -> TerminalCleanupGuard {
-        self.terminal_cleanup.guard(TerminalCleanup::Data(carrier))
+    pub(crate) fn control_cleanup_guard(
+        &self,
+        key: SessionKey,
+        place: Option<CleanupPlace>,
+    ) -> TerminalCleanupGuard {
+        self.terminal_cleanup
+            .guard(TerminalCleanup::Control(key), place, None)
+    }
+
+    pub(crate) fn data_cleanup_guard(
+        &self,
+        carrier: CarrierKey,
+        place: Option<CleanupPlace>,
+    ) -> TerminalCleanupGuard {
+        self.terminal_cleanup
+            .guard(TerminalCleanup::Data(carrier), place, None)
     }
 
     /// Guard one admitted echo stream.  Forwarded consumer streams pass their
@@ -6064,9 +6121,10 @@ impl RelayHandle {
         key: SessionKey,
         stream_id: u64,
         operation_id: String,
+        place: Option<CleanupPlace>,
         admission: Option<PeerAdmissionCancellation>,
     ) -> TerminalCleanupGuard {
-        self.terminal_cleanup.guard_with_admission(
+        self.terminal_cleanup.guard(
             TerminalCleanup::EchoStream {
                 key,
                 stream_id,
@@ -6074,6 +6132,7 @@ impl RelayHandle {
                 cause: None,
                 peer_admission: PeerAdmissionAtClose::LiveOrLocal,
             },
+            place,
             admission,
         )
     }
@@ -6083,6 +6142,7 @@ impl RelayHandle {
         identity: TlsIdentity,
         hello: ControlMessage,
     ) -> Result<ControlRegistration, RelayError> {
+        let place = self.cleanup_place(RelayError::Overloaded("too many ended sockets"))?;
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::RegisterControl {
@@ -6092,7 +6152,9 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.reply(receiver).await.ok_or(RelayError::Shutdown)?
+        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
+        registration.place = Some(place);
+        Ok(registration)
     }
 
     /// Register a device control stream that arrived through an authenticated
@@ -6105,6 +6167,7 @@ impl RelayHandle {
         spki: String,
         hello: Hello,
     ) -> Result<ControlRegistration, RelayError> {
+        let place = self.cleanup_place(RelayError::Overloaded("too many ended sockets"))?;
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::RegisterForwardedControl {
@@ -6115,7 +6178,9 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.reply(receiver).await.ok_or(RelayError::Shutdown)?
+        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
+        registration.place = Some(place);
+        Ok(registration)
     }
 
     pub(crate) async fn attach_data(
@@ -6124,6 +6189,7 @@ impl RelayHandle {
         ticket: String,
         path: DataPath,
     ) -> Result<DataRegistration, RelayError> {
+        let place = self.cleanup_place(RelayError::Overloaded("too many ended sockets"))?;
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::AttachData {
@@ -6134,7 +6200,9 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.reply(receiver).await.ok_or(RelayError::Shutdown)?
+        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
+        registration.place = Some(place);
+        Ok(registration)
     }
 
     /// Attach a data carrier whose device TLS session terminated at another
@@ -6146,6 +6214,7 @@ impl RelayHandle {
         spki: String,
         ticket: String,
     ) -> Result<DataRegistration, RelayError> {
+        let place = self.cleanup_place(RelayError::Overloaded("too many ended sockets"))?;
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::AttachForwardedData {
@@ -6156,7 +6225,9 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.reply(receiver).await.ok_or(RelayError::Shutdown)?
+        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
+        registration.place = Some(place);
+        Ok(registration)
     }
 
     pub(crate) async fn inbound_control(
@@ -6251,6 +6322,7 @@ impl RelayHandle {
         consumer_expires_at: chrono::DateTime<Utc>,
         request_id: Option<String>,
     ) -> Result<ConsumerStreamRegistration, RelayError> {
+        let place = self.cleanup_place(RelayError::StreamLimit)?;
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::OpenEchoStream {
@@ -6264,7 +6336,9 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.reply(receiver).await.ok_or(RelayError::Shutdown)?
+        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
+        registration.place = Some(place);
+        Ok(registration)
     }
 
     pub(crate) async fn write_echo_stream(
@@ -6340,6 +6414,8 @@ impl RelayHandle {
         let mut expected = None;
         let mut wait_deadline = None;
         loop {
+            // One for each time it asks: it holds none while it waits below.
+            let place = self.cleanup_place(RelayError::StreamLimit)?;
             let (response, receiver) = oneshot::channel();
             self.tx
                 .send(Command::OpenHttpStream {
@@ -6357,8 +6433,14 @@ impl RelayHandle {
                 .await
                 .map_err(|_| RelayError::Shutdown)?;
             let wait = match self.reply(receiver).await.ok_or(RelayError::Shutdown)?? {
-                HttpAdmission::Admitted(stream) => return Ok(stream),
-                HttpAdmission::Wait(wait) => *wait,
+                HttpAdmission::Admitted(mut stream) => {
+                    stream.base.place = Some(place);
+                    return Ok(*stream);
+                }
+                HttpAdmission::Wait(wait) => {
+                    drop(place);
+                    *wait
+                }
             };
             // No OPEN, stream ID or body has been dispatched. Wait off
             // the actor with a single bound even if another caller takes
@@ -6402,6 +6484,7 @@ impl RelayHandle {
         request_id: Option<String>,
         capabilities: String,
     ) -> Result<HttpStreamRegistration, RelayError> {
+        let place = self.cleanup_place(RelayError::StreamLimit)?;
         let (response, receiver) = oneshot::channel();
         self.tx
             .send(Command::OpenFsStream {
@@ -6416,7 +6499,9 @@ impl RelayHandle {
             })
             .await
             .map_err(|_| RelayError::Shutdown)?;
-        self.reply(receiver).await.ok_or(RelayError::Shutdown)?
+        let mut registration = self.reply(receiver).await.ok_or(RelayError::Shutdown)??;
+        registration.base.place = Some(place);
+        Ok(registration)
     }
 
     /// The pump owns at most one unaccepted DATA chunk. Only the owner actor
@@ -7342,14 +7427,19 @@ impl RelayActor {
     }
 
     async fn run(mut self) {
+        // How many other events go before the next batch of cleanups.  After a
+        // full batch it is as many: ended sockets come first, and still cannot
+        // keep a command waiting for more than one batch.
+        let mut others = 0_usize;
         loop {
+            others = others.saturating_sub(1);
             tokio::select! {
                 biased;
-                _ = self.terminal_cleanup_notify.notified() => {
+                _ = self.terminal_cleanup_notify.notified(), if others == 0 => {
                     if self.terminal_cleanup_overflowed.load(Ordering::Acquire) {
                         self.stop(StopCause::CleanupOverflow);
-                    } else {
-                        self.drain_terminal_cleanup().await;
+                    } else if self.drain_terminal_cleanup().await {
+                        others = TERMINAL_CLEANUP_BATCH + 1;
                     }
                 }
                 _ = self.options.shutdown.cancelled() => {
@@ -7427,6 +7517,11 @@ impl RelayActor {
                 {
                     self.service_deadline_wakes(tokio::time::Instant::now(), monotonic_millis())
                         .await;
+                }
+                // Nothing else is ready.  It yields, so that whoever would
+                // send a command can run too.
+                () = tokio::task::yield_now(), if others > 0 => {
+                    others = 0;
                 }
             }
             if !self.lifecycle.is_running() {
@@ -7526,22 +7621,24 @@ impl RelayActor {
         joined
     }
 
-    async fn drain_terminal_cleanup(&mut self) {
+    /// Whether there may be more.
+    async fn drain_terminal_cleanup(&mut self) -> bool {
         for _ in 0..TERMINAL_CLEANUP_BATCH {
             if self.terminal_cleanup_overflowed.load(Ordering::Acquire) {
                 self.stop(StopCause::CleanupOverflow);
-                return;
+                return false;
             }
             let Ok(cleanup) = self.terminal_cleanup_rx.try_recv() else {
-                return;
+                return false;
             };
             self.handle_terminal_cleanup(cleanup).await;
             if !self.lifecycle.is_running() {
-                return;
+                return false;
             }
         }
         // The notification was for all of them.
         self.terminal_cleanup_notify.notify_one();
+        true
     }
 
     async fn handle_terminal_cleanup(&mut self, cleanup: TerminalCleanup) {
@@ -8942,6 +9039,7 @@ impl RelayActor {
             welcome,
             rx,
             max_roster_entries,
+            place: None,
         };
         self.send_control_registration(response, registration).await;
     }
@@ -9446,6 +9544,7 @@ impl RelayActor {
             rx,
             warm: None,
             disconnecting,
+            place: None,
         })
     }
 
@@ -10197,6 +10296,7 @@ impl RelayActor {
             closed,
             admission_lease,
             open_refusal,
+            place: None,
         };
         match (response, http_watchers) {
             (
@@ -14405,7 +14505,7 @@ impl RelayActor {
                     phase = "rotation_warm_started",
                 );
                 self.scheduled_rotation_refill
-                    .remove_preparing(key, MAX_SCHEDULED_ROTATIONS_PREPARING);
+                    .remove_preparing(key, self.rotation_slots());
                 self.arm_handshake_deadline_wake(key);
                 registration.warm = Some(WarmCandidate {
                     bytes_per_second: plan.outbound_rate,
@@ -26406,6 +26506,7 @@ mod stream_identity_tests {
                 welcome: String::new(),
                 rx: control_rx,
                 max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
+                place: None,
             },
         )
     }
@@ -26814,7 +26915,7 @@ mod stream_identity_tests {
             std::time::Instant::now() - std::time::Duration::from_millis(1),
         );
         assert!(!admission.is_cancelled());
-        drop(dispatcher.guard_with_admission(
+        drop(dispatcher.guard(
             super::TerminalCleanup::EchoStream {
                 key: fixture.key.clone(),
                 stream_id,
@@ -26822,6 +26923,7 @@ mod stream_identity_tests {
                 cause: None,
                 peer_admission: Default::default(),
             },
+            None,
             Some(admission),
         ));
         let cleanup = cleanup_rx
@@ -26923,7 +27025,7 @@ mod stream_identity_tests {
         };
 
         // A local public stream has no admission edge.
-        drop(dispatcher.guard(cleanup.clone()));
+        drop(dispatcher.guard(cleanup.clone(), None, None));
         // A live admission with a future deadline is not expiry, and neither
         // is an unclassified cancellation of that edge (a closed connection).
         let live = super::PeerAdmissionCancellation::from_token_with_deadline(
@@ -26931,7 +27033,7 @@ mod stream_identity_tests {
             std::time::Instant::now() + std::time::Duration::from_secs(60),
         );
         live.token().cancel();
-        drop(dispatcher.guard_with_admission(cleanup.clone(), Some(live)));
+        drop(dispatcher.guard(cleanup.clone(), None, Some(live)));
 
         // E1-27: the cause stays unclassified in both, and the second also
         // reports that its admission edge was cancelled.
@@ -28356,7 +28458,7 @@ mod stream_identity_tests {
             .expect("successor registration");
         assert!(successor.key.epoch > stale_key.epoch);
 
-        drop(handle.control_cleanup_guard(stale_key));
+        drop(handle.control_cleanup_guard(stale_key, None));
         let snapshot = handle
             .snapshot()
             .await
@@ -28502,6 +28604,7 @@ mod stream_identity_tests {
             carrier: carrier.clone(),
             rx: data_rx,
             warm: None,
+            place: None,
         };
         data_actor
             .send_data_registration(data_response, Ok(data_registration))
@@ -36721,7 +36824,7 @@ mod cleanup_tests {
         let dispatcher = TerminalCleanupDispatcher::new(tx);
         let key = session_key("dropped", 7);
         {
-            let _guard = dispatcher.guard(TerminalCleanup::Control(key.clone()));
+            let _guard = dispatcher.guard(TerminalCleanup::Control(key.clone()), None, None);
         }
         assert_eq!(
             rx.recv().await,
@@ -36735,20 +36838,79 @@ mod cleanup_tests {
         use super::terminal_cleanup_capacity;
         let limits = crate::RelayLimits {
             max_devices: 20_000,
-            max_pending_operations: 4_096,
+            max_streams_per_device: 64,
             ..crate::RelayLimits::default()
         };
-        assert_eq!(terminal_cleanup_capacity(&limits), 88_192);
+        assert_eq!(
+            terminal_cleanup_capacity(&limits),
+            20_000 * 132 + limits.max_pending_operations
+        );
         let least = crate::RelayLimits {
             max_devices: 1,
+            max_streams_per_device: 1,
             max_pending_operations: 1,
             ..limits
         };
         assert_eq!(terminal_cleanup_capacity(&least), TERMINAL_CLEANUP_BATCH);
+        // docs/relay-capacity.md gives the memory for 20,000 exits from this.
+        assert_eq!(std::mem::size_of::<TerminalCleanup>(), 104);
+    }
+
+    /// The consumer stands still while sockets come and go.  What is live and
+    /// what is queued never exceed the queue, nothing waits anywhere else, and
+    /// one too many is refused before it is admitted.
+    #[tokio::test]
+    async fn nothing_waits_outside_the_cleanup_queue() {
+        let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
+        let dispatcher = TerminalCleanupDispatcher::new(tx);
+        let mut live = std::collections::VecDeque::new();
+        let mut ended = 0;
+        for round in 0..10 {
+            while let Some(place) = dispatcher.place() {
+                let key = session_key("churn", ended + live.len() as u64);
+                live.push_back(dispatcher.guard(TerminalCleanup::Control(key), Some(place), None));
+            }
+            assert_eq!(live.len() + rx.len(), TERMINAL_CLEANUP_BATCH, "{round}");
+            for _ in 0..9 {
+                ended += u64::from(live.pop_front().is_some());
+            }
+            assert_eq!(rx.len() as u64, ended);
+            let tasks = tokio::runtime::Handle::current().metrics();
+            assert_eq!(tasks.num_alive_tasks(), 0, "nobody waits for room");
+        }
+        assert_eq!(ended, TERMINAL_CLEANUP_BATCH as u64);
+        assert!(dispatcher.place().is_none(), "the consumer has read none");
+        for epoch in 0..ended {
+            let Ok(TerminalCleanup::Control(key)) = rx.try_recv() else {
+                panic!("{epoch} was lost");
+            };
+            assert_eq!(key.epoch, epoch);
+        }
+        assert!(dispatcher.place().is_some());
+        assert!(!dispatcher.overflowed.load(Ordering::Acquire));
+    }
+
+    /// A guard that is not needed any more gives its place back, and one that
+    /// fires when the actor has gone does nothing.
+    #[test]
+    fn a_place_comes_back_unused_and_outlives_the_actor() {
+        let (tx, rx) = mpsc::channel(1);
+        let dispatcher = TerminalCleanupDispatcher::new(tx);
+        let guard =
+            |place| dispatcher.guard(TerminalCleanup::Control(session_key("one", 1)), place, None);
+        let mut done = guard(dispatcher.place());
+        assert!(dispatcher.place().is_none());
+        done.disarm();
+        drop(done);
+        let last = guard(dispatcher.place());
+        drop(rx);
+        drop(last);
+        assert!(!dispatcher.overflowed.load(Ordering::Acquire));
     }
 
     #[test]
     fn terminal_cleanup_queue_saturation_sets_fail_closed_signal() {
+        // Only for one that came without a place, which nothing admits.
         let (tx, _rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(tx);
         for index in 0..TERMINAL_CLEANUP_BATCH {
@@ -36761,7 +36923,11 @@ mod cleanup_tests {
                 .expect("terminal cleanup queue capacity");
         }
         let started = Instant::now();
-        drop(dispatcher.guard(TerminalCleanup::Control(session_key("overflow", 999))));
+        drop(dispatcher.guard(
+            TerminalCleanup::Control(session_key("overflow", 999)),
+            None,
+            None,
+        ));
         assert!(started.elapsed() < Duration::from_millis(100));
         assert!(
             dispatcher
@@ -36792,7 +36958,7 @@ mod cleanup_tests {
 
         let (tx, mut rx) = mpsc::channel(TERMINAL_CLEANUP_BATCH);
         let dispatcher = TerminalCleanupDispatcher::new(tx);
-        drop(dispatcher.guard(TerminalCleanup::Data(stale.clone())));
+        drop(dispatcher.guard(TerminalCleanup::Data(stale.clone()), None, None));
         assert_eq!(
             rx.try_recv().expect("stale cleanup command"),
             TerminalCleanup::Data(stale)
