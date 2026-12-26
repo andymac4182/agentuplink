@@ -24,7 +24,8 @@ use crate::progress::{
 };
 use crate::pump::{self, Delivery, DeliveryEffect, DeliveryEvent, Exit, PumpError};
 use crate::status::{
-    ExchangeReport, Execution, Origin, Outcome, ResetDetail, gateway_response, gateway_status,
+    ExchangeReport, Execution, FromDevice, Origin, Outcome, ResetDetail, gateway_response,
+    gateway_status,
 };
 use crate::stream::{Frame, FrameReceiver, FrameSender};
 use crate::{BridgeConfig, Profile};
@@ -481,7 +482,7 @@ fn build_response(
     for field in &head.headers {
         let name = HeaderName::from_bytes(field.name.as_bytes())
             .map_err(|_| HttpErrorCode::InvalidHead)?;
-        let value = HeaderValue::from_str(&field.value).map_err(|_| HttpErrorCode::InvalidHead)?;
+        let value = normalize::header_value(&field.value)?;
         headers.append(name, value);
     }
     let zero_body = requires_zero_body(method, head.status);
@@ -493,6 +494,7 @@ fn build_response(
     let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
+    response.extensions_mut().insert(FromDevice);
     Ok((response, sender))
 }
 

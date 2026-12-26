@@ -10,6 +10,7 @@ mod event;
 mod handler;
 mod join;
 mod key;
+mod proxy;
 
 use std::{
     path::{Path, PathBuf},
@@ -259,8 +260,13 @@ impl Connector {
                 Arc::new(move |request| handler::handle(shared.clone(), request))
             },
         };
-        let handlers =
+        let mut handlers =
             HttpHandlers::new().with_export(configuration.service_id.to_string(), export);
+        if let Some(service) = &configuration.http_proxy {
+            let export = proxy::export(shared.clone(), &configuration.hostname, &service.options)
+                .map_err(failed)?;
+            handlers = handlers.with_export(service.service_id.to_string(), export);
+        }
         let mut connection = crate::connect_with_http_handlers(options, handlers)
             .await
             .map_err(failed)?;
@@ -316,20 +322,28 @@ impl Connector {
                 pinned: Some(pinned),
                 ..CredentialConfig::default()
             },
-            exports: [(
-                configuration.service_id.to_string(),
-                LocalExport {
-                    kind: LocalExportKind::HttpForward,
-                    device_canary: None,
-                    mcp: None,
-                    acp: None,
-                    cua: None,
-                    fs: None,
-                    proxy: None,
-                },
-            )]
-            .into_iter()
-            .collect(),
+            exports: std::iter::once((configuration.service_id, None))
+                .chain(configuration.http_proxy.as_ref().map(|service| {
+                    let proxy = proxy::config(
+                        configuration.origin,
+                        &configuration.hostname,
+                        &service.options,
+                    );
+                    (service.service_id, Some(proxy))
+                }))
+                .map(|(service_id, proxy)| {
+                    let export = LocalExport {
+                        kind: LocalExportKind::HttpForward,
+                        device_canary: None,
+                        mcp: None,
+                        acp: None,
+                        cua: None,
+                        fs: None,
+                        proxy,
+                    };
+                    (service_id.to_string(), export)
+                })
+                .collect(),
             connection,
             ..ConnectConfig::default()
         };

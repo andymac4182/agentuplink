@@ -22,9 +22,9 @@ pub mod validate;
 pub use decoder::{PartialRecord, RecordDecoder, RecordEvent};
 pub use error::{CodecError, HeaderRule, HttpErrorCode, PathRule, PolicyError, QueryRule};
 pub use head::{
-    HeaderField, HttpVersion, Method, RequestHead, ResponseHead, encode_request_head,
-    encode_response_head, parse_request_head, parse_response_head, request_head_json,
-    requires_zero_body, response_head_json,
+    HeaderField, HttpVersion, Method, RequestHead, ResponseHead, describes_a_body,
+    encode_request_head, encode_response_head, parse_request_head, parse_response_head,
+    request_head_json, requires_zero_body, response_head_json,
 };
 pub use progress::RecordDeadline;
 pub use reader::{

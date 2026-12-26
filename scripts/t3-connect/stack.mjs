@@ -258,7 +258,11 @@ ${this.#cloudfrontTable()}`;
 
   #tenant(issuer) {
     const tenant = `label = "${TENANT}"\nname = "The check's server"\n`;
-    const adapter = `[adapter]\nkind = "t3-connect"\n`;
+    // Devices as services of the HTTP proxy, and not as byte streams.
+    const proxy = process.env.T3_CONNECT_TEST_HTTP_PROXY
+      ? "[http_proxy]\npass_through = true\nwebsockets = true\n"
+      : "";
+    const adapter = `${proxy}[adapter]\nkind = "t3-connect"\n`;
     if (!issuer) return `${tenant}[passkeys]\n${adapter}`;
     return `${tenant}${adapter}[provider]
 issuer = "${issuer}"
