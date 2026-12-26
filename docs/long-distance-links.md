@@ -95,6 +95,103 @@ macOS has its own ceilings, 4 MiB by default on the Mac we checked. Read
 them with `sysctl net.inet.tcp.autorcvbufmax net.inet.tcp.autosndbufmax`.
 We have not measured a Mac exit with higher values over a long link.
 
+## Keep a cold connection ramping up
+
+A new TCP connection sends slowly and doubles its speed every round trip. This
+is *slow start*. Linux's default controller, CUBIC, has a delay test that can
+end it far too early on a long link. In one recorded run at 200 ms the
+connection then needed 15 to 18 seconds to reach full speed, and the relay
+refused calls until then ([M6-C824](tasks.md)).
+
+`until-loss` is an opt-in that keeps a long connection on Reno, which has no
+such test. After the first confirmed loss it returns to CUBIC. **In our trials it
+prevented the collapses, but it did not make every cold start fast**
+([results](#what-the-trials-showed)). It is off by default. Each end controls
+only what it sends, so set both:
+
+```toml
+# relay.toml, top level: replies to the exits
+device_tcp_slow_start = "until-loss"
+```
+
+```toml
+# client.toml: uploads to the relay
+[connection]
+tcp_slow_start = "until-loss"
+```
+
+The two ends do not negotiate this, so you can change one at a time. Restart
+each end after the change. The default is `"system"`, which leaves every socket
+alone.
+
+- **It needs Linux.** On macOS and Windows the end that sets it prints one
+  warning at startup and changes nothing. The other end can still use it.
+- **It needs a long link.** A socket changes only if the kernel's lowest
+  round-trip time is 50 ms or more and the socket uses CUBIC. The kernel's
+  figure includes timer delay, so a link slightly under 50 ms can count as long.
+  On a host that uses another controller, such as BBR, set
+  [`tcp_congestion = "cubic"`](device-transports.md#websocket-and-http2) as well.
+- **It can stay on Reno.** Without a loss, a connection keeps Reno until it closes.
+- **If in doubt, it uses CUBIC.** If the system refuses the lookup of a socket's
+  state, the socket stays on CUBIC or goes back to it.
+- **Prefer Linux 6.9 or later.** On older kernels a lookup can wait while any
+  program on the host lists every socket, for example with `ss -ta`. One worker
+  thread stalls for that time, and no data is lost. We measured lookups only
+  on 7.0. On an older kernel, first measure them while `ss -ta` runs in a loop.
+
+It covers device connections over WebSocket and HTTP/2 MASQUE, also through
+`connection.proxy`. It does not cover:
+
+- HTTP/3, which has [its own setting](device-transports.md#http3).
+  Validation rejects `tcp_slow_start` with `transport = "masque"`
+- connections from callers
+- the device end of a [public service](public-services.md) that joined with a
+  connector token. It has no profile, so it cannot set this for its own end
+- an `[embedded]` relay, or one with only `[public]`. Validation rejects
+  `device_tcp_slow_start` there, because the relay has no device listener
+- the far side of a proxy that ends TCP, such as Fly's proxy, CloudFront or
+  `connection.proxy`. Each end sees only its own hop to the proxy
+
+**Check it.** On a Linux host, list the connections during a transfer. Use the
+device port of your relay:
+
+```sh
+ss -ti state established '( sport = :9443 or dport = :9443 )'
+```
+
+A connection that it changed shows `reno` in place of `cubic`. Then read the
+counters: [`tcp_start` in the exit's status](runtime.md#reconnecting-connect)
+and [`tunnel_relay_tcp_start` on the relay](production-monitoring.md#how-tcp-device-sockets-started).
+
+### What the trials showed
+
+46 pairs of 20-second cold starts on 26 December 2026, over WebSocket. The delay
+was 200 ms on the caller leg and on the exit leg, with no loss. Callers asked
+for 1,050 calls/s with 64 KiB each way.
+
+| | `system` | `until-loss` |
+| --- | ---: | ---: |
+| Calls answered, median | 18,300 | 18,340 |
+| Calls answered, worst trial | 2,038 | 13,617 |
+| Trials with under 5,000 answered | 8 | 0 |
+| Calls refused, all trials | 5,494 | 9 |
+| Trials that failed our rule | 13 | 9 |
+
+**It did not pass the rule we set beforehand.** A trial failed if it refused
+more than 1,000 calls or needed more than 10 seconds to reach 95% of the rate.
+The 9 failures with `until-loss` were slow starts that still answered at least
+13,617 calls. In some of them the caller's own connection, which the setting
+does not cover, had left slow start early. We chose the 5,000 line after seeing
+the results, so treat it as a description and not as a test. The run was stopped
+after 92 of 120 planned trials.
+
+One pair on each of six harder 200 ms links showed no large harm. They had a
+short queue at 100 Mbit/s and 1 Gbit/s, 0.1% and 1% loss, varying delay, and
+another CUBIC flow at 100 Mbit/s. On both 100 Mbit/s links `until-loss` refused more calls: 139
+against 91, and 118 against 36 beside the other flow. The host was busy and one
+pair cannot show a small difference. **It does not help a link that loses
+packets.** There, try [HTTP/3 with BBR](device-transports.md#http3).
+
 ## Choose a size
 
 One connection can keep at most about one buffer in flight per round trip.

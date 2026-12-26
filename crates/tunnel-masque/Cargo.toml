@@ -28,6 +28,7 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 tunnel-identity = { path = "../tunnel-identity" }
 tunnel-rush = { path = "../tunnel-rush" }
 tunnel-protocol = { path = "../tunnel-protocol", features = ["network"] }
+tunnel-tcp-start = { path = "../tunnel-tcp-start" }
 
 [dev-dependencies]
 rcgen.workspace = true

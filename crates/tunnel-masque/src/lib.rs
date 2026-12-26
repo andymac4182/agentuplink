@@ -20,12 +20,12 @@ pub use udp::grow_udp_buffers;
 pub use client::{connect, connect_with_profile};
 pub use server::{Handler, Incoming, Place, Server};
 pub use socket::Socket;
-pub use tcp::{connect_h2, connect_h2_with_profile, serve_h2};
+pub use tcp::{H2Profile, connect_h2, connect_h2_with_profile, serve_h2};
 pub use udp::RestartSecret;
 
 use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
-use tunnel_protocol::congestion::{MasqueCongestion, TcpCongestion};
+use tunnel_protocol::congestion::MasqueCongestion;
 
 /// A device keeps independent connections for control and data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,22 +203,6 @@ pub struct QuicProfile {
     /// On a client, move the connection when this host changes network. On a
     /// server, let a client move its connection. Both ends have to agree.
     pub follow_network: bool,
-}
-
-/// How one HTTP/2 connection sends.
-#[derive(Clone, Copy, Debug)]
-pub struct TcpProfile {
-    pub windows: WindowProfile,
-    pub congestion: TcpCongestion,
-}
-
-impl From<WindowProfile> for TcpProfile {
-    fn from(windows: WindowProfile) -> Self {
-        Self {
-            windows,
-            congestion: TcpCongestion::default(),
-        }
-    }
 }
 
 impl From<WindowProfile> for QuicProfile {

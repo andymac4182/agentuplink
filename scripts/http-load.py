@@ -26,6 +26,7 @@ import time
 import tomllib
 import uuid
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -80,6 +81,8 @@ def add_tunnel_transport(parser):
                         help="congestion controller on both ends of the masque transport")
     parser.add_argument("--tcp-congestion", choices=["system", "cubic", "bbr"], default="system",
                         help="congestion controller on both ends of the websocket or masque-h2 transport, on Linux")
+    parser.add_argument("--tcp-slow-start", choices=["system", "until-loss"],
+                        help="write the TCP slow start setting to the relay and both exits, and report its counts")
 
 
 def cli():
@@ -140,6 +143,8 @@ def cli():
     p.add_argument("--body-zstd", choices=["off", "on", "default"],
                    help="compressed HTTP bodies at the local relay and service: off, on at any distance, or as "
                         "configured by default, and check which was used")
+    p.add_argument("--run-through-errors", action="store_true",
+                   help="keep offering calls after many refusals in a row (timed local loads only)")
     p.add_argument("--caller-port", type=int,
                    help="fixed caller port beside --device-port, for a delayed network test")
     p.add_argument("--device-port", type=int,
@@ -242,6 +247,7 @@ def parse_command(argv):
         args.tunnel_transport = options.tunnel_transport
         args.masque_congestion = options.masque_congestion
         args.tcp_congestion = options.tcp_congestion
+        args.tcp_slow_start = options.tcp_slow_start
         args.http_open_profile = options.http_open_profile
         args.observer, args.bin_dir, args.out = options.mode, options.bin_dir, options.out
         return args
@@ -281,6 +287,10 @@ def plan(args):
             "--tcp-congestion requires a local websocket or masque-h2 transport.")
     require(args.tunnel_transport == "websocket" or local and args.interrupt_kib is None and not args.fleet,
             "MASQUE transport comparisons require direct local exits without the WebSocket interruption proxy.")
+    require(args.tcp_slow_start is None or local and args.tunnel_transport != "masque",
+            "Use --tcp-slow-start only locally, over websocket or masque-h2.")
+    require(not args.run_through_errors or local and args.seconds,
+            "Use --run-through-errors only with timed local loads.")
     if args.redis_probe:
         require(local and os.name == "posix" and args.connection == "h2" and args.seconds is not None
                 and args.observer is None and args.interrupt_kib is None and args.device_port is None,
@@ -698,6 +708,42 @@ def tcp_congestion_in_use(layout):
                 ["ss", "-tinH", "state", "established", f"( {field} = :{port} )"],
                 capture_output=True, text=True, check=True, timeout=10).stdout)
             for side, field, port in (("relay", "sport", layout.device_port), ("exit", "dport", exit_port))}
+
+
+def configure_tcp_start(layout, mode):
+    """Write the same explicit setting at both ends, so a pair of runs differs in one value."""
+    _apply_http_window_config(layout.root / "relay/relay.toml", {"device_tcp_slow_start": mode},
+                              section=None, label="relay")
+    for path in (layout.client_a_config, layout.client_b_config):
+        _apply_http_window_config(path, {"tcp_slow_start": mode}, section="connection", label="exit")
+
+
+def parse_tcp_start(text):
+    """Keep only the relay's own slow start counters, as fixed names and whole numbers."""
+    counts = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r'tunnel_relay_tcp_start_(\w+)(?:\{(?:result|reason)="(\w+)"\})? ([0-9]{1,15})', line)
+        if match:
+            # Use the exit status names, so both ends read alike.
+            name = match[1].removesuffix("_total")
+            name = {"total": match[2], "handover": f"handover_{match[2]}", "undo": "undos",
+                    "lookup_failed": "lookups_failed", "set_failed": "sets_failed"}.get(name, name)
+            require(name not in counts and len(counts) < 32, "Repeated slow start counter.")
+            counts[name] = int(match[3])
+    return counts
+
+
+def tcp_start_counts(stack):
+    """Both ends' counters since their processes started. They are absent with the default."""
+    with urlopen(f"http://127.0.0.1:{stack.metrics}/metrics", timeout=5) as response:
+        relay = parse_tcp_start(response.read(4 * MIB).decode("utf-8"))
+    raw = subprocess.run([str(stack.layout.client_binary), "status", "--config", "client.toml", "--json"],
+                         cwd=stack.layout.client_a_config.parent, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, timeout=5, check=True).stdout
+    counts = json.loads(raw)["result"].get("tcp_start") or {}
+    require(all(re.fullmatch(r"\w{1,40}", name) and type(n) is int and n >= 0 for name, n in counts.items()),
+            "Invalid slow start counters.")
+    return {"relay": relay, "exitA": counts}
 
 
 @contextmanager
@@ -1272,6 +1318,8 @@ def measure(args, stage, config, token, caller_observer=None, timing_fd=None):
         request["callerRttMs"] = args.caller_rtt_ms
     if args.ramp_seconds is not None:
         request["rampSeconds"] = args.ramp_seconds
+    if args.run_through_errors:
+        request["runThroughErrors"] = True
     if args.caller_port is not None:
         request["callerPort"] = args.caller_port
     if timing_fd is not None:
@@ -1910,6 +1958,8 @@ def local(args, stages, report):
             layout = demo._build_layout(Path(temp), bin_dir=binary_dir,
                                         consumer_algorithm=demo.prepare.ML_DSA_65, **options)
             configure_local_transport(layout, args.tunnel_transport, args.masque_congestion, args.tcp_congestion)
+            if args.tcp_slow_start is not None:
+                configure_tcp_start(layout, args.tcp_slow_start)
             if args.path_timing:
                 with (layout.root / "relay/redis/redis.conf").open("a", encoding="utf-8") as config:
                     config.write("\nlatency-monitor-threshold 5\n")
@@ -2105,6 +2155,11 @@ def local_profile(args, stages, report, profile, layout, *, udp_stats=None):
                     check_sessions(step, before, previous, rotation_required)
                 except Exception:
                     mark(step, "SESSION_SNAPSHOT_UNAVAILABLE")
+                if args.tcp_slow_start is not None:
+                    try:
+                        step["tcpStart"] = tcp_start_counts(stack)
+                    except (OSError, KeyError, ValueError, LoadError, subprocess.SubprocessError):
+                        mark(step, "METRICS_UNAVAILABLE")
                 collect_receipts()
                 if stack.fleet is not None:
                     try:
@@ -2430,6 +2485,10 @@ def main(argv=None):
             report["masqueCongestion"] = args.masque_congestion
         if args.tcp_congestion != "system":
             report["tcpCongestion"] = args.tcp_congestion
+        if args.tcp_slow_start is not None:
+            report["tcpSlowStart"] = args.tcp_slow_start
+        if args.run_through_errors:
+            report["runThroughErrors"] = True
     if args.http_open_profile:
         report["httpOpenProfile"] = args.http_open_profile
     if args.min_early_percent is not None:

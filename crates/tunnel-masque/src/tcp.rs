@@ -16,6 +16,8 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use tokio_rustls::TlsConnector;
+use tunnel_protocol::congestion::TcpCongestion;
+use tunnel_tcp_start::TcpStart;
 
 use crate::{Error, Role, Socket, WindowProfile, WindowSettings, handshake, target::offer_port};
 
@@ -145,9 +147,30 @@ pub async fn connect_h2(
     .await
 }
 
+/// How the device's end of one HTTP/2 carrier sends and receives. A plain
+/// [`WindowProfile`] leaves the TCP socket alone.
+#[derive(Clone, Debug)]
+pub struct H2Profile {
+    pub windows: WindowProfile,
+    /// Set before `tcp_start` looks, which acts only on a socket with CUBIC.
+    pub congestion: TcpCongestion,
+    pub tcp_start: TcpStart,
+}
+
+impl From<WindowProfile> for H2Profile {
+    fn from(windows: WindowProfile) -> Self {
+        Self {
+            windows,
+            congestion: TcpCongestion::default(),
+            tcp_start: TcpStart::default(),
+        }
+    }
+}
+
 /// Connect one device association over TCP, TLS and HTTP/2 with an explicit
-/// flow-control profile. A large request falls back to standard windows when
-/// the peer omits the exact acknowledgement header.
+/// flow-control profile, and optionally a [`TcpStart`]. A large request falls
+/// back to standard windows when the peer omits the exact acknowledgement
+/// header.
 pub async fn connect_h2_with_profile(
     host: &str,
     port: u16,
@@ -155,13 +178,14 @@ pub async fn connect_h2_with_profile(
     role: Role,
     ticket: Option<&str>,
     max_message: usize,
-    profile: impl Into<crate::TcpProfile>,
+    profile: impl Into<H2Profile>,
 ) -> Result<Socket, Error> {
-    role.check_limit(max_message)?;
-    let crate::TcpProfile {
+    let H2Profile {
         windows: profile,
         congestion,
+        tcp_start,
     } = profile.into();
+    role.check_limit(max_message)?;
 
     let (tcp_host, server_name) = split_host(host)?;
     let authority = authority(&tcp_host, port);
@@ -183,6 +207,7 @@ pub async fn connect_h2_with_profile(
     let _ = congestion;
     let local_addr = tcp.local_addr().map_err(|_| Error::Transport)?;
     let peer = tcp.peer_addr().ok();
+    let tcp = tcp_start.wrap(tcp);
 
     // Do not inherit a caller's session cache or early-data choice for this
     // carrier.  The device profile has no 0-RTT request and every association

@@ -8,7 +8,7 @@
 
 use tokio::net::TcpListener;
 use tokio_tungstenite::{
-    accept_async, connect_async,
+    accept_async,
     tungstenite::protocol::{CloseFrame, frame::coding::CloseCode},
 };
 use tunnel_protocol::device_proof::{
@@ -65,13 +65,7 @@ async fn socket_ended_with(ending: Ending) -> ClientWebSocket {
             }
         }
     });
-    let (socket, _) = connect_async(format!("ws://{address}/"))
-        .await
-        .expect("connect");
-    #[cfg(feature = "masque")]
-    return socket.into();
-    #[cfg(not(feature = "masque"))]
-    socket
+    crate::plain_test_socket(address).await.expect("connect")
 }
 
 async fn classified(ending: Ending) -> ClientError {
@@ -294,6 +288,7 @@ fn key_proof_transport() -> super::DeviceTransport {
         tcp_congestion: Default::default(),
         #[cfg(feature = "masque")]
         follow_network: false,
+        tcp_start: Default::default(),
     }
 }
 
@@ -321,13 +316,7 @@ async fn proved(script: Script) -> Result<(), ClientError> {
         // Stay open: the device must not be waiting for a close.
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     });
-    let (socket, _) = connect_async(format!("ws://{address}/"))
-        .await
-        .expect("connect");
-    #[cfg(feature = "masque")]
-    let mut socket: ClientWebSocket = socket.into();
-    #[cfg(not(feature = "masque"))]
-    let mut socket = socket;
+    let mut socket = crate::plain_test_socket(address).await.expect("connect");
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         key_proof_transport().prove(

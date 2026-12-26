@@ -232,6 +232,8 @@ impl Deployment {
                 masque_congestion: Default::default(),
                 tcp_congestion: Default::default(),
                 follow_network: false,
+                tcp_slow_start: Default::default(),
+                tcp_start_state: Default::default(),
                 transport: Default::default(),
                 device_auth: DeviceAuth::KeyProof,
                 proxy: None,
