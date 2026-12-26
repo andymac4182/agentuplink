@@ -1072,3 +1072,36 @@ fn twenty_five_thousand_synthetic_keys_remain_bounded_and_deduplicated() {
     assert_eq!(popped, SESSIONS);
     assert_eq!(backlog.len(), 0);
 }
+
+/// After the relay stood still, leases that ended must not hold up the ones
+/// that still run (LOSS-12).
+#[tokio::test]
+async fn after_a_pause_the_leases_that_still_run_get_every_turn() {
+    const ENDED: usize = 200;
+    let mut actor = actor_with_sessions(ENDED + 100);
+    let (now, lease) = (Instant::now(), actor.options.owner_lease);
+    let second = std::time::Duration::from_secs(1);
+    let mut epoch = Vec::new();
+    for index in 0..ENDED + 100 {
+        let age = if index < ENDED {
+            lease + second
+        } else {
+            lease - 2 * second
+        };
+        let session = actor.sessions.get_mut(&key(index).scope()).unwrap();
+        session.last_lease_renewal = now - age;
+        epoch.push(MaintenanceEpochKey {
+            last_lease_renewal: now - age,
+            ..epoch_key(index)
+        });
+    }
+    actor.start_maintenance_epoch(epoch);
+    let asked: Vec<_> = (0..ENDED + 100)
+        .filter(|index| {
+            let session = &actor.sessions[&key(*index).scope()];
+            session.lease_maintenance.is_in_flight()
+        })
+        .collect();
+    assert_eq!(asked.len(), MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT);
+    assert!(asked.iter().all(|index| *index >= ENDED), "{asked:?}");
+}
