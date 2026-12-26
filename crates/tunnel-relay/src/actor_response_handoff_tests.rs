@@ -82,7 +82,14 @@ async fn retained_response(conflicting: bool) {
             fixture.response_data(1, sequence, payload).await;
             None
         };
-        let data = fixture.read_chunk(1).await;
+        let data = if payload.len() == MAX_PAYLOAD_LEN {
+            fixture.read_chunk(1).await
+        } else {
+            // Room for the last small piece can wait (M6-C955).
+            let data = fixture.take_chunk(1).await;
+            assert!(fixture.drain_data().is_empty());
+            data
+        };
         let mut input = data.as_slice();
         while !input.is_empty() {
             match reader.read(&mut input).unwrap() {

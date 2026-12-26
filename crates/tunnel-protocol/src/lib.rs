@@ -28,8 +28,8 @@ pub mod http_open;
 pub mod http_window;
 pub use http_body::{HTTP_BODY_ZSTD_FEATURE, HTTP_BODY_ZSTD_KEY, HTTP_BODY_ZSTD_V1};
 pub use http_window::{
-    HTTP_RESPONSE_GROWTH_FEATURE, HTTP_WINDOW_FRAMING_FEATURE, HTTP_WINDOW_LARGE_POOL_FEATURE,
-    HttpWindow,
+    ACKS_TOGETHER_FEATURE, HTTP_RESPONSE_GROWTH_FEATURE, HTTP_WINDOW_FRAMING_FEATURE,
+    HTTP_WINDOW_LARGE_POOL_FEATURE, HttpWindow,
 };
 
 /// The canonical 64 lowercase hex digits of a wire digest or proof nonce.

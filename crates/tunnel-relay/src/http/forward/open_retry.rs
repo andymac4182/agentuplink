@@ -213,7 +213,7 @@ pub(super) async fn open_exchange(
             Err(_) => Err(OpenRefusal::LocalTimeout),
         };
     };
-    let request_id = Uuid::new_v4().to_string();
+    let request_id = wire::random_uuid().to_string();
     let fault = PeerFaultObserver::new(
         PeerFaultRole::Ingress,
         PeerFaultContext::for_owner(

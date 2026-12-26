@@ -32,6 +32,8 @@ use super::{
     wire,
 };
 
+#[path = "actor_confirm_tests.rs"]
+mod confirm_tests;
 #[path = "actor_http_open_tests.rs"]
 mod reserved_open_tests;
 #[path = "actor_response_handoff_tests.rs"]

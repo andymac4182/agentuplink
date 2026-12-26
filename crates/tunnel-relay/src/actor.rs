@@ -82,6 +82,8 @@ mod admission_turns;
 #[path = "actor_candidate_failure.rs"]
 mod candidate_failure;
 pub use candidate_failure::CandidateFailureReports;
+#[path = "actor_confirm.rs"]
+mod confirm;
 #[path = "actor_warm.rs"]
 mod warm;
 pub use warm::WarmCandidateCounters;
@@ -5485,6 +5487,8 @@ struct DeviceSession {
     http_openings: Reservations,
     /// Both peers allow one large reply to use more of the shared pool.
     http_response_growth: bool,
+    /// The exit goes on while several of its frames are unconfirmed.
+    acks_together: bool,
     /// Both peers selected BODY_ZSTD records. Each HTTP stream still needs
     /// its own OPEN marker.
     http_body_zstd: bool,
@@ -9805,6 +9809,11 @@ impl RelayActor {
                 ),
                 http_retirement: None,
                 http_response_growth,
+                acks_together: http_response_growth
+                    || tunnel_protocol::http_open::advertised_once(
+                        &hello.features,
+                        tunnel_protocol::ACKS_TOGETHER_FEATURE,
+                    ),
                 http_body_zstd: http_body_zstd.selected(),
                 round_trip: round_trip.clone(),
                 http_reclaim,
@@ -10889,7 +10898,7 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Conflict("stream ID space exhausted")));
             return freeze_hold::Admission::Refused;
         };
-        let operation_id = Uuid::new_v4().to_string();
+        let operation_id = wire::random_uuid().to_string();
         let service_name = service_id.to_string();
         let digest = self.grant_digests.permission(&grant).to_owned();
         let operation = if fs {
@@ -12191,6 +12200,65 @@ impl RelayActor {
             .is_some_and(DataCarrier::accepts_open)
             || session.owner_fencing.is_awaiting_ack()
             || session.lease_maintenance.blocks_admission()
+    }
+
+    /// Whether the session's data goes over one socket and nothing replaces
+    /// it: no rotation under way and no recovery.
+    fn has_one_carrier(session: &DeviceSession) -> bool {
+        session.rotation.as_ref().is_none_or(|rotation| {
+            rotation.state.phase() == RotationPhase::Active
+                && rotation.attempt.is_none()
+                && rotation.candidate.is_none()
+                && rotation.recovery.is_none()
+                && rotation.pending_recovery.is_none()
+        })
+    }
+
+    /// Send the ACKs that waited for more frames (M6-C955).
+    fn confirm_received(&mut self, key: &SessionKey) {
+        let Some(session) = self.session_for(key) else {
+            return;
+        };
+        let Some(data_tx) = session.data_tx() else {
+            return;
+        };
+        let waiting = session
+            .streams
+            .iter()
+            .filter_map(|(&stream_id, stream)| {
+                let http = stream.http.as_ref()?;
+                let incoming = stream.sequence.direction(Direction::ConnectorToRelay);
+                let sequence = incoming.recv_contiguous();
+                http.confirmed
+                    .is_behind(sequence)
+                    .then(|| (stream_id, sequence, incoming.received_bytes()))
+            })
+            .collect::<Vec<_>>();
+        if waiting.is_empty() {
+            return;
+        }
+        let (data_tx, budget) = (data_tx.clone(), session.queue_budget.clone());
+        let generation = session.generation;
+        for (stream_id, sequence, bytes) in waiting {
+            let Ok(ack) = Frame::ack(key.epoch, generation, stream_id, sequence).encode() else {
+                continue;
+            };
+            // A closed socket has its own way out: what it didn't confirm is
+            // replayed on the next one.
+            if self
+                .queue_ack_or_owe(key, &data_tx, &budget, ack, generation, stream_id, sequence)
+                .is_err()
+            {
+                return;
+            }
+            if let Some(http) = self
+                .session_mut(key)
+                .and_then(|session| session.streams.get_mut(&stream_id))
+                .and_then(|stream| stream.http.as_mut())
+            {
+                http.confirmed.note(sequence, bytes);
+            }
+        }
     }
 
     fn rotation_frozen(session: &DeviceSession) -> bool {
@@ -15577,6 +15645,8 @@ impl RelayActor {
         if !self.flush_owner_stream_forgets(key) {
             return;
         }
+        // Ahead of the barrier: from here every frame is confirmed at once.
+        self.confirm_received(key);
         let configured_limit = self.options.limits.max_streams_per_device;
         let (quiesce, active_tx, prepared_state, max_roster_entries) = {
             let Some(session) = self.session_for(key) else {
@@ -21396,6 +21466,7 @@ impl RelayActor {
                 return;
             };
             let writer_frozen = Self::rotation_frozen(session);
+            let acks_can_wait = session.acks_together && Self::has_one_carrier(session);
             // docs/protocol.md "Freeze each writer": once the connector has
             // attested its immutable fence with ROTATE_FROZEN, no sequenced
             // frame may follow it on the old carrier unless the coordinator
@@ -21837,11 +21908,25 @@ impl RelayActor {
                     }
                 }
             }
-            if !invalid && Self::should_ack_m2_frame(frame_kind) {
-                let ack_sequence = stream
-                    .sequence
-                    .direction(Direction::ConnectorToRelay)
-                    .recv_contiguous();
+            // An ACK for DATA in order can wait for the next ones (M6-C955).
+            // One for a terminal can't: the exit's proof for STREAM_FORGET
+            // needs it. Nor can one while a socket is replaced or a session
+            // recovered, or for a frame that came twice or out of order.
+            let incoming = stream.sequence.direction(Direction::ConnectorToRelay);
+            let (ack_sequence, received_bytes) =
+                (incoming.recv_contiguous(), incoming.received_bytes());
+            let ack_can_wait = frame_kind == FrameKind::Data
+                && disposition == ReceiveDisposition::Accepted
+                && ack_sequence == frame_sequence
+                && acks_can_wait
+                && !stream.terminal
+                && !incoming.discarding_data()
+                && stream.http.as_ref().is_some_and(|http| {
+                    let window = http.receive_window();
+                    http.confirmed
+                        .can_wait(ack_sequence, received_bytes, window)
+                });
+            if !invalid && Self::should_ack_m2_frame(frame_kind) && !ack_can_wait {
                 let ack = Frame::ack(
                     key.epoch,
                     carrier.generation,
@@ -21851,6 +21936,9 @@ impl RelayActor {
                 if let Ok(bytes) = ack.encode() {
                     queue = Some((data_tx.clone(), queue_budget.clone(), bytes));
                     ack_owed_as = Some((carrier.generation, ack_sequence));
+                    if let Some(http) = stream.http.as_mut() {
+                        http.confirmed.note(ack_sequence, received_bytes);
+                    }
                 } else {
                     invalid = true;
                 }
@@ -22327,6 +22415,7 @@ impl RelayActor {
                 Self::prune_owed_acks(session);
             }
             self.retry_owed_acks(key);
+            self.confirm_received(key);
             self.retry_recovery_step(key).await;
             let flow_control_owed_expired = self
                 .session_for(key)
@@ -27705,6 +27794,7 @@ mod stream_identity_tests {
             freeze_timing: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
+            acks_together: false,
             http_body_zstd: false,
             round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
             http_reclaim: Default::default(),
@@ -29930,6 +30020,7 @@ mod stream_identity_tests {
                     freeze_timing: Default::default(),
                     http_openings: Default::default(),
                     http_response_growth: false,
+                    acks_together: false,
                     http_body_zstd: false,
                     round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
                     http_reclaim: Default::default(),
@@ -34299,6 +34390,7 @@ mod stream_identity_tests {
             freeze_timing: Default::default(),
             http_openings: Default::default(),
             http_response_growth: false,
+            acks_together: false,
             http_body_zstd: false,
             round_trip: Arc::new(crate::round_trip::RoundTrip::new()),
             http_reclaim: Default::default(),

@@ -291,6 +291,17 @@ pub struct ClientAddress(pub IpAddr);
 pub struct TraceId(pub String);
 
 impl TraceId {
+    /// Every request without a trace gets one, so it comes from the generator
+    /// of the TLS library, which costs no trip into the kernel (M6-C956).
+    fn random() -> String {
+        let mut bytes = [0_u8; 16];
+        aws_lc_rs::rand::fill(&mut bytes).expect("the system's random generator failed");
+        uuid::Builder::from_random_bytes(bytes)
+            .into_uuid()
+            .simple()
+            .to_string()
+    }
+
     #[must_use]
     pub fn of(headers: &HeaderMap) -> Self {
         let from_caller = headers
@@ -304,7 +315,7 @@ impl TraceId {
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                     && id.bytes().any(|b| b != b'0')
             });
-        Self(from_caller.map_or_else(|| Uuid::new_v4().simple().to_string(), str::to_owned))
+        Self(from_caller.map_or_else(Self::random, str::to_owned))
     }
 }
 
