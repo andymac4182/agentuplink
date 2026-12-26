@@ -6,7 +6,8 @@ The unmodified `.cargo_vcs_info.json` records upstream commit
 `e67c8802a56c3763a42ffdd888d30506580b4a24`. The upstream license files are retained.
 
 The client exposes `wait_for_remote_goaway` for the private peer driver.
-It waits for a validated GOAWAY without opening a new stream. The error
+It waits for a validated GOAWAY without opening a new stream.
+`wait_for_peer_settings` waits for the peer's first HTTP/3 frame. The error
 adapter identifies a clean remote QUIC application close (code zero).
 The server's optional rejection guards reset abandoned requests, including
 futures dropped before the first poll. `c246-unresolved-request.patch`

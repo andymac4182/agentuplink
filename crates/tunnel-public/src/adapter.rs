@@ -9,6 +9,7 @@ use axum::Router;
 use http::HeaderMap;
 use serde_json::{Map, Value};
 use tunnel_catalog::PublicAddress;
+pub use tunnel_http_forward::proxy::Options as HttpProxyOptions;
 
 use crate::{
     identity::AccessError,
@@ -66,6 +67,13 @@ pub trait Opened: Send + Sync {
     /// More members of the tenant's OpenID discovery document.
     fn discovery(&self, _tenant: &TenantSettings) -> Map<String, Value> {
         Map::new()
+    }
+
+    /// The settings with which the tenant's devices are services of the HTTP
+    /// proxy, for a tenant whose file has no `[http_proxy]`.  `None` leaves
+    /// them byte streams.
+    fn http_proxy(&self) -> Option<HttpProxyOptions> {
+        None
     }
 
     /// What the tenant's front page says.

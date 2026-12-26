@@ -1136,6 +1136,12 @@ async fn a_command_goes_before_the_second_batch_of_ended_sockets() {
         .map(|place| handle.control_cleanup_guard(stale.clone(), Some(place)))
         .collect();
     let queued = guards.len();
+    // A guard that is disarmed gives its place back while it lives.
+    assert!(handle.terminal_cleanup.place().is_none());
+    let mut guards = guards;
+    guards[0].disarm();
+    let place = handle.terminal_cleanup.place().expect("given back");
+    guards.push(handle.control_cleanup_guard(stale, Some(place)));
     assert!(queued > 4 * super::TERMINAL_CLEANUP_BATCH, "only {queued}");
     drop(guards);
     // The actor has not run since: this test and it share one thread.
@@ -1147,7 +1153,7 @@ async fn a_command_goes_before_the_second_batch_of_ended_sockets() {
     let read = handle.terminal_cleanup.tx.capacity();
     println!("{read} of {queued} before the answer");
     assert!(
-        read <= 2 * super::TERMINAL_CLEANUP_BATCH,
+        read <= super::TERMINAL_CLEANUP_BATCH,
         "{read} of {queued} went first"
     );
     // The rest follow, with nothing else to wake the actor.

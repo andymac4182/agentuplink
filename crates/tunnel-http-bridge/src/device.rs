@@ -20,6 +20,7 @@ use crate::body::{BodySender, ChannelBody};
 use crate::body_zstd::{Collector, Encoder};
 use crate::exchange::{Dir, Exchange};
 use crate::normalize;
+use crate::private::private_path;
 use crate::progress::{
     self, BudgetClock, PauseSignal, ProgressKind, WaitMark, track_partial_record,
 };
@@ -433,6 +434,8 @@ async fn response_pump<P, R, H, F, B, E>(
             Err(_) => return,
         },
     };
+    // Before anything can rewrite it: this is what the caller asked for.
+    let private = private_path(request.uri().path());
     let prepared = tokio::select! {
         biased;
         () = exchange.stopped() => return,
@@ -488,7 +491,8 @@ async fn response_pump<P, R, H, F, B, E>(
     // A WebSocket is not compressed: its messages are small and live, and may
     // be compressed already.
     let body_zstd = body_zstd && !profile.response.opened_websocket(&prepared.head);
-    let encoder = Encoder::for_body(body_zstd, &parts.headers, prepared.head.body_length);
+    let declared = prepared.head.body_length;
+    let encoder = Encoder::for_body(body_zstd, private, &parts.headers, declared);
     let result = match pump::send(exchange, prepared.record).await {
         Ok(()) => {
             pump::pump_body(

@@ -238,6 +238,8 @@ other suites, replace `post` and the output path. Use `--plan` instead of
 | `far` | 12 | Up to 512 concurrent 64 KiB POSTs with 200 ms of packet delay on the caller leg and on the exit leg, 64 MiB TCP ceilings and a 10 second ramp |
 | `far-bulk` | 24 | The same two delayed legs with 1 MiB uploads and 4 MiB replies |
 | `far-rotate` | 2 | The `far` POSTs over WebSocket and HTTP/2 MASQUE for 335 seconds with a required rotation |
+| `zstd` | 130 | [Compressed bodies off and on](#compare-compressed-bodies-off-and-on), in five pairs, with no delay, with 2 ms and with 200 ms on both legs |
+| `zstd-smoke` | 26 | One short pair of each `zstd` case. It checks the fixture and decides nothing |
 
 **Reading the result.** Open `comparison.md` first. A row includes
 all matching trials with one link, payload, concurrency and transport.
@@ -358,6 +360,88 @@ load option `--device-port 26318` reserves the listener number for
 the packet filter and rejects simultaneous `--tunnel-rtt-ms` delay.
 The TCP ceilings apply only to that namespace. This test exercises
 neither durable disk writes nor the public AWS demo.
+
+### Compare compressed bodies off and on
+
+This test shows what [body compression](http-proxy.md#compress-bodies-inside-the-tunnel) saves and what it costs (M6-C867). [What it showed](#what-the-comparison-showed) is below.
+
+```sh
+bash deploy/docker/build-source-image.sh --component packet-test --tag agentuplink-packets:local
+python3 -IB scripts/http-load-packets.py zstd-smoke --mtu 1500 --out target/packets-zstd-smoke
+python3 -IB scripts/http-load-packets.py zstd --mtu 1500 --out target/packets-zstd
+```
+
+Keep `--mtu 1500`. The default loopback packet is so large that a new connection carries a whole body at once, which hides the gain on a long link. The timed part of `zstd` takes 35 minutes. With the time to start and stop 130 fixtures it took about 80 minutes here. Allow 10 for `zstd-smoke`. Leave the computer free of other work.
+
+**What differs.** "Off" sets `http_body_zstd = false` at the relay and on both service records. "On" sets nothing, as an operator who installs a relay. Both start 11 seconds after the exits connected, when the relay knows how far away they are. With 2 ms, "on" also sets `http_body_zstd_min_rtt_ms = 0`, so it always compresses. Binaries, payloads, calls in flight, link and TCP limits are the same. Off and on run one after the other as a pair. A fixed seed sets the order of links, cases and arms, so `--plan` lists it.
+
+| Case | Request | Reply | In flight |
+| --- | --- | --- | ---: |
+| `small` | none | 256 B | 64 |
+| `json` | 64 KiB of JSON lines | 64 KiB of JSON lines | 32 |
+| `json-1m` | 1 MiB of JSON lines | 1 MiB of JSON lines | 8 |
+| `random` | 64 KiB of random bytes | 64 KiB of random bytes | 32 |
+| `events` | none | 50 events of 160 B, one every 20 ms | 16 |
+
+Each case runs for 10 seconds with no added delay and for 30 seconds with 200 ms on the caller leg and 200 ms on the exit leg. `json`, `json-1m` and `random` also run for 10 seconds with 2 ms on each leg. That is the shortest distance at which the relay compresses, on a link as fast as the computer, so it is where compression costs most. All use WebSocket.
+
+**The JSON** is synthetic. Each line has an ID, a time, a user, 8 to 35 words, a score and tags. It shrinks **2.87 times** in pieces of 16 KiB with the settings that the tunnel uses. That is a saving of 65%. A unit test checks the ratio. Your own content can shrink more or less. Each call takes a different part of a 4 MiB text, and the parts repeat after more than 10,000 calls. The tunnel compresses each piece alone, so this overlap saves nothing.
+
+**What each trial records** in `summary.csv`:
+
+- `wireToExitBytes`, `wireToRelayBytes`: bytes the kernel sent on all four device connections, control and data, from `ss`. They include TLS records and anything sent again, but no TCP or IP headers. Control counts because it can carry more than data when bodies are small.
+- `uploadBodyBytes`, `replyBodyBytes`: original bytes of the verified calls. Both ends check every byte.
+- `verifiedRps`, `p50Ms`, `p99Ms`, `failed`, `refused`, and CPU time per call of the relay and exit A.
+- `eventP50Ms`, `eventP99Ms`: how long after its due time each event reached the caller.
+- `zstd…`: the relay's own counters. In a relay, `compress` is requests and `expand` is replies.
+
+**Proof.** A trial fails with `BODY_ZSTD_MISMATCH` if the counters do not match its arm. "Off" must have no compressed, tried or selected stream. With no delay, "on" must skip every call as `near_exit`. On the other links it must select every call and refuse no record. It must also compress at least half of the JSON bytes each way, and try the random ones. A case with such a trial is not decided.
+
+**Limits.** These were fixed before the first run. Do not change them after reading a result. Each is a ratio of on to off within one pair.
+
+| Case | Link | Wire bytes per call | Calls/s | p50 | p99 | CPU per call, relay and exit |
+| --- | --- | --- | --- | --- | --- | --- |
+| `json`, `json-1m` | no delay | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 |
+| `json`, `json-1m` | 2 ms twice | ≤ 0.50 each way | ≥ 0.80 | ≤ 1.25 | ≤ 1.50 | ≤ 1.50 |
+| `json`, `json-1m` | 200 ms twice | ≤ 0.50 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | recorded only |
+| `small` | all | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay |
+| `random` | all | ≤ 1.02 each way | ≥ 0.95 | ≤ 1.05 | ≤ 1.20 | ≤ 1.10 with no delay and with 2 ms |
+| `events` | all | ≤ 1.02 each way | recorded only | event delay ≤ 1.10 | event delay ≤ 1.25 | ≤ 1.10 with no delay |
+
+Opting in is not free. It adds a marker of about 22 bytes to the message that opens each call, toward the exit. `small` and `events` get nothing back, because their bodies are too short to compress. Their limit toward the exit keeps that cost to 2% of the bytes.
+
+A limit passes if at least four of the five pairs are within it. It fails if at most one is. Anything between is unclear. A case also fails if "on" has more failed calls than "off". `comparison.md` starts with the overall verdict: pass only if every limit passes.
+
+With 1 MiB bodies on the long link a trial has few calls, so its p99 is close to its slowest call.
+
+### What the comparison showed
+
+On 26 December 2026, on one Linux machine with four x86-64 cores and nothing else running. Each figure is with compression on divided by off, as the median of the pairs. In all 244 trials compression was used as asked, and no call failed.
+
+| Case | Link | Bytes to exit / to relay | Calls/s | p50 | p99 | CPU, relay / exit |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| JSON, 1 MiB each way | 200 ms twice | 0.35 / 0.36 | **1.76** | **0.60** | 0.57 | 1.02 / 1.11 |
+| JSON, 64 KiB each way | 200 ms twice | 0.38 / 0.37 | 1.00 | 1.00 | 0.97 | 1.04 / 1.07 |
+| JSON, 1 MiB each way | 2 ms twice | 0.35 / 0.35 | 1.07 | 0.98 | 0.96 | 1.32 / 1.38 |
+| JSON, 64 KiB each way | 2 ms twice | 0.38 / 0.37 | 0.98 | 1.01 | 1.05 | 1.15 / 1.18 |
+| Random, 64 KiB each way | 200 ms twice | 1.00 / 1.00 | 1.01 | 1.00 | 0.97 | 1.06 / 1.06 |
+| Random, 64 KiB each way | 2 ms twice | 1.00 / 1.00 | 1.02 | 1.00 | 0.95 | 1.00 / 1.00 |
+| Small, 256 B | 200 ms twice | 1.01 / 1.00 | 0.99 | 1.00 | 1.07 | 1.01 / 1.00 |
+| Events, 160 B | 200 ms twice | 1.00 / 1.00 | 1.01 | 1.00 | 0.93 | 0.99 / 1.00 |
+| All five cases | no delay, left plain | 1.00 / 1.00 | 0.99 to 1.04 | 0.96 to 1.00 | 0.95 to 1.05 | 0.95 to 1.01 |
+
+- A 1 MiB JSON call over the long link took 487 ms instead of 812, and its first byte came after 445 ms instead of 609.
+- Bodies that already fit in one round trip get smaller, not faster.
+- The peak memory of the relay and of the exit did not grow.
+- **The cost is processor time.** A call with 1 MiB of JSON each way takes the relay about 3 ms more. Where the link is fast and the processor is the limit, a relay with many large JSON uploads serves fewer calls. Replies cost it less: it only expands those, about three times as fast as it compresses.
+
+**The first run failed, and changed the design.** It compressed at every distance. With no delay, 1 MiB JSON calls ran at 0.75 of the speed and took 1.69 (relay) and 1.80 (exit) times the processor time. So the relay now [leaves a near exit alone](http-proxy.md#compress-bodies-inside-the-tunnel). "No delay" checks that this costs nothing, and the 2 ms link took over the limits that "no delay" had.
+
+**The second run was not clear.** No limit failed, but five were unclear. Among them were the exit's processor time for 1 MiB JSON at 2 ms, at 1.498 against 1.50, and the speed of random bodies there. A smaller search table solved both. Two came from the test itself: only one arm waited before it started, and TCP starts slowly after a pause.
+
+**The third run failed one limit, by chance.** The p99 of the delay of events on the long link was above its limit in four of five pairs, though no event is ever compressed. With compression off it also jumps between about 203 and 480 ms, when the connection stalls for a moment. Eight more pairs, each arm first in four of them, gave a median ratio of 0.75. The limits themselves never changed.
+
+In the table, `events` at 200 ms is from the eight pairs. `small`, `json` and `json-1m` at 200 ms, `json-1m` with no delay and everything at 2 ms are from the third run. The rest is from the second. The kernel of that machine has no netem, so a small program delayed the packets by the same times. Not measured: a real distance, a link that loses packets, and Arm processors.
 
 ### Open saved results offline
 
@@ -917,7 +1001,7 @@ agentuplink-load local --profiles small --selector a --connection h2 \
 | `upload` | POST | 1 MiB | 256 B | 16 | 4 |
 | `download` | GET | 0 | 4 MiB | 8 | 4 |
 
-Bodies are opaque test data. They do not show what [body compression](http-proxy.md#compress-bodies-inside-the-tunnel) saves: leave it off for these runs, and do not compare a run with it on against one with it off. A JSON payload kind for that purpose is not built yet (M6-C867).
+Bodies are opaque test data. They do not show what [body compression](http-proxy.md#compress-bodies-inside-the-tunnel) saves: leave it off for these runs. The local profiles `json`, `json-1m`, `random` and `events` are for that purpose. Use them through [the comparison](#compare-compressed-bodies-off-and-on), or with `--body-zstd off|on` for one run (M6-C867).
 
 Reply sizes exclude a small receipt identifying the exit and request.
 Counts apply per profile and concurrency level. The default is at least one

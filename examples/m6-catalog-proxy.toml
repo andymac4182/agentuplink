@@ -24,9 +24,10 @@ type = "http-forward"
 display_name = "Trial HTTP service"
 operations = ["http:invoke"]
 http_forward_profile = "http-proxy-v1"
-# Optional. Compress bodies between relay and exit. Not for a service whose
-# bodies mix secrets with text an outsider can choose: docs/http-proxy.md.
-# http_body_zstd = true
+# Bodies are compressed between relay and exit. Turn that off for a service
+# whose bodies mix secrets with text an outsider can choose:
+# docs/http-proxy.md.
+# http_body_zstd = false
 # Optional active-active group. Repeat this service ID and group under
 # each independent device. Grant http:invoke for each (device, service).
 # exit_node_group_id = "77777777-7777-4777-8777-777777777777"

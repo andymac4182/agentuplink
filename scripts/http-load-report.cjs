@@ -29,6 +29,10 @@ const PROFILE_LABELS = Object.freeze({
   medium: 'Medium payload',
   upload: 'Upload',
   download: 'Download',
+  json: 'JSON, 64 KiB each way',
+  'json-1m': 'JSON, 1 MiB each way',
+  random: 'Random, 64 KiB each way',
+  events: 'Streamed events',
 })
 
 const STATUS_LABELS = Object.freeze({
@@ -557,7 +561,7 @@ function safeHttpOpenings(input, ok, attempted, allowMedium) {
   const values = safeCounterSet(input?.metrics?.httpOpenings, HTTP_OPENINGS, 1_000_000)
   if (!values || values.early_data > values.reserved ||
       (input.uploadBytes !== 0 && values.reserved !== 0 &&
-       !(allowMedium && input.profile === 'medium' && input.uploadBytes === 65536))) return null
+       !(allowMedium && ['medium', 'json', 'json-1m', 'random'].includes(input.profile)))) return null
   const total = values.ordinary + values.reserved
   return total >= ok && total <= attempted ? values : null
 }
@@ -854,7 +858,7 @@ function mismatchLabel(input, profile, failed) {
     repeatedResponseHeads = count(input.bodyMismatches.repeatedResponseHeads, confirmed)
     if (repeatedResponseHeads === null || repeatedResponseHeads < 1) return null
   }
-  const limit = {small:256, medium:65536, upload:256, download:4194304}[profile]
+  const limit = {small:256, medium:65536, upload:256, download:4194304, json:65536, 'json-1m':1048576, random:65536, events:8000}[profile]
   if (total === unconfirmed) {
     if (minOffset !== null || maxOffset !== null) return null
   } else if (count(minOffset, limit - 1) === null || count(maxOffset, limit - 1) === null ||

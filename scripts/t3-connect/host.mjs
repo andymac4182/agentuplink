@@ -11,7 +11,7 @@ const run = promisify(execFile);
 
 export const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-export async function until(what, seconds, probe) {
+export async function until(what, seconds, probe, pause = 500) {
   const deadline = Date.now() + seconds * 1000;
   let last;
   while (Date.now() < deadline) {
@@ -21,7 +21,7 @@ export async function until(what, seconds, probe) {
     } catch (error) {
       last = error;
     }
-    await delay(500);
+    await delay(pause);
   }
   throw new Error(`${what}: not within ${seconds} s (last: ${last?.message ?? JSON.stringify(last)})`);
 }

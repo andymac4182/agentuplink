@@ -392,7 +392,7 @@ class Deploy(unittest.TestCase):
         passed = next(line for line in entrypoint.splitlines() if line.startswith("  add-user |"))
         refusal = next(line for line in entrypoint.splitlines() if "unknown command" in line)
         for command in ("add-user", "add-device", "add-service", "add-credential", "set-grant",
-                        "revoke-grant", "revoke-device", "revoke-credential"):
+                        "set-body-zstd", "revoke-grant", "revoke-device", "revoke-credential"):
             self.assertIn(f" {command} ", f" {passed.rstrip(')')} ", command)
             self.assertIn(command, refusal, command)
 

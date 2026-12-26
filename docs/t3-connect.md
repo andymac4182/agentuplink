@@ -300,7 +300,7 @@ export TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379/
 cargo test --locked -p tunnel-public -p t3-connect --test redis_store -- --ignored
 cargo test --locked -p tunnel-relay --test public -- --ignored
 T3_CONNECT_TEST_CLOUDFRONT=1 cargo test --locked -p tunnel-relay --test public -- --ignored
-T3_CONNECT_TEST_HTTP_PROXY=1 cargo test --locked -p tunnel-relay --test public -- --ignored
+T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored
 ```
 
 The last puts every test behind a stand-in for CloudFront. The `cloudfront`

@@ -1,4 +1,4 @@
-//! The exit's side of `http-body-zstd-v1` (docs/protocol.md): what WELCOME
+//! The exit's side of `http-body-zstd-v2` (docs/protocol.md): what WELCOME
 //! may select, which streams may use it, and the counts for the status.
 //!
 //! The codec and its limits are in `tunnel_http_bridge`. This file only
@@ -165,6 +165,7 @@ impl SessionBodyZstd {
             untried_short_bodies: totals.untried_short_bodies,
             untried_compressed_types: totals.untried_compressed_types,
             untried_short_chunks: totals.untried_short_chunks,
+            untried_private_bodies: totals.untried_private_bodies,
             corrupt_records: totals.corrupt_failures,
             local_failures: totals.local_failures,
             bad_headers: totals.header_failures,

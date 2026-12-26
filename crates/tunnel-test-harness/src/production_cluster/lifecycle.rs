@@ -1456,7 +1456,7 @@ async fn run_phase(
     // stays queued after that belongs to the stalled stream.
     let settled = deadline.min(Instant::now() + SESSION_SETTLE_BOUND);
     let final_session = loop {
-        let snapshot = snapshot_until(owner_relay, deadline, "owner final").await?;
+        let snapshot = snapshot_until(owner_relay, settled, "owner final").await?;
         let session = lifecycle_session(&snapshot, device.id)?.clone();
         let under_way = session.queue_bytes + session.replay_frames + session.replay_bytes;
         if under_way == 0 || Instant::now() >= settled {

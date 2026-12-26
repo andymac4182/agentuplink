@@ -437,8 +437,21 @@ These limits are fixed:
 ### As a service of the HTTP proxy
 
 The relay's [HTTP proxy](http-proxy.md) can carry the requests in place of byte
-streams. It is off until the tenant's file has a table with the [settings of a
-service](http-proxy.md#settings-of-a-service):
+streams. For a tenant with [T3 Connect](t3-connect.md) it does without a setting.
+To go back to byte streams, add this to the tenant's file and run
+`tunnel-relay public update`:
+
+```toml
+[http_proxy]
+enabled = false
+```
+
+Every device is back within seconds, connected or not, and what is open stays
+open. Take the table out to turn it on again.
+
+Any other tenant has byte streams until its file has a table with the [settings
+of a service](http-proxy.md#settings-of-a-service). For one with T3 Connect the
+table replaces the settings that come with it:
 
 ```toml
 [http_proxy]
@@ -447,13 +460,26 @@ websockets = true
 # request_body_bytes = 104857600
 ```
 
+Bodies then cross the tunnel [compressed](http-proxy.md#compress-bodies-inside-the-tunnel).
+Headers, sign-in and token answers, answers that set a cookie, WebSockets and
+bodies that have a coding already are always left alone. If the service answers
+with a secret beside text that an outsider can choose, put
+`http_body_zstd = false` at the top of the tenant's file, beside `label`. The next
+call follows it. Upgrade every relay first: an older one refuses the file.
+
 A device takes the settings when it connects. One that is connected already, or
 whose program is older, goes on with byte streams, and nobody has to join again.
 After a change of the settings, a device uses byte streams until it reconnects.
-Without the table every device is back to them within seconds.
 
-Every relay of a cluster needs a version that knows the table. Take it out before
-you go back to an older relay, which would stop serving the tenant.
+**A cluster with relays of two versions.** A request goes through the proxy only
+if the relay that the device is connected to has said in Redis that it knows it.
+So you can update relays one by one: devices at an older one have byte streams.
+
+**Going back to an older relay.** Without the table and `http_body_zstd` there is
+nothing to undo. Take both out first, also `enabled = false`: an older relay does
+not know them and stops serving that tenant, with the reason in its log, until they
+are gone. The same holds in a cluster while one relay is older.
+
 `idle_timeout_seconds` and `idle_connections` are about byte streams only.
 [Why, what it costs and what comes next](t3-on-http-proxy.md).
 

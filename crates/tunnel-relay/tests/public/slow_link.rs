@@ -12,7 +12,7 @@ use tokio::{
 
 use crate::{
     addresses,
-    support::{Connector, DOMAIN, Deployment, HTTP_PROXY, Host},
+    support::{BYTE_STREAMS, Connector, DOMAIN, Deployment, HTTP_PROXY, Host},
 };
 
 const ONE_WAY: Duration = Duration::from_millis(100);
@@ -59,7 +59,7 @@ async fn far_away(proxy: &str) -> String {
 /// The round trips that each kind of request took, the lesser of two.
 async fn measure(table: &str) -> Vec<(&'static str, f64)> {
     let mut deployment = Deployment::empty().await;
-    let file = deployment.settings("home", "").replace(HTTP_PROXY, "");
+    let file = deployment.settings("home", "").replace(BYTE_STREAMS, "");
     let (native, _) = file.split_once("[adapter]").expect("an adapter");
     let settings = format!("{native}\n{table}");
     deployment.add_file("home", &settings).await;

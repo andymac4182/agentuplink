@@ -22,7 +22,7 @@ use crate::{
     provider::Provider,
     routes,
     service::{Shared, until},
-    settings::TenantSettings,
+    settings::{HttpProxySettings, TenantSettings},
     store::{Directory, Store, StoreError, TenantEntry, TenantState},
     tenant::Tenant,
     tunnels::Tunnels,
@@ -46,6 +46,9 @@ pub struct Open {
     /// Cancelled with the tenant's connections.  Survives a change of
     /// settings that takes nothing from anyone.
     streams: CancellationToken,
+    /// Cancelled when nothing of an earlier key is left.  Kept until the next
+    /// key, so that other settings do not have every address read again.
+    old_ended: CancellationToken,
     /// Ends the tenant's own work with it.
     _work: DropGuard,
 }
@@ -264,11 +267,14 @@ impl Registry {
                 CancellationToken::new()
             }
         };
-        let tunnels = Arc::new(Tunnels::new(
-            service.relay.clone(),
-            entry.id,
-            settings.http_proxy.clone(),
-        ));
+        let http_proxy = match &settings.http_proxy {
+            Some(HttpProxySettings::On(options)) => Some(options.clone()),
+            Some(HttpProxySettings::Off) => None,
+            None => adapter.as_ref().and_then(|adapter| adapter.http_proxy()),
+        };
+        let body_zstd = settings.http_body_zstd != Some(false);
+        let tunnels = Tunnels::new(service.relay.clone(), entry.id, http_proxy, body_zstd);
+        let tunnels = Arc::new(tunnels);
         let tenant = Arc::new(Tenant {
             origin: service.config.origin(&settings.label),
             id: entry.id,
@@ -290,7 +296,17 @@ impl Registry {
         });
         let router = routes::router(&tenant)?;
         let work = self.stop.child_token();
-        self.tasks.spawn(until(&work, end_old(tenant.clone())));
+        let old_ended = known
+            .filter(|known| {
+                known.entry.id == entry.id
+                    && known.tenant.settings.key_generation == tenant.settings.key_generation
+            })
+            .map(|known| known.old_ended.clone())
+            .unwrap_or_default();
+        if !old_ended.is_cancelled() {
+            let end = end_old(tenant.clone(), old_ended.clone());
+            self.tasks.spawn(until(&work, end));
+        }
         self.tasks
             .spawn(until(&work, held::keep_draining(tenant.clone())));
         Ok(Open {
@@ -298,6 +314,7 @@ impl Registry {
             tenant,
             entry,
             streams,
+            old_ended,
             _work: work.drop_guard(),
         })
     }
@@ -356,7 +373,7 @@ fn same_access(one: &TenantSettings, other: &TenantSettings) -> bool {
 }
 
 /// End what earlier keys of the tenant made.  Nothing serves it any more.
-async fn end_old(tenant: Arc<Tenant>) {
+async fn end_old(tenant: Arc<Tenant>, ended: CancellationToken) {
     let catalog = tenant.tunnels.catalog();
     let work = async {
         for device in catalog.public_addresses(tenant.id).await? {
@@ -367,7 +384,10 @@ async fn end_old(tenant: Arc<Tenant>) {
         }
         Ok::<_, tunnel_catalog::CatalogError>(())
     };
-    if let Err(error) = work.await {
-        tracing::warn!("public: {}: old addresses: {error}", tenant.settings.label);
+    match work.await {
+        Ok(()) => ended.cancel(),
+        Err(error) => {
+            tracing::warn!("public: {}: old addresses: {error}", tenant.settings.label);
+        }
     }
 }

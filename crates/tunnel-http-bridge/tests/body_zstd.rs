@@ -246,6 +246,62 @@ async fn images_and_random_data_stay_plain() {
     }
 }
 
+/// Sign-in and token calls, and answers with a cookie or `no-store`, keep
+/// their size, in both directions and beside others that are compressed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_in_and_token_bodies_stay_plain() {
+    let mut open = tunnel_http_forward::proxy::policies(1 << 20, 1 << 20).unwrap();
+    let options = tunnel_http_forward::proxy::Options {
+        pass_through: true,
+        ..Default::default()
+    };
+    options.widen(&mut open).unwrap();
+    let open = Arc::new(open);
+    let none = ("x-other", "1");
+    for (path, header, up, down) in [
+        ("/api/projects", none, true, true),
+        ("/api/auth/session", none, false, false),
+        ("/oauth/token", none, false, false),
+        ("/api/connect/relay-config", none, false, false),
+        ("/api/voice/cloud/openai/key", none, false, false),
+        ("/%6fauth/token", none, false, false),
+        ("/", ("set-cookie", "session=1; HttpOnly"), true, false),
+        ("/", ("cache-control", "private, no-store"), true, false),
+        ("/", ("cache-control", "no-cache"), true, true),
+    ] {
+        let (link, requests, responses) = tapped(STREAM_CREDIT, vec![]);
+        let body = json(0, 40_000);
+        let answer = body.clone();
+        let device = tokio::spawn(serve(
+            open.clone(),
+            on(),
+            link.device_rx,
+            link.to_owner,
+            move |request: Request<ChannelBody>| async move {
+                collect(request.into_body()).await.map_err(|_| TestError)?;
+                let mut response = Response::new(full(&answer));
+                let value = http::HeaderValue::from_static(header.1);
+                response.headers_mut().insert(header.0, value);
+                Ok::<_, TestError>(response)
+            },
+        ));
+        let call = request("POST", path, &[], full(&body));
+        let (to_device, owner_rx) = (link.to_device, link.owner_rx);
+        let call = forward(call, open.clone(), on(), to_device, owner_rx);
+        let (response, _handle) = within(call).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path} {header:?}");
+        assert_eq!(response.headers()[header.0], header.1);
+        let got = within(collect(response.into_body())).await;
+        assert!(got.unwrap() == body, "{path}");
+        within(device).await.unwrap();
+        for (log, expected) in [(requests, up), (responses, down)] {
+            let kinds = log.borrow().record_kinds();
+            let compressed = kinds.contains(&RecordKind::BodyZstd);
+            assert_eq!(compressed, expected, "{path} {header:?}");
+        }
+    }
+}
+
 /// Nothing is held back to compress it with later events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_event_arrives_before_the_next_is_produced() {

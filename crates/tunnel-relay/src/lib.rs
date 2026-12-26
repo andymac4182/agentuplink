@@ -42,6 +42,7 @@ pub mod public;
 pub mod recovery;
 pub mod redis_connection;
 pub mod relay_beacon;
+mod round_trip;
 pub mod routing;
 mod runtime;
 pub mod startup;

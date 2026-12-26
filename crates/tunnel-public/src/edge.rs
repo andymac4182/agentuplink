@@ -248,6 +248,8 @@ impl Edge {
         if let Some(target) = self.tunnels.http_proxy(tunnel_id).await {
             return self.forward_to_proxy(target, request, upgrade, held).await;
         }
+        // From here on it is a byte stream: whoever asked again could be told
+        // the proxy, which has no use for the upgrade that is taken here.
         let downstream = match upgrade {
             Some(protocol) => {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
@@ -256,7 +258,7 @@ impl Edge {
             }
             None => None,
         };
-        let mut response = match self.send(tunnel_id, request).await {
+        let mut response = match self.send_on_stream(tunnel_id, request).await {
             Ok(response) => response,
             Err(error) => return unavailable(error),
         };

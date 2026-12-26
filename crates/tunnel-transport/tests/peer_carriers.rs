@@ -115,6 +115,8 @@ struct Server {
     planned: CancellationToken,
     /// How many `/hold` requests were admitted.
     held: Arc<Notify>,
+    /// How many `/count` requests reached the handler.
+    counted: Arc<AtomicUsize>,
     release: watch::Sender<bool>,
     /// Whether the last of them was read to its end.
     whole: watch::Receiver<Option<bool>>,
@@ -165,12 +167,15 @@ impl Server {
         let held = Arc::new(Notify::new());
         let (release, released) = watch::channel(false);
         let handler_held = held.clone();
+        let counted = Arc::new(AtomicUsize::new(0));
+        let count = counted.clone();
         let (read, whole) = watch::channel(None);
         let handler =
             move |identity: TlsIdentity, request: Request<()>, stream: PeerServerStream| {
                 let held = handler_held.clone();
                 let mut released = released.clone();
                 let read = read.clone();
+                let count = count.clone();
                 async move {
                     assert!(identity.role_id().starts_with("relay-"));
                     let mut stream = stream;
@@ -191,6 +196,17 @@ impl Server {
                             *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
                             send.send_response(answer).await?;
                             send.finish().await
+                        }
+                        "/count" => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            echo(stream).await
+                        }
+                        "/keep" => {
+                            // Done with the request, but not with its place.
+                            stream.cancel();
+                            held.notify_one();
+                            let _ = released.wait_for(|released| *released).await;
+                            Ok(())
                         }
                         "/cancel" => {
                             stream.cancel();
@@ -220,6 +236,7 @@ impl Server {
             emergency,
             planned,
             held,
+            counted,
             release,
             whole,
             task,
@@ -858,41 +875,154 @@ async fn a_write_that_is_dropped_part_way_ends_its_own_stream_alone() -> TestRes
     Ok(())
 }
 
+/// A relay that serves two requests at once on a connection, with both places
+/// taken: by a call that goes on, and by one that has ended for its caller but
+/// not for the owner.
+async fn with_no_place_left(
+    pki: &Pki,
+    carrier: PeerCarrier,
+) -> TestResult<(Server, PeerClient, PeerClientStream)> {
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 2,
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let (client, _) = client(pki, &a, pins(&[&b]), limits, carrier)?;
+    let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+    let mut sibling = client.open(destination.clone(), post("/echo")).await?;
+    timeout(PATIENCE, sibling.recv_response()).await??;
+    let ended = client.open(destination, post("/keep")).await?;
+    timeout(PATIENCE, server.held.notified()).await?;
+    drop(ended);
+    Ok((server, client, sibling))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_that_finds_no_place_leaves_the_connection_good() -> TestResult {
     let pki = Pki::new();
-    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
-    let limits = PeerTransportLimits {
-        max_streams_per_connection: 1,
-        ..PeerTransportLimits::default()
-    };
-    for carrier in TCP {
-        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
-        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
-        // The caller gives up, but the owner still works on it.
-        let destination = PeerDestination::new(server.tcp, SERVER_NAME);
-        let given_up = client.open(destination, post("/hold")).await?;
-        timeout(PATIENCE, server.held.notified()).await?;
-        drop(given_up);
+    for carrier in PeerCarrier::ALL {
+        let (server, client, mut sibling) = with_no_place_left(&pki, carrier).await?;
+        let address = server.address(carrier);
         for _ in 0..3 {
-            let refused = timeout(PATIENCE, exchange(&client, server.tcp, "/echo", b"x")).await?;
+            let refused = timeout(PATIENCE, exchange(&client, address, "/echo", b"x")).await?;
             assert!(
                 matches!(refused, Err(PeerTransportError::Capacity)),
                 "{carrier}: {refused:?}"
             );
+            echoes(&mut sibling, b"still here").await?;
         }
-        server.release.send(true)?;
+        server.release.send_replace(true);
         timeout(PATIENCE, async {
-            while exchange(&client, server.tcp, "/echo", b"x").await.is_err() {
+            while exchange(&client, address, "/echo", b"x").await.is_err() {
                 sleep(Duration::from_millis(5)).await;
             }
         })
         .await?;
+        echoes(&mut sibling, b"still here").await?;
         // On the connection that refused, not on a new one.
         let connections = server.stats.snapshot().connections;
         assert_eq!(connections.len(), 1, "{carrier}");
-        assert!(connections[0].accepted_streams >= 5, "{carrier}");
+        assert!(connections[0].accepted_streams >= 6, "{carrier}");
         server.stop().await?;
+    }
+    Ok(())
+}
+
+/// A caller that gives up while its request waits for a place has not made
+/// the owner do anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_given_up_while_it_waits_never_runs() -> TestResult {
+    let pki = Pki::new();
+    for carrier in PeerCarrier::ALL {
+        let (server, client, _sibling) = with_no_place_left(&pki, carrier).await?;
+        let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+        let accepted = |server: &Server| server.stats.snapshot().connections[0].accepted_streams;
+        for _ in 0..20 {
+            let before = accepted(&server);
+            let waiting = client.open(destination.clone(), post("/count")).await?;
+            timeout(PATIENCE, async {
+                while accepted(&server) == before {
+                    sleep(Duration::from_micros(200)).await;
+                }
+            })
+            .await?;
+            let (mut send, mut recv) = waiting.split();
+            send.cancel();
+            recv.cancel();
+        }
+        // Their resets arrive well before the place is free.
+        sleep(Duration::from_millis(5)).await;
+        server.release.send_replace(true);
+        timeout(PATIENCE, async {
+            while exchange(&client, destination.address, "/echo", b"x")
+                .await
+                .is_err()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.counted.load(Ordering::SeqCst), 0, "{carrier}");
+        server.stop().await?;
+    }
+    Ok(())
+}
+
+/// Only so many closing connections are kept beside new ones. A peer beyond
+/// that is answered with a typed refusal, and never given a request it would
+/// refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_peers_that_stop_at_once_are_let_go_in_turn() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), PeerCarrier::Http2)?;
+    let mut peers = Vec::new();
+    for _ in 0..5 {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let destination = PeerDestination::new(server.tcp, SERVER_NAME);
+        // A handle that outlives its connection takes no room either.
+        let handle = client.connect(destination.clone()).await?;
+        let mut held = client.open(destination, post("/hold")).await?;
+        held.finish().await?;
+        timeout(PATIENCE, server.held.notified()).await?;
+        peers.push((server, held, handle));
+    }
+    for (server, ..) in &peers {
+        server.planned.cancel();
+    }
+    sleep(Duration::from_millis(200)).await;
+    let not_there = |answer: &Result<_, PeerTransportError>| matches!(answer, Err(error) if error.to_string().contains("refused"));
+    for (place, (server, ..)) in peers.iter().enumerate() {
+        let answer = exchange(&client, server.tcp, "/echo", b"x").await;
+        if place < 4 {
+            assert!(not_there(&answer), "{place}: {answer:?}");
+        } else {
+            assert!(
+                matches!(answer, Err(PeerTransportError::Capacity)),
+                "{place}: {answer:?}"
+            );
+        }
+    }
+    let last = peers[4].0.tcp;
+    let (server, mut held, _handle) = peers.remove(0);
+    server.release.send_replace(true);
+    timeout(PATIENCE, held.recv_response()).await??;
+    while held.recv_chunk().await?.is_some() {}
+    drop(held);
+    timeout(PATIENCE, server.task).await???;
+    timeout(PATIENCE, async {
+        while !not_there(&exchange(&client, last, "/echo", b"x").await) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    for (server, ..) in peers {
+        server.emergency.cancel();
+        // It was still draining, so it reports that it was cut short.
+        let _ = timeout(PATIENCE, server.task).await??;
     }
     Ok(())
 }
@@ -1051,6 +1181,39 @@ async fn a_transport_that_stops_after_its_handshake_is_not_chosen() -> TestResul
         server.stop().await?;
     }
     Ok(())
+}
+
+/// The same over UDP: QUIC works, and HTTP/3 never starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_that_never_gets_to_http3_is_not_chosen() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let quic = pki
+        .identity(&b)
+        .quinn_server_config(pki.ca.pem().as_bytes())?;
+    let stalled = quinn::Endpoint::server(quic, server.tcp)?;
+    let (count, stalls) = watch::channel(0);
+    tokio::spawn(async move {
+        let mut kept = Vec::new();
+        while let Some(incoming) = stalled.accept().await {
+            if let Ok(connection) = incoming.await {
+                count.send_modify(|count| *count += 1);
+                kept.push(connection);
+            }
+        }
+    });
+    let list = [PeerCarrier::Http3, PeerCarrier::Http2];
+    for call in 1..=2 {
+        let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits.clone(), &list)?;
+        let answer = exchange(&client, server.tcp, "/echo", b"x");
+        assert_eq!(timeout(Duration::from_secs(3), answer).await??, b"x");
+        assert_eq!(in_use(&client).await, PeerCarrier::Http2);
+        assert!(*stalls.borrow() >= call, "HTTP/3 was never tried");
+        client.shutdown().await?;
+    }
+    server.stop().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

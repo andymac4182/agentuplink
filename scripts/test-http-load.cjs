@@ -477,3 +477,53 @@ test('stream reset codes are categorized without treating a reset as a safe retr
   assert.equal(step.unknownPosts, 1);
   assert.ok(!JSON.stringify(step).includes('private transport text'));
 });
+
+// The real origin over plain loopback HTTP, without the relay in between.
+async function throughOrigin(t, profile, change = {}, alter = path => path) {
+  const {createOrigin} = require('./http-load-origin.cjs');
+  const [uploadBytes, downloadBytes, body] = {json:[65536, 65536, 'json'], random:[65536, 65536, 'random'],
+    'json-1m':[1048576, 1048576, 'json'], events:[0, 8000, 'events']}[profile];
+  const origin = createOrigin({label:'a', uploadBytes, downloadBytes, delayMs:0, pathTiming:true, body});
+  await new Promise(resolve => origin.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => origin.server.shutdown());
+  t.mock.method(metrics, 'sample', async () => ({}));
+  t.mock.method(metrics, 'summarize', () => ({sampled:{ready:{min:1}, deviceSessions:{min:2}}}));
+  t.mock.method(https, 'request', ({method, path, headers}) => require('node:http').request({
+    host:'127.0.0.1', port:origin.server.address().port, method, path:alter(path), agent:false,
+    headers:uploadBytes ? {'content-length':uploadBytes, 'content-type':headers['content-type']} : {},
+  }));
+  const step = await runStep({...local, selector:'a', profile, pathTiming:true, ...change});
+  return {step, origin:origin.summary()};
+}
+
+for (const profile of ['json', 'json-1m', 'random']) {
+  test(profile + ' bodies are checked byte for byte at both ends', async t => {
+    const {step, origin} = await throughOrigin(t, profile, {requests:4, concurrency:2});
+    assert.deepEqual([step.ok, step.failed, step.errors], [4, 0, {}]);
+    assert.equal(origin.phases[0].unique, 4);
+    assert.equal(origin.invalid, 0);
+  });
+}
+
+test('a body that belongs to another call is refused', async t => {
+  // The origin sees call 9 but the caller sent the body of call 0.
+  const {step, origin} = await throughOrigin(t, 'json', {requests:1}, path => path.replace('/0/0?', '/0/9?'));
+  assert.equal(step.ok, 0);
+  assert.equal(origin.rejected, 1);
+});
+
+test('each streamed event is timed from the moment it was due', async t => {
+  const {step} = await throughOrigin(t, 'events', {requests:2, concurrency:2});
+  assert.equal(step.ok, 2);
+  assert.equal(step.events, 100);
+  assert.ok(step.elapsedMs >= 49 * 20);
+  assert.ok(step.eventMs.p50 > 0 && step.eventMs.p50 < 500);
+});
+
+test('events need origin timings and one generator, and new bodies stay local', () => {
+  const events = {...local, profile:'events', pathTiming:true};
+  assert.doesNotThrow(() => validate(events));
+  assert.throws(() => validate({...events, pathTiming:undefined}));
+  assert.throws(() => validate({...events, connection:'h2', generatorWorkers:2, concurrency:2, requests:0, seconds:1}));
+  assert.throws(() => validate({...shared, profile:'json'}));
+});

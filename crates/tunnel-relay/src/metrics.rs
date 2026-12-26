@@ -837,6 +837,7 @@ fn render_body_zstd(
         ("short_body", totals.untried_short_bodies),
         ("compressed_type", totals.untried_compressed_types),
         ("short_chunk", totals.untried_short_chunks),
+        ("private", totals.untried_private_bodies),
     ];
     let misses = [
         ("little_saving", totals.misses_little_saving),
