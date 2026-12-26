@@ -917,7 +917,11 @@ try {
   await breaks("redis", "Redis restarts and keeps its data");
   if (wanted("remove")) {
     await step("a person who is removed loses everything at once, and nobody else does", async () => {
-      await Promise.all(both.map((person) => person.app.open()));
+      // What broke before may still be coming back for one of them.
+      await until("both apps open", BACK, async () => {
+        await Promise.all(both.map((person) => person.app.open()));
+        return true;
+      });
       await stack.breaks("remove");
       await until("what they had open closes", 10, () => two.app.closed);
       await assert.rejects(two.signIn(), "they signed in again");
