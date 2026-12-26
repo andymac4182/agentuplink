@@ -1162,6 +1162,10 @@ pub struct ServeConfig {
     /// instead of after 30 seconds of silence. Off by default.
     #[serde(default)]
     pub device_follow_network: bool,
+    /// Keep no TLS read buffer for an exit's TCP connection while nothing
+    /// moves on it: 8 KiB less for each idle exit. Off by default.
+    #[serde(default)]
+    pub device_quiet_tls: bool,
     /// How accepted TCP device sockets start: `"system"` (default) or the
     /// opt-in `"until-loss"`, which keeps a socket of a long link on Reno
     /// until its first confirmed loss. Linux only
@@ -2362,6 +2366,7 @@ impl ServeConfig {
                 capacity,
                 congestion: self.device_tcp_congestion.kernel_name(),
                 tcp_start: TcpStart::new(self.device_tcp_slow_start),
+                quiet_tls: self.device_quiet_tls,
                 ..tunnel_transport::AcceptedSocketOptions::default()
             },
             http_forward: self
