@@ -65,6 +65,8 @@ pub const DEFAULT_PREFERRED_CARRIER_RETRY: Duration = Duration::from_secs(30);
 
 /// The default number of simultaneously admitted peer connections.
 pub const DEFAULT_PEER_CONNECTIONS: usize = 16;
+/// The round trip a QUIC connection assumes until it has measured one.
+const PEER_INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// The default number of simultaneously admitted request streams per peer
 /// connection.
@@ -460,6 +462,9 @@ impl PeerTransportLimits {
             // client's own idle eviction instead (`ConnectionIdleEviction`).
             .max_idle_timeout(Some(idle_timeout))
             .keep_alive_interval(Some(keep_alive))
+            // Relays are near each other. QUIC's guess of a third of a second
+            // makes a handshake that loses a packet wait a full second.
+            .initial_rtt(PEER_INITIAL_RTT)
             .max_concurrent_bidi_streams(streams)
             .max_concurrent_uni_streams(uni_streams);
         // Match peer_stream_window's framing profile. Explicit stream
@@ -2359,13 +2364,16 @@ impl ClientConnection {
             Err(_) if self.phase().identity_retired() => {
                 Err(PeerTransportError::LocalIdentityRetired)
             }
-            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_))
-                if *self.silent.borrow() =>
-            {
+            Err(PeerTransportError::H3(_) | PeerTransportError::Quic(_)) if self.is_silent() => {
                 Err(PeerTransportError::Silent)
             }
             other => other,
         }
+    }
+
+    /// Whether the peer acknowledges nothing at the moment.
+    fn is_silent(&self) -> bool {
+        *self.silent.borrow()
     }
 
     /// `waiting`, or `None` once the peer is silent.
@@ -2928,8 +2936,9 @@ enum PoolCommand {
     },
     /// Forget every pooled connection.
     Clear { reply: oneshot::Sender<()> },
-    /// Use `connection`, over a carrier that comes earlier in the list, for
-    /// new requests to its destination. Answers whether the pool took it.
+    /// Use `connection`, over a carrier that comes earlier in the list or in
+    /// place of a silent one, for new requests to its destination. Answers
+    /// whether the pool took it.
     Prefer {
         connection: Arc<ClientConnection>,
         reply: oneshot::Sender<bool>,
@@ -3202,7 +3211,15 @@ impl PeerPool {
         };
         let mut links: Vec<_> = self.dials.keys().filter(|it| same(it)).collect();
         links.sort_unstable_by_key(|it| it.link);
-        if let Some(with_room) = links.iter().find(|it| self.used(it) < room) {
+        // While the first one is silent, the peer is, and the request hears
+        // so at once. Once that has been replaced, so are the others.
+        let silent = |it: &PeerDestination| {
+            let connection = self.connections.get(it);
+            connection.is_some_and(|connection| connection.is_silent())
+        };
+        let all = links.first().is_some_and(|first| silent(first));
+        let usable = |it: &PeerDestination| self.used(it) < room && (all || !silent(it));
+        if let Some(with_room) = links.iter().find(|it| usable(it)) {
             return Some(with_room.link);
         }
         // The last eighth is for first links and for replaced ones.
@@ -3359,8 +3376,9 @@ impl PeerPool {
         }
     }
 
-    /// Take a connection that was made beside the pooled one, over a carrier
-    /// that comes earlier in the list. What the pooled one carries ends there.
+    /// Take a connection that was made beside the pooled one: over a carrier
+    /// that comes earlier in the list, or because the peer was silent on it.
+    /// What the pooled one carries ends there.
     fn prefer(&mut self, connection: Arc<ClientConnection>) -> bool {
         let destination = connection.destination.clone();
         let idle = matches!(self.dials.get(&destination), Some(DialSlot::Idle));
@@ -3369,7 +3387,7 @@ impl PeerPool {
         }
         match self.connections.get(&destination).cloned() {
             Some(pooled)
-                if pooled.carrier > connection.carrier
+                if (pooled.carrier > connection.carrier || pooled.is_silent())
                     && pooled.local_generation <= connection.local_generation
                     && self.begin_drain(&pooled, true) => {}
             _ => return false,
@@ -3654,6 +3672,37 @@ impl PeerClient {
         destination: PeerDestination,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
         self.connect_to(destination, self.limits.spread).await
+    }
+
+    /// [`Self::connect`], to find out whether a silent peer answers again.
+    ///
+    /// The packets that went unanswered are sent again after longer and longer
+    /// waits, so an old connection may learn seconds late that its path works.
+    /// This connects anew beside it. Whichever hears from the peer first is
+    /// returned, and what the old connection carries stays on it.
+    pub async fn connect_past_silence(
+        &self,
+        destination: PeerDestination,
+    ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        let pooled = self.connect(destination.clone()).await?;
+        if !pooled.inner.is_silent() {
+            return Ok(pooled);
+        }
+        let mut silent = pooled.inner.silent.subscribe();
+        let dialed = tokio::select! {
+            biased;
+            Ok(_) = silent.wait_for(|silent| !*silent) => return Ok(pooled),
+            dialed = self.dial_beside(&pooled.inner) => dialed?,
+        };
+        drop(pooled);
+        let lease = ConnectionHandleLease::dialed(&dialed.uses, &dialed.handles);
+        if self.offer(&dialed).await {
+            return Ok(PeerConnectionHandle {
+                inner: dialed,
+                _lease: lease,
+            });
+        }
+        self.connect(destination).await
     }
 
     async fn connect_to(

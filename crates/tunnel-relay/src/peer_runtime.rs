@@ -1185,9 +1185,16 @@ fn probe_failure_may_be_absence(error: &PeerRuntimeError) -> bool {
     )
 }
 
-/// When a lost route is probed again: first, and after each probe that failed.
+/// When a lost route is probed again: first, and from the start of one probe
+/// to the next.
 const LOST_ROUTE_FIRST_RETRY: Duration = Duration::from_millis(100);
 const LOST_ROUTE_RETRY: Duration = Duration::from_secs(1);
+/// How long such a probe may take. A handshake whose first packets were lost
+/// waits longer and longer to send them again, so a new one finds out sooner
+/// that the link works. A far or busy peer needs longer than that: every
+/// fourth probe gets the whole [`PEER_PROBE_TIMEOUT`].
+const LOST_ROUTE_PATIENCE: Duration = Duration::from_millis(1500);
+const LOST_ROUTE_PATIENT_EVERY: u32 = 4;
 
 /// Take a peer's route out of use after `error`, and name the peer once.
 async fn lose_route(
@@ -1787,7 +1794,7 @@ impl PeerRuntime {
         let mut changes = readiness.route_changes();
         let mut retries = tokio::task::JoinSet::new();
         // When each lost route is due; `None` while its probe is under way.
-        let mut due: HashMap<String, Option<TokioInstant>> = HashMap::new();
+        let mut due: HashMap<String, (Option<TokioInstant>, u32)> = HashMap::new();
         // One that answers and is lost again is not probed more often.
         let mut tried: HashMap<String, TokioInstant> = HashMap::new();
         loop {
@@ -1796,33 +1803,43 @@ impl PeerRuntime {
             let now = TokioInstant::now();
             for target in lost {
                 let node = target.node_id();
-                let at = due.entry(node.to_owned()).or_insert_with(|| {
+                let (at, probes) = due.entry(node.to_owned()).or_insert_with(|| {
                     let again = tried.get(node).map(|tried| *tried + LOST_ROUTE_RETRY);
-                    Some((now + LOST_ROUTE_FIRST_RETRY).max(again.unwrap_or(now)))
+                    let first = (now + LOST_ROUTE_FIRST_RETRY).max(again.unwrap_or(now));
+                    (Some(first), 0)
                 });
                 if at.is_some_and(|at| at <= now) {
                     *at = None;
+                    *probes = probes.wrapping_add(1);
+                    let patience = if probes.is_multiple_of(LOST_ROUTE_PATIENT_EVERY) {
+                        PEER_PROBE_TIMEOUT
+                    } else {
+                        LOST_ROUTE_PATIENCE
+                    };
                     tried.insert(node.to_owned(), now);
                     let runtime = Arc::clone(&self);
                     retries.spawn(async move {
-                        runtime.retry_lost_route(revision, &target).await;
+                        runtime
+                            .retry_lost_route(revision, &target, now + patience)
+                            .await;
                         target.node_id().to_owned()
                     });
                 }
             }
-            let next = due.values().flatten().min().copied();
+            let next = due.values().filter_map(|(at, _)| *at).min();
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 changed = changes.changed() => if changed.is_err() {
                     return;
                 },
-                Some(tried) = retries.join_next() => {
-                    if let Ok(node) = tried
-                        && let Some(at) = due.get_mut(&node)
+                Some(probed) = retries.join_next() => {
+                    if let Ok(node) = probed
+                        && let Some((at, _)) = due.get_mut(&node)
                     {
                         // Not all at once after a relay restarts.
                         let part = f64::from(Uuid::new_v4().as_bytes()[0]) / 512.0;
-                        *at = Some(TokioInstant::now() + LOST_ROUTE_RETRY.mul_f64(0.75 + part));
+                        let started = tried.get(&node).copied().unwrap_or(now);
+                        *at = Some(started + LOST_ROUTE_RETRY.mul_f64(0.75 + part));
                     }
                 }
                 () = async {
@@ -1835,11 +1852,15 @@ impl PeerRuntime {
         }
     }
 
-    async fn retry_lost_route(&self, revision: PeerReadinessRevision, target: &PeerRouteTarget) {
+    async fn retry_lost_route(
+        &self,
+        revision: PeerReadinessRevision,
+        target: &PeerRouteTarget,
+        expires_at: TokioInstant,
+    ) {
         let Some(readiness) = &self.readiness else {
             return;
         };
-        let expires_at = TokioInstant::now() + PEER_PROBE_TIMEOUT;
         let probe = self.probe_route_until(target, expires_at, &mut false).await;
         let Ok(observed_spki) = probe else {
             return;
@@ -1884,7 +1905,7 @@ impl PeerRuntime {
             .parse::<SocketAddr>()
             .map_err(|error| PeerRuntimeError::InvalidEndpoint(error.to_string()))?;
         let destination = PeerDestination::new(address, target.server_name());
-        let connection = timeout_at(expires_at, self.client.connect(destination))
+        let connection = timeout_at(expires_at, self.client.connect_past_silence(destination))
             .await
             .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??;
         let identity = connection.peer_identity();

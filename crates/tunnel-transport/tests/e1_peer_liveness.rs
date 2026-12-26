@@ -1142,6 +1142,54 @@ async fn a_peer_that_is_quiet_or_held_up_keeps_its_connection() -> TestResult {
     Ok(())
 }
 
+/// M7-C242: once the path works again, a new connection says so before the
+/// old one has sent its packets again, and what the old one carries goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_connection_finds_out_that_a_silent_peer_answers_again() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("return-client");
+    let server_leaf = pki.issue_peer("return-server");
+    let limits = silence_limits();
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let path = Path::start(server.address).await?;
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let to = PeerDestination::new(path.address, SERVER_NAME);
+
+    let connection = client.connect(to.clone()).await?;
+    let mut body = connection.open(request(ECHO_PATH)).await?;
+    path.cut();
+    let mut lost = connection.open(request(ECHO_PATH)).await?;
+    lost.finish().await?;
+    let error = lost.recv_response().await.expect_err("nobody answers");
+    assert!(matches!(error, PeerTransportError::Silent), "{error}");
+    let tried = timeout(
+        Duration::from_millis(300),
+        client.connect_past_silence(to.clone()),
+    )
+    .await;
+    assert!(tried.is_err(), "the path is still cut");
+
+    path.mend();
+    let began = Instant::now();
+    let again = client.connect_past_silence(to.clone()).await?;
+    echo("the first request after the cut", again).await?;
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(250), "{took:?}");
+    echo("one like any other", client.connect(to.clone()).await?).await?;
+
+    sleep(Duration::from_secs(2)).await;
+    body.finish().await?;
+    assert_eq!(body.recv_response().await?.status(), StatusCode::OK);
+    drop((body, lost, connection));
+    // With nothing left on it, the old one ends.
+    wait_until("one connection", SETUP_TIMEOUT, || {
+        server.connections() == 1
+    })
+    .await?;
+    let _ = client.shutdown().await;
+    Ok(())
+}
+
 /// Streams that stay open, as a forwarded device socket does.
 async fn hold(client: &PeerClient, to: &PeerDestination, path: &str) -> TestResult<Held> {
     let connection = client.connect_for_request(to.clone()).await?;

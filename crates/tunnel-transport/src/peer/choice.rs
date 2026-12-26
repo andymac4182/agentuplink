@@ -337,6 +337,33 @@ impl PeerClient {
                 return;
             }
         };
+        self.offer(&connection).await;
+    }
+
+    /// Connect once more to where `connection` leads, beginning with its
+    /// carrier.
+    pub(super) async fn dial_beside(
+        &self,
+        connection: &ClientConnection,
+    ) -> Result<Arc<ClientConnection>, PeerTransportError> {
+        let local_generation = self
+            .local_identity
+            .as_ref()
+            .map_or(0, |identity| identity.generation());
+        let deadline = Instant::now() + self.limits.handshake_timeout;
+        let order = order(self.dialers.len(), connection.carrier);
+        self.dial(
+            connection.destination.clone(),
+            local_generation,
+            deadline,
+            &order,
+        )
+        .await
+    }
+
+    /// Offer the pool a connection made beside the one it has. One that the
+    /// pool does not take is closed.
+    pub(super) async fn offer(&self, connection: &Arc<ClientConnection>) -> bool {
         let offered = connection.clone();
         let taken = self
             .ask_pool(|reply| PoolCommand::Prefer {
@@ -344,11 +371,13 @@ impl PeerClient {
                 reply,
             })
             .await;
-        if taken != Some(true) {
-            let _ = connection
-                .shutdown_until(Instant::now() + self.limits.drain_timeout)
-                .await;
+        if taken == Some(true) {
+            return true;
         }
+        let _ = connection
+            .shutdown_until(Instant::now() + self.limits.drain_timeout)
+            .await;
+        false
     }
 }
 
