@@ -276,9 +276,40 @@ fn export_case_sensitivity(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
-async fn admit(
+/// M6-C53: the same classification, status and message as every other route,
+/// in this contract's code vocabulary.
+fn refused_credential(error: &tunnel_catalog::OidcError) -> Response {
+    let refusal = super::classify_consumer_refusal(error);
+    super::log_consumer_refusal("fs", &refusal);
+    let code = match refusal.status {
+        StatusCode::SERVICE_UNAVAILABLE => "BACKEND_UNAVAILABLE",
+        StatusCode::FORBIDDEN => "ACCESS_DENIED",
+        StatusCode::TOO_MANY_REQUESTS => "RESOURCE_EXHAUSTED",
+        _ => "UNAUTHENTICATED",
+    };
+    refusal.with_bearer_challenge(fs_error(refusal.status, code, refusal.message))
+}
+
+/// Who sent the request, before it takes a place on the relay.
+async fn identify(
     state: &HttpState,
     headers: &HeaderMap,
+) -> Result<tunnel_catalog::ValidatedClaims, Response> {
+    let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
+        return Err(fs_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "BACKEND_UNAVAILABLE",
+            "catalog unavailable",
+        ));
+    };
+    oidc.identify(bearer(headers))
+        .await
+        .map_err(|error| refused_credential(&error))
+}
+
+async fn admit(
+    state: &HttpState,
+    claims: tunnel_catalog::ValidatedClaims,
     device: &str,
     service: &str,
 ) -> Result<Admitted, Response> {
@@ -290,26 +321,9 @@ async fn admit(
         ));
     };
     let validated = oidc
-        .authenticate_for_scope(
-            &**catalog,
-            bearer(headers),
-            None,
-            crate::FS_SESSION_OPERATION,
-        )
+        .resolve_for_scope(&**catalog, claims, None, crate::FS_SESSION_OPERATION)
         .await
-        .map_err(|error| {
-            // M6-C53: the same classification, status and message as every
-            // other route, in this contract's code vocabulary.  Before it,
-            // every refusal here said no token was sent.
-            let refusal = super::classify_consumer_refusal(&error);
-            super::log_consumer_refusal("fs", &refusal);
-            let code = match refusal.status {
-                StatusCode::SERVICE_UNAVAILABLE => "BACKEND_UNAVAILABLE",
-                StatusCode::FORBIDDEN => "ACCESS_DENIED",
-                _ => "UNAUTHENTICATED",
-            };
-            refusal.with_bearer_challenge(fs_error(refusal.status, code, refusal.message))
-        })?;
+        .map_err(|error| refused_credential(&error))?;
     let device_id = parse_uuid(device).map_err(|()| {
         // A nonexistent and an undiscoverable export get the same external
         // answer, so a 404 discloses nothing about which it was.
@@ -491,6 +505,10 @@ async fn serve_descriptor(
     device: String,
     service: String,
 ) -> Response {
+    let claims = match identify(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
     let Ok(_permit) = state.admission.clone().try_acquire_owned() else {
         return fs_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -498,11 +516,7 @@ async fn serve_descriptor(
             "admission capacity exhausted",
         );
     };
-    let admitted = match timeout(
-        ADMISSION_TIMEOUT,
-        admit(&state, &headers, &device, &service),
-    )
-    .await
+    let admitted = match timeout(ADMISSION_TIMEOUT, admit(&state, claims, &device, &service)).await
     {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(response)) => return response,
@@ -579,6 +593,10 @@ async fn upgrade_session(
             "the agent-tunnel.9p.v1 subprotocol is required",
         );
     }
+    let claims = match identify(&state, &headers).await {
+        Ok(claims) => claims,
+        Err(response) => return response,
+    };
     let Ok(permit) = state.admission.clone().try_acquire_owned() else {
         return fs_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -586,11 +604,7 @@ async fn upgrade_session(
             "admission capacity exhausted",
         );
     };
-    let admitted = match timeout(
-        ADMISSION_TIMEOUT,
-        admit(&state, &headers, &device, &service),
-    )
-    .await
+    let admitted = match timeout(ADMISSION_TIMEOUT, admit(&state, claims, &device, &service)).await
     {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(response)) => return response,

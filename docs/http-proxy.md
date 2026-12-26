@@ -297,7 +297,8 @@ in-flight response.
   candidate has a free slot, the call [waits briefly](#when-an-exit-is-full).
   After that the relay returns HTTP 429 with `ADMISSION_LIMIT`
   and `not_dispatched`. A full relay can also reject the request at its
-  global limit. Each relay tracks its own slots. This check cannot predict
+  global limit. It checks the token's signature first, so a request without a
+  valid token gets `401` there too and takes no slot. Each relay tracks its own slots. This check cannot predict
   a later refusal at a remote owner, on the stream or at the destination.
 - Each relay keeps up to 1,024 independent round-robin positions. A restart
   or eviction resets the position. Sessions, grants and bearer tokens are

@@ -131,7 +131,7 @@ pub(crate) fn bearer_challenge(
         | OidcError::ClaimsRejected
         | OidcError::UnknownConsumer => Some("invalid_token"),
         OidcError::InsufficientScope => Some("insufficient_scope"),
-        OidcError::Catalog(_) | OidcError::InvalidConfiguration => return None,
+        OidcError::Catalog(_) | OidcError::InvalidConfiguration | OidcError::Busy => return None,
     };
     let mut parameters = Vec::new();
     if let Some(code) = error_code {

@@ -3031,6 +3031,30 @@ async fn owner_route(
     Ok(Some((peer, route)))
 }
 
+/// M3-11: a refused credential names the protected-resource metadata, so a
+/// standard MCP client can discover how to authenticate. The refusal itself is
+/// the one every route gives.
+fn refused_credential(
+    error: &OidcError,
+    exports: &HttpForwardExports,
+    oidc: &tunnel_catalog::OidcVerifier,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> Response {
+    let mut response = consumer_authentication_response(error, "http-forward");
+    if let Some(challenge) = authorization::bearer_challenge(
+        authorization::resource_origin(exports, headers, uri).as_deref(),
+        &authorization::resource_path(exports, uri),
+        error,
+        &authorization::scopes_supported(oidc),
+    ) {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, challenge);
+    }
+    response
+}
+
 async fn http_forward_route_inner(
     state: HttpState,
     mut request: Request,
@@ -3057,9 +3081,6 @@ async fn http_forward_route_inner(
             "not_dispatched",
         );
     }
-    let Ok(mut permit) = state.admission.clone().try_acquire_owned() else {
-        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
-    };
     let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
         return gateway_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3073,6 +3094,15 @@ async fn http_forward_route_inner(
     let authorization = match &addressed {
         Some(addressed) => Cow::Owned(format!("Bearer {}", addressed.bearer)),
         None => Cow::Borrowed(bearer(headers)),
+    };
+    // The caller is known before the call takes a place here, so a request
+    // without a valid token never holds one.
+    let claims = match oidc.identify(&authorization).await {
+        Ok(claims) => claims,
+        Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
+    };
+    let Ok(mut permit) = state.admission.clone().try_acquire_owned() else {
+        return admission_limit_response(ADMISSION_LIMIT_RETRY_AFTER_MS);
     };
     // Parse the selector once. Keep malformed-target errors behind the
     // bearer challenge. Only a scoped and verified request can combine the
@@ -3119,7 +3149,7 @@ async fn http_forward_route_inner(
                     operation: crate::HTTP_FORWARD_OPERATION,
                     owner: state.peer.is_some(),
                 };
-                oidc.authenticate_for_service(&**catalog, &authorization, None, query)
+                oidc.resolve_for_service(&**catalog, claims, None, query)
                     .await
             }
             (
@@ -3140,42 +3170,20 @@ async fn http_forward_route_inner(
                 let query = tunnel_catalog::ServiceQuery::Group(
                     super::exit_node_group::group_query(*service_id, *group, *workload, &caps),
                 );
-                let verify = oidc.authenticate_for_service(&**catalog, &authorization, None, query);
+                let verify = oidc.resolve_for_service(&**catalog, claims, None, query);
                 match budget.run(verify).await {
                     Ok(auth) => auth,
                     Err(response) => return response,
                 }
             }
             _ => oidc
-                .authenticate_for_scope(
-                    &**catalog,
-                    &authorization,
-                    None,
-                    crate::HTTP_FORWARD_OPERATION,
-                )
+                .resolve_for_scope(&**catalog, claims, None, crate::HTTP_FORWARD_OPERATION)
                 .await
                 .map(|v| (v, None)),
         };
     let (validated, read) = match authentication {
         Ok(value) => value,
-        Err(error) => {
-            // M3-11: a refused credential names the protected-resource
-            // metadata, so a standard MCP client can discover how to
-            // authenticate.  The refusal itself is unchanged.
-            let mut response = consumer_authentication_response(&error, "http-forward");
-            let origin = authorization::resource_origin(&exports, headers, request.uri());
-            if let Some(challenge) = authorization::bearer_challenge(
-                origin.as_deref(),
-                &authorization::resource_path(&exports, request.uri()),
-                &error,
-                &authorization::scopes_supported(oidc),
-            ) {
-                response
-                    .headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, challenge);
-            }
-            return response;
-        }
+        Err(error) => return refused_credential(&error, &exports, oidc, headers, request.uri()),
     };
     let (pinned, candidates) = match (proxy.as_ref().map(|(t, _)| t.selector), group_budget, read) {
         (_, _, None) => (None, None),

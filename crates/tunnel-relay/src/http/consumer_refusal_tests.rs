@@ -147,6 +147,10 @@ impl CapturedLog {
 }
 
 async fn start() -> (std::net::SocketAddr, Signer) {
+    start_with(RelayLimits::default()).await
+}
+
+async fn start_with(limits: RelayLimits) -> (std::net::SocketAddr, Signer) {
     let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC signing key");
     let approved = ApprovedJwk::from_ed25519_der(KID, key.public_key_raw()).expect("approved key");
     let config = OidcConfig::new(ISSUER, [AUDIENCE.to_owned()], vec![approved]).expect("config");
@@ -182,7 +186,6 @@ async fn start() -> (std::net::SocketAddr, Signer) {
         .await
         .expect("seed catalog");
     let options = RelayOptions::new(oidc.clone());
-    let limits = RelayLimits::default();
     let handle = RelayHandle::spawn(options, catalog.clone());
     let router = consumer_router_with_peer_and_barriers(
         handle.clone(),
@@ -527,6 +530,7 @@ async fn every_route_gives_each_refusal_cause_one_status_and_one_truthful_messag
         assert!(challenges.is_empty(), "{path}: {challenges:?}");
     }
     let _ = std::io::stderr().flush();
+    a_request_without_a_valid_token_takes_no_place_on_the_relay().await;
 }
 
 /// Review of M6-C53: a verifier configuration fault is the relay's, not the
@@ -551,4 +555,71 @@ fn credential_stage_refusal_lines_are_rate_limited_per_stage() {
         .count();
     assert_eq!(written, 4);
     assert!(super::log_consumer_refusal_with(&limiter, "unit", &token));
+}
+
+/// A relay with no place left still tells a request without a valid token so.
+/// It means that such a request never takes a place, and never stands in line
+/// for one: only a caller whose token is signed is told that the relay is full.
+///
+/// It runs at the end of the test above, not beside it: refusal lines are
+/// limited for the whole process, and that test reads each of its own.
+async fn a_request_without_a_valid_token_takes_no_place_on_the_relay() {
+    let (address, signer) = start_with(RelayLimits {
+        max_pending_operations: 0,
+        ..RelayLimits::default()
+    })
+    .await;
+    let bearer = |subject, expires_in| {
+        format!(
+            "Bearer {}",
+            signer.token(subject, expires_in, "echo:invoke http:invoke fs:connect")
+        )
+    };
+    let known = bearer(KNOWN_SUBJECT, 300);
+    let expired = bearer(KNOWN_SUBJECT, -600);
+    let mut forged = known.clone().into_bytes();
+    let middle = forged.len() - 20;
+    forged[middle] = if forged[middle] == b'A' { b'B' } else { b'A' };
+    let forged = String::from_utf8(forged).expect("ASCII token");
+    for (route, head) in routes() {
+        for (cause, authorization) in [
+            ("no token", None),
+            ("garbage", Some("Bearer not-a-jwt")),
+            ("forged", Some(forged.as_str())),
+            ("expired", Some(expired.as_str())),
+        ] {
+            let (status, body, challenges) = send(address, &head, authorization).await;
+            assert_eq!(status, 401, "{route}/{cause}: {body}");
+            assert_eq!(challenges.len(), 1, "{route}/{cause}: {challenges:?}");
+        }
+        // Twice: the second time this token is remembered.
+        for _ in 0..2 {
+            let (status, body, challenges) = send(address, &head, Some(&known)).await;
+            let (code, _) = code_and_message(&body);
+            assert_eq!(status, 429, "{route}: {body}");
+            assert!(
+                matches!(code.as_str(), "ADMISSION_LIMIT" | "RESOURCE_EXHAUSTED"),
+                "{route}: {body}"
+            );
+            assert!(challenges.is_empty(), "{route}: {challenges:?}");
+        }
+    }
+}
+
+/// A full line for signature checks says "come again" and nothing about the
+/// token.
+#[tokio::test]
+async fn a_token_that_found_no_turn_for_its_check_is_not_called_invalid() {
+    use axum::http::{StatusCode, header};
+    let response =
+        super::consumer_authentication_response(&tunnel_catalog::OidcError::Busy, "unit-test");
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().contains_key(header::RETRY_AFTER));
+    assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(body["code"], "ADMISSION_LIMIT");
+    assert_eq!(body["execution"], "not_dispatched");
 }
