@@ -21,7 +21,7 @@ use rcgen::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     sync::{Notify, watch},
     task::JoinHandle,
     time::{Instant, sleep, timeout},
@@ -208,6 +208,13 @@ impl Server {
                             let _ = released.wait_for(|released| *released).await;
                             Ok(())
                         }
+                        "/after" => {
+                            // Not done yet when its whole answer is out.
+                            let result = echo(stream).await;
+                            held.notify_one();
+                            let _ = released.wait_for(|released| *released).await;
+                            result
+                        }
                         "/cancel" => {
                             stream.cancel();
                             Ok(())
@@ -363,6 +370,41 @@ impl Wire {
         });
         Ok(Self { address, seen, cut })
     }
+}
+
+/// A TCP forwarder that takes little at once from the server, and for a while
+/// nothing at all once it has brought `until` bytes.
+async fn halting(server: SocketAddr, until: usize, pause: Duration) -> TestResult<SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let socket = TcpSocket::new_v4().expect("socket");
+            socket.set_recv_buffer_size(8 * 1024).expect("small buffer");
+            let Ok(far) = socket.connect(server).await else {
+                continue;
+            };
+            let (mut near_read, mut near_write) = near.into_split();
+            let (mut far_read, mut far_write) = far.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut near_read, &mut far_write).await;
+            });
+            tokio::spawn(async move {
+                let mut buffer = vec![0_u8; 8 * 1024];
+                let mut brought = 0;
+                while let Ok(length @ 1..) = far_read.read(&mut buffer).await {
+                    if brought < until && brought + length >= until {
+                        sleep(pause).await;
+                    }
+                    brought += length;
+                    if near_write.write_all(&buffer[..length]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    Ok(address)
 }
 
 /// The UDP side of a [`Wire`], for one client. It can go silent as well.
@@ -716,6 +758,63 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
         if let Some(successor) = successor {
             successor.stop().await?;
         }
+    }
+    Ok(())
+}
+
+/// The answer of a request that was admitted is on its way when the link stands
+/// still. The peer goes on granting room for more, and once the socket is
+/// closed that throws away what the network has not taken yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_planned_stop_waits_for_a_link_that_stands_still() -> TestResult {
+    // The client grants more room about every 192 KiB. Its last grant arrives
+    // when the server has long written everything.
+    const ANSWER: usize = 600 * 1024;
+    const PAUSE: Duration = Duration::from_millis(2_500);
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    for carrier in TCP {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let address = halting(server.tcp, ANSWER - 80 * 1024, PAUSE).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let body = vec![7; ANSWER];
+        let answer = async {
+            let answer = timeout(PATIENCE, exchange(&client, address, "/hold", &body)).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(answer.map(|answer| answer.len()))
+        };
+        let stop = async {
+            timeout(PATIENCE, server.held.notified()).await?;
+            server.planned.cancel();
+            server.release.send_replace(true);
+            Ok(())
+        };
+        let (answer, ()) = tokio::try_join!(answer, stop)?;
+        assert!(matches!(answer, Ok(ANSWER)), "{carrier}: {answer:?}");
+        let ended = timeout(PATIENCE, server.task).await??;
+        assert!(ended.is_ok(), "{carrier}: {ended:?}");
+    }
+    Ok(())
+}
+
+/// The other relay has its whole answer and closes the connection, as it was
+/// asked to, before this one has let go of the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_leaves_first_during_a_planned_stop_is_no_failure() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    for carrier in PeerCarrier::ALL {
+        let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+        let answer = exchange(&client, server.address(carrier), "/after", b"whole");
+        assert_eq!(timeout(PATIENCE, answer).await??, b"whole", "{carrier}");
+        timeout(PATIENCE, server.held.notified()).await?;
+        server.planned.cancel();
+        sleep(Duration::from_millis(300)).await;
+        server.release.send_replace(true);
+        let ended = timeout(PATIENCE, server.task).await??;
+        assert!(ended.is_ok(), "{carrier}: {ended:?}");
     }
     Ok(())
 }
