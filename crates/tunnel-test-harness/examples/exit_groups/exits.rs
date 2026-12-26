@@ -342,8 +342,10 @@ pub async fn register(
                         options,
                         &directory,
                         &ca,
-                        origins[n % origins.len()],
-                        others.get(n).map(|port| (group.other, *port)),
+                        (
+                            origins[n % origins.len()],
+                            others.get(n).map(|port| (group.other, *port)),
+                        ),
                         ports[n % ports.len()],
                     )
                 })
@@ -411,8 +413,7 @@ fn record(
     options: &Options,
     directory: &std::path::Path,
     ca: &std::path::Path,
-    origin: u16,
-    other: Option<(Uuid, u16)>,
+    (origin, other): (u16, Option<(Uuid, u16)>),
     port: u16,
 ) -> Outcome<(Row, Arc<Exit>)> {
     let device = Uuid::new_v4();
