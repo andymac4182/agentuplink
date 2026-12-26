@@ -89,6 +89,10 @@ impl Holder {
                 };
                 let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
                 if exit.sessions.swap(sessions, Relaxed) != sessions {
+                    if exit.ready.load(Relaxed) {
+                        // It was away for less than the time between reports.
+                        exit.went(now);
+                    }
                     exit.came(now);
                 }
                 exit.errors.store(errors, Relaxed);
