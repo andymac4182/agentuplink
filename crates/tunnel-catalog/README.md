@@ -62,10 +62,11 @@ with a typed conflict, so a Redis restart, restore or promotion remains an
 operator recovery event rather than a silent resume. Redis pub/sub is not part
 of the authority path.
 
-The catalog opens seven physical lanes to the primary: one catalog lane for
-owner claim/release, tickets, membership and fixture pipelines; four
-authorization lanes for `authorize`; and two maintenance lanes for the
-relay's per-session `resolve_device` re-checks and `renew_owner` renewals.
+The catalog opens eleven physical lanes to the primary: one catalog lane for
+tickets, membership and fixture pipelines; four authorization lanes for
+`authorize`; two maintenance lanes for the relay's per-session
+`resolve_device` re-checks and `renew_owner` renewals; and four owner lanes
+for owner claim/release, where everything about one device takes the same.
 A lane actor handles admission and connection bookkeeping. A caller gets
 two seconds for admission, including any wait for a reconnect or probe.
 The authority has a separate two seconds to reply once a command is

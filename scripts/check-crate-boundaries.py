@@ -28,7 +28,10 @@ LOCK = ROOT / "Cargo.lock"
 WORKSPACE_MANIFEST = ROOT / "Cargo.toml"
 TOOLCHAIN_FILE = ROOT / "rust-toolchain.toml"
 VENDOR = ROOT / "vendor"
-PATCHES = ("h3", "h3-quinn", "quinn-proto")
+# Our patched copies in `vendor/`, each with its exact version.
+PATCHES = {"h3": "0.0.9", "h3-quinn": "0.0.12", "quinn-proto": "0.11.19"}
+# A relay's WebSocket. `tokio-tungstenite` 0.30 brings its own beside it.
+WEBSOCKET_PATCH = {"tungstenite": "0.29.0"}
 TREE_LINE = re.compile(r"^(\d+)([A-Za-z0-9_-]+) v\S+")
 
 
@@ -44,7 +47,7 @@ class Fixture:
     direct: dict[str, frozenset[str]]
     present: dict[str, frozenset[str]]
     forbidden: dict[str, frozenset[str]]
-    patches: bool = False
+    patches: dict[str, str] = field(default_factory=dict)
     features: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
@@ -236,7 +239,7 @@ FIXTURES = (
             package: names("axum", "tunnel-relay", "tunnel-transport", "tunnel-cua-fixture")
             for package in ("tunnel-exit-node", "tunnel-masque")
         },
-        patches=True,
+        patches=PATCHES,
         features={"tunnel-exit-node": ("masque",)},
     ),
     Fixture(
@@ -274,7 +277,7 @@ FIXTURES = (
         {"tunnel-relay": names("tunnel-transport", "tunnel-fs-ninep", "tunnel-masque")},
         {"tunnel-relay": names(*PATCHES)},
         {"tunnel-relay": names("tunnel-fs-provider", "tunnel-fs-host", "tunnel-device-key")},
-        patches=True,
+        patches=PATCHES | WEBSOCKET_PATCH,
     ),
     Fixture(
         "m0-24-caller-consumer",
@@ -361,7 +364,7 @@ def manifest(fixture: Fixture) -> str:
         lines.append(f"{name} = {{ path = {path}, features = {features} }}")
     if fixture.patches:
         lines += ["", "[patch.crates-io]"] + [
-            f'{name} = {{ path = {json.dumps(str(VENDOR / name))} }}' for name in PATCHES
+            f'{name} = {{ path = {json.dumps(str(VENDOR / name))} }}' for name in fixture.patches
         ]
     return "\n".join(lines) + "\n"
 
@@ -413,16 +416,19 @@ def check_fixture(
             if present:
                 raise GateError(f"{fixture.name}: {package} reached forbidden dependencies {sorted(present)}")
 
-        if fixture.patches:
-            for name in PATCHES:
-                resolved_paths = {
-                    Path(package["manifest_path"]).resolve()
-                    for package in document["packages"]
-                    if package["name"] == name
-                }
-                expected = (VENDOR / name / "Cargo.toml").resolve()
-                if resolved_paths != {expected}:
-                    raise GateError(f"{fixture.name}: {name} resolved from {sorted(resolved_paths)}, expected {expected}")
+        # Exactly these, so any other patched copy fails too.  A registry
+        # copy that the repository's lock does not record failed as drift.
+        vendored = {
+            (package["name"], package["version"], str(Path(package["manifest_path"]).resolve()))
+            for package in document["packages"]
+            if package["source"] is None and Path(package["manifest_path"]).resolve().is_relative_to(VENDOR)
+        }
+        expected = {
+            (name, version, str((VENDOR / name / "Cargo.toml").resolve()))
+            for name, version in fixture.patches.items()
+        }
+        if vendored != expected:
+            raise GateError(f"{fixture.name}: patched crates {sorted(vendored)}, expected {sorted(expected)}")
 
         if compile_fixture:
             args = ["check", "--locked", "--offline", "--manifest-path", str(root / "Cargo.toml")]
