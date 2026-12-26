@@ -30,8 +30,9 @@ use uuid::Uuid;
 use crate::{Arguments, DOMAIN, Exit, Failure, Fleet, Kind, TENANT};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Callers come from this many addresses, as people do.
-const NETWORKS: usize = 32;
+/// Callers come from this many addresses, as people do, when the relay is on
+/// this computer. Otherwise `--sources` names the addresses they have.
+const NETWORKS: u8 = 32;
 /// Requests that share one HTTP/2 connection.
 const PER_CONNECTION: usize = 32;
 
@@ -44,6 +45,7 @@ enum Target {
 
 struct Load {
     fleet: Fleet,
+    sources: Vec<Ipv4Addr>,
     targets: Vec<Target>,
     up: Bytes,
     down: usize,
@@ -66,16 +68,19 @@ struct Results {
 type Secured = TokioIo<tokio_rustls::client::TlsStream<TcpStream>>;
 
 async fn dial(
+    load: &Load,
     tls: &Arc<rustls::ClientConfig>,
     name: String,
     port: u16,
     from: usize,
 ) -> Result<Secured, Failure> {
     let socket = TcpSocket::new_v4()?;
-    let from = u8::try_from(from % NETWORKS)? + 1;
-    socket.bind(SocketAddr::from((Ipv4Addr::new(127, 0, 9, from), 0)))?;
+    if !load.sources.is_empty() {
+        let source = load.sources[from % load.sources.len()];
+        socket.bind(SocketAddr::from((source, 0)))?;
+    }
     let socket = socket
-        .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .connect(SocketAddr::from((load.fleet.host, port)))
         .await?;
     socket.set_nodelay(true)?;
     let name = ServerName::try_from(name)?;
@@ -122,7 +127,7 @@ impl Caller {
                     Some(sender) if !sender.is_closed() => sender,
                     public => {
                         let name = format!("relay.{DOMAIN}");
-                        let socket = dial(&load.http1, name, port, self.index).await?;
+                        let socket = dial(load, &load.http1, name, port, self.index).await?;
                         let (sender, connection) = http1::handshake(socket).await?;
                         tokio::spawn(connection);
                         public.insert(sender)
@@ -151,6 +156,7 @@ async fn connect_http2(
     index: usize,
 ) -> Result<http2::SendRequest<Full<Bytes>>, Failure> {
     let socket = dial(
+        load,
         &load.http2,
         "localhost".into(),
         load.fleet.consumer_port,
@@ -238,8 +244,17 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
         tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&ca, &[protocol])
             .map_err(|error| error.to_string())
     };
+    let fleet = arguments.fleet()?;
+    let sources = match arguments.get("sources", String::new())?.as_str() {
+        "" if fleet.host.is_loopback() => (1..=NETWORKS)
+            .map(|n| Ipv4Addr::new(127, 0, 9, n))
+            .collect(),
+        "" => Vec::new(),
+        some => some.split(',').map(str::parse).collect::<Result<_, _>>()?,
+    };
     let load = Arc::new(Load {
-        fleet: arguments.fleet()?,
+        fleet,
+        sources,
         targets: targets(arguments)?,
         up: vec![0; up].into(),
         down: arguments.get("down", 256)?,

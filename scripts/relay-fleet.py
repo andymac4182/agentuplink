@@ -13,6 +13,10 @@ T3's connectors look up the fleet's names, so the computer has to know them:
   echo '127.0.0.1 home.fleet.test relay.fleet.test' >> /etc/hosts
 
 Each step prints one line of JSON. docs/relay-capacity.md says what they mean.
+
+With --relay-ssh the relay and its Redis run on another computer, which has the
+same checkout and builds at the same paths; the exits, the callers and the
+service stay here. docs/capacity-ec2-run.md does that on two rented servers.
 """
 
 import argparse
@@ -60,6 +64,10 @@ def arguments():
     parser.add_argument("--program", type=Path, default=ROOT / "target/release/examples/relay_fleet")
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
+    parser.add_argument("--relay-ssh", default="", help="run the relay there, like ubuntu@10.0.0.5")
+    parser.add_argument("--host", default="127.0.0.1", help="the relay's address, private to the two computers")
+    parser.add_argument("--sources", default="", help="addresses of this computer that callers use, comma separated")
+    parser.add_argument("--relay-side", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -72,27 +80,33 @@ def usage(pid):
         "mib": int(status["VmRSS"].split()[0]) / 1024,
         "peak_mib": int(status["VmHWM"].split()[0]) / 1024,
         "files": len(os.listdir(f"/proc/{pid}/fd")),
-        "threads": int(status["Threads"]),
     }
 
 
-class Fleet:
+def machine():
+    """Seconds that this computer's processors worked, the system's own included."""
+    fields = [int(it) for it in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
+    return {"cpu": (sum(fields) - fields[3] - fields[4]) / TICK}
+
+
+class Side:
+    """The programs that this script started on one computer."""
+
     def __init__(self, options, directory):
         self.options = options
         self.directory = directory
         self.logs = options.log or directory / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
         self.children = []
-        self.exits = []
-        self.relay = None
 
     def spawn(self, name, command, **more):
         log = open(self.logs / f"{name}.log", "ab")
-        child = subprocess.Popen([str(it) for it in command], stderr=log, stdout=more.pop("stdout", log), **more)
+        child = subprocess.Popen([str(it) for it in command], stderr=log, stdout=more.pop("stdout", log),
+                                 stdin=subprocess.DEVNULL, **more)
         self.children.append(child)
         return child
 
-    def program(self, *words, **more):
+    def program(self, *words):
         return [self.options.program, words[0], "--dir", self.directory, *words[1:]]
 
     def run(self, *words):
@@ -101,24 +115,38 @@ class Fleet:
             raise SystemExit(f"{words[0]}: {done.stderr[-2000:]}")
         return done.stdout
 
-    def report(self, step, **values):
-        line = json.dumps({"step": step, **values})
-        print(line, flush=True)
-        if self.options.out:
-            with open(self.options.out, "a") as out:
-                out.write(line + "\n")
+    def until(self, ready, seconds, what):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if ready():
+                return
+            for child in self.children:
+                if child.poll() is not None and child.returncode:
+                    raise SystemExit(f"a program ended while waiting for {what}: {child.args[:2]}; see {self.logs}")
+            time.sleep(0.1)
+        raise SystemExit(f"no {what} after {seconds} s; see {self.logs}")
+
+    def stop(self):
+        for child in reversed(self.children):
+            if child.poll() is None:
+                child.kill()
+        for child in self.children:
+            child.wait()
+
+
+class RelaySide(Side):
+    """The relay and its Redis."""
 
     def prepare(self):
-        self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n")
+        self.run("prepare", "--step", "files", "--host", self.options.host,
+                 "--settings", self.options.settings + "\n")
         self.plan = json.loads((self.directory / "plan.json").read_text())
         self.redis = self.spawn("redis", ["redis-server", self.directory / "redis/redis.conf"])
         self.until(lambda: self.redis_command("PING") == "PONG", 10, "Redis")
         started = time.monotonic()
         counts = [word for kind in KINDS for word in (f"--{kind}", str(getattr(self.options, kind)))]
         self.run("prepare", "--step", "catalog", *counts)
-        self.report("prepared", seconds=round(time.monotonic() - started, 1))
-        self.origin = self.spawn("origin", self.program("origin"))
-        self.start_relay()
+        return round(time.monotonic() - started, 1)
 
     def redis_command(self, *words):
         """One command on a connection of its own, without a client library."""
@@ -138,37 +166,120 @@ class Fleet:
         except OSError:
             return ""
 
-    def redis_counters(self):
-        info = self.redis_command("INFO")
-        values = dict(line.split(":", 1) for line in info.splitlines() if ":" in line and line[0] != "#")
-        return {"commands": int(values["total_commands_processed"]), "mib": int(values["used_memory"]) / 2**20}
-
-    def until(self, ready, seconds, what):
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if ready():
-                return
-            for child in self.children:
-                if child.poll() is not None and child.returncode:
-                    raise SystemExit(f"a program ended while waiting for {what}: {child.args[:2]}; see {self.logs}")
-            time.sleep(0.1)
-        raise SystemExit(f"no {what} after {seconds} s; see {self.logs}")
-
     def start_relay(self):
         environment = {**os.environ, "RUST_LOG": os.environ.get("RELAY_LOG", "warn")}
-        started = time.monotonic()
         self.relay = self.spawn("relay", [self.options.relay, "serve", "--config", self.directory / "relay.toml"],
                                 env=environment)
         port = json.loads((self.directory / "fleet.json").read_text())["public_port"]
 
         def listening():
             with contextlib.suppress(OSError):
-                socket.create_connection(("127.0.0.1", port), 1).close()
+                socket.create_connection((self.options.host, port), 1).close()
                 return True
             return False
 
         self.until(listening, 60, "relay")
-        return time.monotonic() - started
+
+    def running(self):
+        return self.relay.poll() is None
+
+    def end_relay(self, how):
+        self.relay.send_signal(signal.SIGKILL if how == "kill" else signal.SIGTERM)
+        self.relay.wait()
+        self.children.remove(self.relay)
+
+    def sample(self):
+        info = self.redis_command("INFO")
+        values = dict(line.split(":", 1) for line in info.splitlines() if ":" in line and line[0] != "#")
+        return {
+            "at": time.monotonic(),
+            "relay": usage(self.relay.pid),
+            "redis": usage(self.redis.pid),
+            "relay_machine": machine(),
+            "counters": {"commands": int(values["total_commands_processed"]),
+                         "mib": int(values["used_memory"]) / 2**20},
+        }
+
+
+def serve_relay_side():
+    """Do what the other computer asks, one line of JSON for each call."""
+    asked = json.loads(sys.stdin.readline())
+    options = argparse.Namespace(**asked["options"])
+    options.relay, options.program = Path(options.relay), Path(options.program)
+    directory = Path(asked["directory"])
+    directory.mkdir(mode=0o700)
+    options.log = Path.home() / "relay-fleet-logs"
+    side = RelaySide(options, directory)
+    try:
+        print(json.dumps({"result": None}), flush=True)
+        for line in sys.stdin:
+            name, words = json.loads(line)
+            try:
+                answer = {"result": getattr(side, name)(*words)}
+            except SystemExit as error:
+                answer = {"error": str(error)}
+            print(json.dumps(answer), flush=True)
+    finally:
+        side.stop()
+        shutil.rmtree(directory)
+
+
+class FarRelaySide:
+    """[`RelaySide`] on another computer, through one ssh session."""
+
+    def __init__(self, options, directory):
+        self.ssh = ["ssh", "-o", "BatchMode=yes", options.relay_ssh]
+        self.directory = directory
+        self.process = subprocess.Popen([*self.ssh, "python3", str(Path(__file__).resolve()), "--relay-side"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        plain = {name: str(value) if isinstance(value, Path) else value for name, value in vars(options).items()}
+        self.ask({"directory": str(directory), "options": plain})
+
+    def ask(self, what):
+        self.process.stdin.write(json.dumps(what) + "\n")
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        if not line:
+            raise SystemExit("the relay's computer went away")
+        answer = json.loads(line)
+        if "error" in answer:
+            raise SystemExit(answer["error"])
+        return answer["result"]
+
+    def __getattr__(self, name):
+        return lambda *words: self.ask([name, words])
+
+    def prepare(self):
+        seconds = self.ask(["prepare", []])
+        pack = subprocess.Popen([*self.ssh, "tar", "-C", str(self.directory), "--exclude=./redis", "--exclude=./state",
+                                 "--exclude=./logs", "-cf", "-", "."], stdout=subprocess.PIPE)
+        subprocess.run(["tar", "-C", str(self.directory), "-xf", "-"], stdin=pack.stdout, check=True)
+        if pack.wait():
+            raise SystemExit("could not copy the fleet's files")
+        return seconds
+
+    def stop(self):
+        self.process.stdin.close()
+        self.process.wait()
+
+
+class Fleet(Side):
+    def __init__(self, options, directory):
+        super().__init__(options, directory)
+        self.exits = []
+        self.relay = (FarRelaySide if options.relay_ssh else RelaySide)(options, directory)
+
+    def report(self, step, **values):
+        line = json.dumps({"step": step, **values})
+        print(line, flush=True)
+        if self.options.out:
+            with open(self.options.out, "a") as out:
+                out.write(line + "\n")
+
+    def prepare(self):
+        self.report("prepared", seconds=self.relay.prepare())
+        self.origin = self.spawn("origin", self.program("origin"))
+        self.relay.start_relay()
 
     def counts(self):
         """The newest line of every process that holds exits."""
@@ -209,7 +320,7 @@ class Fleet:
         while (counts := self.counts()).get("ready", 0) < target:
             if counts.get("ready", 0) > ready:
                 ready, at = counts["ready"], time.monotonic()
-            if time.monotonic() - at > 45 or self.relay.poll() is not None:
+            if time.monotonic() - at > 45 or not self.relay.running():
                 break
             time.sleep(0.25)
         self.report("connected", wanted=target, took=round(time.monotonic() - started, 1), exits=self.counts(),
@@ -219,31 +330,30 @@ class Fleet:
     def snapshot(self):
         exits = [usage(child.pid) for child, _, _ in self.exits if child.poll() is None]
         return {
-            "at": time.monotonic(),
-            "relay": usage(self.relay.pid),
-            "redis": usage(self.redis.pid),
-            "counters": self.redis_counters(),
+            **self.relay.sample(),
+            "here": time.monotonic(),
+            "load_machine": machine(),
             "exits": {name: sum(one[name] for one in exits) for name in ("cpu", "mib", "files")},
         }
 
     @staticmethod
     def compare(before, after):
-        seconds = after["at"] - before["at"]
-
-        def rate(name):
-            return round((after[name]["cpu"] - before[name]["cpu"]) / seconds, 3)
+        def rate(name, clock="at"):
+            return round((after[name]["cpu"] - before[name]["cpu"]) / (after[clock] - before[clock]), 3)
 
         return {
             "relay_mib": round(after["relay"]["mib"]),
             "relay_peak_mib": round(after["relay"]["peak_mib"]),
             "relay_cores": rate("relay"),
             "relay_files": after["relay"]["files"],
+            "relay_machine_cores": rate("relay_machine"),
             "redis_cores": rate("redis"),
             "redis_mib": round(after["counters"]["mib"]),
             "redis_commands_per_second": round(
-                (after["counters"]["commands"] - before["counters"]["commands"]) / seconds),
-            "exits_cores": rate("exits"),
+                (after["counters"]["commands"] - before["counters"]["commands"]) / (after["at"] - before["at"])),
+            "exits_cores": rate("exits", "here"),
             "exits_mib": round(after["exits"]["mib"]),
+            "load_machine_cores": rate("load_machine", "here"),
         }
 
     def idle(self):
@@ -264,7 +374,8 @@ class Fleet:
                 words = [word for kind, count in counts.items() for word in (f"--{kind}", count)]
                 result = json.loads(self.run("call", *words, "--rate", rate, "--up", up, "--down", down,
                                              "--seconds", self.options.call_seconds,
-                                             "--callers", self.options.callers))
+                                             "--callers", self.options.callers,
+                                             "--sources", self.options.sources))
                 after = self.counts()
                 self.report("calls", spread=spread, **result, lost=after["losses"] - counted["losses"],
                             **self.compare(before, self.snapshot()))
@@ -287,11 +398,9 @@ class Fleet:
         target = sum(held.values())
         connects = self.counts()["connects"]
         started = time.monotonic()
-        self.relay.send_signal(signal.SIGKILL if self.options.restart == "kill" else signal.SIGTERM)
-        self.relay.wait()
-        self.children.remove(self.relay)
+        self.relay.end_relay(self.options.restart)
         ended = time.monotonic() - started
-        self.start_relay()
+        self.relay.start_relay()
         serving = time.monotonic() - started
         before, back = self.snapshot(), {}
         while time.monotonic() - started < self.options.restart_seconds:
@@ -307,17 +416,16 @@ class Fleet:
                     back_seconds=back, exits=self.counts(), **self.compare(before, self.snapshot()))
 
     def stop(self):
-        for child in reversed(self.children):
-            if child.poll() is None:
-                child.kill()
-        for child in self.children:
-            child.wait()
+        super().stop()
+        self.relay.stop()
 
 
 def main():
     options = arguments()
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    if options.relay_side:
+        return serve_relay_side()
     directory = Path(tempfile.mkdtemp(prefix="relay-fleet-"))
     fleet = Fleet(options, directory)
     try:
@@ -329,7 +437,7 @@ def main():
             wanted = {kind: round(getattr(options, kind) * float(step)) for kind in KINDS}
             whole = fleet.grow(wanted, held)
             held = wanted
-            if fleet.relay.poll() is not None:
+            if not fleet.relay.running():
                 raise SystemExit("the relay ended")
             fleet.idle()
             fleet.call(held)

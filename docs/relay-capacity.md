@@ -217,4 +217,5 @@ scripts/relay-fleet.py --ws 4400 --h2 1000 --h3 10200 --t3 4400 --rate 180 \
 JSON: `slowest_second` is the least number of answers in a whole second, and
 `back_seconds` says when each part of the exits was back. 20,000 exits need
 16 GB of memory and 20,000 open files for a process. `--drop` ends one
-process with all its exits at once and checks the others.
+process with all its exits at once and checks the others. With `--relay-ssh`
+the relay runs on [another computer](capacity-ec2-run.md).

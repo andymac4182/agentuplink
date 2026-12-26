@@ -108,7 +108,10 @@ fn own(
         .map_err(|error| error.to_string())?;
     let config = ConnectConfig {
         device_id: device.to_string(),
-        relay_url: format!("wss://127.0.0.1:{}/v1/tunnel/control", fleet.device_port),
+        relay_url: format!(
+            "wss://{}:{}/v1/tunnel/control",
+            fleet.host, fleet.device_port
+        ),
         credentials: CredentialConfig {
             pinned: Some(pinned),
             ..Default::default()
