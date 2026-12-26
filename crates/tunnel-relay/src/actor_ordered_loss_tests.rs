@@ -123,6 +123,15 @@ impl Fixture {
     // The stand-in supplies the peer's empty history and READY pair.
     // Run actual activation, including the first flush on the new writer.
     async fn activate_empty(&mut self) -> mpsc::Receiver<DataOutbound> {
+        self.activate_empty_after(None).await
+    }
+
+    /// `overtaking` reaches the relay on the candidate before the READY pair
+    /// is complete.
+    async fn activate_empty_after(
+        &mut self,
+        overtaking: Option<(u64, u64)>,
+    ) -> mpsc::Receiver<DataOutbound> {
         let key = self.data.carrier.session.clone();
         let peer = StreamState::new(self.stream.stream_id, wire::M2_INITIAL_WINDOW_BYTES as u64)
             .expect("peer stream")
@@ -134,6 +143,23 @@ impl Fixture {
             .expect("history");
         let verdict = ValidatedRecovery::from_sequence_ranges(&plan).expect("verdict");
         let (generation, rx) = self.attach_candidate(8, &peer);
+        if let Some((stream_id, sequence)) = overtaking {
+            let context = &self.actor.sessions[&key.scope()]
+                .rotation
+                .as_ref()
+                .and_then(|rotation| rotation.candidate.as_ref())
+                .expect("candidate")
+                .context;
+            let carrier = CarrierKey {
+                session: key.clone(),
+                generation,
+                connection_id: context.connection_id.clone(),
+            };
+            let reset = Frame::reset(key.epoch, generation, stream_id, sequence, 1, 4_002);
+            self.actor
+                .inbound_data(carrier, reset.encode().expect("valid frame"))
+                .await;
+        }
         let recovery = self
             .actor
             .session_mut(&key)
@@ -199,6 +225,49 @@ async fn dropping_a_queued_barrier_does_not_complete_it() {
         wait.try_recv(),
         Err(oneshot::error::TryRecvError::Closed)
     ));
+}
+
+/// The RESET of an older exit node for a reclaimed stream (T3C-42) came just
+/// before the data socket broke, or on its replacement before this relay
+/// activated that.  Its ACK goes out on the replacement.
+#[tokio::test]
+async fn a_late_reset_is_acknowledged_after_a_recovery() {
+    for before_the_loss in [true, false] {
+        let mut f = Fixture::open().await;
+        let key = f.data.carrier.session.clone();
+        let late = f.stream.stream_id + 1;
+        let session = f.actor.sessions.get_mut(&key.scope()).expect("session");
+        session.forgotten_stream_through = late;
+        session.late_resets.expect(late, 4, Instant::now());
+        if before_the_loss {
+            f.data.close_for_disconnect();
+            f.receive(Frame::reset(
+                key.epoch,
+                f.data.carrier.generation,
+                late,
+                5,
+                1,
+                4_002,
+            ))
+            .await;
+        }
+        f.recover().await;
+        assert_eq!(f.actor.http_forward_diagnostics.late_resets(), 0);
+        let overtaking = (!before_the_loss).then_some((late, 5));
+        let mut rx = f.activate_empty_after(overtaking).await;
+        let generation = f.actor.sessions[&key.scope()].generation;
+        let mut acknowledged = Vec::new();
+        while let Ok(DataOutbound::Binary(mut bytes)) = rx.try_recv() {
+            let frame = Frame::decode(bytes.as_slice()).expect("frame");
+            if frame.kind == FrameKind::Ack && frame.stream_id == late {
+                acknowledged.push((frame.generation, frame.ack));
+            }
+            bytes.release();
+        }
+        assert_eq!(acknowledged, [(generation, 5)], "{before_the_loss}");
+        assert_eq!(f.actor.http_forward_diagnostics.late_resets(), 1);
+        assert_eq!(m4_37_session_close_code(&mut f.control), None);
+    }
 }
 
 #[tokio::test]

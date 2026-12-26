@@ -86,6 +86,8 @@ mod fleet_rotation;
 mod freeze_hold;
 #[path = "actor_idle_identity.rs"]
 mod idle_identity;
+#[path = "actor_late_resets.rs"]
+mod late_resets;
 use freeze_hold::sleep_until_hold_deadline;
 pub(crate) use freeze_hold::{ROTATION_FREEZE_ECHO_CODE, ROTATION_FREEZE_RETRY_AFTER_MS};
 
@@ -4118,6 +4120,7 @@ impl DeviceSession {
             && self.pending.is_empty()
             && self.unary_tombstones.is_empty()
             && self.owed_acks.is_empty()
+            && self.late_resets.is_empty()
             && self.http_credit_waiting.is_empty()
             && self.terminal_fin_failed_at.is_empty()
             && !self.owner_forget_deadline.is_armed()
@@ -4794,6 +4797,8 @@ struct DeviceSession {
     /// IDs never reuse, so late frames at or below this watermark are stale
     /// data and must be ignored rather than treated as a session-wide fault.
     forgotten_stream_through: u64,
+    /// Forgotten streams an older exit node may still RESET (T3C-42).
+    late_resets: late_resets::LateResets,
     /// Absolute fail-closed deadline for a critical owner FORGET that cannot
     /// enter the authenticated control queue. Retries never extend it.
     owner_forget_deadline: FailClosedDeadline,
@@ -8569,6 +8574,7 @@ impl RelayActor {
                 connector_rejected_log: connector_rejected::RejectedLogWindow::default(),
                 streams: HashMap::new(),
                 forgotten_stream_through: 0,
+                late_resets: Default::default(),
                 owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
                 terminal_fin_failure_deadline: crate::actor::FailClosedDeadline::Idle,
                 owed_acks: Default::default(),
@@ -10452,6 +10458,40 @@ impl RelayActor {
         }
     }
 
+    /// Acknowledge the RESETs of forgotten streams that `late_resets` was
+    /// waiting for.  What the active carrier refuses stays owed: the next
+    /// ACK, a new carrier or the tick tries again until it expires.  Unlike
+    /// `owed_acks` it never ends the session, which is the device's to do.
+    fn answer_late_resets(&mut self, key: &SessionKey) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        session.late_resets.expire(Instant::now());
+        let mut answered = 0u64;
+        while let Some((stream_id, sequence)) = session.late_resets.owed() {
+            let queued = session.data_tx().is_some_and(|tx| {
+                Frame::ack(key.epoch, session.generation, stream_id, sequence)
+                    .encode()
+                    .is_ok_and(|bytes| queue_flow_control(tx, &session.queue_budget, bytes).is_ok())
+            });
+            if !queued {
+                break;
+            }
+            session.late_resets.acknowledged(stream_id);
+            answered += 1;
+            tracing::debug!(
+                device_id = %key.device_id,
+                session_id = %key.session_id,
+                epoch = key.epoch,
+                stream_id,
+                stage = "m2_late_reset",
+            );
+        }
+        if answered > 0 {
+            self.http_forward_diagnostics.record_late_resets(answered);
+        }
+    }
+
     /// Put the ACKs this session owes back on their carriers, in stream
     /// order (task row M6-C160).  A carrier that is full is skipped for the
     /// rest of this pass, so one full carrier never holds back another's
@@ -10460,6 +10500,7 @@ impl RelayActor {
     /// path, and unacknowledged frames replay.  Progress moves the
     /// fail-closed deadline forward; nothing owed clears it.
     fn retry_owed_acks(&mut self, key: &SessionKey) {
+        self.answer_late_resets(key);
         let Some(session) = self.session_mut(key) else {
             return;
         };
@@ -10735,6 +10776,22 @@ impl RelayActor {
                     // is still taken exactly once.
                     Self::record_http_owner_stream(&mut stream, &http_diagnostics);
                     Self::record_http_forget(&stream, &http_diagnostics);
+                    let received = stream.sequence.direction(Direction::ConnectorToRelay);
+                    if received.receive_terminal() == Some(Terminal::Fin)
+                        && matches!(
+                            stream
+                                .sequence
+                                .direction(Direction::RelayToConnector)
+                                .send_terminal(),
+                            Some(Terminal::Reset(_))
+                        )
+                    {
+                        session.late_resets.expect(
+                            stream_id,
+                            received.recv_contiguous(),
+                            Instant::now(),
+                        );
+                    }
                     Self::release_echo_stream_state(&mut stream, &session.queue_budget, true);
                     Self::retire_terminal_fin_failure(session, stream_id);
                     session.http_credit_waiting.retain(|&id| id != stream_id);
@@ -16760,6 +16817,7 @@ impl RelayActor {
         // stream's whole credit, owed debt included, on the successor, or the
         // connector's next write waits for it forever.
         self.reissue_receive_credit_after_recovery(key);
+        self.answer_late_resets(key);
     }
 
     /// Re-run every candidate frame held for the connector's
@@ -18885,6 +18943,15 @@ impl RelayActor {
             // monotonic stream ID. Late DATA/FIN/RESET cannot be allowed to
             // turn an expected stale frame into a session-wide UNKNOWN_STREAM
             // failure or affect a successor stream.
+            // The device may already write to a recovery candidate that this
+            // relay has not activated; the ACK then waits for that.
+            let (stream_id, sequence) = (frame.stream_id, frame.sequence);
+            if frame.kind == FrameKind::Reset {
+                if let Some(session) = self.session_mut(&carrier.session) {
+                    session.late_resets.received(stream_id, sequence);
+                }
+                self.answer_late_resets(&carrier.session);
+            }
             return;
         }
         if session.profile.supports_rotation() && session.streams.contains_key(&frame.stream_id) {
@@ -25191,6 +25258,7 @@ mod stream_identity_tests {
             connector_rejected_log: Default::default(),
             streams: HashMap::new(),
             forgotten_stream_through: 0,
+            late_resets: Default::default(),
             owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
             terminal_fin_failure_deadline: crate::actor::FailClosedDeadline::Idle,
             owed_acks: Default::default(),
@@ -27324,6 +27392,7 @@ mod stream_identity_tests {
                     connector_rejected_log: Default::default(),
                     streams: HashMap::new(),
                     forgotten_stream_through: 0,
+                    late_resets: Default::default(),
                     owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
                     terminal_fin_failure_deadline: crate::actor::FailClosedDeadline::Idle,
                     owed_acks: Default::default(),
@@ -31670,6 +31739,7 @@ mod stream_identity_tests {
             connector_rejected_log: Default::default(),
             streams: HashMap::new(),
             forgotten_stream_through: 0,
+            late_resets: Default::default(),
             owner_forget_deadline: crate::actor::FailClosedDeadline::Idle,
             terminal_fin_failure_deadline: crate::actor::FailClosedDeadline::Idle,
             owed_acks: Default::default(),

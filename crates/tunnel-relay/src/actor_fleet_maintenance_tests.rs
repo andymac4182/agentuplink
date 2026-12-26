@@ -557,6 +557,9 @@ async fn idle_exits_still_check_authority_and_cannot_skip_pending_work() {
     session.http_credit_waiting.push_back(1);
     assert!(!session.only_authority_due(now));
     session.http_credit_waiting.clear();
+    session.late_resets.expect(1, 1, now);
+    assert!(!session.only_authority_due(now));
+    session.late_resets = Default::default();
     session.rotation_deferred_since = Some(now);
     assert!(!session.only_authority_due(now));
     session.rotation_deferred_since = None;

@@ -404,6 +404,39 @@ allocated by this owner in this session even when the connector never saw it.
 A `STREAM_FORGET` naming an ID **above** the watermark that this session never
 retained remains the protocol error it is.
 
+#### A RESET for a reclaimed stream
+
+The owner ignores a frame for a stream it has reclaimed, with one exception,
+for exit nodes from before task row T3C-40. When the owner's RESET met an
+exchange whose response FIN was already sent, such an exit node acknowledged
+that RESET, by which the owner could reclaim the stream, and then sent a RESET
+of its own. With that one unacknowledged it could not prove the
+`STREAM_FORGET`, and ended its session after five seconds.
+
+For a stream that ended with the owner's RESET and the connector's FIN, the
+owner therefore remembers the sequence after that FIN. A RESET with exactly
+that sequence is acknowledged once, on the active data carrier. The ACK is
+true: everything before it had been received, or the stream would not have been
+reclaimed. The RESET changes nothing else, and every other late frame stays
+unanswered, so a device cannot draw an answer per frame. A stream ID above the
+highest reclaimed one still ends the session.
+
+The record holds at most 256 streams per session, for 10 seconds, and makes
+room by dropping the oldest. An ACK that a full or missing carrier cannot take
+is tried again until then, also on the carrier a recovery brings.
+`tunnel_relay_late_resets_total` counts the answers. When no exit node from
+before T3C-40 is left, this can be removed.
+
+Such an exit node still loses its session in these rarer cases:
+
+- The RESET, or the ACK for it, is lost with its data socket. The exit node
+  does not send the RESET again, because the recovery's roster no longer names
+  the stream.
+- A rotation freezes the exit node's writer while the RESET still waits there.
+- Both directions ended with a FIN, and a RESET that waited behind other output
+  follows. The owner does not record this case: every ordinary exchange ends
+  that way, and with `HTTP_STREAM_FORGET` an ACK could not help.
+
 #### Final HTTP response acknowledgement
 
 When a busy data connection carries many request bodies, the last

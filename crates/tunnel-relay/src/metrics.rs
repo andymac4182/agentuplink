@@ -343,6 +343,8 @@ pub(crate) struct MetricsInput<'a> {
     pub(crate) membership: Option<crate::MembershipReadiness>,
     pub(crate) snapshot: &'a ActorMetrics,
     pub(crate) local_proxy: crate::http_forward_diagnostics::LocalProxyTotals,
+    /// RESETs acknowledged for exit nodes from before task row T3C-40.
+    pub(crate) late_resets: u64,
     pub(crate) consumer_refusals: BTreeMap<(&'static str, &'static str), u64>,
     /// What came of checks for managed devices, by outcome.
     pub(crate) managed_devices: Vec<(&'static str, u64)>,
@@ -1145,6 +1147,13 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
         );
     }
 
+    out.family(
+        "tunnel_relay_late_resets_total",
+        "counter",
+        "RESETs acknowledged for a stream that was already reclaimed; only an exit node from before T3C-40 sends them.",
+    );
+    out.sample("tunnel_relay_late_resets_total", &[], input.late_resets);
+
     if !input.public_edge.is_empty() {
         out.family(
             "tunnel_relay_public_edge_total",
@@ -1297,6 +1306,7 @@ async fn scrape(State(state): State<MetricsState>) -> Response {
         membership,
         snapshot: &snapshot,
         local_proxy: state.handle.http_forward_diagnostics().local_proxy_totals(),
+        late_resets: state.handle.http_forward_diagnostics().late_resets(),
         consumer_refusals: consumer_refusals(),
         managed_devices: managed_devices(),
         public_edge: public_edge(),

@@ -670,6 +670,142 @@ async fn credit_bound_record_waits_for_window_update_and_then_takes_the_next_seq
 // Malformed and conflicting frames still fence the whole session.
 // ---------------------------------------------------------------------------
 
+/// What an exit node from before task row T3C-40 does when the relay cancels an
+/// exchange that is already complete: FIN, the ACK of the relay's RESET, by
+/// which the relay reclaims the stream, and its own RESET (T3C-42).  Returns
+/// that RESET, not yet delivered.
+async fn cancelled_after_the_fin(fixture: &mut LateFixture) -> Frame {
+    fixture
+        .inbound(Frame::fin(EPOCH, GENERATION, STREAM_A, 1, 0))
+        .await;
+    fixture.stream_mut(STREAM_A).terminal = true;
+    assert!(RelayActor::queue_stream_terminal_frame_mode(
+        fixture.session_mut(),
+        STREAM_A,
+        Terminal::Reset(tunnel_protocol::reset_reason::CANCELLED),
+        true,
+    ));
+    assert_eq!(
+        sequenced(&fixture.drain_frames()),
+        vec![
+            (STREAM_A, FrameKind::Fin, 1),
+            (STREAM_A, FrameKind::Reset, 2)
+        ]
+    );
+    fixture
+        .inbound(Frame::ack(EPOCH, GENERATION, STREAM_A, 2))
+        .await;
+    assert!(!fixture.has_stream(STREAM_A), "the relay reclaimed it");
+    assert!(
+        fixture
+            .drain_control()
+            .iter()
+            .any(|message| matches!(message, ControlMessage::StreamForget(_)))
+    );
+    assert!(fixture.drain_frames().is_empty());
+    Frame::reset(
+        EPOCH,
+        GENERATION,
+        STREAM_A,
+        2,
+        1,
+        tunnel_protocol::reset_reason::CANCELLED,
+    )
+}
+
+fn late_resets_answered(fixture: &LateFixture) -> u64 {
+    fixture.actor.http_forward_diagnostics.late_resets()
+}
+
+#[tokio::test]
+async fn a_late_reset_behind_the_devices_fin_is_acknowledged_once() {
+    let mut fixture = LateFixture::new("late-reset");
+    let reset = cancelled_after_the_fin(&mut fixture).await;
+
+    // Nothing else is, whatever a device sends for the stream.
+    for junk in [
+        Frame::reset(EPOCH, GENERATION, STREAM_A, 1, 1, 4_002),
+        Frame::reset(EPOCH, GENERATION, STREAM_A, 3, 1, 4_002),
+        Frame::reset(EPOCH, GENERATION, STREAM_A, u64::MAX, 1, 4_002),
+        Frame::fin(EPOCH, GENERATION, STREAM_A, 2, 1),
+        Frame::data(EPOCH, GENERATION, STREAM_A, 2, 1, record(b"late")),
+        Frame::ack(EPOCH, GENERATION, STREAM_A, 1),
+    ] {
+        fixture.inbound(junk).await;
+        assert!(fixture.drain_frames().is_empty());
+    }
+
+    fixture.inbound(reset.clone()).await;
+    let answers = fixture.drain_frames();
+    assert_eq!(acks(&answers), vec![(STREAM_A, 2)]);
+    assert_eq!(answers.len(), 1);
+    for _ in 0..3 {
+        fixture.inbound(reset.clone()).await;
+    }
+    assert!(
+        fixture.drain_frames().is_empty(),
+        "one answer, not one each"
+    );
+    assert!(fixture.drain_control().is_empty());
+    assert_eq!(late_resets_answered(&fixture), 1);
+    assert!(fixture.session_alive() && !fixture.has_stream(STREAM_A));
+
+    // Above the highest forgotten stream nothing changed.
+    fixture
+        .inbound(Frame::reset(EPOCH, GENERATION, STREAM_B + 1, 2, 1, 4_002))
+        .await;
+    assert!(!fixture.session_alive());
+    assert_eq!(fixture.close_reason(), Some("INVALID_RESET"));
+}
+
+/// The ACK waits for a full carrier, and goes out on the one that is active
+/// when there is room, with that one's generation.
+#[tokio::test]
+async fn an_owed_ack_for_a_late_reset_outlives_a_full_carrier() {
+    for replaced in [false, true] {
+        let mut fixture = LateFixture::new("late-reset-full");
+        let reset = cancelled_after_the_fin(&mut fixture).await;
+        // With no stream left the session is idle for the tick.
+        fixture.session_mut().streams.clear();
+        let (full, mut blocked) = mpsc::channel(1);
+        full.try_send(DataOutbound::Barrier(oneshot::channel().0))
+            .expect("one slot");
+        let session = fixture.session_mut();
+        let carrier = session.active_carrier.as_mut().expect("a carrier");
+        let roomy = std::mem::replace(&mut carrier.tx, full);
+        fixture.inbound(reset).await;
+        assert_eq!(late_resets_answered(&fixture), 0);
+        assert!(fixture.session_alive());
+
+        fixture.actor.tick().await;
+        assert_eq!(late_resets_answered(&fixture), 0, "still full");
+        let mut generation = GENERATION;
+        let answers = if replaced {
+            generation += 1;
+            let session = fixture.session_mut();
+            session.generation = generation;
+            session.active_carrier.as_mut().expect("a carrier").tx = roomy;
+            fixture.actor.tick().await;
+            fixture.drain_frames()
+        } else {
+            blocked.try_recv().expect("the writer took one");
+            fixture.actor.tick().await;
+            let Ok(DataOutbound::Binary(mut bytes)) = blocked.try_recv() else {
+                panic!("the owed ACK");
+            };
+            let frame = Frame::decode(bytes.as_slice()).expect("decodes");
+            bytes.release();
+            vec![frame]
+        };
+        assert_eq!(acks(&answers), vec![(STREAM_A, 2)], "replaced {replaced}");
+        assert_eq!(answers[0].generation, generation);
+        assert_eq!(late_resets_answered(&fixture), 1);
+        fixture.actor.tick().await;
+        assert_eq!(late_resets_answered(&fixture), 1);
+        assert!(fixture.session_alive());
+    }
+}
+
 #[tokio::test]
 async fn late_frames_on_a_forgotten_stream_are_dropped_while_the_sibling_keeps_serving() {
     let mut fixture = LateFixture::new("forgotten");

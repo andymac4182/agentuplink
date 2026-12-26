@@ -218,6 +218,12 @@ service's place. `device_offline`, `service_unreachable`, `device_timeout` and
 answer, and the relay repeated a request that is safe to repeat. A rise in
 `service_unreachable` with devices connected points at the service behind them.
 
+`tunnel_relay_late_resets_total` counts RESETs the relay acknowledged for a
+stream it had already ended. Only an exit node from before task row T3C-40
+sends them, so a rise means a device still runs one and should be updated. It
+is no failure: the device keeps its connection. See
+[protocol.md](protocol.md#a-reset-for-a-reclaimed-stream).
+
 ### Health from outside
 
 Check `https://relay.<domain>/health` from another network, and alert when it

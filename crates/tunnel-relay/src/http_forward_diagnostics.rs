@@ -832,6 +832,7 @@ struct Shared {
     ingress_rejected_before_admission: AtomicU64,
     principal_sessions_end_sent: AtomicU64,
     principal_sessions_end_failed: AtomicU64,
+    late_resets: AtomicU64,
     principal_sessions_end_unsupported: AtomicU64,
     http_proxy_local_heads: AtomicU64,
     http_proxy_local_stage_microseconds: [AtomicU64; HTTP_PROXY_LOCAL_STAGES.len()],
@@ -853,6 +854,7 @@ impl Default for Shared {
             ingress_rejected_before_admission: AtomicU64::new(0),
             principal_sessions_end_sent: AtomicU64::new(0),
             principal_sessions_end_failed: AtomicU64::new(0),
+            late_resets: AtomicU64::new(0),
             principal_sessions_end_unsupported: AtomicU64::new(0),
             http_proxy_local_heads: AtomicU64::new(0),
             http_proxy_local_stage_microseconds: [const { AtomicU64::new(0) };
@@ -1018,6 +1020,18 @@ impl HttpForwardDiagnostics {
 
     pub fn record_principal_sessions_end_unsupported(&self) {
         bump(&self.inner.principal_sessions_end_unsupported);
+    }
+
+    /// RESETs that an older exit node sent for reclaimed streams were
+    /// acknowledged (T3C-42).
+    pub fn record_late_resets(&self, answered: u64) {
+        self.inner
+            .late_resets
+            .fetch_add(answered, Ordering::Relaxed);
+    }
+
+    pub fn late_resets(&self) -> u64 {
+        self.inner.late_resets.load(Ordering::Relaxed)
     }
 
     pub fn record_ingress_rejection(&self) {
