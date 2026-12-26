@@ -667,7 +667,7 @@ pub(crate) struct HttpStreamRegistration {
 /// Only a pre-dispatch decision can return a wait. The caller still
 /// owns the bounded ingress slot and the untouched request body.
 pub(super) enum HttpAdmission {
-    Admitted(HttpStreamRegistration),
+    Admitted(Box<HttpStreamRegistration>),
     Wait(Box<HttpAdmissionWait>),
 }
 

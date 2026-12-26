@@ -3355,7 +3355,7 @@ async fn http_forward_route_inner(
             registration,
             opening,
         } => {
-            let registration = *registration;
+            let mut registration = *registration;
             let watch = watches_principal_sessions(&export).then_some(validated.consumer);
             let bodyless_reply = request.method() == http::Method::HEAD;
             let open_us = proxy_stage_us(&mut stage_start);
@@ -3371,10 +3371,13 @@ async fn http_forward_route_inner(
             let stream_id = registration.base.stream_id;
             let operation_id = registration.base.operation_id.clone();
             let growth = (key.clone(), operation_id.clone());
-            let mut cleanup =
-                state
-                    .handle
-                    .echo_cleanup_guard(key.clone(), stream_id, operation_id.clone(), None);
+            let mut cleanup = state.handle.echo_cleanup_guard(
+                key.clone(),
+                stream_id,
+                operation_id.clone(),
+                registration.base.place.take(),
+                None,
+            );
             let open_refusal = registration.base.open_refusal_handle();
             let result_status = registration.result_status.clone();
             let body_zstd = registration.body_zstd;
@@ -3828,7 +3831,7 @@ pub(crate) async fn handle_peer_http_stream(
     };
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
     let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
-    let registration = match handle
+    let mut registration = match handle
         .open_http_stream(
             consumer,
             device_id,
@@ -3894,6 +3897,7 @@ pub(crate) async fn handle_peer_http_stream(
         key.clone(),
         stream_id,
         operation_id.clone(),
+        registration.base.place.take(),
         admission_context.clone(),
     );
     let (mut send, recv) = request.split();

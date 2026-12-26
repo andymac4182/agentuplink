@@ -330,9 +330,7 @@ impl HttpFixture {
         options.shutdown = tokio_util::sync::CancellationToken::new();
         let mut handle = super::RelayHandle::spawn(options, self.actor.catalog.clone());
         let _ = handle.shutdown().await;
-        handle.tx = self.actor.command_tx.clone();
-        handle.cancel = tokio_util::sync::CancellationToken::new();
-        handle.actor_completion = super::ActorCompletion::default();
+        handle.speak_to_for_test(&mut self.actor);
         let requester = handle.clone();
         let grant = self.grant(Utc::now());
         let consumer = AuthenticatedConsumer {
@@ -461,7 +459,7 @@ impl HttpFixture {
             self.recv_control().await,
             ControlMessage::AuthorizationConfirmed(_)
         ));
-        registration
+        *registration
     }
 
     async fn recv_control(&mut self) -> ControlMessage {
