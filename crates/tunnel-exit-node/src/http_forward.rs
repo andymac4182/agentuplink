@@ -156,19 +156,18 @@ impl StreamBodyZstd {
 
 /// Shared bounded device diagnostics.
 ///
-/// A published snapshot: a writer replaces the bounded ring whole, and every
-/// clone samples the latest ring.  The session actor serving these handlers
-/// is the only writer there is, but nothing here depends on that: see
-/// `DeviceHttpDiagnostics::record`.
+/// Every clone writes to and samples the same ring.  The session actor
+/// serving these handlers is the only writer there is, but nothing here
+/// depends on that.
 #[derive(Clone, Debug)]
 pub struct DeviceHttpDiagnostics {
-    records: tokio::sync::watch::Sender<Arc<VecDeque<DeviceHttpExchangeRecord>>>,
+    records: tokio::sync::watch::Sender<VecDeque<Arc<DeviceHttpExchangeRecord>>>,
 }
 
 impl Default for DeviceHttpDiagnostics {
     fn default() -> Self {
         Self {
-            records: tokio::sync::watch::Sender::new(Arc::default()),
+            records: tokio::sync::watch::Sender::new(VecDeque::new()),
         }
     }
 }
@@ -176,37 +175,28 @@ impl Default for DeviceHttpDiagnostics {
 impl DeviceHttpDiagnostics {
     /// Append one record, dropping the oldest past the bound.
     ///
-    /// The next ring is built from the ring this call read, off to the side,
-    /// and is installed only if that ring is still the published one -- one
-    /// pointer comparison and one pointer store.  If another writer got in
-    /// between, nothing is overwritten: the ring is rebuilt from what that
-    /// writer published.  So no record is lost however many handles write,
-    /// and no writer ever waits for another; with the one writer there is
-    /// today, the first attempt always lands.
+    /// The ring changes in place, by a pointer in and at most one out, and a
+    /// reader copies pointers alone while it looks: neither holds the other
+    /// up for a record's length. Rebuilding the ring for every call cost each
+    /// call a clone of all the records before it.
     pub(crate) fn record(&self, record: DeviceHttpExchangeRecord) {
-        loop {
-            let seen = Arc::clone(&self.records.borrow());
-            let mut next = VecDeque::with_capacity(seen.len().min(MAX_DEVICE_HTTP_RECORDS) + 1);
-            let keep = seen.len().min(MAX_DEVICE_HTTP_RECORDS.saturating_sub(1));
-            next.extend(seen.iter().skip(seen.len() - keep).cloned());
-            next.push_back(record.clone());
-            let next = Arc::new(next);
-            let installed = self.records.send_if_modified(|published| {
-                let current = Arc::ptr_eq(published, &seen);
-                if current {
-                    *published = Arc::clone(&next);
-                }
-                current
-            });
-            if installed {
-                return;
+        let record = Arc::new(record);
+        let mut dropped = None;
+        // Nobody waits for a change: readers take snapshots.
+        self.records.send_if_modified(|ring| {
+            if ring.len() >= MAX_DEVICE_HTTP_RECORDS {
+                dropped = ring.pop_front();
             }
-        }
+            ring.push_back(record);
+            false
+        });
+        drop(dropped);
     }
 
     #[must_use]
     pub fn snapshot(&self) -> Vec<DeviceHttpExchangeRecord> {
-        self.records.borrow().iter().cloned().collect()
+        let ring = self.records.borrow().clone();
+        ring.iter().map(|record| (**record).clone()).collect()
     }
 }
 
