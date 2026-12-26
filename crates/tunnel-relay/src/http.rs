@@ -5707,7 +5707,7 @@ struct DataSocket {
 
 async fn handle_data(start: Box<DataSocket>) {
     let DataSocket {
-        mut socket,
+        socket,
         identity,
         ticket,
         handle,
