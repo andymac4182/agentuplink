@@ -556,6 +556,12 @@ which check failed. The relay's log does: one `consumer request refused` line
 per refusal, naming the route and the stage (section 5, M6-C52). The project
 ships no issuer and no token tool.
 
+The relay checks a token's signature, issuer, audience and expiry before the
+request takes one of its places (M6-C944). So on a full relay a request without a
+valid token still gets `401`, and only a valid one gets `429 ADMISSION_LIMIT`.
+Whether the user is known and the token has the route's scope needs the catalog,
+so that is said only to a request with a place.
+
 Keep private keys owner-only and outside source control. Use separate CAs for
 server identity, device clients and cluster peers
 ([runtime.md](runtime.md#device-authentication-contract)).
@@ -1439,6 +1445,13 @@ The consumer listener also resumes TLS 1.3 sessions (stateless tickets, no
 early data) unless `consumer_tls_client_ca` is set, so these reconnects are
 cheaper for clients that resume.
 
+A connection without work is closed too while the listener is full, once it had
+none for `listener_turnover_max_age_seconds` (M6-C945). Work is a request that is
+being answered, an answer that waits for its own source, such as a quiet event
+stream, or an answer of which the client takes at least 16 KiB in that time. So a
+transfer that its client has paused can end early while the listener is full.
+Raise `listener_max_connections` if that listener is often full.
+
 **Open-file limit (M6-C155).** The two public TCP listeners can hold
 `2 x (listener_max_connections + listener_refusal_margin)` sockets
 (160 with the defaults). The startup check also reserves
@@ -1812,6 +1825,16 @@ relay built before that accepted RSA and ECDSA. Without this check the first
 sign is a relay that exits on every start. `check-serve-config` does not
 cover it, because it reads no credential.
 
+**Save the settings for cloud machines once more (T3C-61).** This is only for a
+tenant whose admin set up [cloud machines](cloud-machines.md) before providers
+described their own sizes. After the machine manager's upgrade nobody of that
+tenant can start a new machine until an admin opens **Machines and limits** in
+T3 Code's settings, looks at the sizes and presses **Save**, or sends the
+settings again with `PUT /v1/machine-settings`. Until then the apps say so, and
+the call that starts a machine answers `settings_outdated`. Machines that exist
+go on, and can be paused, resumed and deleted. Upgrade the apps too: an older
+one that asks for a size of a name that is gone gets `size_gone`.
+
 **Look for settings that no longer load (M6-C899).** A relay or an exit node
 whose file still has one of these refuses to start. Before step 1 run the
 **new** binaries' `tunnel-relay check-serve-config --config PATH` on the relay
@@ -1904,6 +1927,30 @@ notice data from elsewhere, or edited data, that a Redis which kept running
 loaded at the same number. After any restore into a running Redis, run
 `tunnel-relay recheck-devices` at once (section 2.5). Without it, a device that
 the loaded data has as revoked can stay connected for up to 75 seconds.
+
+**A short gap in Redis (M6-C906).** If Redis is silent, hangs or can't be
+reached for a few seconds, connected devices stay connected and the relay
+confirms them all when Redis answers again. No setting is needed, and it holds
+for one relay and for a group. A Redis that *restarted* must also be accepted,
+which is the next paragraph's subject: a group of relays, and a single one
+without `redis_restart_continuity_seconds`, still refuse it, and their devices
+end.
+
+| While Redis gives no answer | What happens |
+| --- | --- |
+| A connected device | Stays, for a gap of up to about 11 seconds. In a longer one it ends between 11 and 21 seconds after the gap began, and joins again when Redis is back |
+| A new request | Refused with 503 until Redis answers. Nothing is let in without it |
+| An open request or download | Goes on through a gap of about a second. In a longer one it ends, at the latest about 3 seconds after Redis last confirmed it. The device stays |
+| A device that joins, or lost its own connection | Waits until Redis answers |
+| A device with an echo under way, one that is just resuming a lost data connection, or one that is taking over from another session | May end, and joins again |
+
+A device that you revoke while the relay hears nothing gets nothing new. What it
+has open ends within those 3 seconds, and its connection with the first answer,
+usually within a second or two. If no answer comes, the connection ends like any
+other: as a rule 21 seconds after Redis last renewed its lease, and after 30 at
+most. Neither time can be set in `relay.toml`. A program that embeds the relay
+can choose `challenge_interval` (2 seconds, 5 at most), which makes the 3 seconds
+up to 6, and `owner_lease` (30 seconds, 18 at least).
 
 **Redis restarts (one relay, M6-C65).** Redis draws a new run id every time it
 starts, and the namespace is bound to the run it was activated or last

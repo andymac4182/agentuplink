@@ -20,8 +20,8 @@ pub use error::{
 };
 pub use memory::MemoryCatalog;
 pub use oidc::{
-    ApprovedJwk, DEFAULT_OIDC_LEEWAY_SECONDS, MAX_OIDC_LEEWAY_SECONDS, OidcConfig, OidcError,
-    OidcKeyPublisher, OidcVerifier, ValidatedAccessToken, ValidatedClaims,
+    ApprovedJwk, CallerKey, DEFAULT_OIDC_LEEWAY_SECONDS, MAX_OIDC_LEEWAY_SECONDS, OidcConfig,
+    OidcError, OidcKeyPublisher, OidcVerifier, ValidatedAccessToken, ValidatedClaims,
 };
 pub use recovery::{
     RecoveryApproval, RecoveryApprovalIssuer, RecoveryApprovalVerifier, RecoveryError,
@@ -39,14 +39,14 @@ pub use types::{
     AttachmentTicketIssueRequest, AttachmentTicketLocator, AuthenticatedConsumer, CatalogFixture,
     ConsumedAttachmentTicket, CredentialId, CredentialRecord, DeviceChallengeSnapshot,
     DeviceChangeMark, DeviceChanges, DeviceId, DeviceIdentity, DeviceKeyReplacement,
-    DeviceListFilter, DeviceService, DeviceSummary, FixtureDevice, GrantConstraints, GrantRevision,
-    GrantSnapshot, GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE, MAX_NODE_FENCE_TTL,
-    MAX_RELAY_BEACON_TTL, MAX_SIGNED_MEMBERSHIP_BYTES, MAX_SIGNED_MEMBERSHIP_RECORDS,
-    MIN_NODE_FENCE_TTL, MIN_RELAY_BEACON_TTL, MembershipRecord, MembershipRole, NodeFenceState,
-    OwnerClaim, OwnerClaimRequest, OwnerRead, OwnerToken, PermissionSet, PrincipalIdentity,
-    RelayBeacon, RelayPresence, ServiceCandidates, ServiceId, ServiceOwnerQuery, ServiceQuery,
-    ServiceRead, ServiceRecord, ServiceSpec, SignedMembershipRecord, TenantId, TenantRecord,
-    UserId, UserRecord,
+    DeviceListFilter, DeviceQuery, DeviceService, DeviceStanding, DeviceSummary, FixtureDevice,
+    GrantConstraints, GrantRevision, GrantSnapshot, GrantSpec, MAX_ATTACHMENT_TICKETS_PER_DEVICE,
+    MAX_DEVICE_STANDINGS, MAX_NODE_FENCE_TTL, MAX_RELAY_BEACON_TTL, MAX_SIGNED_MEMBERSHIP_BYTES,
+    MAX_SIGNED_MEMBERSHIP_RECORDS, MIN_NODE_FENCE_TTL, MIN_RELAY_BEACON_TTL, MembershipRecord,
+    MembershipRole, NodeFenceState, OwnerClaim, OwnerClaimRequest, OwnerRead, OwnerToken,
+    PermissionSet, PrincipalIdentity, RelayBeacon, RelayPresence, ServiceCandidates, ServiceId,
+    ServiceOwnerQuery, ServiceQuery, ServiceRead, ServiceRecord, ServiceSpec,
+    SignedMembershipRecord, TenantId, TenantRecord, UserId, UserRecord,
 };
 
 use async_trait::async_trait;
@@ -386,6 +386,30 @@ pub trait Catalog: Send + Sync {
     /// has no external authority and is always available.
     async fn check_authority(&self) -> Result<(), CatalogError> {
         Ok(())
+    }
+
+    /// The credential and the owner of each of these devices, at most
+    /// [`MAX_DEVICE_STANDINGS`], in their order. An error of one device is its
+    /// own; without an answer there is one error for all.
+    async fn device_standings(
+        &self,
+        devices: &[DeviceQuery],
+        at: DateTime<Utc>,
+    ) -> Result<Vec<Result<DeviceStanding, CatalogError>>, CatalogError> {
+        let mut standings = Vec::with_capacity(devices.len());
+        for device in devices {
+            let read = async {
+                let identity = self.resolve_device(&device.spki_fingerprint, at).await?;
+                let owner = self.current_owner(device.tenant_id, device.device_id, at);
+                let owner = owner.await?;
+                Ok(DeviceStanding { identity, owner })
+            };
+            match read.await {
+                Err(error) if CatalogError::is_no_answer(&error) => return Err(error),
+                read => standings.push(read),
+            }
+        }
+        Ok(standings)
     }
 
     /// The devices whose record or credential changed after an earlier answer,

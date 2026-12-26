@@ -5,11 +5,11 @@ use crate::{
 use bytes::{Buf, BufMut, BytesMut};
 use std::{
     future::poll_fn,
-    pin::pin,
+    pin::{Pin, pin},
     task::{Context, Poll, ready},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     time::{Instant, timeout_at},
 };
 
@@ -227,12 +227,35 @@ impl Session {
         project: impl FnOnce(Frame<'_>) -> T,
     ) -> Result<T, Error> {
         let len = wire::command_len(args, self.config.limits)?;
-        if self.stream.is_none() || Instant::now() >= deadline {
+        let stream = self.stream.as_deref_mut().ok_or(Error::NotDispatched)?;
+        if Instant::now() >= deadline {
             return Err(Error::NotDispatched);
         }
         self.out.clear();
         self.out.reserve(len);
         args.encode(&mut self.out);
+        // An exact read can end at a frame boundary with more data still
+        // in the socket. Check again before writing, including after a pool
+        // checkout. Never mistake a forced cooperative yield for quiet.
+        let quiet = poll_fn(|cx| {
+            if Pin::new(&mut *stream)
+                .poll_read(cx, &mut ReadBuf::new(&mut [0]))
+                .is_ready()
+            {
+                return Poll::Ready(false);
+            }
+            if !tokio::task::coop::has_budget_remaining() && Instant::now() < deadline {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(true)
+        })
+        .await;
+        if !quiet {
+            self.stream = None;
+            clear_output(&mut self.out);
+            return Err(Error::NotDispatched);
+        }
         let now = Instant::now();
         if now >= deadline {
             clear_output(&mut self.out);
@@ -281,6 +304,54 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_lease_cannot_inherit_a_reply_past_an_exact_read() {
+        use crate::{Pool, Value};
+        const GET: [&[u8]; 2] = [b"GET", b"k"];
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let pool = Pool::new(vec![Session::new(io)]).unwrap();
+        let end = Instant::now() + std::time::Duration::from_secs(1);
+        // A 504-byte bulk and its framing fill the default cold 512-byte
+        // read exactly. The extra frame is still in the socket.
+        let mut frames = b"$504\r\n".to_vec();
+        frames.extend_from_slice(&[b'x'; 504]);
+        frames.extend_from_slice(b"\r\n:2\r\n");
+        let (first, ()) = tokio::join!(pool.execute_args(&GET, end), async {
+            let mut request = [0; 20];
+            peer.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n");
+            peer.write_all(&frames).await.unwrap();
+        });
+        assert_eq!(first, Ok(Value::Bulk(Some(vec![b'x'; 504]))));
+        assert_eq!(
+            pool.execute_args(&[b"PING"], end).await,
+            Err(Error::NotDispatched)
+        );
+        assert_eq!(pool.capacity(), 0);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_rechecks_the_socket_after_a_quiet_exchange() {
+        use crate::Value;
+        let (io, mut peer) = tokio::io::duplex(64);
+        let mut session = Session::new(io);
+        let end = Instant::now() + std::time::Duration::from_secs(1);
+        let (first, ()) = tokio::join!(session.execute_args(&[b"PING"], end), async {
+            peer.read_exact(&mut [0; 14]).await.unwrap();
+            peer.write_all(b":1\r\n").await.unwrap();
+        });
+        assert_eq!(first, Ok(Value::Integer(1)));
+        assert!(session.is_reusable());
+        peer.write_all(b":2\r\n").await.unwrap();
+        assert_eq!(
+            session.execute_args(&[b"PING"], end).await,
+            Err(Error::NotDispatched)
+        );
+        assert!(!session.is_reusable());
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn burst_reads_grow_only_empty_buffers_and_respect_wire_budgets() {

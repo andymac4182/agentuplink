@@ -1,10 +1,12 @@
 //! The contract of leased connections, against servers that the test plays.
 
 use std::{
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    task::{Context, Wake, Waker},
     time::Duration,
 };
 
@@ -14,6 +16,7 @@ use redis_transport::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+    task::coop,
     time::{Instant, sleep, timeout},
 };
 
@@ -195,6 +198,44 @@ async fn one_connection_serves_one_after_the_other_in_their_order() {
     assert_eq!((servers.made(), servers.open().await), (1, 1));
     drop(leases);
     assert_eq!(servers.open().await, 0);
+}
+
+/// What came too much is seen also by a task that Tokio wants to give way,
+/// both when a connection goes to its next caller and between two requests.
+#[tokio::test(start_paused = true)]
+async fn an_answer_too_many_is_seen_at_the_end_of_a_turn_too() {
+    let leases = Servers::new(4096).leases(few(1));
+    let mut mine = leases.lease(soon()).await.unwrap();
+    run(&mut mine, &["MORE-LATER"]).await.unwrap();
+    sleep(Duration::from_millis(2)).await;
+    while coop::has_budget_remaining() {
+        coop::consume_budget().await;
+    }
+    let error = run(&mut mine, &["SET b"]).await.unwrap_err();
+    assert_eq!((error.sent(), error.kind()), (Sent::No, &Kind::Closed));
+}
+
+/// Whoever leaves the line takes the way to wake it along at once.
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_leaves_the_line_is_not_remembered() {
+    struct Count(AtomicBool);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let leases = Servers::new(4096).leases(few(1));
+    let mine = leases.lease(soon()).await.unwrap();
+    let count = Arc::new(Count(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&count));
+    let mut waits = Box::pin(leases.lease(soon()));
+    let looked = waits.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(looked.is_pending());
+    sleep(Duration::from_millis(1)).await;
+    drop(waits);
+    assert_eq!(Arc::strong_count(&count), 2);
+    drop(mine);
+    leases.lease(soon()).await.unwrap();
 }
 
 /// What ran, and whether the next caller may have the connection.

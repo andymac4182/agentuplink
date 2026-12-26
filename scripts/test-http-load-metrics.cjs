@@ -179,7 +179,15 @@ test('keeps unavailable caller lookups separate from unknown callers and grant r
     assert.equal(counts[unavailable], 49);
     assert.equal(counts.identity, 2);
     assert.equal(counts.grant, 0);
-    for (const invalid of [denied('unknown_stage', 1), denied(unavailable, 1, 'unknown_route'),
+    // A newer relay's stages count together, and their names go nowhere.
+    suffix = denied('unknown_stage', 3) + denied('unknown_stage', 1, 'echo') + denied('another', 2) + denied('identity', 2);
+    const newer = await sample(port);
+    assert.equal(newer.metrics.counters.requestRefusalsByStage.other, 6);
+    assert.equal(newer.metrics.counters.requestRefusalsByStage.identity, 2);
+    assert(!JSON.stringify(newer).includes('unknown_stage'));
+    for (const invalid of [denied('Bad stage', 1), denied('unknown_stage', 1, 'unknown_route'),
+      denied('unknown_stage', 1) + denied('unknown_stage', 1), denied('unknown_stage', -1),
+      denied(unavailable, 1, 'unknown_route'),
       denied(unavailable, -1), denied(unavailable, 1) + denied(unavailable, 2)]) {
       suffix = invalid;
       await assert.rejects(sample(port), /invalid relay metrics evidence/);
