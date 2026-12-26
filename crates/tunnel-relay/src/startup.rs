@@ -731,7 +731,8 @@ pub async fn start_cluster(
     // Private health requests can be served before outbound probes succeed.
     // Public admission remains unready until the first authenticated pass,
     // avoiding a startup dependency cycle between otherwise trusted relays.
-    let peer_task = tokio::spawn(peer_refresh_loop(
+    let retrying = Arc::clone(&peer_runtime).retry_lost_routes(shutdown.clone());
+    let refreshing = peer_refresh_loop(
         Arc::clone(&membership),
         pins,
         Arc::clone(&peer_runtime),
@@ -739,7 +740,10 @@ pub async fn start_cluster(
         peer_capacity,
         Duration::from_secs(cluster.membership_reconcile_seconds),
         shutdown.clone(),
-    ));
+    );
+    let peer_task = tokio::spawn(async move {
+        tokio::join!(refreshing, retrying);
+    });
 
     // A relay whose membership no longer entitles it to serve surrenders the
     // device ownership it holds, once confirmed: its served key retired

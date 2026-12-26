@@ -897,6 +897,54 @@ async fn real_h3_probe_has_one_deadline_after_cached_connection_blackhole() {
     fixture.shutdown().await;
 }
 
+/// **M7-C242.** A route lost for a moment is proven again without waiting for
+/// the next refresh pass, and one that stays lost is asked again each second.
+#[tokio::test]
+async fn a_lost_route_is_proven_again_about_a_second_after_it_works() {
+    let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;
+    fixture
+        .client_runtime
+        .refresh_required_routes(vec![fixture.target.clone()])
+        .await
+        .expect("the route works");
+    let stop = CancellationToken::new();
+    let retrying = Arc::clone(&fixture.client_runtime).retry_lost_routes(stop.clone());
+    let retrying = tokio::spawn(retrying);
+    let ready_within = async |limit: Duration| {
+        timeout(limit, async {
+            while !fixture.client_readiness.is_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok()
+    };
+
+    // One request failed, although the peer is there.
+    assert!(
+        fixture
+            .client_readiness
+            .mark_route_unreachable(&fixture.target)
+            .await
+    );
+    assert!(!fixture.client_readiness.is_ready());
+    assert!(ready_within(Duration::from_millis(900)).await);
+
+    // The peer does not answer for a while.
+    fixture.set_mode(ProbeMode::Blackhole);
+    fixture
+        .client_readiness
+        .mark_route_unreachable(&fixture.target)
+        .await;
+    assert!(!ready_within(Duration::from_secs(2)).await);
+    fixture.set_mode(ProbeMode::Runtime);
+    assert!(ready_within(Duration::from_secs(2)).await);
+
+    stop.cancel();
+    retrying.await.expect("the retries end");
+    fixture.shutdown().await;
+}
+
 #[tokio::test]
 async fn real_h3_stream_capacity_failure_withdraws_and_recovers_readiness() {
     let fixture = H3Fixture::new(ProbeMode::Runtime, 1).await;

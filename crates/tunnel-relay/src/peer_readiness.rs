@@ -1485,6 +1485,27 @@ impl PeerReadiness {
         self.current_table().revision
     }
 
+    /// The routes whose last probe or request failed, with the revision to
+    /// record what a new probe of them finds.
+    pub(crate) fn lost_routes(&self) -> (PeerReadinessRevision, Vec<PeerRouteTarget>) {
+        let table = self.current_table();
+        let lost = table.routes.values().filter(|route| {
+            matches!(
+                route.state,
+                PeerProbeState::Unreachable | PeerProbeState::Absent
+            )
+        });
+        (
+            table.revision,
+            lost.map(|route| route.target.clone()).collect(),
+        )
+    }
+
+    /// Tells of every published change to the routes.
+    pub(crate) fn route_changes(&self) -> watch::Receiver<impl Sized + use<>> {
+        self.shared.table.subscribe()
+    }
+
     /// Publish a bounded route-specific capacity observation.
     ///
     /// Route capacity is independent: updating one route never clears a
