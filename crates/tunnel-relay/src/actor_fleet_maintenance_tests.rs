@@ -872,7 +872,11 @@ async fn maintenance_outcome_counters_require_a_live_exact_session() {
         unknown_cause: None,
     };
     actor
-        .finish_maintenance(key.clone(), Some(Err(unknown)), Err(timeout))
+        .finish_maintenance(
+            key.clone(),
+            Some((Instant::now(), Err(unknown))),
+            Err(timeout),
+        )
         .await;
     assert_eq!(
         actor
@@ -920,7 +924,11 @@ async fn maintenance_outcome_counters_require_a_live_exact_session() {
         unknown_cause: None,
     };
     actor
-        .finish_maintenance(key.clone(), Some(Err(renew_error)), Err(timeout))
+        .finish_maintenance(
+            key.clone(),
+            Some((Instant::now(), Err(renew_error))),
+            Err(timeout),
+        )
         .await;
     assert_eq!(
         actor
@@ -950,7 +958,7 @@ async fn maintenance_outcome_counters_require_a_live_exact_session() {
     renew_actor
         .finish_maintenance(
             renew_key.clone(),
-            Some(Err(renew_error)),
+            Some((Instant::now(), Err(renew_error))),
             Ok(Some(renew_identity)),
         )
         .await;

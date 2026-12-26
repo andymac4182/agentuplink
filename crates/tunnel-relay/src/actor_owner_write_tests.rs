@@ -929,7 +929,8 @@ async fn a_renewal_that_was_never_sent_is_tried_again_while_the_lease_lasts() {
     let (_, identity) = eligible_identity_round(&mut fixture);
     leave_lease_time(&mut fixture, Duration::from_secs(5));
     let anchor = fixture.actor.sessions[&key.scope()].last_lease_renewal;
-    let not_sent = Some(Err(timed_out(MaintenanceAuthorityOperation::RenewOwner)));
+    let not_sent = Err(timed_out(MaintenanceAuthorityOperation::RenewOwner));
+    let not_sent = Some((Instant::now(), not_sent));
     fixture
         .actor
         .finish_maintenance(key.clone(), not_sent, Ok(Some(identity.clone())))
@@ -975,7 +976,7 @@ async fn an_idle_session_outlasts_unanswered_checks_with_admission_stopped() {
             .actor
             .finish_maintenance(
                 key.clone(),
-                renewed,
+                renewed.map(|renewed| (Instant::now(), renewed)),
                 Err(timed_out(MaintenanceAuthorityOperation::ResolveDevice)),
             )
             .await;
@@ -1088,7 +1089,7 @@ async fn transport_or_coupled_renewal_result_closes_without_an_identity_retry() 
             .actor
             .finish_maintenance(
                 key.clone(),
-                renewed,
+                renewed.map(|renewed| (Instant::now(), renewed)),
                 Err(authority_failure(
                     MaintenanceAuthorityOperation::ResolveDevice,
                     identity_category,
@@ -1580,6 +1581,7 @@ async fn a_check_without_a_turn_never_reaches_redis() {
     let turns = tokio::sync::Semaphore::new(super::idle_identity::RECHECKS_IN_FLIGHT);
     let _all = turns.acquire_many(16).await.unwrap();
     let catalog: tunnel_catalog::SharedCatalog = fixture.catalog.clone();
+    let calls = fixture.catalog.lookup_calls.load(Ordering::Acquire);
     let soon = Instant::now() + Duration::from_millis(50);
     let read = super::idle_identity::read_until(&catalog, &fixture.key, "spki", soon, &turns).await;
     assert!(matches!(
@@ -1587,7 +1589,7 @@ async fn a_check_without_a_turn_never_reaches_redis() {
         Err(super::idle_identity::Refusal::Unavailable(failure))
             if failure.category == MaintenanceAuthorityCategory::Timeout
     ));
-    assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), 0);
+    assert_eq!(fixture.catalog.lookup_calls.load(Ordering::Acquire), calls);
 }
 
 /// The lease that a renewal left started when it was asked for, however long
