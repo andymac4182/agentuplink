@@ -475,8 +475,13 @@ web_origins = ["https://app.example.test"]
         address: SocketAddr,
         name: &str,
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        // Behind CloudFront the relay answers nobody else.
+        let tls = match &self.edge {
+            Some(edge) if address == self.origin() => &edge.cloudfront,
+            _ => &self.client_tls,
+        };
         let tcp = TcpStream::connect(address).await.expect("dial");
-        tokio_rustls::TlsConnector::from(self.client_tls.clone())
+        tokio_rustls::TlsConnector::from(tls.clone())
             .connect(name.to_owned().try_into().expect("name"), tcp)
             .await
             .expect("TLS")
