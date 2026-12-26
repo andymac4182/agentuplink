@@ -43,3 +43,13 @@ limits fit, allowing for its larger W/8 credit update. Different aggregate
 windows or slot counts retain ordinary QUIC behavior. An old sender can
 still stall its traffic direction. Upgrade both endpoints before relying
 on progress under full load. Limits on application-owned data are separate.
+
+The first RTT sample enables lending. The target per-stream window is
+the connection budget times the minimum observed RTT divided by 160 ms,
+clamped between S and W. At the 8 MiB default this keeps the first 258 KiB
+on short paths, permits about 512 KiB at 10 ms and makes the full spare
+pool available at 80 ms. The 160 ms scale is a policy choice from a
+loopback bulk-plus-echo comparison. It is not a rate measurement. A
+larger explicit connection budget scales the target. A lower minimum
+limits future grants only. Retest concurrent small-request latency and
+bulk throughput on the actual inter-host paths before changing it.

@@ -61,9 +61,14 @@ trip. Explicit small windows keep their original limits.
 The local [Quinn patch](../vendor/quinn-proto/UPSTREAM_PATCH.md) protects
 a share for each stream while allowing the sender to use surplus credit on
 the first flight. Readers that consume more can borrow unused credit.
-Only a final receive retirement returns the grant. For a maximum-sized pending
-application write on every other slot, the last chunked send halves its frame size
-to leave room for a concurrent reply. All reservations remain mandatory.
+The minimum measured RTT limits new grants. At the default budget a
+3 ms connection keeps its initial stream window and an 80 ms connection
+can use the full spare pool. The limit measures propagation delay only.
+It does not infer bandwidth or promise a throughput target.
+Only a final receive retirement returns the grant.
+
+With a maximum-sized pending write on every other slot, the last
+chunked send halves its frame size to leave room for a concurrent reply. All reservations remain mandatory.
 A caller retaining chunks can still run out of application budget.
 
 Deploy both peers before relying on the last slot. A legacy sender can

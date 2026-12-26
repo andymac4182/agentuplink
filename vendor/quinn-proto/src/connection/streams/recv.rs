@@ -369,6 +369,7 @@ impl<'a> Chunks<'a> {
         if let ChunksState::Readable(mut rs) = state {
             let initial = self.streams.stream_receive_window;
             if self.read != 0
+                && self.streams.stream_loan_limit != 0
                 && self.streams.spare_stream_credit != 0
                 && self.id.dir() == crate::Dir::Bi
                 && rs.assembler.bytes_read() >= initial / 32
@@ -376,11 +377,13 @@ impl<'a> Chunks<'a> {
             {
                 // A short prefix must not monopolize the pool. Keep the rest
                 // available until the application has read half a window.
-                let room = if rs.assembler.bytes_read() < initial / 2 {
-                    initial.saturating_sub(rs.extra_credit)
+                let limit = self.streams.stream_loan_limit;
+                let target = if rs.assembler.bytes_read() < initial / 2 {
+                    initial.min(limit)
                 } else {
-                    u64::MAX
+                    limit
                 };
+                let room = target.saturating_sub(rs.extra_credit);
                 let grant = self.streams.spare_stream_credit.min(room);
                 self.streams.spare_stream_credit -= grant;
                 rs.extra_credit += grant;

@@ -133,6 +133,7 @@ pub struct StreamsState {
     pub(super) send_reserve: u64,
     pub(super) has_reserve_waiters: bool,
     pub(super) spare_stream_credit: u64,
+    pub(super) stream_loan_limit: u64,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -189,6 +190,7 @@ impl StreamsState {
             has_reserve_waiters: false,
             send_reserve: 0,
             spare_stream_credit: 0,
+            stream_loan_limit: 0,
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -219,6 +221,16 @@ impl StreamsState {
                 s.max_data = params.initial_max_stream_data_bidi_local.into();
             }
         }
+    }
+
+    /// Scale new loans to propagation delay, without feeding queue delay
+    /// back into credit. The initial window and outstanding grants never shrink.
+    pub(crate) fn update_loan_limit(&mut self, min_rtt: std::time::Duration) {
+        // Target one configured window per 160 ms, including initial credit.
+        // Scale from the link budget so explicitly larger links can grow faster.
+        let micros = min_rtt.as_micros().min(160_000);
+        let target = (u128::from(self.receive_window) * micros / 160_000) as u64;
+        self.stream_loan_limit = target.saturating_sub(self.stream_receive_window);
     }
 
     fn configure_shared_credit(&mut self, params: &TransportParameters) {
@@ -1222,6 +1234,27 @@ mod tests {
     }
 
     #[test]
+    fn measured_delay_limits_only_new_loans() {
+        use std::time::Duration;
+        let (mut state, params) = share_state();
+        state.set_params(&params);
+        let available = state.spare_stream_credit;
+        assert_eq!(state.stream_loan_limit, 0);
+        state.update_loan_limit(Duration::from_millis(3));
+        assert_eq!(state.stream_loan_limit, 0);
+        state.update_loan_limit(Duration::from_millis(10));
+        assert_eq!(state.stream_loan_limit, 256 * 1024);
+        state.update_loan_limit(Duration::from_millis(80));
+        assert!(state.stream_loan_limit >= available);
+        state.update_loan_limit(Duration::MAX);
+        assert_eq!(
+            state.stream_loan_limit,
+            state.receive_window - state.stream_receive_window
+        );
+        assert_eq!(state.spare_stream_credit, available);
+    }
+
+    #[test]
     fn shared_credit_stays_charged_until_receive_retirement() {
         let (mut state, params) = share_state();
         state.set_params(&params);
@@ -1229,6 +1262,7 @@ mod tests {
         assert!(total > 0);
         let mut pending = Retransmits::default();
         for i in 0..3 {
+            state.update_loan_limit(std::time::Duration::from_millis(80));
             let id = StreamId::new(Side::Server, Dir::Bi, i);
             state
                 .received(
@@ -1249,6 +1283,9 @@ mod tests {
             let mut chunks = stream.read(true).unwrap();
             assert_eq!(chunks.next(32768).unwrap().unwrap().bytes.len(), 32768);
             let _ = chunks.finalize();
+            stream
+                .state
+                .update_loan_limit(std::time::Duration::from_millis(1));
             let remaining = total - stream.state.stream_receive_window;
             assert_eq!(stream.state.spare_stream_credit, remaining);
             stream.stop(0u32.into()).unwrap();
