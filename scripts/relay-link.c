@@ -68,7 +68,7 @@ static void *reader(void *a) {
     // 10.66.0.s to 10.77.0.d
     // A program that binds no address comes from 10.77.0.254 and is relay 1.
     int s = p[15] - 1, d = p[19] - 1; if (p[13] == 77 && p[15] == 254) { s = 0; plain = 1; p[13] = 66; }
-    if (p[13] != 66 || p[17] != 77 || s < 0 || d < 0 || s >= n || d >= n || s == d) continue;
+    if (p[13] != 66 || p[17] != 77 || s < 0 || d < 0 || s >= n || d >= n) continue;
     link_t *k = &l[s][d]; k->packets++; k->bytes += len; uint64_t t = now();
     static _Atomic int lock[MAXN][MAXN]; while (atomic_exchange(&lock[s][d], 1)) ;
     if (k->cut) { k->cutoff++; goto out; }
@@ -119,7 +119,7 @@ int main(int c, char **v) {
     if (ioctl(tun[i], TUNSETIFF, &f)) { perror("tun"); return 1; }
   }
   struct ifreq f = {.ifr_qlen = 20000}; strcpy(f.ifr_name, "links"); ioctl(s, SIOCSIFTXQLEN, &f); address(s, "links", "10.77.0.254", "255.255.255.0", 1);
-  for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) if (i != j) { link_t *k = &l[i][j]; k->e = malloc(sizeof(entry) * RING); k->queue = 50000000; k->rng = 88172645463325252ull + i * 7919 + j * 104729; }
+  for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) { link_t *k = &l[i][j]; k->e = malloc(sizeof(entry) * RING); k->queue = 50000000; k->rng = 88172645463325252ull + i * 7919 + j * 104729; }
   pthread_t t; for (intptr_t i = 0; i < n; i++) { pthread_create(&t, 0, reader, (void *)i); pthread_create(&t, 0, writer, (void *)i); }
   printf("%.3f ready\n", wall()); fflush(stdout); char line[512];
   while (fgets(line, sizeof line, stdin)) {

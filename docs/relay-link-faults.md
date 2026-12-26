@@ -4,7 +4,7 @@ What three real relays do when one link between them is cut, frozen, lossy or na
 
 ## What happens now
 
-With `cluster.tolerated_unreachable_peers = 1`, and the same over HTTP/3, HTTP/2 and HTTP/1.1:
+The same over HTTP/3, HTTP/2 and HTTP/1.1:
 
 | The link | Calls over it | All other calls |
 | --- | --- | --- |
@@ -12,13 +12,38 @@ With `cluster.tolerated_unreachable_peers = 1`, and the same over HTTP/3, HTTP/2
 | cut for 2 s, every 5 s | 36 to 60% answered, where the link was good 53% of the time; back 0.3 s after each cut over HTTP/3, and after 0.5 to 2 s over TCP | none failed |
 | loses 5% in spells of about 0.2 s | 94% answered | none failed |
 | drops all UDP, with `["http3", "http2"]` as transports | go over HTTP/2 after 2.4 s | none failed |
+| one of three relays crashes | fail at once, for 25 to 30 s, until its exits have moved | none failed |
+| one of two relays crashes | the same | none failed |
 | one relay frozen for 2 or 6 s | those the frozen relay still answers wait for it; the others fail within 1.7 s, then at once | none failed between the other two |
 
 Before these changes, over HTTP/2, a call on a dead link waited up to 15 s, and the link stayed out of use for up to 12 s after it worked again.
 
-**With the default, `tolerated_unreachable_peers = 0`, one bad link or one frozen relay stops the healthy relays too.** A relay frozen for 25 s made the two others refuse everything, also for their own exits, for about 15 of those seconds. A link cut for 12 s made both its ends refuse everything for 3 to 5 s, and for 2 to 3 s more after it was mended.
+**With `tolerated_unreachable_peers = 0`, the default until M7-C243, one bad link or one frozen relay stops the healthy relays too.** A relay frozen for 25 s made the two others refuse everything, also for their own exits, for about 15 of those seconds. A link cut for 12 s made both its ends refuse everything for 3 to 5 s, and for 2 to 3 s more after it was mended. After a crash, the calls for the healthy relays' own exits failed for 12 s in a group of three and for 19 s in a group of two.
 
 There is no way round a bad link: a request goes to its owner in one hop or fails ([cluster.md](cluster.md)). It is never sent twice, and an exit keeps its owner until that one's lease ends.
+
+## What stopping the whole group protected
+
+A relay used to refuse everything as soon as one running relay did not answer. That guards against a group that splits in two halves which both think they are right. These runs look for that harm with the setting on, on real relays. Each kept asking all relays for all exits, read the owner of each exit from Redis every 40 ms, and compared it with what each exit's origin had served.
+
+| What happens | What was seen |
+| --- | --- |
+| A relay is cut off from both others, but not from Redis, for 25 s | it stops within 2 s, the others serve on, its exits stay its own |
+| Two relays are cut off from each other for 20 s | each serves its own exits and refuses calls for the other's |
+| A relay is cut off from Redis, but not from the others, for 45 s | it can authorize nothing and serves nothing from the start, and says so after 6 s; its exits move when its leases end |
+| A relay and two of its machines freeze for 40 to 45 s, copies of the machines connect elsewhere, then all wake up | the woken relay served none of these machines' calls, and the copies kept them |
+| The same, with Redis cut off when it wakes | the same |
+| The same on a suspended computer, whose clocks stood still, with and without Redis | the same; it says it is not ready until its clock is right |
+| Six machines are revoked while a relay is cut off from the others, or from Redis | no call was served for any of them after the revocation |
+| A relay comes back with a new key, or at a new address with a new key, during the cut, after its machines moved | it serves only what it owns then, and the others stay ready throughout |
+
+In none of the 22 runs, about 163,000 served calls, did an exit serve a call that came through a relay that was not its owner. No call was served twice, and none that was served was reported as not sent. Three things see to that, and none of them asks whether a peer answers:
+
+- Redis holds one owner for each exit. Every write compares the whole owner token, so a relay that lost an exit cannot renew it.
+- Every call is authorized in Redis, which also names the owner, before it is sent to an exit. A relay without Redis sends none.
+- An owner counts its lease from before it asked for it and stops before it ends.
+
+So the rule protected nothing that these do not. It did keep callers away from a relay that could have reached few exits, and that part stays: a relay that misses more relays than it reaches still stops.
 
 ## How a link comes back
 
@@ -65,10 +90,9 @@ Loss in one direction only slows what is sent that way: with 1% on the way of th
 
 ## Not measured
 
-- A relay that moves to a new address, and a key change during a cut.
 - Links of 10 Gbit/s. These runs show what faults do, not how fast a link can be.
 - Loss and delay on real AWS links.
 
 ## Run it
 
-[`scripts/relay-faults.py`](../scripts/relay-faults.py) starts three relays with exits, plays faults on the link between two of them, and prints how the calls went. It needs Linux and root, and installs nothing. [`scripts/relay-link.c`](../scripts/relay-link.c) is the bad link.
+[`scripts/relay-faults.py`](../scripts/relay-faults.py) starts three relays with exits, plays faults on the link between two of them, and prints how the calls went. With `--owners` it also checks every served call against the owner in Redis. It needs Linux and root, and installs nothing. [`scripts/relay-link.c`](../scripts/relay-link.c) is the bad link.

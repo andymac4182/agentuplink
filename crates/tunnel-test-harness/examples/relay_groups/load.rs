@@ -13,6 +13,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
+use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -24,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     exits::{Exit, Targets},
     run::Outcome,
+    script::Witness,
 };
 
 /// One request: when it was due and when it ended, in ms since the start, how
@@ -41,10 +43,12 @@ pub struct Sample {
     pub status: u16,
     /// The relay's code and whether it dispatched, for a request that failed.
     pub refusal: String,
+    pub path: String,
 }
 
-/// Answers every request with its own path.
-pub async fn origin(served: Arc<AtomicU64>) -> Outcome<u16> {
+/// Answers every request with its own path.  The witness hears of each under
+/// `name`.
+pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outcome<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| error.to_string())?;
@@ -59,7 +63,7 @@ pub async fn origin(served: Arc<AtomicU64>) -> Outcome<u16> {
                 continue;
             };
             let _ = stream.set_nodelay(true);
-            let served = served.clone();
+            let (served, witness) = (served.clone(), witness.clone());
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 let mut buffer = [0; 4_096];
@@ -75,6 +79,7 @@ pub async fn origin(served: Arc<AtomicU64>) -> Outcome<u16> {
                     let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
                     head.drain(..end + 4);
                     served.fetch_add(1, Relaxed);
+                    witness.say(|| json!(["served", path, name]));
                     let length = path.len();
                     let answer = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {length}\r\n\r\n{path}"
@@ -133,6 +138,8 @@ pub struct Caller {
     pub interval: Duration,
     /// How long a request may take before its caller leaves.
     pub patience: Duration,
+    /// Ask this relay whatever the load balancer knows of it.
+    pub stays: bool,
     pub start: Instant,
     pub samples: mpsc::UnboundedSender<Sample>,
     pub waiting: Arc<Waiting>,
@@ -162,6 +169,9 @@ impl Caller {
     /// The caller's own relay while it runs, and the next one otherwise.
     fn relay_now(&self) -> usize {
         let count = self.consumers.len();
+        if self.stays {
+            return self.relay;
+        }
         (0..count)
             .map(|n| (self.relay + n) % count)
             .find(|relay| self.targets.is_up(*relay))
@@ -201,6 +211,7 @@ impl Caller {
                     micros: 0,
                     status: 0,
                     refusal: "not sent, too many wait".to_owned(),
+                    path: String::new(),
                 });
                 continue;
             };
@@ -233,7 +244,7 @@ impl Caller {
         let chosen = (seed ^ number.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 20;
         let place = usize::try_from(chosen).unwrap_or(0) % self.exits.len();
         let exit = &self.exits[place];
-        let path = format!("/{seed:x}/{number}");
+        let path = format!("/{seed:x}/{number}/{relay}/{place}");
         let (status, refusal) = match &mut connection {
             None => (0, "not connected".to_owned()),
             Some(sender) => {
@@ -251,6 +262,7 @@ impl Caller {
             micros: u64::try_from(began.elapsed().as_micros()).unwrap_or(0),
             status,
             refusal,
+            path,
         });
         connection.filter(|_| status != 0)
     }

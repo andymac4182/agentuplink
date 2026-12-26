@@ -104,7 +104,8 @@ fn peer_address(options: &Options, network: u8, relay: u16, port: u16) -> Socket
 
 /// The hosts that the endpoint policies allow.
 fn peer_hosts(options: &Options) -> String {
-    let relays = u16::try_from(options.relays).expect("few relays");
+    // One more, for a relay that moves.
+    let relays = u16::try_from(options.relays).expect("few relays") + 1;
     let hosts = (0..relays).map(|n| peer_address(options, 77, n, 1).ip());
     let hosts = hosts.map(|host| format!("\"{host}\""));
     let hosts: std::collections::BTreeSet<_> = hosts.collect();
@@ -220,7 +221,7 @@ impl Group {
             run_id,
         };
         group.write_relays(shared, options, first, &names)?;
-        group.start_authority(shared, first, &names)?;
+        group.start_authority()?;
         wait_for_port(local(first + 1)).await?;
         Ok(group)
     }
@@ -318,7 +319,10 @@ allowed_ports = [{ports}]
                 metrics = relay.metrics,
                 masque = options.transport != "websocket",
                 issuer = shared.oidc.issuer,
-                redis = self.redis_port,
+                redis = match options.redis_ports[usize::from(n)] {
+                    0 => self.redis_port,
+                    port => port,
+                },
                 namespace = names.namespace,
                 incarnation = names.incarnation,
                 deployment = names.deployment,
@@ -379,6 +383,10 @@ allowed_ports = [{ports}]
         });
         let inventory_path = self.directory.join("inventory.json");
         write_private(&inventory_path, inventory.to_string().as_bytes())?;
+        write_private(
+            &self.directory.join("redis-run-id.txt"),
+            names.run_id.as_bytes(),
+        )?;
         let redis_url = self.directory.join("redis-url.txt");
         let login = format!("publisher:{}", names.password);
         let url = format!("rediss://{login}@localhost:{}/0", self.redis_port);
@@ -422,7 +430,89 @@ allowed_ports = [{ports}]
         )
     }
 
-    fn start_authority(&mut self, _shared: &Shared, _first: u16, _names: &Names) -> Outcome {
+    /// End a relay for good and start another one in its place, at `host` of
+    /// the peers' networks if given, with a key of its own that the authority
+    /// approves in place of the old one.
+    pub async fn replace_relay(
+        &mut self,
+        shared: &Shared,
+        index: usize,
+        host: Option<u8>,
+    ) -> Outcome {
+        let said = |error: std::io::Error| error.to_string();
+        if self.is_running(index) {
+            self.signal_relay(index, "KILL")?;
+        }
+        self.wait_relay(index);
+        let name = self.relays[index].name.clone();
+        let peer = shared
+            .pki
+            .issue_peer(&name)
+            .map_err(|error| error.to_string())?;
+        let chain = peer.certificate_pem.clone() + &shared.pki.peer_ca.certificate_pem;
+        write_private(
+            &self.directory.join(format!("{name}.pem")),
+            chain.as_bytes(),
+        )?;
+        write_private(
+            &self.directory.join(format!("{name}.key")),
+            peer.private_key_pem.as_bytes(),
+        )?;
+        let spki = peer
+            .spki_fingerprint_sha256()
+            .map_err(|error| error.to_string())?;
+
+        let inventory_path = self.directory.join("inventory.json");
+        let read = fs::read(&inventory_path).map_err(said)?;
+        let mut inventory: serde_json::Value =
+            serde_json::from_slice(&read).map_err(|error| error.to_string())?;
+        let revision = inventory["revision"].as_u64().ok_or("a revision")?;
+        inventory["revision"] = json!(revision + 1);
+        let node = &mut inventory["nodes"][index];
+        node["keys"][0]["key_id"] = json!(format!("{name}-key-{}", revision + 1));
+        node["keys"][0]["spki_sha256"] = json!(spki);
+        node["checkpoint_client_spkis"] = json!([spki]);
+        if let Some(host) = host {
+            let old = node["peer_endpoint"].as_str().ok_or("an endpoint")?;
+            let port = old.rsplit(':').next().ok_or("a port")?.to_owned();
+            node["peer_endpoint"] = json!(format!("10.77.0.{host}:{port}"));
+            let config = fs::read_to_string(&self.relays[index].config).map_err(said)?;
+            let bound = format!("10.66.0.{}:{port}", index + 1);
+            let config = config.replace(&bound, &format!("10.66.0.{host}:{port}"));
+            write_private(&self.relays[index].config, config.as_bytes())?;
+        }
+        write_private(&inventory_path, inventory.to_string().as_bytes())?;
+        let run_id = fs::read_to_string(self.directory.join("redis-run-id.txt")).map_err(said)?;
+        let _ = self.authority.kill();
+        let _ = self.authority.wait();
+        command(
+            &self.binaries.join("tunnel-authority"),
+            &[
+                "approve-membership",
+                "--config",
+                text(&self.directory.join("authority.toml")),
+                "--inventory",
+                text(&inventory_path),
+                "--expected-revision",
+                &revision.to_string(),
+                "--expected-redis-run-id",
+                &run_id,
+            ],
+        )?;
+        self.start_authority()?;
+        // It is refused until the authority has published once.
+        for _ in 0..40 {
+            self.start_relay(index)?;
+            sleep(Duration::from_secs(2)).await;
+            if self.is_running(index) {
+                return Ok(());
+            }
+            self.wait_relay(index);
+        }
+        Err(format!("{name} did not start again"))
+    }
+
+    fn start_authority(&mut self) -> Outcome {
         let _ = self.authority.wait();
         self.authority = Command::new(self.binaries.join("tunnel-authority"))
             .args([
