@@ -1207,8 +1207,11 @@ async fn withdraw_failed_route(
 /// leaves the route as withdrawn as it is.
 ///
 /// A relay of a release before MPATH-07 closes its connections shortly before
-/// it writes its marker, so one read can come too early.  A killed relay
-/// costs the authority these six reads.  Each peer has one look at a time.
+/// it writes its marker, so one read can come too early.  A look at a killed
+/// relay takes 1.55 s of pauses and six reads, each of at most
+/// `RELAY_BEACON_OPERATION_DEADLINE`.  While requests go on failing there,
+/// another begins 200 ms after it.  Each peer has one look at a time, and an
+/// answer from the peer makes room for a new one at once.
 async fn look_for_departure(
     readiness: Arc<PeerReadiness>,
     liveness: Arc<RelayLiveness>,
