@@ -24,7 +24,9 @@ pub type Outcome<T = ()> = Result<T, String>;
 const USAGE: &str = "exit_groups [--relays 3] [--exits 3 (the nth at relay n mod relays)] \
 [--transport websocket|masque|masque-h2] [--peer-delay-us 0] [--redis-delay-us 0] (each one way) \
 [--relay-settings TOML] [--websockets 1] \
-[--binaries target/release] [--directory NEW_DIRECTORY] --cases \"CASE;CASE\"
+[--binaries target/release] \
+[--old 0 --old-binaries target/release] (the first relays, without those settings) \
+[--directory NEW_DIRECTORY] --cases \"CASE;CASE\"
 
 A case is name=value pairs with commas between them:
   to=group|local|remote|any   what a call names
@@ -35,11 +37,13 @@ A case is name=value pairs with commas between them:
   seconds=5
   ms=5 or ms=5:5:50           what each exit's service works on a call
   places=0 or places=8:8:8    how many calls it works on at once, 0 for any
-  fault=-:error:closes        how it fails
+  fault=-:error:closes:silent how it fails
+  patience=20                 seconds that a caller waits for an answer
   sockets=0                   WebSockets to the group beside the calls
   renew=0                     lease renewals a second beside them, in bursts
                               of a tenth, which wait for Redis as calls do
-  lose=exit0|relay0           what ends halfway";
+  lose=exit0|relay0|silent0|error0|again0
+                              what ends halfway, or how an exit's service then is";
 
 pub struct Options {
     pub relays: usize,
@@ -48,6 +52,8 @@ pub struct Options {
     pub relay_settings: String,
     pub cluster_settings: String,
     pub binaries: PathBuf,
+    old: usize,
+    old_binaries: PathBuf,
     directory: Option<PathBuf>,
     peer_delay: Duration,
     redis_delay: Duration,
@@ -88,6 +94,8 @@ impl Options {
             // Follows `profiles` in the relay's file, which has the cluster next.
             cluster_settings: String::new(),
             binaries: take("--binaries", "target/release").into(),
+            old: number(take("--old", "0"))?,
+            old_binaries: take("--old-binaries", "target/release").into(),
             directory: Some(take("--directory", ""))
                 .filter(|it| !it.is_empty())
                 .map(PathBuf::from),
@@ -128,6 +136,23 @@ impl Options {
             0
         } else {
             LONGER
+        }
+    }
+
+    /// Its program, and its settings beside those of every relay.
+    pub fn binaries_of(&self, relay: usize) -> &std::path::Path {
+        if relay < self.old {
+            &self.old_binaries
+        } else {
+            &self.binaries
+        }
+    }
+
+    pub fn settings_of(&self, relay: usize) -> &str {
+        if relay < self.old {
+            ""
+        } else {
+            &self.relay_settings
         }
     }
 
@@ -395,6 +420,7 @@ impl Case<'_> {
                 fault: match faults[n].as_str() {
                     "error" => Fault::Error,
                     "closes" => Fault::Closes,
+                    "silent" => Fault::Silent,
                     _ => Fault::None,
                 },
             });
@@ -410,6 +436,7 @@ impl Case<'_> {
             },
             up: self.number("up", "0")?,
             down: self.number("down", "256")?,
+            patience: Duration::from_secs(self.number("patience", "20")? as u64),
         };
         let shares = self.each("entry", "1", self.options.relays);
         let shares: Vec<f64> = shares
@@ -487,6 +514,16 @@ impl Case<'_> {
                 self.stops[exit.parse::<usize>().map_err(|_| bad("lose"))?].cancel();
             } else if let Some(relay) = lose.strip_prefix("relay") {
                 group.signal_relay(relay.parse().map_err(|_| bad("lose"))?, true)?;
+            } else {
+                let (name, exit) = lose.split_at(lose.len() - 1);
+                let origin = exit.parse::<usize>().ok().and_then(|n| self.origins.get(n));
+                let fault = match name {
+                    "silent" => Fault::Silent,
+                    "error" => Fault::Error,
+                    "again" => Fault::None,
+                    _ => return Err(bad("lose")),
+                };
+                origin.ok_or_else(|| bad("lose"))?.now_fails(fault);
             }
         }
         sleep(until.saturating_duration_since(Instant::now())).await;

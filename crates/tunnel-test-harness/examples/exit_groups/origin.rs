@@ -41,6 +41,8 @@ pub enum Fault {
     Error,
     /// Closes the connection at once.
     Closes,
+    /// Takes the request and never answers.
+    Silent,
 }
 
 pub struct Origin {
@@ -85,6 +87,11 @@ impl Origin {
             width => Arc::new(Semaphore::new(width)),
         };
         self.manner.send_replace((manner, places));
+    }
+
+    /// Fail in this way from now on, and be as before otherwise.
+    pub fn now_fails(&self, fault: Fault) {
+        self.manner.send_modify(|(manner, _)| manner.fault = fault);
     }
 
     async fn serve(&self, mut stream: TcpStream) -> Option<()> {
@@ -141,8 +148,17 @@ impl Origin {
             let waiting = self.now.fetch_add(1, Relaxed) + 1;
             self.most.fetch_max(waiting, Relaxed);
             self.served.fetch_add(1, Relaxed);
+            // Meant for the relays alone.
+            let leaked = text.contains("\r\nx-agent-tunnel-");
             let status = if manner.fault == Fault::Error {
                 "500 Internal Server Error"
+            } else if leaked {
+                "599 A Private Header"
+            } else if manner.fault == Fault::Silent {
+                self.now.fetch_sub(1, Relaxed);
+                // The caller gives up, and the relays then close this.
+                let _ = stream.read(&mut buffer).await;
+                return None;
             } else {
                 let _place = places.acquire().await;
                 if manner.micros > 0 {
