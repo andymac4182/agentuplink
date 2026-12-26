@@ -252,7 +252,42 @@ fn deep(report: &mut Report) {
     });
 }
 
+// Optional allocation-only check. Keep byte verification and buffer
+// creation outside the measured window. Existing rows stay unchanged.
+#[cfg(not(feature = "cpu"))]
+fn binary_pack_reuse(report: &mut Report) {
+    let get: &[&[u8]] = &[b"GET", b"\0\xff\r\n"];
+    let mget: &[&[u8]] = &[b"MGET", b"", b"a\r\n\xff", b"0123456789"];
+    let expected = b"*2\r\n$3\r\nGET\r\n$4\r\n\0\xff\r\n\r\n*4\r\n$4\r\nMGET\r\n$0\r\n\r\n$4\r\na\r\n\xff\r\n$10\r\n0123456789\r\n";
+    let mut reusable = Vec::with_capacity(expected.len());
+    let rows = 8192;
+    report.row(
+        "twin",
+        "binary_pack_reuse",
+        2,
+        "pair",
+        rows,
+        Some(Limit(0, 0, 0, 0, 0)),
+        || {
+            let start = Start::now();
+            for _ in 0..rows {
+                reusable.clear();
+                for args in [black_box(get), black_box(mget)] {
+                    black_box(wire::packed_len(args).unwrap());
+                    wire::pack(args, &mut reusable);
+                }
+                black_box(&reusable);
+            }
+            let sample = start.finish();
+            assert_eq!(reusable.as_slice(), expected);
+            sample
+        },
+    );
+}
+
 pub fn run(report: &mut Report) {
+    #[cfg(not(feature = "cpu"))]
+    binary_pack_reuse(report);
     for size in [1, 8, 32, 64, 257] {
         encode(report, size);
         decode(report, "mget", size);
