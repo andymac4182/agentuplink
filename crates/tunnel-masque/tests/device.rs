@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
     time::timeout,
 };
@@ -78,6 +78,9 @@ enum Carrier {
     H3,
 }
 
+/// Connections either listener lets set up at once.
+const PLACES: usize = 8;
+
 struct Fixture {
     h2_port: u16,
     h3_port: u16,
@@ -97,9 +100,13 @@ impl Fixture {
         let mut tasks = JoinSet::new();
         // Explicit dials need no shared port. A UDP port can be reserved
         // for TCP on Windows, or already in use by another test.
-        let udp =
-            Server::bind_with_profile((Ipv4Addr::LOCALHOST, 0).into(), server.clone(), 8, quic)
-                .expect("bind UDP MASQUE test listener");
+        let udp = Server::bind_with_profile(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            server.clone(),
+            PLACES,
+            quic,
+        )
+        .expect("bind UDP MASQUE test listener");
         let h3_port = udp.local_addr().port();
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -115,6 +122,7 @@ impl Fixture {
         let h2_stop = stop.clone();
         tasks.spawn(async move{
             let acceptor=TlsAcceptor::from(server);
+            let places=Arc::new(Semaphore::new(PLACES));
             let mut sessions=JoinSet::new();
             loop{
                 tokio::select!{
@@ -122,13 +130,14 @@ impl Fixture {
                     Some(result)=sessions.join_next()=>result.unwrap(),
                     socket=tcp.accept()=>{
                         let (stream,_)=socket.unwrap();
+                        let Ok(place)=places.clone().try_acquire_owned() else{continue};
                         let handler=handler.clone();
                         let accept=acceptor.clone();
                         sessions.spawn(async move{
                             let Ok(stream)=accept.accept(stream).await else{return};
                             assert_eq!(stream.get_ref().1.alpn_protocol(),Some(b"h2".as_slice()));
                             let identity=parse_leaf_identity(stream.get_ref().1.peer_certificates().unwrap()).unwrap();
-                            let _=serve_h2(stream,identity,addr,handler).await;
+                            let _=serve_h2(stream,identity,addr,handler,Box::new(place)).await;
                         });
                     }
                 }
@@ -236,6 +245,116 @@ async fn authenticated_carriers_preserve_boundaries_and_close_reasons() {
     })
     .await
     .expect("wire exchanges timed out");
+}
+
+/// A device stays for days. It must not keep the place it was set up in, or a
+/// listener could never serve more devices than it lets connect at once.
+#[tokio::test]
+async fn an_accepted_association_leaves_its_place_to_the_next() {
+    timeout(Duration::from_secs(30), async {
+        let fixture = Fixture::start(
+            "device",
+            Arc::new(|incoming| {
+                Box::pin(async move {
+                    if incoming.ticket() == Some("wait") {
+                        return std::future::pending().await;
+                    }
+                    let mut socket = incoming.accept(MAX_FRAME_LEN).await.expect("accept");
+                    while let Some(Ok(message)) = socket.next().await {
+                        if socket.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }),
+        )
+        .await;
+        for carrier in [Carrier::H3, Carrier::H2] {
+            let mut open = Vec::new();
+            for index in 0..PLACES * 2 {
+                let socket = fixture.dial(carrier, Role::Data, Some("stay")).await;
+                open.push(socket.unwrap_or_else(|e| panic!("{carrier:?} {index}: {e}")));
+            }
+            for (index, socket) in open.iter_mut().enumerate() {
+                let sent = Message::Binary(vec![index as u8; 16].into());
+                socket.send(sent.clone()).await.unwrap();
+                assert_eq!(socket.next().await.unwrap().unwrap(), sent, "{carrier:?}");
+            }
+            // One that nobody has accepted does keep its place.
+            let waiting: Vec<_> = (0..PLACES)
+                .map(|_| {
+                    let (h2, h3, tls) = (fixture.h2_port, fixture.h3_port, fixture.client.clone());
+                    tokio::spawn(async move {
+                        let (role, ticket) = (Role::Data, Some("wait"));
+                        let _ = match carrier {
+                            Carrier::H3 => {
+                                connect("127.0.0.1", h3, tls, role, ticket, MAX_FRAME_LEN).await
+                            }
+                            Carrier::H2 => {
+                                connect_h2("127.0.0.1", h2, tls, role, ticket, MAX_FRAME_LEN).await
+                            }
+                        };
+                    })
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                fixture
+                    .dial(carrier, Role::Data, Some("stay"))
+                    .await
+                    .is_err(),
+                "{carrier:?} must refuse while its places are taken"
+            );
+            for task in waiting {
+                task.abort();
+            }
+        }
+        fixture.shutdown().await;
+    })
+    .await
+    .expect("associations timed out");
+}
+
+/// What still has a connection counts: a refused one until it is closed, and
+/// after a session whatever the application gave for it.
+#[tokio::test]
+async fn a_connection_counts_until_it_is_closed() {
+    timeout(Duration::from_secs(20), async {
+        let admitted = Arc::new(Semaphore::new(1));
+        let sessions = admitted.clone();
+        let fixture = Fixture::start(
+            "device",
+            Arc::new(move |incoming| {
+                let sessions = sessions.clone();
+                Box::pin(async move {
+                    if incoming.ticket() == Some("refuse") {
+                        let _ = incoming.reject(429).await;
+                        return;
+                    }
+                    let permit = sessions.try_acquire_owned().expect("one session");
+                    let incoming = incoming.hold(Box::new(permit));
+                    let mut socket = incoming.accept(MAX_FRAME_LEN).await.expect("accept");
+                    let _ = socket.next().await;
+                })
+            }),
+        )
+        .await;
+        let mut socket = fixture
+            .dial(Carrier::H3, Role::Data, Some("stay"))
+            .await
+            .expect("dial");
+        assert_eq!(admitted.available_permits(), 0);
+        // The handler ends on this message, and the client stays.
+        socket.send(Message::Binary(vec![1].into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(admitted.available_permits(), 0, "the connection is open");
+        drop(socket);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(admitted.available_permits(), 1);
+        fixture.shutdown().await;
+    })
+    .await
+    .expect("counting timed out");
 }
 
 /// Send many small messages, then read as many from the peer. Neither side

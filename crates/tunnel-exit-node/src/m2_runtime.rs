@@ -378,6 +378,7 @@ type M2SupervisorJoin = JoinHandle<Result<(), ClientError>>;
 pub(super) async fn connect_m2(
     options: super::ConnectOptions,
     http_handlers: HttpHandlers,
+    hello_sent: &AtomicBool,
 ) -> Result<ConnectionHandle, ClientError> {
     options.config.validate()?;
     if options.cancellation.is_cancelled() {
@@ -401,6 +402,7 @@ pub(super) async fn connect_m2(
         .send(Readiness::ControlOpen)
         .map_err(|_| ClientError::Cancelled)?;
     let hello = m2_hello(&options.config);
+    hello_sent.store(true, Ordering::Relaxed);
     tokio::select! {
         _ = options.cancellation.cancelled() => return Err(ClientError::Cancelled),
         result = send_control_direct(&mut control, &hello) => result?,
@@ -13587,6 +13589,18 @@ mod tests {
             .is_none(),
             "an OPEN whose single-request timeout already passed is refused, not admitted"
         );
+        // An HTTP proxy with a `timeout_seconds` of its own waits that long.
+        let own = Duration::from_secs(900);
+        let export = tunnel_http_bridge::BridgeConfig::default()
+            .with_deadline(own)
+            .and_then(|config| config.with_response_head_deadline(own))
+            .expect("limits");
+        let open = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(30))
+            .expect("a deadline");
+        let (config, _) =
+            m2_http::http_exchange_bounds(export, open, Instant::now(), SystemTime::now())
+                .expect("admitted");
+        assert_eq!(config.response_head_deadline(), Some(own));
     }
 
     fn register_http_test_export(actor: &mut M2Actor) {

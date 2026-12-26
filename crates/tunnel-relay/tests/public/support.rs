@@ -58,6 +58,9 @@ use crate::{cloudfront, provider::Provider};
 
 pub const DOMAIN: &str = "t3.test";
 pub const ENVIRONMENT_ID: &str = "env-one";
+/// The settings with which a tenant's services are HTTP proxies.
+/// `T3_CONNECT_TEST_HTTP_PROXY=1` gives them to every tenant of these tests.
+pub const HTTP_PROXY: &str = "[http_proxy]\npass_through = true\nwebsockets = true";
 pub const INCARNATION: &str = "test-1";
 
 /// A relay that serves nothing but T3 Connect, and who runs it.
@@ -343,11 +346,17 @@ client_secret_file = "client"
 ca_file = "ca.pem"
 [access]
 subjects = ["ann", "bob"]
+{http_proxy}
 [adapter]
 kind = "t3-connect"
 web_origins = ["https://app.example.test"]
 "#,
             issuer = self.provider.issuer,
+            http_proxy = if std::env::var_os("T3_CONNECT_TEST_HTTP_PROXY").is_some() {
+                HTTP_PROXY
+            } else {
+                ""
+            },
         )
     }
 

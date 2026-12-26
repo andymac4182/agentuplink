@@ -20,6 +20,8 @@ mod connect;
 mod failures;
 #[path = "public/forwarding.rs"]
 mod forwarding;
+#[path = "public/http_proxy.rs"]
+mod http_proxy;
 #[path = "public/links.rs"]
 mod links;
 #[path = "public/load.rs"]
@@ -41,6 +43,8 @@ mod sealed;
 mod sealed_push;
 #[path = "public/sign_in.rs"]
 mod sign_in;
+#[path = "public/slow_link.rs"]
+mod slow_link;
 #[path = "public/support.rs"]
 mod support;
 #[path = "public/tenants.rs"]
