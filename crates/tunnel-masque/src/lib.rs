@@ -170,6 +170,11 @@ pub enum Error {
     Closed,
     #[error("device carrier unavailable before admission")]
     Unavailable,
+    /// The network ended the TLS handshake, or it took too long. Nothing of a
+    /// request was sent. Not [`Self::Unavailable`], because the relay may well
+    /// speak this transport.
+    #[error("device transport broke off before the request")]
+    BrokenOff,
     #[error("device transport failed")]
     Transport,
     #[error("device admission refused (HTTP {status})")]
