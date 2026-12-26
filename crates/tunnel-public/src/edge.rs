@@ -289,7 +289,11 @@ fn refusal_in(error: &(dyn std::error::Error + 'static)) -> Option<TunnelError> 
         if let Some(tunnel) = error.downcast_ref::<TunnelError>() {
             return Some(*tunnel);
         }
-        source = error.source();
+        // An I/O error's `source` leaves out the error it holds.
+        source = match error.downcast_ref::<std::io::Error>() {
+            Some(error) => error.get_ref().map(|error| error as _),
+            None => error.source(),
+        };
     }
     None
 }
@@ -386,14 +390,12 @@ impl tower::Service<Uri> for TunnelConnector {
                 .map(Authority::host)
                 .and_then(|host| host.parse().ok())
                 .ok_or(TunnelError::Down)?;
-            tunnels.open(id).await.map(|io| {
-                TokioIo::new(TunnelConnection {
-                    io,
-                    line: Line::New,
-                    unanswered_later: UnansweredLater::default(),
-                    ended: Box::pin(streams.cancelled_owned()),
-                })
-            })
+            Ok(TokioIo::new(TunnelConnection {
+                io: tunnels.open(id),
+                line: Line::New,
+                unanswered_later: UnansweredLater::default(),
+                ended: Box::pin(streams.cancelled_owned()),
+            }))
         })
     }
 }

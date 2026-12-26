@@ -151,3 +151,70 @@ async fn a_device_has_as_long_to_connect_as_the_relay_is_told() {
     running.stop().await;
     deployment.stop().await;
 }
+
+/// Lead to a proxy that is `one_way` further off in each direction.
+async fn far_off(proxy: &str, one_way: Duration) -> String {
+    let to = proxy.trim_start_matches("http://").to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        while let Ok((device, _)) = listener.accept().await {
+            let relay = TcpStream::connect(&to).await.expect("the proxy");
+            let _ = (device.set_nodelay(true), relay.set_nodelay(true));
+            let (from_device, to_device) = device.into_split();
+            let (from_relay, to_relay) = relay.into_split();
+            for (mut from, mut to) in [(from_device, to_relay), (from_relay, to_device)] {
+                let (sender, mut receiver) = tokio::sync::mpsc::channel(1024);
+                tokio::spawn(async move {
+                    let mut chunk = vec![0; 65_536];
+                    while let Ok(read @ 1..) = from.read(&mut chunk).await {
+                        let arrives = tokio::time::Instant::now() + one_way;
+                        if sender
+                            .send((arrives, chunk[..read].to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some((arrives, bytes)) = receiver.recv().await {
+                        tokio::time::sleep_until(arrives).await;
+                        if to.write_all(&bytes).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    format!("http://{address}")
+}
+
+/// Task row WAIT-01: the first request on a connection goes along with what
+/// opens it.  It takes two trips to the device: one for the device's check of
+/// the request, and one for the answer.  It used to take a third.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_request_goes_along_with_its_connection() {
+    let round_trip = Duration::from_millis(
+        std::env::var("ROUND_TRIP_MS").map_or(400, |value| value.parse().expect("a number")),
+    );
+    let mut deployment = start("idle_connections = 0").await;
+    deployment.proxy = far_off(&deployment.proxy, round_trip / 2).await;
+    let (running, connections) = counted(&deployment, "far").await;
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        ask(&deployment, "far").await;
+        took.push(started.elapsed());
+    }
+    assert_eq!(connections.load(Ordering::Relaxed), 5);
+    took.sort();
+    println!("round trip {round_trip:?}: {took:?}");
+    // The first of them also opens the caller's own connection.
+    assert!(took[2] < round_trip * 5 / 2, "{took:?}");
+    running.stop().await;
+    deployment.stop().await;
+}

@@ -393,6 +393,10 @@ idle_connections = 8       # 0 to 16
 | `idle_timeout_seconds` | How long a connection to a service stays open for the next request. | Keep it below the time after which the service closes an idle connection: five seconds for Node. Above it, more requests meet a closed connection, and a POST that does gets 502. |
 | `idle_connections` | How many idle connections each relay keeps for one device. With 0, every request opens one. | Lower it for a service that takes few connections. |
 
+The first request on a connection goes along with what opens the connection and
+takes two trips to the device: one for its check of the request, one for the
+answer. A request on a kept connection takes one.
+
 A change needs a restart of the relay. In a cluster, give every relay the same
 values. A webhook has eight seconds for its whole delivery, whatever
 `open_timeout_seconds` says.

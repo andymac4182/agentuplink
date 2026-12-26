@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-26T17:41:57+10:00
+Last updated: 2026-12-26T18:19:25+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1679,6 +1679,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | MPATH-03 | [x] Copy a forwarded body once on its way out and once on its way in. | implemented awaiting verification | Claude | Uses `mesh-http` to slice bodies. Forwarded uploads went from 135 to 154 MiB/s and downloads from 236 to 245 MiB/s, limited by the one host. Hosted M7 is still to run. | — |
 | MPATH-04 | [x] Admit another stream of a known peer without copying the whole membership or waking the peer refresh loop. | implemented awaiting verification | Claude | `mpath04_only_a_new_peer_admission_is_published`. With MPATH-01 to MPATH-03, processor time for each forwarded request fell by 17% with 3 relays and by 20% with 16. Hosted M7 is still to run. | — |
 | MPATH-05 | [ ] Send a forwarded request at once also when it asks for compressed bodies. | planned | Claude | MPATH-02 waits for the owner's answer there. A request without a body needs no answer to start. | — |
+| WAIT-01 | [x] Send the first request on a public address's connection along with what opens the connection. | implemented awaiting verification | Claude | `a_request_goes_along_with_its_connection`. With the device 80 ms away there and back, the median first request took 261 ms before and 180 ms after: two trips instead of three. The device still checks the request and reaches its service before it passes a byte on. Nothing on the wire changes. Hosted M7 is still to run. | — |
 
 ## Updating rules
 
@@ -5252,3 +5253,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-26T17:13:04+10:00 | MPATH-05 | new scope | What MPATH-02 leaves out. |
 | 2026-12-26T17:41:57+10:00 | MPATH-01 to MPATH-03 | defect | Codex's review of 9c2bc302, all fixed: a failed consumer read was followed by an owner read, a grant for another operation showed the owner, a broken call waited for a silent owner, and a cancelled send could outlive its charge. The borrowed sends of `tunnel-transport` keep their signatures. Also found: unanswered uploads could hold the whole peer aggregate and stop admitted ones. |
 | 2026-12-26T17:41:57+10:00 | M7 | defect | `scripts/m7-gates-parallel.sh` kept the backslashes of gates with three or more lines, so three gates did not run. |
+| 2026-12-26T18:19:25+10:00 | WAIT-01 | new scope | Remove places where one step of a call waits for another. |

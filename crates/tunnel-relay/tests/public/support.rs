@@ -107,6 +107,8 @@ pub async fn start_proxy(to: Vec<u16>) -> String {
                 }
                 assert!(head.starts_with(b"CONNECT "));
                 let mut relay = TcpStream::connect(("127.0.0.1", to)).await?;
+                client.set_nodelay(true)?;
+                relay.set_nodelay(true)?;
                 client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
                 tokio::io::copy_bidirectional(&mut client, &mut relay).await
             });
@@ -415,6 +417,7 @@ web_origins = ["https://app.example.test"]
         name: &str,
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
         let tcp = TcpStream::connect(address).await.expect("dial");
+        tcp.set_nodelay(true).expect("nodelay");
         tokio_rustls::TlsConnector::from(self.client_tls.clone())
             .connect(name.to_owned().try_into().expect("name"), tcp)
             .await
