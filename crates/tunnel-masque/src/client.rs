@@ -97,16 +97,24 @@ async fn open_quic(
             Err(_) => return Err(Error::Transport),
         };
         let local = endpoint.local_addr().map_err(|_| Error::Transport)?;
-        let connecting = endpoint
+        let mut connecting = endpoint
             .connect_with(config.clone(), address, host)
             .map_err(|_| Error::Transport)?;
-        match timeout(interval, connecting).await {
-            Ok(Ok(connection)) => return Ok((endpoint, local, connection)),
-            Ok(Err(error)) => match connection_error(error) {
+        // The budget is for silence. A relay that has answered is there, and
+        // giving up on it now would waste the work that both have done.
+        // `SETUP` bounds the rest.
+        if timeout(interval, connecting.handshake_data())
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        match connecting.await {
+            Ok(connection) => return Ok((endpoint, local, connection)),
+            Err(error) => match connection_error(error) {
                 Error::Unavailable => continue,
                 other => return Err(other),
             },
-            Err(_) => continue,
         }
     }
     Err(Error::Unavailable)

@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
     time::timeout,
@@ -718,4 +718,72 @@ async fn automatic_pongs_keep_the_original_ping_visible_to_silence_detection() {
     })
     .await
     .expect("automatic pong timed out");
+}
+
+/// A busy relay may need longer for a handshake than a device waits for a
+/// silent one.  Once the relay has answered, the device stays.
+#[tokio::test]
+async fn a_device_waits_for_a_relay_that_has_answered() {
+    timeout(Duration::from_secs(20), async {
+        // The answer arrives, and what the device says to it for 3 s does not.
+        let started = std::time::Instant::now();
+        assert!(joins_over_a_path_that_stalls(Duration::from_secs(3)).await);
+        assert!(started.elapsed() >= Duration::from_secs(3));
+    })
+    .await
+    .expect("the device joins");
+}
+
+/// The path carries the first packets both ways, then nothing towards the
+/// relay for `stall`.
+async fn joins_over_a_path_that_stalls(stall: Duration) -> bool {
+    let (tls, client) = certificates("device");
+    let handler: Handler = Arc::new(|incoming| {
+        Box::pin(async move {
+            if let Ok(mut socket) = incoming.accept(MAX_CONTROL_MESSAGE_BYTES).await {
+                while let Some(Ok(_)) = socket.next().await {}
+            }
+        })
+    });
+    let stop = CancellationToken::new();
+    let server = Server::bind_with_profile(
+        (Ipv4Addr::LOCALHOST, 0).into(),
+        tls,
+        PLACES,
+        WindowProfile::Standard,
+    )
+    .expect("bind");
+    let relay = server.local_addr();
+    let mut tasks = JoinSet::new();
+    tasks.spawn(server.serve(handler, CancellationToken::new(), stop.clone()));
+    let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let back = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let path = tokio::spawn(async move {
+        let (mut out, mut home) = ([0; 2048], [0; 2048]);
+        let mut device = None;
+        let mut answered = None;
+        loop {
+            tokio::select! {
+                Ok((length, from)) = front.recv_from(&mut out) => {
+                    device = Some(from);
+                    let stalled = answered
+                        .is_some_and(|since: std::time::Instant| since.elapsed() < stall);
+                    if !stalled {
+                        back.send_to(&out[..length], relay).await.unwrap();
+                    }
+                }
+                Ok((length, _)) = back.recv_from(&mut home) => {
+                    answered.get_or_insert_with(std::time::Instant::now);
+                    front.send_to(&home[..length], device.unwrap()).await.unwrap();
+                }
+            }
+        }
+    });
+    let limit = MAX_CONTROL_MESSAGE_BYTES;
+    let joined = connect("127.0.0.1", port, client, Role::Control, None, limit).await;
+    path.abort();
+    stop.cancel();
+    tasks.shutdown().await;
+    joined.is_ok()
 }
