@@ -1,7 +1,7 @@
 //! A machine's requests to an AI provider, on their way through the relay to
 //! the machine manager, which puts the customer's key to them.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use axum::{Router, body::Body, extract::State};
 use bytes::Bytes;
@@ -11,10 +11,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::{
-    sync::{Mutex, mpsc},
-    task::JoinHandle,
-};
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
     machines::{ADMINS, MACHINE, SECRET, secret, signed},
@@ -31,17 +28,15 @@ struct Heard {
     says: mpsc::Sender<&'static str>,
 }
 
-type Ears = Arc<Mutex<mpsc::Receiver<Heard>>>;
-
 /// A manager that streams what the test says.
-async fn manager() -> (SocketAddr, Ears) {
+async fn manager() -> (SocketAddr, mpsc::Receiver<Heard>) {
     let (tell, heard) = mpsc::channel(8);
     let app = Router::new().fallback(hear).with_state(tell);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
     let listener = listener.expect("listener");
     let address = listener.local_addr().expect("address");
     tokio::spawn(async move { axum::serve(listener, app).await });
-    (address, Arc::new(Mutex::new(heard)))
+    (address, heard)
 }
 
 async fn hear(
@@ -114,12 +109,11 @@ async fn part(response: &mut http::Response<Incoming>) -> Bytes {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_machine_asks_an_ai_provider_by_way_of_the_manager() {
-    let (address, ears) = manager().await;
+    let (address, mut ears) = manager().await;
     let file = secret();
     let deployment = Deployment::with_machines(&file, Some(address)).await;
     deployment.add("home", ADMINS).await;
     let home = deployment.tenant("home");
-    let mut ears = ears.lock().await;
 
     let question = b"\xf0\x9f\x99\x82{".repeat(1024 * 1024);
     let request = Request::post(MESSAGES)
@@ -180,7 +174,7 @@ async fn a_machine_asks_an_ai_provider_by_way_of_the_manager() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn no_other_token_and_no_other_path_leads_to_an_ai_provider() {
-    let (address, ears) = manager().await;
+    let (address, mut ears) = manager().await;
     let file = secret();
     let deployment = Deployment::with_machines(&file, Some(address)).await;
     deployment.add("home", ADMINS).await;
@@ -223,10 +217,7 @@ async fn no_other_token_and_no_other_path_leads_to_an_ai_provider() {
         let answer = ask(&home, path, &good, json!({})).await;
         assert!(answer.status.is_client_error(), "{path}: {}", answer.status);
     }
-    assert!(
-        ears.lock().await.try_recv().is_err(),
-        "the manager heard one"
-    );
+    assert!(ears.try_recv().is_err(), "the manager heard one");
 
     // Without a manager there is nothing to break off, and it can be tried again.
     deployment.stop().await;
