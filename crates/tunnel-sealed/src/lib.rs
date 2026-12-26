@@ -16,6 +16,8 @@
 //! 4. HTTP/2.  Each request goes on to the one service on the machine.
 
 pub mod app;
+mod ask;
+mod direct;
 mod invite;
 pub mod link;
 mod machine;
@@ -32,6 +34,7 @@ use aws_lc_rs::digest::{SHA256, digest};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub use direct::Place;
 pub use invite::{Invite, InviteError, is_direct};
 pub use machine::{Ended, Machine};
 pub use store::{Approved, Store};

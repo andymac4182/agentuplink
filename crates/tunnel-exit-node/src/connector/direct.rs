@@ -7,7 +7,7 @@
 //! machine knows it, so strangers here push it out as little as there.
 
 use std::{
-    net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::Arc,
     time::Duration,
 };
@@ -125,17 +125,23 @@ fn own_addresses(ipv6: bool) -> Vec<IpAddr> {
     own
 }
 
+/// 100.64.0.0/10 is Tailscale's, and that of providers who share one address
+/// among customers.
+const fn is_shared(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    first == 100 && second & 0xc0 == 64
+}
+
 /// Whether `peer` is on one of the networks of the machine that it reached at
 /// `here`.
 fn is_near(peer: IpAddr, here: IpAddr) -> bool {
     let (peer, here) = (peer.to_canonical(), here.to_canonical());
     let network = |ip: Ipv6Addr| ip.to_bits() >> 64;
     match (peer, here) {
-        (IpAddr::V4(ip), _) => {
-            let [first, second, ..] = ip.octets();
-            // 100.64.0.0/10 is Tailscale's, and that of providers who share
-            // one address among customers.  Those do not lead to each other.
-            let shared = first == 100 && second & 0xc0 == 64;
+        (IpAddr::V4(ip), here) => {
+            // Without Tailscale these are strangers at the same provider, whom
+            // a router can let through to the machine's own address.
+            let shared = is_shared(ip) && matches!(here, IpAddr::V4(here) if is_shared(here));
             ip.is_private() || ip.is_loopback() || ip.is_link_local() || shared
         }
         (IpAddr::V6(ip), IpAddr::V6(here)) => {
@@ -185,6 +191,9 @@ pub(super) async fn serve(direct: &Direct, machine: &Arc<Machine>, observer: &dy
 async fn accept(listener: &TcpListener, from: From, machine: &Arc<Machine>) {
     let mut open = JoinSet::new();
     loop {
+        // Whoever comes while there is none waits with the system, and costs
+        // this program nothing.
+        let place = machine.place().await;
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             Some(_) = open.join_next() => continue,
@@ -201,12 +210,10 @@ async fn accept(listener: &TcpListener, from: From, machine: &Arc<Machine>) {
             continue;
         }
         let _ = socket.set_nodelay(true);
-        let machine = machine.clone();
-        open.spawn(async move {
-            // How it ended is the app's to tell.  A line here for each would
-            // let a stranger fill a disk.
-            let _ = machine.serve_directly(socket, &here.to_string()).await;
-        });
+        let serving = machine.serve_directly(place, socket, here.to_string());
+        // How it ended is the app's to tell.  A line here for each would let a
+        // stranger fill a disk.
+        open.spawn(async move { drop(serving.await) });
     }
 }
 
@@ -224,7 +231,8 @@ mod tests {
             // Containers, and whatever Docker passes on under its own name.
             ("172.17.0.1", "172.17.0.2", true),
             ("172.32.0.1", "192.168.1.5", false),
-            ("100.127.255.254", "192.168.1.5", true),
+            ("100.127.255.254", "100.64.0.1", true),
+            ("100.101.2.3", "192.168.1.5", false),
             ("169.254.3.4", "169.254.1.1", true),
             ("::ffff:192.168.1.9", "::ffff:192.168.1.5", true),
             ("203.0.113.9", "192.168.1.5", false),

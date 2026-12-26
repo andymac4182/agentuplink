@@ -1632,9 +1632,12 @@ it. With --access members everyone who may sign in to the server can, and with\n
 direct takes encrypted connections of your own apps on this machine's network\n\
 and needs no server. With join and --sealed, --direct does it beside the\n\
 server's way. LISTEN is an address of this machine and a port, such as\n\
-0.0.0.0:7443. Only this machine's networks can connect, unless FROM is\n\
-anywhere. PLACES are more addresses that lead here, with commas between. For\n\
-apps invite, list and remove, leave out the server. This is an experiment.\n\n\
+0.0.0.0:7443. Only addresses that look near can connect, unless FROM is\n\
+anywhere. On a cafe's or a hotel's Wi-Fi all strangers there look near. They\n\
+can't get in or read anything, but they can try. So for a computer that travels\n\
+take its Tailscale address, or leave this off. PLACES are more addresses that\n\
+lead here, with commas between. For apps invite, list and remove, leave out the\n\
+server. This is an experiment.\n\n\
 allow says what you may open through this machine from elsewhere, which is\n\
 nothing until then. A RULE such as tcp:5900 is VNC on this machine, and\n\
 tcp:10.0.0.5:22 is another machine that this one reaches. Without a RULE it\n\

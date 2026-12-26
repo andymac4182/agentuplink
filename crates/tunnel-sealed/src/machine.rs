@@ -11,18 +11,23 @@ use rcgen::PublicKeyData;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::watch,
+    sync::{OwnedSemaphorePermit, watch},
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use tokio_tungstenite::tungstenite::handshake;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{self, handshake},
+};
 use tunnel_connector::{Door, LoopbackOrigin};
 
 use crate::{
-    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Refusal, Store,
+    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, PATH, Refusal, Store,
+    ask,
+    direct::{Bounds, Place},
     invite::MOST_DIRECT,
     link::{self, Io},
-    pass::PASS,
+    pass::{Expected, PASS, PassKey, Used, whose},
     pass_on::Service,
     provider, read_frame,
     room::{Guest, Room},
@@ -55,6 +60,9 @@ fn read_first(header: &HeaderValue) -> Option<Vec<u8>> {
     (first.first() == Some(&0x16)).then_some(first)
 }
 
+/// What a connection that came directly holds until its app is in.
+type Turn = (Place, Option<OwnedSemaphorePermit>);
+
 /// How a connection ended.
 #[derive(Debug)]
 pub enum Ended {
@@ -80,6 +88,9 @@ pub struct Machine {
     origin: LoopbackOrigin,
     pub(crate) room: Room,
     direct: watch::Sender<Vec<String>>,
+    expected: Expected,
+    used: Used,
+    bounds: Bounds,
     let_in: Arc<dyn Fn(&Approved) + Send + Sync>,
 }
 
@@ -133,6 +144,9 @@ impl Machine {
             origin,
             room: Room::default(),
             direct: watch::Sender::default(),
+            expected: Expected::new(),
+            used: Used::default(),
+            bounds: Bounds::new(),
             let_in: Arc::new(let_in),
         })
     }
@@ -197,16 +211,7 @@ impl Machine {
     /// Serve one connection that begins with a request for the WebSocket at
     /// [`crate::PATH`].
     pub async fn serve_websocket(&self, io: impl Io + 'static, hostname: &str) -> Ended {
-        self.websocket(io, hostname, self.room.enter()).await
-    }
-
-    /// The same for one that came to this machine itself, at `address`.
-    pub async fn serve_directly(&self, io: impl Io + 'static, address: &str) -> Ended {
-        self.websocket(io, address, self.room.enter_directly())
-            .await
-    }
-
-    async fn websocket(&self, io: impl Io + 'static, hostname: &str, guest: Guest<'_>) -> Ended {
+        let guest = self.room.enter();
         let (mut first, mut pass) = (Vec::new(), None);
         let accepting = tokio_tungstenite::accept_hdr_async_with_config(
             io,
@@ -228,18 +233,113 @@ impl Machine {
         match accepted {
             Ok(Ok(socket)) => {
                 let known = match pass {
-                    Some(pass) => self.whose(pass, first.clone()).await,
+                    Some(pass) => self.whose(pass, &first).await,
                     None => None,
                 };
                 guest.came(known);
-                let (read, write) = tokio::io::split(link::stream(socket));
-                let read = io::Cursor::new(first).chain(read);
-                let io = tokio::io::join(read, write);
-                self.serve(io, hostname, &guest).await
+                self.sealed(socket, first, hostname, &guest, None).await
             }
             Ok(Err(error)) => Ended::Failed(io::Error::other(error)),
             Err(_) => Ended::Failed(io::ErrorKind::TimedOut.into()),
         }
+    }
+
+    /// Room for one more connection that comes to this machine itself.  While
+    /// there is none, none is to be accepted.
+    pub async fn place(&self) -> Place {
+        let place = self.bounds.place().await;
+        self.room.time_to_ask().await;
+        place
+    }
+
+    /// The same for one that came to this machine itself, at `address`.  Whoever
+    /// has no pass of an app or an invite hears nothing at all: not that this
+    /// is a machine, and not its key, by which it could be known again in
+    /// another place.
+    ///
+    /// The connection counts from this call on, not from when it is polled.
+    pub fn serve_directly<S: Io + 'static>(
+        self: &Arc<Self>,
+        place: Place,
+        mut io: S,
+        address: String,
+    ) -> impl Future<Output = Ended> + Send + use<S> {
+        let (machine, guest) = (self.clone(), self.room.enter_directly());
+        async move {
+            let expected = tokio::select! {
+                () = guest.has_to_leave() => Err(Ended::Crowded),
+                expected = machine.expected(&mut io, &guest) => expected.map_err(Ended::Failed),
+            };
+            let ended = match expected {
+                Ok((first, handshake)) => {
+                    let role = tungstenite::protocol::Role::Server;
+                    let limits = Some(link::limits());
+                    let socket = WebSocketStream::from_raw_socket(io, role, limits).await;
+                    let turn = Some((place, handshake));
+                    return machine.sealed(socket, first, &address, &guest, turn).await;
+                }
+                Err(ended) => ended,
+            };
+            // The place is free once the connection is closed.
+            drop(io);
+            drop(place);
+            ended
+        }
+    }
+
+    /// How the TLS begins of one that came directly, once it has its turn.
+    /// All others are closed without a word, whatever was wrong with them.
+    async fn expected(
+        &self,
+        io: &mut impl Io,
+        guest: &Guest,
+    ) -> io::Result<(Vec<u8>, Option<OwnedSemaphorePermit>)> {
+        let request = timeout(ASK, ask::read(io)).await??;
+        guest.may_be_expected();
+        let headers = request.headers();
+        let decoded = |name| {
+            headers
+                .get(name)
+                .and_then(|it| URL_SAFE_NO_PAD.decode(it).ok())
+        };
+        let first = headers.get(FIRST).and_then(read_first).unwrap_or_default();
+        let pass = decoded(PASS).unwrap_or_default();
+        let known = self.expected.now(&self.store).await;
+        let from = whose(&pass, &first, &known);
+        // No app of ours is a web page, and every page on this computer or its
+        // network can ask here.
+        let of_a_page = headers.contains_key(http::header::ORIGIN);
+        let from = from.filter(|_| request.uri().path() == PATH && !of_a_page);
+        let from = from
+            .filter(|_| self.used.first_time(&first))
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let turn = if from.past {
+            guest.is_past();
+            if !self.bounds.past() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            None
+        } else {
+            guest.came(Some(from.id));
+            self.bounds.handshake().await
+        };
+        timeout(ASK, ask::answer(io, &request)).await??;
+        Ok((first, turn))
+    }
+
+    /// What follows the request, after the `first` bytes that came with it.
+    async fn sealed<S: Io + 'static>(
+        &self,
+        socket: WebSocketStream<S>,
+        first: Vec<u8>,
+        hostname: &str,
+        guest: &Guest,
+        direct: Option<Turn>,
+    ) -> Ended {
+        let (read, write) = tokio::io::split(link::stream(socket));
+        let read = io::Cursor::new(first).chain(read);
+        self.serve(tokio::io::join(read, write), hostname, guest, direct)
+            .await
     }
 
     /// Serve one connection that begins with TLS, for a relay that passes it
@@ -247,10 +347,16 @@ impl Machine {
     pub async fn serve_tls(&self, io: impl Io + 'static, hostname: &str) -> Ended {
         let guest = self.room.enter();
         guest.came(None);
-        self.serve(io, hostname, &guest).await
+        self.serve(io, hostname, &guest, None).await
     }
 
-    async fn serve(&self, io: impl Io + 'static, hostname: &str, guest: &Guest<'_>) -> Ended {
+    async fn serve(
+        &self,
+        io: impl Io + 'static,
+        hostname: &str,
+        guest: &Guest,
+        direct: Option<Turn>,
+    ) -> Ended {
         let let_in = tokio::select! {
             () = guest.has_to_leave() => return Ended::Crowded,
             let_in = self.let_in(io) => let_in,
@@ -260,6 +366,11 @@ impl Machine {
             Err(ended) => return ended,
         };
         guest.is(app);
+        // It gives back what it had to arrive with, and is counted here.
+        let inside = direct.map(|_| self.bounds.inside());
+        if matches!(inside, Some(None)) {
+            return Ended::Crowded;
+        }
         let Ok(host) = HeaderValue::try_from(hostname) else {
             return Ended::Failed(io::ErrorKind::InvalidInput.into());
         };
@@ -291,12 +402,12 @@ impl Machine {
     }
 
     /// The app or invite that a pass is of, if this machine knows it.
-    async fn whose(&self, pass: HeaderValue, first: Vec<u8>) -> Option<Fingerprint> {
+    async fn whose(&self, pass: HeaderValue, first: &[u8]) -> Option<Fingerprint> {
         let pass = URL_SAFE_NO_PAD.decode(pass).ok()?;
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || crate::pass::whose(&pass, &first, store.expected()))
-            .await
-            .ok()?
+        let known = self.expected.now(&self.store).await;
+        whose(&pass, first, &known)
+            .filter(|it| !it.past)
+            .map(|it| it.id)
     }
 
     async fn until_removed(&self, app: Fingerprint) {
@@ -374,9 +485,17 @@ impl Machine {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &key)
             .verify(&to_sign(exported), &signature)
             .map_err(|_| Refusal::BadHello)?;
-        let app = Fingerprint::of(&key);
+        let (app, pass) = (Fingerprint::of(&key), PassKey::of(&key));
         match self.approved(app).await {
-            Ok(true) => return Ok(app),
+            Ok(true) => {
+                let store = self.store.clone();
+                // Without it the app does well by the relay.
+                let known = tokio::task::spawn_blocking(move || store.know_pass(app, &pass));
+                if matches!(known.await, Ok(Ok(true))) {
+                    self.expected.changed();
+                }
+                return Ok(app);
+            }
             Ok(false) => {}
             Err(_) => return Err(Refusal::Unavailable),
         }
@@ -388,7 +507,7 @@ impl Machine {
         // It goes on when this connection has to leave, so that no app gets in
         // without a word.
         let redeem = move || {
-            let approved = store.redeem(&secret, app, &name)?;
+            let approved = store.redeem(&secret, app, &pass, &name)?;
             if let Some(app) = &approved {
                 let_in(app);
                 // Said twice is better than not said.
@@ -397,7 +516,10 @@ impl Machine {
             Ok::<_, io::Error>(approved)
         };
         match tokio::task::spawn_blocking(redeem).await {
-            Ok(Ok(Some(_))) => Ok(app),
+            Ok(Ok(Some(_))) => {
+                self.expected.changed();
+                Ok(app)
+            }
             // Another connection of the same app may have used it meanwhile.
             Ok(Ok(None)) => match self.approved(app).await {
                 Ok(true) => Ok(app),

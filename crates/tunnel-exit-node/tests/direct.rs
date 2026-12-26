@@ -177,37 +177,166 @@ async fn an_app_comes_in_with_no_relay_and_comes_back_after_a_restart() {
     assert!(desk.store().remove(key.id()).unwrap());
     let gone = async { while ask(&mut app).await.is_ok() {} };
     timeout(SOON, gone).await.unwrap();
+    // It hears why, and so it does when it asks again, but not all the time.
+    let mut heard = 0;
+    for _ in 0..20 {
+        if let Ok(mut app) = open(&at, invite.machine, &key, None).await {
+            assert!(ask(&mut app).await.is_err());
+            assert_eq!(app.refusal(), Some(Refusal::NotApproved));
+            heard += 1;
+        }
+    }
+    assert!((1..20).contains(&heard), "{heard} of 20");
+}
+
+/// What `asked` hears at the machine, until that ends the connection or says
+/// nothing more.
+async fn hears(at: &str, asked: &[u8]) -> Vec<u8> {
+    let mut socket = TcpStream::connect(at).await.unwrap();
+    socket.write_all(asked).await.unwrap();
+    let mut heard = Vec::new();
+    let read = async { while socket.read_buf(&mut heard).await.is_ok_and(|read| read > 0) {} };
+    let _ = timeout(Duration::from_secs(1), read).await;
+    heard
+}
+
+/// The request that `key` comes with, as somebody on the network reads it.
+/// It goes on to the machine when `at` says where that is.
+async fn read_on_the_way(at: Option<&str>, machine: Fingerprint, key: &AppKey) -> String {
+    let between = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = between.local_addr().unwrap().to_string();
+    let reading = async {
+        let (mut app, _) = between.accept().await.unwrap();
+        let mut asked = Vec::new();
+        while !asked.ends_with(b"\r\n\r\n") {
+            asked.push(app.read_u8().await.unwrap());
+        }
+        if let Some(at) = at {
+            let mut machine = TcpStream::connect(at).await.unwrap();
+            machine.write_all(&asked).await.unwrap();
+            tokio::spawn(
+                async move { tokio::io::copy_bidirectional(&mut app, &mut machine).await },
+            );
+        }
+        String::from_utf8(asked).unwrap()
+    };
+    let (opened, asked) = tokio::join!(open(&here, machine, key, None), reading);
+    assert_eq!(opened.is_ok(), at.is_some());
+    asked
+}
+
+fn header<'a>(asked: &'a str, name: &str) -> &'a str {
+    let line = asked
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with(name));
+    line.unwrap().split_once(": ").unwrap().1
+}
+
+/// Whoever is not expected hears not a byte, so nobody sees a certificate, and
+/// with it the key that the machine could be known by in another place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_hears_nothing_at_all() {
+    let desk = Desk::new().await;
+    let (invite, key) = (desk.invite(), AppKey::generate().unwrap());
+    let (at, machine) = (desk.at.clone(), invite.machine);
+    let mut app = open(&at, machine, &key, Some(&invite)).await.unwrap();
+    assert_eq!(ask(&mut app).await.unwrap(), SECRET);
+    let used = read_on_the_way(Some(&at), machine, &key).await;
+    // Nobody has seen this one, so nothing but what is changed in it is wrong.
+    let known = read_on_the_way(None, machine, &key).await;
+    let not_known = read_on_the_way(None, machine, &AppKey::generate().unwrap()).await;
+    let (first, pass) = (
+        header(&known, "x-sealed-hello"),
+        header(&known, "x-sealed-pass"),
+    );
+    let other_first = header(&not_known, "x-sealed-hello");
+    let changed = format!(
+        "{}{}",
+        if first.ends_with('A') { "B" } else { "A" },
+        &first[1..]
+    );
+    let hello = base64::Engine::decode(&base64::prelude::BASE64_URL_SAFE_NO_PAD, first).unwrap();
+    for (what, asked) in [
+        ("a browser", b"GET / HTTP/1.1\r\nhost: a\r\n\r\n".to_vec()),
+        ("TLS with no request", hello),
+        (
+            "an app that is not approved",
+            not_known.clone().into_bytes(),
+        ),
+        ("a repeated request", used.clone().into_bytes()),
+        (
+            "another path",
+            known.replace("/sealed/0", "/sealed/1").into_bytes(),
+        ),
+        (
+            "a web page",
+            known
+                .replacen("\r\n", "\r\nOrigin: https://a.test\r\n", 1)
+                .into_bytes(),
+        ),
+        (
+            "no pass",
+            known.replace("x-sealed-pass", "x-other").into_bytes(),
+        ),
+        ("an empty pass", known.replace(pass, "").into_bytes()),
+        (
+            "no hello",
+            known.replace("x-sealed-hello", "x-other").into_bytes(),
+        ),
+        (
+            "a hello changed",
+            known.replace(first, &changed).into_bytes(),
+        ),
+        (
+            "a hello of their own",
+            known.replace(first, other_first).into_bytes(),
+        ),
+        ("more than a request", format!("{known}more").into_bytes()),
+        ("no end", vec![b'a'; 100_000]),
+    ] {
+        let heard = hears(&at, &asked).await;
+        assert!(
+            heard.is_empty(),
+            "{what}: {}",
+            String::from_utf8_lossy(&heard)
+        );
+    }
+
+    // As it was, it is good, once.
+    let heard = hears(&at, known.as_bytes()).await;
+    assert!(heard.starts_with(b"HTTP/1.1 101 "));
+    assert!(hears(&at, known.as_bytes()).await.is_empty());
+
+    // One that forgot which passes it saw answers a repeated one, with what only
+    // the app that began it can read.
+    let (at, home) = desk.end().await;
+    let _desk = Desk::at(&at, home).await;
+    let heard = hears(&at, known.as_bytes()).await;
+    assert!(heard.starts_with(b"HTTP/1.1 101 "));
+    let mut app = open(&at, machine, &key, None).await.unwrap();
+    assert_eq!(ask(&mut app).await.unwrap(), SECRET);
+    let certificate_begins = [0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48];
+    assert!(!heard.windows(9).any(|it| it == certificate_begins));
+    // And only once.
+    assert!(hears(&at, known.as_bytes()).await.is_empty());
 }
 
 /// Everybody on a café's network can connect.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stranger_on_the_network_reads_nothing_and_keeps_nobody_out() {
+async fn strangers_on_the_network_keep_nobody_out() {
     let desk = Desk::new().await;
-    for asked in [
-        "GET / HTTP/1.1\r\nhost: a\r\n\r\n",
-        "GET /agentuplink/sealed/0 HTTP/1.1\r\nhost: a\r\n\r\n",
-        "\u{16}\u{3}\u{1}",
-    ] {
-        let mut stranger = TcpStream::connect(&desk.at).await.unwrap();
-        stranger.write_all(asked.as_bytes()).await.unwrap();
-        stranger.shutdown().await.unwrap();
-        let mut answer = Vec::new();
-        let _ = timeout(SOON, stranger.read_to_end(&mut answer))
-            .await
-            .unwrap();
-        let answer = String::from_utf8_lossy(&answer);
-        assert!(!answer.contains(SECRET), "{asked:?} got {answer:?}");
-    }
-    // An app's key that nobody approved.
-    let (machine, key) = (desk.invite().machine, AppKey::generate().unwrap());
-    let mut stranger = open(&desk.at, machine, &key, None).await.unwrap();
-    assert!(ask(&mut stranger).await.is_err());
-    assert_eq!(stranger.refusal(), Some(Refusal::NotApproved));
-
-    // A crowd that keeps coming, silent or with half a request.
+    let machine = desk.invite().machine;
+    // A crowd that keeps coming: silent, with half a request, or with a pass
+    // that the machine has to look up.
+    let request = read_on_the_way(None, machine, &AppKey::generate().unwrap()).await;
     let at: SocketAddr = desk.at.parse().unwrap();
     let crowd: Vec<_> = (0..50)
         .map(|number| {
+            let request = match number % 3 {
+                0 => String::new(),
+                1 => "GET /agentuplink/sealed/0 HTTP/1.1\r\n".to_owned(),
+                _ => request.clone(),
+            };
             tokio::spawn(async move {
                 let mut held = Vec::new();
                 loop {
@@ -215,11 +344,7 @@ async fn a_stranger_on_the_network_reads_nothing_and_keeps_nobody_out() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                         continue;
                     };
-                    if number % 2 == 0 {
-                        let _ = one
-                            .write_all(b"GET /agentuplink/sealed/0 HTTP/1.1\r\n")
-                            .await;
-                    }
+                    let _ = one.write_all(request.as_bytes()).await;
                     held.push(one);
                     if held.len() > 8 {
                         held.remove(0);
@@ -233,6 +358,8 @@ async fn a_stranger_on_the_network_reads_nothing_and_keeps_nobody_out() {
     let (began, mut failed) = (Instant::now(), 0);
     for _ in 0..20 {
         let (invite, key) = (desk.invite(), AppKey::generate().unwrap());
+        // For the machine to see a link that another program made.
+        tokio::time::sleep(Duration::from_millis(25)).await;
         let come = async {
             let mut app = open(&desk.at, machine, &key, Some(&invite)).await?;
             ask(&mut app).await
@@ -250,16 +377,72 @@ async fn a_stranger_on_the_network_reads_nothing_and_keeps_nobody_out() {
     crowd.iter().for_each(JoinHandle::abort);
 }
 
+/// The program itself, with as few files as macOS gives it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_leaves_the_program_most_of_its_files() {
+    let home = tempfile::tempdir().unwrap();
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = free.local_addr().unwrap().to_string();
+    drop(free);
+    let to = service().await.socket_addr().to_string();
+    let mut program = tokio::process::Command::new("sh")
+        .args(["-c", "ulimit -n 256 && exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_tunnel-exit-node"))
+        .args(["direct", &at, "--to", &to, "--name", "desk"])
+        .env("AGENT_UPLINK_HOME", home.path())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let files = format!("/proc/{}/fd", program.id().unwrap());
+    let files = || std::fs::read_dir(&files).unwrap().count();
+    let ready = async {
+        while TcpStream::connect(&at).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(SOON, ready).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let quiet = files();
+
+    let (machine, key) = (Fingerprint::of(b"any"), AppKey::generate().unwrap());
+    let asks = read_on_the_way(None, machine, &key).await;
+    for asked in ["", "GET /agentuplink/sealed/0 HTTP/1.1\r\n", &asks] {
+        let (mut held, mut most) = (Vec::new(), 0);
+        for _ in 0..600 {
+            let one = timeout(Duration::from_millis(20), TcpStream::connect(&at));
+            if let Ok(Ok(mut one)) = one.await {
+                let _ = one.write_all(asked.as_bytes()).await;
+                held.push(one);
+            }
+            most = most.max(files());
+        }
+        assert!(held.len() > 300, "{} came", held.len());
+        // Those it may take, and one that is on its way out.
+        assert!(most <= quiet + 82, "{most} after {quiet}: {asked:?}");
+    }
+    let all_gone = async {
+        while files() > quiet + 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(SOON, all_gone).await.unwrap();
+    program.kill().await.unwrap();
+}
+
 /// Another network has a machine of its own at the same address.
 #[tokio::test(flavor = "multi_thread")]
 async fn another_machine_at_the_address_learns_nothing() {
     let desk = Desk::new().await;
     let elsewhere = Desk::new().await;
     let (invite, key) = (desk.invite(), AppKey::generate().unwrap());
-    let error = open(&elsewhere.at, invite.machine, &key, Some(&invite))
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("certificate"), "{error}");
+    // It is not expected there, so that one doesn't even show its own key.
+    assert!(
+        open(&elsewhere.at, invite.machine, &key, Some(&invite))
+            .await
+            .is_err()
+    );
 
     // Whatever listens there gets a request that names neither the machine,
     // nor the app, nor the link.

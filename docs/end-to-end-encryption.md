@@ -125,8 +125,9 @@ the machine has proved its key, so nothing that a relay could repeat ever change
 
 **A crowd of strangers doesn't push an app out.** Anyone can open a connection, and an app far away needs some
 round trips to show who it is. So its request also carries `X-Sealed-Pass`: base64url of
-`HMAC-SHA256(k, "agentuplink-sealed-pass-0\0" || first TLS message)`. `k` is the fingerprint of the app's key, or
-for a new link the SHA-256 of its secret as text. Both only travel encrypted, so strangers can't make a pass, and
+`HMAC-SHA256(k, "agentuplink-sealed-pass-1\0" || first TLS message)`. `k` is
+`SHA-256("agentuplink-sealed-pass-key-1\0" || x)`, where `x` is the app's public key as an uncompressed point, or for
+a new link its secret as text. Both only travel encrypted, so strangers can't make a pass, and
 to the relay each one looks new. A pass gives a place to finish the handshake in. It lets nobody in, and one that
 somebody read and repeats never costs an app a connection it has. An app has a key of its own for each machine,
 because a machine that knew it could make passes for another one.
@@ -168,14 +169,32 @@ tunnel-exit-node apps invite --name desk
 `RELAY_CONNECTOR_DIRECT`, `RELAY_CONNECTOR_DIRECT_FROM` and `RELAY_CONNECTOR_DIRECT_AT`
 ([connector protocol](public-services.md#connector-protocol)).
 
-**It is the same connection, over plain TCP:** the same request, the same TLS inside, the same key, the same list of
-apps and the same limits. Nothing new decides who gets in. Only the first request can be read on the network, and it
-says nothing about the machine, the app or the link: how TLS begins, and a pass that looks new each time.
+**It is the same connection, over plain TCP:** the same request, the same TLS inside, the same key and the same list
+of apps. Nothing new decides who gets in. Only the first request can be read on the network, and it says nothing
+about the machine, the app or the link: how TLS begins, and a pass that looks new each time.
+
+**Without a pass there is no answer.** The machine reads the whole request first. If the pass isn't one of an app or a
+link it knows, it closes the connection without a byte. It does the same for another path and for a request that a
+web page made. So a stranger sees neither TLS nor the machine's key. Each pass is good once, for as long as the
+machine remembers it, which is the last 4,096. After a restart one that somebody recorded gets an answer again, but
+only the app that made it can open that. A removed app, or whoever comes with a used link, still hears why, though
+only twice a second between them all.
+
+**It holds a crowd to a fixed cost.** At most 80 connections are open that aren't let in yet, and 64 that are. While
+the 80 are taken, new ones wait with the operating system. The machine compares passes in memory and begins at most 8
+handshakes at once and 20 a second. That leaves a program that may open 256 files, as on macOS, more than 100 for the
+relay's way and for the service behind it.
+
+**What an app gives away by looking.** Each time it connects or changes networks it asks at all addresses it knows for
+the machine. In a café somebody else can have `192.168.1.5`, or listen. They learn that address and port, and that
+somebody there uses this software. A name from `--direct-at` also goes out as a DNS question. No key, link or name of
+the machine is in any of it.
 
 **How an app finds it.** A link names the machine's own addresses beside its name at the relay:
 `agentuplink-sealed-0://HOST/KEY.SECRET?direct=192.168.1.5:7443`. A machine without a relay leaves `HOST` out. After
 that the machine says in each encrypted answer where it is now, so a new address at home reaches the app with the
-next connection by the relay. The relay never hears any of these addresses. An app from before takes such a link for
+next connection by the relay. The relay hears none of these addresses, except the one to listen at when somebody
+changes T3 Code's settings over a connection that isn't encrypted to the machine. An app from before takes such a link for
 a damaged one.
 
 **An address proves nothing, only the key does.** A café can have another machine at `192.168.1.5`. The app checks
@@ -189,7 +208,9 @@ key by the relay still stops the app and says so, because the relay finds the ma
    open WebSocket moves when it next opens.
 3. When this computer's addresses change or it wakes, ask every open connection whether it's there and end those
    that say nothing for 3 seconds. Look for the direct way again.
-4. Never go on without encryption, whatever fails.
+4. After a direct connection that died without a word, begin with the relay for 5 minutes, or until the network
+   changes. Somebody on it could swallow each one.
+5. Never go on without encryption, whatever fails.
 
 **Who can connect at all.** By default only addresses that look near. Others are cut off before a byte is read, so
 a port that a router opens by mistake stays shut to the internet. `--direct-from anywhere` turns it off.
@@ -201,7 +222,7 @@ address too, so there every stranger counts as near.
 | A connection comes from | Near? | What that means |
 | --- | --- | --- |
 | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | Always, also when the machine is on another of them | Your home or office with all its parts, its guest Wi-Fi if the router lets it through, every foreign Wi-Fi, a company VPN |
-| `100.64.0.0/10` | Always | Tailscale. Some internet providers use it among customers, who then count too if the provider lets them reach each other |
+| `100.64.0.0/10` | Only at an address of the machine in the same range | Tailscale. Some internet providers use the range among customers, who count if the machine has such an address from its provider |
 | `169.254.0.0/16`, `fe80::/10` | Always | Whoever is on the same cable or Wi-Fi |
 | `fc00::/7` | Always | Private IPv6: a home router's, Tailscale's, a company's |
 | Any other IPv6 address | Only in the same `/64` as the address it reached | Your home's network. A second network at home, such as one for guests, isn't. At some hosting companies other customers share a `/64` |
@@ -212,27 +233,21 @@ address too, so there every stranger counts as near.
 A connection that is passed on can carry the address of whoever passes it. Docker does that for published ports in
 some setups, and so do some routers. Then everybody on the internet looks near.
 
-**What a stranger who counts as near can do:** the same as one on the internet could at an open port, and no more.
-They can see that something of ours answers, run the handshake up to the point where an app has to prove itself, take
-some of the machine's time, and learn its public key. That key is always the same, so somebody could recognize a
-laptop by it in two cafés. They can't read a connection, open one without an approved key or an unused link, or push
-out an app that is in.
+**What a stranger who counts as near can do:** see that a port is open, and take a little of the machine's time and
+some of its places. They hear nothing back, so this port doesn't tell them what listens there, or that it's the laptop
+from another café. They can't read a connection, open one without an approved key or an unused link, or push out an app that is
+in. With enough traffic they can still slow new connections down. Then the app goes by the relay.
 
 **So for a laptop that travels,** listen at its Tailscale address in place of `0.0.0.0`, or leave this off. `0.0.0.0`
-takes connections on every network it ever joins. Tailscale's is hidden from most strangers, but some systems also answer there for
-whoever is on the same Wi-Fi and knows the address. A home address such as `192.168.1.5` is no protection: another
-network can hand out the same one.
-
-**Could be tighter, and isn't built.** The app already sends a pass that only an approved app or an unused link can
-make. Here the machine could cut off whoever has none before the handshake. A stranger would then reach neither our
-use of TLS nor the public key. The price is that a removed app or a used link hears no reason at a machine without a
-relay, only that it can't be reached.
+takes connections on every network it ever joins. Tailscale's is hidden from most strangers, but some systems also
+answer there for whoever is on the same Wi-Fi and knows the address. A home address such as `192.168.1.5` is no
+protection: another network can hand out the same one.
 
 **A port open to the internet: advised against for now.**
 
-- Everybody can then reach the code that reads the first request and TLS, before anyone has proved a key. It's
-  widely used code and there is little of it, but nobody outside has reviewed how it's put together here.
-- Whoever looks can tell that something of ours runs at that address, which is often your home's.
+- Everybody can then reach the code that reads the first request, before anyone has shown a pass. It's widely used
+  code and there is little of it, but nobody outside has reviewed how it's put together here.
+- Whoever looks can tell that a port is open at that address, which is often your home's.
 - The relay takes a flood on itself. An open port brings it to your own line, and no limit in the machine helps then.
 
 Away from home, use the relay, or a private network such as Tailscale, whose addresses count as near. If it has to be

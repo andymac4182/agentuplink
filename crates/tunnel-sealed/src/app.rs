@@ -35,7 +35,7 @@ use crate::{
     Refusal,
     link::{self, Io},
     packed::{self, Pack, Unpack},
-    pass::{PASS, pass},
+    pass::{PASS, PassKey},
     provider, to_sign, write_frame,
 };
 
@@ -84,6 +84,10 @@ impl AppKey {
     #[must_use]
     pub fn id(&self) -> Fingerprint {
         Fingerprint::of(self.0.public_key().as_ref())
+    }
+
+    pub(crate) fn pass_key(&self) -> PassKey {
+        PassKey::of(self.0.public_key().as_ref())
     }
 
     pub(crate) fn hello(
@@ -279,9 +283,9 @@ pub async fn connect_websocket<S: Io + 'static>(
         let ticket = ticket.parse().map_err(io::Error::other)?;
         request.headers_mut().insert(TICKET_HEADER, ticket);
     }
-    let known_by = invite.map_or_else(
-        || key.id(),
-        |(invite, _)| Fingerprint::of(invite.secret().as_bytes()),
+    let pass = invite.map_or_else(
+        || key.pass_key(),
+        |(invite, _)| PassKey::of(invite.secret().as_bytes()),
     );
     let (near, mut far) = tokio::io::duplex(1 << 16);
     let carried = async {
@@ -290,7 +294,7 @@ pub async fn connect_websocket<S: Io + 'static>(
         far.read_buf(&mut first).await?;
         for (name, value) in [
             (FIRST, URL_SAFE_NO_PAD.encode(&first)),
-            (PASS, pass(known_by, &first)),
+            (PASS, pass.pass(&first)),
         ] {
             let value = value.parse().map_err(io::Error::other)?;
             request.headers_mut().insert(name, value);

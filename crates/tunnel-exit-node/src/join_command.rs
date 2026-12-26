@@ -311,7 +311,9 @@ impl Observer for Terminal {
             }
             Event::Direct { at } => {
                 let at = at.join(" and ");
-                eprintln!("Apps on its own network find it at {at}, without the relay.");
+                eprintln!(
+                    "Apps on its own network find it at {at}, without the relay.\nOn a café's or a hotel's Wi-Fi strangers can try that too. They can't get in or read anything. For a computer that travels, take its Tailscale address or leave this off."
+                );
             }
             Event::AppApproved { name, id } => eprintln!("{name} is approved ({id})."),
             Event::Started { .. } | Event::Origin { .. } | Event::Heartbeat { .. } => {}

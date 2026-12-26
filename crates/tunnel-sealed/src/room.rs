@@ -2,6 +2,11 @@
 //! nobody is turned away for that: the longest there leaves instead, so that
 //! neither strangers nor what a lost network left behind keep an app out.
 
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -11,10 +16,16 @@ use crate::Fingerprint;
 /// so these go by their age ([`crate::machine::ASK`]).  This is only a bound on
 /// what they hold, far above the 48 streams that a relay carries to a machine.
 const ARRIVING: usize = 1024;
-/// The same, of those that came to the machine itself.  Each is a file that
-/// the whole program has open, and a Mac allows it 256.  What an app asks for
-/// is there as soon as its connection, so far fewer do.
-pub(crate) const ARRIVING_DIRECTLY: usize = 64;
+/// The same, of those that came to the machine itself.  What an app asks for
+/// is there as soon as its connection, so far fewer do.  Those here and those
+/// below leave places free of the [`crate::direct::ARRIVING`].
+const ARRIVING_DIRECTLY: usize = 48;
+/// Each of those has at least this long to ask, however fast others come.
+const TO_ASK: Duration = Duration::from_millis(3);
+/// Those whose pass is being compared.
+const UNPROVEN: usize = 16;
+/// Removed apps and those with a used link.
+const PAST: usize = 4;
 /// Those that nothing is known of.  An app that the machine knows says so with
 /// its request ([`crate::pass`]) and is none of them, so this is far fewer
 /// than the relay carries to one machine at once: a crowd of them never takes
@@ -27,6 +38,12 @@ pub(crate) const OF_ONE_APP: usize = 32;
 enum Who {
     Arriving,
     ArrivingDirectly,
+    /// Came directly with something that may be a pass.  Those who sent nothing
+    /// are not to push it out while that is looked up.
+    Unproven,
+    /// Came with a pass of an app that was removed, or of a link that is used.
+    /// It only wants to hear so.
+    Past,
     Stranger,
     /// Came with the pass of this app, or of this invite.  Whoever repeats a
     /// pass takes places here, and never one of an app that is in.
@@ -40,6 +57,8 @@ impl Who {
         match self {
             Self::Arriving => ARRIVING,
             Self::ArrivingDirectly => ARRIVING_DIRECTLY,
+            Self::Unproven => UNPROVEN,
+            Self::Past => PAST,
             Self::Stranger => STRANGERS,
             Self::Expected(_) | Self::App(_) => OF_ONE_APP,
         }
@@ -50,6 +69,7 @@ impl Who {
 struct Place {
     number: u64,
     who: Who,
+    since: Instant,
     leave: CancellationToken,
 }
 
@@ -71,24 +91,44 @@ impl Places {
             };
             self.all.remove(oldest).leave.cancel();
         }
-        self.all.push(Place { number, who, leave });
+        self.all.push(Place {
+            number,
+            who,
+            since: Instant::now(),
+            leave,
+        });
     }
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Room(watch::Sender<Places>);
+pub(crate) struct Room(Arc<watch::Sender<Places>>);
 
 impl Room {
-    pub(crate) fn enter(&self) -> Guest<'_> {
+    pub(crate) fn enter(&self) -> Guest {
         self.enter_as(Who::Arriving)
     }
 
+    /// Until one more can come directly and push out nobody who had no time to
+    /// ask.
+    pub(crate) async fn time_to_ask(&self) {
+        let directly = |place: &&Place| place.who == Who::ArrivingDirectly;
+        let oldest = {
+            let places = self.0.borrow();
+            let mut those = places.all.iter().filter(directly);
+            let oldest = those.next().map(|place| place.since);
+            oldest.filter(|_| those.count() + 1 >= ARRIVING_DIRECTLY)
+        };
+        if let Some(since) = oldest {
+            tokio::time::sleep(TO_ASK.saturating_sub(since.elapsed())).await;
+        }
+    }
+
     /// Without a relay between.
-    pub(crate) fn enter_directly(&self) -> Guest<'_> {
+    pub(crate) fn enter_directly(&self) -> Guest {
         self.enter_as(Who::ArrivingDirectly)
     }
 
-    fn enter_as(&self, who: Who) -> Guest<'_> {
+    fn enter_as(&self, who: Who) -> Guest {
         let leave = CancellationToken::new();
         let mut number = 0;
         self.0.send_modify(|places| {
@@ -97,7 +137,7 @@ impl Room {
             places.put(number, who, leave.clone());
         });
         Guest {
-            room: self,
+            places: self.0.clone(),
             number,
             leave,
         }
@@ -111,17 +151,27 @@ impl Room {
 
 /// One connection's place, until it is dropped.
 #[derive(Debug)]
-pub(crate) struct Guest<'a> {
-    room: &'a Room,
+pub(crate) struct Guest {
+    places: Arc<watch::Sender<Places>>,
     number: u64,
     leave: CancellationToken,
 }
 
-impl Guest<'_> {
+impl Guest {
+    /// Its request is read, and may have come with a pass.
+    pub(crate) fn may_be_expected(&self) {
+        self.put(Who::Unproven);
+    }
+
     /// Its request is read, and came with the pass of an app or an invite, or
     /// with none.
     pub(crate) fn came(&self, with: Option<Fingerprint>) {
         self.put(with.map_or(Who::Stranger, Who::Expected));
+    }
+
+    /// Its request is read, and came with a pass that lets nobody in any more.
+    pub(crate) fn is_past(&self) {
+        self.put(Who::Past);
     }
 
     /// It has shown who it is.
@@ -131,8 +181,7 @@ impl Guest<'_> {
 
     fn put(&self, who: Who) {
         if !self.leave.is_cancelled() {
-            self.room
-                .0
+            self.places
                 .send_modify(|places| places.put(self.number, who, self.leave.clone()));
         }
     }
@@ -143,10 +192,9 @@ impl Guest<'_> {
     }
 }
 
-impl Drop for Guest<'_> {
+impl Drop for Guest {
     fn drop(&mut self) {
-        self.room
-            .0
+        self.places
             .send_modify(|places| places.all.retain(|place| place.number != self.number));
     }
 }
