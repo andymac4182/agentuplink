@@ -243,7 +243,7 @@ async fn main() {
     if let [word, from, to, delay] = arguments.as_slice()
         && word == "proxy"
     {
-        let delay = Duration::from_millis(delay.parse().unwrap());
+        let delay = Duration::from_secs_f64(delay.parse::<f64>().unwrap() / 1_000.0);
         return proxy(from, to, delay);
     }
     let tls = arguments.get(1).map(|path| {

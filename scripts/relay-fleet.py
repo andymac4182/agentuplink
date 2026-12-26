@@ -26,7 +26,6 @@ import datetime
 import json
 import os
 from pathlib import Path
-import re
 import resource
 import shutil
 import signal
@@ -70,8 +69,6 @@ def arguments():
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
     parser.add_argument("--program", type=Path, default=ROOT / "target/release/examples/relay_fleet")
     parser.add_argument("--saves", type=Path, help="scripts/count-saves.c, built: counts Redis's disk saves")
-    parser.add_argument("--redis-through", default="", help="a program between the relay and Redis, like "
-                        "'speed proxy {listen} {redis} 2' for one that is 2 ms away")
     parser.add_argument("--save-ms", type=float, default=0, help="with --saves: what a save takes at least")
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
@@ -137,14 +134,6 @@ class Fleet:
         counts = [word for kind in KINDS for word in (f"--{kind}", str(getattr(self.options, kind)))]
         self.run("prepare", "--step", "catalog", *counts)
         self.report("prepared", seconds=round(time.monotonic() - started, 1))
-        if self.options.redis_through:
-            config = self.directory / "relay.toml"
-            text = config.read_text()
-            redis = re.search(r"rediss://[^\n\"]*?([\w.]+:\d+)/", text)[1]
-            with socket.create_server(("127.0.0.1", 0)) as free:
-                listen = f"127.0.0.1:{free.getsockname()[1]}"
-            self.spawn("through", self.options.redis_through.format(listen=listen, redis=redis).split())
-            config.write_text(text.replace(redis, f"{redis.split(':')[0]}:{listen.split(':')[1]}"))
         self.origin = self.spawn("origin", self.program("origin"))
         self.start_relay()
 

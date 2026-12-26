@@ -1,6 +1,6 @@
 # Plan: let the relay use redis-transport
 
-Status: agreed, being built. Off by default, one kind of lane at a time.
+Status: built and compared, off by default. See [the result](#the-result).
 
 The relay talks to Redis over seven connections, called lanes: four that
 authorize, two for maintenance (renewals of owners, checks of devices) and one
@@ -92,6 +92,35 @@ It passes if, on against off:
 If only the last fails, the switch isn't worth its risk, and the crate stays for
 the programs that need it. The same adapter can carry `redis-twin`, so the two
 can be judged in the same runs.
+
+## The result
+
+December 27, 2026, one machine with 4 cores for the relay, Redis, all exits and
+the callers. "On" is `"authorization"`, so six of the seven lanes. All rows
+but the first are on top of `claude/redis-use`.
+
+| | Off | On |
+| --- | --- | --- |
+| Relay processor, 1,000 exits, 1,000 calls a second (cores, four rounds each) | 1.40 to 1.47 | 1.35 to 1.38 |
+| The same with 2,000 exits, 500 calls, Redis beside it (four each) | 1.02 to 1.06 | 1.00 to 1.09 |
+| Redis 0.2 ms away (four each) | 1.00 to 1.01 | 0.97 to 1.00 |
+| Median call, Redis beside it, 0.2, 1 and 2 ms away (ms) | 4.8, 7.6, 10.2, 11.7 | 4.9, 7.6, 10.7, 11.7 |
+| 20,000 exits back after the relay was killed (s, two each) | 114, 143 | 140, 135 |
+| The same with Redis 2 ms away (s, two each) | 148, 139 | 145, 144 |
+| Sessions lost, 20,000 exits, Redis gone for 3 s (three each) | 0, 0, 238 | 0, 0, 0 |
+| Redis stopped for 5 s; stopped again and again for 20 s | 0; 0 | 0; 0 |
+
+Medians are of the runs' medians. 63 changes there and back with 20,000 exits
+and 500 calls a second lost no session and failed no call.
+
+**So it passes, and it gains little:** up to 5% of the relay's processor time,
+and nothing that a caller or an exit would notice. By itself the client does
+up to four times the work of redis-rs, but the relay's Redis client is a small
+part of what a call costs. That is no reason to turn it on everywhere. It stays
+off, and is there when the client's part grows.
+
+Not tried: a relay with many cores and Redis on another machine for real, a
+cluster of relays, and days of use.
 
 ## Who does what
 
