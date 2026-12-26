@@ -4823,6 +4823,10 @@ fn lapsed_challenge_code(bounds: ChallengeBounds, held_by_freeze: bool) -> &'sta
 /// freeze, `ROTATION_FREEZE` with its retry hint.  A `GOAWAY` outside a
 /// freeze (the connector shutting down) and every other refusal stay
 /// `DEVICE_REJECTED`.
+///
+/// An OPEN that named an offer (`http_open_reservation`) can reach the exit
+/// after that offer ended. Only that refusal, by its exact code and reason,
+/// becomes [`OFFER_EXPIRED_CODE`] (`stream_open_refusal_code`).
 fn connector_open_refusal_code(code: &str, attempt_frozen: bool) -> &'static str {
     if code == "RESOURCE_EXHAUSTED" {
         "RESOURCE_EXHAUSTED"
@@ -4831,6 +4835,25 @@ fn connector_open_refusal_code(code: &str, attempt_frozen: bool) -> &'static str
     } else {
         "DEVICE_REJECTED"
     }
+}
+
+/// The exit refused this OPEN because the offer that it named had ended. It
+/// admitted nothing, so a read can be opened once more without an offer
+/// (task row WAIT-05). For everything else it is a `DEVICE_REJECTED`.
+pub(crate) const OFFER_EXPIRED_CODE: &str = "OFFER_EXPIRED";
+
+/// [`connector_open_refusal_code`] for one stream, which may have been opened
+/// on an offer.
+fn stream_open_refusal_code(
+    rejected: &tunnel_protocol::Rejected,
+    on_offer: bool,
+    attempt_frozen: bool,
+) -> &'static str {
+    let expired = tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED;
+    if on_offer && rejected.code == expired.code() && rejected.reason == expired.reason() {
+        return OFFER_EXPIRED_CODE;
+    }
+    connector_open_refusal_code(&rejected.code, attempt_frozen)
 }
 
 /// The reply channel of one consumer stream admission.
@@ -18904,12 +18927,11 @@ impl RelayActor {
                         // and the stream closed with no cause.
                         let mut rejected_http = false;
                         if let Some(session) = self.session_mut(&key) {
-                            let code = connector_open_refusal_code(
-                                &rejected.code,
-                                freeze_hold::attempt_frozen(session),
-                            );
+                            let frozen = freeze_hold::attempt_frozen(session);
                             let queue_budget = session.queue_budget.clone();
                             if let Some(stream) = session.streams.get_mut(&rejected.stream_id) {
+                                let on_offer = stream.reserved_http();
+                                let code = stream_open_refusal_code(&rejected, on_offer, frozen);
                                 // The operation ID correlates the request. The raw
                                 // stream state distinguishes HTTP from echo and 9P.
                                 rejected_http = stream.open_refusal.set(code).is_ok()

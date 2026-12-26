@@ -456,6 +456,10 @@ including time spent in queues. The first request after a quiet period
 or socket change and unbounded uploads use the ordinary challenge. A
 request that another relay forwards uses an offer too, when both relays
 have this version.
+A read that reaches the exit after its offer ended is refused there, and
+nothing of it runs. The relay then opens it once more in the ordinary way,
+with the token, grant and owner read again. Any other refusal, a second one
+and any doubt about whether the call ran are the caller's answer.
 
 The matched `small-256` profile also allows a POST with one declared
 length from 1 byte through 64 KiB to a configured HTTP proxy. The exit

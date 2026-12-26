@@ -175,6 +175,10 @@ const PEER_BODY_ZSTD_V1: &str = "v1";
 /// ([`HttpOpening::peer_value`]). It grants nothing. An older relay ignores
 /// it and opens the stream the ordinary way.
 const PEER_HTTP_OPENING_HEADER: &str = "x-agent-tunnel-http-opening";
+/// The ingress opens a read once more when the exit's offer came too late, so
+/// the owner may tell it that (task row WAIT-05).
+const PEER_HTTP_REOPEN_HEADER: &str = "x-agent-tunnel-http-reopen";
+const PEER_HTTP_REOPEN_V1: &str = "v1";
 pub(crate) const OWNER_NOT_READY_RETRY_AFTER_MS: u64 = 250;
 /// Retry hint for a request whose owner relay is excused as absent
 /// (E1-14).  One route refresh interval: the soonest a returned peer can be
@@ -3348,6 +3352,8 @@ pub(crate) struct ForwardHints {
     /// The ingress can handle BODY_ZSTD records on this stream.
     pub(crate) body_zstd: bool,
     pub(crate) opening: HttpOpening,
+    /// The ingress can open this call once more.
+    pub(crate) reopens: bool,
 }
 
 impl ForwardHints {
@@ -3355,6 +3361,7 @@ impl ForwardHints {
     pub(crate) const NONE: Self = Self {
         body_zstd: false,
         opening: HttpOpening::Ordinary,
+        reopens: false,
     };
 
     fn write(self, headers: &mut axum::http::HeaderMap) {
@@ -3368,6 +3375,18 @@ impl ForwardHints {
         {
             headers.insert(PEER_HTTP_OPENING_HEADER, value);
         }
+        if self.reopens {
+            headers.insert(
+                PEER_HTTP_REOPEN_HEADER,
+                axum::http::HeaderValue::from_static(PEER_HTTP_REOPEN_V1),
+            );
+        }
+    }
+
+    /// Whether the ingress said that it can open this call once more.
+    pub(crate) fn reopens(headers: &axum::http::HeaderMap) -> bool {
+        let mut values = headers.get_all(PEER_HTTP_REOPEN_HEADER).iter();
+        matches!((values.next(), values.next()), (Some(value), None) if value == PEER_HTTP_REOPEN_V1)
     }
 
     /// The opening counts only once. Repeated or unknown, it is ordinary.
@@ -4040,11 +4059,28 @@ mod tests {
             ForwardHints {
                 body_zstd: false,
                 opening,
+                reopens: false,
             }
             .write(&mut headers);
             assert_eq!(headers.is_empty(), seen == Ordinary);
             assert_eq!(ForwardHints::opening(&headers), seen);
+            assert!(!ForwardHints::reopens(&headers));
         }
+    }
+
+    #[test]
+    fn an_owner_believes_only_the_one_spelling_of_reopens() {
+        let mut headers = axum::http::HeaderMap::new();
+        ForwardHints {
+            reopens: true,
+            ..ForwardHints::NONE
+        }
+        .write(&mut headers);
+        assert!(ForwardHints::reopens(&headers));
+        headers.append(PEER_HTTP_REOPEN_HEADER, "v1".parse().unwrap());
+        assert!(!ForwardHints::reopens(&headers), "said twice");
+        headers.insert(PEER_HTTP_REOPEN_HEADER, "v2".parse().unwrap());
+        assert!(!ForwardHints::reopens(&headers));
     }
 
     #[test]

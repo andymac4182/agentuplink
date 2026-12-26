@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Instant;
 
 use bytes::Bytes;
+use futures_util::{FutureExt as _, future::Either};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -117,10 +118,14 @@ const TAG_REFUSED: u8 = 6;
 /// by index: exactly the codes `connector_open_refusal_code` publishes.  An
 /// index outside this table does not decode, and the receiving relay treats
 /// the hop as lost, which answers its consumer `unknown` as before M6-C213.
-const HOP_REFUSAL_CODES: [&str; 3] = [
+///
+/// The last one goes only to an ingress that said it reopens such a call. Any
+/// other gets the `DEVICE_REJECTED` that it knows (task row WAIT-05).
+const HOP_REFUSAL_CODES: [&str; 4] = [
     crate::actor::ROTATION_FREEZE_ECHO_CODE,
     "RESOURCE_EXHAUSTED",
     "DEVICE_REJECTED",
+    crate::actor::OFFER_EXPIRED_CODE,
 ];
 
 /// One `http-forward/1` application profile a relay can serve: the
@@ -1122,6 +1127,8 @@ pub(crate) struct PeerHopWriter {
     /// On the owner, the stream's published OPEN refusal: a RESET of a
     /// refused stream is preceded by a `Refused` record (task row M6-C213).
     open_refusal: Option<crate::actor::StreamOpenRefusal>,
+    /// The ingress opens a call once more when the exit's offer had ended.
+    peer_reopens: bool,
 }
 
 /// Relays this relay's freeze state to the peer over one hop.
@@ -1158,6 +1165,11 @@ impl PeerHopWriter {
         open_refusal: crate::actor::StreamOpenRefusal,
     ) -> Self {
         self.open_refusal = Some(open_refusal);
+        self
+    }
+
+    fn with_peer_reopens(mut self, reopens: bool) -> Self {
+        self.peer_reopens = reopens;
         self
     }
 
@@ -1271,6 +1283,7 @@ impl CarrierWriter for PeerHopWriter {
     fn reset(&mut self, detail: ResetDetail) -> impl Future<Output = ()> + Send {
         let commands = self.commands.clone();
         let refusal = self.open_refusal.clone();
+        let peer_reopens = self.peer_reopens;
         let uncertain = detail.code == HttpErrorCode::StreamInterrupted
             && detail.execution == Execution::Unknown;
         async move {
@@ -1280,6 +1293,10 @@ impl CarrierWriter for PeerHopWriter {
                 None => None,
             };
             if let Some(code) = refused {
+                let code = match code {
+                    crate::actor::OFFER_EXPIRED_CODE if !peer_reopens => "DEVICE_REJECTED",
+                    code => code,
+                };
                 let _ = commands
                     .send(HopCommand::Record(encode_hop(&HopRecord::Refused(code))))
                     .await;
@@ -1917,6 +1934,7 @@ pub(crate) fn spawn_peer_hop<S: PeerSendHalf, R: PeerRecvHalf>(
             shared: Arc::clone(&shared),
             commands,
             open_refusal: None,
+            peer_reopens: false,
         },
         PeerHopReader {
             shared: Arc::clone(&shared),
@@ -2840,6 +2858,7 @@ impl PreparedForward {
     fn opening(&self, is_http_proxy: bool, body: &axum::body::Body) -> HttpOpening {
         match (is_http_proxy, &self.parts.method, self.declared) {
             (false, _, _) => HttpOpening::Ordinary,
+            _ if self.parts.extensions.get::<WithoutOffer>().is_some() => HttpOpening::Proxy,
             (true, &http::Method::GET | &http::Method::HEAD, None | Some(0))
                 if http_body::Body::is_end_stream(body) =>
             {
@@ -3057,7 +3076,52 @@ fn refused_credential(
     response
 }
 
-async fn http_forward_route_inner(
+/// On the answer of a call that the exit refused because its offer had ended.
+/// Nothing of the call ran.
+#[derive(Clone, Copy)]
+struct OfferExpired;
+
+/// On a call that is opened once more, now without an offer.
+#[derive(Clone, Copy)]
+struct WithoutOffer;
+
+/// Forward one call. A read whose offer reached the exit too late is opened
+/// once more in the ordinary way (task row WAIT-05). It has no body, and the
+/// exit said that it admitted nothing. The second time starts from the
+/// caller's own head, so the token, the grant and the owner are read again.
+///
+/// Not an `async fn`: a call that waits for its place is held in one, and
+/// that would keep room for the request twice.
+fn http_forward_route_inner(
+    state: HttpState,
+    request: Request,
+    target: PublicForwardTarget,
+) -> impl Future<Output = Response> {
+    let read = matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+        && matches!(target, PublicForwardTarget::HttpProxy)
+        && state.limits.http_open_reservations
+        && http_body::Body::is_end_stream(request.body());
+    let (request, again) = if read {
+        let (parts, body) = request.into_parts();
+        let mut again = Box::new((state.clone(), parts.clone()));
+        again.1.extensions.insert(WithoutOffer);
+        (Request::from_parts(parts, body), Some(again))
+    } else {
+        (request, None)
+    };
+    forward_once(state, request, target).then(move |response| match again {
+        Some(again) if response.extensions().get::<OfferExpired>().is_some() => {
+            tracing::debug!(phase = "http_forward_offer_expired_reopen");
+            let (state, parts) = *again;
+            let request = Request::from_parts(parts, axum::body::Body::empty());
+            let target = PublicForwardTarget::HttpProxy;
+            Either::Left(Box::pin(forward_once(state, request, target)))
+        }
+        _ => Either::Right(std::future::ready(response)),
+    })
+}
+
+async fn forward_once(
     state: HttpState,
     mut request: Request,
     target: PublicForwardTarget,
@@ -4006,6 +4070,11 @@ pub(crate) fn open_refusal_response(open_refusal: Option<&str>) -> Option<Respon
         )),
         "RESOURCE_EXHAUSTED" => Some(echo_capacity_response()),
         "DEVICE_REJECTED" => Some(failure_outcome("DEVICE_REJECTED", "not_dispatched")),
+        crate::actor::OFFER_EXPIRED_CODE => {
+            let mut response = failure_outcome("DEVICE_REJECTED", "not_dispatched");
+            response.extensions_mut().insert(OfferExpired);
+            Some(response)
+        }
         _ => None,
     }
 }
@@ -4444,6 +4513,7 @@ pub(crate) async fn handle_peer_http_stream(
     let watch = watches_principal_sessions(&export).then(|| (consumer.clone(), grant.tenant_id));
     let asked_body_zstd = PeerBodyZstd::read(request.request().headers());
     let opening = ForwardHints::opening(request.request().headers());
+    let ingress_reopens = ForwardHints::reopens(request.request().headers());
     let mut registration = match handle
         .open_http_stream(
             consumer,
@@ -4530,7 +4600,9 @@ pub(crate) async fn handle_peer_http_stream(
     let (hop_writer, hop_reader, hop) = spawn_peer_hop(send, recv, deadline, aggregate);
     // A refused OPEN is told to the ingress before this direction's RESET
     // (task row M6-C213).
-    let hop_writer = hop_writer.with_open_refusal(registration.base.open_refusal_handle());
+    let hop_writer = hop_writer
+        .with_open_refusal(registration.base.open_refusal_handle())
+        .with_peer_reopens(ingress_reopens);
     // Publish the owner end of this hop's live pair for the duration of the
     // exchange, so simultaneity is observable before the record exists
     // (task row M8-C22).
@@ -5825,7 +5897,7 @@ mod tests {
             assert_eq!(decode_hop(encode_hop(&record)), Some(record));
         }
         assert_eq!(decode_hop(vec![TAG_REFUSED]), None);
-        assert_eq!(decode_hop(vec![TAG_REFUSED, 3]), None);
+        assert_eq!(decode_hop(vec![TAG_REFUSED, 4]), None);
         assert_eq!(decode_hop(vec![TAG_REFUSED, 0, 0]), None);
         assert_eq!(
             decode_hop(encode_hop(&HopRecord::Refused("AUTHORIZATION_REVOKED"))),
@@ -5865,6 +5937,40 @@ mod tests {
                 pair._receiver.open_refusal_handle().get().copied(),
                 refusal,
                 "{refusal:?}"
+            );
+        }
+    }
+
+    /// An ingress of an older version, or one that does not open a call once
+    /// more, gets the refusal that it knows.
+    #[tokio::test]
+    async fn wait05_only_an_ingress_that_reopens_hears_of_a_late_offer() {
+        use crate::actor::OFFER_EXPIRED_CODE;
+        for (reopens, told) in [(true, OFFER_EXPIRED_CODE), (false, "DEVICE_REJECTED")] {
+            let (writer, mut pair) = refusal_hop_pair();
+            let published = crate::actor::StreamOpenRefusal::default();
+            published.set(OFFER_EXPIRED_CODE).expect("set once");
+            let writer = writer.with_open_refusal(published);
+            let mut writer = writer.with_peer_reopens(reopens);
+            writer
+                .reset(ResetDetail {
+                    code: HttpErrorCode::StreamInterrupted,
+                    execution: Execution::Unknown,
+                })
+                .await;
+            let _ = pair.receiver_reader.next().await;
+            let heard = pair._receiver.open_refusal_handle().get().copied();
+            assert_eq!(heard, Some(told));
+        }
+        // The consumer reads the same answer for both.
+        for code in [OFFER_EXPIRED_CODE, "DEVICE_REJECTED"] {
+            let answer = open_refusal_response(Some(code)).expect("an answer");
+            assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let late = answer.extensions().get::<OfferExpired>().is_some();
+            assert_eq!(late, code == OFFER_EXPIRED_CODE);
+            assert_eq!(
+                crate::http::open_refusal_close(Some(code)).map(|close| close.1),
+                Some("DEVICE_REJECTED")
             );
         }
     }

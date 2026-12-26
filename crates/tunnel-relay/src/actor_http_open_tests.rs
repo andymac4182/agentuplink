@@ -550,6 +550,30 @@ async fn a_reset_that_beats_its_refusal_still_reports_not_dispatched() {
     assert_eq!(silent.wait().await, None);
 }
 
+/// Only the exit's own words for a late offer, about a stream that was opened
+/// on one, allow another try.
+#[test]
+fn wait05_only_the_exact_refusal_of_a_late_offer_is_one() {
+    use crate::actor::{OFFER_EXPIRED_CODE, stream_open_refusal_code};
+    let late = tunnel_protocol::open_refusal::AUTHORIZATION_WINDOW_EXPIRED;
+    let code = |code: &str, reason: &str, on_offer| {
+        let rejected = Rejected::new("r", "o", "s", EPOCH, 2, "op", code, reason);
+        stream_open_refusal_code(&rejected, on_offer, false)
+    };
+    assert_eq!(code(late.code(), late.reason(), true), OFFER_EXPIRED_CODE);
+    for (code, expected) in [
+        (code(late.code(), late.reason(), false), "DEVICE_REJECTED"),
+        (code(late.code(), "another reason", true), "DEVICE_REJECTED"),
+        (
+            code("STALE_REQUEST", late.reason(), true),
+            "DEVICE_REJECTED",
+        ),
+        (code("RESOURCE_EXHAUSTED", "", true), "RESOURCE_EXHAUSTED"),
+    ] {
+        assert_eq!(code, expected);
+    }
+}
+
 fn stream_limit(open: &Open) -> Rejected {
     let refusal = tunnel_protocol::open_refusal::STREAM_LIMIT;
     Rejected::new(
