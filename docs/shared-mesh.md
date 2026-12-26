@@ -9,9 +9,9 @@ The first three crates landed in `768a63f7`. At Agent Uplink `2a3905c7`
 only mount-rs consumed those three, starting at `af25669f`. The Agent
 Uplink integration connects the transport, HTTP adapters, public edge and
 test fixtures. Relay ownership and Redis queries remain separate. The
-owned send API lets a caller supply a bounded buffer. The relay still
-uses borrowed sends until its record storage carries a reservation through
-the last pending write. The two 9P adapters use `ninep-wire` from
+owned send API lets a caller supply a bounded buffer. The relay sends its
+records that way: each record's reservation lives as long as the bytes
+behind it, through the last pending write (MPATH-03). The two 9P adapters use `ninep-wire` from
 `5ed7cb5c` (mount-rs `f7214173`).
 
 | Crate | Responsibility |
