@@ -1,0 +1,289 @@
+//! Cloud machines (docs/cloud-machines.md).  T3 Code's contract knows nothing
+//! of them.  An app's request goes on to the machine manager with who asks,
+//! which is checked here, and a machine's link is told to it.
+
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    middleware::from_fn,
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+use chrono::{DateTime, Utc};
+use http::{HeaderValue, Method, StatusCode, Uri, header};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tunnel_public::{
+    machines::{Asker, MachinePass, Machines},
+    store::Record,
+};
+
+use crate::{
+    api::{Client, Failure, finish_machines},
+    app::App,
+    contract::{activity::is_working, claims::SCOPE_CONNECT, error::ApiError},
+    link,
+    records::{EnvironmentIdentity, EnvironmentOwner},
+};
+
+/// As much as the manager takes.
+const MAX_BODY: usize = 256 * 1024;
+const CHANGES_PER_MINUTE: u32 = 120;
+
+/// What the manager says when it has deleted a machine that had joined.
+#[derive(Deserialize)]
+struct Ended {
+    ended: String,
+}
+
+/// The machine that an environment runs on, by the environment's identity.
+#[derive(Deserialize, Serialize)]
+struct RunsOn {
+    machine: String,
+}
+
+impl Record for RunsOn {
+    const KIND: &'static str = "runs-on-machine";
+}
+
+/// The environment that showed a machine's pass first, by the machine.
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct Joined {
+    identity: String,
+}
+
+impl Record for Joined {
+    const KIND: &'static str = "machine-joined";
+}
+
+pub(crate) fn router() -> Router<Arc<App>> {
+    Router::new()
+        .route("/v1/machine-options", get(pass_on))
+        .route("/v1/machines", get(pass_on).post(pass_on))
+        .route("/v1/machines/changes", get(pass_on))
+        .route("/v1/machines/{machine}", delete(one))
+        .route("/v1/machines/{machine}/pause", post(one))
+        .route("/v1/machines/{machine}/resume", post(one))
+        .route("/v1/machines/{machine}/extend", post(one))
+        .route("/v1/machine-settings", get(pass_on).put(pass_on))
+        .route("/v1/machine-provider", put(pass_on).delete(pass_on))
+        .route("/v1/machine-ended", post(ended))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(from_fn(finish_machines))
+}
+
+fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
+    let body = json!({ "error": error, "message": message });
+    (status, Json(body)).into_response()
+}
+
+async fn nothing() -> Response {
+    refusal(StatusCode::NOT_FOUND, "not_found", "There is nothing here.")
+}
+
+fn manager(app: &App) -> Option<&Machines> {
+    app.service.machines.as_ref().filter(|it| it.has_manager())
+}
+
+async fn one(
+    state: State<Arc<App>>,
+    client: Client,
+    Path(machine): Path<String>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    // As the manager writes them, so that no path leads anywhere else.
+    if machine.len() != 20 || !machine.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(nothing().await);
+    }
+    pass_on(state, client, method, uri, body).await
+}
+
+async fn pass_on(
+    State(app): State<Arc<App>>,
+    client: Client,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Result<Response, Failure> {
+    client.require(SCOPE_CONNECT)?;
+    let (Some(settings), Some(manager)) = (&app.settings.machines, manager(&app)) else {
+        return Ok(nothing().await);
+    };
+    let account = &client.user_id;
+    let reads = method == Method::GET;
+    let within = reads
+        || app
+            .store
+            .within_rate("machine-changes", account, CHANGES_PER_MINUTE, 60)
+            .await
+            .map_err(ApiError::from)?;
+    if !within {
+        return Ok(refusal(
+            StatusCode::TOO_MANY_REQUESTS,
+            "unavailable",
+            "Too many requests. Try again in a minute.",
+        ));
+    }
+    let asker = Asker {
+        tenant: app.id,
+        origin: &app.origin,
+        account,
+        admin: app.identity.is_named(account, &settings.admins).await?,
+    };
+    let target = uri.path_and_query().map_or(uri.path(), |it| it.as_str());
+    let (status, body) = match manager.ask(asker, method, target, body).await {
+        // It would be about the relay's secret, and sign the app out.
+        Ok((StatusCode::UNAUTHORIZED, _)) => {
+            tracing::warn!("t3-connect: the machine manager does not know this relay's secret");
+            return Ok(unavailable());
+        }
+        Ok(answer) => answer,
+        Err(error) => {
+            tracing::warn!("t3-connect: {error}");
+            return Ok(unavailable());
+        }
+    };
+    let json = HeaderValue::from_static("application/json");
+    Ok((status, [(header::CONTENT_TYPE, json)], body).into_response())
+}
+
+fn unavailable() -> Response {
+    refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "Cloud machines cannot be reached now. Try again.",
+    )
+}
+
+/// Tell the manager something about a machine.
+async fn report(app: &App, account: &str, machine: &str, what: &Value) -> Result<(), String> {
+    let Some(manager) = manager(app) else {
+        return Ok(());
+    };
+    let asker = Asker {
+        tenant: app.id,
+        origin: &app.origin,
+        account,
+        admin: false,
+    };
+    let target = format!("/internal/machines/{machine}/report");
+    let body = what.to_string().into();
+    match manager.ask(asker, Method::POST, &target, body).await {
+        Ok((status, _)) if status.is_success() => Ok(()),
+        // It is gone, and there is nobody to tell.
+        Ok((StatusCode::NOT_FOUND, _)) => Ok(()),
+        Ok((status, _)) => Err(format!("the machine manager answered {status}")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// A machine showed its pass.  `false` if another key showed it before.  Can
+/// be repeated by the same one, when something after it failed.
+pub(crate) async fn join(
+    app: &App,
+    pass: &MachinePass,
+    identity: EnvironmentIdentity<'_>,
+    now: DateTime<Utc>,
+) -> Result<bool, ApiError> {
+    let digest = identity.digest();
+    let joined = Joined {
+        identity: digest.clone(),
+    };
+    // As long as the pass could be shown.
+    let seconds = (pass.expires_at - now.timestamp()).max(1);
+    let is_first = app
+        .store
+        .save_new(&pass.machine, &joined, Some(seconds))
+        .await?;
+    if !is_first && app.store.read::<Joined>(&pass.machine).await? != Some(joined) {
+        return Ok(false);
+    }
+    let runs_on = RunsOn {
+        machine: pass.machine.clone(),
+    };
+    app.store.save(&digest, &runs_on, None).await?;
+    // So that an app can open the machine from its list.
+    let what = json!({ "environmentId": identity.environment_id });
+    report(app, &pass.account, &pass.machine, &what)
+        .await
+        .map_err(|error| {
+            tracing::warn!("t3-connect: a machine that joins: {error}");
+            ApiError::Upstream
+        })?;
+    Ok(true)
+}
+
+/// The machine that an environment runs on, if it is one of the manager's.
+async fn runs_on(app: &App, identity: EnvironmentIdentity<'_>) -> Option<String> {
+    manager(app)?;
+    let found = app.store.read::<RunsOn>(&identity.digest()).await;
+    found
+        .inspect_err(|error| tracing::warn!("t3-connect: {error}"))
+        .ok()
+        .flatten()
+        .map(|it| it.machine)
+}
+
+/// An environment said what its agents do.  A machine on which one works is
+/// not idle.
+pub(crate) async fn worked(app: Arc<App>, owner: EnvironmentOwner) {
+    let identity = EnvironmentIdentity {
+        environment_id: &owner.environment_id,
+        public_key: &owner.public_key,
+    };
+    let Some(machine) = runs_on(&app, identity).await else {
+        return;
+    };
+    let told = match app.store.activity(identity).await {
+        Ok(states) => {
+            let what = json!({ "busy": is_working(&states, Utc::now()) });
+            report(&app, &owner.user_id, &machine, &what).await
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(error) = told {
+        tracing::warn!("t3-connect: a machine at work: {error}");
+    }
+}
+
+/// Take a machine that no longer exists off its person's list.  The manager
+/// comes in by the front door, so it signs what it says.
+async fn ended(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, Failure> {
+    let said = serde_json::from_slice::<Ended>(&body).ok().and_then(|it| {
+        let machines = app.service.machines.as_ref()?;
+        machines.read_ended(&app.origin, &it.ended, Utc::now().timestamp())
+    });
+    let Some(said) = said else {
+        return Ok(refusal(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This is not the machine manager.",
+        ));
+    };
+    let account = app.store.account(&said.account).await;
+    let account = account.map_err(ApiError::from)?;
+    if let Some(environment) = account.environments.get(&said.environment) {
+        let identity = EnvironmentIdentity {
+            environment_id: &said.environment,
+            public_key: &environment.public_key,
+        };
+        // Someone may have linked another host under this id since.
+        if runs_on(&app, identity).await == Some(said.machine) {
+            link::unlink(&app, &said.account, &said.environment).await?;
+        }
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// An environment is linked to nobody any more.
+pub(crate) async fn unlinked(app: &App, identity: EnvironmentIdentity<'_>) -> Result<(), ApiError> {
+    if manager(app).is_some() {
+        app.store.forget::<RunsOn>(&identity.digest()).await?;
+    }
+    Ok(())
+}

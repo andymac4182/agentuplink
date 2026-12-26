@@ -240,6 +240,31 @@ impl Identity {
         self.allowed(grant.account, grant.created_at).await
     }
 
+    /// Whether an account's person is one of those an operator named: by a
+    /// proven address, by the provider's subject, or by the name that the
+    /// operator invited them under.
+    ///
+    /// # Errors
+    /// Redis.
+    pub async fn is_named(&self, account: &str, names: &[String]) -> Result<bool, AccessError> {
+        let Some(person) = self.person(account).await? else {
+            return Ok(false);
+        };
+        let addresses = self.addresses_of(&person);
+        // A provider's people choose their names themselves.
+        let invited = (person.issuer == passkeys::ISSUER)
+            .then_some(person.name.as_deref())
+            .flatten()
+            .map(passkeys::key);
+        Ok(names.iter().any(|name| {
+            *name == person.subject
+                || addresses.iter().any(|own| own.eq_ignore_ascii_case(name))
+                || invited
+                    .as_ref()
+                    .is_some_and(|own| *own == passkeys::key(name))
+        }))
+    }
+
     /// The mail addresses that are proven to be an account's.
     pub async fn addresses(&self, account: &str) -> Result<Vec<String>, AccessError> {
         let person = self.person(account).await?;

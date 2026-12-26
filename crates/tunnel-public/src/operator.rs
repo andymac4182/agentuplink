@@ -2,15 +2,19 @@
 
 use std::{fmt::Write, sync::Arc};
 
+use bytes::Bytes;
 use chrono::Utc;
+use http::Method;
+use serde::Deserialize;
 use tunnel_catalog::RedisCatalog;
 use uuid::Uuid;
 
 use crate::{
     adapter::Adapter,
     config::{ServiceConfig, address_label},
+    machines::{Asker, Machines},
     managed,
-    passkeys::{INVITE_SECONDS, People},
+    passkeys::{self, INVITE_SECONDS, People},
     registry::{Parts, adapter_of},
     settings::{ManagedDeviceSettings, TenantSettings},
     store::{Directory, Store, TenantEntry, TenantState},
@@ -159,6 +163,10 @@ impl Operator {
     /// # Errors
     /// A tenant that is not suspended, or Redis.
     pub async fn remove(&self, label: &str) -> Result<String, String> {
+        let entry = self.tenant(label).await?;
+        if entry.state == TenantState::Suspended {
+            self.has_no_machines(label, entry.id).await?;
+        }
         let id = self
             .store
             .change_directory(|directory| {
@@ -341,10 +349,87 @@ impl Operator {
         let people = self.people(label).await?;
         let (id, machines) = people.remove(name).await?;
         self.put_out(label).await?;
+        let paused = self.pause_machines(label, id).await;
         people.forget_name(name, id).await?;
+        let paused = paused.err().map_or_else(String::new, |error| {
+            format!(
+                "\nWarning: their cloud machines go on until they are idle, because {error}. An admin of {label} can pause them."
+            )
+        });
         Ok(format!(
-            "{name} is removed, with {machines} address(es). Someone invited under this name later starts anew."
+            "{name} is removed, with {machines} address(es). Someone invited under this name later starts anew.{paused}"
         ))
+    }
+
+    /// Ask the machine manager, if there is one, as an admin of the tenant.
+    async fn ask_manager(
+        &self,
+        label: &str,
+        tenant: Uuid,
+        account: &str,
+        (method, target): (Method, &str),
+    ) -> Result<Option<Bytes>, String> {
+        let Some(config) = self.config.machines.as_ref() else {
+            return Ok(None);
+        };
+        if config.manager.is_none() {
+            return Ok(None);
+        }
+        let origin = self.config.origin(label);
+        let asker = Asker {
+            tenant,
+            origin: &origin,
+            account,
+            admin: true,
+        };
+        let machines = Machines::load(config)?;
+        let (status, body) = machines
+            .ask(asker, method, target, Bytes::new())
+            .await
+            .map_err(|error| error.to_string())?;
+        if status.is_success() {
+            Ok(Some(body))
+        } else {
+            Err(format!("the machine manager answered {status}"))
+        }
+    }
+
+    /// Nobody could see them after the tenant is gone, and they would go on
+    /// costing money.
+    async fn has_no_machines(&self, label: &str, tenant: Uuid) -> Result<(), String> {
+        #[derive(Deserialize)]
+        struct List {
+            machines: Vec<Machine>,
+        }
+        #[derive(Deserialize)]
+        struct Machine {
+            state: String,
+        }
+        let list = (Method::GET, "/v1/machines?everyone=1");
+        let Some(answer) = self.ask_manager(label, tenant, "operator", list).await? else {
+            return Ok(());
+        };
+        let List { machines } = serde_json::from_slice(&answer)
+            .map_err(|_| "the machine manager answered something unexpected".to_owned())?;
+        let left = machines
+            .iter()
+            .filter(|machine| !matches!(machine.state.as_str(), "deleted" | "failed"))
+            .count();
+        if left > 0 {
+            return Err(format!(
+                "{label} still has {left} cloud machine(s). Resume it, let an admin of it delete them, and then suspend and remove it."
+            ));
+        }
+        Ok(())
+    }
+
+    async fn pause_machines(&self, label: &str, person: Uuid) -> Result<(), String> {
+        let tenant = self.tenant(label).await?.id;
+        let account = passkeys::account(&person.simple().to_string());
+        let left = (Method::POST, "/internal/person-left");
+        self.ask_manager(label, tenant, &account, left)
+            .await
+            .map(drop)
     }
 
     /// Give each device a one-time token, in place of one it had.  The answer
