@@ -44,6 +44,7 @@ use crate::{
     store::{Store, StoreError},
     tenant::{ClientAddress, Tenant, TraceId},
     tunnels::{DEVICE_SOCKETS, Relay, TunnelError},
+    unread::lingering,
     visit,
 };
 
@@ -392,7 +393,7 @@ async fn http(
     let socket = guard.socket.clone();
     let service = move |request: Request<Incoming>| {
         let (front, socket) = (front.clone(), socket.clone());
-        async move { front.serve(peer, request.map(Body::new), &socket).await }
+        async move { front.serve(peer, lingering(request), &socket).await }
     };
     serve_http(
         Guarded {
@@ -696,5 +697,27 @@ mod tests {
         while Arc::strong_count(&held) > 1 {
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_arrives_though_the_request_goes_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let refuse = |request: Request<Incoming>| {
+            drop(lingering(request));
+            async { (StatusCode::PAYLOAD_TOO_LARGE, "too large").into_response() }
+        };
+        tokio::spawn(serve_http(server, refuse, CancellationToken::new()));
+        // Far more than the sockets hold, and read only at the end.
+        let size = 32 * 1024 * 1024;
+        let head = format!("PUT / HTTP/1.1\r\nhost: x\r\ncontent-length: {size}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&vec![0; size]).await.unwrap();
+        let mut answer = [0; 12];
+        client.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 413");
     }
 }
