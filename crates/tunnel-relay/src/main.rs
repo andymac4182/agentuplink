@@ -1707,7 +1707,7 @@ impl ClusterServing {
 }
 
 /// Every subcommand `run` dispatches, for the subcommand `--help` arm.
-const RELAY_SUBCOMMANDS: [&str; 24] = [
+const RELAY_SUBCOMMANDS: [&str; 23] = [
     "public",
     "demo-enrollment",
     "check-serve-config",
