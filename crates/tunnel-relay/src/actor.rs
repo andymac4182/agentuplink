@@ -6990,10 +6990,10 @@ impl RelayHandle {
     /// it by [`InboundBatch`].
     pub(crate) fn inbound_frames(
         &self,
-        carrier: Arc<CarrierKey>,
+        carrier: impl Into<Arc<CarrierKey>>,
         batch: InboundBatch,
     ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
-        let frames = batch.frames;
+        let (carrier, frames) = (carrier.into(), batch.frames);
         self.queue(move || Command::InboundFrames { carrier, frames })
     }
 
