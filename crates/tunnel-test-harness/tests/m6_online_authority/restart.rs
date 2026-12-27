@@ -653,7 +653,8 @@ scenario!(two_live_redis_and_a_wrong_word_end_the_old_owner, |group| {
         done && said.contains(&old_run) && said.contains("nothing changed"),
         "rebind-redis-run changed the old Redis",
     )?;
-    group.authority_ends().await?;
+    // An operator who is quick stops the authority before it ends by itself.
+    group.fixture.stop_authority().await?;
     require(
         !group.approve(&old_run, &DECLARED)?.0,
         "the authority approved the run that it had",
