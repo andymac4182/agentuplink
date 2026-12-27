@@ -1,9 +1,37 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { seedRepository, trialResources, waitingForConnector } from "./trial-local.mjs";
+import { fixtureChecks, machineCounts, revision, seedRepository, trialResources, waitingForConnector } from "./trial-local.mjs";
+
+test("the staged fixture check rejects empty builds, wrong pins and a substitute connector", (t) => {
+  const directory = mkdtempSync(join(process.cwd(), ".jay-fixture-"));
+  t.after(() => rmSync(directory, { recursive: true }));
+  for (const name of ["t3", "web"]) mkdirSync(join(directory, name));
+  writeFileSync(join(directory, "web/index.html"), "");
+  writeFileSync(join(directory, "t3/t3"), "placeholder", { mode: 0o600 });
+  writeFileSync(join(directory, "REVISION"), "different");
+  writeFileSync(join(directory, "tunnel-exit-node"), "placeholder", { mode: 0o755 });
+  assert.ok(Object.values(fixtureChecks(directory)).every((ready) => !ready));
+  writeFileSync(join(directory, "REVISION"), revision + "\n");
+  assert.ok(fixtureChecks(directory)["fork revision"]);
+  assert.deepEqual(readdirSync(directory).sort(), ["REVISION", "t3", "tunnel-exit-node", "web"]);
+});
+
+test("the relay trace yields only machine probe and mint counts", () => {
+  const record = (message, failure) => JSON.stringify({
+    target: "t3_connect::environment", fields: { message: "t3-connect: " + message, failure, discard: "omit" },
+  });
+  const lines = [
+    record("waiting for machine health", "TunnelDown"),
+    record("waiting for machine health", "OriginUnreachable"),
+    record("machine mint prepared"), record("machine mint verified"),
+    record("machine mint verified").replace("t3_connect::environment", "elsewhere"),
+    record("machine mint verified").slice(0, -1),
+  ];
+  assert.deepEqual(machineCounts(lines.join("\n")), { down: 1, unreachable: 1, prepared: 1, verified: 1 });
+});
 
 test("the disposable Git fixture has only the setup example and no remote", (t) => {
   const directory = mkdtempSync(join(process.cwd(), ".jay-test-git-"));

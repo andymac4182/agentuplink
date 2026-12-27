@@ -3,11 +3,31 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
-import { allowed, isConnect, observeOpen, outcome, verifyOpen, watchOpen } from "./trial-browser.mjs";
+import { allowed, isConnect, observeOpen, outcome, verifyOpen, verifyStartup, watchOpen } from "./trial-browser.mjs";
 
 const web = "http://localhost:47000";
 const relay = new URL("https://home.t3-connect.test:47001");
 const device = "001122334455abcd--home.t3-connect.test:47001";
+
+test("Open requires a subsequent socket and one verified opted-in mint in both return modes", () => {
+  const machine = { down: 1, unreachable: 0, prepared: 1, verified: 1 };
+  const open = {
+    requests: 1, status: 200, connecting: true, flashed: false,
+    relayAgeMs: 1250, responseMs: 400, socketMs: 450, connectedMs: 500,
+  };
+  for (const deviceReturn of [false, true]) {
+    verifyStartup(open, { deviceReturn });
+    const options = { deviceReturn, waitForReady: true, hold: true };
+    const check = (change = {}) => verifyStartup({ ...open, machine, ...change }, options);
+    check();
+    assert.throws(() => check({ socketMs: null }), /WebSocket/u);
+    assert.throws(() => check({ socketMs: 300 }), /WebSocket/u);
+    assert.throws(() => check({ machine: { ...machine, prepared: 2 } }), /prepared mint/u);
+    assert.throws(() => check({ machine: { ...machine, verified: 0 } }), /verified mint/u);
+    assert.throws(() => check({ machine: { ...machine, down: 0 } }), /probed offline/u);
+    if (deviceReturn) assert.throws(() => check({ relayAgeMs: 900 }), /startup grace/u);
+  }
+});
 
 test("the browser accepts only the staged site and the test relay's origins", () => {
   assert.ok(allowed(web + "/settings/connections", web, relay));

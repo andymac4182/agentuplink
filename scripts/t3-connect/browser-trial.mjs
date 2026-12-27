@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { setTimeout as tick } from "node:timers/promises";
-import { disposableImage, disposableRedis, prerequisites, seedRepository, waitingForConnector } from "./trial-local.mjs";
+import { disposableImage, disposableRedis, machineCounts, prerequisites, seedRepository, waitingForConnector } from "./trial-local.mjs";
 import { attachMachine } from "./trial-loopback.mjs";
 import { EMAIL, Stack, listen } from "./stack.mjs";
 import { exercise } from "./trial-browser.mjs";
@@ -92,11 +92,14 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
   fs.writeFileSync(path.join(directory, "machines-secret"), secret);
   const stack = new Stack({
     directory, binaries: path.resolve(binaries), redis,
-    tables: `[public.machines]\nsecret_file = "${directory}/machines-secret"\nmanager = "127.0.0.1:${calls.address().port}"\nwait_for_ready = ${options.waitForReady}\n`,
+    tables: `[public.machines]\nsecret_file = "${directory}/machines-secret"\nmanager = "127.0.0.1:${calls.address().port}"\nwait_for_ready = ${options.waitForReady}\n`
+      + (options.deviceReturn ? "[public.http_forward]\ndevice_return_seconds = 1\n" : ""),
     tenant: `[machines]\nadmins = ["${EMAIL}"]\n`,
   });
   cleanup.defer(() => stack.stop());
   await stack.start();
+  const relayStarted = performance.now();
+  const counters = () => machineCounts(fs.readFileSync(path.join(directory, "relay.log"), "utf8"));
   const connector = options.hold ? holdConnector(directory, cleanup, cancel, options.waitForReady) : undefined;
   const signed = await stack.signIn("t3-web", stack.authenticator);
   signal.throwIfAborted();
@@ -221,14 +224,14 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
   cleanup.defer(() => close(door));
   signal.throwIfAborted();
   await exercise({
-    chromium, chrome, origin, pin, image, saved, checkMachine, oldSettings, options,
+    chromium, chrome, origin, pin, image, saved, checkMachine, oldSettings, options, relayStarted, counters,
     clientId: github.clientId, privateKey: github.privateKey, cleanup, signal, afterFirst: connector?.afterFirst,
   });
   signal.throwIfAborted();
 }
 
 const args = process.argv.slice(2);
-if (args.some((flag) => !["--check", "--run", "--focus", "--wait-for-ready", "--hold-connector"].includes(flag))) {
+if (args.some((flag) => !["--check", "--run", "--focus", "--wait-for-ready", "--hold-connector", "--device-return"].includes(flag))) {
   console.error("See scripts/t3-connect/browser-trial.md for the supported options");
   process.exitCode = 2;
 } else {
@@ -239,7 +242,7 @@ if (args.some((flag) => !["--check", "--run", "--focus", "--wait-for-ready", "--
     try {
       await run(spec, {
         waitForReady: args.includes("--wait-for-ready"), hold: args.includes("--hold-connector"),
-        focus: args.includes("--focus"),
+        focus: args.includes("--focus"), deviceReturn: args.includes("--device-return"),
       });
       console.log("Passed. Trial resources removed.");
     } catch {

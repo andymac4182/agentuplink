@@ -51,30 +51,33 @@ only after verifying that context uses the local Docker Desktop socket.
 
 ## Inputs for the execution pass
 
-Use a dedicated, ignored `work/browser-inputs/` directory (`TRIAL_INPUTS`).
-Stage only known builds from the pinned fork. The revision file records
-provenance supplied by the builder. It cannot verify a binary by itself.
+Set `TRIAL_INPUTS` to the private, read-only fixture directory supplied by the
+builder. The default is `work/browser-inputs/` under this checkout. The
+preflight reads the revision and checks the connector's SHA-256. The marker
+alone cannot establish the provenance of the web and T3 builds.
 
 | Under that directory | Required contents |
 | --- | --- |
 | `REVISION` | `3a5f5b5bad6f721b695833e987bc76dd1176957c` |
-| `web/` | Static nightly web build, including `index.html` |
-| `t3/` | Unpacked matching Linux ARM64 machine build, with executable `t3` |
-| `tunnel-exit-node` | Matching Linux ARM64 connector built from agentuplink |
-| `node_modules/playwright-core/` | Version 1.64.1, using the installed Chrome executable |
+| `web/` | Static build including `index.html` and assets, with `VITE_HOSTED_APP_CHANNEL=nightly` and `T3CODE_WEB_SOURCEMAP=false` |
+| `t3/` | Unpacked matching Linux ARM64 build with executable `t3`, bundled client, locked runtime packages, native `node-pty`, resource monitor and `libatomic` available |
+| `tunnel-exit-node` | Executable Linux ARM64 connector from agentuplink, binary SHA-256 `749c3e91375daf095cbf98e5dbd52cb7a6a5b6d6558eeafdd19f6b4e85bd7095` |
 
 Also needed are the local Docker Desktop Unix socket, Git, OpenSSL, redis-server,
-Google Chrome in Applications, the manager's locked dependencies and a relay
-binary from this branch. Leave existing images and other checkouts alone.
+Google Chrome in Applications, the manager's locked dependencies, Playwright
+Core 1.64.1 in `work/browser-driver/` and a relay binary from this branch.
+Install the driver only in this worktree. Leave the four fixture entries,
+existing images and other checkouts alone.
 Once builds are allowed, reuse one fresh target for all Cargo commands.
 
 ```sh
-export TRIAL_INPUTS="$PWD/work/browser-inputs"
+# Set TRIAL_INPUTS to the supplied directory before this block.
 export CARGO_TARGET_DIR="$(mktemp -d /private/tmp/codex-jay-switchyard-browser.XXXXXXXX)"
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 cargo build --locked -p tunnel-relay --bin tunnel-relay
 npm ci --prefix packages/machine-manager --omit=dev --ignore-scripts --no-audit --no-fund
-npm install --prefix "$TRIAL_INPUTS" --no-save --package-lock=false --ignore-scripts --no-audit --no-fund playwright-core@1.64.1
+mkdir -p "$PWD/work/browser-driver"
+npm install --prefix "$PWD/work/browser-driver" --no-save --package-lock=false --ignore-scripts --no-audit --no-fund playwright-core@1.64.1
 node scripts/t3-connect/browser-trial.mjs --check
 ```
 
@@ -85,8 +88,9 @@ steps 5 and 6. The first command is a **negative control**. It deliberately
 withholds the connector and expects the first POST to return 502 with
 `endpoint_request_failed` and `tunnel_down`. It then releases the connector
 to observe any automatic recovery. The failed first POST still makes this
-run exit 1. Any other failure needs investigation. The second run releases the connector only on the
-relay's first logged `TunnelDown` health result. The third uses natural startup
+run exit 1. Any other failure needs investigation. The second run releases the
+connector only on the relay's first logged `TunnelDown` health result.
+The third uses natural startup
 timing and covers all twelve steps. Neither timing mode sleeps before Open,
 calls status for the app or retries a failed POST in the harness.
 
@@ -96,17 +100,28 @@ node scripts/t3-connect/browser-trial.mjs --run --focus --hold-connector --wait-
 node scripts/t3-connect/browser-trial.mjs --run --wait-for-ready
 ```
 
+On a **combined relay with item 7 only**, repeat the two focused commands
+with `--device-return`. This enables `[public.http_forward] device_return_seconds = 1`
+for that trial. The relay must be at least a second old before Start, and the
+machine must be new. Record the relay age in the negative control too. There
+is no extra wait to age the relay. Run the [four-mode socket checks](../../docs/testing.md#cloud-machine-first-open)
+separately with both forwarding transports.
+
 | Steps | What to check |
 | --- | --- |
 | 1–4 | Empty admin, local Docker, invalid and valid limits, synthetic provider rejection and masking after reload |
 | 5 | Change the memory estimate and start `example/app` |
-| 6 | Click Open at the first opportunity. See Connecting then Connected, with exactly one POST returning 200 and no transient endpoint error |
+| 6 | Click Open at the first opportunity. See Connecting then Connected, one POST returning 200, a subsequent device WebSocket and no transient endpoint error. With readiness enabled expect one prepared mint and one verified reply |
 | 7–9 | Wait for setup consent, check the setup user, close, pause, resume, cancel deletion of one unsaved file, then confirm deletion |
 | 10–12 | Observe old settings on an open page and after reload, resave the old size, then check creation is enabled |
 
 Record the step number, time from Start to the Open click, link-list response
-when seen, first POST and response, and Connected (all in ms from Start).
-Keep only status codes, known failure names and counts. A mutation observer
+when seen, first POST and response, first device socket attempt and Connected
+(all in ms from Start). A socket attempt alone cannot prove authentication.
+The opt-in debug counters on the dedicated relay count preparation before
+dispatch and verification after a complete reply. A missing reply leaves
+actual issuance unknown. The synthetic host tests count issuance directly.
+Keep only status codes, known failure names, timings and counts. A mutation observer
 also checks text removed within the same frame. No screenshots, traces,
 browser logs, private keys, account grants or raw responses belong in Git.
 

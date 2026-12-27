@@ -96,11 +96,12 @@ These Rust checks await execution. They do not replace the
 workspace suites, strict Clippy or the real-socket acceptance gates.
 
 The following preparation checks need no Docker calls or browser launch.
-The Node tests cover a temporary synthetic Git repository, isolated fixture
-connections, a held connector, a retry which answers first, transient error
-detection, diagnostic filtering and label-scoped disposal against a
-simulated inventory. The preflight exits 2
-for missing local inputs. It performs no installs.
+The Node tests cover a temporary synthetic Git repository, read-only fixture
+checks, isolated connections, a held connector, a retry which answers first,
+transient error detection, mint counts, socket ordering and label-scoped
+disposal against a simulated inventory. Point `TRIAL_INPUTS` at the
+[four staged inputs](../scripts/t3-connect/browser-trial.md#inputs-for-the-execution-pass).
+The preflight exits 2 for missing inputs and performs no installs.
 
 ```sh
 node --test scripts/t3-connect/trial-*.test.mjs

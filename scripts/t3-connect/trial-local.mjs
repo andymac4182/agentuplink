@@ -1,7 +1,7 @@
 // Resources belonging to one browser trial. Never adopt a running Redis, a
 // Docker context from the environment, a pre-existing image or a user profile.
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
@@ -13,17 +13,51 @@ import { createInterface } from "node:readline";
 const root = resolve(import.meta.dirname, "../..");
 const manager = join(root, "packages/machine-manager");
 export const revision = "3a5f5b5bad6f721b695833e987bc76dd1176957c";
+const connectorHash = "749c3e91375daf095cbf98e5dbd52cb7a6a5b6d6558eeafdd19f6b4e85bd7095";
 const label = "dev.agentuplink.browser-trial";
-const file = (path) => fs.statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+function file(path, executable = false) {
+  const info = fs.statSync(path, { throwIfNoEntry: false });
+  return info?.isFile() === true && info.size > 0 && (!executable || (info.mode & 0o111) !== 0);
+}
 
-export function waitingForConnector(line) {
-  if (!line.includes("t3-connect: waiting for machine health")) return false;
+export function fixtureChecks(inputs) {
+  const marker = join(inputs, "REVISION");
+  const connector = join(inputs, "tunnel-exit-node");
+  return {
+    "fork revision": file(marker) && fs.readFileSync(marker, "utf8").trim() === revision,
+    "fork web build": file(join(inputs, "web/index.html")),
+    "fork Linux machine build": file(join(inputs, "t3/t3"), true),
+    "pinned Linux ARM64 connector": file(connector, true)
+      && createHash("sha256").update(fs.readFileSync(connector)).digest("hex") === connectorHash,
+  };
+}
+
+function machineEvent(line) {
+  if (!line.includes("t3-connect:")) return null;
   // The last line can still be incomplete when fs.watch fires.
   try {
     const { target, fields } = JSON.parse(line);
-    return target === "t3_connect::environment"
-      && fields?.message === "t3-connect: waiting for machine health" && fields.failure === "TunnelDown";
-  } catch { return false; }
+    return target === "t3_connect::environment" ? fields : null;
+  } catch { return null; }
+}
+
+export function waitingForConnector(line) {
+  const fields = machineEvent(line);
+  return fields?.message === "t3-connect: waiting for machine health" && fields.failure === "TunnelDown";
+}
+
+export function machineCounts(log) {
+  const counts = { down: 0, unreachable: 0, prepared: 0, verified: 0 };
+  for (const line of log.split("\n")) {
+    const fields = machineEvent(line);
+    if (fields?.message === "t3-connect: waiting for machine health") {
+      if (fields.failure === "TunnelDown") counts.down++;
+      if (fields.failure === "OriginUnreachable") counts.unreachable++;
+    }
+    if (fields?.message === "t3-connect: machine mint prepared") counts.prepared++;
+    if (fields?.message === "t3-connect: machine mint verified") counts.verified++;
+  }
+  return counts;
 }
 
 // Seed the synthetic Git server directly, without a remote, a push, or
@@ -56,22 +90,21 @@ export function seedRepository(github) {
 
 export function prerequisites() {
   const inputs = resolve(process.env.TRIAL_INPUTS ?? join(root, "work/browser-inputs"));
-  const binaries = resolve(process.env.RELAY ?? join(process.env.CARGO_TARGET_DIR ?? join(inputs, "target"), "debug"));
+  const binaries = resolve(process.env.RELAY ?? join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "debug"));
   const chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
   const desktop = join(homedir(), ".docker/run/docker.sock");
   const socketPath = fs.existsSync(desktop) ? desktop : "/var/run/docker.sock";
   const web = join(inputs, "web");
-  const require = createRequire(join(inputs, "package.json"));
+  // TRIAL_INPUTS may be a read-only handoff. Keep the browser driver and
+  // all generated dependencies in this worktree.
+  const require = createRequire(join(root, "work/browser-driver/package.json"));
   const checks = {
     "Node 24+": Number(process.versions.node.split(".")[0]) >= 24,
     "local Docker socket": fs.statSync(socketPath, { throwIfNoEntry: false })?.isSocket() === true,
-    "Chrome executable": file(chrome),
+    "Chrome executable": file(chrome, true),
     "locked machine-manager dependencies": file(join(manager, "node_modules/@redis/client/package.json")),
-    "compiled relay": file(join(binaries, "tunnel-relay")),
-    "fork revision": file(join(inputs, "REVISION")) && fs.readFileSync(join(inputs, "REVISION"), "utf8").trim() === revision,
-    "fork web build": file(join(web, "index.html")),
-    "fork Linux machine build": file(join(inputs, "t3/t3")),
-    "Linux connector": file(join(inputs, "tunnel-exit-node")),
+    "compiled relay": file(join(binaries, "tunnel-relay"), true),
+    ...fixtureChecks(inputs),
   };
   for (const program of ["redis-server", "docker", "git", "openssl"]) {
     checks[program] = process.env.PATH.split(":").some((dir) => file(join(dir, program)));

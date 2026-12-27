@@ -43,6 +43,21 @@ export function verifyOpen({ requests, status, connecting, flashed, connectedMs 
   assert.ok(Number.isFinite(connectedMs), "the page never reached Connected");
 }
 
+export function verifyStartup(evidence, options) {
+  verifyOpen(evidence);
+  const { relayAgeMs, responseMs, socketMs, connectedMs, machine } = evidence;
+  if (options.deviceReturn) {
+    assert.ok(relayAgeMs >= 1000, "the relay was still within its startup grace");
+  }
+  assert.ok(Number.isFinite(socketMs) && responseMs <= socketMs && socketMs <= connectedMs,
+    "expected the device WebSocket after the credential response and before Connected");
+  if (options.waitForReady) {
+    assert.equal(machine.prepared, 1, "expected one prepared mint");
+    assert.equal(machine.verified, 1, "expected one verified mint reply");
+    if (options.hold) assert.ok(machine.down > 0, "the held machine was never probed offline");
+  }
+}
+
 // Capture even a message removed before the next animation frame.
 export function watchOpen() {
   const flags = { connecting: false, flashed: false };
@@ -130,7 +145,7 @@ async function configure(page, { image, clientId, privateKey }) {
   }
 }
 
-async function startAndOpen(page, relay, afterFirst) {
+async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, options }, sockets) {
   step(5, "start synthetic machine");
   const dialog = page.getByRole("dialog");
   await button(page, "New machine").click();
@@ -143,6 +158,7 @@ async function startAndOpen(page, relay, afterFirst) {
   const actions = button(page, "Actions for example/app");
   const controls = actions.locator("..");
   const trace = await observeOpen(page, relay);
+  const relayAgeMs = Math.floor(performance.now() - relayStarted);
   await button(dialog, "Start machine").click();
   // The locator waits only for the real control. Do not visit /status or
   // preflight the endpoint on behalf of the app before clicking.
@@ -163,9 +179,13 @@ async function startAndOpen(page, relay, afterFirst) {
       if (error.name !== "TimeoutError") throw error;
     }
   }
-  const evidence = { ...first, ...await trace.stop(), connectedMs };
+  const evidence = {
+    ...first, ...await trace.stop(), connectedMs, relayAgeMs,
+    socketMs: sockets.count ? trace.elapsed(sockets.firstAt) : null, sockets: sockets.count,
+    ...(options.waitForReady && { machine: counters() }),
+  };
   console.log("step 6", JSON.stringify(evidence));
-  verifyOpen(evidence);
+  verifyStartup(evidence, options);
   return actions;
 }
 
@@ -174,7 +194,7 @@ export async function observeOpen(page, relay) {
   let requests = 0;
   const stopWatching = await page.evaluateHandle(watchOpen);
   const began = performance.now();
-  const elapsed = () => Math.round(performance.now() - began);
+  const elapsed = (at = performance.now()) => Math.round(at - began);
   let linkedMs;
   let requestMs;
   // Observe the app's own link check. No extra HTTP requests, including in
@@ -303,8 +323,15 @@ export async function exercise(fixture) {
     blocked++;
     return route.abort();
   });
+  const sockets = { count: 0, firstAt: null };
   await context.routeWebSocket("**/*", (route) => {
-    if (allowed(route.url(), origin, relay, true)) return route.connectToServer();
+    if (allowed(route.url(), origin, relay, true)) {
+      if (deviceName.test(new URL(route.url()).hostname)) {
+        sockets.firstAt ??= performance.now();
+        sockets.count++;
+      }
+      return route.connectToServer();
+    }
     blocked++;
     return route.close();
   });
@@ -319,7 +346,7 @@ export async function exercise(fixture) {
   try {
     await page.goto(origin + "/settings/connections");
     if (!options.focus) await configure(page, fixture);
-    const actions = await startAndOpen(page, relay, fixture.afterFirst);
+    const actions = await startAndOpen(page, relay, fixture, sockets);
     if (!options.focus) await lifecycle(page, actions, fixture);
   } finally {
     console.log("browser", JSON.stringify({ blocked, errors }));
