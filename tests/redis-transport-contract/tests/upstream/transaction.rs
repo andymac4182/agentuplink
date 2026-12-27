@@ -16,7 +16,7 @@ impl transport::Verify for Ping {
 
 pub struct Exclusive {
     #[cfg(feature = "transport")]
-    lease: transport::Leased<transport::Stream, ()>,
+    pub(super) lease: transport::Leased<transport::Stream, ()>,
     #[cfg(not(feature = "transport"))]
     lease: fixture::Lease,
 }

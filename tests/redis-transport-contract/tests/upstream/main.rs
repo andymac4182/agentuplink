@@ -17,6 +17,8 @@ mod geo;
 mod group;
 #[cfg(feature = "transport")]
 mod hotkeys;
+#[cfg(feature = "transport")]
+mod json;
 mod runtime;
 #[cfg(feature = "transport")]
 mod scan;
