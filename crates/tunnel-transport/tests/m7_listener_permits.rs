@@ -10,12 +10,12 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{Router, routing::get};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use mesh_test_support::http1::read_response;
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    task::JoinSet,
     time::{Instant, sleep, timeout},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -29,10 +29,17 @@ const SERVER_NAME: &str = "localhost";
 const QUICK_BODY: &str = "quick-ok";
 const SLOW_BODY: &str = "slow-done";
 
-/// Pre-request bound used by the permit-exhaustion fixture.  It is long enough
-/// that 64 real handshakes complete well inside it, so the "further connection
-/// is refused" observation cannot pass by accident.
-const FILL_PRE_REQUEST: Duration = Duration::from_secs(2);
+/// How long a silent connection may stay in the permit-exhaustion fixture. An
+/// observation counts only if it was made within this bound, while no silent
+/// connection may have been closed yet. A computer that is too slow for one
+/// bound gets the next.
+const SILENT_BOUNDS: [Duration; 5] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(32),
+];
 /// Pre-request bound used by the survival fixture, which needs a bound much
 /// shorter than the in-flight request it must outlive.
 const SURVIVAL_PRE_REQUEST: Duration = Duration::from_millis(300);
@@ -142,69 +149,97 @@ async fn write_request(stream: &mut TlsStream<TcpStream>, path: &str, close: boo
     Ok(())
 }
 
-/// Assert that a connection is closed without an HTTP response: the listener
-/// drops a socket at permit capacity before the TLS handshake can complete.
-async fn refused_at_capacity(fixture: &Fixture) -> TestResult<bool> {
-    match timeout(Duration::from_secs(1), fixture.handshake()).await {
-        Err(_) => Ok(true),
-        Ok(Err(_)) => Ok(true),
-        Ok(Ok(mut stream)) => {
-            write_request(&mut stream, "/quick", true).await?;
-            let response = read_response(&mut stream).await?;
-            Ok(!response.contains(QUICK_BODY))
+/// Whether a further connection gets no answer from the route: at permit
+/// capacity the listener answers `503` or drops the socket.
+async fn refused_at_capacity(fixture: &Fixture) -> bool {
+    !matches!(ask_quick(fixture).await, Ok((_, response)) if response.contains(QUICK_BODY))
+}
+
+/// A connection that has asked for `/quick` once and stays open, and what it
+/// was told.
+async fn ask_quick(fixture: &Fixture) -> TestResult<(TlsStream<TcpStream>, String)> {
+    let mut stream = fixture.handshake().await?;
+    write_request(&mut stream, "/quick", false).await?;
+    let response = read_response(&mut stream).await?;
+    Ok((stream, response))
+}
+
+/// Take every listener permit again, each with a connection that was served.
+/// A client can see its old connection close a moment before the listener has
+/// its permit back, so one that is refused comes again.
+async fn refill(fixture: &Fixture) -> Vec<TlsStream<TcpStream>> {
+    let served = stream::iter(0..DEFAULT_MAX_CONCURRENT_HANDSHAKES).map(|_| async {
+        loop {
+            match ask_quick(fixture).await {
+                Ok((stream, response)) if response.contains(QUICK_BODY) => break stream,
+                _ => sleep(Duration::from_millis(10)).await,
+            }
+        }
+    });
+    served.buffer_unordered(HANDSHAKES_AT_ONCE).collect().await
+}
+
+/// Handshakes that a fill has open at once. The listener turns a connection
+/// away whose handshake it couldn't start within three seconds, and a slow
+/// computer has no time for all of them together.
+const HANDSHAKES_AT_ONCE: usize = 8;
+
+/// Take every listener permit with a handshaken connection that sends nothing.
+async fn fill(fixture: &Fixture) -> TestResult<Vec<TlsStream<TcpStream>>> {
+    let silent = stream::iter(0..DEFAULT_MAX_CONCURRENT_HANDSHAKES)
+        .map(|_| fixture.handshake())
+        .buffer_unordered(HANDSHAKES_AT_ONCE)
+        .try_collect();
+    Ok(silent.await?)
+}
+
+/// What `observe` finds within `bound` from now. `None` if the computer took
+/// longer: then silent connections may have been closed meanwhile, and neither
+/// an answer nor a refusal says anything about the permits. Also `None` if the
+/// listener was too busy for one of the connections. Neither counts as a pass.
+async fn within<T>(bound: Duration, observe: impl Future<Output = TestResult<T>>) -> Option<T> {
+    let began = Instant::now();
+    match timeout(bound, observe).await {
+        Ok(Ok(found)) if began.elapsed() < bound => Some(found),
+        Ok(Err(error)) => {
+            eprintln!("no result within {bound:?}: {error}");
+            None
+        }
+        _ => {
+            eprintln!("no result within {bound:?}: too slow");
+            None
         }
     }
 }
 
-/// Red before the fix: the silent connections never released their permits, so
-/// a further connection stayed refused forever.
-#[tokio::test]
-async fn silent_tls_connections_release_listener_permits_within_the_pre_request_bound() -> TestResult
-{
-    let timeouts = ListenerTimeouts {
-        handshake_timeout: Duration::from_secs(5),
-        pre_request_timeout: FILL_PRE_REQUEST,
-        http1_header_read_timeout: Duration::from_millis(500),
-    };
+/// `false` if this computer was too slow for `bound` to show anything.
+async fn silent_connections_return_their_permits(
+    bound: Duration,
+    timeouts: ListenerTimeouts,
+) -> TestResult<bool> {
     let fixture = Fixture::start(timeouts).await?;
 
-    // Fill every listener permit with handshaken-but-silent TLS connections.
-    let mut handshakes = JoinSet::new();
-    for _ in 0..DEFAULT_MAX_CONCURRENT_HANDSHAKES {
-        let address = fixture.address;
-        let config = fixture.client_config.clone();
-        handshakes.spawn(async move {
-            let tcp = TcpStream::connect(address).await?;
-            TlsConnector::from(config)
-                .connect(SERVER_NAME.try_into().expect("fixture server name"), tcp)
-                .await
-        });
-    }
-    let mut silent = Vec::new();
-    while let Some(joined) = handshakes.join_next().await {
-        silent.push(joined??);
-    }
-    let filled_at = Instant::now();
-    assert_eq!(
-        silent.len(),
-        DEFAULT_MAX_CONCURRENT_HANDSHAKES,
-        "fixture did not establish one silent TLS connection per listener permit"
-    );
-
     // Every permit is held by a connection that has sent no application byte.
+    let held = within(bound, async {
+        let silent = fill(&fixture).await?;
+        Ok((silent, refused_at_capacity(&fixture).await))
+    });
+    let Some((mut silent, refused)) = held.await else {
+        fixture.shutdown().await?;
+        return Ok(false);
+    };
+    let filled_at = Instant::now();
     assert!(
-        refused_at_capacity(&fixture).await?,
+        refused,
         "a further connection was served while every listener permit was held"
     );
 
     // The bound must close the silent connections and return their permits.
+    let closed_by = bound + bound.max(Duration::from_secs(3));
     for stream in &mut silent {
-        let read = timeout(
-            FILL_PRE_REQUEST + Duration::from_secs(3),
-            stream.read(&mut [0_u8; 1]),
-        )
-        .await
-        .map_err(|_| "a silent connection was still open after the pre-request bound")?;
+        let read = timeout(closed_by, stream.read(&mut [0_u8; 1]))
+            .await
+            .map_err(|_| "a silent connection was still open after its bound")?;
         assert_eq!(
             read.unwrap_or(0),
             0,
@@ -213,46 +248,37 @@ async fn silent_tls_connections_release_listener_permits_within_the_pre_request_
     }
     let closed_after = filled_at.elapsed();
     assert!(
-        closed_after < FILL_PRE_REQUEST + Duration::from_secs(3),
+        closed_after < closed_by,
         "silent connections were closed after {closed_after:?}, beyond the configured bound"
     );
 
-    // The permit count is back to full: every permit can be taken again, and a
-    // further connection is served.
-    let mut refilled = JoinSet::new();
-    for _ in 0..DEFAULT_MAX_CONCURRENT_HANDSHAKES {
-        let address = fixture.address;
-        let config = fixture.client_config.clone();
-        refilled.spawn(async move {
-            let tcp = TcpStream::connect(address).await?;
-            TlsConnector::from(config)
-                .connect(SERVER_NAME.try_into().expect("fixture server name"), tcp)
-                .await
-        });
-    }
-    let mut reclaimed = Vec::new();
-    while let Some(joined) = refilled.join_next().await {
-        reclaimed.push(joined??);
-    }
-    assert_eq!(
-        reclaimed.len(),
-        DEFAULT_MAX_CONCURRENT_HANDSHAKES,
-        "the listener did not return every permit after the pre-request bound"
-    );
-    let mut served = reclaimed.pop().expect("one reclaimed connection");
-    write_request(&mut served, "/quick", true).await?;
-    let response = timeout(Duration::from_secs(5), read_response(&mut served))
-        .await
-        .map_err(|_| "a reclaimed connection did not answer before the deadline")??;
-    assert!(
-        response.contains("200 OK") && response.contains(QUICK_BODY),
-        "a reclaimed connection did not receive the fixture response: {response}"
-    );
+    // The permit count is back to full: every permit is held again at the same
+    // time, by a connection that was served.
+    let reclaimed = within(bound, async { Ok(refill(&fixture).await) }).await;
 
     drop(silent);
-    drop(reclaimed);
-    drop(served);
-    fixture.shutdown().await
+    fixture.shutdown().await?;
+    Ok(reclaimed.is_some())
+}
+
+/// Red before the fix: the silent connections never released their permits, so
+/// a further connection stayed refused forever.
+#[tokio::test]
+async fn silent_tls_connections_release_listener_permits_within_the_pre_request_bound() -> TestResult
+{
+    for bound in SILENT_BOUNDS {
+        let timeouts = ListenerTimeouts {
+            handshake_timeout: bound.max(Duration::from_secs(5)),
+            pre_request_timeout: bound,
+            // This one ends a silent connection too, and may not be longer. A
+            // shorter one would leave less time than `bound` says.
+            http1_header_read_timeout: bound,
+        };
+        if silent_connections_return_their_permits(bound, timeouts).await? {
+            return Ok(());
+        }
+    }
+    Err("the listener did not return every permit, or this computer is too slow to tell".into())
 }
 
 /// The pre-request bound must not touch an established connection: an in-flight
