@@ -2105,7 +2105,7 @@ impl PeerRuntime {
         // the ordinary primary probe and its existing silence handling.
         if self.chooses_transport() {
             let until = expires_at.min(TokioInstant::now() + peer_choice::ANSWER);
-            if let Some(connection) = self.client.selected_call_connection(&destination) {
+            if let Some(connection) = self.client.selected_probe_connection(&destination) {
                 let result = self
                     .probe_connection(&connection, target, until, opening)
                     .await;

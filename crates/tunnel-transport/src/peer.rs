@@ -381,6 +381,11 @@ impl PeerTransportLimits {
         self.max_connections / 8
     }
 
+    /// Keep the same probe capacity on both kinds of busy links.
+    fn probe_reserve(&self) -> usize {
+        (self.max_streams_per_connection / 16).max(1)
+    }
+
     /// Of the connections kept back, those that may replace draining ones at
     /// a time.  The accepting side can't tell such a one from any further
     /// link, so it lets each peer have these and keeps the others.
@@ -3610,8 +3615,7 @@ impl PeerPool {
     }
 
     fn link_capacity(&self) -> usize {
-        self.limits.max_streams_per_connection
-            - (self.limits.max_streams_per_connection / 16).max(1)
+        self.limits.max_streams_per_connection - self.limits.probe_reserve()
     }
 
     fn choose_link(&mut self, destination: &mut PeerDestination) -> Option<usize> {

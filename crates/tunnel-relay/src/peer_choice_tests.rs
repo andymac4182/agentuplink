@@ -60,6 +60,58 @@ fn qualifying_link(fixture: &H3Fixture) -> (super::Link, Option<PeerPath>) {
 }
 
 #[tokio::test]
+async fn a_quiet_counter_reset_cannot_hide_behind_a_busy_replacement() {
+    let fixture = H3Fixture::with_choice(None).await;
+    let (mut link, here) = qualifying_link(&fixture);
+    link.asked_at = PACKETS;
+    link.judge.clean.sent = PACKETS;
+    let here = here.expect("counters");
+    link.assess(
+        &fixture.client_runtime,
+        Some(PeerPath { sent: 1, ..here }),
+        Instant::now() + ANSWER,
+    )
+    .await;
+    assert!(link.judge.totals.is_none());
+    assert_eq!(link.judge.clean.sent, 0);
+    assert_eq!(link.judge.round_trip(), None);
+    assert_eq!(
+        link.judge.look(Some([here; 2]), Instant::now()),
+        Verdict::Stay
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_changed_membership_at_the_same_address_must_qualify_again() {
+    let fixture = H3Fixture::with_choice(None).await;
+    let peer = &fixture.client_runtime;
+    peer.refresh_required_routes(vec![fixture.target.clone()])
+        .await
+        .expect("primary");
+    let (mut link, here) = qualifying_link(&fixture);
+    link.assess(peer, here, Instant::now() + ANSWER).await;
+    assert!(link.judge.is_near());
+    let mut links = Links::new();
+    let target = &fixture.target;
+    links.judged.insert(target.node_id().to_owned(), link);
+    let newer = PeerRouteTarget::for_test(
+        target.node_id(),
+        target.peer_endpoint(),
+        target.server_name(),
+        vec!["00".repeat(32)],
+    );
+    links.look(peer, vec![newer]).await;
+    assert_eq!(peer.link_choices()[0].transport, PeerCarrier::Http3);
+    assert!(
+        peer.client
+            .selected_call_connection(&fixture.destination())
+            .is_none()
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_candidate_must_prove_both_the_target_and_its_health() {
     use axum::http::{Request, Response, StatusCode, Version};
     use std::sync::{

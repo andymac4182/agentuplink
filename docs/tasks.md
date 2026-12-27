@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:22:26+10:00
+Last updated: 2026-12-27T20:35:08+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5824,3 +5824,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T19:39:50+10:00 | M7-C258 | integration | The first locked relay peer_choice build found the main-only fixture clone missing the new diagnostics. Use the runtime clone, gate the optional counters and secondary pool on Linux auto mode, preserve idle and retry behavior, and count each carrier only once. Recheck the merged tests and the UDP interruption before review. |
 | 2026-12-27T19:55:59+10:00 | M7-C258 | benchmark integration | The incoming simulator dropped packet and byte accounting required by main’s mesh checks. Keep `scripts/mesh-link.c` identical to `9fc1ca3f` and use `scripts/path-link.c` only for `path-bench.py`. Bound simulator startup, and type-check the Unix fixture on macOS with Linux execution still required. A real Linux namespace trial remains open. |
 | 2026-12-27T20:22:26+10:00 | M7-C258 | review fixes | Wren and Tern identified stale promotion, unconstrained measurements, disagreement between readiness and the call path, duplicated permits, retries on requests, blocking Linux queries, early exit on shutdown and a fixed-list Rust API break. In-progress corrections reset evidence, cap probes and blocking workers at four each, verify the exact secondary before use, share the primary budget, retire only the failed selection and join both carriers under one deadline. The focused build found a non-Send iterator in the chooser task. Collect the bounded fleet’s futures before polling, then rerun the new deterministic and loopback tests. |
+| 2026-12-27T20:35:08+10:00 | M7-C258 | experiment isolation | Keep health capacity on a busy secondary, preserve existing streams across a failed recheck, and invalidate evidence for a quiet reset or a changed signed key set. The local path simulator now tracks the namespaces it created, validates all link steps before startup, stops unfinished schedules and restores the initial link between mixes. All five local mocked tests passed with `python3 -B -m unittest -v scripts/test_path_bench.py`. Rust validation and the Linux trial remain open. |

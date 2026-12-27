@@ -1943,6 +1943,10 @@ async fn calls_go_over_a_nearby_connection_only_while_told_to() -> TestResult {
     // The call under way ends where it is.
     client.leave_nearby(&destination);
     assert_eq!(call_and_stream(&client, &destination).await?, [Http3; 2]);
+    // A rejected follow-up health check may not abort a stream that
+    // still belongs to this connection.
+    let rejected = client.go_nearby(&destination, |_| async { false }).await;
+    assert!(matches!(rejected, Err(PeerTransportError::PolicyRejected)));
     echoes(&mut open, b"still over HTTP/2").await?;
     drop((open, near));
 
@@ -1974,6 +1978,51 @@ async fn calls_go_over_a_nearby_connection_only_while_told_to() -> TestResult {
     timeout(PATIENCE, client.shutdown()).await??;
     let refused = client.connect_for_call(destination.clone()).await;
     assert!(matches!(refused, Err(PeerTransportError::Cancelled)));
+    server.stop().await
+}
+
+#[tokio::test]
+async fn a_busy_secondary_sends_new_calls_to_the_primary_and_reserves_probe_room() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 4,
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start_with(
+        at_one_port().await?,
+        &pki,
+        &b,
+        pins(&[&a]),
+        limits.clone(),
+        &[Http2],
+    )?;
+    let (client, identity) = client_of_list(&pki, &a, pins(&[&b]), limits, &[Http3, Http2])?;
+    let client = client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+    let dest = PeerDestination::new(server.udp, SERVER_NAME);
+    assert_eq!(
+        client.connect_for_request(dest.clone()).await?.carrier(),
+        Http3
+    );
+    client.go_nearby(&dest, approve_relay_b).await?;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let call = client.connect_for_call(dest.clone()).await?;
+        assert_eq!(call.carrier(), Http2);
+        held.push(call);
+    }
+    assert_eq!(
+        client.connect_for_call(dest.clone()).await?.carrier(),
+        Http3
+    );
+    assert_eq!(
+        client.selected_probe_connection(&dest).unwrap().carrier(),
+        Http2
+    );
+    drop(held);
+    assert_eq!(client.connect_for_call(dest).await?.carrier(), Http2);
+    timeout(PATIENCE, client.shutdown()).await??;
     server.stop().await
 }
 

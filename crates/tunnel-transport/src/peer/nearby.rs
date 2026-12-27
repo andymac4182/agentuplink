@@ -10,7 +10,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::Ordering},
 };
 
 use tokio::sync::watch;
@@ -91,7 +91,10 @@ impl PeerClient {
             .ok_or(PeerTransportError::InvalidLimits)?;
         let candidate = nearby.client.connect(destination.clone()).await?;
         if !check(candidate.clone()).await {
-            candidate.inner.close_for_shutdown();
+            // A failed health stream does not authorize cancelling earlier
+            // calls on a reused connection. Identity failures are handled by
+            // the caller's authentication check.
+            self.reject_selected_call(destination, candidate.incarnation());
             return Err(PeerTransportError::PolicyRejected);
         }
         let selected = Arc::downgrade(&candidate.inner);
@@ -133,6 +136,22 @@ impl PeerClient {
     /// chooser retries, after its cooldown and another successful check.
     #[must_use]
     pub fn selected_call_connection(
+        &self,
+        destination: &PeerDestination,
+    ) -> Option<PeerConnectionHandle> {
+        let handle = self.selected_probe_connection(destination)?;
+        // Count the lease just taken and concurrent checkouts before they
+        // become streams. A full secondary should not cost a call a wait or
+        // crowd out its own readiness probe.
+        let free = handle.inner.stream_permits.available_permits();
+        let checked_out = handle.inner.handles.load(Ordering::Acquire);
+        let reserve = self.limits.probe_reserve();
+        (checked_out <= free.saturating_sub(reserve)).then_some(handle)
+    }
+
+    /// The same live selection, including when only probe capacity remains.
+    #[must_use]
+    pub fn selected_probe_connection(
         &self,
         destination: &PeerDestination,
     ) -> Option<PeerConnectionHandle> {

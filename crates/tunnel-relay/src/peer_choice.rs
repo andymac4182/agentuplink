@@ -393,8 +393,9 @@ impl Links {
                 continue;
             };
             let link = match before.remove(target.node_id()) {
-                // It may have a new key.
-                Some(link) if link.destination == destination => Link { target, ..link },
+                // A new membership key set must qualify again, even if
+                // the address did not change.
+                Some(link) if link.target == target => link,
                 moved => {
                     if let Some(link) = moved {
                         peer.client.leave_nearby(&link.destination);
@@ -476,13 +477,24 @@ impl Link {
     async fn assess(&mut self, peer: &PeerRuntime, here: Option<PeerPath>, until: Instant) {
         let sent = here.map_or(0, |path| path.sent);
         if !self.judge.is_near() && sent.saturating_sub(self.asked_at) < WORTH_A_LOOK {
-            // The counts start again with a new connection.
+            // A quiet sample can still prove that the path changed. Do
+            // not carry the old evidence until a busy replacement happens
+            // to exceed the totals of its predecessor.
+            if sent < self.asked_at
+                || self
+                    .judge
+                    .totals
+                    .is_some_and(|prior| here.is_none_or(|local| local.lost < prior[0].lost))
+            {
+                self.judge.reset_evidence(Instant::now());
+                self.judge.why = Why::NotKnown;
+            }
             self.asked_at = self.asked_at.min(sent);
             return;
         }
         self.asked_at = sent;
         let selected = if self.judge.is_near() {
-            let Some(connection) = peer.client.selected_call_connection(&self.destination) else {
+            let Some(connection) = peer.client.selected_probe_connection(&self.destination) else {
                 // Only this loop may qualify a replacement. An answer over
                 // the primary cannot keep a dead secondary selected.
                 peer.client.leave_nearby(&self.destination);
