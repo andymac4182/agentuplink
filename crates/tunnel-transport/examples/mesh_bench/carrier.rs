@@ -399,6 +399,12 @@ pub enum Receive {
     H1(Incoming),
 }
 
+// The benchmark assumes accounting responsibility at the same point as the
+// HTTP/1.1 and HTTP/2 paths. A single consumer can hand off the inline charge.
+fn take_received(chunk: Option<mesh_http::ReceivedChunk>) -> Option<Bytes> {
+    chunk.map(mesh_http::ReceivedChunk::into_bytes)
+}
+
 impl Receive {
     pub async fn head(&mut self) -> Result<(), Error> {
         let status = match self {
@@ -427,8 +433,8 @@ impl Receive {
 
     pub async fn receive(&mut self) -> Result<Option<Bytes>, Error> {
         match self {
-            Self::H3Client(stream) => Ok(stream.recv_chunk().await?.map(|part| part.into_bytes())),
-            Self::H3Server(stream) => Ok(stream.recv_chunk().await?.map(|part| part.into_bytes())),
+            Self::H3Client(stream) => Ok(take_received(stream.recv_owned_chunk().await?)),
+            Self::H3Server(stream) => Ok(take_received(stream.recv_owned_chunk().await?)),
             Self::H2(body) => receive_h2(body).await,
             Self::H2Client(_, body) => receive_h2(body.as_mut().ok_or("no head")?).await,
             Self::H1(body) => receive_h1(body).await,
@@ -834,7 +840,8 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
             pem.pins()?,
             limits,
             |_: &TlsIdentity, _: &Request<()>| true,
-            |_: TlsIdentity, request: Request<()>, mut stream: PeerServerStream| async move {
+            |_: TlsIdentity, request: Request<()>, stream: PeerServerStream| async move {
+                let (mut send, mut receive) = stream.split();
                 let uri = request.into_parts().0.uri;
                 let mut received = 0;
                 // Three head barriers with identical URI lengths. /call keeps the
@@ -843,23 +850,23 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
                 match uri.path() {
                     "/seen" => {
                         while received < load::ENVELOPE as u64 {
-                            let Some(chunk) = stream.recv_chunk().await? else {
-                                stream.cancel();
+                            let Some(chunk) = receive.recv_owned_chunk().await? else {
+                                receive.cancel();
+                                send.cancel();
                                 return Ok(());
                             };
-                            received += chunk.len() as u64;
+                            received += chunk.as_ref().len() as u64;
                         }
                     }
                     "/done" => {
-                        while let Some(part) = stream.recv_chunk().await? {
-                            received += part.len() as u64;
+                        while let Some(part) = receive.recv_owned_chunk().await? {
+                            received += part.as_ref().len() as u64;
                         }
                     }
                     _ => {}
                 }
                 let head = Response::new(());
-                stream.send_response(head).await?;
-                let (send, receive) = stream.split();
+                send.send_response(head).await?;
                 let _ = load::answer(
                     uri,
                     received,
@@ -963,6 +970,29 @@ pub const fn record_bytes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_receive_preserves_data_eof_and_releases_only_the_transferred_charge() {
+        let used = Arc::new(AtomicUsize::new(0));
+        let budget = mesh_http::BodyBudget::new(used.clone(), 8, 8, 4);
+        let earlier = budget.receive_owned(Bytes::from_static(b"hold")).unwrap();
+        let input = Bytes::from(vec![0, 255, 2, 3]);
+        let original = input.as_ptr();
+        let body = budget.receive_owned(input).unwrap();
+        assert_eq!(used.load(Ordering::Acquire), 8);
+        let handed = take_received(Some(body)).unwrap();
+        assert_eq!(handed.as_ptr(), original);
+        assert_eq!(handed.as_ref(), &[0, 255, 2, 3]);
+        assert_eq!(budget.stream_bytes(), 4);
+        assert_eq!(used.load(Ordering::Acquire), 4);
+        let empty = budget.receive_owned(Bytes::new()).unwrap();
+        assert_eq!(take_received(Some(empty)), Some(Bytes::new()));
+        assert_eq!(take_received(None), None);
+        assert_eq!(earlier.as_ref(), b"hold");
+        drop(earlier);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+        assert_eq!(handed.len(), 4);
+    }
 
     fn tuning(mode: &str) -> Tuning {
         let mut options = Options::default();
