@@ -158,7 +158,9 @@ one word that it doesn't know. `scripts/published-exits-verify.py` runs the
 programs of published versions against today's relay, 20 of each version over
 WebSocket, HTTP/2 and HTTP/3. While they join, Redis falls silent four times,
 and the relay stops, dies or loses six devices. Afterwards each exit has to
-answer a call and none may have ended. On Linux, pass `--relay-local-tickets` to the script when testing a relay built with that feature. It then counts the exits that it caught
+answer a call and none may have ended. On Linux, pass `--relay-local-tickets`
+to the script when testing a relay built with that feature. It then counts
+the exits that it caught
 between WELCOME and DATA_READY, by what they said (`caught`) or because they had
 opened their data socket and heard nothing on it (`waited`), and fails when
 there was none of a version: such a run proves nothing. It takes about three
@@ -171,6 +173,27 @@ Connect machines join in another way and are not part of it.
 
 On December 27, 2026 it found that a planned stop ended 21 of 120 joining exits
 of `4642aa7a` and `634a94ff` for good, on main `e68a99de` (task row M6-C939).
+
+## Mixed relay ticket checks
+
+Use a disposable loopback Redis primary in `TEST_REDIS_URL`. Set
+`TUNNEL_OLDER_RELAY_BIN` to the absolute path of a verified release relay.
+Run the final command once per older release. The harness discovers the new
+relay and authority under the same Cargo target directory.
+
+```sh
+cargo build --locked -p tunnel-relay -p tunnel-authority --bins --features tunnel-relay/relay-local-tickets
+cargo test --locked -p tunnel-test-harness --test m6_online_authority mixed::a_skipped_generation
+cargo test --locked -p tunnel-test-harness --test m6_online_authority mixed:: -- --ignored --test-threads=1
+```
+
+The three cases route data through an older ingress to a new owner, reverse
+those roles, and configure the new owner for Redis maintenance transport.
+Each needs two distinct active carrier replacements under the original
+session and epoch. An aborted generation cannot count as a replacement.
+The maintenance case checks service with that setting, including any fallback
+to the default Redis client. It does not establish which client handled
+each read.
 
 ## Repeatable M7 harness commands
 
