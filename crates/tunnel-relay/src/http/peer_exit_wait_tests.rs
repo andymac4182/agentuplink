@@ -185,9 +185,20 @@ impl ProxyIngress {
 
     /// Send one call for this exit or group and return once `calls` wait.
     async fn send(&self, selector: &str, calls: usize) -> TcpStream {
+        self.send_to("/peer-exit-wait", "Connection: close", selector, calls)
+            .await
+    }
+
+    async fn send_to(
+        &self,
+        path: &str,
+        connection: &str,
+        selector: &str,
+        calls: usize,
+    ) -> TcpStream {
         let mut socket = TcpStream::connect(self.address).await.expect("connect");
         let request = format!(
-            "GET /peer-exit-wait HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{connection}\r\n\
              Authorization: Bearer {}\r\n{selector}\r\nx-service-id: {}\r\n\r\n",
             self.relays.token,
             proxy_service_id(),
@@ -1100,3 +1111,6 @@ async fn a_relay_that_an_exit_moved_to_is_asked_about_only_so_long() {
     assert!(connected.open_within(QUIET).await.is_none(), "not sent");
     ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }
+
+#[path = "peer_connect_standing_tests.rs"]
+mod connect_standing;

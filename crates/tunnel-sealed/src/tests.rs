@@ -197,13 +197,20 @@ impl Home {
     /// An app the machine approved, by an honest way.
     async fn approved(&self) -> AppKey {
         let key = AppKey::generate().unwrap();
-        let (app, machine) = duplex(1 << 16);
-        self.serve(machine);
-        let invite = self.invite();
-        let mut http = open(app, self.machine.fingerprint(), &key, Some(&invite))
-            .await
-            .unwrap();
-        ask(&mut http, "").await.unwrap();
+        // An approval waits for the disk.  On one that others keep busy it can
+        // outlast the machine's patience, and an app would try again.
+        for tries_left in (0..5).rev() {
+            let (app, machine) = duplex(1 << 16);
+            self.serve(machine);
+            let invite = self.invite();
+            match open(app, self.machine.fingerprint(), &key, Some(&invite)).await {
+                Ok(mut http) => {
+                    ask(&mut http, "").await.unwrap();
+                    break;
+                }
+                Err(error) => assert!(tries_left > 0, "never approved: {error}"),
+            }
+        }
         key
     }
 }

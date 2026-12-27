@@ -424,7 +424,7 @@ fn render_listener_fairness(
         .iter()
         .filter_map(|listener| listener_label(listener.listener).map(|label| (label, listener)))
         .collect();
-    let families: [ListenerFamily; 5] = [
+    let families: [ListenerFamily; 7] = [
         (
             "tunnel_relay_listener_under_pressure",
             "gauge",
@@ -454,6 +454,18 @@ fn render_listener_fairness(
             "counter",
             "Served keep-alive connections closed after a response to turn their permit over while the listener was under pressure (M6-C193).",
             |listener| listener.recycled,
+        ),
+        (
+            "tunnel_relay_listener_made_room_total",
+            "counter",
+            "Connections closed for a new one on a full public listener before they had shown who they are from (M6-C946).",
+            |listener| listener.made_room,
+        ),
+        (
+            "tunnel_relay_listener_untaken_answers_total",
+            "counter",
+            "Connections closed on the full public listener with an answer that the client had stopped taking, such as a paused download (M6-C946).",
+            |listener| listener.untaken_answers,
         ),
     ];
     for (name, kind, help, value) in families {
