@@ -35,8 +35,9 @@ script waits for a descriptor first, so it misses this ordering.
 
 ## Checks without a browser or Docker
 
-Use Node 24 or newer. The tests use built-in modules, synthetic DOM events,
-a simulated Docker inventory and a child Node process on loopback.
+Use Git and Node 24 or newer. The tests use built-in modules, synthetic DOM
+events, a temporary Git fixture without a remote, a simulated Docker
+inventory and a child Node process on loopback.
 
 ```sh
 node --test scripts/t3-connect/trial-*.test.mjs
@@ -81,9 +82,10 @@ node scripts/t3-connect/browser-trial.mjs --check
 
 The focused run seeds the synthetic admin settings locally, then executes
 steps 5 and 6. The first command is a **negative control**. It deliberately
-withholds the connector, expects the first POST to return 502 with
-`endpoint_request_failed` and `tunnel_down`, and exits 1. Any other failure
-needs investigation. The second run releases the connector only on the
+withholds the connector and expects the first POST to return 502 with
+`endpoint_request_failed` and `tunnel_down`. It then releases the connector
+to observe any automatic recovery. The failed first POST still makes this
+run exit 1. Any other failure needs investigation. The second run releases the connector only on the
 relay's first logged `TunnelDown` health result. The third uses natural startup
 timing and covers all twelve steps. Neither timing mode sleeps before Open,
 calls status for the app or retries a failed POST in the harness.

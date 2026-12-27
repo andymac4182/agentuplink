@@ -35,11 +35,12 @@ export function outcome(status, error) {
   };
 }
 
-export function verifyOpen({ requests, status, connecting, flashed }) {
-  assert.equal(requests, 1, "the app must make only one connect request");
+export function verifyOpen({ requests, status, connecting, flashed, connectedMs }) {
   assert.equal(status, 200, "the first connect must succeed");
+  assert.equal(requests, 1, "the app must make only one connect request");
   assert.ok(connecting, "the page did not show the connecting state");
   assert.equal(flashed, false, "the endpoint error flashed before Connected");
+  assert.ok(Number.isFinite(connectedMs), "the page never reached Connected");
 }
 
 // Capture even a message removed before the next animation frame.
@@ -129,7 +130,7 @@ async function configure(page, { image, clientId, privateKey }) {
   }
 }
 
-async function startAndOpen(page, relay) {
+async function startAndOpen(page, relay, afterFirst) {
   step(5, "start synthetic machine");
   const dialog = page.getByRole("dialog");
   await button(page, "New machine").click();
@@ -141,6 +142,34 @@ async function startAndOpen(page, relay) {
 
   const actions = button(page, "Actions for example/app");
   const controls = actions.locator("..");
+  const trace = await observeOpen(page, relay);
+  await button(dialog, "Start machine").click();
+  // The locator waits only for the real control. Do not visit /status or
+  // preflight the endpoint on behalf of the app before clicking.
+  await button(controls, "Open").click({ timeout: 75_000 });
+  const openedMs = trace.elapsed();
+  step(6, "Open after " + openedMs + " ms");
+  const first = await trace.firstAnswer();
+  console.log("first connect", JSON.stringify({ openedMs, ...first }));
+  afterFirst?.();
+  // Keep observing after a 502. A supervisor retry may make the page look
+  // healthy again, but it cannot change the first result or pass this check.
+  let connectedMs = null;
+  if (first.status !== 0) {
+    try {
+      await text(controls, "Connected").waitFor({ timeout: 30_000 });
+      connectedMs = trace.elapsed();
+    } catch (error) {
+      if (error.name !== "TimeoutError") throw error;
+    }
+  }
+  const evidence = { ...first, ...await trace.stop(), connectedMs };
+  console.log("step 6", JSON.stringify(evidence));
+  verifyOpen(evidence);
+  return actions;
+}
+
+export async function observeOpen(page, relay) {
   const first = Promise.withResolvers();
   let requests = 0;
   const stopWatching = await page.evaluateHandle(watchOpen);
@@ -161,32 +190,28 @@ async function startAndOpen(page, relay) {
   const onRequest = (request) => {
     if (!isConnect(request, relay) || ++requests !== 1) return;
     requestMs = elapsed();
-    first.resolve(request.response());
+    first.resolve(request.response().then((response) => ({ response, responseMs: elapsed() }), () => null));
   };
   page.on("request", onRequest);
   page.on("response", onList);
-  await button(dialog, "Start machine").click();
-  // The locator waits only for the real control. Do not visit /status or
-  // preflight the endpoint on behalf of the app before clicking.
-  await button(controls, "Open").click({ timeout: 75_000 });
-  const openedMs = elapsed();
-  step(6, "Open after " + openedMs + " ms");
-  const deadline = Promise.withResolvers();
-  const timeout = setTimeout(() => deadline.resolve(null), 25_000);
-  const response = await Promise.race([first.promise, deadline.promise]).finally(() => clearTimeout(timeout));
-  const responseMs = elapsed();
-  const error = response && !response.ok() ? await response.json().catch(() => null) : null;
-  const report = outcome(response?.status() ?? 0, error);
-  console.log("first connect", JSON.stringify({ openedMs, linkedMs, requestMs, responseMs, ...report }));
-  assert.equal(report.status, 200);
-  await text(controls, "Connected").waitFor({ timeout: 30_000 });
-  const flags = await stopWatching.evaluate((stop) => stop());
-  page.off("request", onRequest);
-  page.off("response", onList);
-  const evidence = { requests, ...report, ...flags, connectedMs: elapsed() };
-  console.log("step 6", JSON.stringify(evidence));
-  verifyOpen(evidence);
-  return actions;
+  return {
+    elapsed,
+    async firstAnswer() {
+      const deadline = Promise.withResolvers();
+      const timeout = setTimeout(() => deadline.resolve(null), 25_000);
+      const answer = await Promise.race([first.promise, deadline.promise]).finally(() => clearTimeout(timeout));
+      const { response, responseMs = elapsed() } = answer ?? {};
+      const error = response && !response.ok() ? await response.json().catch(() => null) : null;
+      return { linkedMs, requestMs, responseMs, ...outcome(response?.status() ?? 0, error) };
+    },
+    async stop() {
+      const flags = await stopWatching.evaluate((stop) => stop());
+      page.off("request", onRequest);
+      page.off("response", onList);
+      await stopWatching.dispose();
+      return { requests, ...flags };
+    },
+  };
 }
 
 async function lifecycle(page, actions, { checkMachine, oldSettings }) {
@@ -294,7 +319,7 @@ export async function exercise(fixture) {
   try {
     await page.goto(origin + "/settings/connections");
     if (!options.focus) await configure(page, fixture);
-    const actions = await startAndOpen(page, relay);
+    const actions = await startAndOpen(page, relay, fixture.afterFirst);
     if (!options.focus) await lifecycle(page, actions, fixture);
   } finally {
     console.log("browser", JSON.stringify({ blocked, errors }));

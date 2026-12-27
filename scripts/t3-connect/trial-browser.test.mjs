@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
-import { allowed, isConnect, outcome, verifyOpen, watchOpen } from "./trial-browser.mjs";
+import { allowed, isConnect, observeOpen, outcome, verifyOpen, watchOpen } from "./trial-browser.mjs";
 
 const web = "http://localhost:47000";
 const relay = new URL("https://home.t3-connect.test:47001");
@@ -58,10 +59,45 @@ test("a same-frame error or a second connect fails even if Connected is visible"
   emit([{ type: "characterData", oldValue: flash, target: node("Connected") }]);
   const flags = stop();
   assert.ok(stopped && flags.connecting && flags.flashed);
-  const first = { requests: 1, status: 200, connecting: true, flashed: false };
+  const first = { requests: 1, status: 200, connecting: true, flashed: false, connectedMs: 510 };
   verifyOpen(first);
   assert.throws(() => verifyOpen({ ...first, ...flags }), /flashed/u);
   assert.throws(() => verifyOpen({ ...first, requests: 2 }), /only one/u);
   assert.throws(() => verifyOpen({ ...first, status: 502 }), /first connect/u);
   assert.throws(() => verifyOpen({ ...first, connecting: false }), /connecting state/u);
+  assert.throws(() => verifyOpen({ ...first, connectedMs: null }), /never reached/u);
+});
+
+test("a retry which finishes first cannot replace the original 502", async () => {
+  const page = new EventEmitter();
+  page.evaluateHandle = async () => ({
+    evaluate: async () => ({ connecting: true, flashed: true }),
+    dispose: async () => {},
+  });
+  const trace = await observeOpen(page, relay);
+  const request = (response) => ({
+    url: () => relay.origin + "/v1/environments/example/connect",
+    method: () => "POST",
+    response,
+  });
+  page.emit("response", {
+    url: () => relay.origin + "/v1/environments",
+    request: () => ({ method: () => "GET" }),
+    ok: () => true,
+    json: async () => ({ environments: [{ cloudMachineId: "synthetic" }] }),
+  });
+  const original = Promise.withResolvers();
+  page.emit("request", request(() => original.promise));
+  page.emit("request", request(async () => ({ status: () => 200, ok: () => true })));
+  original.resolve({
+    status: () => 502, ok: () => false,
+    json: async () => ({ reason: "endpoint_request_failed", endpointFailure: "tunnel_down" }),
+  });
+  const result = { ...await trace.firstAnswer(), ...await trace.stop(), connectedMs: 510 };
+  assert.equal(result.status, 502);
+  assert.equal(result.failure, "tunnel_down");
+  assert.equal(result.requests, 2);
+  assert.ok(Number.isFinite(result.linkedMs) && result.requestMs <= result.responseMs);
+  assert.throws(() => verifyOpen(result), /first connect/u);
+  assert.equal(page.listenerCount("request") + page.listenerCount("response"), 0);
 });

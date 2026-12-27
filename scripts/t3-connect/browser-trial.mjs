@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { setTimeout as tick } from "node:timers/promises";
-import { disposableImage, disposableRedis, prerequisites, waitingForConnector } from "./trial-local.mjs";
+import { disposableImage, disposableRedis, prerequisites, seedRepository, waitingForConnector } from "./trial-local.mjs";
 import { attachMachine } from "./trial-loopback.mjs";
 import { EMAIL, Stack, listen } from "./stack.mjs";
 import { exercise } from "./trial-browser.mjs";
@@ -36,10 +36,11 @@ function close(server) {
   server.closeAllConnections();
 }
 
-// The opt-in ordering test admits the connector on the first failed health
-// exchange. No timer or successful polling request can make Open pass.
-function holdConnector(directory, cleanup, cancel) {
+// Wait for the first failed health check. In the negative control only,
+// release after the first failed POST so the app can recover on its own.
+function holdConnector(directory, cleanup, cancel, waitForReady) {
   const gate = Promise.withResolvers();
+  if (!waitForReady) return { ready: gate.promise, afterFirst: gate.resolve };
   const file = path.join(directory, "relay.log");
   const watcher = fs.watch(file, () => {
     let lines;
@@ -52,7 +53,7 @@ function holdConnector(directory, cleanup, cancel) {
   });
   watcher.on("error", cancel);
   cleanup.defer(() => watcher.close());
-  return gate.promise;
+  return { ready: gate.promise };
 }
 
 async function run({ binaries, socketPath, web, chrome, require, ...inputs }, options) {
@@ -96,7 +97,7 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
   });
   cleanup.defer(() => stack.stop());
   await stack.start();
-  const connectorReady = options.hold ? holdConnector(directory, cleanup, cancel) : undefined;
+  const connector = options.hold ? holdConnector(directory, cleanup, cancel, options.waitForReady) : undefined;
   const signed = await stack.signIn("t3-web", stack.authenticator);
   signal.throwIfAborted();
 
@@ -121,12 +122,7 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
   ai.keys.add("sk-pretend-key-1234");
   const github = await PretendGitHub.start();
   cleanup.defer(() => github.stop());
-  github.files = {
-    "t3.json": JSON.stringify({ scripts: [{ name: "Setup", command: "sh setup.sh", runOnWorktreeCreate: true }] }),
-    "setup.sh": "id -un > set-up-by.txt\n",
-  };
-  github.add("example/app");
-  github.installed.add("example/app");
+  seedRepository(github);
   const cloud = new FakeProvider();
   manager = new Manager({
     store, vault: new Vault(crypto.randomBytes(32)), installation: namespace,
@@ -157,7 +153,7 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
       await manager.tick();
       for (const { id, state } of await machines()) {
         if (state !== "running" || attached.has(id)) continue;
-        const bridge = await attachMachine(socketPath, id, ports, connectorReady);
+        const bridge = await attachMachine(socketPath, id, ports, connector?.ready);
         attached.set(id, bridge);
         // Give the fixture repository a name distinct from the machine's own
         // local repositories. Only git in this disposable container sees it.
@@ -226,7 +222,7 @@ async function run({ binaries, socketPath, web, chrome, require, ...inputs }, op
   signal.throwIfAborted();
   await exercise({
     chromium, chrome, origin, pin, image, saved, checkMachine, oldSettings, options,
-    clientId: github.clientId, privateKey: github.privateKey, cleanup, signal,
+    clientId: github.clientId, privateKey: github.privateKey, cleanup, signal, afterFirst: connector?.afterFirst,
   });
   signal.throwIfAborted();
 }

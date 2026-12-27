@@ -67,9 +67,10 @@ These Rust checks await execution. They do not replace the
 workspace suites, strict Clippy or the real-socket acceptance gates.
 
 The following preparation checks need no Docker calls or browser launch.
-The Node tests cover the isolated fixture connections, a held connector,
-single-request and transient error detection, diagnostic filtering and
-label-scoped disposal against a simulated inventory. The preflight exits 2
+The Node tests cover a temporary synthetic Git repository, isolated fixture
+connections, a held connector, a retry which answers first, transient error
+detection, diagnostic filtering and label-scoped disposal against a
+simulated inventory. The preflight exits 2
 for missing local inputs. It performs no installs.
 
 ```sh

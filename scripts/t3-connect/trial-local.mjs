@@ -26,6 +26,34 @@ export function waitingForConnector(line) {
   } catch { return false; }
 }
 
+// Seed the synthetic Git server directly, without a remote, a push, or
+// inheriting the project's Git index or an operator's identity.
+export function seedRepository(github) {
+  const work = fs.mkdtempSync(join(github.directory, "seed-"));
+  const bare = join(github.directory, "example/app.git");
+  const git = (...args) => execFileSync("git", args, {
+    cwd: work, stdio: "pipe",
+    env: {
+      PATH: process.env.PATH, HOME: work, GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0",
+    },
+  });
+  const repo = ["--git-dir=" + bare, "--work-tree=" + work];
+  try {
+    fs.writeFileSync(join(work, "t3.json"), JSON.stringify({
+      scripts: [{ name: "Setup", command: "sh setup.sh", runOnWorktreeCreate: true }],
+    }));
+    fs.writeFileSync(join(work, "setup.sh"), "id -un > set-up-by.txt\n");
+    git("init", "--bare", "-b", "trial", bare);
+    git(...repo, "add", "--", "t3.json", "setup.sh");
+    git(...repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+      "commit", "-m", "Synthetic setup [skip ci]");
+    github.installed.add("example/app");
+  } finally {
+    fs.rmSync(work, { recursive: true });
+  }
+}
+
 export function prerequisites() {
   const inputs = resolve(process.env.TRIAL_INPUTS ?? join(root, "work/browser-inputs"));
   const binaries = resolve(process.env.RELAY ?? join(process.env.CARGO_TARGET_DIR ?? join(inputs, "target"), "debug"));

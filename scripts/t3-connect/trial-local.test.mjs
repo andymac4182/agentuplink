@@ -1,6 +1,25 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
-import { trialResources, waitingForConnector } from "./trial-local.mjs";
+import { seedRepository, trialResources, waitingForConnector } from "./trial-local.mjs";
+
+test("the disposable Git fixture has only the setup example and no remote", (t) => {
+  const directory = mkdtempSync(join(process.cwd(), ".jay-test-git-"));
+  t.after(() => rmSync(directory, { recursive: true }));
+  const installed = new Set();
+  seedRepository({ directory, installed });
+  const read = (...args) => execFileSync("git", ["--git-dir=" + join(directory, "example/app.git"), ...args], {
+    encoding: "utf8", env: { PATH: process.env.PATH, HOME: directory, GIT_CONFIG_NOSYSTEM: "1" },
+  }).trim();
+  assert.deepEqual([...installed], ["example/app"]);
+  assert.equal(read("remote"), "");
+  assert.equal(read("ls-tree", "--name-only", "HEAD"), "setup.sh\nt3.json");
+  assert.equal(read("show", "HEAD:setup.sh"), "id -un > set-up-by.txt");
+  assert.equal(JSON.parse(read("show", "HEAD:t3.json")).scripts[0].command, "sh setup.sh");
+  assert.match(read("log", "-1", "--format=%s"), /\[skip ci\]/u);
+});
 
 test("only a failed tunnel check for the first Open releases the held connector", () => {
   const event = {
