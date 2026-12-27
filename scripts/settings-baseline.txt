@@ -1,0 +1,399 @@
+Settings known to 69a34bf1
+authority: bind
+authority: endpoint_policy
+authority: endpoint_policy.allowed_hosts
+authority: endpoint_policy.allowed_ports
+authority: endpoint_policy.allowed_server_names
+authority: redis_ca_path
+authority: redis_client_cert_path
+authority: redis_client_key_path
+authority: redis_url_path
+authority: schema_version
+authority: signing_key_path
+authority: state_path
+authority: tls_cert_chain
+authority: tls_client_ca
+authority: tls_private_key
+customer: access
+customer: access.any_user
+customer: access.blocked
+customer: access.email_domains
+customer: access.emails
+customer: access.subjects
+customer: adapter
+customer: adapter.kind
+customer: adapter.sealed_push
+customer: adapter.sealed_push.ca_file
+customer: adapter.sealed_push.gateway
+customer: adapter.web_app_url
+customer: adapter.web_origins
+customer: http_body_zstd
+customer: http_proxy
+customer: http_proxy.cookies
+customer: http_proxy.pass_through
+customer: http_proxy.request_body_bytes
+customer: http_proxy.request_headers
+customer: http_proxy.response_body_bytes
+customer: http_proxy.response_headers
+customer: http_proxy.timeout_seconds
+customer: http_proxy.websockets
+customer: key_generation
+customer: label
+customer: machines
+customer: machines.admins
+customer: managed_devices
+customer: managed_devices.allow_web_and_desktop
+customer: managed_devices.required
+customer: managed_devices.token_days
+customer: max_tunnels_per_user
+customer: name
+customer: passkeys
+customer: provider
+customer: provider.authorization_endpoint
+customer: provider.authorization_parameters
+customer: provider.ca_file
+customer: provider.client_auth
+customer: provider.client_auth = "basic"
+customer: provider.client_auth = "post"
+customer: provider.client_id
+customer: provider.client_secret_file
+customer: provider.emails_endpoint
+customer: provider.issuer
+customer: provider.jwks_uri
+customer: provider.name
+customer: provider.scopes
+customer: provider.subject_claim
+customer: provider.token_endpoint
+customer: provider.trust_unverified_email
+customer: provider.userinfo_endpoint
+customer: session_days
+exit node: ca
+exit node: cert
+exit node: certificate
+exit node: client_cert
+exit node: client_certificate
+exit node: client_key
+exit node: connection
+exit node: connection.device_auth
+exit node: connection.device_auth = "key-proof"
+exit node: connection.device_auth = "mtls"
+exit node: connection.masque_congestion
+exit node: connection.masque_congestion = "bbr"
+exit node: connection.masque_congestion = "cubic"
+exit node: connection.proxy
+exit node: connection.tcp_slow_start
+exit node: connection.tcp_slow_start = "system"
+exit node: connection.tcp_slow_start = "until-loss"
+exit node: connection.transport
+exit node: connection.transport = "auto"
+exit node: connection.transport = "masque"
+exit node: connection.transport = "masque-h2"
+exit node: connection.transport = "websocket"
+exit node: credentials
+exit node: credentials.ca
+exit node: credentials.cert
+exit node: credentials.certificate
+exit node: credentials.client_cert
+exit node: credentials.client_certificate
+exit node: credentials.client_key
+exit node: credentials.key
+exit node: credentials.key_policy
+exit node: credentials.key_policy = "prefer-hardware"
+exit node: credentials.key_policy = "require-hardware"
+exit node: credentials.key_policy = "software"
+exit node: credentials.private_key
+exit node: credentials.server_ca
+exit node: device_id
+exit node: endpoint
+exit node: exports
+exit node: exports.ID.acp
+exit node: exports.ID.acp.agent
+exit node: exports.ID.acp.agent.args
+exit node: exports.ID.acp.agent.command
+exit node: exports.ID.acp.agent.env
+exit node: exports.ID.acp.agent.inherit_env
+exit node: exports.ID.acp.agent.workspace
+exit node: exports.ID.acp.deadlines
+exit node: exports.ID.acp.deadlines.connection_subscribe_ms
+exit node: exports.ID.acp.deadlines.output_stall_ms
+exit node: exports.ID.acp.deadlines.permission_ms
+exit node: exports.ID.acp.deadlines.session_subscribe_ms
+exit node: exports.ID.acp.deadlines.subscribe_ms
+exit node: exports.ID.acp.limits
+exit node: exports.ID.acp.limits.json_response_bytes
+exit node: exports.ID.acp.limits.request_body_bytes
+exit node: exports.ID.acp.limits.sse_response_bytes
+exit node: exports.ID.acp.profile
+exit node: exports.ID.cua
+exit node: exports.ID.cua.backend
+exit node: exports.ID.cua.backend.address_file
+exit node: exports.ID.cua.backend.args
+exit node: exports.ID.cua.backend.command
+exit node: exports.ID.cua.backend.env
+exit node: exports.ID.cua.backend.inherit_env
+exit node: exports.ID.cua.backend.startup_seconds
+exit node: exports.ID.cua.backend.workspace
+exit node: exports.ID.cua.operations
+exit node: exports.ID.cua.point_height
+exit node: exports.ID.cua.point_width
+exit node: exports.ID.cua.profile
+exit node: exports.ID.cua.target
+exit node: exports.ID.device_canary
+exit node: exports.ID.fs
+exit node: exports.ID.fs.capabilities
+exit node: exports.ID.fs.features
+exit node: exports.ID.fs.root
+exit node: exports.ID.kind
+exit node: exports.ID.kind = "echo"
+exit node: exports.ID.kind = "fs"
+exit node: exports.ID.kind = "http-forward"
+exit node: exports.ID.mcp
+exit node: exports.ID.mcp.backend
+exit node: exports.ID.mcp.backend.args
+exit node: exports.ID.mcp.backend.bearer_token_file
+exit node: exports.ID.mcp.backend.command
+exit node: exports.ID.mcp.backend.env
+exit node: exports.ID.mcp.backend.inherit_env
+exit node: exports.ID.mcp.backend.kind = "stdio"
+exit node: exports.ID.mcp.backend.kind = "streamable-http"
+exit node: exports.ID.mcp.backend.max_children
+exit node: exports.ID.mcp.backend.session_idle_seconds
+exit node: exports.ID.mcp.backend.url
+exit node: exports.ID.mcp.backend.workspace
+exit node: exports.ID.mcp.limits
+exit node: exports.ID.mcp.limits.json_response_bytes
+exit node: exports.ID.mcp.limits.request_body_bytes
+exit node: exports.ID.mcp.limits.sse_response_bytes
+exit node: exports.ID.mcp.profile
+exit node: exports.ID.proxy
+exit node: exports.ID.proxy.forward_authorization
+exit node: exports.ID.proxy.host_header
+exit node: exports.ID.proxy.options
+exit node: exports.ID.proxy.options.cookies
+exit node: exports.ID.proxy.options.pass_through
+exit node: exports.ID.proxy.options.request_body_bytes
+exit node: exports.ID.proxy.options.request_headers
+exit node: exports.ID.proxy.options.response_body_bytes
+exit node: exports.ID.proxy.options.response_headers
+exit node: exports.ID.proxy.options.timeout_seconds
+exit node: exports.ID.proxy.options.websockets
+exit node: exports.ID.proxy.upstream
+exit node: exports.ID.proxy.upstreams
+exit node: exports.ID.type
+exit node: exports.ID.type = "echo"
+exit node: exports.ID.type = "fs"
+exit node: exports.ID.type = "http-forward"
+exit node: key
+exit node: limits
+exit node: limits.grant_timeout_ms
+exit node: limits.http_body_zstd
+exit node: limits.http_open_profile
+exit node: limits.http_open_profile = "small-256"
+exit node: limits.http_open_profile = "standard"
+exit node: limits.http_window_kib
+exit node: limits.http_window_large_pool
+exit node: limits.max_queue_bytes
+exit node: limits.max_queue_frames
+exit node: limits.max_streams
+exit node: limits.operation_timeout_ms
+exit node: private_key
+exit node: reconnect
+exit node: reconnect.enabled
+exit node: reconnect.initial_delay_ms
+exit node: reconnect.max_attempts
+exit node: reconnect.max_delay_ms
+exit node: relay_endpoint
+exit node: relay_url
+exit node: rotation
+exit node: rotation.handshake_timeout_seconds
+exit node: rotation.interval_seconds
+exit node: rotation.overlap_seconds
+exit node: server_ca
+exit node: supervisor
+exit node: supervisor.ipc_path
+exit node: trust_bundle
+relay: boot_id
+relay: cloudfront
+relay: cloudfront.origin_client_ca
+relay: cloudfront.origin_client_spki_sha256
+relay: cluster
+relay: cluster.checkpoint_authority_client_cert_chain
+relay: cluster.checkpoint_authority_client_private_key
+relay: cluster.checkpoint_authority_endpoint
+relay: cluster.checkpoint_authority_trust_bundle
+relay: cluster.checkpoint_authority_trust_bundle_path
+relay: cluster.checkpoint_authority_trust_path
+relay: cluster.checkpoint_authority_url
+relay: cluster.checkpoint_request_timeout_seconds
+relay: cluster.checkpoint_timeout_seconds
+relay: cluster.deployment_id
+relay: cluster.endpoint_policy
+relay: cluster.endpoint_policy.allowed_hosts
+relay: cluster.endpoint_policy.allowed_ports
+relay: cluster.endpoint_policy.allowed_server_names
+relay: cluster.endpoint_policy.hosts
+relay: cluster.endpoint_policy.ports
+relay: cluster.endpoint_policy.require_private_ip
+relay: cluster.endpoint_policy.server_names
+relay: cluster.max_clock_skew_seconds
+relay: cluster.membership_public_key_path
+relay: cluster.membership_publisher_key_id
+relay: cluster.membership_reconcile_seconds
+relay: cluster.membership_record_lifetime_seconds
+relay: cluster.membership_refresh_interval_seconds
+relay: cluster.membership_refresh_seconds
+relay: cluster.membership_revalidation_seconds
+relay: cluster.membership_signer_key_id
+relay: cluster.membership_signer_public_key
+relay: cluster.membership_signer_public_key_id
+relay: cluster.membership_signer_public_key_path
+relay: cluster.membership_signer_trust_bundle
+relay: cluster.membership_signer_trust_bundle_path
+relay: cluster.membership_signer_trust_path
+relay: cluster.membership_state_path
+relay: cluster.membership_trust_bundle_path
+relay: cluster.membership_version_state_file
+relay: cluster.membership_version_state_path
+relay: cluster.node_id
+relay: cluster.node_identity
+relay: cluster.peer_accept
+relay: cluster.peer_bind
+relay: cluster.peer_ca
+relay: cluster.peer_cert_chain
+relay: cluster.peer_certificate
+relay: cluster.peer_client_ca
+relay: cluster.peer_congestion
+relay: cluster.peer_congestion = "bbr"
+relay: cluster.peer_congestion = "cubic"
+relay: cluster.peer_drain_timeout_seconds
+relay: cluster.peer_idle_timeout_seconds
+relay: cluster.peer_key
+relay: cluster.peer_links
+relay: cluster.peer_private_key
+relay: cluster.peer_rekey_convergence_seconds
+relay: cluster.peer_rekey_overlap_seconds
+relay: cluster.peer_tls_cert_chain
+relay: cluster.peer_tls_client_ca
+relay: cluster.peer_tls_next_cert_chain
+relay: cluster.peer_tls_next_private_key
+relay: cluster.peer_tls_private_key
+relay: cluster.peer_transport
+relay: cluster.peer_udp_bind
+relay: cluster.private_endpoint_policy
+relay: cluster.private_endpoint_policy.allowed_hosts
+relay: cluster.private_endpoint_policy.allowed_ports
+relay: cluster.private_endpoint_policy.allowed_server_names
+relay: cluster.private_endpoint_policy.hosts
+relay: cluster.private_endpoint_policy.ports
+relay: cluster.private_endpoint_policy.require_private_ip
+relay: cluster.private_endpoint_policy.server_names
+relay: cluster.private_peer_bind
+relay: cluster.signed_endpoint_policy
+relay: cluster.signed_endpoint_policy.allowed_hosts
+relay: cluster.signed_endpoint_policy.allowed_ports
+relay: cluster.signed_endpoint_policy.allowed_server_names
+relay: cluster.signed_endpoint_policy.hosts
+relay: cluster.signed_endpoint_policy.ports
+relay: cluster.signed_endpoint_policy.require_private_ip
+relay: cluster.signed_endpoint_policy.server_names
+relay: cluster.tolerated_unreachable_peers
+relay: consumer_bind
+relay: consumer_tls_cert_chain
+relay: consumer_tls_client_ca
+relay: consumer_tls_private_key
+relay: deployment_incarnation
+relay: device_bind
+relay: device_masque
+relay: device_masque_congestion
+relay: device_masque_congestion = "bbr"
+relay: device_masque_congestion = "cubic"
+relay: device_tcp_slow_start
+relay: device_tcp_slow_start = "system"
+relay: device_tcp_slow_start = "until-loss"
+relay: device_tls_cert_chain
+relay: device_tls_client_ca
+relay: device_tls_private_key
+relay: embedded
+relay: embedded.drop_request_headers
+relay: embedded.path_prefix
+relay: embedded.relay_hostnames
+relay: exit_wait_ms
+relay: http_body_zstd
+relay: http_body_zstd_min_rtt_ms
+relay: http_forward
+relay: http_forward.deadline_seconds
+relay: http_forward.profiles
+relay: http_forward.public_url
+relay: http_forward.request_body_bytes
+relay: http_forward.response_body_bytes
+relay: http_open_profile
+relay: http_open_profile = "small-256"
+relay: http_open_profile = "standard"
+relay: http_open_reservations
+relay: http_wide_credit_mib
+relay: http_window_kib
+relay: http_window_large_pool
+relay: jwks_path
+relay: listener_max_connections
+relay: listener_refusal_margin
+relay: listener_turnover_max_age_seconds
+relay: listener_turnover_max_requests
+relay: max_devices
+relay: max_devices_per_user
+relay: max_pending_operations
+relay: max_pending_operations_per_owner
+relay: max_queue_bytes
+relay: max_queue_messages
+relay: max_streams_per_device
+relay: max_waiting_per_exit
+relay: metrics_bind
+relay: new_call_reserve
+relay: node_id
+relay: oidc_audience
+relay: oidc_issuer
+relay: oidc_jwks_path
+relay: oidc_jwks_urls
+relay: public
+relay: public.bind
+relay: public.client_ip_header
+relay: public.cloudfront
+relay: public.cloudfront.origin_client_ca
+relay: public.cloudfront.origin_client_spki_sha256
+relay: public.connect
+relay: public.connect.bind
+relay: public.domain
+relay: public.http_forward
+relay: public.http_forward.idle_connections
+relay: public.http_forward.idle_timeout_seconds
+relay: public.http_forward.open_timeout_seconds
+relay: public.machines
+relay: public.machines.manager
+relay: public.machines.secret_file
+relay: public.max_streams
+relay: public.nested_addresses
+relay: public.public_port
+relay: public.relay_name
+relay: public.secrets_dir
+relay: public.state_dir
+relay: public.tls_cert_chain
+relay: public.tls_private_key
+relay: recovery
+relay: recovery.deployment_incarnation
+relay: recovery.fence_path
+relay: recovery.redis_tls_client_cert_path
+relay: recovery.redis_tls_client_key_path
+relay: recovery.redis_tls_root_ca_path
+relay: recovery.redis_url
+relay: recovery.trusted_keys_path
+relay: redis_namespace
+relay: redis_restart_continuity_seconds
+relay: redis_restart_witness_path
+relay: redis_tls_client_cert_path
+relay: redis_tls_client_key_path
+relay: redis_tls_root_ca_path
+relay: redis_url
+relay: redis_url_path
+relay: rotation
+relay: rotation.handshake_timeout_seconds
+relay: rotation.interval_seconds
+relay: rotation.overlap_seconds

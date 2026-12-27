@@ -5,10 +5,12 @@ The positive case is the real guide; each negative case plants one edit in a
 copy and must exit 1 with its own witness, so a green step can go red.
 """
 
+import importlib.util
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent / "m6-release-artifact.py"
@@ -69,6 +71,61 @@ class DocsInventory(unittest.TestCase):
         done = inventory(GUIDE, "--runtime-doc", str(runtime))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("witness=exit-code-table-mismatch", done.stdout)
+
+
+class SettingsTable(unittest.TestCase):
+    """The guide's list of what to take out of a file before going back to an
+    older version, which refuses to start on a setting it does not know."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("settings_since", SCRIPT.with_name("settings-since.py"))
+        cls.script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.script)
+
+    def planted(self, path, old, new):
+        """The table's new rows, and the names it owes a word, after one edit of the sources."""
+        texts = self.script.sources(None)
+        self.assertIn(old, texts[path])
+        texts[path] = texts[path].replace(old, new, 1)
+        with unittest.mock.patch.object(self.script, "sources", lambda rev: texts):
+            now, right = self.script.guide()
+            left = self.script.missing(now, self.script.baseline()[1], self.script.known())
+        return sorted(set(right.split("\n")) - set(now.split("\n"))), left
+
+    def test_the_guide_names_every_new_setting(self):
+        done = subprocess.run([sys.executable, str(SCRIPT.with_name("settings-since.py")), "--check"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_a_new_setting_anywhere_is_red(self):
+        for path, field, row in [
+            ("crates/tunnel-relay/src/config.rs", "    pub max_waiting_calls: usize,\n    /// H", "relay | `planted`"),
+            ("crates/tunnel-relay/src/config.rs", "    pub peer_bind: SocketAddr,\n", "relay | `cluster.planted`"),
+            ("crates/tunnel-public/src/config.rs", "    pub state_dir: PathBuf,\n", "relay | `public.planted`"),
+            ("crates/tunnel-public/src/settings.rs", "    pub session_days: u32,\n", "customer | `planted`"),
+            ("crates/tunnel-mcp-export/src/config.rs", "    pub json_response_bytes: Option<u64>,\n",
+             "exit node | `exports.ID.mcp.limits.planted`"),
+        ]:
+            with self.subTest(row):
+                line, end, rest = field.partition("\n")
+                planted = "    /// Planted, for a test. And more.\n    #[serde(default)]\n    pub planted: Option<u8>,\n"
+                rows, left = self.planted(path, field, line + end + planted + rest)
+                self.assertEqual(rows, [f"| {row} | Planted, for a test. |"])
+                self.assertEqual(left, [])
+
+    def test_a_new_named_value_is_red(self):
+        rows, _ = self.planted("crates/tunnel-exit-node/src/config.rs", '#[serde(rename = "masque-h2")]',
+                               '#[serde(rename = "planted")]\n    Planted,\n    #[serde(rename = "masque-h2")]')
+        self.assertEqual(len(rows), 1)
+        self.assertIn('`connection.transport = "planted"`', rows[0])
+
+    def test_a_setting_of_another_name_is_new_and_the_old_one_needs_a_word(self):
+        rows, left = self.planted("crates/tunnel-relay/src/config.rs", "    pub max_devices_per_user: usize,\n    /",
+                                  "    pub devices_of_one_user: usize,\n    /")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("| relay | `devices_of_one_user` |", rows[0])
+        self.assertEqual(left, ["max_devices_per_user"])
 
 
 if __name__ == "__main__":
