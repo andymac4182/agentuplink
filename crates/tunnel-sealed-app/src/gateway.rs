@@ -106,6 +106,42 @@ enum Lane {
 struct Opened {
     number: u64,
     connection: Connection,
+    /// All callers share the same deadline, including the one that warms
+    /// the socket lane before the first WebSocket arrives.
+    ready: Shared<BoxFuture<'static, Result<(), Failed>>>,
+}
+
+impl Opened {
+    fn new(number: u64, connection: Connection, lane: Lane, stop: CancellationToken) -> Self {
+        let waiting = connection.clone();
+        let ready = async move {
+            let progress = async {
+                match lane {
+                    Lane::Requests => waiting.welcomed().await,
+                    // This requires both the welcome and the peer's SETTINGS.
+                    Lane::Sockets => waiting.takes_websockets().await,
+                }
+            };
+            tokio::select! {
+                () = stop.cancelled() => Err(Failed::unreachable("put away")),
+                result = tokio::time::timeout(OPEN_TIMEOUT, progress) => {
+                    result.map_err(Failed::unreachable)?
+                        .map_err(|error| Failed::refused(&waiting, &error))
+                }
+            }
+        }
+        .boxed()
+        .shared();
+        Self {
+            number,
+            connection,
+            ready,
+        }
+    }
+
+    fn over(&self) -> bool {
+        self.connection.http.is_closed() || matches!(self.ready.peek(), Some(Err(_)))
+    }
 }
 
 type Opening = Shared<BoxFuture<'static, Result<Opened, Failed>>>;
@@ -154,13 +190,7 @@ impl Gateway {
     pub(crate) async fn open(&self) -> Result<Address, Failed> {
         // No connection for an app that is not there.
         self.ask(Ask::Address).await??;
-        let opened = self.lane(Lane::Requests).await?;
-        let welcomed = opened.connection.welcomed();
-        match tokio::time::timeout(OPEN_TIMEOUT, welcomed).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(Failed::refused(&opened.connection, &error)),
-            Err(late) => return Err(Failed::unreachable(late)),
-        }
+        self.lane(Lane::Requests).await?.ready.await?;
         // A window that comes back wants both, and two at once cost no more
         // time than one.
         let sockets = self.clone();
@@ -400,7 +430,7 @@ impl Owner {
     fn lane(&mut self, lane: Lane) -> Opening {
         if let Some(current) = self.slot(lane) {
             let over = match current.peek() {
-                Some(Ok(opened)) => opened.connection.http.is_closed(),
+                Some(Ok(opened)) => opened.over(),
                 Some(Err(_)) => true,
                 None => false,
             };
@@ -418,18 +448,28 @@ impl Owner {
                 () = stop.cancelled() => return Err(Failed::unreachable("put away")),
                 opened = open(&options, with_invite) => opened?,
             };
-            let told = connection.clone();
-            tokio::spawn(async move {
-                if told.welcomed().await.is_ok() {
-                    options.tickets.put(&options.id, told.tickets(), stop).await;
-                }
-            });
-            Ok(Opened { number, connection })
+            Ok(Opened::new(number, connection, lane, stop))
         }
         .boxed()
         .shared();
-        // It goes on also when whoever asked gives up.
-        tokio::spawn(opening.clone().map(drop));
+        // Drive one bounded wait even if the original caller goes away.
+        // Retire only this attempt. A redial may already have replaced it.
+        let started = opening.clone();
+        let options = self.options.clone();
+        let gateway = self.gateway.clone();
+        tokio::spawn(async move {
+            let Ok(opened) = started.await else { return };
+            if opened.ready.await.is_err() {
+                let _ = gateway.asks.send(Ask::Lost(lane, number)).await;
+                return;
+            }
+            let stop = gateway.stop;
+            let tickets = opened.connection.tickets();
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = options.tickets.put(&options.id, tickets, stop.clone()) => {}
+            }
+        });
         *self.slot(lane) = Some(opening.clone());
         opening
     }
@@ -647,13 +687,19 @@ impl Front {
         *asked.uri_mut() = uri.parse().map_err(Failed::unreachable)?;
         *asked.headers_mut() = headers;
         let mut opened = self.gateway.lane(Lane::Requests).await?;
-        let answer = match opened.connection.send(asked).await {
-            Ok(answer) => answer,
-            Err(error) => {
-                self.gateway.check(Lane::Requests, &mut opened).await;
-                return Err(Failed::unreachable(error));
+        // Send without adding a round trip. Only readiness has a deadline,
+        // never a request that the machine is already serving.
+        let ready = opened.ready.clone();
+        let sending = async {
+            match opened.connection.send(asked).await {
+                Ok(answer) => Ok(answer),
+                Err(error) => {
+                    self.gateway.check(Lane::Requests, &mut opened).await;
+                    Err(Failed::unreachable(error))
+                }
             }
         };
+        let ((), answer) = tokio::try_join!(ready, sending)?;
         let (head, body) = answer.into_parts();
         let body = body.map_err(move |error| {
             let _held = &in_use;
@@ -680,11 +726,7 @@ impl Front {
         let mut asked = app::websocket(uri).map_err(Failed::unreachable)?;
         asked.headers_mut().extend(headers);
         let mut opened = self.gateway.lane(Lane::Sockets).await?;
-        opened
-            .connection
-            .takes_websockets()
-            .await
-            .map_err(Failed::unreachable)?;
+        opened.ready.clone().await?;
         let mut answer = match opened.connection.http.send_request(asked).await {
             Ok(answer) => answer,
             Err(error) => {
@@ -730,4 +772,62 @@ async fn carry(near: OnUpgrade, far: OnUpgrade) -> io::Result<()> {
     let (mut near, mut far) = (TokioIo::new(near), TokioIo::new(far));
     tokio::io::copy_bidirectional(&mut near, &mut far).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{io::duplex, time};
+    use tunnel_connector::LoopbackOrigin;
+    use tunnel_sealed::{Machine, Store};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unanswered_lane_expires_once_for_all_waiters_and_cannot_be_reused() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::in_state(directory.path());
+        let origin = LoopbackOrigin::new("127.0.0.1", 1).unwrap();
+        let machine = Machine::open(store, origin, |_| {}).unwrap();
+        let key = AppKey::generate().unwrap();
+        let (near, far) = duplex(1 << 16);
+        // Drive the peer only through connect, then leave the stream open
+        // without a welcome or SETTINGS.
+        let mut server = std::pin::pin!(machine.serve_tls(far, "localhost"));
+        let connection = tokio::select! {
+            biased;
+            result = app::connect(near, machine.fingerprint(), &key, None, None) => result.unwrap(),
+            ended = &mut server => panic!("peer ended during connect: {ended:?}"),
+        };
+
+        time::pause();
+        for lane in [Lane::Requests, Lane::Sockets] {
+            let stop = CancellationToken::new();
+            let opened = Opened::new(1, connection.clone(), lane, stop.clone());
+            let later = async {
+                time::sleep(OPEN_TIMEOUT / 2).await;
+                opened.ready.clone().await
+            };
+            let wait = async { tokio::join!(opened.ready.clone(), later) };
+            let (first, second) = time::timeout(OPEN_TIMEOUT + Duration::from_secs(1), wait)
+                .await
+                .expect("the second waiter restarted the deadline");
+            assert_eq!(first.unwrap_err().failure, Failure::Unreachable);
+            assert_eq!(second.unwrap_err().failure, Failure::Unreachable);
+            assert!(!connection.http.is_closed());
+            assert!(opened.over());
+
+            let closing = Opened::new(2, connection.clone(), lane, stop.clone());
+            let wait = closing.ready.clone();
+            let cancel = async {
+                time::sleep(Duration::from_millis(1)).await;
+                stop.cancel();
+            };
+            let (closed, ()) =
+                time::timeout(Duration::from_secs(1), async { tokio::join!(wait, cancel) })
+                    .await
+                    .expect("shutdown left a readiness waiter");
+            assert_eq!(closed.unwrap_err().failure, Failure::Unreachable);
+            assert!(closing.over());
+        }
+    }
 }

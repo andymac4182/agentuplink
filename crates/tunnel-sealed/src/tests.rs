@@ -390,6 +390,67 @@ async fn an_idle_app_hears_the_welcome_and_websocket_settings() {
 }
 
 #[tokio::test]
+async fn the_welcome_and_delayed_settings_wake_their_own_idle_waiters() {
+    let mut home = Home::new().await;
+    let resume = Arc::new(tokio::sync::Notify::new());
+    Arc::get_mut(&mut home.machine).unwrap().before_settings = Some(resume.clone());
+    let (_key, http, _served) = home.entered().await;
+    let wait = Duration::from_secs(3);
+    let mut settings = std::pin::pin!(async {
+        tokio::try_join!(http.takes_websockets(), http.takes_websockets())
+    });
+    assert!(futures_util::poll!(&mut settings).is_pending());
+    tokio::time::timeout(wait, async {
+        tokio::try_join!(http.welcomed(), http.welcomed())
+    })
+    .await
+    .expect("the welcome waited for SETTINGS")
+    .unwrap();
+    assert!(futures_util::poll!(&mut settings).is_pending());
+    resume.notify_one();
+    tokio::time::timeout(wait, &mut settings)
+        .await
+        .expect("SETTINGS did not wake both waiters")
+        .unwrap();
+    assert_eq!(home.requests(), 0);
+}
+
+#[tokio::test]
+async fn an_idle_refusal_and_eof_before_welcome_remain_distinct() {
+    let home = Home::new().await;
+    let key = AppKey::generate().unwrap();
+    let machine = home.machine.fingerprint();
+    for refuse in [false, true] {
+        let (near, far) = duplex(1 << 16);
+        let http = if refuse {
+            home.serve(far);
+            open(near, machine, &key, None).await.unwrap()
+        } else {
+            // Drop the server as soon as the client connects, before it can
+            // read the hello and answer.
+            tokio::select! {
+                biased;
+                result = app::connect(near, machine, &key, None, None) => result.unwrap(),
+                ended = home.machine.serve_tls(far, HOST) => panic!("peer ended during connect: {ended:?}"),
+            }
+        };
+        let wait = async { tokio::join!(http.welcomed(), http.takes_websockets()) };
+        let (welcome, settings) = tokio::time::timeout(Duration::from_secs(3), wait)
+            .await
+            .expect("idle waiters never heard the connection end");
+        let expected = if refuse {
+            io::ErrorKind::PermissionDenied
+        } else {
+            io::ErrorKind::UnexpectedEof
+        };
+        assert_eq!(welcome.unwrap_err().kind(), expected);
+        assert_eq!(settings.unwrap_err().kind(), expected);
+        assert_eq!(http.refusal(), refuse.then_some(Refusal::NotApproved));
+    }
+    assert_eq!(home.requests(), 0);
+}
+
+#[tokio::test]
 async fn a_websocket_works_inside() {
     let home = Home::new().await;
     let key = home.approved().await;
