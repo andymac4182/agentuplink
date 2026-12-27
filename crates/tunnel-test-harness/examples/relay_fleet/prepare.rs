@@ -83,6 +83,25 @@ fn free_port(host: Ipv4Addr, crash: bool, used: &mut BTreeSet<u16>) -> Result<u1
     Err("no free port".into())
 }
 
+/// A named device listener can be reached on another interface. The wildcard
+/// is only a bind address. Keep both the selected address and the name on the leaf.
+fn device_listener(host: Ipv4Addr, device_host: &str) -> (Ipv4Addr, CertificateProfile) {
+    let mut profile = CertificateProfile {
+        validity: Validity::one_day(),
+        ..CertificateProfile::server_with_loopback_ip("localhost")
+    };
+    if host != Ipv4Addr::LOCALHOST {
+        profile.dns_names.push(host.to_string());
+    }
+    if device_host.is_empty() {
+        return (host, profile);
+    }
+    if !profile.dns_names.iter().any(|name| name == device_host) {
+        profile.dns_names.push(device_host.to_owned());
+    }
+    (Ipv4Addr::UNSPECIFIED, profile)
+}
+
 fn files(arguments: &Arguments) -> Result<(), Failure> {
     let directory = &arguments.directory;
     std::fs::create_dir_all(directory.join("redis"))?;
@@ -93,6 +112,8 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
     if !host.is_loopback() && !host.is_private() {
         return Err("expected a private or loopback fleet address".into());
     }
+    let device_host: String = arguments.get("device-host", String::new())?;
+    let (device_ip, _) = device_listener(host, &device_host);
     let crash = arguments.get("mark", false)?;
     let mut used = BTreeSet::new();
     let mut port = |address| free_port(address, crash, &mut used);
@@ -131,7 +152,7 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
     let fleet = Fleet {
         host,
         consumer_port: port(host)?,
-        device_port: port(host)?,
+        device_port: port(device_ip)?,
         public_port: port(host)?,
         origin_port: port(Ipv4Addr::LOCALHOST)?,
         token: sign(CALLER)?,
@@ -155,11 +176,6 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
         ),
     )?;
     let settings: String = arguments.get("settings", String::new())?;
-    // With a name for devices the listener has to answer at any address.
-    let device_ip = match arguments.get("device-host", String::new())?.as_str() {
-        "" => host,
-        _ => Ipv4Addr::UNSPECIFIED,
-    };
     write(
         "relay.toml",
         &format!(
@@ -266,17 +282,8 @@ async fn catalog(arguments: &Arguments) -> Result<(), Failure> {
     .await?;
 
     let pki = Arc::new(FixturePki::new()?);
-    let mut profile = CertificateProfile {
-        validity: Validity::one_day(),
-        ..CertificateProfile::server_with_loopback_ip("localhost")
-    };
     let device_host: String = arguments.get("device-host", String::new())?;
-    if fleet.host != Ipv4Addr::LOCALHOST {
-        profile.dns_names.push(fleet.host.to_string());
-    }
-    if !device_host.is_empty() {
-        profile.dns_names.push(device_host);
-    }
+    let (_, profile) = device_listener(fleet.host, &device_host);
     let server = pki.issue(profile)?;
     let write = |name: &str, text: &str| std::fs::write(directory.join(name), text);
     write("device-server-ca.pem", &pki.server_ca.certificate_pem)?;
@@ -504,4 +511,29 @@ async fn machines(
         });
     }
     Ok(exits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_bind_and_certificate_agree_for_named_and_selected_addresses() {
+        let local = Ipv4Addr::LOCALHOST;
+        let private = Ipv4Addr::new(10, 1, 2, 3);
+        let any = Ipv4Addr::UNSPECIFIED;
+        for (host, name, bind, extra) in [
+            (local, "", local, vec![]),
+            (local, "device.test", any, vec!["device.test"]),
+            (private, "", private, vec!["10.1.2.3"]),
+            (private, "device.test", any, vec!["10.1.2.3", "device.test"]),
+            (private, "10.1.2.3", any, vec!["10.1.2.3"]),
+        ] {
+            let (address, profile) = device_listener(host, name);
+            let mut names = vec!["localhost", "127.0.0.1"];
+            names.extend(extra);
+            assert_eq!(address, bind, "{host} {name}");
+            assert_eq!(profile.dns_names, names, "{host} {name}");
+        }
+    }
 }

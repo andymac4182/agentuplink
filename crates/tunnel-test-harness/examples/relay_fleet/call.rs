@@ -27,6 +27,7 @@ use tokio::{
     sync::mpsc,
     time::Instant,
 };
+use tokio_util::task::AbortOnDropHandle;
 use tunnel_http_forward::proxy::{EXIT_NODE_ID, SERVICE_ID};
 use uuid::Uuid;
 
@@ -41,6 +42,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const NETWORKS: u8 = 32;
 /// Callers in a process of exits, each with a connection of its own.
 const ASKERS: usize = 48;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const RETRY_PAUSE: Duration = Duration::from_millis(250);
 /// Requests that share one HTTP/2 connection.
 const PER_CONNECTION: usize = 32;
 
@@ -57,7 +60,7 @@ struct Load {
     targets: Vec<Target>,
     up: Bytes,
     down: usize,
-    check_padding: bool,
+    probe: bool,
     rate: f64,
     total: u64,
     next: AtomicU64,
@@ -76,6 +79,10 @@ struct Results {
 }
 
 type Secured = TokioIo<tokio_rustls::client::TlsStream<TcpStream>>;
+type Http2Caller = (
+    http2::SendRequest<Full<Bytes>>,
+    tokio::task::JoinHandle<Result<(), hyper::Error>>,
+);
 
 async fn dial(
     load: &Load,
@@ -110,11 +117,19 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Both outcomes consumed the complete response, including a refusal body.
+fn reusable(result: &Result<(), Failure>) -> bool {
+    result.is_ok() || result.as_ref().is_err_and(|error| error.is::<Refused>())
+}
+
 /// One caller's kept connections.
 struct Caller {
     index: usize,
     public: Option<http1::SendRequest<Full<Bytes>>>,
     own: Option<http2::SendRequest<Full<Bytes>>>,
+    // Only probes own a private connection of a single kind. A cancelled
+    // probe must also stop its driver, even halfway through an HTTP/1 reply.
+    _probe_driver: Option<AbortOnDropHandle<Result<(), hyper::Error>>>,
 }
 
 impl Caller {
@@ -141,7 +156,11 @@ impl Caller {
                     .body(body)?;
                 let sender = match &mut self.own {
                     Some(sender) if !sender.is_closed() => sender,
-                    own => own.insert(connect_http2(load, self.index).await?),
+                    own => {
+                        let (sender, driver) = connect_http2(load, self.index).await?;
+                        self._probe_driver = load.probe.then(|| AbortOnDropHandle::new(driver));
+                        own.insert(sender)
+                    }
                 };
                 sender.ready().await?;
                 sender.send_request(request).await?
@@ -157,7 +176,8 @@ impl Caller {
                         let name = format!("relay.{DOMAIN}");
                         let socket = dial(load, &load.http1, name, port, self.index).await?;
                         let (sender, connection) = http1::handshake(socket).await?;
-                        tokio::spawn(connection);
+                        let driver = tokio::spawn(connection);
+                        self._probe_driver = load.probe.then(|| AbortOnDropHandle::new(driver));
                         public.insert(sender)
                     }
                 };
@@ -166,8 +186,18 @@ impl Caller {
             }
         };
         let status = response.status();
-        let body = response.into_body().collect().await?.to_bytes();
-        validate_answer(status, &body, load.up.len(), load.down, load.check_padding)
+        let body = response.into_body();
+        let body = if load.probe {
+            // Allow a normal refusal to be read and its connection reused,
+            // but never collect an arbitrarily large response for a 256 B GET.
+            http_body_util::Limited::new(body, 64 * 1024)
+                .collect()
+                .await?
+                .to_bytes()
+        } else {
+            body.collect().await?.to_bytes()
+        };
+        validate_answer(status, &body, load.up.len(), load.down, load.probe)
     }
 }
 
@@ -192,10 +222,7 @@ fn validate_answer(
     Ok(())
 }
 
-async fn connect_http2(
-    load: &Load,
-    index: usize,
-) -> Result<http2::SendRequest<Full<Bytes>>, Failure> {
+async fn connect_http2(load: &Load, index: usize) -> Result<Http2Caller, Failure> {
     let socket = dial(
         load,
         &load.http2,
@@ -209,8 +236,7 @@ async fn connect_http2(
         .initial_connection_window_size(64 * 1024 * 1024)
         .handshake(socket)
         .await?;
-    tokio::spawn(connection);
-    Ok(sender)
+    Ok((sender, tokio::spawn(connection)))
 }
 
 async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
@@ -227,7 +253,7 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
         let asked = tokio::time::timeout(TIMEOUT, caller.ask(&load, target)).await;
         // An answer was read to its end, so its connection is good. Dialling
         // again after each refusal would load a full relay with handshakes.
-        let refused = matches!(&asked, Ok(Err(error)) if error.is::<Refused>());
+        let keep = asked.as_ref().is_ok_and(reusable);
         let failure = match asked {
             Ok(Ok(())) => {
                 let took = due.elapsed().as_micros();
@@ -250,7 +276,7 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
             .failures
             .entry(format!("{kind}: {failure}"))
             .or_default() += 1;
-        if !refused {
+        if !keep {
             (caller.public, caller.own) = (None, None);
         }
     }
@@ -321,7 +347,7 @@ fn load(arguments: &Arguments, targets: Vec<Target>) -> Result<Load, Failure> {
         targets,
         up: vec![0; 256].into(),
         down: 256,
-        check_padding: false,
+        probe: false,
         rate: 1.0,
         total: 0,
         next: AtomicU64::new(0),
@@ -342,11 +368,12 @@ pub(super) fn askers(
     path: PathBuf,
     counts: Arc<Counts>,
 ) -> Result<(), Failure> {
-    let mut probe = load(arguments, exits.iter().map(target).collect())?;
-    probe.up = Bytes::new();
-    probe.check_padding = true;
-    let load = Arc::new(probe);
+    let mut load = load(arguments, exits.iter().map(target).collect())?;
+    load.up = Bytes::new();
+    load.probe = true;
+    let load = Arc::new(load);
     let cutoff = arguments.directory.join("mark-after");
+    let limit = arguments.directory.join("mark-until");
     let file = std::fs::File::create_new(path)?;
     tokio::spawn(async move {
         let after = loop {
@@ -361,25 +388,39 @@ pub(super) fn askers(
                 Err(_) => return,
             }
         };
+        // The Python driver publishes the end first. Older drivers supplied
+        // only the cutoff, so retain their default ten-minute ceiling.
+        let until = match tokio::fs::read_to_string(limit).await {
+            Ok(text) => match text.parse::<u64>() {
+                Ok(end) => end,
+                Err(_) => return,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                after.saturating_add(600_000_000_000)
+            }
+            Err(_) => return,
+        };
+        let left = Duration::from_nanos(until.saturating_sub(now_ns()));
+        let deadline = Instant::now() + left;
         let (tx, rx) = mpsc::channel(ASKERS);
         for index in 0..ASKERS.min(states.len()) {
             let (load, states, tx) = (load.clone(), states.clone(), tx.clone());
             tokio::spawn(async move {
-                let mut caller = Caller {
-                    index,
-                    public: None,
-                    own: None,
-                };
-                probe_exits(index, states, after, tx, async |exit| {
-                    let call = caller.ask(&load, &load.targets[exit]);
-                    match tokio::time::timeout(Duration::from_secs(2), call).await {
-                        Ok(Ok(())) => true,
-                        Ok(Err(error)) if error.is::<Refused>() => false,
-                        _ => {
-                            (caller.public, caller.own) = (None, None);
-                            false
-                        }
+                let mut kept: Option<Caller> = None;
+                probe_exits(index, states, after, deadline, tx, async |exit| {
+                    // Take the connection out of the slot until the entire
+                    // reply arrives. Dropping this future discards it.
+                    let mut caller = kept.take().unwrap_or(Caller {
+                        index,
+                        public: None,
+                        own: None,
+                        _probe_driver: None,
+                    });
+                    let result = caller.ask(&load, &load.targets[exit]).await;
+                    if reusable(&result) {
+                        kept = Some(caller);
                     }
+                    result.is_ok()
                 })
                 .await;
             });
@@ -424,37 +465,66 @@ async fn probe_exits(
     index: usize,
     states: States,
     after: u64,
+    deadline: Instant,
     tx: mpsc::Sender<Observation>,
     mut ask: impl AsyncFnMut(usize) -> bool,
 ) {
     let mut pending: VecDeque<_> = (index..states.len())
         .step_by(ASKERS)
-        .map(|exit| (exit, false))
+        .map(|exit| (exit, states[exit].clone(), false))
         .collect();
-    while !pending.is_empty() {
-        for _ in 0..pending.len() {
-            let (exit, mut reported) = pending.pop_front().expect("one turn per pending exit");
-            let ready = states[exit].borrow().ready_ns;
-            if ready > after {
-                if !reported {
-                    if tx.send((exit, ready, None)).await.is_err() {
+    let work = async {
+        while !pending.is_empty() && Instant::now() < deadline {
+            for _ in 0..pending.len() {
+                let (exit, mut state, mut reported) =
+                    pending.pop_front().expect("one turn per pending exit");
+                let ready = state.borrow_and_update().ready_ns;
+                if state.has_changed().is_err() {
+                    continue; // The exit ended. Its missing reply must fail the mark.
+                }
+                if ready > after {
+                    if !reported {
+                        if tx.send((exit, ready, None)).await.is_err() {
+                            return;
+                        }
+                        reported = true;
+                    }
+                    // Reserve room before issuing the GET so that a reply at
+                    // the exact deadline cannot be lost behind a full writer.
+                    let Ok(receipt) = tx.reserve().await else {
+                        return;
+                    };
+                    if Instant::now() >= deadline {
                         return;
                     }
-                    reported = true;
-                }
-                if ask(exit).await && states[exit].borrow().ready_ns == ready {
-                    if tx.send((exit, ready, Some(now_ns()))).await.is_err() {
-                        return;
+                    // The readiness event may have waited for log space. Check
+                    // its watch version before starting, during the wait, and
+                    // after a reply racing a disconnect in the same poll.
+                    let answered = tokio::select! {
+                        biased;
+                        _ = state.changed() => false,
+                        result = tokio::time::timeout(PROBE_TIMEOUT, ask(exit)) => matches!(result, Ok(true)),
+                    };
+                    if answered {
+                        let completed = now_ns();
+                        if matches!(state.has_changed(), Ok(false)) {
+                            receipt.send((exit, ready, Some(completed)));
+                            continue;
+                        }
                     }
-                    continue;
                 }
+                // A failure never creates a new task or another queue entry.
+                pending.push_back((exit, state, reported));
             }
-            // A failure never creates a new task or another queue entry.
-            pending.push_back((exit, reported));
+            if !pending.is_empty() {
+                tokio::time::sleep(RETRY_PAUSE).await;
+            }
         }
-        if !pending.is_empty() {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
+    };
+    tokio::select! {
+        biased;
+        () = tx.closed() => {}
+        _ = tokio::time::timeout_at(deadline, work) => {}
     }
 }
 
@@ -478,12 +548,13 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     let owns = load.targets.iter().any(|it| matches!(it, Target::Own(..)));
     for index in 0..callers {
         if owns && index % PER_CONNECTION == 0 {
-            shared = Some(connect_http2(&load, index / PER_CONNECTION).await?);
+            shared = Some(connect_http2(&load, index / PER_CONNECTION).await?.0);
         }
         let one = Caller {
             index,
             public: None,
             own: shared.clone(),
+            _probe_driver: None,
         };
         running.push(tokio::spawn(caller(load.clone(), one)));
     }
@@ -534,11 +605,15 @@ mod tests {
     fn the_probe_requires_the_complete_synthetic_answer() {
         let mut answer = [0; 256];
         let check = |status, data: &[u8]| validate_answer(status, data, 0, 256, true);
-        check(StatusCode::OK, &answer).unwrap();
-        let refused = check(StatusCode::SERVICE_UNAVAILABLE, &answer).unwrap_err();
-        assert!(refused.is::<Refused>());
+        let good = check(StatusCode::OK, &answer);
+        assert!(reusable(&good));
+        good.unwrap();
+        let refused = check(StatusCode::SERVICE_UNAVAILABLE, &answer);
+        assert!(reusable(&refused));
+        assert!(refused.unwrap_err().is::<Refused>());
         for size in [0, 7, 8, 255] {
-            assert!(check(StatusCode::OK, &answer[..size]).is_err());
+            let bad = check(StatusCode::OK, &answer[..size]);
+            assert!(bad.is_err() && !reusable(&bad));
         }
         for offset in [7, 255] {
             answer[offset] = 1;
@@ -584,7 +659,8 @@ mod tests {
         status.send_modify(|s| s.ready_ns = 9);
         let (tx, mut rx) = mpsc::channel(2);
         let mut calls = 0;
-        let probe = probe_exits(0, vec![reader].into(), 10, tx, async |exit| {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let probe = probe_exits(0, vec![reader].into(), 10, deadline, tx, async |exit| {
             assert_eq!(exit, 0);
             assert_eq!(status.borrow().ready_ns, 11);
             calls += 1;
@@ -618,7 +694,8 @@ mod tests {
         states.push(other_reader);
         let mut calls = Vec::new();
         let (tx, mut rx) = mpsc::channel(4);
-        let probe = probe_exits(0, states.into(), 10, tx, async |exit| {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let probe = probe_exits(0, states.into(), 10, deadline, tx, async |exit| {
             calls.push(exit);
             if calls.len() == 1 {
                 status.send_modify(|s| s.ready_ns = 0);
@@ -634,6 +711,135 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), (ASKERS, 30, None));
         assert!(matches!(rx.try_recv(), Ok((ASKERS, 30, Some(_)))));
         assert!(matches!(rx.try_recv(), Ok((0, 40, Some(_)))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_new_session_cancels_an_in_flight_request_even_with_the_same_clock_reading() {
+        let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
+        status.send_modify(|s| s.ready_ns = 20);
+        let (tx, mut rx) = mpsc::channel(2);
+        let start = Instant::now();
+        let mut calls = 0;
+        let deadline = start + RETRY_PAUSE * 2;
+        probe_exits(0, vec![reader].into(), 10, deadline, tx, async |_| {
+            calls += 1;
+            if calls == 1 {
+                status.send_modify(|s| s.ready_ns = 0);
+                status.send_modify(|s| s.ready_ns = 20);
+                std::future::pending::<()>().await;
+            }
+            true
+        })
+        .await;
+        assert_eq!(calls, 2);
+        assert_eq!(start.elapsed(), RETRY_PAUSE);
+        assert_eq!(rx.try_recv().unwrap(), (0, 20, None));
+        assert!(matches!(rx.try_recv(), Ok((0, 20, Some(_)))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_backpressured_registration_is_rechecked_before_it_can_send_a_get() {
+        let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
+        status.send_modify(|s| s.ready_ns = 20);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send((99, 11, None)).unwrap();
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        let mut asked = Vec::new();
+        let probe = probe_exits(0, vec![reader].into(), 10, deadline, tx, async |_| {
+            asked.push(start.elapsed());
+            true
+        });
+        let read = async {
+            status.send_modify(|s| s.ready_ns = 0);
+            status.send_modify(|s| s.ready_ns = 30);
+            assert_eq!(rx.recv().await, Some((99, 11, None)));
+            assert_eq!(rx.recv().await, Some((0, 20, None)));
+            assert!(matches!(rx.recv().await, Some((0, 30, Some(_)))));
+        };
+        tokio::join!(biased; probe, read);
+        assert_eq!(asked, [RETRY_PAUSE]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_full_or_closed_writer_cannot_keep_a_worker_alive() {
+        let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
+        status.send_modify(|s| s.ready_ns = 20);
+        let (tx, mut rx) = mpsc::channel(1);
+        let deadline = Instant::now() + RETRY_PAUSE;
+        probe_exits(
+            0,
+            vec![reader.clone()].into(),
+            10,
+            deadline,
+            tx,
+            async |_| panic!("no receipt slot"),
+        )
+        .await;
+        assert_eq!(Instant::now(), deadline);
+        assert_eq!(rx.try_recv().unwrap(), (0, 20, None));
+        assert!(rx.is_closed());
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let start = Instant::now();
+        let mut attempted = false;
+        let probe = probe_exits(
+            0,
+            vec![reader].into(),
+            10,
+            start + PROBE_TIMEOUT,
+            tx,
+            async |_| {
+                attempted = true;
+                std::future::pending().await
+            },
+        );
+        let writer = async move {
+            assert_eq!(rx.recv().await, Some((0, 20, None)));
+            // Drop the receiver while the GET is waiting.
+        };
+        tokio::join!(biased; probe, writer);
+        assert!(attempted);
+        assert_eq!(Instant::now(), start);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn repeated_failures_are_bounded_by_the_attempt_and_observation_deadlines() {
+        let (status, reader) = tokio::sync::watch::channel(crate::exits::Status::default());
+        status.send_modify(|s| s.ready_ns = 20);
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut asked = Vec::new();
+        let start = Instant::now();
+        let deadline = start + PROBE_TIMEOUT + RETRY_PAUSE * 3;
+        let probe = probe_exits(0, vec![reader].into(), 10, deadline, tx, async |_| {
+            asked.push(start.elapsed());
+            if asked.len() == 1 {
+                std::future::pending::<()>().await;
+            }
+            false
+        });
+        tokio::time::timeout_at(deadline + RETRY_PAUSE, probe)
+            .await
+            .unwrap();
+        assert_eq!(Instant::now(), deadline);
+        assert_eq!(
+            asked,
+            [
+                Duration::ZERO,
+                PROBE_TIMEOUT + RETRY_PAUSE,
+                PROBE_TIMEOUT + RETRY_PAUSE * 2
+            ]
+        );
+        // The only record is the first readiness. Retries have no private
+        // tasks or queue entries that could outlive the worker.
+        assert_eq!(rx.try_recv().unwrap(), (0, 20, None));
+        assert!(rx.is_closed());
         assert!(rx.try_recv().is_err());
     }
 }

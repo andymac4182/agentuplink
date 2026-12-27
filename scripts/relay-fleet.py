@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import contextlib
 import datetime
+from decimal import Decimal, InvalidOperation
 import json
 import math
 import os
@@ -40,11 +41,23 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 KINDS = ("ws", "h2", "h3", "t3")
+SECOND_NS = 1_000_000_000
+POLL_NS = SECOND_NS // 4
 TICK = os.sysconf("SC_CLK_TCK")
 # glibc's own threshold grows, and then the large and mostly unused receive
 # buffer of each HTTP/3 exit would be filled with zeros. One exit alone would
 # not notice, and the relay has one such buffer for all.
 EXITS_ENVIRONMENT = {**os.environ, "MALLOC_MMAP_THRESHOLD_": "131072", "MALLOC_ARENA_MAX": "2"}
+
+
+def answer_limit(value):
+    try:
+        seconds = Decimal(value)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError("expected seconds") from None
+    if not seconds.is_finite() or seconds <= 0:
+        raise argparse.ArgumentTypeError("expected positive finite seconds")
+    return seconds
 
 
 def arguments():
@@ -60,11 +73,11 @@ def arguments():
     parser.add_argument("--few", type=int, default=2, help="busy exits of each kind in the second round of calls")
     parser.add_argument("--callers", type=int, default=256)
     parser.add_argument("--beside", type=int, default=0,
-                        help="calls per second to private exits from a second sign-in during --calls")
+                        help="calls per second to private exits from another sign-in of the same user during --calls")
     parser.add_argument("--restart", choices=["none", "kill", "stop"], default="none")
     parser.add_argument("--drop", action="store_true",
                         help="end one process with all its exits at once, as when a network goes")
-    parser.add_argument("--within", type=float, metavar="SECONDS",
+    parser.add_argument("--within", type=answer_limit, metavar="SECONDS",
                         help="require an answer from each exit within this time from the final stop signal")
     parser.add_argument("--crashes", type=int, default=1, help="end the relay this often, before it has all exits back")
     parser.add_argument("--crash-seconds", type=float, default=3, help="how long it serves between two of them")
@@ -108,8 +121,10 @@ def arguments():
             parser.error("invalid --steps")
         if steps[-1] != 1 or any(not 0 < step <= 1 for step in steps) or steps != sorted(steps):
             parser.error("--within needs increasing --steps ending at the full fleet")
-    if options.beside < 0 or (options.beside and (not options.calls or options.ws + options.h2 + options.h3 < 1)):
-        parser.error("--beside needs a positive rate, --calls and private exits")
+    if options.beside < 0 or (options.beside and not options.calls):
+        parser.error("--beside needs a positive rate and --calls")
+    if options.beside and options.ws + options.h2 + options.h3 < 1:
+        parser.error("--beside needs private exits (--ws, --h2 or --h3), a T3-only fleet has none")
     return options
 
 
@@ -172,12 +187,14 @@ class RestartMark:
 
     def times(self, observations):
         values = sorted(observations.values())
-        return {share: values[n - 1] / 1_000_000_000 for share in (50, 90, 99, 100)
+        return {share: values[n - 1] / SECOND_NS for share in (50, 90, 99, 100)
                 if 0 < (n := (self.target * share + 99) // 100) <= len(values)}
 
     def passed(self, within):
+        # Compare raw elapsed nanoseconds. Never round a late answer down
+        # or round a fractional limit up to the next representable tick.
         return (0 < self.target == len(self.answers)
-                and max(self.answers.values()) <= round(within * 1_000_000_000))
+                and Decimal(f"{max(self.answers.values())}e-9") <= Decimal(str(within)))
 
 
 def usage(pid):
@@ -750,7 +767,9 @@ return 'done'
 
     def measure_answers(self, held, started, ended, before, serving):
         mark = RestartMark(held, self.mark_files, started, ended)
-        deadline = started + self.options.restart_seconds * 1_000_000_000
+        # Allow one final poll for an on-time reply still being flushed.
+        # This never extends the workers' observation window or the pass mark.
+        deadline = started + self.options.restart_seconds * SECOND_NS + POLL_NS
         while True:
             if self.relay.poll() is not None or any(child.poll() is not None for child, _, _ in self.exits):
                 raise SystemExit("a fleet process ended during the restart check")
@@ -758,11 +777,13 @@ return 'done'
             left = deadline - clock_ns()
             if len(mark.answers) == mark.target or left <= 0:
                 break
-            time.sleep(min(0.25, left / 1_000_000_000))
+            time.sleep(min(POLL_NS, left) / SECOND_NS)
         passed = mark.passed(self.options.within)
+        within = float(self.options.within)
+        exact = {} if Decimal(str(within)) == self.options.within else {"within_exact": str(self.options.within)}
         self.report("restarted", how=self.options.restart, ended=round((ended - started) / 1e9, 1),
                     serving=round(serving, 1), back_seconds=mark.times(mark.ready), answered_seconds=mark.times(mark.answers),
-                    answered=len(mark.answers), target=mark.target, within=self.options.within, passed=passed,
+                    answered=len(mark.answers), target=mark.target, within=within, passed=passed, **exact,
                     crashes=self.options.crashes, exits=self.counts(), **self.compare(before, self.snapshot()))
         if not passed:
             raise SystemExit(f"not every exit answered within {self.options.within} s of the final stop signal")
@@ -785,7 +806,10 @@ return 'done'
                 raise SystemExit(f"the relay did not exit on the requested {self.options.restart} signal")
         if marked:
             ended_ns = clock_ns()
-            # No exit can issue its probe until the last old relay is gone.
+            # Publish the limit before the atomic go-ahead. A worker that
+            # starts late has only the remainder of this same window.
+            until = started_ns + self.options.restart_seconds * SECOND_NS
+            (self.directory / "mark-until").write_text(str(until))
             tmp = self.directory / "mark-after.tmp"
             tmp.write_text(str(ended_ns))
             tmp.replace(self.directory / "mark-after")

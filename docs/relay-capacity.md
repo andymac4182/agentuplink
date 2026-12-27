@@ -431,14 +431,33 @@ process with all its exits at once and checks the others.
 Without `--within`, a restart keeps the connection check and sends no probe
 traffic. On Linux, start with two exits in separate processes and the
 disposable loopback Redis that the script starts. Use a matching relay and
-example. With a custom Cargo target directory, point the script at both
-binaries explicitly.
+example. Use the same isolated target directory throughout. Run these
+small trials only when process tests are authorized. The last trial must
+fail its one-nanosecond limit with both answers recorded. A startup failure
+or a missing exit would leave that check inconclusive.
 
 ```sh
-scripts/relay-fleet.py --ws 2 --per-process 1 --idle 6 \
-  --restart kill --restart-seconds 45 --within 30 \
-  --relay "${CARGO_TARGET_DIR:-target}/release/tunnel-relay" \
-  --program "${CARGO_TARGET_DIR:-target}/release/examples/relay_fleet"
+set -eu
+: "${CARGO_TARGET_DIR:?isolated target required}"
+cargo build --release --locked -p tunnel-relay
+cargo build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
+run_fleet_mark_smoke() {
+  scripts/relay-fleet.py --ws 2 --per-process 1 --idle 6 \
+    --restart kill --restart-seconds 45 \
+    --relay "$CARGO_TARGET_DIR/release/tunnel-relay" \
+    --program "$CARGO_TARGET_DIR/release/examples/relay_fleet" "$@"
+}
+run_fleet_mark_smoke --within 30
+run_fleet_mark_smoke --within 30 --crashes 3 --crash-seconds 3
+if rows=$(run_fleet_mark_smoke --within 0.000000001); then
+  echo "unexpected pass at 1 ns" >&2
+  exit 1
+fi
+printf '%s\n' "$rows" | python3 -IB -c '
+import json, sys
+row, = (r for r in map(json.loads, sys.stdin) if r["step"] == "restarted")
+assert row["passed"] is False and row["answered"] == row["target"] == 2
+assert row["answered_seconds"]["100"] > row["within"] == 1e-9'
 ```
 
 The mixed trial uses the settings and T3 names above. Its 30-second limit
@@ -455,16 +474,24 @@ scripts/relay-fleet.py --ws 1250 --h2 1250 --h3 5500 --t3 2000 --rate 700 \
 The clock starts just before the final stop signal. Once that process has
 exited, each exit must become ready again and answer a synthetic GET on that
 session. The caller checks the status, request byte count and all 256 bytes
-of the reply. Each process has at most 48 callers. A failed call rejoins the
-back of its caller's queue. A reconnect during a call invalidates the reply.
+of the reply. Each process starts at most 48 callers after the final exit
+of the old relay. Each exit has one turn per round on its assigned caller.
+A GET has two seconds and a failed call goes to the back of the queue.
+The caller waits 250 ms between rounds. A disconnect cancels an in-flight
+request even when its replacement has the same clock reading. A complete
+HTTP refusal allows connection reuse and supplies no proof of recovery.
+The bounded writer reserves room for the result before each request.
 
 In the `restarted` line, `back_seconds` gives the first fresh readiness
 observed for 50%, 90%, 99% and 100% of exits. `answered_seconds` gives the
 same shares for complete replies. Each transport and exit index counts once.
 The check compares monotonic nanoseconds before display rounding. A reply
 exactly on the limit passes. A missing or late reply fails the command.
-`--restart-seconds` bounds observation, so late replies can still be reported.
-The sampled `exits` counters can lag these events.
+If the JSON number loses precision, `within_exact` preserves the decimal
+limit. The driver publishes the absolute `--restart-seconds` deadline
+before arming the workers. Late replies within that window are still
+reported. One extra 250 ms poll permits an on-time record to flush without
+extending either deadline. The sampled `exits` counters can lag these events.
 
 * `--crashes 4 --crash-seconds 3` restarts the relay four times with three
   seconds of serving between restarts. Only the last restart arms the check.
@@ -475,8 +502,15 @@ The sampled `exits` counters can lag these events.
   (`joined`), plus the number of retries (`attempts`).
 * With `--calls`, `--beside RATE` runs a second sign-in of the same user
   against the private exits with the same grants. Its results are under
-  `beside`. The main call report retains the totals and separates the first
-  request per exit (`first`) from subsequent requests (`again`).
+  `beside`. A T3-only fleet has no such exits and is rejected. This cannot
+  establish fairness across customers. The main call report retains the
+  totals and separates the first request per exit (`first`) from subsequent
+  requests (`again`).
+* For idle CPU comparisons omit `--within`. A marked run tracks session
+  transitions even before callers start. Run the Redis transport log tests
+  again when the relay counter and its verifier are joined. The verifier
+  must check each intermediate relay before the stop signal and drain its
+  log after exit, then require a new startup acknowledgement.
 
 Run the short checks separately from a fleet trial.
 

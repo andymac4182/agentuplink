@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import signal
@@ -66,7 +67,7 @@ class RestartChecks(unittest.TestCase):
 
     def advance(self, seconds):
         self.now += round(seconds * SECOND)
-        self.assertLess(self.now, 120 * SECOND)
+        self.assertLess(self.now, 150 * SECOND)
         if self.on_sleep:
             callback, self.on_sleep = self.on_sleep, None
             callback()
@@ -90,6 +91,41 @@ class RestartChecks(unittest.TestCase):
         self.assertEqual(report["back_seconds"][100], 0.25)
         self.assertEqual(report["answered_seconds"][100], 1)
         self.assertGreater(self.now, self.signals[-1][1] + SECOND)
+
+    def test_29_96_seconds_meets_the_30_second_mark(self):
+        self.fleet.options = options("--ws", "1", "--t3", "1", "--restart", "kill",
+                                     "--within", "30", "--restart-seconds", "45")
+        self.on_sleep = lambda: self.replies(29_960_000_000)
+        self.fleet.restart(self.held)
+        report = self.fleet.report.call_args.kwargs
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["answered_seconds"][100], 29.96)
+        self.assertGreater(self.now, self.signals[-1][1] + 30 * SECOND)
+
+    def test_observation_limit_allows_a_final_flush_but_no_extra_answer_time(self):
+        self.fleet.options.restart_seconds = 1
+
+        def flushed():
+            if self.now <= self.signals[-1][1] + SECOND:
+                self.on_sleep = flushed
+            else:
+                self.replies(SECOND)
+
+        self.on_sleep = flushed
+        self.fleet.restart(self.held)
+        start = self.signals[-1][1]
+        self.assertEqual(int((self.directory / "mark-until").read_text()), start + SECOND)
+        self.assertGreater(self.now, start + SECOND)
+        self.assertLessEqual(self.now, start + SECOND + script["POLL_NS"])
+        self.assertTrue(self.fleet.report.call_args.kwargs["passed"])
+
+    def test_a_fractional_nanosecond_limit_is_never_rounded_up(self):
+        limit = "0.999999999999999999999999999999"
+        self.fleet.options = options("--ws", "1", "--t3", "1", "--restart", "kill", "--within", limit)
+        self.on_sleep = lambda: self.replies(SECOND)
+        with self.assertRaisesRegex(SystemExit, "not every exit"):
+            self.fleet.restart(self.held)
+        self.assertEqual(self.fleet.report.call_args.kwargs["within_exact"], limit)
 
     def test_one_nanosecond_over_the_mark_fails_before_rounding(self):
         self.on_sleep = lambda: self.replies(SECOND + 1)
@@ -139,12 +175,97 @@ class RestartChecks(unittest.TestCase):
         for _ in range(2):
             self.fleet.restart(self.held, again=True)
             self.assertFalse(cutoff.exists())
+            self.assertFalse((self.directory / "mark-until").exists())
             self.fleet.report.assert_not_called()
         self.on_sleep = lambda: self.replies(SECOND - 1)
         self.fleet.restart(self.held)
         self.assertEqual([kind for kind, _ in self.signals], [signal.SIGKILL] * 3)
         self.assertEqual(int(cutoff.read_text()), self.signals[-1][1] + 50_000_000)
+        self.assertEqual(int((self.directory / "mark-until").read_text()), self.signals[-1][1] + 2 * SECOND)
         self.assertTrue(self.fleet.report.call_args.kwargs["passed"])
+
+    def configured_relays(self, fallback_on_exit=None):
+        """Use the real start and restart paths with synthetic per-process log records."""
+        fleet = self.fleet
+        fleet.children.clear()
+        del fleet.start_relay
+        fleet.options.crashes = 3
+        (self.directory / "relay.toml").write_text('redis_transport = "off"\n')
+        (self.directory / "fleet.json").write_text('{"public_port": 1}')
+        self.enterContext(patch.object(os, "sched_getaffinity", create=True, return_value={0}))
+        self.enterContext(patch.dict(Fleet.start_relay.__globals__, listens=lambda _: True))
+        events = []
+
+        def append(line):
+            with (fleet.logs / "relay.log").open("a") as log:
+                log.write(line + "\n")
+
+        def spawn(name, command, **kwargs):
+            self.assertEqual(name, "relay")
+            number = events.count("spawn")
+            events.append("spawn")
+            ack = "tunnel-relay: Redis transport in use: off fallbacks=0"
+            append(ack)
+            self.start_relay()
+
+            def send(sig):
+                self.signals.append((sig, self.now))
+                events.append(sig)
+                if sig == signal.SIGHUP:
+                    append(ack)
+
+            def wait():
+                self.wait_for_exit()
+                if number == fallback_on_exit:
+                    append("tunnel-relay: 1 lane changes so far back to redis-rs, until SIGHUP or a restart")
+
+            fleet.relay.send_signal.side_effect = send
+            fleet.relay.wait.side_effect = wait
+            return fleet.relay
+
+        fleet.spawn = spawn
+        fleet.start_relay()
+        return events
+
+    def test_every_restart_uses_the_configured_relay_lifecycle(self):
+        events = self.configured_relays()
+        for _ in range(2):
+            self.fleet.restart(self.held, again=True)
+        self.on_sleep = lambda: self.replies(SECOND)
+        self.fleet.restart(self.held)
+        self.assertTrue(self.fleet.report.call_args.kwargs["passed"])
+        self.fleet.stop()
+        lifetime = ["spawn"]
+        if "TransportLog" in script:
+            lifetime.append(signal.SIGHUP)
+        self.assertEqual(events, (lifetime + [signal.SIGKILL]) * 3 + lifetime)
+
+    @unittest.skipUnless("TransportLog" in script, "requires Redis transport log verification")
+    def test_delayed_fallback_at_an_intermediate_crash_blocks_the_next_relay(self):
+        events = self.configured_relays(fallback_on_exit=1)
+        self.fleet.restart(self.held, again=True)
+        with self.assertRaisesRegex(SystemExit, "fell back"):
+            self.fleet.restart(self.held, again=True)
+        self.assertEqual(events, ["spawn", signal.SIGHUP, signal.SIGKILL] * 2)
+        self.assertFalse((self.directory / "mark-after").exists())
+        self.fleet.report.assert_not_called()
+
+    def test_two_answers_from_one_exit_cannot_cover_another_ready_exit(self):
+        self.fleet.mark_files = {self.ws: ("ws", 0, 2)}
+        ready = self.now + SECOND // 10
+        self.ws.write_text(observation(0, ready) + observation(1, ready)
+                           + observation(0, ready, ready + 1) + observation(0, ready, ready + 2))
+        with self.assertRaisesRegex(SystemExit, "duplicate fleet answer"):
+            self.fleet.restart({"ws": 2})
+        self.fleet.report.assert_not_called()
+
+    def test_answers_finishing_after_a_crash_on_old_sessions_do_not_count(self):
+        began = self.now
+        for path in (self.ws, self.t3):
+            path.write_text(observation(0, began - 1) + observation(0, began - 1, began + SECOND // 10))
+        with self.assertRaisesRegex(SystemExit, "stale fleet observation"):
+            self.fleet.restart(self.held)
+        self.fleet.report.assert_not_called()
 
     def test_the_measured_relay_must_actually_be_killed(self):
         self.fleet.relay.poll.return_value = 1
@@ -172,6 +293,7 @@ class RestartChecks(unittest.TestCase):
         self.fleet.restart(self.held)
         self.assertEqual(self.signals[0][0], signal.SIGTERM)
         self.assertFalse((self.directory / "mark-after").exists())
+        self.assertFalse((self.directory / "mark-until").exists())
         report = self.fleet.report.call_args.kwargs
         self.assertIn(100, report["back_seconds"])
         self.assertNotIn("answered_seconds", report)
@@ -284,6 +406,28 @@ class RestartChecks(unittest.TestCase):
             self.assertEqual(result.kwargs["beside"]["answered"], 2)
             self.assertEqual(result.kwargs["answered"], 4)
         self.assertEqual(fleet.children, [fleet.relay])
+
+    def test_t3_alone_cannot_supply_a_private_beside_caller(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+            options("--t3", "1", "--calls", "1x0/256", "--beside", "2")
+        self.assertIn("T3-only", errors.getvalue())
+
+    def test_named_listener_is_passed_to_both_steps_and_plain_runs_never_arm_callers(self):
+        (self.directory / "plan.json").write_text('{"redis_port": 1}')
+        for extra in ((), ("--restart", "kill", "--within", "2", "--calls", "1x0/256", "--beside", "1")):
+            with self.subTest(extra=extra):
+                fleet = self.fleet
+                fleet.options = options("--ws", "1", "--device-host", "device.test", *extra)
+                fleet.run = Mock()
+                fleet.spawn = Mock()
+                fleet.until = Mock()
+                fleet.prepare()
+                files, catalog = (call.args for call in fleet.run.call_args_list)
+                for command in (files, catalog):
+                    self.assertEqual(command[command.index("--device-host") + 1], "device.test")
+                self.assertEqual("--mark" in files, bool(extra))
+                self.assertEqual("--beside" in files, bool(extra))
 
 
 if __name__ == "__main__":
