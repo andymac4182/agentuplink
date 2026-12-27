@@ -309,8 +309,11 @@ impl MembershipVersionStateStore {
         let store = Self::new(path, identity)?;
         let envelope = PersistedMembershipVersionState::empty(&store.file.identity);
         let bytes = encode_envelope(&envelope)?;
-        // The digests of earlier fences say nothing about these.
-        if crate::relay_beacon::ROLLING_UPDATE && !store.file.path.exists() {
+        // Even a default build can be followed by a rolling restart at
+        // the same version. Retire the previous digests before publishing
+        // fresh fences, but never on an attempted bootstrap over a file.
+        if matches!(fs::symlink_metadata(&store.file.path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
             store.file.remove_digests()?;
         }
         store.file.create_initial(&bytes)?;
@@ -472,12 +475,21 @@ impl MembershipFenceFile {
     }
 
     fn remove_digests(&self) -> Result<(), MembershipVersionStateStoreError> {
-        match fs::remove_file(self.beside()?.path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(MembershipVersionStateStoreError::Io)
-            }
-            _ => Ok(()),
+        let beside = self.beside()?;
+        // Leave no additional lock file on a normal default bootstrap.
+        match fs::symlink_metadata(&beside.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(MembershipVersionStateStoreError::Io),
+            Ok(_) => {}
         }
+        // The sibling can itself be another store's primary. Take its
+        // ordinary writer lock and require our exact digest envelope.
+        let _lock = open_lock_file(&lock_path(&beside.path)?)?;
+        self.load_digests()?;
+        let parent = parent_directory(&beside.path);
+        let metadata = ensure_parent_directory(parent)?;
+        fs::remove_file(&beside.path).map_err(|_| MembershipVersionStateStoreError::Io)?;
+        sync_parent_directory(parent, &metadata)
     }
 
     fn save_digests(
@@ -494,8 +506,13 @@ impl MembershipFenceFile {
         };
         let bytes = serde_json::to_vec(&envelope)
             .map_err(|_| MembershipVersionStateStoreError::Serialization)?;
-        self.beside()?
-            .replace_atomically(&bytes, &mut SaveTiming::default())
+        let beside = self.beside()?;
+        let _lock = open_lock_file(&lock_path(&beside.path)?)?;
+        match self.load_digests() {
+            Ok(_) => beside.replace_atomically(&bytes, &mut SaveTiming::default()),
+            Err(MembershipVersionStateStoreError::Missing) => beside.create_initial(&bytes),
+            Err(error) => Err(error),
+        }
     }
 
     fn load_digests(&self) -> Result<MembershipRecordDigests, MembershipVersionStateStoreError> {
@@ -1069,7 +1086,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "rolling-update")]
     fn digests(version: u64) -> MembershipRecordDigests {
         let digest = tunnel_cluster::membership::MembershipRecordDigest {
             version,
@@ -1077,6 +1093,80 @@ mod tests {
         };
         MembershipRecordDigests {
             records: [("relay-b".to_owned(), digest)].into(),
+        }
+    }
+
+    #[test]
+    fn rebootstrap_without_digest_writes_retires_the_previous_record_at_the_same_version() {
+        let directory = TestDirectory::new();
+        let path = directory.state_path();
+        let previous = MembershipVersionStateStore::bootstrap(&path, identity()).expect("original");
+        let fences = state(1, &[("relay-b", 2)]);
+        previous.save(&fences).expect("record A");
+        // Seed the rolling writer's exact file even in a default build.
+        previous.file.save_digests(&digests(2)).expect("digest A");
+        assert_eq!(previous.file.load_digests().expect("read A"), digests(2));
+        drop(previous);
+        fs::remove_file(&path).expect("retire original fences");
+
+        let fresh = MembershipVersionStateStore::bootstrap(&path, identity()).expect("fresh");
+        fresh.save(&fences).expect("record B at the same version");
+        drop(fresh);
+        let restarted = MembershipVersionStateStore::open(&path, identity()).expect("restart");
+        assert_eq!(restarted.load().expect("fences"), fences);
+        assert_eq!(
+            restarted.file.load_digests(),
+            Err(MembershipVersionStateStoreError::Missing)
+        );
+    }
+
+    #[test]
+    fn digest_operations_preserve_another_fence_even_after_its_owner_drops() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("state");
+        let sibling = directory.0.join("state.records");
+        let other = MembershipVersionStateStore::bootstrap(&sibling, identity()).expect("other");
+        other
+            .save(&state(1, &[("relay-b", 2)]))
+            .expect("save other");
+        let original = fs::read(&sibling).expect("other bytes");
+        let file = MembershipFenceFile {
+            path: path.clone(),
+            identity: identity(),
+        };
+        let check = |error| {
+            assert_eq!(
+                MembershipVersionStateStore::bootstrap(&path, identity()).expect_err("collision"),
+                error
+            );
+            assert!(!path.exists());
+            assert_eq!(file.save_digests(&digests(3)), Err(error));
+            assert_eq!(fs::read(&sibling).expect("preserved"), original);
+        };
+        check(MembershipVersionStateStoreError::Busy);
+        drop(other);
+        check(MembershipVersionStateStoreError::Corrupt);
+    }
+
+    #[test]
+    fn digest_operations_preserve_foreign_and_damaged_sidecars() {
+        let directory = TestDirectory::new();
+        let file = MembershipFenceFile {
+            path: directory.state_path(),
+            identity: identity(),
+        };
+        let mut foreign = file.clone();
+        foreign.identity.node_id = "relay-z".to_owned();
+        foreign.save_digests(&digests(2)).expect("foreign");
+        let path = file.beside().expect("sibling").path;
+        for bytes in [
+            fs::read(&path).expect("foreign bytes"),
+            b"unrelated".to_vec(),
+        ] {
+            fs::write(&path, &bytes).expect("fixture");
+            assert!(file.remove_digests().is_err());
+            assert!(file.save_digests(&digests(3)).is_err());
+            assert_eq!(fs::read(&path).expect("preserved"), bytes);
         }
     }
 

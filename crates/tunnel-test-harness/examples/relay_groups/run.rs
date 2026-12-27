@@ -136,10 +136,6 @@ impl Options {
             if options.exits == 0 || (options.rps == 0 && options.users == 0) {
                 return Err("--stop roll requires exits and positive --rps or --users".to_owned());
             }
-            // Only paced calls identify the group that received them.
-            if options.groups > 1 && options.rps == 0 {
-                return Err("rolling multiple groups requires positive --rps".to_owned());
-            }
         }
         if given.is_empty()
             && options.groups > 0
@@ -399,6 +395,7 @@ impl Balancers<'_> {
 struct Mark {
     relay: usize,
     out: u64,
+    signaled: u64,
     ended: u64,
     ready: u64,
     retries: usize,
@@ -418,6 +415,7 @@ async fn update(
     front.set(relay, false).await?;
     sleep(Duration::from_secs(1)).await;
     group.signal_relay(relay, "TERM")?;
+    let signaled = now();
     let limit = now() + 90_000;
     while group.is_running(relay) {
         if now() > limit {
@@ -467,6 +465,7 @@ async fn update(
     Ok(Mark {
         relay,
         out,
+        signaled,
         ended,
         ready,
         retries,
@@ -760,11 +759,18 @@ pub async fn run() -> Outcome {
         };
         running.push(tokio::spawn(caller.run(stop.clone())));
     }
-    let (done, mut all_done) = mpsc::unbounded_channel();
+    // Keep the rolling group's completions separate until coverage is checked.
+    let (first, mut first_done) = mpsc::unbounded_channel();
+    let (others, mut other_done) = mpsc::unbounded_channel();
     if options.users > 0 {
-        let users = Arc::new(Users { start, done });
         let public = fs::read(shared.path("public-ca.pem")).unwrap_or_default();
         for (index, group) in groups.iter().enumerate() {
+            let done = if index == 0 {
+                first.clone()
+            } else {
+                others.clone()
+            };
+            let users = Arc::new(Users { start, done });
             let mut fronts = vec![Front::Exits {
                 relays: group.relays.iter().map(|relay| relay.consumer).collect(),
                 targets: all_targets[index].clone(),
@@ -984,7 +990,11 @@ pub async fn run() -> Outcome {
         std::fs::write(&options.samples, lines.join("\n")).map_err(|error| error.to_string())?;
     }
     let mut done = Vec::new();
-    while let Ok(one) = all_done.try_recv() {
+    while let Ok(one) = first_done.try_recv() {
+        done.push(one);
+    }
+    let first_count = done.len();
+    while let Ok(one) = other_done.try_recv() {
         done.push(one);
     }
     let mut failures = Vec::new();
@@ -1013,9 +1023,9 @@ pub async fn run() -> Outcome {
             // Traffic between updates cannot establish coverage during a restart.
             let calls = samples
                 .iter()
-                .filter(|it| it.group == 0 && (mark.out..mark.ready).contains(&it.offered_at))
+                .filter(|it| it.group == 0 && (mark.signaled..mark.ready).contains(&it.offered_at))
                 .count();
-            let users = streams::summary(&done, mark.out, mark.ready);
+            let users = streams::summary(&done[..first_count], mark.signaled, mark.ready);
             let user_calls = users["exit call"]["well"].as_u64().unwrap_or(0);
             if (options.rps > 0 && calls == 0) || (options.users > 0 && user_calls == 0) {
                 failures.push(format!(
@@ -1028,6 +1038,8 @@ pub async fn run() -> Outcome {
                 json!({"relay": mark.relay, "ms_to_end": mark.ended - mark.out,
                     "ms_to_ready": mark.ready - mark.ended,
                     "restart_retries": mark.retries,
+                    "term_at_ms": mark.signaled,
+                    "ms_from_term_to_ready": mark.ready - mark.signaled,
                     "first_group_calls_offered_until_ready": calls,
                     "user_exit_calls_answered_until_ready": user_calls,
                     "calls": summary(&samples, mark.out, end, None),
@@ -1036,11 +1048,15 @@ pub async fn run() -> Outcome {
         }
     }
     if options.users > 0 {
+        let service = streams::twice(&mut all_seen);
+        if options.stop == "roll" && service["seen_twice"] != json!({}) {
+            failures.push("service received duplicate requests".to_owned());
+        }
         say(
             "users",
             json!({"before": streams::summary(&done, steady, stopped),
                 "after": streams::summary(&done, stopped, ended),
-                "service": streams::twice(&mut all_seen),
+                "service": service,
                 "exits_away": away(&all_exits[0]),
                 "machines_away": away(all_machines.first().map_or(&[], Vec::as_slice)),
                 "machines_up_at_the_end": up(&all_machines)}),
