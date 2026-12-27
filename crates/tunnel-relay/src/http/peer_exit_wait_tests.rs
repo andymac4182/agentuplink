@@ -1111,3 +1111,6 @@ async fn a_relay_that_an_exit_moved_to_is_asked_about_only_so_long() {
     assert!(connected.open_within(QUIET).await.is_none(), "not sent");
     ingress.finish_all(WaitOutcome::Admitted, 0).await;
 }
+
+#[path = "peer_connect_standing_tests.rs"]
+mod connect_standing;
