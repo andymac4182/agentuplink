@@ -39,7 +39,7 @@ pub(super) async fn serve(machine: &Arc<Machine>) {
     serve_at(machine, || own_addresses(true)).await;
 }
 
-async fn serve_at(machine: &Arc<Machine>, own_addresses: impl Fn() -> Vec<IpAddr>) {
+pub(super) async fn serve_at(machine: &Arc<Machine>, own_addresses: impl Fn() -> Vec<IpAddr>) {
     let mut asked = machine.asked();
     let mut ports: Vec<Port> = Vec::new();
     let mut look = interval(LOOK);

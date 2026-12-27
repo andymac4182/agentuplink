@@ -51,6 +51,10 @@ pub struct Direct {
     /// the name of a router that leads here.
     #[serde(default)]
     pub at: Vec<String>,
+    /// For the paired test only. Never discover or bind a real interface.
+    #[cfg(feature = "test-hooks")]
+    #[serde(skip)]
+    pub ask_on_loopback: bool,
 }
 
 impl Direct {
@@ -63,6 +67,8 @@ impl Direct {
                 listen: None,
                 from: From::Near,
                 at: Vec::new(),
+                #[cfg(feature = "test-hooks")]
+                ask_on_loopback: false,
             });
         }
         let listen: SocketAddr = listen.parse().ok()?;
@@ -78,6 +84,8 @@ impl Direct {
             listen: Some(listen),
             from,
             at,
+            #[cfg(feature = "test-hooks")]
+            ask_on_loopback: false,
         })
     }
 
@@ -169,6 +177,10 @@ pub(super) async fn serve(direct: &Direct, machine: &Arc<Machine>, observer: &dy
     let Some(listen) = direct.listen else {
         // Invites are not to name an address that an earlier run had.
         let _ = machine.at_directly(Vec::new()).await;
+        #[cfg(feature = "test-hooks")]
+        if direct.ask_on_loopback {
+            return on_request::serve_at(machine, || vec![Ipv4Addr::LOCALHOST.into()]).await;
+        }
         return on_request::serve(machine).await;
     };
     let mut said = String::new();

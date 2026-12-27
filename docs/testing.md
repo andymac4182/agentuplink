@@ -49,6 +49,47 @@ Configuration tests must preserve these defaults and reject invalid values:
 
 Every arm now builds its future through `boxed` in `src/main.rs`: the future is created in that helper's frame and `main` holds a pointer. After the change `main`'s frame is 19 KiB and `verify-m2-faults` needs between 2048 and 2304 KiB, so about 5.8 MiB of the default stack is free at its deepest point. **A new command arm must go through `boxed`.** `tests/main_stack_frame.rs` runs the built binary's `--help` with the main-thread stack limited to 1024 KiB (`ulimit -s`); the frame is allocated on the first poll whichever command is asked for, so an arm added without `boxed` that brings the frame back over that limit aborts the test (red against the previous `main`: SIGABRT). The stack a gate needs is measured the same way: `( ulimit -s <KiB> && tunnel-test-harness <gate> )`.
 
+## Paired sealed client on loopback (E2EE-15)
+
+The optional [public relay test](../crates/tunnel-relay/tests/public/sealed.rs)
+runs the [desktop connection and gateway](../scripts/t3-connect/sealed-client.mjs)
+from a local checkout of the owner's T3 Code fork. It needs both `6d4597b2` and
+its parent `061f64d7`, Node 26, Python 3, Git, curl and tar. The
+[preparation script](../scripts/t3-connect/prepare-sealed-client.py) reads those
+revisions locally and checks four npm tarballs and two patches against the
+fork's lockfile. It runs no package scripts and leaves the checkout alone.
+
+Start a dedicated disposable loopback Redis and set
+`TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:PORT` to its actual port.
+Use a debug build. The test feature supplies the connector with a loopback
+interface in place of the machine's own networks. The client sees a synthetic
+interface and resolves the fixture's relay name to loopback. The relay, TLS,
+connector, HTTP service and direct TCP sockets are real. The application data
+is synthetic. No app or user profile is needed.
+
+```sh
+(
+  set -eu
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  export T3_SEALED_CLIENTS="$work/clients" TMPDIR="$work"
+  python3 -I -B scripts/t3-connect/prepare-sealed-client.py "$T3_FORK" "$T3_SEALED_CLIENTS"
+  unset T3_CONNECT_TEST_BYTE_STREAMS
+  for route in proxy streams; do
+    if [ "$route" = streams ]; then export T3_CONNECT_TEST_BYTE_STREAMS=1; fi
+    cargo test --locked -p tunnel-relay --features sealed-client-test --test public -- \
+      --ignored --exact sealed::paired_sealed_client --nocapture
+  done
+)
+```
+
+Require one test to pass on each route. Check the earlier client, a different
+network, a temporary offer on the same network, HTTP and WebSocket traffic,
+fallback after a network change, connector shutdown, and a restart with
+direct connections disabled. The ordinary public suite has no dependency on
+the fork. This gate does not exercise physical interfaces, a desktop UI,
+OS sleep or hosted infrastructure.
+
 ## Direct device transport checks
 
 Use a disposable Redis instance with `TEST_REDIS_URL` set as below.

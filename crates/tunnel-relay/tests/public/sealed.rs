@@ -441,3 +441,111 @@ async fn a_sealed_connection_goes_on_while_the_path_changes() {
     host.stop();
     deployment.stop().await;
 }
+
+/// The other end is the actual fork, including the version before it asked.
+/// Kept out of the ordinary public suite, which does not require Node or a fork.
+#[cfg(feature = "sealed-client-test")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the local sealed clients and disposable loopback Redis (docs/testing.md)"]
+async fn paired_sealed_client() {
+    use std::{net::SocketAddr, process::Stdio};
+    use tokio::{io::AsyncWriteExt, process::Command};
+
+    let clients = std::env::var_os("T3_SEALED_CLIENTS").expect("prepared clients");
+    let redis = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("disposable Redis");
+    assert!(
+        redis
+            .strip_prefix("redis://")
+            .and_then(|s| s.parse::<SocketAddr>().ok())
+            .is_some_and(|at| at.ip().is_loopback())
+    );
+
+    let deployment = Deployment::start().await;
+    let home = deployment.tenant("home");
+    let host = Host::start(&home.relay_url).await;
+    let (token, _) = join(&home, &host, ("app", "service", None), ("ann", "yes"))
+        .await
+        .expect("an address");
+    let store = Store::in_state(&deployment.directory.join("machine"));
+    let client = async |mode: &str, stale: u16| {
+        let invite = store.invite(INVITE_LASTS).unwrap().unwrap();
+        assert!(invite.direct.is_empty());
+        let mut child = Command::new("node")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("NODE_EXTRA_CA_CERTS", deployment.directory.join("ca.pem"))
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/t3-connect/sealed-client.mjs"
+            ))
+            .arg(&clients)
+            .arg(mode)
+            .arg(deployment.address.port().to_string())
+            .arg(stale.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start the TypeScript client");
+        // Never put an invitation in argv, the environment or diagnostics.
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(invite.encode().as_bytes())
+            .await
+            .unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(25), child.wait_with_output())
+            .await
+            .expect("client deadline")
+            .expect("client exited");
+        assert!(output.status.success(), "failed client case {mode}");
+        std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<u16>()
+            .expect("port or zero")
+    };
+
+    let mut ask = Direct::parse("ask", None, None).unwrap();
+    ask.ask_on_loopback = true;
+    let start = |direct| {
+        deployment.connect_sealed(
+            &token,
+            "machine",
+            Some(Sealing {
+                direct,
+                ..sealing(&host, false)
+            }),
+        )
+    };
+    let running = start(Some(ask));
+    running.ready().await;
+    assert_eq!(
+        is_proxied(&deployment).await,
+        !crate::support::by_byte_streams()
+    );
+    assert_eq!(client("previous", 0).await, 0);
+    let port = client("ask", 0).await;
+    assert_ne!(port, 0);
+    assert!(
+        store
+            .invite(INVITE_LASTS)
+            .unwrap()
+            .unwrap()
+            .direct
+            .is_empty()
+    );
+    running.stop().await;
+    let running = start(None);
+    running.ready().await;
+    assert_eq!(client("default", port).await, 0);
+    running.stop().await;
+    let off = deployment.connect_sealed(&token, "unsealed", None);
+    off.ready().await;
+    assert_eq!(plainly(&deployment).await.status, StatusCode::OK);
+    assert!(!deployment.directory.join("unsealed/sealed").exists());
+    off.stop().await;
+    host.stop();
+    deployment.stop().await;
+}
