@@ -23,6 +23,8 @@ mod runtime;
 #[cfg(feature = "transport")]
 mod scan;
 mod scripts;
+#[cfg(feature = "transport")]
+mod search;
 mod server;
 mod setup;
 mod sorted;

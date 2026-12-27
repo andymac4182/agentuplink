@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:43:19+10:00
+Last updated: 2026-12-27T20:48:03+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5837,3 +5837,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:38:32+10:00 | REDIS-RS-01 | stream coverage | Reviewed [94 stream cases](../tests/redis-transport-contract/upstream/cases/streams.cases), 1,299 rows so far. On e6ad74da plus these changes 126 transport and 69 Twin checks passed including XADD reference policies, retention and idempotency. Transport also verifies group delivery, claims, XNACK ordering and XACKDEL with multiple groups. 197 module and example rows remain. |
 | 2026-12-27T20:40:19+10:00 | REDIS-RS-01 | Bloom coverage | Reviewed [26 Bloom cases](../tests/redis-transport-contract/upstream/cases/bloom.cases), including binary dump and restore, a nested full-filter rejection and wrong-type behavior. All four filtered transport tests and strict Clippy passed on 74b367c7 plus changes. The prior Twin excluded_verbs run checks BF rejection. No typed Bloom decoder or Valkey server is claimed. |
 | 2026-12-27T20:43:19+10:00 | REDIS-RS-01 | JSON coverage | Reviewed [54 JSON cases](../tests/redis-transport-contract/upstream/cases/json.cases). On fe806539 plus changes, all seven transport JSON tests and strict Clippy passed, including raw module messages in EXEC, recursive paths and precision overflow without partial writes. 1,379 rows reviewed. 117 Search rows remain. |
+| 2026-12-27T20:48:03+10:00 | REDIS-RS-01 | Search mapping | Added [117 Search decisions](../tests/redis-transport-contract/upstream/cases/search.cases). At 8309278b plus changes all ten transport Search checks and strict Clippy passed. Assertions include 144 FLAT, 252 HNSW and 672 SVS-VAMANA matrix creations with bounded create and drop batches. All 1,496 rows now have decisions. Execution reconciliation and final reruns remain. |
