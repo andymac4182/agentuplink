@@ -67,8 +67,8 @@ impl DeviceSocket {
                 .await
                 .map_err(|_| TaskClosureCause::WriteFailed),
             Self::Masque(socket) => {
-                duplex::send_with_reads(socket, to_masque_message(message), |bytes| async move {
-                    let _ = handle.inbound_data(Arc::clone(carrier), bytes).await;
+                duplex::send_with_reads(socket, to_masque_message(message), |bytes| {
+                    handoff_local_data(handle, carrier, bytes)
                 })
                 .await
             }
@@ -135,6 +135,16 @@ impl DeviceSocket {
             Self::Masque(socket) => duplex::send_with_reads(socket, message, receive).await,
         }
     }
+}
+
+// Take one reference only when the blocked send encounters a data frame.
+// The actor can hold it beyond this send, including while the queue is full.
+async fn handoff_local_data(
+    handle: &RelayHandle,
+    carrier: &Arc<crate::actor::CarrierKey>,
+    bytes: bytes::Bytes,
+) {
+    let _ = handle.inbound_data(Arc::clone(carrier), bytes).await;
 }
 
 /// See [`DeviceSocket::send_queued`].
