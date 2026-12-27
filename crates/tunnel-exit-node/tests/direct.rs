@@ -101,7 +101,10 @@ impl Desk {
         let expected = Event::Direct {
             at: vec![desk.at.clone()],
         };
-        while desk.event().await != expected {}
+        // One of the many connections of another test can have taken the port in
+        // between.  The program then tries again every five seconds.
+        let listens = async { while desk.events.recv().await.unwrap() != expected {} };
+        timeout(SOON * 3, listens).await.expect("its port");
         desk
     }
 
@@ -205,6 +208,14 @@ async fn hears(at: &str, asked: &[u8]) -> Vec<u8> {
     heard
 }
 
+/// Reset it when it is dropped.  A port rests for a while after an orderly end,
+/// and these tests come with more connections than macOS has ports, so there
+/// would be none for whatever runs next.
+fn leave_no_port(socket: &TcpStream) {
+    // macOS refuses once the other end is gone.
+    let _ = socket.set_zero_linger();
+}
+
 /// The request that `key` comes with, as somebody on the network reads it.
 /// It goes on to the machine when `at` says where that is.
 async fn read_on_the_way(
@@ -220,6 +231,9 @@ async fn read_on_the_way(
         let mut asked = Vec::new();
         while !asked.ends_with(b"\r\n\r\n") {
             asked.push(app.read_u8().await.unwrap());
+        }
+        if at.is_none() {
+            leave_no_port(&app);
         }
         if let Some(at) = at {
             let mut machine = TcpStream::connect(at).await.unwrap();
@@ -358,6 +372,7 @@ async fn strangers_on_the_network_keep_nobody_out() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                         continue;
                     };
+                    leave_no_port(&one);
                     let _ = one.write_all(request.as_bytes()).await;
                     held.push(one);
                     if held.len() > 8 {
@@ -369,25 +384,13 @@ async fn strangers_on_the_network_keep_nobody_out() {
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let (began, mut failed) = (Instant::now(), 0);
+    // On a busy computer a crowd can push one out before its request is read, so
+    // an app may have to ask again.  It is in soon all the same.
+    let mut slowest = Duration::ZERO;
     for _ in 0..20 {
-        let (invite, key) = (desk.invite(), AppKey::generate().unwrap());
-        // For the machine to see a link that another program made.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let come = async {
-            let mut app = open(&desk.at, machine, &key, Some(&invite)).await?;
-            ask(&mut app).await
-        };
-        match timeout(SOON, come).await {
-            Ok(Ok(said)) => assert_eq!(said, SECRET),
-            _ => failed += 1,
-        }
+        slowest = slowest.max(another_gets_in(&desk).await);
     }
-    eprintln!(
-        "20 apps in {:?}, {failed} had to try again",
-        began.elapsed()
-    );
-    assert!(failed <= 1, "{failed} of 20 apps did not get in");
+    eprintln!("the slowest of 20 apps got in after {slowest:?}");
     crowd.iter().for_each(JoinHandle::abort);
 }
 
@@ -408,7 +411,7 @@ async fn another_gets_in(desk: &Desk) -> Duration {
     };
     timeout(SOON, come)
         .await
-        .expect("another app gets in, while one asks all the time")
+        .expect("another app gets in, however many others ask")
 }
 
 /// One that the machine let in asks for far more than its share, and leaves
@@ -554,6 +557,7 @@ async fn a_crowd_with_an_old_link_makes_no_request_good_again() {
     for _ in 0..PASSES_REMEMBERED {
         let request = read_on_the_way(None, machine, &gone, None).await;
         let mut one = TcpStream::connect(&desk.at).await.unwrap();
+        leave_no_port(&one);
         let _ = one.write_all(request.as_bytes()).await;
         // Until it was read.
         let _ = one.read(&mut [0; 16]).await;

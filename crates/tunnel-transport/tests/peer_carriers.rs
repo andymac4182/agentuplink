@@ -1110,8 +1110,9 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
                 }
             });
         }
-        // A busy machine takes longer to fill them all.
-        timeout(PATIENCE, async {
+        // A busy machine takes longer to fill them all.  It ends once nothing
+        // moves any more, so this is no measure of a stall.
+        timeout(PATIENCE * 3, async {
             let (mut before, mut looks) = (0, 0);
             while looks < 3 {
                 sleep(Duration::from_millis(300)).await;
