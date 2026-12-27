@@ -213,6 +213,10 @@ impl Caller {
         self.sent.get()
     }
 
+    pub(crate) fn withdraw(&self) -> bool {
+        self.sent.withdraw()
+    }
+
     pub(crate) fn put_back(&mut self, parcel: Box<Parcel>) {
         self.parcel = Some(parcel);
     }
