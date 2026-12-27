@@ -68,8 +68,13 @@ impl Link for TcpStream {
             Some(request) => request,
             None => request.insert(request_for(self, self.local_addr()?, self.peer_addr()?)?),
         };
-        exchange(request)?.map_err(reply_error)
+        ask(request)
     }
+}
+
+/// Ask about a connection by its name alone.
+pub(crate) fn ask(request: &Request) -> io::Result<Sample> {
+    exchange(request)?.map_err(reply_error)
 }
 
 fn request_for(socket: impl AsFd, local: SocketAddr, peer: SocketAddr) -> io::Result<Request> {

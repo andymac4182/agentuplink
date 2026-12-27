@@ -14,6 +14,10 @@ pub(crate) fn probe() -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+pub(crate) fn ask(_: &Request) -> io::Result<Sample> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 impl Link for TcpStream {
     fn is_cubic(&self) -> io::Result<bool> {
         Err(io::ErrorKind::Unsupported.into())

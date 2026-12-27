@@ -16,12 +16,14 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
 };
 
+#[path = "peer_choice.rs"]
+pub(crate) mod peer_choice;
 #[path = "peer_readiness.rs"]
 pub mod peer_readiness;
 
@@ -34,7 +36,7 @@ use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::stream::{self, StreamExt};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant as TokioInstant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -51,10 +53,10 @@ use tunnel_cluster::{
     },
 };
 use tunnel_transport::{
-    PeerBodyChunk, PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
-    PeerHandlerFuture, PeerOpenProgress, PeerRequestHandler, PeerRequestPolicy, PeerSendBody,
-    PeerServerRecv, PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage,
-    TlsIdentity,
+    PeerBodyChunk, PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream,
+    PeerConnectionHandle, PeerDestination, PeerHandlerFuture, PeerOpenProgress, PeerPath,
+    PeerRequestHandler, PeerRequestPolicy, PeerSendBody, PeerServerDiagnostics, PeerServerRecv,
+    PeerServerSend, PeerServerStream, PeerTransportError, PeerTransportOpenStage, TlsIdentity,
 };
 use uuid::Uuid;
 
@@ -149,6 +151,10 @@ const DEVICE_DATA_PATH: &str = "/internal/v1/device/data";
 const CONSUMER_STREAMS_PATH: &str = "/internal/v1/streams";
 const OPERATION_STATUS_PATH: &str = "/internal/v1/operations/status";
 const HEALTH_PATH: &str = "/internal/v1/health";
+/// Asks in a health request what the other relay has seen of the connections
+/// from here, and answers it: the round trip in microseconds, the packets sent
+/// and how many of them were lost. A relay from before this ignores it.
+const PEER_PATH_HEADER: &str = "x-agent-tunnel-peer-path";
 const PEER_METHOD: &str = "POST";
 const PEER_ADMISSION_HEADER: &str = "x-agent-tunnel-admission";
 const PEER_ADMISSION_OWNER_NOT_READY: &str = "owner_not_ready";
@@ -902,6 +908,10 @@ pub struct PeerRuntime {
     /// more than one connection to each peer.
     records: Option<TotalBytes>,
     waiting_places: Arc<Semaphore>,
+    /// The connections from other relays.
+    accepted: Arc<OnceLock<Arc<PeerServerDiagnostics>>>,
+    /// Which version each link's calls take, where that is chosen here.
+    choices: watch::Sender<Vec<peer_choice::LinkChoice>>,
 }
 
 /// The value of [`PeerRuntime::records`].  A record is held from its first
@@ -917,6 +927,14 @@ const MOVE_WAITING_PLACES: usize = 1_024;
 /// Commands queued for the destination-budget task.  The queue is bounded;
 /// an open waits its turn while it is full, as it waits for the answer.
 const DESTINATION_BUDGET_COMMANDS: usize = 64;
+
+/// How long a request to another relay takes its place there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Lasts {
+    /// It can be for as long as a device or a caller stays connected.
+    Perhaps,
+    UntilAnswered,
+}
 
 /// Whose requests share a record budget.
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -1443,15 +1461,8 @@ impl PeerRuntime {
     #[cfg(test)]
     pub(crate) fn watching(&self, readiness: Arc<PeerReadiness>) -> Self {
         Self {
-            records: self.records.clone(),
-            client: self.client.clone(),
-            router: Arc::clone(&self.router),
-            bindings: Arc::clone(&self.bindings),
-            source: self.source.clone(),
             readiness: Some(readiness),
-            liveness: self.liveness.clone(),
-            budgets: Arc::clone(&self.budgets),
-            waiting_places: Arc::clone(&self.waiting_places),
+            ..self.clone()
         }
     }
 
@@ -1477,6 +1488,8 @@ impl PeerRuntime {
             liveness: None,
             budgets,
             waiting_places: Arc::new(Semaphore::new(MOVE_WAITING_PLACES)),
+            accepted: Arc::default(),
+            choices: watch::Sender::default(),
         }
     }
 
@@ -2101,15 +2114,33 @@ impl PeerRuntime {
             let _ = timeout_at(expires_at, connection.shutdown()).await;
             return Err(PeerRuntimeError::PeerIdentityMismatch);
         }
-        // A cached QUIC connection is not itself a reachability proof.  Open
-        // the reserved authenticated health route so HTTP/3 stream capacity,
-        // request dispatch, and the response path are exercised as one
-        // bounded round trip.  The probe carries no application payload.
-        let request = Request::builder()
+        self.ask_health(&connection, target, expires_at, opening, false)
+            .await?;
+        Ok(observed_spki)
+    }
+
+    /// Ask the relay behind `connection` for its health, and with `path` also
+    /// what it has seen of the connections from here.
+    ///
+    /// A cached QUIC connection is not itself a reachability proof.  Open
+    /// the reserved authenticated health route so HTTP/3 stream capacity,
+    /// request dispatch, and the response path are exercised as one
+    /// bounded round trip.  The probe carries no application payload.
+    async fn ask_health(
+        &self,
+        connection: &PeerConnectionHandle,
+        target: &PeerRouteTarget,
+        expires_at: TokioInstant,
+        opening: &mut bool,
+        path: bool,
+    ) -> Result<Option<PeerPath>, PeerRuntimeError> {
+        let mut request = Request::builder()
             .method(axum::http::Method::GET)
-            .uri(format!("https://{}{HEALTH_PATH}", target.server_name()))
-            .body(())
-            .map_err(|_| PeerRuntimeError::Closed)?;
+            .uri(format!("https://{}{HEALTH_PATH}", target.server_name()));
+        if path {
+            request = request.header(PEER_PATH_HEADER, "1");
+        }
+        let request = request.body(()).map_err(|_| PeerRuntimeError::Closed)?;
         *opening = true;
         let mut stream = connection.open_until(request, expires_at).await?;
         *opening = false;
@@ -2126,7 +2157,7 @@ impl PeerRuntime {
             .await
             .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??
         {
-            None => Ok(observed_spki),
+            None => Ok(peer_choice::path_in(response.headers())),
             Some(_) => {
                 // A readiness probe has no application body.  Stop at the
                 // first unexpected chunk rather than draining an unbounded or
@@ -2197,8 +2228,35 @@ impl PeerRuntime {
                 return Err(PeerRuntimeError::Closed);
             }
         }
-        send.send_response(Response::new(())).await?;
+        let mut response = Response::new(());
+        if request
+            .headers()
+            .get(PEER_PATH_HEADER)
+            .is_some_and(|value| value == "1")
+            && let Some(path) = self.path_from(identity.role_id())
+        {
+            response
+                .headers_mut()
+                .insert(PEER_PATH_HEADER, peer_choice::path_header(path));
+        }
+        send.send_response(response).await?;
         send.finish().await.map_err(Into::into)
+    }
+
+    /// Only opt-in relays with a secondary pool classify calls and exchange counts.
+    pub(crate) fn chooses_transport(&self) -> bool {
+        self.client.has_nearby()
+    }
+
+    /// What this relay has seen of the connections from another one.
+    fn path_from(&self, node_id: &str) -> Option<PeerPath> {
+        self.accepted.get()?.path_from(node_id)
+    }
+
+    /// Where to see the connections from other relays.  Told once, when the
+    /// private listener is made.
+    pub(crate) fn set_accepted(&self, accepted: Arc<PeerServerDiagnostics>) {
+        let _ = self.accepted.set(accepted);
     }
 
     /// Cancel and join all outbound HTTP/3 client connection drivers owned by
@@ -2551,7 +2609,11 @@ impl PeerRuntime {
             diagnostic.set_runtime_stage(PeerOpenDiagnosticStage::PoolConnect);
         }
         let link = destination.clone();
-        let connection = match self.client.connect_for_request(destination).await {
+        let connected = match hints.lasts {
+            Lasts::Perhaps => self.client.connect_for_request(destination).await,
+            Lasts::UntilAnswered => self.client.connect_for_call(destination).await,
+        };
+        let connection = match connected {
             Ok(connection) => connection,
             Err(error) => {
                 // A dial refused because *this* relay publishes no approved
@@ -3538,6 +3600,8 @@ pub(crate) struct ForwardHints {
     pub(crate) opening: HttpOpening,
     /// The ingress can open this call once more.
     pub(crate) reopens: bool,
+    /// This one is not told. It decides which connection the request may take.
+    pub(crate) lasts: Lasts,
 }
 
 impl ForwardHints {
@@ -3546,6 +3610,7 @@ impl ForwardHints {
         body_zstd: false,
         opening: HttpOpening::Ordinary,
         reopens: false,
+        lasts: Lasts::Perhaps,
     };
 
     fn write(self, headers: &mut axum::http::HeaderMap) {
@@ -4351,9 +4416,8 @@ mod tests {
         ] {
             let mut headers = axum::http::HeaderMap::new();
             ForwardHints {
-                body_zstd: false,
                 opening,
-                reopens: false,
+                ..ForwardHints::NONE
             }
             .write(&mut headers);
             assert_eq!(headers.is_empty(), seen == Ordinary);

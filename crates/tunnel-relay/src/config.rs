@@ -741,8 +741,12 @@ pub struct ClusterConfig {
     /// relay is reached over the first one of the list that works, and never
     /// over one that is not in it. The relays' own mutual TLS runs end to end
     /// over each of them.
-    #[serde(default = "http3_alone", deserialize_with = "peer_carriers")]
-    pub peer_transport: Vec<PeerCarrier>,
+    ///
+    /// With `"auto"` this relay measures each link and chooses by itself.
+    /// Everything goes over HTTP/3, or HTTP/2 where UDP does not pass, but the
+    /// calls to a relay nearby take HTTP/2 while the link loses nothing.
+    #[serde(default)]
+    pub peer_transport: PeerTransport,
     /// What this relay accepts from the others. Absent, what `peer_transport`
     /// names. To change a running cluster, add the new one here on every relay
     /// first, then change `peer_transport`.
@@ -755,35 +759,94 @@ pub struct ClusterConfig {
     pub peer_congestion: MasqueCongestion,
 }
 
-fn http3_alone() -> Vec<PeerCarrier> {
-    vec![PeerCarrier::Http3]
+/// What a relay reaches the others over: a list, the preferred one first.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerTransport {
+    list: Vec<PeerCarrier>,
+    chosen_by_relay: bool,
+}
+
+impl PeerTransport {
+    /// Each link is measured, and takes what does best on it.
+    #[must_use]
+    pub fn auto() -> Self {
+        Self {
+            list: vec![PeerCarrier::Http3, PeerCarrier::Http2],
+            chosen_by_relay: true,
+        }
+    }
+
+    /// Whether the relay chooses for each link, and not the list's order.
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        self.chosen_by_relay
+    }
+
+    /// Only Linux can measure both the QUIC and the TCP side of the choice.
+    /// The ordered fallback list still works everywhere.
+    pub(crate) const fn measures_paths(&self) -> bool {
+        self.is_auto() && cfg!(target_os = "linux")
+    }
+}
+
+impl Default for PeerTransport {
+    fn default() -> Self {
+        vec![PeerCarrier::Http3].into()
+    }
+}
+
+impl From<Vec<PeerCarrier>> for PeerTransport {
+    fn from(list: Vec<PeerCarrier>) -> Self {
+        Self {
+            list,
+            chosen_by_relay: false,
+        }
+    }
+}
+
+impl std::ops::Deref for PeerTransport {
+    type Target = [PeerCarrier];
+
+    fn deref(&self) -> &[PeerCarrier] {
+        &self.list
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerTransport {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        Ok(match PeerNames::deserialize(input)? {
+            PeerNames::One(name) if name == "auto" => Self::auto(),
+            names => names.carriers()?.into(),
+        })
+    }
 }
 
 /// One name or a list of them.
-fn peer_carriers<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<PeerCarrier>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged, expecting = "a transport's name or a list of them")]
-    enum Names {
-        One(String),
-        Several(Vec<String>),
-    }
-    let names = match Names::deserialize(input)? {
-        Names::One(name) => vec![name],
-        Names::Several(names) => names,
-    };
-    names
-        .iter()
-        .map(|name| {
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a transport's name or a list of them")]
+enum PeerNames {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl PeerNames {
+    fn carriers<E: serde::de::Error>(self) -> Result<Vec<PeerCarrier>, E> {
+        let names = match self {
+            Self::One(name) => vec![name],
+            Self::Several(names) => names,
+        };
+        let carrier = |name: &String| {
             name.parse()
-                .map_err(|error| serde::de::Error::custom(format!("{name:?} {error}")))
-        })
-        .collect()
+                .map_err(|error| E::custom(format!("{name:?} {error}")))
+        };
+        names.iter().map(carrier).collect()
+    }
 }
 
 fn accepted_peer_carriers<'de, D: serde::Deserializer<'de>>(
     input: D,
 ) -> Result<Option<Vec<PeerCarrier>>, D::Error> {
-    peer_carriers(input).map(Some)
+    PeerNames::deserialize(input)?.carriers().map(Some)
 }
 
 impl ClusterConfig {
@@ -3170,7 +3233,9 @@ consumer_tls_private_key = "consumer-key.pem"
                 .map(|config| config.cluster.expect("the table"))
         };
         let today = cluster("").unwrap();
-        assert_eq!(today.peer_transport, [PeerCarrier::Http3]);
+        assert_eq!(*today.peer_transport, [PeerCarrier::Http3]);
+        assert!(!today.peer_transport.is_auto());
+        assert!(!today.peer_transport.measures_paths());
         assert_eq!(today.accepted_peer_transports(), [PeerCarrier::Http3]);
         assert_eq!(today.peer_congestion, MasqueCongestion::Cubic);
 
@@ -3180,7 +3245,7 @@ consumer_tls_private_key = "consumer-key.pem"
         assert_eq!(plain.accepted_peer_transports(), [PeerCarrier::Http1Plain]);
         assert_eq!(plain.peer_congestion, MasqueCongestion::Bbr);
         let moving = cluster("peer_accept = [\"http3\", \"http2\"]").unwrap();
-        assert_eq!(moving.peer_transport, [PeerCarrier::Http3]);
+        assert_eq!(*moving.peer_transport, [PeerCarrier::Http3]);
         assert_eq!(
             moving.accepted_peer_transports(),
             [PeerCarrier::Http3, PeerCarrier::Http2]
@@ -3189,10 +3254,24 @@ consumer_tls_private_key = "consumer-key.pem"
         // A list keeps its order, and all of it is accepted.
         let list = cluster("peer_transport = [\"http2\", \"http3\"]").unwrap();
         assert_eq!(
-            list.peer_transport,
+            *list.peer_transport,
             [PeerCarrier::Http2, PeerCarrier::Http3]
         );
-        assert_eq!(list.accepted_peer_transports(), list.peer_transport);
+        assert_eq!(list.accepted_peer_transports(), &*list.peer_transport);
+        assert!(!list.peer_transport.is_auto());
+
+        // The relay chooses, and accepts all it may choose from.
+        let auto = cluster("peer_transport = \"auto\"").unwrap();
+        assert!(auto.peer_transport.is_auto());
+        assert_eq!(
+            auto.peer_transport.measures_paths(),
+            cfg!(target_os = "linux")
+        );
+        let fixed = cluster(r#"peer_transport = ["http3", "http2"]"#).unwrap();
+        assert!(!fixed.peer_transport.measures_paths());
+        assert_eq!(*fixed.peer_transport, *auto.peer_transport);
+        let both = [PeerCarrier::Http3, PeerCarrier::Http2];
+        assert_eq!(auto.accepted_peer_transports(), both);
 
         // A relay inside a host's own server is configured the same way.
         let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]").replacen(
@@ -3202,12 +3281,14 @@ consumer_tls_private_key = "consumer-key.pem"
         );
         let embedded = ServeConfig::parse(&embedded).unwrap();
         assert_eq!(
-            embedded.cluster.expect("the table").peer_transport,
+            *embedded.cluster.expect("the table").peer_transport,
             [PeerCarrier::Http2Plain, PeerCarrier::Http2]
         );
 
         for refused in [
             "peer_transport = \"http\"",
+            "peer_transport = [\"auto\"]",
+            "peer_accept = \"auto\"",
             "peer_transport = []",
             "peer_transport = [\"http3\", \"http4\"]",
             "peer_transport = [\"http3\", \"http3\"]",

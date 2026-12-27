@@ -292,7 +292,7 @@ impl PeerClient {
             .iter()
             .map(|carrier| match carrier {
                 PeerCarrier::Http3 => Ok(Dialer::Quic),
-                carrier => TcpDialer::new(*carrier, source, tls.clone()).map(Dialer::Tcp),
+                carrier => TcpDialer::new(*carrier, source, tls.clone(), false).map(Dialer::Tcp),
             })
             .collect::<Result<_, _>>()?;
         // Clones share one pool, which finds a connection by its destination
@@ -304,7 +304,16 @@ impl PeerClient {
     /// What this client may reach a destination over, the preferred one first.
     #[must_use]
     pub fn carriers(&self) -> Vec<PeerCarrier> {
-        self.dialers.iter().map(Dialer::carrier).collect()
+        let mut carriers = Vec::new();
+        for dialer in self.with_its_nearby().flat_map(|it| it.dialers.iter()) {
+            let carrier = dialer.carrier();
+            // A secondary pool can use the primary pool's fallback. Each
+            // carrier must still produce just one series in diagnostics.
+            if !carriers.contains(&carrier) {
+                carriers.push(carrier);
+            }
+        }
+        carriers
     }
 
     /// Beside `connection`, see whether a carrier that comes before its own

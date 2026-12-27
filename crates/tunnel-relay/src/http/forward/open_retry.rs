@@ -258,6 +258,11 @@ pub(super) async fn open_exchange(
             body_zstd: ask_body_zstd.asks(),
             opening,
             reopens: opening == HttpOpening::BodylessRead && state.limits.http_open_reservations,
+            lasts: if peer.chooses_transport() {
+                call_duration(&prepared.parts, prepared.websocket)
+            } else {
+                Lasts::Perhaps
+            },
         },
         prepared.ask.operation(),
     );

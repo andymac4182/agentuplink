@@ -74,7 +74,7 @@ use crate::body_zstd::{AskBodyZstd, HopOutcome, RefusedCall, exchange_label, log
 use crate::http_forward_diagnostics::{
     HopBytePair, HopLivePair, HttpExchangeRecord, HttpForwardDiagnostics,
 };
-use crate::peer_runtime::{ForwardHints, OwnerReadAt, PeerBodyZstd, PeerExchange};
+use crate::peer_runtime::{ForwardHints, Lasts, OwnerReadAt, PeerBodyZstd, PeerExchange};
 
 mod aggregate;
 pub(crate) mod authorization;
@@ -2958,6 +2958,26 @@ struct PreparedForward {
     exchange_deadline: tokio::time::Instant,
 }
 
+/// Keep tunnels, WebSockets and event streams on the long-lived connection.
+fn call_duration(parts: &http::request::Parts, websocket: bool) -> Lasts {
+    let events = |value: &http::HeaderValue| {
+        value.as_bytes().split(|byte| *byte == b',').any(|range| {
+            let media_type = range.split(|byte| *byte == b';').next().unwrap_or_default();
+            media_type
+                .trim_ascii()
+                .eq_ignore_ascii_case(b"text/event-stream")
+        })
+    };
+    if websocket
+        || parts.method == http::Method::CONNECT
+        || parts.headers.get_all(header::ACCEPT).iter().any(events)
+    {
+        Lasts::Perhaps
+    } else {
+        Lasts::UntilAnswered
+    }
+}
+
 impl PreparedForward {
     /// The body length the head declares.
     const fn declared(&self) -> Option<u64> {
@@ -5024,6 +5044,26 @@ mod tests {
     use super::*;
     use tunnel_cluster::peer_frame::StreamBudget;
     use tunnel_http_bridge::begin_paused;
+
+    #[test]
+    fn peer_choice_keeps_long_lived_calls_on_the_primary() {
+        let (mut parts, ()) = http::Request::new(()).into_parts();
+        assert_eq!(call_duration(&parts, false), Lasts::UntilAnswered);
+        assert_eq!(call_duration(&parts, true), Lasts::Perhaps);
+        parts.method = http::Method::CONNECT;
+        assert_eq!(call_duration(&parts, false), Lasts::Perhaps);
+        parts.method = http::Method::GET;
+        parts.headers.append(
+            header::ACCEPT,
+            http::HeaderValue::from_static("text/event-stream-extra"),
+        );
+        assert_eq!(call_duration(&parts, false), Lasts::UntilAnswered);
+        parts.headers.append(
+            header::ACCEPT,
+            http::HeaderValue::from_static("text/plain, TEXT/Event-Stream ; q=0.8"),
+        );
+        assert_eq!(call_duration(&parts, false), Lasts::Perhaps);
+    }
 
     /// What the caller of a call to a silent exit leaves behind.
     #[derive(Clone, Copy, Debug)]

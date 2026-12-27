@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::path::Raw;
+
 /// A shorter link leaves a bad slow start within a few seconds by itself.
 pub(crate) const LONG_LINK: Duration = Duration::from_millis(50);
 /// Stop waiting for a first round-trip time after this much output.
@@ -41,6 +43,8 @@ pub(crate) struct Sample {
     pub ssthresh: Option<u32>,
     /// The kernel is not recovering from a loss.
     pub open: bool,
+    /// The packets with data, so far.
+    pub packets: Raw,
 }
 
 /// Why a socket never used Reno.

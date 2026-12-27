@@ -29,6 +29,7 @@ use crate::{
     device_credentials::DeviceCredentials,
     membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
+    peer_runtime::peer_choice::{LOOK_EVERY, Links},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
     redis_transport,
     routing::{OwnerRouter, RelayIdentity},
@@ -567,6 +568,7 @@ pub async fn start_cluster(
         &options.node_id,
     )
     .await?;
+    let measure_paths = cluster.peer_transport.measures_paths();
     let accepted = cluster.accepted_peer_transports();
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
     let peer_server_endpoint = if accepted.contains(&PeerCarrier::Http3) {
@@ -578,24 +580,33 @@ pub async fn start_cluster(
         .iter()
         .any(|carrier| *carrier != PeerCarrier::Http3)
     {
-        Some(PeerTcpListener::new(
+        let listener = PeerTcpListener::new(
             bind_peer_tcp(cluster.peer_bind).await?,
             peer_identity.tcp_server_config(&peer_ca)?,
             accepted,
-        ))
+        );
+        Some(if measure_paths {
+            listener.with_path_counts()
+        } else {
+            listener
+        })
     } else {
         None
     };
     report_peer_transports(&cluster.peer_transport, accepted);
     let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
     peer_client_endpoint.set_default_client_config(peer_client_config);
-    let peer_client =
+    let mut peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
             .with_local_identity(Arc::clone(&peer_identity))
             .with_carriers(
                 &cluster.peer_transport,
                 peer_identity.tcp_client_config(&peer_ca)?,
             )?;
+    if measure_paths {
+        let tls = peer_identity.tcp_client_config(&peer_ca)?;
+        peer_client = peer_client.with_nearby(PeerCarrier::Http2, tls)?;
+    }
     let rekey = PeerRekey::new(
         Arc::clone(&peer_identity),
         Arc::clone(&membership),
@@ -741,6 +752,14 @@ pub async fn start_cluster(
     // Public admission remains unready until the first authenticated pass,
     // avoiding a startup dependency cycle between otherwise trusted relays.
     let retrying = Arc::clone(&peer_runtime).retry_lost_routes(shutdown.clone());
+    let choosing = measure_paths.then(|| {
+        peer_choice_loop(
+            Arc::clone(&membership),
+            Arc::clone(&peer_runtime),
+            config.node_id.clone(),
+            shutdown.clone(),
+        )
+    });
     let refreshing = peer_refresh_loop(
         Arc::clone(&membership),
         pins,
@@ -751,7 +770,11 @@ pub async fn start_cluster(
         shutdown.clone(),
     );
     let peer_task = tokio::spawn(async move {
-        tokio::join!(refreshing, retrying);
+        if let Some(choosing) = choosing {
+            tokio::join!(refreshing, retrying, choosing);
+        } else {
+            tokio::join!(refreshing, retrying);
+        }
     });
 
     // A relay whose membership no longer entitles it to serve surrenders the
@@ -1010,6 +1033,29 @@ async fn peer_refresh_loop(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Look at the links to the other relays, and choose what their calls take.
+async fn peer_choice_loop(
+    membership: Arc<MembershipRuntime>,
+    peer: Arc<PeerRuntime>,
+    local_node_id: String,
+    shutdown: CancellationToken,
+) {
+    let mut links = Links::new();
+    let mut ticker = tokio::time::interval(LOOK_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let looks = async {
+            ticker.tick().await;
+            let targets = required_peer_routes(&membership, &local_node_id);
+            links.look(&peer, targets).await;
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = looks => {}
         }
     }
 }

@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use crate::state::Sample;
+use crate::{path::Raw, state::Sample};
 
 const HEADER: usize = 16;
 const REQUEST: usize = HEADER + 56;
@@ -151,6 +151,12 @@ fn tcp_info(info: &[u8]) -> Result<Sample, ReplyError> {
         min_rtt: match u32_at(info, 148)? {
             0 | u32::MAX => None,
             _ => Some(micros(148)?),
+        },
+        packets: Raw {
+            // Kernels older than 4.6 count only all packets, with the bare
+            // acknowledgements.
+            sent: u32_at(info, 156).or_else(|_| u32_at(info, 136))?,
+            sent_again: u32_at(info, 100)?,
         },
     })
 }
