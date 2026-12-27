@@ -5,8 +5,14 @@
 #[path = "../../src/adapter.rs"]
 mod adapter;
 
+mod collections;
+#[cfg(feature = "transport")]
+mod fields;
 mod group;
+#[cfg(feature = "transport")]
+mod scan;
 mod server;
+mod sorted;
 mod strings;
 mod transaction;
 mod wire;
@@ -169,4 +175,18 @@ async fn error_line(lane: &Lane, line: &str, want: &str) {
         server.line().text() == want.as_bytes(),
         "unexpected Redis error detail"
     );
+}
+
+fn array(value: Value) -> Vec<Value> {
+    let Array(values) = value else {
+        panic!("expected an array");
+    };
+    values
+}
+
+fn bytes(value: Value) -> Vec<u8> {
+    let Bulk(Some(values)) = value else {
+        panic!("expected a non-null bulk string");
+    };
+    values
 }

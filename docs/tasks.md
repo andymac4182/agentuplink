@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T19:41:38+10:00
+Last updated: 2026-12-27T19:50:14+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5826,3 +5826,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T19:23:45+10:00 | REDIS-RS-02 | first verified local | At b4135a86 on macOS arm64 with Rust 1.100.1 and Redis 8.10.3, all 67 redis-transport cases including six live cases passed. The three [opt-in checks](../tests/redis-transport-contract/upstream/README.md#opt-in-local-checks) passed on each client, including malformed signs, integer range and fragmented and nested positive and padded replies. No catalog or fleet acceptance claim. |
 | 2026-12-27T19:27:14+10:00 | REDIS-RS-01 | wire coverage | The [wire decisions](../tests/redis-transport-contract/upstream/cases/wire.cases) cover parser, error and AFL scenarios. Both clients passed 14 opt-in tests and strict standalone all-target Clippy on b4135a86 plus the new probes. RESP3 refusal checks do not count as RESP3 decoding. Command, runtime and remaining source mappings are in progress. |
 | 2026-12-27T19:41:38+10:00 | REDIS-RS-01 | transaction and string coverage | Added [89 decisions](../tests/redis-transport-contract/upstream/cases/groups.cases) and live cases for groups, 100 concurrent callers, competing transactions, two-node loopback READONLY and EXECABORT, conditional writes and expiry. Standalone strict Clippy and 33 transport / 28 Twin tests passed on fef5e6f8 plus changes. Removed the duplicate in-progress REDIS-RS-02 row while preserving its first completion. Remaining work includes collections, setup, lifecycle behavior, modules and the full mapping audit. |
+| 2026-12-27T19:50:14+10:00 | REDIS-RS-01 | collection coverage | Added [107 decisions](../tests/redis-transport-contract/upstream/cases/collections.cases) with field expiry, list and sorted-set operations, bit operations and cursor sweeps. Verified 53 transport and 32 Twin cases, standalone fmt and strict Clippy on cf7511cf plus changes. The server can filter expired fields before it removes the key. Assert both states with bounded polling. Twin lacks field TTL and scan verbs. |
