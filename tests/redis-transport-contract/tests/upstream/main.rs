@@ -10,7 +10,11 @@ mod acl;
 mod collections;
 #[cfg(feature = "transport")]
 mod fields;
+#[cfg(feature = "transport")]
+mod geo;
 mod group;
+#[cfg(feature = "transport")]
+mod hotkeys;
 mod runtime;
 #[cfg(feature = "transport")]
 mod scan;
@@ -21,6 +25,8 @@ mod sorted;
 mod strings;
 mod transaction;
 mod types;
+#[cfg(feature = "transport")]
+mod vectors;
 mod wire;
 
 use Value::{Array, Bulk, Integer as Int, NullArray, Simple};
@@ -199,6 +205,11 @@ fn bytes(value: Value) -> Vec<u8> {
 
 #[cfg(feature = "transport")]
 fn field<'a>(map: &'a Value, key: &str) -> &'a Value {
+    find_field(map, &bulk(key)).unwrap_or_else(|| panic!("missing field {key}"))
+}
+
+#[cfg(feature = "transport")]
+fn find_field<'a>(map: &'a Value, key: &Value) -> Option<&'a Value> {
     let Array(entries) = map else {
         panic!("expected field list")
     };
@@ -206,10 +217,25 @@ fn field<'a>(map: &'a Value, key: &str) -> &'a Value {
     assert!(rest.is_empty(), "odd field list");
     let mut values = pairs
         .iter()
-        .filter_map(|[name, value]| (*name == bulk(key)).then_some(value));
-    let value = values
-        .next()
-        .unwrap_or_else(|| panic!("missing field {key}"));
-    assert!(values.next().is_none(), "repeated field {key}");
+        .filter_map(|[name, value]| (name == key).then_some(value));
+    let value = values.next();
+    assert!(values.next().is_none(), "repeated field {key:?}");
     value
+}
+
+#[cfg(feature = "transport")]
+fn number(value: &Value) -> f64 {
+    let Bulk(Some(text)) = value else {
+        panic!("expected text number")
+    };
+    std::str::from_utf8(text).unwrap().parse::<f64>().unwrap()
+}
+
+#[cfg(feature = "transport")]
+fn close(value: &Value, expected: f64, tolerance: f64) {
+    let actual = number(value);
+    assert!(
+        (actual - expected).abs() < tolerance,
+        "{actual} vs {expected}"
+    );
 }

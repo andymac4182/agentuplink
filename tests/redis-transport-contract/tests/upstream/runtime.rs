@@ -578,3 +578,40 @@ async fn simple_commands() {
         );
     }
 }
+
+// Pin the reason for excluding entire command families. If the fixture ever
+// gains a verb in this list, re-evaluate the corresponding upstream cases.
+#[cfg(not(feature = "transport"))]
+#[tokio::test(start_paused = true)]
+async fn excluded_verbs() {
+    let (io, mut peer) = duplex(256);
+    let lane = open(io);
+    for family in [
+        "GEOADD GEODIST GEOHASH GEOPOS GEORADIUS GEORADIUSBYMEMBER",
+        "VADD VCARD VDIM VEMB VGETATTR VINFO VLINKS VRANDMEMBER VREM VSETATTR VSIM",
+        "HOTKEYS CLUSTER ROLE",
+        "XACK XACKDEL XAUTOCLAIM XCFGSET XCLAIM XDEL XDELEX XGROUP XINFO XNACK XPENDING XREADGROUP XREVRANGE XTRIM",
+        "BF.ADD BF.CARD BF.EXISTS BF.INFO BF.INSERT BF.MADD BF.MEXISTS BF.RESERVE BF.SCANDUMP BF.LOADCHUNK",
+        "JSON.ARRAPPEND JSON.ARRINDEX JSON.ARRINSERT JSON.ARRLEN JSON.ARRPOP JSON.ARRTRIM JSON.CLEAR JSON.DEBUG JSON.DEL JSON.FORGET JSON.GET JSON.MERGE JSON.MGET JSON.MSET JSON.NUMINCRBY JSON.NUMMULTBY JSON.OBJKEYS JSON.OBJLEN JSON.RESP JSON.SET JSON.STRAPPEND JSON.STRLEN JSON.TOGGLE JSON.TYPE",
+        "FT.CREATE FT.SEARCH FT.INFO FT.DROPINDEX",
+    ] {
+        for verb in family.split_ascii_whitespace() {
+            let call = args(&format!("{verb} x"));
+            assert_eq!(
+                lane.query_before(&call, end()).await,
+                Err(Error::NotDispatched),
+                "{verb}"
+            );
+            assert_eq!(
+                pipeline(&lane, &[args("SET x y"), call]).await,
+                Err(Error::NotDispatched),
+                "{verb}"
+            );
+        }
+    }
+    let (reply, ()) = tokio::join!(command(&lane, "PING"), async {
+        receive(&mut peer, PING).await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+    });
+    assert_eq!(reply, Ok(Simple(b"PONG".to_vec())));
+}

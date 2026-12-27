@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:14:45+10:00
+Last updated: 2026-12-27T20:23:37+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5830,3 +5830,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T19:57:18+10:00 | REDIS-RS-01 | script and runtime coverage | Added [runtime](../tests/redis-transport-contract/upstream/cases/runtime.cases), [script](../tests/redis-transport-contract/upstream/cases/scripts.cases) and [cache](../tests/redis-transport-contract/upstream/cases/cache.cases) decisions. At 50c43c08 plus changes, 73 transport and 52 Twin checks passed, including stalled writes, cancellation, competing large frames and real script errors after a write. Standalone strict Clippy and fmt passed. Unsupported subscription delivery and client cache behavior remain excluded. |
 | 2026-12-27T20:08:10+10:00 | REDIS-RS-01 | setup and single-server projections | Added [connection and ACL](../tests/redis-transport-contract/upstream/cases/setup.cases) and [topology decisions](../tests/redis-transport-contract/upstream/cases/topology.cases). 85 transport and 58 Twin tests passed on 5ba16b69 plus changes. Subsequent INFO and two-key script checks passed on each. The [certificate test](../crates/redis-transport/tests/upstream_tls.rs) passed with and without a matching ACL user and included a two-key MGET. Strict transport and standalone Clippy passed before the final pair additions. No cluster or Sentinel acceptance claim. Repeat with the full mapping. |
 | 2026-12-27T20:14:45+10:00 | REDIS-RS-01 | value and conversion decisions | Added [value cases](../tests/redis-transport-contract/upstream/cases/types.cases). Mapped 1,143 of 1,496 rows. At 18317c46 plus changes, 89 transport and 62 Twin cases passed with strict Clippy for both selections. Borrowed and owned responses retained binary and nested values across a subsequent reply. Checked integer and decimal text boundaries separately from unavailable typed conversion APIs. |
+| 2026-12-27T20:23:37+10:00 | REDIS-RS-01 | geospatial, vector and HOTKEYS coverage | Added [62 decisions](../tests/redis-transport-contract/upstream/cases/specialized.cases). Local strict Clippy and 100 transport and 63 Twin checks passed on 74222192 plus changes. Verified single-slot HOTKEYS on a dedicated, isolated loopback Redis after correcting the expected RESP2 single-slot shape. No multi-primary routing claim. Twin rejects these command families before dispatch. 291 source rows remain. |
