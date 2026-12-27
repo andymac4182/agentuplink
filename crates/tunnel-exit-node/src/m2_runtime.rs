@@ -17420,6 +17420,65 @@ mod tests {
         assert!(!actor.has_pre_quiesce_forgets(), "a rotation can go on");
     }
 
+    /// With a full writer the FORGET can't send that ACK. The next deadline
+    /// tick does, and the rotation goes on: one tick later, never stuck.
+    #[tokio::test]
+    async fn a_forget_behind_a_full_writer_holds_a_rotation_for_one_tick() {
+        let (stream, final_state) = test_stream_with_owner_forget_proof(1);
+        let received = stream
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .recv_contiguous();
+        let (mut actor, key, mut carrier, _control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let (attempt, _candidate_key, mut candidate) =
+            c274_prepare_rotation(&mut actor, "full").await;
+        let mut forget = http_forget_for(1, final_state);
+        forget.operation_id.clone_from(&stream.operation_id);
+        actor.streams.insert(1, stream);
+        actor.defer_ack(&key, 1, received).unwrap();
+        while actor.active.tx.try_send(CarrierCommand::Barrier).is_ok() {}
+        actor
+            .handle_control(ControlMessage::StreamForget(forget))
+            .await
+            .unwrap();
+        assert!(actor.pending_forgets[&1].proof.pending());
+        actor
+            .handle_control(ControlMessage::RotateQuiesce(RotateQuiesce {
+                message_id: "full-quiesce".to_owned(),
+                reply_to: "c274-full-prepare".to_owned(),
+                attempt,
+                roster: tunnel_protocol::rotation_control::StreamRoster::new("full", vec![]),
+                remaining_ms: 5_000,
+            }))
+            .await
+            .unwrap();
+        while carrier.try_recv().is_ok() {}
+
+        // Room alone moves nothing: writes are frozen by now.
+        assert_eq!(
+            actor.progress_pending_outputs().await.unwrap(),
+            WriterWait::Idle
+        );
+        assert!(carrier.try_recv().is_err());
+        assert!(!actor.quiesce.barrier_queued());
+
+        // What one deadline tick does, in its order.
+        actor.flush_pending_carrier_controls().unwrap();
+        actor.apply_pending_quiesce().unwrap();
+        assert!(!actor.quiesce.barrier_queued());
+        actor.retry_pending_forget_barriers().unwrap();
+        assert!(matches!(carrier.try_recv(), Ok(CarrierCommand::Frame(_))));
+        assert!(matches!(carrier.try_recv(), Ok(CarrierCommand::Barrier)));
+        actor.handle_barrier_complete(&key).unwrap();
+        if matches!(candidate.try_recv(), Ok(CarrierCommand::Barrier)) {
+            let candidate_key = actor.candidate.as_ref().unwrap().key.clone();
+            actor.handle_barrier_complete(&candidate_key).unwrap();
+        }
+        assert!(!actor.has_pre_quiesce_forgets());
+        assert!(actor.quiesce.barrier_queued(), "the rotation goes on");
+    }
+
     /// Retain a proof-pending FORGET for `stream_id`: the owner's control
     /// message has arrived, the owner's final data-channel ACK for the
     /// connector's FIN has not. Returns the actor, the carrier key and the
