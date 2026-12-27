@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:24:27+10:00
+Last updated: 2026-12-27T20:35:05+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -1869,7 +1869,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-HEALTH-01 | [ ] Check exit registration and candidate cancellation, WebSocket and capsule shutdown, tenant drains, peer forwarding, adapter cancellation, response framing and upload reservations. | implemented awaiting verification | codex-martin | Local component results below. Workspace checks and full networking acceptance remain open. | — |
 | AU-REDIS-DRIVER-01 | [x] Release queue space for a cancellation that shares a notification with an earlier collection. | verified local | codex-kookaburra | [Client checks](testing.md#shared-redis-driver-schedules). On the fixed driver the full queue waiter woke while the head still owed a reply. Dropping a drain preserved its marker. | 2026-12-27T20:20:07+10:00 |
 | AU-REDIS-DRIVER-02 | [x] Wake capacity waiters on driver drop and refund failed publication. | verified local | codex-kookaburra | [Client checks](testing.md#shared-redis-driver-schedules). Driver drop closes admission. Both blocked callers woke with no clock advance. Failed publication returned the complete command and byte reservation. | 2026-12-27T20:24:27+10:00 |
-| AU-REDIS-DRIVER-03 | [ ] Decide deadlines and withdrawal for each request in a batch. | in progress | codex-kookaburra | Force expiry between requests and withdrawal at dispatch. Check wire order, outcomes and no replay across both sides of the decision. | — |
+| AU-REDIS-DRIVER-03 | [x] Decide deadlines and withdrawal for each request in a batch. | verified local | codex-kookaburra | [Client checks](testing.md#shared-redis-driver-schedules). Each dispatch has a fresh deadline sample and an atomic choice between withdrawal and hand-off. Grouped replies stay aligned even when the caller leaves. | 2026-12-27T20:35:05+10:00 |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
 Workspace formatting and strict all-targets Clippy for the eight named crates passed.
@@ -5824,3 +5824,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:12:35+10:00 | AU-REDIS-DRIVER-01, AU-REDIS-DRIVER-02, AU-REDIS-DRIVER-03 | new scope | Rhea identified three shared Redis driver schedules at `9fc1ca3f`. Reproduce each on the driver before fixing it. Local client checks only. AU-FORMAL-01 remains open for separate correspondence work. |
 | 2026-12-27T20:20:07+10:00 | AU-REDIS-DRIVER-01 | first completion | The regression failed at `9fc1ca3f` with C retaining its reservation. Checking abandonment on collection restored both limits before any reply or deadline. On the patch, macOS arm64, Rust 1.100.1, client fmt and strict all-target Clippy passed, 61 default tests passed and six loopback cases were ignored. [Commands and scope](testing.md#shared-redis-driver-schedules). |
 | 2026-12-27T20:24:27+10:00 | AU-REDIS-DRIVER-02 | first completion | At `7215ecfb` the first waiter missed both owner shutdowns and a second publication remained pending. All three regressions passed on the patch, including the unsent and unanswered outcome checks. Client fmt, strict all-target Clippy and 64 default tests passed on macOS arm64 with Rust 1.100.1. Six loopback cases ignored. [Commands and scope](testing.md#shared-redis-driver-schedules). |
+| 2026-12-27T20:35:05+10:00 | AU-REDIS-DRIVER-03 | first completion | With the tests at `dc0ea661` the expired group and withdrawn write reached the peer. The fixed driver passed the three deadline boundaries, withdrawal in either order, reuse and driver loss before the first write. On macOS arm64 with Rust 1.100.1, client fmt, the default library check, strict all-target Clippy and 68 default tests passed. Six loopback cases ignored. [Commands and scope](testing.md#shared-redis-driver-schedules). |

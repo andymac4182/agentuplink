@@ -1031,6 +1031,7 @@ root with Rust 1.100.1 and a fresh, dedicated `CARGO_TARGET_DIR`.
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
 export CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1
 cargo --locked fmt -p redis-transport -- --check
+cargo check --locked -j 1 -p redis-transport --lib
 cargo clippy --locked -j 1 -p redis-transport --all-targets -- -D warnings
 cargo test --locked -j 1 -p redis-transport --lib shared::schedules
 cargo test --locked -j 1 -p redis-transport
@@ -1051,9 +1052,26 @@ cargo test --locked -j 1 -p redis-transport
   Closing just the receiver also exposed a reservation leak on the second
   failed publication. Both attempts must now return immediately. The
   silence and malformed-reply tests check the original cause after close.
+- **AU-REDIS-DRIVER-03** advances the paused clock during the first
+  request and checks a group of two writes one nanosecond before, at and
+  one nanosecond after its deadline. At `dc0ea661` the peer received 70
+  bytes at equality instead of the two live commands' 28. Withdrawing
+  between the abandonment check and dispatch also let a write through
+  (35 bytes instead of 14). The tests check the exact frames and the
+  following caller's reply in both orders.
 
-These component checks leave the relay setting off by default. Formal
-correspondence, wider network acceptance and hosted CI remain separate.
+The driver samples the clock for each request immediately before its
+atomic dispatch attempt. A sample at or after the deadline returns
+`TimedOut / Queue / No`. The first transition from waiting to withdrawn
+or sent wins. After dispatch, cancellation or timeout leaves the entire
+group's reply positions in order. Losing the driver then gives
+`Closed / Reply / Unknown` even before the first socket write. The
+driver never retries an ambiguous request.
+
+These component checks leave the relay setting off by default. They do
+not close AU-FORMAL-01. The existing [word tests](../crates/redis-transport/loom/tests/words.rs)
+assume both callers are visible to the sweep and check hand-off without
+a competing withdrawal. Wider network acceptance and hosted CI remain separate.
 
 ## Frame parsing and transport conformance
 
