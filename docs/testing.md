@@ -158,8 +158,11 @@ one word that it doesn't know. `scripts/published-exits-verify.py` runs the
 programs of published versions against today's relay, 20 of each version over
 WebSocket, HTTP/2 and HTTP/3. While they join, Redis falls silent four times,
 and the relay stops, dies or loses six devices. Afterwards each exit has to
-answer a call and none may have ended. It takes about three minutes, and its
-first lines say how to build what it needs.
+answer a call and none may have ended. It also counts the exits that it caught
+between WELCOME and DATA_READY, by what they said (`caught`) or because they had
+opened their data socket and heard nothing on it (`waited`), and fails when
+there was none of a version: such a run proves nothing. It takes about three
+minutes, needs Linux, and its first lines say how to build what it needs.
 
 Run it before a release, and for any change to what the relay says to an exit
 or to when it closes a socket. Take the versions of the running servers, which
