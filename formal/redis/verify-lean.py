@@ -12,6 +12,7 @@ SOURCES = Path(__file__).resolve().parent / "lean"
 THEOREMS = {
     "Lifecycle": "deadline oneStep accounting atMostOnce classification terminalStable",
     "Credit": "restore preserve conservation fromEmpty refusedAfterClose",
+    "Reuse": "withdrawHint staleHarmless drainBlocksReuse noReadmission",
     "Wire": (
         "expiryPreservesDebt appendAssoc appendEmpty enqueue oneStep fifo closed "
         "unasked drainHead lateCannotReachNext"
@@ -41,10 +42,20 @@ def verify(lean, source, *, reject=None):
     print(f"{source.name} passed with {len(expected)} axiom-free theorems", flush=True)
 
 
+def mutation(lean, name, old, new, reject):
+    source = (SOURCES / f"{name}.lean").read_text()
+    if source.count(old) != 1:
+        raise SystemExit(f"Missing or ambiguous mutation site in {name}")
+    with tempfile.TemporaryDirectory(prefix="redis-lean-") as temp:
+        mutant = Path(temp) / f"{name}.lean"
+        mutant.write_text(source.replace(old, new))
+        verify(lean, mutant, reject=reject)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools", type=Path, help="Directory populated by install.sh")
-    parser.add_argument("--negative", action="store_true", help="Also require the mutation to fail")
+    parser.add_argument("--negative", action="store_true", help="Also require both mutations to fail")
     args = parser.parse_args()
     lean = args.tools.resolve() / "lean/bin/lean"
     os.environ.pop("LEAN_PATH", None)
@@ -59,14 +70,11 @@ def main():
         verify(lean, SOURCES / f"{name}.lean")
     if args.negative:
         # A connection that requeues an ambiguous write would permit replay.
-        source = (SOURCES / "Lifecycle.lean").read_text()
-        original = "(drainingTimeout, .finish .uncertain)"
-        if source.count(original) != 1:
-            raise SystemExit("Missing or ambiguous mutation site")
-        with tempfile.TemporaryDirectory(prefix="redis-lean-") as temp:
-            mutant = Path(temp) / "Replay.lean"
-            mutant.write_text(source.replace(original, "(waiting, .finish .uncertain)"))
-            verify(lean, mutant, reject="case sent.timeout")
+        mutation(lean, "Lifecycle", "(drainingTimeout, .finish .uncertain)",
+                 "(waiting, .finish .uncertain)", "case sent.timeout")
+        # Treat a stale hint as authority to remove a fresh live owner.
+        mutation(lean, "Reuse", "    | .withdrawn => ⟨s.epoch, retire k⟩",
+                 "    | .live | .withdrawn => ⟨s.epoch, retire k⟩", "Event.hint :: rest")
 
 
 if __name__ == "__main__":

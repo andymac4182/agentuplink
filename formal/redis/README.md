@@ -31,19 +31,24 @@ local to the run and must stay in place until all checks finish.
 
 The Lean files are executable specifications. The correspondence to Rust is
 manual. The checker requires an empty `#print axioms` report for every named
-theorem and treats warnings as errors. The negative run changes a copy so an
-expired dispatched request returns to the waiting queue. The one-step audit
-must fail specifically for that transition.
+theorem and treats warnings as errors. Two controls change private copies.
+Requeuing a timed-out dispatched request must break lifecycle accounting.
+Letting a stale hint retire a live owner must break the reuse proof.
 
 | Specification | Rust correspondence and guarantee |
 | --- | --- |
 | [Lifecycle](lean/Lifecycle.lean) | One submission from admission through `Driver::gather` or `Request::commit_at`, expiry, receiver loss, a final frame or disconnect. For any finite event list the independent emission counts agree with the phase. At most one admission, handoff and terminal outcome occur. A terminal outcome survives any suffix. A pre-dispatch timeout is unsent, a dispatched timeout is uncertain, including a final frame sampled exactly at the deadline. Withdrawal records the caller leaving, without promising a notification to that caller. |
 | [Credit](lean/Credit.lean) | Transport `Taken` charges commands and bytes, with zero caller charge in this abstraction. Twin `Capacity` charges one item, encoded bytes and a caller slot. A queue return and a later slot return are separate events. At every legal prefix, each charge total equals returned plus held and held never exceeds its limit. A closed gate rejects future admissions even after refunds. |
+| [Reuse](lean/Reuse.lean) | Twin `Driver::withdraw`, `Deadlines::disarm`, `remove` and `vacant`. A waiting index can be released on confirmed withdrawal. A dispatched index must survive until its debt is drained. Arbitrary stale hints and earlier owners' withdrawals leave a replacement live. After removal the old owner can never reoccupy the index. |
 | [Wire](lean/Wire.lean) | Transport `Owed.left` and optional parcel, Twin `replies`, `Target::Pipeline.count` and optional producer. Expiry detaches a consumer without deleting a physical position. Expanding grouped requests into one owner per reply commutes with every finite schedule of dispatch, expiry, complete frames and connection loss. Draining one group emits exactly one delivery for a live owner or none for an expired one, and leaves the suffix intact. An observed unsolicited frame ends the connection. |
 | [Script](lean/Script.lean) | `Shared::script` and Twin `Call::use_source`. A hash call may fall back to source once, only on a complete top-level Redis `NOSCRIPT`. An unknown result never authorizes another attempt. |
 
 A submission has a fresh logical identity, distinct from a reusable storage
-index. A script fallback is a separate submission. Assume genuine cache misses
+index. Reuse labels successive owners with a logical epoch. The Rust bitmap
+stores only an index and the waiting or active bit. The argument assumes each
+withdrawal marks its own `Cell`, the driver checks the current owner's flag,
+and only the driver removes an active slot after the last frame or on close.
+A script fallback is a separate submission. Assume genuine cache misses
 before any script effect, one ordered RESP2 reply per command, correct
 identification of complete frames, and only owned credits returned. The model
 samples deadlines at the driver's decisions, treats dispatch as possible
