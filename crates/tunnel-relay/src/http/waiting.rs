@@ -104,7 +104,7 @@ impl WaitRefusal {
 }
 
 /// Who waits.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct Caller {
     pub(super) tenant: Uuid,
     pub(super) principal: Uuid,
@@ -146,6 +146,8 @@ pub(super) struct Waiters {
     passed_over: HashSet<OwnerScope>,
     /// Waiting calls of each tenant that has any.
     tenants: HashMap<Uuid, usize>,
+    /// The same for each caller.
+    callers: HashMap<Caller, usize>,
 }
 
 impl Waiters {
@@ -161,8 +163,9 @@ impl Waiters {
 
     /// Queue the call on each exit that has room, or refuse it at once.
     ///
-    /// Where callers share an exit, they share its waiting places too, so the
-    /// calls of one cannot fill the queue for the others.
+    /// Where callers share an exit, they share its waiting places too, and
+    /// those of their tenant, so the calls of one cannot fill either for the
+    /// others.
     pub(super) fn join(&mut self, mut wait: Wait, limits: WaitLimits, shared: bool) {
         let Caller { tenant, principal } = wait.caller;
         // A caller that left before now may already have been counted out.
@@ -173,7 +176,13 @@ impl Waiters {
         let waiting = self.tenants.get(&tenant).copied().unwrap_or_default();
         let refusal = if self.calls.len() >= limits.relay {
             Some(WaitRefusal::RelayQueueFull)
-        } else if waiting >= limits.per_tenant {
+        } else if waiting >= limits.per_tenant
+            || shared
+                && !crate::config::caller_may_wait(
+                    self.callers.get(&wait.caller).copied().unwrap_or_default(),
+                    limits.per_tenant - waiting,
+                )
+        {
             Some(WaitRefusal::TenantQueueFull)
         } else {
             None
@@ -203,6 +212,7 @@ impl Waiters {
                 .or_default()
                 .push_back((id, principal));
         }
+        *self.callers.entry(wait.caller).or_default() += 1;
         self.calls.insert(id, wait);
         self.tenants.insert(tenant, waiting + 1);
     }
@@ -225,6 +235,12 @@ impl Waiters {
             *waiting = waiting.saturating_sub(1);
             if *waiting == 0 {
                 self.tenants.remove(&call.caller.tenant);
+            }
+        }
+        if let Some(waiting) = self.callers.get_mut(&call.caller) {
+            *waiting = waiting.saturating_sub(1);
+            if *waiting == 0 {
+                self.callers.remove(&call.caller);
             }
         }
         for &exit in &call.exits {
@@ -905,5 +921,42 @@ mod tests {
         }
         until(|| async { registry.tracked_scopes().await <= 1 }).await;
         assert_eq!(registry.in_flight(exit(1)).await, 0);
+    }
+
+    /// A tenant has waiting places for two exits. One caller that waits for
+    /// three full ones leaves some of them to the tenant's others.
+    #[tokio::test(start_paused = true)]
+    async fn one_caller_cannot_take_all_waiting_places_of_its_tenant() {
+        let registry = ScopedAdmission::shared(16, 16);
+        let mut held = Vec::new();
+        for device in 1..=3 {
+            for principal in 1..=16 {
+                let permit = registry.try_acquire(exit(device), id(principal)).await;
+                held.push(permit.expect("a place"));
+            }
+        }
+        let queue = |principal, device| {
+            let call = Arc::clone(&registry);
+            async move {
+                let deadline = Instant::now() + MAX_WAIT;
+                let who = caller(TENANT, principal);
+                call.wait(who, vec![id(device)], id(9), None, deadline)
+                    .await
+                    .err()
+            }
+        };
+        let mut waiting = Vec::new();
+        for place in 1..=30 {
+            waiting.push(tokio::spawn(queue(100, 1 + place as u128 % 3)));
+            until(|| async { registry.waiting().await == place }).await;
+        }
+        assert_eq!(queue(100, 1).await, Some(WaitRefusal::TenantQueueFull));
+        waiting.push(tokio::spawn(queue(200, 1)));
+        until(|| async { registry.waiting().await == 31 }).await;
+        // A waiting call that ends gives its caller the place back.
+        for call in waiting {
+            assert_eq!(call.await.unwrap(), Some(WaitRefusal::TimedOut));
+        }
+        assert_eq!(queue(100, 1).await, Some(WaitRefusal::TimedOut));
     }
 }

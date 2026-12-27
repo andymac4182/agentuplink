@@ -150,6 +150,8 @@ struct View {
     rising: bool,
     /// It runs as many calls as it may.
     full: bool,
+    /// Connected to this relay.
+    here: bool,
     standing: Standing,
 }
 
@@ -164,6 +166,8 @@ enum Standing {
     /// second, may try it again.
     Bad {
         due: bool,
+        /// A call tries it now.
+        trying: bool,
     },
 }
 
@@ -342,8 +346,10 @@ impl ExitLoad {
         let bad = silence > self.patience() || (recent && self.failing.load(Relaxed) > WHOLE / 2);
         let standing = if bad {
             let rested = !within(&self.tried_at, self.rest());
+            let trying = self.trying.load(Relaxed);
             Standing::Bad {
-                due: rested && !self.trying.load(Relaxed),
+                due: rested && !trying,
+                trying,
             }
         } else if here || told {
             Standing::Good
@@ -360,6 +366,7 @@ impl ExitLoad {
             fits: self.fits.load(Relaxed),
             rising: self.rising.load(Relaxed),
             full: open >= places,
+            here,
             standing,
         }
     }
@@ -610,7 +617,7 @@ impl Loads {
     }
 
     /// The members in the order in which the call should ask for a place, and
-    /// whether the call then finds out about its exit. `members` are in turn.
+    /// what is known of each. `members` are in turn.
     ///
     /// 1. The members of this relay that are due for a new try, of which the
     ///    call gets the first with a free place.
@@ -626,7 +633,7 @@ impl Loads {
         tenant: Uuid,
         service: Uuid,
         members: &[Member],
-    ) -> Vec<(Uuid, bool)> {
+    ) -> Vec<(Uuid, Known)> {
         let mut good_here = Vec::new();
         let mut good_there = Vec::new();
         let mut unknown = Vec::new();
@@ -649,7 +656,7 @@ impl Loads {
                     good_there.push((device, view));
                 }
                 Standing::Unknown { free: false } => unknown.push((device, view)),
-                Standing::Bad { due: true } if here => due.push((device, view)),
+                Standing::Bad { due: true, .. } if here => due.push((device, view)),
                 Standing::Bad { .. } => bad.push((device, view)),
             }
         }
@@ -707,7 +714,17 @@ impl Loads {
         order.append(&mut bad);
         order
             .into_iter()
-            .map(|(device, view)| (device, !matches!(view.standing, Standing::Good)))
+            .map(|(device, view)| {
+                let known = match view.standing {
+                    Standing::Good => Known::Good,
+                    Standing::Unknown { .. } => Known::Unknown,
+                    // Another relay's exit is never due here.
+                    Standing::Bad { due: true, .. } if view.here => Known::Due,
+                    Standing::Bad { trying: true, .. } => Known::Tried,
+                    Standing::Bad { .. } => Known::Silent,
+                };
+                (device, known)
+            })
             .collect()
     }
 }
@@ -753,6 +770,26 @@ fn overloaded(here: &View, there: &View, places: u32, more: bool) -> bool {
     let slack = if more { PART + fits / 8 } else { 0 };
     let waits = all.saturating_add(PART) > fits.saturating_add(slack);
     waits && dearer(fits, fits.saturating_add(all))
+}
+
+/// What this relay knows of an exit for a new call. The call finds out more,
+/// unless it is [`Known::Good`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Known {
+    Good,
+    Unknown,
+    /// It fails or is silent, and this call finds out whether it still does.
+    Due,
+    /// Another call finds that out now.
+    Tried,
+    /// It fails or is silent, and it is not its time to be tried.
+    Silent,
+}
+
+impl Known {
+    pub(super) fn may_answer(self) -> bool {
+        matches!(self, Self::Good | Self::Unknown)
+    }
 }
 
 /// The call finds out about an exit, see [`Loads::order`].

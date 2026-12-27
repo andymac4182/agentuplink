@@ -35,7 +35,7 @@ impl Relay {
         }
     }
 
-    fn order(&mut self) -> Vec<(Uuid, bool)> {
+    fn order(&mut self) -> Vec<(Uuid, Known)> {
         self.loads.order(TENANT, SERVICE, &self.members)
     }
 
@@ -51,9 +51,9 @@ impl Relay {
 
     /// Choose and start a call, as the admission task does.
     fn call(&mut self) -> (Uuid, Arc<CallWatch>) {
-        let (exit, tries) = self.order()[0];
+        let (exit, known) = self.order()[0];
         let call = self.to(exit);
-        if tries {
+        if known != Known::Good {
             finds_out(Some(&call));
         }
         (exit, call)
@@ -309,7 +309,7 @@ async fn a_slow_service_is_not_silent() {
     // Four times as long as usual is. One call then finds out.
     advance(700 * MS).await;
     let first = relay.order()[0];
-    assert_eq!(first, (HERE, true));
+    assert_eq!(first, (HERE, Known::Due));
     let _try = relay.call();
     assert_eq!(relay.first(), THERE);
 }
@@ -364,7 +364,7 @@ async fn news_counts_for_a_second_and_only_the_newest_from_the_present_owner() {
     assert_eq!(relay.first(), HERE);
     advance(1_001 * MS).await;
     let there = relay.order().into_iter().find(|(exit, _)| *exit == THERE);
-    assert_eq!(there, Some((THERE, true)), "old news is none");
+    assert_eq!(there, Some((THERE, Known::Unknown)), "old news is none");
 }
 
 /// The busiest of three never wins, and the others share what crosses, so a
@@ -532,9 +532,9 @@ async fn a_service_that_fails_does_not_move_the_calls_to_another() {
     }
     relay.told(THERE, 0);
     assert_eq!(relay.first(), HERE);
-    assert_eq!(relay.order(), [(HERE, false), (THERE, false)]);
+    assert_eq!(relay.order(), [(HERE, Known::Good), (THERE, Known::Good)]);
     let failing = relay.loads.order(TENANT, other.service, &members);
-    assert_eq!(failing[0], (HERE, true), "one call finds out");
+    assert_eq!(failing[0], (HERE, Known::Due), "one call finds out");
     finds_out(Some(&relay.loads.begin_any(other)));
     let failing = relay.loads.order(TENANT, other.service, &members);
     assert_eq!(failing[0].0, THERE);

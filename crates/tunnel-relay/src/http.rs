@@ -1017,63 +1017,68 @@ async fn run_scoped_admission(
         // A place for a call of `caller` to this service, or for a session.
         // `own` is the relay-wide permit that a new call has taken already and
         // one that waits has not.
-        let mut place = |scope: OwnerScope, service: Option<Uuid>, caller, own: usize| {
-            let exit = scopes
-                .entry(scope)
-                .or_insert_with(|| ExitPlaces::new(permits));
-            let open = permits.saturating_sub(exit.free.available_permits());
-            if open < permits
-                && open
-                    > relay
-                        .available_permits()
-                        .saturating_mul(OPEN_FOR_EACH_FREE_PERMIT)
-            {
-                short.set(true);
-                return Err(NoPlace::Exit);
-            }
-            if open < permits && shared && !exit.may_take(caller) {
-                return Err(NoPlace::Caller);
-            }
-            // The same rule for the relay's own permits. Without it a caller
-            // whose calls hang on a few exits holds them all, and the rule
-            // above then closes those exits to everyone (LOSS-08).
-            if open < permits
-                && shared
-                && !crate::config::caller_may_take(
-                    callers.held((scope.tenant_id, caller)),
-                    relay.available_permits().saturating_add(own),
-                )
-            {
-                short.set(true);
-                return Err(NoPlace::Caller);
-            }
-            let permit = Arc::clone(&exit.free)
-                .try_acquire_owned()
-                .map_err(|_| NoPlace::Exit)?;
-            let loads = loads.as_ref();
-            Ok(ScopedAdmissionPermit {
-                signal: Arc::clone(&signal),
-                permit: Some(permit),
-                caller: shared.then(|| exit.callers.count(caller)),
-                relay: RelayShare {
-                    _caller: shared.then(|| callers.count((scope.tenant_id, caller))),
-                    after_wait: None,
-                },
-                watch: loads.zip(service).and_then(|(loads, service)| {
-                    loads.begin(exit_load::Behind {
-                        exit: scope,
-                        service,
-                    })
-                }),
-                _session: loads
-                    .filter(|_| service.is_none())
-                    .and_then(|loads| loads.begin_session(scope)),
-            })
-        };
+        let mut place =
+            |scope: OwnerScope, service: Option<Uuid>, caller, own: usize, tries: bool| {
+                let exit = scopes
+                    .entry(scope)
+                    .or_insert_with(|| ExitPlaces::new(permits));
+                let open = permits.saturating_sub(exit.free.available_permits());
+                if open < permits
+                    && open
+                        > relay
+                            .available_permits()
+                            .saturating_mul(OPEN_FOR_EACH_FREE_PERMIT)
+                {
+                    short.set(true);
+                    return Err(NoPlace::Exit);
+                }
+                // One call at a time finds out whether a service of an exit answers
+                // again. Its caller's share may be calls that hang there. The
+                // services share the exit's places, so the last one stays free.
+                let tries = tries && exit.free.available_permits() > 1;
+                if open < permits && shared && !tries && !exit.may_take(caller) {
+                    return Err(NoPlace::Caller);
+                }
+                // The same rule for the relay's own permits. Without it a caller
+                // whose calls hang on a few exits holds them all, and the rule
+                // above then closes those exits to everyone (LOSS-08).
+                if open < permits
+                    && shared
+                    && !crate::config::caller_may_take(
+                        callers.held((scope.tenant_id, caller)),
+                        relay.available_permits().saturating_add(own),
+                    )
+                {
+                    short.set(true);
+                    return Err(NoPlace::Caller);
+                }
+                let permit = Arc::clone(&exit.free)
+                    .try_acquire_owned()
+                    .map_err(|_| NoPlace::Exit)?;
+                let loads = loads.as_ref();
+                Ok(ScopedAdmissionPermit {
+                    signal: Arc::clone(&signal),
+                    permit: Some(permit),
+                    caller: shared.then(|| exit.callers.count(caller)),
+                    relay: RelayShare {
+                        _caller: shared.then(|| callers.count((scope.tenant_id, caller))),
+                        after_wait: None,
+                    },
+                    watch: loads.zip(service).and_then(|(loads, service)| {
+                        loads.begin(exit_load::Behind {
+                            exit: scope,
+                            service,
+                        })
+                    }),
+                    _session: loads
+                        .filter(|_| service.is_none())
+                        .and_then(|loads| loads.begin_session(scope)),
+                })
+            };
         // Serve waiting calls first. A slot that none of them needs is then
         // free for the request below.
         waiters.serve(&mut turns, |call, caller| {
-            place(call.exit, Some(call.service), caller, 0)
+            place(call.exit, Some(call.service), caller, 0, false)
         });
         match request {
             None
@@ -1083,10 +1088,11 @@ async fn run_scoped_admission(
             // A new call never takes a slot ahead of one that is waiting for
             // it. One whose caller holds its share does not wait for this one.
             Some(ScopedAdmissionRequest::Group(turn)) => {
-                turns.reserve(turn, local_first, |call, caller| {
-                    (!waiters.waits_for(call.exit))
-                        .then(|| place(call.exit, Some(call.service), caller, 1).ok())
-                        .flatten()
+                turns.reserve(turn, local_first, |call, caller, tries| {
+                    if waiters.waits_for(call.exit) {
+                        return Err(NoPlace::Exit);
+                    }
+                    place(call.exit, Some(call.service), caller, 1, tries)
                 });
             }
             Some(ScopedAdmissionRequest::Wait(wait)) => waiters.join(wait, waits, shared),
@@ -1097,7 +1103,7 @@ async fn run_scoped_admission(
                 reply,
             }) => {
                 let permit = (!waiters.waits_for(scope))
-                    .then(|| place(scope, service, caller, 1).ok())
+                    .then(|| place(scope, service, caller, 1, false).ok())
                     .flatten();
                 // A caller that left drops the permit with the reply, which
                 // releases it and marks its entry for reclaim.
@@ -1122,7 +1128,7 @@ async fn run_scoped_admission(
             }
         }
         waiters.serve(&mut turns, |call, caller| {
-            place(call.exit, Some(call.service), caller, 0)
+            place(call.exit, Some(call.service), caller, 0, false)
         });
     }
 }

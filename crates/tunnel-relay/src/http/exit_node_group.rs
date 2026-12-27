@@ -21,9 +21,9 @@ use tunnel_catalog::{
 use uuid::Uuid;
 
 use super::{
-    HttpState, OwnerRoute, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
+    HttpState, NoPlace, OwnerRoute, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
     ScopedAdmissionRequest, catalog_error, error_response,
-    exit_load::{self, Behind, Loads, Member},
+    exit_load::{self, Behind, Known, Loads, Member},
     failure_outcome,
     forward::{connects, forwards_workload, proxy_group_capability_matches},
     is_no_live_owner,
@@ -111,18 +111,20 @@ pub(super) struct Turn {
     tiers: [Vec<Uuid>; 2],
     /// Where the members are, with `local-first`.
     places: Vec<Member>,
-    /// The member that this call finds out about, if it gets that one.
-    finds_out: Vec<Uuid>,
+    /// What is known of the members that are not good.
+    doubts: Vec<(Uuid, Known)>,
+    /// The only member was chosen for this call before, as one that is due.
+    due: bool,
     reply: Reply,
 }
 
-/// What the call wants to know. It gets `None` when every exit is full.
+/// What the call wants to know. Without a place it gets the exits to wait for.
 enum Reply {
     /// The chosen exit and a place there.
-    Place(oneshot::Sender<Option<Selection>>),
-    /// The exit alone. Its place is free again at once, so that a caller who
-    /// is still to be checked never holds one.
-    Exit(oneshot::Sender<Option<Uuid>>),
+    Place(oneshot::Sender<Result<Selection, Vec<Uuid>>>),
+    /// The exit alone, and whether it is due. Its place is free again at once,
+    /// so that a caller who is still to be checked never holds one.
+    Exit(oneshot::Sender<Option<(Uuid, bool)>>),
 }
 
 impl Reply {
@@ -134,10 +136,13 @@ impl Reply {
     }
 
     /// Whether somebody has heard it.
-    fn send(self, selection: Option<Selection>) -> bool {
+    fn send(self, selection: Result<(Selection, Known), Vec<Uuid>>) -> bool {
         match self {
-            Self::Place(reply) => reply.send(selection).is_ok(),
-            Self::Exit(reply) => reply.send(selection.map(|it| it.device)).is_ok(),
+            Self::Place(reply) => reply.send(selection.map(|(it, _)| it)).is_ok(),
+            Self::Exit(reply) => {
+                let exit = selection.map(|(it, known)| (it.device, known == Known::Due));
+                reply.send(exit.ok()).is_ok()
+            }
         }
     }
 }
@@ -145,7 +150,8 @@ impl Reply {
 /// The outcome of one group selection.
 pub(super) enum Choice {
     Selected(Selection),
-    /// Every permitted exit is full. The call may wait for one of these.
+    /// No permitted exit has a place for this caller. The call may wait for one
+    /// of these.
     Full {
         scope: Scope,
         exits: Vec<Uuid>,
@@ -167,7 +173,8 @@ impl Turns {
             scope,
             tiers,
             places,
-            finds_out,
+            doubts,
+            due,
             ..
         } = turn;
         for tier in tiers {
@@ -176,10 +183,12 @@ impl Turns {
                 .filter_map(|device| places.iter().find(|it| it.device == device).copied())
                 .collect();
             tier.clear();
-            for (device, tries) in loads.order(scope.tenant, scope.service, &members) {
+            for (device, known) in loads.order(scope.tenant, scope.service, &members) {
                 tier.push(device);
-                if tries {
-                    finds_out.push(device);
+                match known {
+                    Known::Good => {}
+                    Known::Silent if *due => doubts.push((device, Known::Due)),
+                    known => doubts.push((device, known)),
                 }
             }
         }
@@ -210,10 +219,11 @@ impl Turns {
             tiers,
             reply,
             places: _,
-            finds_out,
+            doubts,
+            due: _,
         }: Turn,
         arranged: bool,
-        mut acquire: impl FnMut(Behind, Uuid) -> Option<ScopedAdmissionPermit>,
+        mut acquire: impl FnMut(Behind, Uuid, bool) -> Result<ScopedAdmissionPermit, NoPlace>,
     ) {
         if reply.is_closed() {
             return;
@@ -221,20 +231,38 @@ impl Turns {
         // Rotate each tier separately. A ready exit with a permit wins
         // over one waiting for capacity or handover. Selection finishes before
         // any OPEN or request body, so this cannot retry a dispatched call.
+        let known = |device: Uuid| {
+            let doubt = doubts.iter().find(|(it, _)| *it == device);
+            doubt.map_or(Known::Good, |(_, known)| *known)
+        };
+        // An exit that may answer has places, but the caller holds its share
+        // there. It had better wait for one than ask an exit that is silent.
+        let mut waits = false;
         let mut take = |device| {
+            let known = known(device);
+            if waits && matches!(known, Known::Silent | Known::Tried) {
+                return None;
+            }
             let call = Behind {
                 exit: OwnerScope::new(scope.tenant, device),
                 service: scope.service,
             };
-            let permit = acquire(call, scope.principal)?;
-            if finds_out.contains(&device) {
+            let permit = match acquire(call, scope.principal, known == Known::Due) {
+                Ok(permit) => permit,
+                Err(why) => {
+                    waits |= why == NoPlace::Caller && known.may_answer();
+                    return None;
+                }
+            };
+            if known != Known::Good {
                 exit_load::finds_out(permit.watch.as_ref());
             }
-            Some(Selection {
+            let selection = Selection {
                 device,
                 permit,
                 read: None,
-            })
+            };
+            Some((selection, known))
         };
         let selection = tiers.iter().find_map(|members| {
             if arranged {
@@ -244,11 +272,13 @@ impl Turns {
             }
         });
         let Some(selected) = selection else {
-            reply.send(None);
+            let mut exits = tiers.concat();
+            exits.retain(|&exit| !waits || known(exit).may_answer());
+            reply.send(Err(exits));
             return;
         };
-        let chosen = selected.device;
-        if !reply.send(Some(selected)) {
+        let chosen = selected.0.device;
+        if !reply.send(Ok(selected)) {
             // The dropped selection returns the permit.
             return;
         }
@@ -289,25 +319,26 @@ impl ScopedAdmission {
         scope: Scope,
         tiers: [Vec<Uuid>; 2],
         places: Vec<Member>,
+        due: bool,
     ) -> Result<Choice, Response> {
         if tiers[0].is_empty() {
             return Err(failure_outcome("DEVICE_OFFLINE", "not_dispatched"));
         }
-        let exits = tiers.concat();
         let (reply, answer) = oneshot::channel();
         self.requests()
             .send(ScopedAdmissionRequest::Group(Turn {
                 scope,
                 tiers,
                 places,
-                finds_out: Vec::new(),
+                doubts: Vec::new(),
+                due,
                 reply: Reply::Place(reply),
             }))
             .await
             .map_err(|_| unavailable())?;
         Ok(match answer.await.map_err(|_| unavailable())? {
-            Some(selection) => Choice::Selected(selection),
-            None => Choice::Full { scope, exits },
+            Ok(selection) => Choice::Selected(selection),
+            Err(exits) => Choice::Full { scope, exits },
         })
     }
 }
@@ -627,7 +658,7 @@ async fn select(
     let places = std::mem::take(&mut found.places);
     let mut choice = state
         .scoped_admission
-        .reserve_member(scope, found.tiers(), places)
+        .reserve_member(scope, found.tiers(), places, false)
         .await?;
     if let Choice::Selected(selection) = &mut choice {
         selection.read = take_read(&mut candidates, scope, selection.device);
@@ -682,7 +713,7 @@ pub(super) async fn identify(
         });
     if let Some(key) = key
         && let Some(list) = admission.kept_group(key).await
-        && let Some((device_id, places)) = pick(state, &list).await
+        && let Some((device_id, places, due)) = pick(state, &list).await
     {
         let since = AuthorityReadStart::here();
         let query = ServiceQuery::Device {
@@ -708,7 +739,7 @@ pub(super) async fn identify(
         let holds = read.is_some();
         if let Some(read) = read
             && let Ok(Choice::Selected(mut selection)) = admission
-                .reserve_member(list.scope, [vec![device_id], Vec::new()], places)
+                .reserve_member(list.scope, [vec![device_id], Vec::new()], places, due)
                 .await
         {
             selection.read = Some(read);
@@ -754,8 +785,9 @@ pub(super) async fn identify(
 /// Choose from a kept list, without taking a place: until it has been read
 /// afresh, this caller may no longer be allowed any. `None` when no exit has a
 /// free place; what the call is then told comes from a fresh read. With
-/// `local-first` it also says where the exit is.
-async fn pick(state: &HttpState, list: &GroupList) -> Option<(Uuid, Vec<Member>)> {
+/// `local-first` it also says where the exit is, and whether this call is the
+/// one that finds out whether it answers again.
+async fn pick(state: &HttpState, list: &GroupList) -> Option<(Uuid, Vec<Member>, bool)> {
     let checked = Some((&list.authorized, list.since));
     let inspect = |device| inspect_member(state, &list.consumer, list.scope, device, checked);
     let mut found = Candidates::inspect_read(&list.members, inspect)
@@ -768,7 +800,8 @@ async fn pick(state: &HttpState, list: &GroupList) -> Option<(Uuid, Vec<Member>)
         scope: list.scope,
         tiers,
         places: places.clone(),
-        finds_out: Vec::new(),
+        doubts: Vec::new(),
+        due: false,
         reply: Reply::Exit(reply),
     };
     state
@@ -777,9 +810,9 @@ async fn pick(state: &HttpState, list: &GroupList) -> Option<(Uuid, Vec<Member>)
         .send(ScopedAdmissionRequest::Group(turn))
         .await
         .ok()?;
-    let device = answer.await.ok().flatten()?;
+    let (device, due) = answer.await.ok().flatten()?;
     places.retain(|member| member.device == device);
-    Some((device, places))
+    Some((device, places, due))
 }
 
 /// Whether the fresh read of the chosen exit agrees with the list: the same
@@ -1115,7 +1148,7 @@ mod tests {
             scope: Scope,
             tiers: [Vec<Uuid>; 2],
         ) -> Result<Selection, Response> {
-            match self.reserve_member(scope, tiers, Vec::new()).await? {
+            match self.reserve_member(scope, tiers, Vec::new(), false).await? {
                 Choice::Selected(selection) => Ok(selection),
                 Choice::Full { .. } => Err(super::super::admission_limit_response(1)),
             }
@@ -1202,6 +1235,7 @@ mod tests {
                 group,
                 [vec![here, there], vec![]],
                 vec![place(here), place(there)],
+                false,
             )
         };
         let mut busy = Vec::new();
@@ -1218,6 +1252,249 @@ mod tests {
         // The busy one goes on once a call of its own has ended.
         busy.pop();
         assert!(matches!(choose(id(1)).await.unwrap(), Choice::Selected(_)));
+    }
+
+    /// Where callers share exits (M6-C915), two exits are silent and one answers.
+    /// A caller whose calls hang on the first exit has its share there. It still
+    /// finds out whether that one answers again, one call at a time, and so it
+    /// does for the second exit behind it. All its other calls go to the good one,
+    /// and wait for that one when they hold its share.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_at_its_share_tries_silent_exits_and_waits_for_good_ones() {
+        const SHARE: usize = 12;
+        let limits = crate::RelayLimits {
+            exit_groups: crate::config::ExitGroups::LocalFirst,
+            share_exit_between_callers: Some(true),
+            max_pending_operations: 1_024,
+            max_pending_operations_per_owner: 16,
+            ..crate::RelayLimits::default()
+        };
+        let relay = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+        let registry = ScopedAdmission::for_limits(&limits, relay);
+        let [first, second, good] = [id(11), id(12), id(13)];
+        let choose = async |exits: &[Uuid]| {
+            let place = |&device| Member {
+                device,
+                here: true,
+                epoch: 1,
+            };
+            let places = exits.iter().map(place).collect();
+            let tiers = [exits.to_vec(), vec![]];
+            let choice = registry.reserve_member(scope(), tiers, places, false);
+            choice.await.unwrap()
+        };
+        let chosen = async |exits: &[Uuid]| match choose(exits).await {
+            Choice::Selected(call) => call,
+            Choice::Full { .. } => panic!("no exit has a place"),
+        };
+        let answer = |call: &Selection| call.permit.watch.as_ref().unwrap().answered(false);
+        let mut hanging = Vec::new();
+        for _ in 0..SHARE {
+            hanging.push(chosen(&[first]).await);
+        }
+        assert!(matches!(choose(&[first]).await, Choice::Full { .. }));
+        hanging.push(chosen(&[second]).await);
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+
+        let all = [first, second, good];
+        // The due exits come in turn. Each gets one try and no more.
+        let tries = [chosen(&all).await, chosen(&all).await];
+        let mut tried = tries.each_ref().map(|call| call.device);
+        tried.sort_unstable();
+        assert_eq!(tried, [first, second]);
+        let mut busy = Vec::new();
+        for _ in 0..SHARE {
+            let call = chosen(&all).await;
+            assert_eq!(call.device, good);
+            answer(&call);
+            busy.push(call);
+        }
+        // Silent exits have places, but the call waits for the good one.
+        let Choice::Full { exits, .. } = choose(&all).await else {
+            panic!("a call went to a silent exit or past its caller's share");
+        };
+        assert_eq!(exits, [good]);
+        busy.pop();
+        assert_eq!(chosen(&all).await.device, good);
+        // Another second later it is no different, because the tries still hang.
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        busy.push(chosen(&all).await);
+        assert!(matches!(choose(&all).await, Choice::Full { .. }));
+        // The first exit answers again. The caller's share holds there too.
+        for call in hanging.iter().chain(&tries) {
+            if call.device == first {
+                answer(call);
+            }
+        }
+        assert!(matches!(choose(&[first]).await, Choice::Full { .. }));
+        hanging.retain(|call| call.device != first);
+        assert_eq!(chosen(&all).await.device, first);
+    }
+
+    /// A call that got its exit from a kept list asks for the place later. By
+    /// then the exit counts as tried, and yet this is the call that tries it.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_was_chosen_to_try_an_exit_does_so() {
+        let limits = crate::RelayLimits {
+            exit_groups: crate::config::ExitGroups::LocalFirst,
+            share_exit_between_callers: Some(true),
+            max_pending_operations: 1_024,
+            max_pending_operations_per_owner: 16,
+            ..crate::RelayLimits::default()
+        };
+        let relay = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+        let registry = ScopedAdmission::for_limits(&limits, relay);
+        let exit = id(11);
+        let member = Member {
+            device: exit,
+            here: true,
+            epoch: 1,
+        };
+        let choose =
+            |due| registry.reserve_member(scope(), [vec![exit], vec![]], vec![member], due);
+        let mut hanging = Vec::new();
+        while let Choice::Selected(call) = choose(false).await.unwrap() {
+            hanging.push(call);
+        }
+        assert_eq!(hanging.len(), 12);
+        // It was not chosen for a try, and the exit may still answer.
+        assert!(matches!(choose(true).await.unwrap(), Choice::Full { .. }));
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        let mut picks = Vec::new();
+        for _ in 0..2 {
+            let (reply, answer) = oneshot::channel();
+            let turn = Turn {
+                scope: scope(),
+                tiers: [vec![exit], vec![]],
+                places: vec![member],
+                doubts: Vec::new(),
+                due: false,
+                reply: Reply::Exit(reply),
+            };
+            let request = ScopedAdmissionRequest::Group(turn);
+            registry.requests().send(request).await.ok().unwrap();
+            picks.push(answer.await.unwrap());
+        }
+        assert_eq!(picks, [Some((exit, true)), None], "one call is chosen");
+        assert!(matches!(choose(false).await.unwrap(), Choice::Full { .. }));
+        assert!(matches!(choose(true).await.unwrap(), Choice::Selected(_)));
+    }
+
+    fn small() -> std::sync::Arc<ScopedAdmission> {
+        let limits = crate::RelayLimits {
+            exit_groups: crate::config::ExitGroups::LocalFirst,
+            share_exit_between_callers: Some(true),
+            max_pending_operations: 1_024,
+            max_pending_operations_per_owner: 16,
+            ..crate::RelayLimits::default()
+        };
+        let relay = std::sync::Arc::new(tokio::sync::Semaphore::new(limits.max_pending_operations));
+        ScopedAdmission::for_limits(&limits, relay)
+    }
+
+    async fn picked(registry: &ScopedAdmission, member: Member) -> Option<(Uuid, bool)> {
+        let (reply, answer) = oneshot::channel();
+        let turn = Turn {
+            scope: scope(),
+            tiers: [vec![member.device], vec![]],
+            places: vec![member],
+            doubts: Vec::new(),
+            due: false,
+            reply: Reply::Exit(reply),
+        };
+        let request = ScopedAdmissionRequest::Group(turn);
+        registry.requests().send(request).await.ok().unwrap();
+        answer.await.unwrap()
+    }
+
+    /// Many calls pick a silent exit while one read of the catalog takes five
+    /// seconds. One of them tries it.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_read_hands_out_one_try() {
+        let registry = small();
+        let member = Member {
+            device: id(11),
+            here: true,
+            epoch: 1,
+        };
+        let choose =
+            |due| registry.reserve_member(scope(), [vec![id(11)], vec![]], vec![member], due);
+        let mut hanging = Vec::new();
+        while let Choice::Selected(call) = choose(false).await.unwrap() {
+            hanging.push(call);
+        }
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        let mut picks = 0;
+        for _ in 0..50 {
+            picks += usize::from(picked(&registry, member).await == Some((id(11), true)));
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        }
+        let mut tries = Vec::new();
+        for _ in 0..picks {
+            if let Choice::Selected(call) = choose(true).await.unwrap() {
+                tries.push(call);
+            }
+        }
+        assert_eq!(tries.len(), 1);
+    }
+
+    /// A caller picks a silent exit and leaves. Another call tries it soon.
+    #[tokio::test(start_paused = true)]
+    async fn a_try_whose_caller_left_comes_back() {
+        let registry = small();
+        let member = Member {
+            device: id(11),
+            here: true,
+            epoch: 1,
+        };
+        let choose =
+            |due| registry.reserve_member(scope(), [vec![id(11)], vec![]], vec![member], due);
+        let mut hanging = Vec::new();
+        while let Choice::Selected(call) = choose(false).await.unwrap() {
+            hanging.push(call);
+        }
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        assert!(picked(&registry, member).await.is_some());
+        let mut waited = 0;
+        while picked(&registry, member).await.is_none() {
+            tokio::time::advance(std::time::Duration::from_millis(10)).await;
+            waited += 10;
+        }
+        assert!(waited <= 1_260);
+    }
+
+    /// Calls to six services of one exit hang. Their tries leave a place for
+    /// another caller of a service that works.
+    #[tokio::test(start_paused = true)]
+    async fn tries_of_many_services_leave_places_to_others() {
+        let registry = small();
+        let member = Member {
+            device: id(11),
+            here: true,
+            epoch: 1,
+        };
+        let choose = |service: u128, principal: u128| {
+            let mut scope = scope();
+            scope.service = id(service);
+            scope.principal = id(principal);
+            registry.reserve_member(scope, [vec![id(11)], vec![]], vec![member], false)
+        };
+        let mut hanging = Vec::new();
+        for call in 0..12 {
+            match choose(100 + call % 6, 1).await.unwrap() {
+                Choice::Selected(call) => hanging.push(call),
+                Choice::Full { .. } => panic!("its share"),
+            }
+        }
+        assert!(matches!(choose(200, 1).await.unwrap(), Choice::Full { .. }));
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        for service in 100..106 {
+            if let Choice::Selected(call) = choose(service, 1).await.unwrap() {
+                hanging.push(call);
+            }
+        }
+        let other = matches!(choose(200, 2).await.unwrap(), Choice::Selected(_));
+        assert!(other);
     }
 
     #[tokio::test]
@@ -1298,7 +1575,8 @@ mod tests {
                 scope: group,
                 tiers: [devices(), vec![id(13)]],
                 places: Vec::new(),
-                finds_out: Vec::new(),
+                doubts: Vec::new(),
+                due: false,
                 reply: Reply::Place(reply),
             }))
             .await
@@ -1401,7 +1679,7 @@ mod tests {
             };
             let places = exits.iter().map(place).collect();
             let tiers = [exits.to_vec(), vec![]];
-            match registry.reserve_member(scope(), tiers, places).await {
+            match registry.reserve_member(scope(), tiers, places, false).await {
                 Ok(Choice::Selected(call)) => call,
                 _ => panic!("some exit has a place"),
             }
