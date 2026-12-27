@@ -612,10 +612,17 @@ allowed_ports = [{ports}]
         command(Path::new("/bin/kill"), &["-s", signal, &id])
     }
 
+    pub fn relay_exit(&mut self, index: usize) -> Outcome<std::process::ExitStatus> {
+        self.relays[index]
+            .process
+            .take()
+            .ok_or_else(|| format!("relay {index} has no child process"))?
+            .wait()
+            .map_err(|error| format!("waiting for relay {index}: {error}"))
+    }
+
     pub fn wait_relay(&mut self, index: usize) {
-        if let Some(mut process) = self.relays[index].process.take() {
-            let _ = process.wait();
-        }
+        let _ = self.relay_exit(index);
     }
 
     pub fn is_running(&mut self, index: usize) -> bool {

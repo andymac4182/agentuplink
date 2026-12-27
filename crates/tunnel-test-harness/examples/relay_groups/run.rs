@@ -132,6 +132,15 @@ impl Options {
                 .filter(|it| !it.is_empty())
                 .map(PathBuf::from),
         };
+        if options.stop == "roll" {
+            if options.exits == 0 || (options.rps == 0 && options.users == 0) {
+                return Err("--stop roll requires exits and positive --rps or --users".to_owned());
+            }
+            // Only paced calls identify the group that received them.
+            if options.groups > 1 && options.rps == 0 {
+                return Err("rolling multiple groups requires positive --rps".to_owned());
+            }
+        }
         if given.is_empty()
             && options.groups > 0
             && options.held <= options.exits
@@ -392,6 +401,7 @@ struct Mark {
     out: u64,
     ended: u64,
     ready: u64,
+    retries: usize,
 }
 
 /// As a deploy does it: out of the load balancer, asked to stop, started from
@@ -418,7 +428,14 @@ async fn update(
         }
         sleep(Duration::from_millis(50)).await;
     }
-    group.wait_relay(relay);
+    let status = group.relay_exit(relay)?;
+    if !status.success() {
+        return Err(format!(
+            "relay {relay} failed orderly shutdown ({status}):\n{}",
+            group.log_of(relay)
+        ));
+    }
+    let mut retries = 0;
     let ended = now();
     group.relays[relay].binaries.clone_from(&options.binaries);
     group.start_relay(relay)?;
@@ -435,7 +452,12 @@ async fn update(
             ));
         }
         if !group.is_running(relay) {
-            group.wait_relay(relay);
+            let status = group.relay_exit(relay)?;
+            retries += 1;
+            say(
+                "restart_retry",
+                json!({"relay": relay, "retry": retries, "exit": status.to_string()}),
+            );
             group.start_relay(relay)?;
         }
         sleep(Duration::from_millis(100)).await;
@@ -447,6 +469,7 @@ async fn update(
         out,
         ended,
         ready,
+        retries,
     })
 }
 
@@ -927,7 +950,7 @@ pub async fn run() -> Outcome {
     let last = spread(&groups[0]).await;
     stop.cancel();
     drop(sender);
-    let _ = tokio::time::timeout(
+    let drained = tokio::time::timeout(
         Duration::from_secs(20),
         futures_util::future::join_all(running),
     )
@@ -964,13 +987,49 @@ pub async fn run() -> Outcome {
     while let Ok(one) = all_done.try_recv() {
         done.push(one);
     }
+    let mut failures = Vec::new();
     if options.stop == "roll" {
+        if !drained.is_ok_and(|jobs| jobs.iter().all(Result::is_ok)) {
+            failures.push("traffic tasks timed out or failed".to_owned());
+        }
+        // Include late outcomes of calls offered during the run.
+        let failed = samples
+            .iter()
+            .filter(|it| it.offered_at < ended && it.at >= steady && it.status != 200)
+            .count();
+        if failed > 0 {
+            failures.push(format!("{failed} forward calls failed"));
+        }
+        let users = streams::summary(&done, steady, u64::MAX);
+        if users
+            .as_object()
+            .is_some_and(|kinds| kinds.values().any(|kind| kind["well"] != kind["all"]))
+        {
+            say("user_outcomes_including_drain", users);
+            failures.push("user traffic failed".to_owned());
+        }
         let ends = marks.iter().skip(1).map(|it| it.out).chain([ended]);
         for (mark, end) in marks.iter().zip(ends) {
+            // Traffic between updates cannot establish coverage during a restart.
+            let calls = samples
+                .iter()
+                .filter(|it| it.group == 0 && (mark.out..mark.ready).contains(&it.offered_at))
+                .count();
+            let users = streams::summary(&done, mark.out, mark.ready);
+            let user_calls = users["exit call"]["well"].as_u64().unwrap_or(0);
+            if (options.rps > 0 && calls == 0) || (options.users > 0 && user_calls == 0) {
+                failures.push(format!(
+                    "missing forward traffic during relay {}",
+                    mark.relay
+                ));
+            }
             say(
                 "updated",
                 json!({"relay": mark.relay, "ms_to_end": mark.ended - mark.out,
                     "ms_to_ready": mark.ready - mark.ended,
+                    "restart_retries": mark.retries,
+                    "first_group_calls_offered_until_ready": calls,
+                    "user_exit_calls_answered_until_ready": user_calls,
                     "calls": summary(&samples, mark.out, end, None),
                     "users": streams::summary(&done, mark.out, end)}),
             );
@@ -1002,9 +1061,15 @@ pub async fn run() -> Outcome {
         "all_back_after_ms": back,
         "back_ms_p50_p95_max": [part(&arrivals, 50), part(&arrivals, 95), part(&arrivals, 100)],
         "way_back": way_back(&all_exits[0], stopped),
-        "survivors_not_ready_ms": unready_ms,
+        "survivors_not_ready_ms": (options.stop != "roll").then_some(unready_ms),
         "spread": last,
     });
     say("result", result);
+    if !failures.is_empty() {
+        return Err(format!(
+            "rolling verification failed: {}",
+            failures.join(", ")
+        ));
+    }
     Ok(())
 }
