@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
-import { allowed, isConnect, observeOpen, outcome, verifyOpen, verifyStartup, watchOpen } from "./trial-browser.mjs";
+import { allowed, isConnect, observeOpen, outcome, verifyFirst, verifyOpen, verifyStartup, watchOpen } from "./trial-browser.mjs";
 
 const web = "http://localhost:47000";
 const relay = new URL("https://home.t3-connect.test:47001");
@@ -18,7 +18,11 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
   for (const deviceReturn of [false, true]) {
     verifyStartup(open, { deviceReturn });
     const options = { deviceReturn, waitForReady: true, hold: true };
-    const check = (change = {}) => verifyStartup({ ...open, machine, ...change }, options);
+    const check = (change = {}) => {
+      const evidence = { ...open, machine, ...change };
+      verifyFirst(evidence, options);
+      verifyStartup(evidence, options);
+    };
     check();
     assert.throws(() => check({ socketMs: null }), /WebSocket/u);
     assert.throws(() => check({ socketMs: 300 }), /WebSocket/u);
@@ -26,6 +30,20 @@ test("Open requires a subsequent socket and one verified opted-in mint in both r
     assert.throws(() => check({ machine: { ...machine, verified: 0 } }), /verified mint/u);
     assert.throws(() => check({ machine: { ...machine, down: 0 } }), /probed offline/u);
     if (deviceReturn) assert.throws(() => check({ relayAgeMs: 900 }), /startup grace/u);
+  }
+});
+
+test("the held control requires the first POST to report a down tunnel before release", () => {
+  const first = { status: 502, reason: "endpoint_request_failed", failure: "tunnel_down", relayAgeMs: 1000 };
+  for (const deviceReturn of [false, true]) {
+    const options = { deviceReturn, hold: true, waitForReady: false };
+    const check = (change = {}) => verifyFirst({ ...first, ...change }, options);
+    check();
+    for (const status of [0, 200, 504]) assert.throws(() => check({ status }), /502/u);
+    assert.throws(() => check({ reason: undefined }), /endpoint_request_failed/u);
+    assert.throws(() => check({ failure: "origin_unreachable" }), /tunnel_down/u);
+    if (deviceReturn) assert.throws(() => check({ relayAgeMs: 999 }), /startup grace/u);
+    assert.throws(() => verifyStartup({ ...first, connectedMs: 800 }, options), /first connect/u);
   }
 });
 

@@ -86,9 +86,10 @@ node scripts/t3-connect/browser-trial.mjs --check
 The focused run seeds the synthetic admin settings locally, then executes
 steps 5 and 6. The first command is a **negative control**. It deliberately
 withholds the connector and expects the first POST to return 502 with
-`endpoint_request_failed` and `tunnel_down`. It then releases the connector
-to observe any automatic recovery. The failed first POST still makes this
-run exit 1. Any other failure needs investigation. The second run releases the
+`endpoint_request_failed` and `tunnel_down`. Only that result prints
+`expected tunnel_down control` and releases the connector to observe automatic
+recovery. The failed first POST still makes this run exit 1. Exit 1 alone
+does not establish the control. The second run releases the
 connector only on the relay's first logged `TunnelDown` health result.
 The third uses natural startup
 timing and covers all twelve steps. Neither timing mode sleeps before Open,

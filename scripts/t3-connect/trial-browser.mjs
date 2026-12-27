@@ -43,12 +43,22 @@ export function verifyOpen({ requests, status, connecting, flashed, connectedMs 
   assert.ok(Number.isFinite(connectedMs), "the page never reached Connected");
 }
 
-export function verifyStartup(evidence, options) {
-  verifyOpen(evidence);
-  const { relayAgeMs, responseMs, socketMs, connectedMs, machine } = evidence;
+// Validate the negative control before releasing the connector. A different
+// 502 or a missing response would make subsequent recovery inconclusive.
+export function verifyFirst({ relayAgeMs, status, reason, failure }, options) {
   if (options.deviceReturn) {
     assert.ok(relayAgeMs >= 1000, "the relay was still within its startup grace");
   }
+  if (options.hold && !options.waitForReady) {
+    assert.equal(status, 502, "expected the held connector to cause a 502");
+    assert.equal(reason, "endpoint_request_failed");
+    assert.equal(failure, "tunnel_down");
+  }
+}
+
+export function verifyStartup(evidence, options) {
+  verifyOpen(evidence);
+  const { responseMs, socketMs, connectedMs, machine } = evidence;
   assert.ok(Number.isFinite(socketMs) && responseMs <= socketMs && socketMs <= connectedMs,
     "expected the device WebSocket after the credential response and before Connected");
   if (options.waitForReady) {
@@ -165,9 +175,13 @@ async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, o
   await button(controls, "Open").click({ timeout: 75_000 });
   const openedMs = trace.elapsed();
   step(6, "Open after " + openedMs + " ms");
-  const first = await trace.firstAnswer();
+  const first = { ...await trace.firstAnswer(), relayAgeMs };
   console.log("first connect", JSON.stringify({ openedMs, ...first }));
-  afterFirst?.();
+  verifyFirst(first, options);
+  if (options.hold && !options.waitForReady) {
+    console.log("step 6  expected tunnel_down control, releasing connector");
+    afterFirst();
+  }
   // Keep observing after a 502. A supervisor retry may make the page look
   // healthy again, but it cannot change the first result or pass this check.
   let connectedMs = null;
@@ -180,7 +194,7 @@ async function startAndOpen(page, relay, { afterFirst, counters, relayStarted, o
     }
   }
   const evidence = {
-    ...first, ...await trace.stop(), connectedMs, relayAgeMs,
+    ...first, ...await trace.stop(), connectedMs,
     socketMs: sockets.count ? trace.elapsed(sockets.firstAt) : null, sockets: sockets.count,
     ...(options.waitForReady && { machine: counters() }),
   };
