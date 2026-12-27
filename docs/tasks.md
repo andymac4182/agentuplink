@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T20:34:34+10:00
+Last updated: 2026-12-27T20:44:29+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -1866,7 +1866,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 
 | ID | Task | Status | Owner | Acceptance or evidence | Completed at |
 |---|---|---|---|---|---|
-| AU-PHONE-16 | [ ] Verify removal and relinking in the Rust phone gateway on loopback. | implemented awaiting verification | codex-swallow | Joined `c5eb3833` to `9fc1ca3f` as `10833d7f`. Client keepalives are opt-in. Idle readiness, removal and ordered ticket cleanup passed individually. Rerun the locked suites, bounded FFI checks, strict Clippy, formatting and diff checks. | — |
+| AU-PHONE-16 | [x] Verify removal and relinking in the Rust phone gateway on loopback. | verified local | codex-swallow | Joined `c5eb3833` to `9fc1ca3f` as `10833d7f`. At `cb2a9cc6` the [removal test](../crates/tunnel-sealed-app/tests/phone.rs) saw the pending HTTP request fail and the old WebSocket end within eight seconds, a new connection with the saved key return `NotApproved`, and a fresh link issue a different key and serve a request. All 90 tests passed. Client keepalives require `client-keepalive`. [Commands and limits](#completion-history). | 2026-12-27T20:44:29+10:00 |
 | AU-HEALTH-01 | [ ] Check exit registration and candidate cancellation, WebSocket and capsule shutdown, tenant drains, peer forwarding, adapter cancellation, response framing and upload reservations. | implemented awaiting verification | codex-martin | Local component results below. Workspace checks and full networking acceptance remain open. | — |
 
 On macOS arm64 at `f85eba7e`, Rust 1.100.1 and Node 26.15.1, 14 focused Rust tests and 21 AI SDK tests passed.
@@ -5827,3 +5827,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T20:13:03+10:00 | AU-PHONE-16 | ticket close | The ticket owner now acknowledges `Forget` after its save attempt and ignores late tickets from the closed gateway. The new [ticket regression](../crates/tunnel-sealed-app/src/tickets.rs) passed together with the two [phone cases](../crates/tunnel-sealed-app/tests/phone.rs) for tickets and removal. Optional file errors still leave the library usable. |
 | 2026-12-27T20:30:03+10:00 | AU-PHONE-16 | package reruns | At `460c34ec`, strict all-targets Clippy passed. The first two-package run stopped after 72/74 sealed tests. Request sharing returned 503 instead of 200 and the storm fixture counted 3 of 4 answers for seed 2133485465. No cause established. With the same starting `SEALED_STORM_SEED=2133485390` and all 600 trials unchanged, 74/74 sealed and 4/4 sealed-app unit tests passed. Phone passed 10/12 including removal. The ticket test expected a missing ticket before the save was observable and the replacement test expected a new dial before observing the cut. Both got `Open`. Synchronize the two fixture preconditions and keep the exact errors. |
 | 2026-12-27T20:34:34+10:00 | AU-PHONE-16 | fixture ordering | Hold a request at the loopback service before disconnecting. Removal now requires both a 502 on that pending request and the WebSocket ending within the same eight seconds. The ticket test separately requires `Unreachable` with no tickets and a successful redial with saved tickets. The three affected cases first took 78.88 s with two `Unreachable` open deadlines, then passed unchanged in 6.32 s. No deadline was extended. |
+| 2026-12-27T20:44:29+10:00 | AU-PHONE-16 | first verified local | At `cb2a9cc6` on macOS 27.0 arm64 with Rust 1.100.1, synthetic loopback fixtures, one build job, one test thread and two Tokio workers, `cargo test --locked -p tunnel-sealed -p tunnel-sealed-app` passed 74 sealed, 4 sealed-app unit and 12 phone tests with zero ignored and default seed selection. Passed `cargo check --locked -p tunnel-sealed-ffi --all-targets`, `cargo test --locked -p tunnel-sealed-ffi --lib` (0 tests), `cargo clippy --locked -p tunnel-sealed -p tunnel-sealed-app -p tunnel-sealed-ffi --all-targets -- -D warnings`, `cargo fmt --all -- --check` and `git diff --check 9fc1ca3f..HEAD`. The earlier timing failures remain recorded. No native interface, phone UI, hosted CI or broader network acceptance claim. |
