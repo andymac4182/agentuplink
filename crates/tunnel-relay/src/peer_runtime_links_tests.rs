@@ -249,21 +249,24 @@ async fn a_link_in_use_never_gets_a_second_record_budget() {
     assert!(link(1).await.expect("budget").reserved_bytes() >= 100);
 }
 
-/// What a side that holds on to its records got: how many, and what ended it.
-type Held = (usize, Option<PeerRuntimeError>);
-
-/// Read until the end or an error, and keep every record until `release`.
+/// Read to the end, tell `$got` of every record, and keep them all until
+/// `$release`.
 macro_rules! hold {
-    ($recv:expr, $results:expr, $release:expr) => {{
+    ($recv:expr, $got:expr, $release:expr) => {{
         let mut records = Vec::new();
-        let ended = loop {
-            match $recv.recv_message().await {
-                Ok(Some(record)) => records.push(record),
-                Ok(None) => break None,
-                Err(error) => break Some(error),
+        loop {
+            tokio::select! {
+                record = $recv.recv_message() => match record.expect("a whole message") {
+                    Some(record) => records.push(record),
+                    None => break,
+                },
+                _ = $release.wait_for(|it| *it), if !*$release.borrow() => {
+                    records.clear();
+                    continue;
+                }
             }
-        };
-        let _ = $results.send((records.len(), ended)).await;
+            $got.send(()).await.expect("counted");
+        }
         let _ = $release.wait_for(|it| *it).await;
     }};
 }
@@ -272,7 +275,7 @@ macro_rules! hold {
 struct Owner {
     runtime: Arc<OnceLock<PeerRuntime>>,
     reads: bool,
-    results: mpsc::Sender<Held>,
+    got: mpsc::Sender<()>,
     release: watch::Receiver<bool>,
 }
 
@@ -284,22 +287,20 @@ impl PeerRequestHandler for Owner {
         stream: PeerServerStream,
     ) -> PeerHandlerFuture {
         let runtime = self.runtime.get().expect("runtime").clone();
-        let (reads, results, mut release) =
-            (self.reads, self.results.clone(), self.release.clone());
+        let (reads, got, mut release) = (self.reads, self.got.clone(), self.release.clone());
         Box::pin(async move {
             let inbound = runtime.accept_inbound(identity, request, stream).await;
             let (mut send, mut recv) = inbound.expect("inbound").split();
             send.respond(StatusCode::OK).await.expect("head");
             if reads {
-                hold!(recv, results, release);
+                hold!(recv, got, release);
             } else {
                 for _ in 0..2 {
                     let sent = send.send_message(PeerRecordKind::ConsumerChunk, &[7; CHUNK]);
                     sent.await.expect("chunk");
                 }
             }
-            // The other side may have given up.
-            let _ = send.finish().await;
+            send.finish().await.expect("finish");
             Ok(())
         })
     }
@@ -319,17 +320,18 @@ fn within(
 }
 
 /// Two requests on two links, each with two chunks for a side that keeps what
-/// it gets.  That side has room for three, and gives all of it back.
+/// it gets.  That side has room for three.  The fourth waits for as long as
+/// they are kept, and then goes on.
 #[tokio::test]
 async fn the_records_of_every_link_have_one_bound_in_both_directions() {
     for owner_reads in [false, true] {
-        let (results, mut held) = mpsc::channel(2);
+        let (got, mut arrived) = mpsc::channel(4);
         let (release, released) = watch::channel(false);
         let owner = Arc::new(OnceLock::new());
         let handler = Owner {
             runtime: owner.clone(),
             reads: owner_reads,
-            results: results.clone(),
+            got: got.clone(),
             release: released.clone(),
         };
         // Two streams a link, of which one is kept free.
@@ -355,41 +357,31 @@ async fn the_records_of_every_link_have_one_bound_in_both_directions() {
         for _ in 0..2 {
             let exchange = open(&runtime, &fixture.target).await.expect("exchange");
             let (mut send, mut recv) = exchange.split();
-            let (results, mut released) = (results.clone(), released.clone());
+            let (got, mut released) = (got.clone(), released.clone());
             asking.spawn(async move {
                 if owner_reads {
                     for _ in 0..2 {
                         let sent = send.send_message(PeerRecordKind::ConsumerChunk, &[7; CHUNK]);
-                        // The owner may have given up.
-                        let _ = sent.await;
+                        sent.await.expect("chunk");
                     }
-                    let _ = send.finish().await;
-                    while let Ok(Some(_)) = recv.recv_message().await {}
+                    send.finish().await.expect("finish");
+                    while recv.recv_message().await.expect("an answer").is_some() {}
                 } else {
                     send.finish().await.expect("finish");
-                    hold!(recv, results, released);
+                    hold!(recv, got, released);
                 }
             });
         }
-        let first = held.recv().await.expect("first");
-        let second = held.recv().await.expect("second");
-        assert_eq!(first.0 + second.0, 3, "{first:?} {second:?}");
-        let ends = [first.1, second.1];
-        assert!(ends.iter().any(Option::is_none), "{ends:?}");
-        let refused = ends.iter().flatten().next().expect("one was refused");
-        assert!(
-            matches!(
-                refused,
-                PeerRuntimeError::Frame(PeerFrameError::Resource(ResourceError::Exhausted {
-                    limit: ResourceLimit::TotalBytes,
-                    ..
-                }))
-            ),
-            "{refused:?}"
-        );
+        for _ in 0..3 {
+            let record = timeout(5 * SECOND, arrived.recv()).await;
+            record.expect("room for three").expect("a record");
+        }
+        assert!(timeout(SECOND / 4, arrived.recv()).await.is_err());
         assert!(small.held() >= 3 * CHUNK && small.held() <= CAP);
 
         release.send_replace(true);
+        let last = timeout(5 * SECOND, arrived.recv()).await;
+        last.expect("room for the fourth").expect("a record");
         while let Some(asked) = asking.join_next().await {
             asked.expect("asking task");
         }

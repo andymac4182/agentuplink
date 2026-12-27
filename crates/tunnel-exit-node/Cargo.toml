@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 tunnel-core.workspace = true
 tunnel-connector = { path = "../tunnel-connector" }
-tunnel-protocol = { path = "../tunnel-protocol" }
+tunnel-protocol = { path = "../tunnel-protocol", features = ["network"] }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 tunnel-acp-export = { path = "../tunnel-acp-export" }
 # The doctor reports whether the parent-death sentinel executable is installed
@@ -71,6 +71,10 @@ tunnel-fs-provider = { path = "../tunnel-fs-provider" }
 # The resolver is Unix-only, for the reason gate 2 records: filesystem
 # exports are declared unsupported on Windows, where `tunnel-fs-host`
 # compiles to that declaration alone and this connector serves no session.
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+# Limits what the kernel keeps unsent of a device socket (M6-C948).
+socket2 = { version = "0.6.7", features = ["all"] }
+
 [target.'cfg(unix)'.dependencies]
 tunnel-fs-host = { path = "../tunnel-fs-host" }
 # The guided demo uses a hidden terminal prompt, parses the local CSR
@@ -82,6 +86,10 @@ hyper = { version = "1.13.1", features = ["server"] }
 # effective UID; `rustix::process::geteuid` is the safe call (the crate is
 # already locked, as a dev-dependency below).
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std", "termios"] }
+
+# The WebSocket congestion controller (already locked).
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6.7", features = ["all"] }
 
 [dev-dependencies]
 tunnel-cua-fixture = { path = "../tunnel-cua-fixture" }

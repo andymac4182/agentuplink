@@ -377,7 +377,8 @@ A refusal has an `error` for the app to put into words: `limit_reached`,
   this on. The relay then keeps the titles of threads and projects for a day, as it does for
   the phones of anyone who has alerts on.
 - **A machine stops by itself** within 30 minutes if the manager is gone. Its time is renewed
-  every 15 minutes, whatever people do on it.
+  every 15 minutes, whatever people do on it. The list shows that one has stopped as soon
+  as it is next asked about its repository, or within a minute.
 - **The provider is asked again** until it has done what was wanted. A start that
   cannot work, or that no provider has room for within 30 minutes, fails.
 - **What ran is never taken for a failed start.** If the manager was gone when a machine
@@ -543,9 +544,8 @@ with three. So an app has to read the list and connect only to what someone open
 ## What is missing
 
 - A published machine image. Its parts are here, and T3 Code's Linux build is private
-- A screen for admins, who set the provider and the limits by a call until then
-- The phone app's screen on a real phone. It does not call `extend`, so a machine pauses
-  while someone only reads on it
+- The apps' screens, for people and for admins, in a real browser and on a real phone. They
+  are on the fork's branch and were tried in a stand-in for a browser
 - Agents other than Claude Code with a customer's key
 - Git hosts other than github.com, `gh` for pull requests, and adding a GitHub App with one
   press instead of its key

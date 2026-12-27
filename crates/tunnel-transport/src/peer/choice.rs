@@ -31,6 +31,7 @@ use super::{
     PeerConnectionHandle, PeerDestination, PeerPoolShared, PeerTransportError, PeerTransportLimits,
     PoolCommand, tcp::TcpDialer,
 };
+use crate::peer_silence::LastLook;
 
 /// How long a carrier may take before the next one is tried beside it. A
 /// handshake between continents takes less.
@@ -63,6 +64,7 @@ pub(super) struct Reached {
     pub(super) cancel: CancellationToken,
     pub(super) phase: watch::Sender<ClientConnectionPhase>,
     pub(super) stream_permits: Arc<Semaphore>,
+    pub(super) last_look: LastLook,
 }
 
 /// The list's order, but for the carrier to begin with.
@@ -360,6 +362,46 @@ impl PeerClient {
                 .shutdown_until(Instant::now() + self.limits.drain_timeout)
                 .await;
         }
+    }
+
+    /// Connect once more to where `connection` leads, beginning with its
+    /// carrier.
+    pub(super) async fn dial_beside(
+        &self,
+        connection: &ClientConnection,
+    ) -> Result<Arc<ClientConnection>, PeerTransportError> {
+        let local_generation = self
+            .local_identity
+            .as_ref()
+            .map_or(0, |identity| identity.generation());
+        let deadline = Instant::now() + self.limits.handshake_timeout;
+        let order = order(self.dialers.len(), connection.carrier);
+        self.dial(
+            connection.destination.clone(),
+            local_generation,
+            deadline,
+            &order,
+        )
+        .await
+    }
+
+    /// Offer the pool a connection made beside a silent one. One that the pool
+    /// does not take is closed.
+    pub(super) async fn replace_silent(&self, connection: &Arc<ClientConnection>) -> bool {
+        let offered = connection.clone();
+        let taken = self
+            .ask_pool(|reply| PoolCommand::Replace {
+                connection: offered,
+                reply,
+            })
+            .await;
+        if taken == Some(true) {
+            return true;
+        }
+        let _ = connection
+            .shutdown_until(Instant::now() + self.limits.drain_timeout)
+            .await;
+        false
     }
 }
 

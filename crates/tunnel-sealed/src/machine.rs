@@ -18,9 +18,10 @@ use tokio_tungstenite::tungstenite::handshake;
 use tunnel_connector::{Door, LoopbackOrigin};
 
 use crate::{
-    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, Refusal, Store,
+    ALPN, Answer, Approved, EXPORTER, FIRST, FIRST_READ, Fingerprint, Hello, LARGE_FRAME, Refusal,
+    Store,
     link::{self, Io},
-    pass::PASS,
+    pass::{Expected, PASS, PassKey, whose},
     pass_on::Service,
     provider, read_frame,
     room::{Guest, Room},
@@ -77,6 +78,7 @@ pub struct Machine {
     fingerprint: Fingerprint,
     origin: LoopbackOrigin,
     pub(crate) room: Room,
+    expected: Expected,
     let_in: Arc<dyn Fn(&Approved) + Send + Sync>,
 }
 
@@ -129,6 +131,7 @@ impl Machine {
             store,
             origin,
             room: Room::default(),
+            expected: Expected::new(),
             let_in: Arc::new(let_in),
         })
     }
@@ -201,7 +204,7 @@ impl Machine {
         match accepted {
             Ok(Ok(socket)) => {
                 let known = match pass {
-                    Some(pass) => self.whose(pass, first.clone()).await,
+                    Some(pass) => self.whose(pass, &first).await,
                     None => None,
                 };
                 guest.came(known);
@@ -243,6 +246,7 @@ impl Machine {
             .initial_stream_window_size(STREAM_WINDOW)
             .initial_connection_window_size(CONNECTION_WINDOW)
             .max_send_buf_size(1 << 20)
+            .max_frame_size(LARGE_FRAME)
             .max_concurrent_streams(STREAMS)
             .keep_alive_interval(ASK_IF_THERE)
             .keep_alive_timeout(ASK_IF_THERE)
@@ -264,12 +268,10 @@ impl Machine {
     }
 
     /// The app or invite that a pass is of, if this machine knows it.
-    async fn whose(&self, pass: HeaderValue, first: Vec<u8>) -> Option<Fingerprint> {
+    async fn whose(&self, pass: HeaderValue, first: &[u8]) -> Option<Fingerprint> {
         let pass = URL_SAFE_NO_PAD.decode(pass).ok()?;
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || crate::pass::whose(&pass, &first, store.expected()))
-            .await
-            .ok()?
+        let known = self.expected.now(&self.store).await;
+        whose(&pass, first, &known).map(|it| it.id)
     }
 
     async fn until_removed(&self, app: Fingerprint) {
@@ -346,9 +348,17 @@ impl Machine {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &key)
             .verify(&to_sign(exported), &signature)
             .map_err(|_| Refusal::BadHello)?;
-        let app = Fingerprint::of(&key);
+        let (app, pass) = (Fingerprint::of(&key), PassKey::of(&key));
         match self.approved(app).await {
-            Ok(true) => return Ok(app),
+            Ok(true) => {
+                let store = self.store.clone();
+                // Without it the app comes in too, unless there is a crowd.
+                let known = tokio::task::spawn_blocking(move || store.know_pass(app, &pass));
+                if matches!(known.await, Ok(Ok(true))) {
+                    self.expected.changed();
+                }
+                return Ok(app);
+            }
             Ok(false) => {}
             Err(_) => return Err(Refusal::Unavailable),
         }
@@ -360,7 +370,7 @@ impl Machine {
         // It goes on when this connection has to leave, so that no app gets in
         // without a word.
         let redeem = move || {
-            let approved = store.redeem(&secret, app, &name)?;
+            let approved = store.redeem(&secret, app, &pass, &name)?;
             if let Some(app) = &approved {
                 let_in(app);
                 // Said twice is better than not said.
@@ -369,7 +379,10 @@ impl Machine {
             Ok::<_, io::Error>(approved)
         };
         match tokio::task::spawn_blocking(redeem).await {
-            Ok(Ok(Some(_))) => Ok(app),
+            Ok(Ok(Some(_))) => {
+                self.expected.changed();
+                Ok(app)
+            }
             // Another connection of the same app may have used it meanwhile.
             Ok(Ok(None)) => match self.approved(app).await {
                 Ok(true) => Ok(app),

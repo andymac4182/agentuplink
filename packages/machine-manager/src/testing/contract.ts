@@ -254,7 +254,7 @@ export function driverContract(name: string, prepare: () => Promise<DriverSetup>
       await driver.pause?.(id);
       if (driver.pause !== undefined) {
         await until(id, 'paused');
-        await assert.rejects(run(id, ['true'], 5), DriverError);
+        await assert.rejects(run(id, ['true'], 5), fails('conflict'));
       }
       await assert.rejects(run(`none-${id}`, ['true'], 5), fails('not_found'));
     });

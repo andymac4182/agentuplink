@@ -217,7 +217,11 @@ deployment_incarnation = "prod-1"                # required. Same on every insta
 # max_waiting_calls = 1024                      # 0..=8192; calls that wait up to 2 s for one of those. 0 refuses at once.
 # max_waiting_per_exit = 32                      # 0..=4096; HTTP proxy calls that wait for one full exit
 # exit_wait_ms = 1000                            # 0..=5000; how long they wait. 0 in either refuses at once.
+# share_exit_between_callers = true              # one caller leaves places on an exit to others. On for small-256, off otherwise.
 # new_call_reserve = 16                          # below max_pending_operations; permits kept for calls that did not wait. 0 turns it off.
+# exit_groups = "even"                           # or "local-first": prefer this relay's exits in a group (docs/exit-groups.md)
+# exit_group_list_ms = 0                       # 0..=1000; how long to choose from what was last read of a group. The chosen exit is always checked afresh.
+# exit_group_move = false                      # true: a group's call goes to another exit, once, when the way to its exit's relay failed before anything of it was sent
 # max_queue_bytes = 4194304                      # 262144..=67108864
 # listener_max_connections = 64                  # 1..=4096. Embedded: the HTTP-phase bound is twice this (section 5.4).
 
@@ -266,6 +270,7 @@ allowed_ports = [8443]                           # default [8443]; must contain 
 # peer_drain_timeout_seconds = 30                # 1..=30
 # checkpoint_timeout_seconds = 2                 # 1..=2
 # max_clock_skew_seconds = 5                     # 0..=5
+# tolerated_unreachable_peers = 31               # 0..=31; with 0, one peer that stops answering stops this one until it is excused
 
 # [http_forward]                                 # only if you serve MCP or ACP services (section 10 first)
 # profiles = ["mcp-2025-11-25"]                  # of: mcp-2026-07-28, mcp-2025-11-25, acp-http-v1, computer-v1

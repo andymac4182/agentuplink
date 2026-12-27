@@ -17,6 +17,7 @@ use crate::http::gated_catalog::{GatedCatalog, OWNERS};
 use crate::{
     actor::SessionKey,
     http::{ECHO_STREAM_SUBPROTOCOL, consumer_router_with_peer_and_barriers},
+    http_forward_diagnostics::OwnerRecords,
 };
 use futures_util::StreamExt as _;
 use std::sync::OnceLock;
@@ -365,6 +366,21 @@ impl TwoRelays {
         })
         .await
         .expect("the forwarded stream's OPEN is queued at the owner")
+    }
+
+    /// How many more OPENs the owner has queued by now.
+    fn more_opens(&mut self) -> usize {
+        let mut opens = 0;
+        while let Ok(message) = self.control_rx.try_recv() {
+            let ControlOutbound::Text(text) = message else {
+                continue;
+            };
+            let (text, mut charge) = text.into_parts();
+            charge.release();
+            let message = wire::parse_control(text.as_bytes()).expect("control message");
+            opens += usize::from(matches!(message, ControlMessage::Open(_)));
+        }
+        opens
     }
 
     async fn refuse(&self, open: &tunnel_protocol::Open, refusal: OpenRefusal) {
@@ -800,7 +816,10 @@ impl TwoRelays {
     async fn recorded(&self) -> crate::http_forward_diagnostics::HttpExchangeRecord {
         timeout(BUDGET, async {
             loop {
-                let snapshot = self.ingress.http_forward_diagnostics().snapshot();
+                let snapshot = self
+                    .ingress
+                    .http_forward_diagnostics()
+                    .snapshot(&OwnerRecords::default());
                 if let Some(record) = snapshot.exchanges.into_iter().next() {
                     return record;
                 }
@@ -909,7 +928,10 @@ async fn mpath05_a_caller_that_leaves_before_the_answer_ends_its_call() {
         let (relays, asked) = TwoRelays::with_a_silent_owner("mpath05-leaves").await;
         let live = || {
             let diagnostics = relays.ingress.http_forward_diagnostics();
-            diagnostics.snapshot().live_peer_hops.len()
+            diagnostics
+                .snapshot(&OwnerRecords::default())
+                .live_peer_hops
+                .len()
         };
         let caller = relays.ask_a_silent_owner(&asked, size).await;
         assert_eq!(live(), 1, "{size}");
@@ -946,7 +968,11 @@ async fn mpath02_the_record_agrees_with_the_answer_when_the_owner_resets_a_reque
         // The hop leaves the live list just before its exchange is recorded.
         timeout(BUDGET, async {
             let diagnostics = relays.ingress.http_forward_diagnostics();
-            while !diagnostics.snapshot().live_peer_hops.is_empty() {
+            while !diagnostics
+                .snapshot(&OwnerRecords::default())
+                .live_peer_hops
+                .is_empty()
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -960,7 +986,7 @@ async fn mpath02_the_record_agrees_with_the_answer_when_the_owner_resets_a_reque
             let exchanges = relays
                 .ingress
                 .http_forward_diagnostics()
-                .snapshot()
+                .snapshot(&OwnerRecords::default())
                 .exchanges;
             assert!(exchanges.is_empty(), "{exchanges:?}");
         }
@@ -1034,9 +1060,9 @@ async fn an_owner_whose_lease_ends_during_its_own_read_refuses_the_request() {
 
 // ---- M6-C147: no live owner is the device being offline --------------------
 
-const STRANGER: &str = "peer-refusal-stranger";
+pub(super) const STRANGER: &str = "peer-refusal-stranger";
 
-fn stranger_id() -> Uuid {
+pub(super) fn stranger_id() -> Uuid {
     Uuid::from_u128(0x2200_0000_0000_0000_0000_0000_0000_00c7)
 }
 
@@ -1045,7 +1071,7 @@ type Answer = (u16, bool, serde_json::Value);
 
 impl TwoRelays {
     /// A second tenant member with no grant on the device.
-    async fn seed_a_member_without_a_grant(&self) {
+    pub(super) async fn seed_a_member_without_a_grant(&self) {
         let mut stranger = super::super::catalog_fixture(Utc::now());
         stranger.tenants.clear();
         stranger.devices.clear();
@@ -1074,7 +1100,14 @@ impl TwoRelays {
             .expect("seed the member without a grant");
     }
 
-    fn token_for(&self, subject: &str) -> String {
+    pub(super) fn token_for(&self, subject: &str) -> String {
+        self.token_naming(
+            subject,
+            &[crate::ECHO_OPERATION, crate::HTTP_FORWARD_OPERATION],
+        )
+    }
+
+    pub(super) fn token_naming(&self, subject: &str, operations: &[&str]) -> String {
         let mut header = Header::new(Algorithm::EdDSA);
         header.kid = Some("cleanup".to_owned());
         encode(
@@ -1084,11 +1117,7 @@ impl TwoRelays {
                 sub: subject.to_owned(),
                 aud: AUDIENCE.to_owned(),
                 exp: usize::try_from(Utc::now().timestamp() + 120).expect("exp"),
-                scope: format!(
-                    "{} {}",
-                    crate::ECHO_OPERATION,
-                    crate::HTTP_FORWARD_OPERATION
-                ),
+                scope: operations.join(" "),
             },
             &self.fixture.consumer_signer,
         )

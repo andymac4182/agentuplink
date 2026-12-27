@@ -858,9 +858,9 @@ tested; the Redis durability settings the design needs are in
 When `serve`, `activate-first-incarnation`, `provision-catalog`,
 `recovery-observe` or `recover` cannot open Redis, the error names where and
 how it failed, in fixed words only (M6-C72): `Redis catalog connection failed;
-stage=STAGE [lane=N/6] class=CLASS`. It never prints the URL, a host name, a
-password or text from Redis. The relay opens one connection and then six lane
-connections; `lane=` appears only when a lane failed, so `lane=3/6` means the
+stage=STAGE [lane=N/10] class=CLASS`. It never prints the URL, a host name, a
+password or text from Redis. The relay opens one connection and then ten lane
+connections; `lane=` appears only when a lane failed, so `lane=3/10` means the
 first connection and two lanes worked. `stage` is one of `tls_setup`,
 `connection_establishment` (DNS, TCP, TLS handshake and `AUTH`), `ping`,
 `primary_identity` (`INFO server`), `authority_profile` or
@@ -1407,8 +1407,9 @@ a saturated host (M6-C182) and raised other users' latency about 17×
 client must wait at least the refusal's `retry_after_ms` (or `Retry-After`,
 in seconds) before its next attempt. The shipped clients: `tunnel-exit-node
 connect` treats a `CONNECTION_LIMIT` refusal of its WebSocket upgrade as a
-retryable transport failure and never retries sooner than the hint (it floors
-its own backoff at `retry_after_ms`, capped at 300 s; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
+retryable transport failure and never retries sooner than the hint (it adds
+its own backoff to `retry_after_ms`, which it caps at 300 s, so that everyone
+who was refused at once comes back spread out; since M7-C176 it reads `Retry-After` as digits only and takes a body's code from either a flat `code` or the filesystem contract's `error.code`, so a contract-shaped `503` such as `ROTATION_FREEZE` is never mistaken for a connection limit). The Rust demo clients
 (`mcp-demo-client`, `acp-demo-client`) have no retry loop of their own: a
 refusal ends the demo with an error. The TypeScript
 client (`packages/client`) retries nothing itself; since M6-C200 it reports
@@ -1429,13 +1430,7 @@ between half and all of `listener_turnover_max_age_seconds` (default 10,
 No response or upgraded connection is cut. Each connection's age limit is
 drawn between 50% and 100% of `listener_turnover_max_age_seconds`, so
 connections are recycled continuously rather than in bursts. A connection over
-the limit first waits up to 500 ms for a freed permit before it is refused, so
-the freed permit goes to a client that was waiting. That wait also slows a
-flood that ignores `retry_after_ms`: beyond about `2 x
-listener_refusal_margin` new connections a second, excess connections wait in
-the kernel backlog and can time out connecting instead of getting the `503`.
-Limit connections per source at the edge (deploy-fly.md section 1) or raise
-`listener_refusal_margin` if that matters to you. Clients must therefore expect a
+the limit waits for a freed permit, see below. Clients must therefore expect a
 keep-alive connection to be closed after a complete response while the relay
 is busy, and reconnect; every HTTP client library does. The device listener
 never does this. Outside pressure nothing changes. This bounds how long a
@@ -1448,18 +1443,51 @@ cheaper for clients that resume.
 A connection without work is closed too while the listener is full, once it had
 none for `listener_turnover_max_age_seconds` (M6-C945). Work is a request that is
 being answered, an answer that waits for its own source, such as a quiet event
-stream, or an answer of which the client takes at least 16 KiB in that time. So a
-transfer that its client has paused can end early while the listener is full.
-Raise `listener_max_connections` if that listener is often full.
+stream, or an answer of which the client takes at least 16 KiB in that time.
+
+**Who gives way first (M6-C946).** A connection that arrives at a full listener
+gets a place in this order:
+
+1. The place of a connection that hasn't shown yet who it is from. On the
+   consumer listener a request with a valid token shows it, on the device
+   listener a client certificate. Such a connection is closed at once, but never
+   within two seconds of the start of its handshake, or half a second while 256
+   wait. The address with the most of them gives way first, and of these the
+   oldest. An IPv6 address counts as its /64.
+2. On the consumer listener, the place of a connection without work, as above.
+3. There too, the place of a caller with a valid token whose client has stopped
+   taking an answer, such as a paused download. That happens only once no new
+   connection has got a place for three times
+   `listener_turnover_max_age_seconds`, 30 s by default. The download ends early
+   then.
+
+`tunnel_relay_listener_made_room_total{listener}` counts the first, and
+`tunnel_relay_listener_untaken_answers_total{listener}` the answers that ended
+early. To give paused downloads longer, raise
+`listener_turnover_max_age_seconds`. If a listener is often full, raise
+`listener_max_connections`. While it has room, nothing is closed for any of this.
+
+Until a place is free a new connection waits, 10 seconds at most and 256 at one
+time on each listener. A free place goes to the address that holds and waits for
+the fewest. If callers with valid tokens, or devices, hold every place and none
+comes free, `503 CONNECTION_LIMIT` follows after half a second or more.
+
+Each new connection costs a handshake, so while thousands a second arrive calls
+are slower: with a relay on two cores a typical one took 53 ms in place of 4.
+
+The relay goes by the address that it sees. Behind a proxy or a content network
+that is the front's own address, and callers of one office or mobile network
+share one too. They then have no better place than any other from there. So let
+the front limit connections for each client itself.
 
 **Open-file limit (M6-C155).** The two public TCP listeners can hold
 `2 x (listener_max_connections + listener_refusal_margin)` sockets
-(160 with the defaults). The startup check also reserves
+(160 with the defaults), and each 256 more that wait for a place. The startup check also reserves
 `2 x max_devices + 8` for upgraded sockets, including scheduled replacements.
-At the default 1,024 devices this adds 2,056, for a total of **2,216**.
+At the default 1,024 devices this adds 2,056, for a total of **2,728**.
 Enabling MASQUE adds one shared QUIC socket. Each of its HTTP/2 connections
 keeps a place in the device TCP pool, or one of its device's, until it is
-closed. The default warning threshold becomes **2,217**. `[public]` adds 4,096
+closed. The default warning threshold becomes **2,729**. `[public]` adds 4,096
 connections for its listener and as many for `[public.connect] bind`; its
 devices are among `max_devices`. A relay for public addresses alone counts only
 these and its devices, **6,152** with the defaults.
@@ -1784,7 +1812,9 @@ Every setting follows from how the binaries stop and reconnect
   (measured by the M6-C23 review: exit `7` after 60.7 s). A relay with the
   M6-C68 fix ends such a session within 30 s of the device's last frame
   (section 3.1), inside the client's 60 s `OWNER_BUSY` window, so the client
-  reconnects without exiting. The unit settings stay, because they are what
+  reconnects without exiting. Since LOSS-09 a client that has served in this
+  process does not exit over `OWNER_BUSY` at all; it asks less often after
+  60 s of refusals. The unit settings stay, because they are what
   keeps the state visible and self-healing wherever the relay does not let
   go in time -- an older relay, or a device attached through a non-owner
   cluster relay (not yet covered): a restart cannot help while the relay
@@ -1979,6 +2009,13 @@ end.
 | An open request or download | Goes on through a gap of about a second. In a longer one it ends, at the latest about 3 seconds after Redis last confirmed it. The device stays |
 | A device that joins, or lost its own connection | Waits until Redis answers |
 | A device with an echo under way, one that is just resuming a lost data connection, or one that is taking over from another session | May end, and joins again |
+
+How long a gap may be, and how soon the next may come, was measured with 20,000
+devices and a Redis 2 ms away: three gaps of 8 and 10 seconds in a row, with
+Redis answering for 12 seconds after each, ended none. A Redis that falls silent
+for 3 seconds again and again, and answers for a third of a second in between,
+leaves no time to renew that many leases: most of the devices end 21 to 30
+seconds after it began.
 
 A device that you revoke while the relay hears nothing gets nothing new. What it
 has open ends within those 3 seconds, and its connection with the first answer,

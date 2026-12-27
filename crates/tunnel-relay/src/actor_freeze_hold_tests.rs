@@ -208,7 +208,11 @@ async fn writer_barrier_wake_keeps_opens_in_order_until_commit_without_a_tick() 
     commands
         .send(Command::InboundControl {
             key: fixture.key.clone(),
-            message: wire::rotate_drained(&frozen.message_id, fixture.attempt.clone(), proof),
+            message: Box::new(wire::rotate_drained(
+                &frozen.message_id,
+                fixture.attempt.clone(),
+                proof,
+            )),
         })
         .await
         .unwrap();
@@ -220,12 +224,12 @@ async fn writer_barrier_wake_keeps_opens_in_order_until_commit_without_a_tick() 
     commands
         .send(Command::InboundControl {
             key: fixture.key,
-            message: ControlMessage::RotateCommitted(RotateCommitted {
+            message: Box::new(ControlMessage::RotateCommitted(RotateCommitted {
                 message_id: super::CONNECTOR_COMMITTED_ID.to_owned(),
                 reply_to: commit.message_id,
                 attempt: fixture.attempt,
                 snapshot_id: fixture.snapshot_id,
-            }),
+            })),
         })
         .await
         .unwrap();

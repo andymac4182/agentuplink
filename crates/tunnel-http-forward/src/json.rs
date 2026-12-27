@@ -7,6 +7,7 @@
 //! than any v1 head needs.  Numbers keep their validated lexeme so callers can
 //! reject fractions and exponents rather than coercing them.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::error::CodecError;
@@ -14,18 +15,22 @@ use crate::error::CodecError;
 /// Heads need object → headers array → pair array.
 pub(crate) const MAX_DEPTH: usize = 3;
 
+/// Up to this many keys, each new one is compared with those before it.
+const SCANNED_KEYS: usize = 8;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Json {
+pub(crate) enum Json<'a> {
     Null,
     Bool(bool),
     /// A grammar-valid number lexeme.
-    Number(String),
-    String(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
+    Number(&'a str),
+    /// Borrowed unless the literal has an escape.
+    String(Cow<'a, str>),
+    Array(Vec<Json<'a>>),
+    Object(Vec<(Cow<'a, str>, Json<'a>)>),
 }
 
-pub(crate) fn parse(bytes: &[u8]) -> Result<Json, CodecError> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<Json<'_>, CodecError> {
     let text = core::str::from_utf8(bytes).map_err(|_| CodecError::InvalidUtf8)?;
     let mut parser = Parser {
         bytes: text.as_bytes(),
@@ -47,7 +52,7 @@ struct Parser<'a> {
     pos: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn skip_whitespace(&mut self) {
         while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.bytes.get(self.pos) {
             self.pos += 1;
@@ -67,7 +72,7 @@ impl Parser<'_> {
         }
     }
 
-    fn value(&mut self, depth: usize) -> Result<Json, CodecError> {
+    fn value(&mut self, depth: usize) -> Result<Json<'a>, CodecError> {
         match self.peek() {
             Some(b'{') => self.object(depth + 1),
             Some(b'[') => self.array(depth + 1),
@@ -80,12 +85,13 @@ impl Parser<'_> {
         }
     }
 
-    fn object(&mut self, depth: usize) -> Result<Json, CodecError> {
+    fn object(&mut self, depth: usize) -> Result<Json<'a>, CodecError> {
         if depth > MAX_DEPTH {
             return Err(CodecError::NestingTooDeep);
         }
         self.pos += 1;
-        let mut entries = Vec::new();
+        let mut entries: Vec<(Cow<'a, str>, Json<'a>)> = Vec::new();
+        // Only an object with more keys than any head has needs the set.
         let mut seen = BTreeSet::new();
         self.skip_whitespace();
         if self.peek() == Some(b'}') {
@@ -98,7 +104,15 @@ impl Parser<'_> {
                 return Err(CodecError::JsonSyntax);
             }
             let key = self.string()?;
-            if !seen.insert(key.clone()) {
+            let repeated = if entries.len() < SCANNED_KEYS {
+                entries.iter().any(|(other, _)| *other == key)
+            } else {
+                if seen.is_empty() {
+                    seen.extend(entries.iter().map(|(other, _)| other.clone()));
+                }
+                !seen.insert(key.clone())
+            };
+            if repeated {
                 return Err(CodecError::DuplicateKey);
             }
             self.skip_whitespace();
@@ -121,7 +135,7 @@ impl Parser<'_> {
         }
     }
 
-    fn array(&mut self, depth: usize) -> Result<Json, CodecError> {
+    fn array(&mut self, depth: usize) -> Result<Json<'a>, CodecError> {
         if depth > MAX_DEPTH {
             return Err(CodecError::NestingTooDeep);
         }
@@ -147,7 +161,7 @@ impl Parser<'_> {
         }
     }
 
-    fn number(&mut self) -> Result<Json, CodecError> {
+    fn number(&mut self) -> Result<Json<'a>, CodecError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -174,7 +188,7 @@ impl Parser<'_> {
             }
             self.digits();
         }
-        Ok(Json::Number(self.text[start..self.pos].to_owned()))
+        Ok(Json::Number(&self.text[start..self.pos]))
     }
 
     fn digits(&mut self) {
@@ -183,9 +197,9 @@ impl Parser<'_> {
         }
     }
 
-    fn string(&mut self) -> Result<String, CodecError> {
+    fn string(&mut self) -> Result<Cow<'a, str>, CodecError> {
         self.pos += 1;
-        let mut out = String::new();
+        let mut out = Cow::Borrowed("");
         loop {
             let start = self.pos;
             while let Some(byte) = self.peek() {
@@ -195,7 +209,12 @@ impl Parser<'_> {
                 self.pos += 1;
             }
             // Boundaries are ASCII bytes, so this slice is valid UTF-8.
-            out.push_str(&self.text[start..self.pos]);
+            let plain = &self.text[start..self.pos];
+            if out.is_empty() {
+                out = Cow::Borrowed(plain);
+            } else {
+                out.to_mut().push_str(plain);
+            }
             match self.peek() {
                 Some(b'"') => {
                     self.pos += 1;
@@ -203,7 +222,7 @@ impl Parser<'_> {
                 }
                 Some(b'\\') => {
                     self.pos += 1;
-                    self.escape(&mut out)?;
+                    self.escape(out.to_mut())?;
                 }
                 // Unescaped control character or unterminated string.
                 _ => return Err(CodecError::JsonSyntax),
@@ -272,19 +291,25 @@ impl Parser<'_> {
 /// Append `value` as a JSON string literal.
 pub(crate) fn write_string(value: &str, out: &mut String) {
     out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if u32::from(c) < 0x20 || c == '\u{7f}' => {
-                out.push_str(&format!("\\u{:04x}", u32::from(c)));
-            }
-            c => out.push(c),
+    // Every character with an escape is one ASCII byte, so each cut is a
+    // character boundary.
+    let mut rest = value;
+    while let Some(at) = rest
+        .bytes()
+        .position(|byte| matches!(byte, b'"' | b'\\' | 0..0x20 | 0x7f))
+    {
+        out.push_str(&rest[..at]);
+        match rest.as_bytes()[at] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            byte => out.push_str(&format!("\\u{byte:04x}")),
         }
+        rest = &rest[at + 1..];
     }
+    out.push_str(rest);
     out.push('"');
 }
 
@@ -330,7 +355,7 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(parse(b" -0.5e+10 "), Ok(Json::Number("-0.5e+10".into())));
+        assert_eq!(parse(b" -0.5e+10 "), Ok(Json::Number("-0.5e+10")));
         assert_eq!(
             parse(format!("\"{e}d83d{e}de00{e}00e9\\/\"", e = UESC).as_bytes()),
             Ok(Json::String("\u{1F600}\u{e9}/".into()))

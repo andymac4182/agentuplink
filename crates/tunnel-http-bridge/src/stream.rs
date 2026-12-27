@@ -119,6 +119,18 @@ impl ResponseBudget {
         }
     }
 
+    /// The bytes that all grants together may promise.
+    #[must_use]
+    pub const fn pool(&self) -> usize {
+        self.pool
+    }
+
+    /// The places that this budget has a floor for.
+    #[must_use]
+    pub const fn slots(&self) -> usize {
+        self.slots
+    }
+
     /// Account for a still-active limit, even when its buffer is empty.
     pub fn reserve(&mut self, window: usize) {
         self.active = self.active.saturating_add(1);
@@ -876,6 +888,24 @@ impl FrameReceiver {
             joined.extend_from_slice(&chunk);
         }
         Bytes::from(joined)
+    }
+
+    /// Take the FIN if it is the next queued item, without waiting.
+    pub(crate) fn take_ready_fin(&mut self) -> bool {
+        if self.pending.is_none() {
+            self.pending = self.rx.try_recv().ok();
+        }
+        if !matches!(
+            self.pending,
+            Some(Envelope {
+                frame: Some(Frame::Fin),
+                ..
+            })
+        ) {
+            return false;
+        }
+        self.pending = None;
+        true
     }
 
     /// Terminal discard after a local failure: consume in-flight peer frames

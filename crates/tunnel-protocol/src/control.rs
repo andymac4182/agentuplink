@@ -1134,6 +1134,24 @@ pub struct StreamReclaimed {
     pub stream_ids: Vec<u64>,
 }
 
+/// HTTP_OPEN_OFFER is what `http_open_generation` on an OPENED is, on its own.
+///
+/// Its message ID can be named in `http_open_reservation` by an OPEN with a
+/// higher stream ID. It grants no access and answers nothing.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpOpenOffer {
+    pub message_id: String,
+    pub session_id: String,
+    #[serde(with = "decimal_u64")]
+    pub epoch: u64,
+    #[serde(with = "decimal_u64")]
+    pub generation: u64,
+    /// The highest stream ID that the exit has had an OPEN for.
+    #[serde(with = "decimal_u64")]
+    pub stream_id: u64,
+}
+
 /// The final C2R HTTP acknowledgement duplicated on the owner's
 /// authenticated `STREAM_FORGET`.
 ///
@@ -1199,6 +1217,7 @@ pub enum ControlMessage {
     StreamForget(StreamForget),
     HttpStreamForget(HttpStreamForget),
     StreamReclaimed(StreamReclaimed),
+    HttpOpenOffer(HttpOpenOffer),
     Resume(Resume),
     Resumed(Resumed),
     RecoveryBegin(RecoveryBegin),
@@ -1248,6 +1267,7 @@ impl ControlMessage {
             Self::StreamForget(message) => &message.message_id,
             Self::HttpStreamForget(message) => &message.forget.message_id,
             Self::StreamReclaimed(message) => &message.message_id,
+            Self::HttpOpenOffer(message) => &message.message_id,
             Self::PrincipalSessionsEnd(message) => &message.message_id,
             Self::Resume(message) => &message.message_id,
             Self::Resumed(message) => &message.message_id,
@@ -1306,6 +1326,7 @@ impl ControlMessage {
             | Self::RotateCandidateFailed(_)
             | Self::RotateWarm(_)
             | Self::StreamReclaimed(_)
+            | Self::HttpOpenOffer(_)
             | Self::OwnerFence(_) => return None,
         };
         (!value.is_empty()).then_some(value)
@@ -1348,6 +1369,7 @@ impl ControlMessage {
             Self::StreamForget(_) => "STREAM_FORGET",
             Self::HttpStreamForget(_) => "HTTP_STREAM_FORGET",
             Self::StreamReclaimed(_) => "STREAM_RECLAIMED",
+            Self::HttpOpenOffer(_) => "HTTP_OPEN_OFFER",
             Self::Resume(_) => "RESUME",
             Self::Resumed(_) => "RESUMED",
             Self::RecoveryBegin(_) => "RECOVERY_BEGIN",
@@ -1525,6 +1547,7 @@ impl ControlMessage {
             Self::StreamForget(message) => validate_stream_forget(message)?,
             Self::HttpStreamForget(message) => validate_http_stream_forget(message)?,
             Self::StreamReclaimed(message) => validate_stream_reclaimed(message)?,
+            Self::HttpOpenOffer(message) => validate_http_open_offer(message)?,
             Self::Resume(message) => validate_resume_with_limit(message, maximum)?,
             Self::Resumed(message) => validate_resumed_with_limit(message, maximum)?,
             Self::RecoveryBegin(message) => validate_recovery_begin_with_limit(message, maximum)?,
@@ -1564,7 +1587,9 @@ pub fn encode_control_with_roster_limit(
     maximum: usize,
 ) -> Result<Vec<u8>, ControlError> {
     message.validate_with_roster_limit(maximum)?;
-    let encoded = serde_json::to_vec(message).map_err(ControlError::Json)?;
+    // Room for an ordinary message, which grew seven times on the way.
+    let mut encoded = Vec::with_capacity(512);
+    serde_json::to_writer(&mut encoded, message).map_err(ControlError::Json)?;
     if encoded.len() > message.encoded_limit() {
         return Err(ControlError::MessageTooLarge {
             length: encoded.len(),
@@ -1592,7 +1617,11 @@ pub fn decode_control_with_roster_limit(
             maximum: MAX_CONTROL_MESSAGE_BYTES,
         });
     }
-    let message = serde_json::from_slice::<ControlMessage>(encoded).map_err(ControlError::Json)?;
+    let message = match tag_first::decode(encoded) {
+        Some(message) => message,
+        // Another order of fields, or a mistake: this path names it.
+        None => serde_json::from_slice(encoded).map_err(ControlError::Json)?,
+    };
     message.validate_with_roster_limit(maximum)?;
     if encoded.len() > message.encoded_limit() {
         return Err(ControlError::MessageTooLarge {
@@ -1601,6 +1630,111 @@ pub fn decode_control_with_roster_limit(
         });
     }
     Ok(message)
+}
+
+/// Reads a message whose first field is `type`, which is how every sender
+/// here writes it.
+///
+/// The derived reader has to find the tag before it knows the message, so it
+/// first copies each field of the object into a tree of values. With the tag
+/// in front, the fields can go straight into the message. Any other input is
+/// left to the derived reader, so what is accepted and refused stays with it.
+mod tag_first {
+    use super::ControlMessage;
+    use serde::Deserialize;
+    use serde::de::value::MapAccessDeserializer;
+    use serde::de::{Error, MapAccess, Visitor};
+
+    pub(super) fn decode(encoded: &[u8]) -> Option<ControlMessage> {
+        serde_json::from_slice::<TagFirst>(encoded)
+            .ok()
+            .map(|message| message.0)
+    }
+
+    struct TagFirst(ControlMessage);
+
+    impl<'de> Deserialize<'de> for TagFirst {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_map(Message).map(Self)
+        }
+    }
+
+    #[derive(Deserialize)]
+    enum First {
+        #[serde(rename = "type")]
+        Type,
+    }
+
+    macro_rules! messages {
+        ($($name:ident),* $(,)?) => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+            enum Tag {
+                $($name),*
+            }
+
+            struct Message;
+
+            impl<'de> Visitor<'de> for Message {
+                type Value = ControlMessage;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a control message that begins with its type")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let Some((First::Type, tag)) = map.next_entry()? else {
+                        return Err(Error::missing_field("type"));
+                    };
+                    let fields = MapAccessDeserializer::new(map);
+                    match tag {
+                        $(Tag::$name => Deserialize::deserialize(fields).map(ControlMessage::$name)),*
+                    }
+                }
+            }
+        };
+    }
+
+    messages!(
+        Hello,
+        Welcome,
+        DataReady,
+        Open,
+        Opened,
+        Rejected,
+        Ping,
+        Pong,
+        Cancel,
+        ResultStatus,
+        GoAway,
+        AuthorizationChallenge,
+        AuthorizationConfirmed,
+        AuthorizationInvalidated,
+        OwnerFence,
+        OwnerFenced,
+        RotateRequest,
+        RotatePrepare,
+        RotateQuiesce,
+        RotateFrozen,
+        RotateDrained,
+        RotateCommit,
+        RotateCommitted,
+        RotateRetire,
+        RotateRetired,
+        RotateComplete,
+        RotateAbort,
+        RotateAborted,
+        RotateCandidateFailed,
+        RotateWarm,
+        StreamForget,
+        HttpStreamForget,
+        StreamReclaimed,
+        Resume,
+        Resumed,
+        RecoveryBegin,
+        RecoveryClosed,
+        PrincipalSessionsEnd,
+    );
 }
 
 /// Short aliases for function-oriented callers.
@@ -1796,6 +1930,13 @@ fn validate_metadata(metadata: &BTreeMap<String, String>) -> Result<(), ControlE
         }
     }
     Ok(())
+}
+
+fn validate_http_open_offer(message: &HttpOpenOffer) -> Result<(), ControlError> {
+    validate_id("session_id", &message.session_id)?;
+    validate_nonzero_counter("epoch", message.epoch)?;
+    validate_nonzero_counter("generation", message.generation)?;
+    validate_nonzero_counter("stream_id", message.stream_id)
 }
 
 fn validate_stream_reclaimed(message: &StreamReclaimed) -> Result<(), ControlError> {
@@ -2261,6 +2402,61 @@ mod tests {
         RotationAttemptIdentity, StreamAck, StreamFence, StreamRoster,
     };
     use crate::sequence::Direction;
+
+    /// The short reader may leave an input to the derived one, never read it
+    /// differently.
+    #[test]
+    fn a_message_with_its_type_first_reads_as_the_derived_reader_reads_it() {
+        let opened = Opened::new("message", "reply \"\u{e9}\n", "session", 7, 9, "op", 1, 2);
+        let mut open = Open::new("m", "s", 7, 9, "op", "service", "http", 65_536, 65_536);
+        open.metadata.insert("key".to_owned(), "value".to_owned());
+        let mut hello = Hello::new("m", "connector", 1, 0);
+        hello.features = vec!["a".to_owned(), "b".to_owned()];
+        let samples = [
+            ControlMessage::Hello(hello),
+            ControlMessage::Open(open),
+            ControlMessage::Opened(opened),
+            ControlMessage::AuthorizationChallenge(AuthorizationChallenge::new(
+                "m", "s", 7, 9, "c", "n", "service", "digest", 3,
+            )),
+            ControlMessage::HttpStreamForget(HttpStreamForget::default()),
+        ];
+        let agree = |bytes: &[u8]| {
+            let derived = serde_json::from_slice::<ControlMessage>(bytes).ok();
+            let short = tag_first::decode(bytes);
+            if bytes.starts_with(br#"{"type":"#) || short.is_some() {
+                assert_eq!(short, derived, "{}", String::from_utf8_lossy(bytes));
+            }
+            derived.is_some()
+        };
+        for sample in samples {
+            let whole = serde_json::to_vec(&sample).unwrap();
+            assert_eq!(tag_first::decode(&whole).as_ref(), Some(&sample));
+            let text = String::from_utf8(whole.clone()).unwrap();
+            let (tag, rest) = text.split_once(',').unwrap();
+            let (tag, rest) = (&tag[1..], &rest[..rest.len() - 1]);
+            // The type last, twice, and not at all; a field twice; one more.
+            assert!(agree(format!("{{{rest},{tag}}}").as_bytes()));
+            for wrong in [
+                format!("{{{tag},{rest},{tag}}}"),
+                format!("{{{rest}}}"),
+                format!("{{{tag},{rest},{rest}}}"),
+                format!("{{{tag},{rest},\"more\":1}}"),
+                format!("{{{tag},{rest}}} x"),
+                format!("[{text}]"),
+            ] {
+                assert!(!agree(wrong.as_bytes()), "{wrong}");
+            }
+            for at in 0..whole.len() {
+                agree(&whole[..at]);
+                let mut changed = whole.clone();
+                for byte in *b"\"{}[]:,0-x\\ \0\xff" {
+                    changed[at] = byte;
+                    agree(&changed);
+                }
+            }
+        }
+    }
 
     fn result_status(detail: Option<ResultDetail>) -> ControlMessage {
         ControlMessage::ResultStatus(ResultStatus::new(
@@ -2804,6 +3000,59 @@ mod stream_reclaimed_tests {
 }
 
 #[cfg(test)]
+mod http_open_offer_tests {
+    use super::*;
+
+    fn offer() -> HttpOpenOffer {
+        HttpOpenOffer {
+            message_id: "offer-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            epoch: 7,
+            generation: 3,
+            stream_id: 41,
+        }
+    }
+
+    #[test]
+    fn an_offer_round_trips_and_answers_nothing() {
+        let original = ControlMessage::HttpOpenOffer(offer());
+        let encoded = encode_control(&original).expect("encode");
+        assert_eq!(
+            String::from_utf8(encoded.clone()).expect("UTF-8"),
+            r#"{"type":"HTTP_OPEN_OFFER","message_id":"offer-1","session_id":"session-1","epoch":"7","generation":"3","stream_id":"41"}"#
+        );
+        assert_eq!(decode_control(&encoded).expect("decode"), original);
+        assert_eq!(original.kind_name(), "HTTP_OPEN_OFFER");
+        assert_eq!(original.reply_to(), None);
+    }
+
+    #[test]
+    fn an_offer_needs_every_counter_and_nothing_else() {
+        for break_it in [
+            (|offer| offer.epoch = 0) as fn(&mut HttpOpenOffer),
+            |offer| offer.generation = 0,
+            |offer| offer.stream_id = 0,
+            |offer| offer.session_id.clear(),
+            |offer| offer.message_id.clear(),
+        ] {
+            let mut broken = offer();
+            break_it(&mut broken);
+            let broken = ControlMessage::HttpOpenOffer(broken);
+            assert!(encode_control(&broken).is_err());
+            let raw = serde_json::to_vec(&broken).expect("unchecked wire fixture");
+            assert!(decode_control(&raw).is_err());
+        }
+        for text in [
+            r#"{"type":"HTTP_OPEN_OFFER","message_id":"o","session_id":"s","epoch":"1","generation":"1","stream_id":1}"#,
+            r#"{"type":"HTTP_OPEN_OFFER","message_id":"o","session_id":"s","epoch":"1","generation":"1"}"#,
+            r#"{"type":"HTTP_OPEN_OFFER","message_id":"o","session_id":"s","epoch":"1","generation":"1","stream_id":"1","more":true}"#,
+        ] {
+            assert!(decode_control(text.as_bytes()).is_err(), "{text}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod http_stream_forget_tests {
     use super::*;
     use crate::rotation_control::{ResumeDirectionState, StreamForget};
@@ -2946,5 +3195,105 @@ mod http_stream_forget_tests {
         let mut invalid = envelope();
         invalid.forget.reply_to = "reply".to_owned();
         assert_rejected(ControlMessage::HttpStreamForget(invalid));
+    }
+}
+
+#[cfg(test)]
+mod call_message_tests {
+    use super::*;
+    use crate::rotation_control::ResumeDirectionState;
+
+    /// One of each message that is read straight into its own type, with
+    /// every optional field set.
+    fn messages() -> Vec<ControlMessage> {
+        let mut open = Open::new("m", "s", 3, 5, "o", "service \u{e9}", "http", 7, 8);
+        open.metadata = BTreeMap::from([("k\"ey".to_owned(), "va\\lue\n".to_owned())]);
+        let mut opened = Opened::new("m", "r", "s", 3, 5, "o", 7, 8);
+        opened.http_open_generation = Some(u64::MAX);
+        let forget = StreamForget {
+            message_id: "f".to_owned(),
+            reply_to: "r".to_owned(),
+            session_id: "s".to_owned(),
+            epoch: 3,
+            stream_id: 5,
+            operation_id: "o".to_owned(),
+            direction: Direction::RelayToConnector,
+            final_state: ResumeDirectionState::default(),
+        };
+        vec![
+            ControlMessage::Open(open),
+            ControlMessage::Opened(opened),
+            ControlMessage::AuthorizationChallenge(AuthorizationChallenge {
+                message_id: "c".to_owned(),
+                nonce: "n".to_owned(),
+                ..Default::default()
+            }),
+            ControlMessage::AuthorizationConfirmed(AuthorizationConfirmed::new(
+                "m", "r", "s", 3, 5, "c", "n", "p", 1, 2_000,
+            )),
+            ControlMessage::StreamForget(forget.clone()),
+            ControlMessage::HttpStreamForget(HttpStreamForget {
+                forget,
+                ack: HttpTerminalAck {
+                    generation: 3,
+                    sequence: 4,
+                    received_bytes: 11,
+                },
+            }),
+            ControlMessage::StreamReclaimed(StreamReclaimed::default()),
+        ]
+    }
+
+    fn read_directly(encoded: &str) -> Option<ControlMessage> {
+        tag_first::decode(encoded.as_bytes())
+    }
+
+    #[test]
+    fn a_calls_messages_read_the_same_both_ways() {
+        for message in messages() {
+            let encoded = serde_json::to_string(&message).unwrap();
+            assert_eq!(read_directly(&encoded).unwrap(), message);
+            assert_eq!(
+                serde_json::from_str::<ControlMessage>(&encoded).unwrap(),
+                message
+            );
+        }
+    }
+
+    /// Whatever is not exactly one of ours keeps the answer it had.
+    #[test]
+    fn everything_else_is_left_to_the_general_reader() {
+        for message in messages() {
+            let encoded = serde_json::to_string(&message).unwrap();
+            let kind = format!("\"type\":\"{}\"", message.kind_name());
+            let fields = encoded
+                .strip_prefix(&format!("{{{kind},"))
+                .and_then(|rest| rest.strip_suffix('}'))
+                .unwrap();
+            // The type in another place is legal.
+            let last = format!("{{{fields},{kind}}}");
+            assert!(read_directly(&last).is_none());
+            assert_eq!(
+                serde_json::from_str::<ControlMessage>(&last).unwrap(),
+                message
+            );
+            for refused in [
+                format!("{{{kind},{kind},{fields}}}"),
+                format!("{{{kind},{fields},{kind}}}"),
+                format!("{{{kind},{fields},\"type\":\"PING\"}}"),
+                format!("{{{kind},{fields},\"extra\":1}}"),
+                format!("{{{kind},{fields},{fields}}}"),
+                format!("{{{kind},{fields}}} {{}}"),
+                format!("{{{kind},{fields}"),
+                format!("{{{kind}}}"),
+            ] {
+                assert!(read_directly(&refused).is_none(), "{refused}");
+                let general = serde_json::from_str::<ControlMessage>(&refused).unwrap_err();
+                let Err(ControlError::Json(told)) = decode_control(refused.as_bytes()) else {
+                    panic!("accepted {refused}");
+                };
+                assert_eq!(told.to_string(), general.to_string());
+            }
+        }
     }
 }

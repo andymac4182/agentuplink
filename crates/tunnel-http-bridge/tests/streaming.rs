@@ -999,7 +999,8 @@ async fn owner_keeps_accounting_peer_frames_until_the_device_learns_of_the_reset
 /// upload into a full body queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reset_after_request_fin_cancels_a_device_stalled_on_an_unread_upload() {
-    const PAYLOAD: usize = 65_528;
+    // One full record each.
+    const PAYLOAD: usize = 65_456;
     let token_cancelled = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::clone(&token_cancelled);
     let link = link(STREAM_CREDIT);
@@ -1187,7 +1188,8 @@ fn bridge_config_has_no_unlimited_deadline() {
 /// post-FIN RESET must not truncate the completed response.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn post_fin_device_reset_does_not_truncate_a_completed_response_being_delivered() {
-    const PAYLOAD: usize = 65_528;
+    // One full record each.
+    const PAYLOAD: usize = 65_456;
     let owner_profile = profile();
     let mut request_policy = owner_profile.request.clone();
     // Rebuild the device request policy with a tiny body limit.

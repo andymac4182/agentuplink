@@ -167,9 +167,6 @@ holds about 13,300, and 20,000 when one of the three is lost, which is
 ```toml
 max_devices = 21000
 max_pending_operations = 4096
-
-[cluster]
-tolerated_unreachable_peers = 1
 ```
 
 **Do not leave `max_pending_operations` at 128.** It is the number of calls that a relay
@@ -210,8 +207,7 @@ been measured. Over WebSocket, 300 machines noticed at once and all were back af
 sysctl -w net.ipv4.ip_local_port_range="12000 65535"
 target/release/examples/relay_groups --exits 20000 --processes 3 --shares 1,2,0 \
   --placement direct --transport masque --connect-rate 180 --rps 100 --seconds 150 --stop kill \
-  --relay-settings 'max_pending_operations = 4096' \
-  --cluster-settings 'tolerated_unreachable_peers = 1'
+  --relay-settings 'max_pending_operations = 4096'
 ```
 
 ## What was tested

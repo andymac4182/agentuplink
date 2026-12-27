@@ -456,6 +456,32 @@ including time spent in queues. The first request after a quiet period
 or socket change and unbounded uploads use the ordinary challenge. A
 request that another relay forwards uses an offer too, when both relays
 have this version.
+A read that reaches the exit after its offer ended is refused there, and
+nothing of it runs. The relay then opens it once more in the ordinary way,
+with the token, grant and owner read again. Any other refusal, a second one
+and any doubt about whether the call ran are the caller's answer.
+
+**Exits in use.** Set `http_open_renew = true` as well to also spare the
+first request after a short pause that challenge. When a second eligible
+request reaches an exit within 30 seconds, the relay asks the exit to go
+on. The exit then sends one offer of about 200 bytes a second, until 30
+seconds after the last such request. It sends none while requests keep
+coming, because every `OPENED` already carries an offer. The relay asks
+at most 1,024 exits at a time, so that is also the most offers it gets
+in a second, however many exits are connected. The rest use the ordinary
+challenge after a pause.
+
+An offer grants nothing. The relay still reads the caller, the grant and
+the owner from Redis for each request, and the exit still ends an offer
+two seconds after making it. A removed grant stops at the next request,
+as before. The relay uses such an offer for up to 1.2 seconds, or 500 ms
+when the last measured trip to that exit took over 400 ms.
+
+A machine that sleeps through its 30 seconds sends nothing when it wakes.
+An offer that was already waiting for the socket is left out, and the
+session goes on. The exit holds no wake lock and sets one timer a second
+in that time, where it otherwise sets none. Set `http_open_renew = false` under the
+exit's `[limits]` on a machine that should not do even that.
 
 The matched `small-256` profile also allows a POST with one declared
 length from 1 byte through 64 KiB to a configured HTTP proxy. The exit

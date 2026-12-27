@@ -24,8 +24,8 @@ use tunnel_catalog::{
 use uuid::Uuid;
 
 use super::{
-    HttpState, OwnerScope, ScopedAdmission, ScopedAdmissionPermit, exit_wait::WaitOutcome,
-    gated_catalog::GatedCatalog,
+    HttpState, HttpStateFields, OwnerScope, ScopedAdmission, ScopedAdmissionPermit,
+    exit_wait::WaitOutcome, gated_catalog::GatedCatalog,
 };
 use crate::{
     HttpForwardServeConfig,
@@ -105,20 +105,21 @@ impl Stage {
         .exports()
         .expect("the proxy profile");
         let diagnostics = handle.http_forward_diagnostics().clone();
-        let state = HttpState {
-            handle: handle.clone(),
+        let state = HttpState::from(HttpStateFields {
+            handle: Arc::new(handle.clone()),
             catalog: Some(shared),
             oidc: Some(oidc),
             limits: limits.clone(),
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),
+            connects: Arc::default(),
             peer: None,
             consumer_upgrade_barrier: None,
             peer_admission_barrier: None,
             control_attach_barrier: None,
-            http_forward: Some(exports),
+            http_forward: Some(Arc::new(exports)),
             device_key_proof: None,
-        };
+        });
         let router = axum::Router::new()
             .fallback(super::forward::http_proxy_route)
             .with_state(state.clone());
@@ -132,7 +133,12 @@ impl Stage {
         let scope = OwnerScope::new(tenant, device);
         let mut held = Vec::new();
         for _ in 0..limits.max_pending_operations_per_owner {
-            held.push(scoped.try_acquire(scope).await.expect("a free slot"));
+            held.push(
+                scoped
+                    .try_acquire(scope, Uuid::nil())
+                    .await
+                    .expect("a free slot"),
+            );
         }
         Self {
             state,
@@ -585,10 +591,10 @@ async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
     let mut stage = Stage::start(4, Duration::from_secs(5)).await;
     stage.held.clear();
     let peer = super::device_proof::tests::unready_peer(Arc::clone(&stage.catalog));
-    let state = HttpState {
+    let state = HttpState::from(HttpStateFields {
         peer: Some(peer),
-        ..stage.state.clone()
-    };
+        ..(*stage.state).clone()
+    });
     let oidc = state.oidc.clone().expect("the verifier");
     let all = Arc::clone(&stage.admission)
         .try_acquire_many_owned(8)
@@ -599,7 +605,7 @@ async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
         }
         drop(all);
     };
-    let (entered, ()) = tokio::join!(state.enter(&oidc, &stage.authorization), freed);
+    let (entered, ()) = tokio::join!(state.enter(&oidc, &stage.authorization, None), freed);
     assert!(matches!(entered, Err(super::NotEntered::Unready)));
     drop(entered);
     stage.assert_nothing_is_held(&[]).await;
@@ -692,7 +698,7 @@ async fn a_backlog_of_one_tenant_leaves_room_for_another_tenants_idle_exit() {
         .await;
         let scope = OwnerScope::new(stage.tenant, second);
         for _ in 0..2 {
-            let slot = stage.scoped.try_acquire(scope).await;
+            let slot = stage.scoped.try_acquire(scope, Uuid::nil()).await;
             stage.held.push(slot.expect("a free slot"));
         }
         // Three calls wait for each exit.

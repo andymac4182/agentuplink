@@ -24,11 +24,11 @@
 //! refused or dropped: one session's churn, or another tenant's, cannot cost
 //! a session its wake.  The actor sleeps on the single earliest instant.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use tokio::time::Instant;
 
-use super::SessionKey;
+use super::{IssuedMap, SessionKey};
 
 /// The wake is armed this long after the deadline, so the clock the poll
 /// reads has passed it when the wake fires.
@@ -38,7 +38,7 @@ pub(super) const WAKE_MARGIN: std::time::Duration = std::time::Duration::from_mi
 pub(super) struct DeadlineWakes {
     /// The one wake of each armed session, with the sequence number that
     /// orders it among equal instants.
-    by_session: HashMap<SessionKey, (Instant, u64)>,
+    by_session: IssuedMap<SessionKey, (Instant, u64)>,
     /// The same wakes by instant.  Holds exactly one element for each entry
     /// of `by_session`.
     order: BTreeSet<(Instant, u64, SessionKeyOrd)>,

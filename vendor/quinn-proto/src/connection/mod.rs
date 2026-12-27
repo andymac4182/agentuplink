@@ -604,8 +604,13 @@ impl Connection {
                 }
 
                 // Congestion control and pacing checks
-                // Tail loss probes must not be blocked by congestion, or a deadlock could arise
-                if ack_eliciting && self.spaces[space_id].loss_probes == 0 {
+                // Tail loss probes must not be blocked by congestion, or a deadlock could arise.
+                // Close packets contain only ACKs and CONNECTION_CLOSE, neither of which is
+                // congestion controlled, and must not be blocked either: `ack_eliciting` reflects
+                // pending frames that will never be sent once closing, and a closed connection no
+                // longer processes ACKs, so the window could never drain
+                // (see https://github.com/quinn-rs/quinn/issues/2785)
+                if ack_eliciting && self.spaces[space_id].loss_probes == 0 && !close {
                     // Assume the current packet will get padded to fill the segment
                     let untracked_bytes = if let Some(builder) = &builder_storage {
                         buf_capacity - builder.partial_encode.start
@@ -1504,6 +1509,8 @@ impl Connection {
             }
         }
 
+        self.take_back_mistaken_losses(&ack, space);
+
         if newly_acked.is_empty() {
             return Ok(());
         }
@@ -1592,6 +1599,39 @@ impl Connection {
         Ok(())
     }
 
+    /// Undo a slowdown once every packet that was deemed lost has arrived after all
+    fn take_back_mistaken_losses(&mut self, ack: &frame::Ack, space: SpaceId) {
+        let lost_packets = &mut self.spaces[space].lost_packets;
+        if lost_packets.is_empty() {
+            return;
+        }
+        for range in ack.iter() {
+            while let Some((&packet, _)) = lost_packets.range(range.clone()).next() {
+                lost_packets.remove(&packet);
+            }
+        }
+        if lost_packets.is_empty() {
+            self.stats.path.spurious_congestion_events += 1;
+            self.path.congestion.on_spurious_congestion_event();
+        }
+    }
+
+    /// Stop waiting for lost packets that will not arrive any more
+    ///
+    /// The limit of two probe timeouts is upstream's, which has it from `msquic`.
+    fn confirm_losses(&mut self, now: Instant, space: SpaceId) {
+        let lost_packets = &mut self.spaces[space].lost_packets;
+        if lost_packets.is_empty() {
+            return;
+        }
+        let limit = 2 * self.path.rtt.pto_base();
+        let before = lost_packets.len();
+        lost_packets.retain(|_, sent| now.saturating_duration_since(*sent) <= limit);
+        if lost_packets.len() < before {
+            self.path.congestion.on_congestion_confirmed();
+        }
+    }
+
     /// Process a new ECN block from an in-order ACK
     fn process_ecn(
         &mut self,
@@ -1615,6 +1655,7 @@ impl Connection {
                 self.path
                     .congestion
                     .on_congestion_event(now, largest_sent_time, false, 0);
+                self.path.congestion.on_congestion_confirmed();
             }
         }
     }
@@ -1773,6 +1814,8 @@ impl Connection {
             prev_packet = Some(packet);
         }
 
+        self.confirm_losses(now, pn_space);
+
         // OnPacketsLost
         if let Some(largest_lost) = lost_packets.last().cloned() {
             let old_bytes_in_flight = self.path.in_flight.bytes;
@@ -1795,6 +1838,13 @@ impl Connection {
                     self.orig_rem_cid,
                 );
                 self.remove_in_flight(&info);
+                // Packets that only acknowledge slow nothing down when they are lost. Those of the
+                // handshake may be forgotten before a late acknowledgement, so theirs count.
+                if info.size != 0 && pn_space == SpaceId::Data {
+                    self.spaces[pn_space]
+                        .lost_packets
+                        .insert(packet, info.time_sent);
+                }
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
                 }
@@ -1821,6 +1871,9 @@ impl Connection {
                     in_persistent_congestion,
                     size_of_lost_packets,
                 );
+                if pn_space != SpaceId::Data {
+                    self.path.congestion.on_congestion_confirmed();
+                }
             }
         }
 

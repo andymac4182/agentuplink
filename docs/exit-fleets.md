@@ -86,7 +86,8 @@ changed, it checks an exit's identity with each lease renewal and
 also selects up to one quarter of eligible sessions each tick, rounded
 up with a minimum target of 64 and capped by the remaining candidates.
 The cursor advances on dispatch. Renewals and uncertain writes take
-priority. The relay runs up to 64 maintenance rounds at once and refills
+priority. The relay runs up to 256 maintenance rounds at once while a renewal
+is in line, 64 while there are only identity checks, and refills
 free slots as replies arrive. Missed ticks coalesce.
 
 That happens after a change by a relay or tool of a release before M6-C900, and
@@ -1295,14 +1296,14 @@ process high water mark since startup.
 | Observation | Inspect next |
 | --- | --- |
 | The longest policy tick grows with fleet size | Compare the interval mean with the high water mark since startup. Check actor queue depth and latency near rotation. |
-| The maintenance queue stays high and the oldest lease ages | Compare due checks and identity checks per second with the intended schedule. Check Redis script time, command latency, AOF writes and fsync. The relay starts at most 64 maintenance rounds concurrently. |
+| The maintenance queue stays high and the oldest lease ages | Compare due checks and identity checks per second with the intended schedule. Check Redis script time, command latency, AOF writes and fsync. The relay starts at most 256 maintenance rounds concurrently, 64 of them once no renewal is in line. |
 | Lease age stays low but responses slow down | Compare time to first byte against body time. Check HTTP and tunnel credit, throughput and CPU for the caller, relay, exit and origin separately. |
 | Fewer owners or a new session appears | Check Redis availability and owner fencing. Reconcile interrupted writes before retrying. |
 
 Each timed stage in `report.json` includes
 `metrics.optional.maintenance`. The counters cover the sample interval.
 The gauge ranges cover the samples taken, so a short queue spike can
-go unseen. The fixture checks a maximum of 64 concurrent maintenance
+go unseen. The fixture checks a maximum of 256 concurrent maintenance
 operations, at most one queued item per stable session and a sampled
 confirmed lease age below its 30-second lease. Stages covering a full
 lease also need policy ticks, identity checks and at least one due
