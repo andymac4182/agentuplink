@@ -46,6 +46,7 @@ use crate::{
     keys::State,
     machines::Machines,
     registry::{Found, Registry},
+    returning::Returning,
     share::{DeviceSocket, Held, PROOF_TIME, Shares},
     store::{Store, StoreError},
     tenant::{ClientAddress, Tenant, TraceId},
@@ -106,6 +107,11 @@ pub struct RelayAccess {
     pub devices: Router,
     /// For a relay of a cluster: its own name, and where devices are.
     pub cluster: Option<(String, Arc<dyn Whereabouts>)>,
+    /// From [`HttpForward::returning`].  The relay tells it which devices come
+    /// and leave.
+    ///
+    /// [`HttpForward::returning`]: crate::HttpForward::returning
+    pub returning: Option<Arc<Returning>>,
     /// How many of the relay's devices may join here.
     pub max_devices: usize,
     /// How many streams [`Self::consumer`] admits.
@@ -174,6 +180,7 @@ impl Service {
             proxy,
             devices,
             cluster,
+            returning,
             max_devices,
             max_streams,
         } = relay;
@@ -183,6 +190,7 @@ impl Service {
             .map_err(|error| failed("listener", error))?;
         let cluster = cluster
             .map(|(name, whereabouts)| Arc::new(Cluster::new(store.clone(), name, whereabouts)));
+        let stop = CancellationToken::new();
         let shared = Arc::new(Shared {
             relay: Arc::new(Relay {
                 catalog,
@@ -191,6 +199,8 @@ impl Service {
                 edge_key,
                 open_timeout: config.http_forward.open_timeout(),
                 cluster: cluster.clone(),
+                returning,
+                stopping: stop.clone(),
             }),
             shares: Shares::new(max_devices, max_streams),
             machines,
@@ -198,7 +208,6 @@ impl Service {
             state,
         });
 
-        let stop = CancellationToken::new();
         // However the start ends early, nothing it began goes on.
         let guard = stop.clone().drop_guard();
         let tasks = TaskTracker::new();
@@ -942,7 +951,7 @@ impl Front {
         tenant: &Tenant,
         name: &str,
         client: ClientAddress,
-        mut request: Request<Body>,
+        request: Request<Body>,
     ) -> Response {
         // An unknown name and a device that is away look the same.
         let address = match tenant.address(name).await {
@@ -953,15 +962,35 @@ impl Front {
         if held::is_webhook(&address, &request) {
             return held::receive_at(tenant, client.0, &address, request).await;
         }
-        if address.access != AddressAccess::Service {
-            // Without the body, which cannot be shared between threads.
-            let (mut parts, body) = request.into_parts();
-            if let Err(answer) = visit::admit(tenant, &address, &mut parts).await {
-                return answer;
-            }
-            request = Request::from_parts(parts, body);
+        let (mut parts, body) = request.into_parts();
+        let visitor = address.access != AddressAccess::Service;
+        if visitor && let Err(answer) = visit::admit(tenant, &address, &parts).await {
+            return answer;
         }
         let device = address.device_id;
+        // Only an admitted opening may wait. It holds no stream share yet.
+        if websocket_opening(&parts) {
+            match tenant.edge.wait_for_return(device).await {
+                Err(error) => return unavailable(error),
+                Ok(false) => {}
+                Ok(true) => {
+                    // The name may now lead elsewhere, or access may have
+                    // changed. Never transfer a held opening to a new address.
+                    match tenant.address(name).await {
+                        Ok(Some(current)) if current == address => {}
+                        Ok(_) => return unavailable(TunnelError::Down),
+                        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
+                    if visitor && let Err(answer) = visit::admit(tenant, &address, &parts).await {
+                        return answer;
+                    }
+                }
+            }
+        }
+        if visitor {
+            visit::hide_cookies(&mut parts.headers);
+        }
+        let mut request = Request::from_parts(parts, body);
         // Between the app and this relay, and nobody else's to see.
         let ticket = request.headers_mut().remove(TICKET_HEADER);
         let known = match ticket.and_then(|ticket| Ticket::read(ticket.as_bytes())) {
@@ -997,6 +1026,25 @@ impl Front {
     }
 }
 
+/// A WebSocket opening carries no request body. Other upgrades and
+/// incomplete handshakes use ordinary routing without a place to wait.
+fn websocket_opening(parts: &http::request::Parts) -> bool {
+    let headers = &parts.headers;
+    parts.method == Method::GET
+        && parts.version == http::Version::HTTP_11
+        && tunnel_http_bridge::websocket::switches(headers)
+        && headers
+            .get(header::SEC_WEBSOCKET_KEY)
+            .is_some_and(|key| !key.is_empty())
+        && headers
+            .get(header::SEC_WEBSOCKET_VERSION)
+            .is_some_and(|version| version == "13")
+        && !headers.contains_key(header::TRANSFER_ENCODING)
+        && headers
+            .get(header::CONTENT_LENGTH)
+            .is_none_or(|length| length == "0")
+}
+
 async fn call(router: Router, request: Request<Body>) -> Response {
     router
         .oneshot(request)
@@ -1009,6 +1057,46 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn only_a_websocket_opening_may_wait_for_a_device() {
+        let opening = || {
+            Request::get("/ws")
+                .header(header::CONNECTION, "keep-alive, Upgrade")
+                .header(header::UPGRADE, "WebSocket")
+                .header(header::SEC_WEBSOCKET_VERSION, "13")
+                .header(header::SEC_WEBSOCKET_KEY, "aGVsbG8gd29ybGQxMjM0NQ==")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+        assert!(websocket_opening(&opening()));
+        for name in [
+            header::CONNECTION,
+            header::UPGRADE,
+            header::SEC_WEBSOCKET_VERSION,
+            header::SEC_WEBSOCKET_KEY,
+        ] {
+            let mut parts = opening();
+            parts.headers.remove(name);
+            assert!(!websocket_opening(&parts));
+        }
+        for (name, value) in [
+            (header::UPGRADE, "h2c"),
+            (header::CONNECTION, "keep-alive"),
+            (header::TRANSFER_ENCODING, "chunked"),
+            (header::CONTENT_LENGTH, "42"),
+            (header::SEC_WEBSOCKET_VERSION, "8"),
+        ] {
+            let mut parts = opening();
+            parts.headers.insert(name, value.parse().unwrap());
+            assert!(!websocket_opening(&parts));
+        }
+        let mut post = opening();
+        post.method = Method::POST;
+        assert!(!websocket_opening(&post));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_a_proof_gives_an_unproven_place_back_early() {

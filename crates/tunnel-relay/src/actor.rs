@@ -6180,6 +6180,24 @@ pub(crate) enum HttpGroupAvailability {
     Ready,
 }
 
+/// Is told which devices come to this relay and which leave it.  The actor
+/// calls it, so it must not wait for anything.
+pub(crate) trait Comings: Send + Sync {
+    /// The device's first data socket is ready.
+    fn came(&self, tenant_id: Uuid, device_id: Uuid);
+    fn left(&self, tenant_id: Uuid, device_id: Uuid);
+}
+
+/// What is told to a relay only once it runs.  One allocation of the handle's,
+/// because every idle device socket keeps a copy of the handle.
+#[derive(Default)]
+struct ToldLater {
+    /// Where the consumer routes count the calls of each exit, so that the
+    /// calls which other relays forward are counted with them.
+    exit_counts: std::sync::OnceLock<Arc<crate::http::ScopedAdmission>>,
+    comings: std::sync::OnceLock<Arc<dyn Comings>>,
+}
+
 /// A cloneable, bounded command handle used by HTTP and WebSocket tasks.
 #[derive(Clone)]
 pub struct RelayHandle {
@@ -6194,9 +6212,8 @@ pub struct RelayHandle {
     peer_fault_diagnostics: PeerFaultDiagnostics,
     http_forward_diagnostics: HttpForwardDiagnostics,
     http_hop_aggregates: crate::http::forward::HopAggregates,
-    /// Where the consumer routes count the calls of each exit, so that the
-    /// calls which other relays forward are counted with them.
-    exit_counts: Arc<std::sync::OnceLock<Arc<crate::http::ScopedAdmission>>>,
+    /// Shared with the actor.
+    told_later: Arc<ToldLater>,
     actor_completion: ActorCompletion,
     maintenance_completion: ActorCompletion,
     /// See [`RelayActor::fault`].
@@ -6584,7 +6601,7 @@ impl RelayHandle {
             peer_fault_diagnostics: PeerFaultDiagnostics::default(),
             http_forward_diagnostics: HttpForwardDiagnostics::default(),
             http_hop_aggregates: crate::http::forward::HopAggregates::default(),
-            exit_counts: Arc::default(),
+            told_later: Arc::default(),
             actor_completion: actor_completion.clone(),
             maintenance_completion: maintenance_completion.clone(),
             background_failure: background_failure.clone(),
@@ -6609,6 +6626,7 @@ impl RelayHandle {
             local_tickets: cfg!(feature = "relay-local-tickets"),
             #[cfg(test)]
             dispatch_race_delay: None,
+            told_later: handle.told_later.clone(),
             options,
             catalog,
             command_tx: tx.clone(),
@@ -7391,8 +7409,15 @@ impl RelayHandle {
         &self.http_forward_diagnostics
     }
 
+    /// Tell `watch` of every device that can be called from now on, and of
+    /// every one that leaves.  The first one that asks is told.
+    #[cfg(feature = "public")]
+    pub(crate) fn watch_devices(&self, watch: Arc<dyn Comings>) {
+        let _ = self.told_later.comings.set(watch);
+    }
+
     pub(crate) fn exit_counts(&self) -> &std::sync::OnceLock<Arc<crate::http::ScopedAdmission>> {
-        &self.exit_counts
+        &self.told_later.exit_counts
     }
 
     /// The per-peer aggregate bounds shared by this relay's HTTP peer hops.
@@ -8006,6 +8031,7 @@ const TICKET_CHECK_PAUSE: Duration = Duration::from_millis(100);
 struct RelayActor {
     // Fixed for the actor's lifetime. Cluster owner fencing is independent.
     local_tickets: bool,
+    told_later: Arc<ToldLater>,
     options: RelayOptions,
     catalog: SharedCatalog,
     command_tx: mpsc::Sender<Command>,
@@ -8899,6 +8925,13 @@ impl RelayActor {
         session.wake_http_admission();
         if !session.closed {
             self.remove_active_session_for_user(&session.identity);
+        }
+        // An unsuccessful control-only connection must not start a new
+        // waiting period for a device that never became callable.
+        if session.told_ready
+            && let Some(watch) = self.told_later.comings.get()
+        {
+            watch.left(scope.tenant_id, scope.device_id);
         }
         Some(session)
     }
@@ -10524,6 +10557,9 @@ impl RelayActor {
         } else {
             session.active_carrier = Some(registered);
             session.told_ready = true;
+            if let Some(watch) = self.told_later.comings.get() {
+                watch.came(session.identity.tenant_id, ticket.device_id);
+            }
         }
         tracing::info!(
             tenant_id = %session.identity.tenant_id,
@@ -27966,6 +28002,7 @@ mod stream_identity_tests {
             local_tickets: false,
             #[cfg(test)]
             dispatch_race_delay: None,
+            told_later: Arc::default(),
             options,
             catalog: Arc::new(MemoryCatalog::new()) as SharedCatalog,
             command_tx,
@@ -28049,6 +28086,40 @@ mod stream_identity_tests {
                 place: None,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn only_a_session_that_became_callable_can_start_a_return_wait() {
+        struct Watch(mpsc::Sender<(Uuid, Uuid)>);
+        impl super::Comings for Watch {
+            fn came(&self, _: Uuid, _: Uuid) {
+                panic!("no socket is being attached");
+            }
+
+            fn left(&self, tenant: Uuid, device: Uuid) {
+                self.0.try_send((tenant, device)).expect("one departure");
+            }
+        }
+
+        for ready in [false, true] {
+            let key = SessionKey {
+                tenant_id: Uuid::from_u128(11),
+                device_id: Uuid::from_u128(12),
+                session_id: "return-wait".to_owned(),
+                epoch: 1,
+            };
+            let (mut actor, _control) =
+                admitted_control_actor(ec061_identity(&key, Utc::now()), key.clone());
+            let (tx, mut rx) = mpsc::channel(1);
+            assert!(actor.told_later.comings.set(Arc::new(Watch(tx))).is_ok());
+            actor.session_mut(&key).unwrap().told_ready = ready;
+            actor.remove_session(&key.scope()).unwrap();
+            assert!(actor.remove_session(&key.scope()).is_none());
+            assert_eq!(
+                rx.try_recv().ok(),
+                ready.then_some((key.tenant_id, key.device_id))
+            );
+        }
     }
 
     /// M3-16 (review of #173): a revoked watch sends `PRINCIPAL_SESSIONS_END`

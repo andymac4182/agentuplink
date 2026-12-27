@@ -296,6 +296,8 @@ async fn the_librarys_open_answers_with_a_stream_or_its_refusal() {
         edge_key: SigningKey::from_pem(&pem).expect("key"),
         open_timeout: Duration::from_secs(5),
         cluster: None,
+        returning: None,
+        stopping: tokio_util::sync::CancellationToken::new(),
     };
     let tunnels = Tunnels::new(Arc::new(relay), Uuid::new_v4(), None, false, false);
 

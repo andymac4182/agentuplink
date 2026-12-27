@@ -53,6 +53,7 @@ use crate::{
     digest::sha256,
     jwt::SigningKey,
     keys::{Keys, State},
+    returning::Returning,
 };
 
 const EDGE_ISSUER: &str = "https://edge.public.invalid";
@@ -76,6 +77,9 @@ const PROXY_SERVICE_CONSTRAINT: &str = "http_proxy_service";
 const CONNECT_SERVICE_CONSTRAINT: &str = "connect_service";
 /// How long another relay may go on with what a device took before.
 const PROXY_SERVICE_KNOWN: Duration = Duration::from_secs(5);
+/// How often a request that waits for its device looks for it at the other
+/// relays of a cluster, which takes a read of Redis.
+const LOOK_ELSEWHERE: Duration = Duration::from_secs(1);
 
 /// The relay's device sockets, and the one a connector opens first.
 pub const DEVICE_SOCKETS: &str = "/v1/tunnel/";
@@ -201,6 +205,10 @@ pub struct Relay {
     pub open_timeout: Duration,
     /// The other relays of the cluster, if there is one.
     pub cluster: Option<Arc<Cluster>>,
+    /// Which devices may be back in a moment, if anything waits for them.
+    pub returning: Option<Arc<Returning>>,
+    /// Cancelled when the relay stops.
+    pub stopping: CancellationToken,
 }
 
 /// One tenant's view of the relay.  Nothing here can name another tenant.
@@ -664,6 +672,35 @@ impl Tunnels {
             service_id,
             websockets: self.http_proxy.as_ref()?.websockets,
         })
+    }
+
+    /// Wait for a device that left a moment ago, or that has not been here
+    /// since this relay started a moment ago. A request held here must
+    /// recheck its destination and permissions before it can proceed.
+    pub(crate) async fn wait_for_return(
+        &self,
+        device_id: Uuid,
+        streams: &CancellationToken,
+    ) -> Result<bool, TunnelError> {
+        let returning = self.relay.returning.as_ref();
+        let Some(wait) = returning.and_then(|it| it.wait_for(self.tenant, device_id)) else {
+            return Ok(false);
+        };
+        let elsewhere = async {
+            let Some(cluster) = &self.relay.cluster else {
+                return std::future::pending().await;
+            };
+            while !cluster.has_elsewhere(self.tenant, device_id).await {
+                tokio::time::sleep(LOOK_ELSEWHERE).await;
+            }
+        };
+        if wait
+            .outcome(&self.relay.stopping, streams, elsewhere)
+            .await?
+        {
+            crate::edge::count_waited_for();
+        }
+        Ok(true)
     }
 
     /// Send a request through the relay's HTTP proxy, as any consumer with

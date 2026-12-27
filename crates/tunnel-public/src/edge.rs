@@ -82,8 +82,8 @@ fn unmark_error(headers: &mut HeaderMap) {
 }
 
 /// What the edge did other than pass on the service's answer, by fixed names.
-/// All but the last two are also what [`mark_error`] says.
-const OUTCOMES: [&str; 7] = [
+/// All but the last three are also what [`mark_error`] says.
+const OUTCOMES: [&str; 8] = [
     "device_offline",
     "service_unreachable",
     "device_timeout",
@@ -91,11 +91,13 @@ const OUTCOMES: [&str; 7] = [
     STALLED,
     "sent_again",
     "place_taken_back",
+    "device_waited_for",
 ];
 /// A client that kept the service waiting lost its place to somebody else.
 pub const STALLED: &str = "client_stalled";
 const SENT_AGAIN: usize = 5;
 const TAKEN_BACK: usize = 6;
+const WAITED_FOR: usize = 7;
 static COUNTS: [AtomicU64; OUTCOMES.len()] = [const { AtomicU64::new(0) }; OUTCOMES.len()];
 
 fn count(outcome: usize) {
@@ -109,6 +111,11 @@ pub fn count_stalled() {
 /// An app that a machine knows came when there was no place left.
 pub fn count_taken_back() {
     count(TAKEN_BACK);
+}
+
+/// A request waited for its device, and the device came back.
+pub(crate) fn count_waited_for() {
+    count(WAITED_FOR);
 }
 
 /// How often each came about in this process, by a fixed label.
@@ -145,6 +152,17 @@ impl Edge {
                 .pool_max_idle_per_host(0)
                 .build(connector),
         }
+    }
+
+    /// Wait for a device that is probably on its way back, if the relay's
+    /// settings say so.  For a request that opens something an app stays with:
+    /// it would otherwise come again only when its device has long been back.
+    /// Returns true if the request waited and must check access again.
+    ///
+    /// # Errors
+    /// The relay stopped or this tenant's streams were ended while waiting.
+    pub async fn wait_for_return(&self, tunnel_id: Uuid) -> Result<bool, TunnelError> {
+        self.tunnels.wait_for_return(tunnel_id, &self.streams).await
     }
 
     /// Send a request to the service behind a tunnel as it stands.

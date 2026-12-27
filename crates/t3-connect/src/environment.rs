@@ -114,35 +114,30 @@ async fn call<T: DeserializeOwned>(
     path: &str,
     proof: String,
 ) -> Result<T, CallError> {
-    let send = async {
-        let mut request = Request::post(path)
-            .header(header::HOST, app.public_host(&address.name))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, "application/json")
-            .header("x-forwarded-proto", "https")
-            .body(Body::from(json!({ "proof": proof }).to_string()))
-            .map_err(|_| CallError::from(TunnelError::Down))?;
-        mark_request(
-            request.headers_mut(),
-            &address.device_id.simple().to_string(),
-        );
-        let response = app.edge.send(address.device_id, request).await?;
-        let status = response.status().as_u16();
-        let failed = |failure, status| CallError::Failed { failure, status };
-        if !response.status().is_success() {
-            return Err(failed(EndpointFailure::InvalidResponse, Some(status)));
-        }
-        let body: Bytes = Limited::new(response.into_body(), MAX_ANSWER)
-            .collect()
-            .await
-            .map_err(|_| failed(EndpointFailure::InvalidResponse, Some(status)))?
-            .to_bytes();
-        serde_json::from_slice(&body)
-            .map_err(|_| failed(EndpointFailure::InvalidResponse, Some(status)))
-    };
-    tokio::time::timeout(ANSWER_TIMEOUT, send)
+    let mut request = Request::post(path)
+        .header(header::HOST, app.public_host(&address.name))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json")
+        .header("x-forwarded-proto", "https")
+        .body(Body::from(json!({ "proof": proof }).to_string()))
+        .map_err(|_| CallError::from(TunnelError::Down))?;
+    mark_request(
+        request.headers_mut(),
+        &address.device_id.simple().to_string(),
+    );
+    let response = app.edge.send(address.device_id, request).await?;
+    let status = response.status().as_u16();
+    let failed = |failure, status| CallError::Failed { failure, status };
+    if !response.status().is_success() {
+        return Err(failed(EndpointFailure::InvalidResponse, Some(status)));
+    }
+    let body: Bytes = Limited::new(response.into_body(), MAX_ANSWER)
+        .collect()
         .await
-        .unwrap_or(Err(CallError::TimedOut))
+        .map_err(|_| failed(EndpointFailure::InvalidResponse, Some(status)))?
+        .to_bytes();
+    serde_json::from_slice(&body)
+        .map_err(|_| failed(EndpointFailure::InvalidResponse, Some(status)))
 }
 
 fn answer<T: DeserializeOwned>(
@@ -177,8 +172,8 @@ pub(crate) async fn connect(
     device_id: Option<String>,
     thumbprint: &str,
 ) -> Result<ConnectResponse, ApiError> {
-    let managed = managed(app, user_id, environment_id).await?;
-    let address = managed
+    let linked = managed(app, user_id, environment_id).await?;
+    let address = linked
         .address
         .as_ref()
         .ok_or(ApiError::ConnectNotAuthorized(
@@ -208,10 +203,35 @@ pub(crate) async fn connect(
             },
         )
         .map_err(|_| ApiError::Internal)?;
-    let response: MintResponse = call(app, address, MINT_PATH, proof).await?;
+    // Hold only a credential request and keep the existing overall budget.
+    // A user may unlink or replace the environment while its device is away.
+    let send = async {
+        if app
+            .edge
+            .wait_for_return(address.device_id)
+            .await
+            .map_err(CallError::from)?
+        {
+            let current = managed(app, user_id, environment_id).await?;
+            if current.address.as_ref() != Some(address)
+                || current.environment.public_key != linked.environment.public_key
+                || current.environment.linked_at != linked.environment.linked_at
+            {
+                return Err(ApiError::ConnectNotAuthorized(
+                    ConnectReason::ManagedEndpointMismatch,
+                ));
+            }
+        }
+        call(app, address, MINT_PATH, proof)
+            .await
+            .map_err(ApiError::from)
+    };
+    let response: MintResponse = tokio::time::timeout(ANSWER_TIMEOUT, send)
+        .await
+        .map_err(|_| ApiError::EndpointTimedOut)??;
     let signed: MintResponseProof = answer(
         app,
-        &managed,
+        &linked,
         environment_id,
         MINT_RESPONSE_TYP,
         &response.proof,
@@ -229,7 +249,7 @@ pub(crate) async fn connect(
     }
     Ok(ConnectResponse {
         environment_id: environment_id.to_owned(),
-        endpoint: managed.environment.endpoint,
+        endpoint: linked.environment.endpoint,
         credential: response.credential.into_string(),
         expires_at: response.expires_at.into_string(),
     })
@@ -283,7 +303,11 @@ pub(crate) async fn status(
             },
         )
         .map_err(|_| ApiError::Internal)?;
-    let response: HealthResponse = match call(app, address, HEALTH_PATH, proof).await {
+    let send = call(app, address, HEALTH_PATH, proof);
+    let response: HealthResponse = match tokio::time::timeout(ANSWER_TIMEOUT, send)
+        .await
+        .unwrap_or(Err(CallError::TimedOut))
+    {
         Ok(response) => response,
         Err(CallError::TimedOut) => {
             return Ok(offline(

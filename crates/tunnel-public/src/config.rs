@@ -5,12 +5,13 @@ use std::{
     net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 
 use serde::Deserialize;
 
-use crate::share::DEFAULT_STREAMS;
+use crate::{returning::Returning, share::DEFAULT_STREAMS};
 
 /// The name connectors open their sessions at, for every tenant: a device
 /// proves its key to a name the relay knows from its configuration.
@@ -159,6 +160,10 @@ pub struct HttpForward {
     /// How many of them are kept for one device.  With 0 every request has a
     /// connection of its own.
     pub idle_connections: usize,
+    /// How long after a device left, or the relay started, the opening of a
+    /// WebSocket waits for the device to come back ([`crate::returning`]).
+    /// With 0 it is refused at once.
+    pub device_return_seconds: u64,
 }
 
 impl Default for HttpForward {
@@ -169,6 +174,7 @@ impl Default for HttpForward {
             // Below the five seconds after which Node closes an idle one.
             idle_timeout_seconds: 4,
             idle_connections: 8,
+            device_return_seconds: 0,
         }
     }
 }
@@ -178,6 +184,8 @@ impl HttpForward {
     const IDLE_TIMEOUT: RangeInclusive<u64> = 1..=300;
     /// What requests leave of the streams a device takes.
     const IDLE_CONNECTIONS: RangeInclusive<usize> = 0..=16;
+    /// An app gives its connection up after about as long.
+    const DEVICE_RETURN: RangeInclusive<u64> = 0..=10;
 
     fn validate(&self) -> Result<(), ConfigError> {
         if !Self::OPEN_TIMEOUT.contains(&self.open_timeout_seconds) {
@@ -195,6 +203,11 @@ impl HttpForward {
                 "public.http_forward.idle_connections must be 0..=16",
             ));
         }
+        if !Self::DEVICE_RETURN.contains(&self.device_return_seconds) {
+            return Err(ConfigError(
+                "public.http_forward.device_return_seconds must be 0..=10",
+            ));
+        }
         Ok(())
     }
 
@@ -204,6 +217,12 @@ impl HttpForward {
 
     pub(crate) fn idle_timeout(&self) -> Duration {
         Duration::from_secs(self.idle_timeout_seconds)
+    }
+
+    /// `None` when nothing waits for a device.
+    #[must_use]
+    pub fn returning(&self, max_devices: usize) -> Option<Arc<Returning>> {
+        Returning::new(Duration::from_secs(self.device_return_seconds), max_devices)
     }
 }
 
@@ -556,6 +575,7 @@ mod tests {
             open_timeout_seconds: 7,
             idle_timeout_seconds: 4,
             idle_connections: 8,
+            device_return_seconds: 0,
         };
         assert_eq!(config("").http_forward, defaults);
         let one = forward("idle_timeout_seconds = 60");
@@ -571,6 +591,7 @@ mod tests {
             ("open_timeout_seconds", [1, 60], &[0, 61][..]),
             ("idle_timeout_seconds", [1, 300], &[0, 301]),
             ("idle_connections", [0, 16], &[17]),
+            ("device_return_seconds", [0, 10], &[11]),
         ] {
             for value in good {
                 forward(&format!("{setting} = {value}")).validate().unwrap();

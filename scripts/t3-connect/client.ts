@@ -61,6 +61,9 @@ const managed = phone && (await source("managedAppConfig.ts"));
 const settings = managed?.readManagedAppConfig(phone.settings);
 const managedServer = managed?.managedConnectServer(settings);
 
+/** Whether this stands for the app of a phone. */
+const mobile = phone || process.env.T3_CONNECT_CHECK_APP === "mobile";
+
 const algorithm = { name: "ECDSA", namedCurve: "P-256" } as const;
 const usages = ["sign", "verify"] as const;
 if (phone && !phone.key) {
@@ -92,7 +95,7 @@ const platform = Layer.mergeAll(
   }),
   Layer.succeed(capabilities.RelayDeviceIdentity, { deviceId: Effect.succeedNone }),
   Layer.succeed(capabilities.ClientPresentation, {
-    metadata: phone
+    metadata: mobile
       ? { label: "Phone", deviceType: "mobile", os: "ios", surface: "mobile" }
       : { label: "Check", deviceType: "desktop", os: "linux", surface: "web" },
   }),
@@ -351,6 +354,102 @@ const commands: Record<string, () => unknown> = {
       yield* Effect.promise(() => stay(url, prepared.httpBaseUrl, page, ticket));
       return { ended: true };
     }),
+  /**
+   * What T3 Code's web, desktop and mobile apps keep open for a machine: their
+   * own supervisor, which notices a loss and connects again.  It prints each
+   * state with the words that the apps show for it, and what a person who
+   * keeps working gets: a request over the session and one over HTTP four
+   * times a second, and the lines that a terminal shows.
+   */
+  session: () =>
+    Effect.gen(function* () {
+      const [Stream, SubscriptionRef, Socket] = yield* Effect.promise(() =>
+        Promise.all([effect("Stream"), effect("SubscriptionRef"), effect("socket/Socket")]),
+      );
+      const [supervisors, drivers, resolvers, sessions, profiles, model, presentation, connectivity, wakeups] =
+        yield* Effect.promise(() =>
+          Promise.all(
+            ["supervisor", "driver", "resolver", "../rpc/session", "profileStore", "model", "presentation", "connectivity", "wakeups"]
+              .map((name) => source(`connection/${name}.ts`)),
+          ),
+        );
+      const say = (value: object) => fs.writeSync(1, `${JSON.stringify({ at: Date.now(), ...value })}\n`);
+      const options = {
+        ...{ sparseSettings: true, usageLimitSources: true, hostPressure: true, usageLimitsCommand: true },
+        ...{ providerCatalogsOnDemand: true, providerCatalogDigests: true, providerStatusDeltas: true },
+        ...{ modelCapabilityProfiles: true, pingInterval: "10 seconds" },
+        ...(mobile ? { omitKeybindings: true } : { keybindingsOverridesOnly: true }),
+      };
+      const nothing = { get: () => Effect.succeedNone, put: () => Effect.void, remove: () => Effect.void };
+      const never = () => Effect.die(new Error("this check has no such machine"));
+      const driver = drivers.layer.pipe(
+        Layer.provide(Layer.mergeAll(resolvers.layer, sessions.layer(options))),
+        Layer.provide(
+          Layer.mergeAll(
+            Socket.layerWebSocketConstructorGlobal,
+            Layer.succeed(profiles.ConnectionProfileStore, nothing),
+            Layer.succeed(capabilities.PrimaryEnvironmentAuth, { bearerToken: Effect.succeedNone }),
+            Layer.succeed(capabilities.SshEnvironmentGateway, { provision: never, prepare: never, disconnect: never }),
+          ),
+        ),
+      );
+      const around = Layer.mergeAll(
+        driver,
+        connectivity.layer({ status: Effect.succeed("online"), changes: Stream.never }),
+        wakeups.layer({ changes: Stream.never }),
+      );
+      const target = new model.RelayConnectionTarget({ environmentId, label: "The machine" });
+      const supervisor: any = yield* supervisors
+        .make({ target, profile: Option.none(), enabled: true }, { initiallyDesired: true })
+        .pipe(Effect.provide(around));
+      yield* SubscriptionRef.changes(supervisor.state).pipe(
+        Stream.runForEach((state: any) =>
+          Effect.sync(() => {
+            const shown = presentation.presentConnectionState(state);
+            const { reason, httpStatus } = state.lastFailure ?? {};
+            const retry = state.retryAt === null ? undefined : state.retryAt - Date.now();
+            const text = presentation.connectionStatusText(shown);
+            say({ phase: shown.phase, stage: state.stage, attempt: state.attempt, text, reason, httpStatus, retry });
+          }),
+        ),
+        Effect.forkScoped,
+      );
+      const live = Effect.map(SubscriptionRef.get(supervisor.session), Option.getOrUndefined);
+      yield* SubscriptionRef.changes(supervisor.session).pipe(
+        Stream.switchMap((session: any) =>
+          Option.isNone(session)
+            ? Stream.empty
+            : session.value.client["terminal.attach"]({ threadId: "accept", terminalId: "counter" }).pipe(
+                Stream.catchCause(() => Stream.empty),
+              ),
+        ),
+        Stream.runForEach((value: unknown) =>
+          Effect.sync(() => {
+            const counted = [...JSON.stringify(value).matchAll(/count-(\d+)-/g)].map(([, line]) => Number(line));
+            if (counted.length > 0) say({ line: Math.max(...counted) });
+          }),
+        ),
+        Effect.forkScoped,
+      );
+      const page = `${process.env.T3_CONNECT_CHECK_ENDPOINT}.well-known/t3/environment`;
+      const ask = (name: string, request: Promise<string>) => {
+        const asked = Date.now();
+        request.then(
+          (answer) => say({ [name]: answer, asked }),
+          (error) => say({ [name]: String(error?.cause?.code ?? error?._tag ?? error), asked }),
+        );
+      };
+      for (;;) {
+        ask("page", fetch(page, { signal: AbortSignal.timeout(20_000) }).then(async (answer) => {
+          await answer.arrayBuffer();
+          return String(answer.status);
+        }));
+        const session: any = yield* live;
+        if (session === undefined) say({ request: "no session", asked: Date.now() });
+        else ask("request", Effect.runPromise(session.client["server.probe"]({}).pipe(Effect.as("200"))));
+        yield* Effect.sleep("250 millis");
+      }
+    }).pipe(Effect.scoped),
   connect: () =>
     Effect.gen(function* () {
       const service: any = yield* authorization.RemoteEnvironmentAuthorization;
@@ -372,7 +471,7 @@ const commands: Record<string, () => unknown> = {
 };
 
 const errors = await source("errors/index.ts");
-if (phone || command === "stay") {
+if (phone || command === "stay" || command === "session") {
   // The app does this before its first screen, and an error's message needs it.
   await (await load(require.resolve("gt-i18n"))).initializeGT({ defaultLocale: "en" });
 }
