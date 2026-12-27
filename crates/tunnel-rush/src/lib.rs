@@ -323,12 +323,19 @@ mod tests {
         // Whoever fails tells nothing.  The wait for the other side is none.
         let failed: Result<(), ()> = rush.run(async { Err(()) }).await;
         assert!(failed.is_err() && rush.costs.load(Relaxed) == 800_000);
-        let slow = async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            Ok::<_, ()>(())
-        };
-        rush.run(slow).await.unwrap();
-        assert!(rush.costs.load(Relaxed) < 800_000);
+        // A busy computer may interrupt one, and the quickest counts.  Were the
+        // wait counted, none would be quick enough.
+        for _ in 0..50 {
+            let slow = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok::<_, ()>(())
+            };
+            rush.run(slow).await.unwrap();
+            if rush.costs.load(Relaxed) < 800_000 {
+                return;
+            }
+        }
+        panic!("the wait for the other side is counted");
     }
 
     #[tokio::test(start_paused = true)]
