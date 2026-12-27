@@ -16,7 +16,9 @@
 // TUNNEL_CATALOG_REDIS_URL.  See docs/t3-connect.md.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -48,8 +50,12 @@ const step = async (name, action) => {
   console.log(`ok   ${name} (${seconds} s)${detail ? `: ${detail}` : ""}`);
 };
 
+// T3 Code fixes its CLI listener at this port (apps/server/src/cloud/publicConfig.ts).
+// Keep setup's ephemeral listeners and outbound connections from claiming it.
+const cliPort = net.createServer((socket) => socket.destroy());
 let failed = false;
 try {
+  await once(cliPort.listen(34338, "127.0.0.1"), "listening");
   await stack.start();
   host = new T3Host({ t3code, stack, directory });
   await host.signIn();
@@ -90,6 +96,7 @@ try {
   });
 
   await step("t3 connect login signs in with a browser on the same machine", async () => {
+    await cliPort[Symbol.asyncDispose]();
     const output = await host.withPerson(["connect", "login"], async (address) => {
       // What the script on this page does with what follows the `#`.
       const page = new URL(address);
@@ -182,6 +189,7 @@ try {
   failed = true;
   console.error(`FAIL ${error.stack}\n${error.stdout ?? ""}\n${error.stderr ?? ""}`);
 } finally {
+  if (cliPort.listening) await cliPort[Symbol.asyncDispose]();
   await host?.stop();
   await stack.stop();
   if (failed) console.error(`logs: ${directory}`);
