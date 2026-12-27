@@ -6541,10 +6541,7 @@ impl RelayHandle {
         let (owner_backlog, owner_backlog_drain) =
             OwnerBacklog::new(options.limits.max_devices.max(CLEANUP_QUEUE_CAPACITY));
         let owner_backlog_notify = Arc::new(Notify::new());
-        let runtime = options
-            .session_runtime
-            .clone()
-            .unwrap_or_else(tokio::runtime::Handle::current);
+        let runtime = tokio::runtime::Handle::current();
         let cleanup = CleanupWorker::spawn_with_backlog(
             &runtime,
             catalog.clone(),

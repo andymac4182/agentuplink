@@ -46,9 +46,9 @@ pub mod relay_beacon;
 mod round_trip;
 pub mod routing;
 mod runtime;
-pub mod session_threads;
 mod silence;
 pub mod startup;
+pub mod threads;
 mod wire;
 
 /// Whether these calls come from the public addresses of this relay or of

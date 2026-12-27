@@ -152,6 +152,46 @@ at once.
 When 1,000 or 2,000 exits of one kind dropped at the same moment, the
 others kept their sessions.
 
+### Threads
+
+A relay has one runtime with a thread for each processor it may use, and one
+thread without a scheduler if that is a single one. A container's limit and the
+process's affinity count. `TOKIO_WORKER_THREADS` sets another number.
+
+A program that embeds the relay keeps its own runtime.
+
+Two threads for the sessions' owner and Redis alone, as before (M6-C926), made
+a small call wake a sleeping thread for each of its 25 steps. Processor time of
+the relay for a call with 100 bytes up and 1 KiB down, the middle of three
+runs, on December 27, 2026:
+
+| Processors, exits | Calls a second | Before (µs) | Now (µs) | Slowest 1% before (ms) | Now (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1, WebSocket | 500 | 692 | 631 | 3.2 | 2.9 |
+| 1, WebSocket | as many as it can | 275 (3,540 a second) | 257 (3,772) | 32.0 | 33.1 |
+| 2, WebSocket | 500 | 1,257 | 933 | 3.5 | 3.7 |
+| 2, WebSocket | as many as it can | 398 (4,790 a second) | 387 (4,636) | 19.9 | 24.3 |
+| 2, all four kinds | 500 | 1,411 | 1,045 | 4.1 | 3.6 |
+| 2, all four kinds | as many as it can | 517 (3,688 a second) | 463 (3,932) | 27.7 | 25.2 |
+
+While 1,500 exits joined at 1,000 a second on one processor, the slowest 1% of
+200 other calls a second took, in two runs each:
+
+| Exits that join | Before (ms) | Now (ms) | With handshakes on threads of their own (ms) |
+| --- | ---: | ---: | ---: |
+| HTTP/3 | 1,708 and 1,843 | 60 and 71 | 1,163 to 1,503 |
+| WebSocket | 500 and 500 | 538 and 509 | 764 to 2,096 |
+
+So handshakes have no threads of their own. There they run as fast as the
+system lets them, and what a join needs after its handshake piles up in front
+of the calls.
+
+After a crash with 10,000 exits of all kinds, which shared four processors
+with the relay, the last exit was back after 23 to 28 s in five runs, before
+21 to 32 s. Half of them were back after 13 to 17 s, before 11 to 12 s, and more
+attempts were wasted. A relay on a processor of its own had 5,000 exits back as
+soon as before.
+
 ### What one join costs
 
 Processor time for one exit that joins, in milliseconds, on the machine above on December 26, 2026.

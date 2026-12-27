@@ -33,6 +33,7 @@ use tunnel_relay::{
     },
     redis_connection::RedisTlsMaterialPaths,
     startup::{self, ClusterListeners, ClusterRelay},
+    threads,
 };
 
 /// How long `main` waits, after the command has returned, for work still
@@ -71,10 +72,7 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 fn run_on_unix() -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match threads::runtime(threads::processors()) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("tunnel-relay: could not start the async runtime: {error}");
@@ -1289,8 +1287,8 @@ async fn start_with(
     let Some(oidc) = oidc else {
         return start_public_alone(config, redis_catalog, continuity).await;
     };
+    #[cfg_attr(not(feature = "public"), allow(unused_mut))]
     let mut options = RelayOptions::new(oidc);
-    options.session_runtime = Some(tunnel_relay::session_threads::handle()?);
     #[cfg(feature = "public")]
     if config.cluster.is_some() && config.public.is_some() {
         options.public_edge = Some(tunnel_relay::public::public_edge(config).map_err(boxed)?);

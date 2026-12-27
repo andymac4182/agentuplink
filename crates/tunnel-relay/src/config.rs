@@ -475,10 +475,6 @@ pub struct RelayOptions {
     pub device_follow_network: bool,
     pub rotation: RotationConfig,
     pub shutdown: CancellationToken,
-    /// Where the task that owns every session runs, and all that it starts.
-    /// `None` is where the relay is started; a relay that serves has
-    /// [`crate::session_threads`].
-    pub session_runtime: Option<tokio::runtime::Handle>,
 }
 
 /// The identity a relay's own public edge calls with, and what it may open.
@@ -507,7 +503,6 @@ impl RelayOptions {
             device_follow_network: false,
             rotation: RotationConfig::default(),
             shutdown: CancellationToken::new(),
-            session_runtime: None,
         }
     }
 
