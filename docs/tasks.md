@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T15:14:28+10:00
+Last updated: 2026-12-27T15:19:45+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5774,3 +5774,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T15:00:42+10:00 | PERF-06 | T3 fixture port | After EADDRINUSE on 127.0.0.1 port 34338 in the T3 Code check, Codex reserved the fixed CLI port during setup and released it immediately before the CLI starts. Syntax and five scheduling cases passed, plus 100 successful and 100 aborted setup handoffs with real ephemeral loopback listeners. This rules out the fixture claiming its own port. An unrelated process can still claim it during the handoff. The complete T3 application gate remains outstanding. |
 | 2026-12-27T15:03:32+10:00 | PERF-04 | HTTP/2 late frames | Codex reproduced three permanent waits with an unanswered PING followed by one WINDOW_UPDATE while the transport still considered the socket open. A pending PING now counts on every sample, so late reads restart the existing RTT-aware silence window without sending more PINGs. The control and all three late-read regressions passed along with the remaining transport tests (256 passed, six ignored in total), formatting and strict transport Clippy. Full suite and cross-host acceptance remain outstanding. |
 | 2026-12-27T15:14:28+10:00 | PERF-05 | Compact early deadlines | Redis Twin retains a zero-capacity early heap on ordered calls. Codex compared native-width, 32-bit and inline IDs over 45 shapes in six orders. Chose lazy 32-bit IDs, including a regression at slot 65,536. At 512 reverse deadlines this reduced requested bytes from 8,160 to 4,064 and retained bytes from 4,096 to 2,048. Inline cost more instructions. The release client passed 139 checks including two live Redis tests, Clippy, 10 allocation and eight CPU gates and eight comparator tests. No claim about GET throughput from this component measurement. |
+| 2026-12-27T15:19:45+10:00 | PERF-04 | Wake queued peer opens when a transport ends | A held stream exhausted capacity in real H2 and H3 regressions. Both queued requests previously slept past terminal close. Observe driver end only on contention, preserve the first FIFO wait, and leave drain permits untouched. Mesh and transport suites passed 286 tests with 6 ignored. The caller future stayed 4480 bytes. |

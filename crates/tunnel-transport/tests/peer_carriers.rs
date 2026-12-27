@@ -1059,6 +1059,102 @@ async fn a_peer_that_stops_at_once_is_not_a_failure_of_the_network() -> TestResu
     Ok(())
 }
 
+/// A terminal link wakes every checkout without taking a place away from
+/// a stream its caller still owns. A separate task proves a real wakeup,
+/// since the stop itself cannot cause the parked open to be polled again.
+async fn queued_checkout_after_close(carrier: PeerCarrier) -> TestResult {
+    use tunnel_transport::{PeerOpenProgress, PeerTransportOpenStage};
+
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 1,
+        stream_timeout: PATIENCE * 6,
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
+    let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+    let handle = timeout(PATIENCE, client.connect(destination.clone())).await??;
+    let mut held = timeout(PATIENCE, handle.open(post("/hold"))).await??;
+    held.send_chunk(Bytes::from_static(b"admitted")).await?;
+    timeout(PATIENCE, server.held.notified()).await?;
+    let counted = server.counted.clone();
+
+    // The same link at capacity still reports a checkout deadline as such.
+    assert!(matches!(
+        handle.open_until(post("/count"), Instant::now()).await,
+        Err(PeerTransportError::Capacity)
+    ));
+    let mut waiting = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let handle = handle.clone();
+        let (ready, parked) = tokio::sync::oneshot::channel();
+        waiting.spawn(async move {
+            let progress = PeerOpenProgress::new();
+            let open = handle.open_with_progress(post("/count"), &progress);
+            tokio::pin!(open);
+            assert!(futures_util::poll!(&mut open).is_pending());
+            ready.send(()).expect("waiting for the parked open");
+            let error = open.await.err().expect("the link has ended");
+            assert_eq!(
+                progress.stage(),
+                PeerTransportOpenStage::StreamPermitCheckout
+            );
+            assert!(
+                matches!(error, PeerTransportError::Quic(_)),
+                "{carrier}: {error}"
+            );
+        });
+        timeout(PATIENCE, parked).await??;
+    }
+
+    server.stop().await?;
+    timeout(PATIENCE, async {
+        while let Some(result) = waiting.join_next().await {
+            result.expect("parked open");
+        }
+    })
+    .await
+    .map_err(|_| format!("{carrier}: stream checkout slept through a terminal close"))?;
+    assert_eq!(counted.load(Ordering::SeqCst), 0);
+    let stats = client.pool_stats_for(&destination).await.expect("link");
+    assert!(stats.closed);
+    assert_eq!(stats.available_stream_permits, 0);
+    let (send, recv) = held.split();
+    drop(send);
+    assert_eq!(
+        client
+            .pool_stats_for(&destination)
+            .await
+            .expect("link")
+            .available_stream_permits,
+        0
+    );
+    drop(recv);
+    assert_eq!(
+        client
+            .pool_stats_for(&destination)
+            .await
+            .expect("link")
+            .available_stream_permits,
+        1
+    );
+    drop(handle);
+    timeout(PATIENCE, client.shutdown()).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ended_link_wakes_stream_permit_waiters_http2() -> TestResult {
+    queued_checkout_after_close(PeerCarrier::Http2).await
+}
+
+#[tokio::test]
+async fn an_ended_link_wakes_stream_permit_waiters_http3() -> TestResult {
+    queued_checkout_after_close(PeerCarrier::Http3).await
+}
+
 /// Both ends may stop in the same moment, and each then writes to a connection
 /// that the other is closing.
 #[tokio::test(flavor = "multi_thread")]

@@ -950,6 +950,12 @@ impl TcpLink {
     pub(super) fn is_closed(&self) -> bool {
         self.close.is_cancelled() || self.ended.is_cancelled()
     }
+
+    /// Local shutdown already wakes checkouts through the connection token.
+    /// Also wake them when the driver itself ends.
+    pub(super) fn closed(&self) -> impl Future<Output = ()> + '_ {
+        self.ended.cancelled()
+    }
 }
 
 /// The questions this side asks its peer: one HTTP/2 PING at a time.

@@ -118,6 +118,47 @@ impl PeerWindows {
     }
 }
 
+/// Acquire one stream place, preserving the original FIFO wait on contention.
+///
+/// The caller checks for an already closed connection first. An immediate
+/// grant needs no timer or close listener. Only a queued checkout calls
+/// `on_wait`. Its future must report local cancellation and terminal
+/// transport closure. Either takes priority over a simultaneous grant.
+/// `capacity` supplies the caller's error for an exhausted deadline or
+/// a closed semaphore. The semaphore belongs to the drain as well as to
+/// checkouts, so a dead connection must not close it to wake this wait.
+pub async fn acquire_stream_before<E, Stop>(
+    permits: &Arc<Semaphore>,
+    deadline: tokio::time::Instant,
+    on_wait: impl FnOnce() -> Stop,
+    capacity: impl Fn() -> E,
+) -> Result<OwnedSemaphorePermit, E>
+where
+    Stop: Future<Output = E>,
+{
+    use std::{future::poll_fn, pin::pin, task::Poll};
+
+    let mut permit = pin!(permits.clone().acquire_owned());
+    let first = poll_fn(|cx| Poll::Ready(permit.as_mut().poll(cx))).await;
+    if let Poll::Ready(result) = first {
+        return result.map_err(|_| capacity());
+    }
+
+    let mut stop = pin!(on_wait());
+    let mut checkout = pin!(tokio::time::timeout_at(deadline, permit));
+    poll_fn(|cx| {
+        if let Poll::Ready(error) = stop.as_mut().poll(cx) {
+            return Poll::Ready(Err(error));
+        }
+        match checkout.as_mut().poll(cx) {
+            Poll::Ready(Ok(Ok(place))) => Poll::Ready(Ok(place)),
+            Poll::Ready(_) => Poll::Ready(Err(capacity())),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
 /// A single stream admission shared by the send and receive directions.
 /// Each half keeps its byte budget. Retaining a received body chunk keeps
 /// only byte credit, so a stalled consumer cannot hold a stream place.
@@ -190,6 +231,81 @@ mod lease_tests {
             16,
             8,
         )
+    }
+
+    #[test]
+    fn immediate_checkout_needs_no_timer_or_close_listener() {
+        use std::{
+            pin::pin,
+            task::{Context, Waker},
+        };
+        let places = Arc::new(Semaphore::new(1));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut ready = pin!(acquire_stream_before(
+            &places,
+            tokio::time::Instant::now(),
+            || -> std::future::Pending<()> { panic!("queued an immediate grant") },
+            || (),
+        ));
+        let std::task::Poll::Ready(Ok(permit)) = ready.as_mut().poll(&mut cx) else {
+            panic!("a free stream must be granted on the first poll")
+        };
+        assert_eq!(places.available_permits(), 0);
+        drop(permit);
+        assert_eq!(places.available_permits(), 1);
+    }
+
+    #[test]
+    fn ending_a_queued_checkout_passes_a_racing_grant_to_the_next_waiter() {
+        use std::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+            time::Duration,
+        };
+        use tokio::{sync::oneshot, time::Instant};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let places = Arc::new(Semaphore::new(1));
+            let held = places.clone().try_acquire_owned().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let (signal, ended) = oneshot::channel::<()>();
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut first = pin!(acquire_stream_before(
+                &places,
+                deadline,
+                || async {
+                    ended.await.unwrap();
+                    "closed"
+                },
+                || "full",
+            ));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            let mut next = pin!(acquire_stream_before(
+                &places,
+                deadline,
+                std::future::pending,
+                || "full",
+            ));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            drop(held);
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            signal.send(()).unwrap();
+            assert!(matches!(
+                first.as_mut().poll(&mut cx),
+                Poll::Ready(Err("closed"))
+            ));
+            let permit = next.await.unwrap();
+            assert_eq!(places.available_permits(), 0);
+            let expired =
+                acquire_stream_before(&places, Instant::now(), std::future::pending, || "full")
+                    .await;
+            assert!(matches!(expired, Err("full")));
+            drop(permit);
+            assert_eq!(places.available_permits(), 1);
+        });
     }
 
     #[test]

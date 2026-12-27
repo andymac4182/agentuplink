@@ -978,6 +978,16 @@ impl PeerLink {
         }
     }
 
+    /// The transport itself has ended. A caller also observes local cancellation.
+    async fn closed(&self) {
+        match self {
+            Self::Quic(connection) => {
+                connection.closed().await;
+            }
+            Self::Tcp(link) => link.closed().await,
+        }
+    }
+
     /// The QUIC connection itself, for tests that speak QUIC directly.
     #[cfg(test)]
     fn quic(&self) -> &quinn::Connection {
@@ -1040,26 +1050,6 @@ where
         result = timeout_at(deadline, future) => {
             result.map_err(|_| PeerTransportError::Timeout)
         }
-    }
-}
-
-/// Wait for one request-stream permit without confusing a bounded capacity
-/// wait with a later HTTP/3 setup timeout.
-///
-/// A closed semaphore and an exhausted checkout deadline both mean that this
-/// connection cannot admit another request stream.  Cancellation remains a
-/// distinct result so shutdown and pin revocation still interrupt waiters.
-async fn acquire_stream_permit_until(
-    cancel: &CancellationToken,
-    deadline: Instant,
-    permits: Arc<Semaphore>,
-) -> Result<OwnedSemaphorePermit, PeerTransportError> {
-    tokio::select! {
-        _ = cancel.cancelled() => Err(PeerTransportError::Cancelled),
-        result = timeout_at(deadline, permits.acquire_owned()) => match result {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) | Err(_) => Err(PeerTransportError::Capacity),
-        },
     }
 }
 
@@ -2429,6 +2419,39 @@ impl ClientConnection {
         let _ = self.shutdown_until(deadline).await;
     }
 
+    // The driver can end while an admitted stream still owns its permit.
+    // Observe that end directly. Closing the semaphore also wakes drains.
+    async fn acquire_stream_permit_until(
+        &self,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+        if self.cancel.is_cancelled() {
+            return Err(PeerTransportError::Cancelled);
+        }
+        mesh_transport::flow::acquire_stream_before(
+            &self.stream_permits,
+            deadline,
+            || async {
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => PeerTransportError::Cancelled,
+                    _ = self.connection.closed() => {
+                        // Local shutdown can race the first branch.
+                        if self.cancel.is_cancelled() {
+                            PeerTransportError::Cancelled
+                        } else if self.phase().remote_goaway() {
+                            PeerTransportError::GoAway
+                        } else {
+                            PeerTransportError::Quic("peer connection is closed".to_owned())
+                        }
+                    }
+                }
+            },
+            || PeerTransportError::Capacity,
+        )
+        .await
+    }
+
     async fn open(
         self: &Arc<Self>,
         request: Request<()>,
@@ -2480,9 +2503,7 @@ impl ClientConnection {
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::StreamPermitCheckout);
         }
-        let permit =
-            acquire_stream_permit_until(&self.cancel, permit_deadline, self.stream_permits.clone())
-                .await?;
+        let permit = self.acquire_stream_permit_until(permit_deadline).await?;
         // `SenderLock` is never recorded: dispatch is no longer serialised
         // per connection, so no open waits for a sender.
         if let Some(progress) = progress {
