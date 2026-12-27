@@ -852,7 +852,7 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<impl Buf>, StreamError>> {
         if !self.stream.has_data() {
-            match ready!(self.stream.poll_next(cx)) {
+            match ready!(self.stream.poll_next_body(cx)) {
                 Err(frame_stream_error) => {
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)

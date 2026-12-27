@@ -87,6 +87,24 @@ where
         cx: &mut Context<'_>,
         require_settings: bool,
     ) -> Poll<Result<Option<Frame<PayloadLen>>, FrameStreamError>> {
+        self.poll_frame(cx, require_settings, false)
+    }
+
+    /// Skip empty DATA only in a request or response body. Other contexts
+    /// still need to see DATA to enforce the frame sequence.
+    pub(crate) fn poll_next_body(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Frame<PayloadLen>>, FrameStreamError>> {
+        self.poll_frame(cx, false, true)
+    }
+
+    fn poll_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+        require_settings: bool,
+        skip_empty_data: bool,
+    ) -> Poll<Result<Option<Frame<PayloadLen>>, FrameStreamError>> {
         if matches!(self.remaining_data, Some(1..)) && self.is_eos() {
             return Poll::Ready(Err(FrameStreamError::UnexpectedEnd));
         }
@@ -106,6 +124,9 @@ where
                 &mut steps,
                 &mut skip_bytes,
             )? {
+                // Decoding already consumed a step. Even an entire packet
+                // of empty frames yields under the normal per-poll limit.
+                Some(Frame::Data(PayloadLen(0))) if skip_empty_data => continue,
                 Some(Frame::Data(PayloadLen(len))) => {
                     self.remaining_data = Some(len);
                     return Poll::Ready(Ok(Some(Frame::Data(PayloadLen(len)))));
@@ -631,6 +652,80 @@ mod tests {
         let _ = poll_fn(|cx| stream.poll_next(cx)).await;
     }
 
+    fn body_stream(recv: FakeRecv) -> crate::connection::RequestStream<FakeRecv, Bytes> {
+        let shared = Arc::new(SharedState::default());
+        let frames = FrameStream::with_shared(BufRecvStream::new(recv), shared.clone());
+        crate::connection::RequestStream::new(frames, u64::MAX, shared, false)
+    }
+
+    #[test]
+    fn empty_data_keeps_body_open_across_a_pending_read() {
+        let mut recv = FakeRecv {
+            pause_at: Some(2),
+            ..Default::default()
+        };
+        // DATA(a), empty DATA, then the first byte of the next DATA header.
+        recv.chunk(Bytes::from_static(b"\x00\x01a\x00\x00\x00"));
+        recv.chunk(Bytes::from_static(b"\x01b\x00\x00"));
+        let mut stream = body_stream(recv);
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert_matches!(
+            to_bytes(stream.poll_recv_data(&mut cx)),
+            Poll::Ready(Ok(Some(b))) if b.as_ref() == b"a"
+        );
+        assert!(stream.poll_recv_data(&mut cx).is_pending());
+        assert_matches!(
+            to_bytes(stream.poll_recv_data(&mut cx)),
+            Poll::Ready(Ok(Some(b))) if b.as_ref() == b"b"
+        );
+        assert_matches!(
+            to_bytes(stream.poll_recv_data(&mut cx)),
+            Poll::Ready(Ok(None))
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_data_burst_yields_to_a_deadline_and_preserves_trailers() {
+        let mut recv = FakeRecv::default();
+        // One read holds 256 empty DATA frames, DATA(x), another empty
+        // DATA frame and HEADERS with an empty field section.
+        let mut bytes = vec![0; 2 * 256];
+        bytes.extend_from_slice(b"\x00\x01x\x00\x00\x01\x02\x00\x00");
+        recv.chunk(bytes.into());
+        let reads = recv.poll_count.clone();
+        let mut stream = body_stream(recv);
+        let expired = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
+        let result =
+            tokio::time::timeout_at(expired, poll_fn(|cx| stream.poll_recv_data(cx))).await;
+        assert!(result.is_err(), "empty frames must yield within one read");
+        assert_eq!(reads.get(), 1);
+        // Dropping the pending future kept the decoded position. No more
+        // transport wakes are needed to process the buffered frames.
+        let body = poll_fn(|cx| stream.poll_recv_data(cx))
+            .await
+            .unwrap()
+            .expect("missing DATA after empty frames");
+        assert_eq!(body.chunk(), b"x");
+        assert!(poll_fn(|cx| stream.poll_recv_data(cx))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(stream.trailers.as_deref(), Some(&b"\x00\x00"[..]));
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn empty_data_remains_visible_outside_the_body() {
+        let mut recv = FakeRecv::default();
+        recv.chunk(frame_header(FrameType::DATA, 0));
+        let mut frames: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        assert_matches!(
+            frames.poll_next(&mut cx),
+            Poll::Ready(Ok(Some(Frame::Data(PayloadLen(0)))))
+        );
+    }
+
     #[tokio::test]
     async fn poll_data_split() {
         let mut recv = FakeRecv::default();
@@ -940,6 +1035,7 @@ mod tests {
     struct FakeRecv {
         chunks: VecDeque<Bytes>,
         poll_count: Rc<Cell<usize>>,
+        pause_at: Option<usize>,
     }
 
     impl FakeRecv {
@@ -954,9 +1050,13 @@ mod tests {
 
         fn poll_data(
             &mut self,
-            _: &mut Context<'_>,
+            cx: &mut Context<'_>,
         ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
             self.poll_count.set(self.poll_count.get() + 1);
+            if self.pause_at == Some(self.poll_count.get()) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             Poll::Ready(Ok(self.chunks.pop_front()))
         }
 
@@ -969,9 +1069,7 @@ mod tests {
         }
     }
 
-    fn to_bytes(
-        x: Poll<Result<Option<impl Buf>, FrameStreamError>>,
-    ) -> Poll<Result<Option<Bytes>, FrameStreamError>> {
+    fn to_bytes<E>(x: Poll<Result<Option<impl Buf>, E>>) -> Poll<Result<Option<Bytes>, E>> {
         x.map(|b| b.map(|b| b.map(|mut b| b.copy_to_bytes(b.remaining()))))
     }
 }
