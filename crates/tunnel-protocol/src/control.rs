@@ -1728,6 +1728,7 @@ mod tag_first {
         RotateWarm,
         StreamForget,
         HttpStreamForget,
+        HttpOpenOffer,
         StreamReclaimed,
         Resume,
         Resumed,
@@ -2420,6 +2421,13 @@ mod tests {
                 "m", "s", 7, 9, "c", "n", "service", "digest", 3,
             )),
             ControlMessage::HttpStreamForget(HttpStreamForget::default()),
+            ControlMessage::HttpOpenOffer(HttpOpenOffer {
+                message_id: "m".to_owned(),
+                session_id: "s".to_owned(),
+                epoch: 7,
+                generation: 9,
+                stream_id: 41,
+            }),
         ];
         let agree = |bytes: &[u8]| {
             let derived = serde_json::from_slice::<ControlMessage>(bytes).ok();
