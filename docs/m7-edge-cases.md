@@ -409,7 +409,8 @@ is excused like a stopped one.
   admit a fresh device session. Real processes: `e1_embedded_node` case 5
   (owner host killed with `kill -KILL`; survivors unready 5.9 s after the
   kill, ready again 21.0 s after it with the host still down, fresh device
-  session on a survivor at 28.6 s). Real mTLS/H3 probe with a stopped
+  session on a survivor at 28.6 s). Since M7-C243 the survivors stay ready
+  throughout and case 5 requires that. Real mTLS/H3 probe with a stopped
   listener: `e1_14_stopped_peer_is_excused_only_while_its_beacon_is_gone`.
 - **Alive but unreachable is not excused.** A peer whose beacon is present is
   never excused while its probe fails, and a peer that answers (GOAWAY, a

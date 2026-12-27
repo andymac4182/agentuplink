@@ -420,7 +420,7 @@ What the fixture does **not** model:
   [process matrix](#process-bootstrap-and-capacity-fault-matrix) covers a
   beacon that is present and then removed against the real executable, and
   `tests/e1_embedded_node.rs` kills a real host with `SIGKILL` and requires
-  the survivors unready, then ready again by themselves, with no marker.
+  the survivors to stay ready throughout (M7-C243), with no marker.
 - **A request toward an excused relay.** The orderly stop releases the
   stopped relay's ownership, so no fixture device is ever left owned by an
   absent relay and the `PEER_UNAVAILABLE` / `peer_absent` fast refusal is not
