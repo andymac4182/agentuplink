@@ -16,7 +16,7 @@
 1330 | - runtime::batch_bound | = | Neither accepts a per-call skip-concurrency flag.
 1364 1446 | runtime::group_bound | = | A batch of three occupies the only flight until all replies. A cancelled waiter cannot consume the next slot.
 1406 | - runtime::oversized_group | = | No partial permit allocation. Oversize groups must fail without committing a prefix.
-1525 | runtime::big_duplex probe/duplex | = | Three simultaneous 4 KiB requests and replies in a 256-byte pipe while each peer write blocks further reads. Also exercise the original smaller pipes.
+1525 | runtime::big_duplex probe/duplex probe/continuous_progress | = | Three simultaneous 4 KiB requests and replies in a 256-byte pipe while each peer write blocks further reads. Also exercise smaller pipes and slow steady progress.
 1616 | runtime::unanswered runtime::split_timeout | = | Successive unanswered requests reach the peer and time out. The physical slot stays charged until the late reply, then is reusable.
 1711 1729 1745 | - | = | No reauthentication actor retrying refreshed credentials after timeout or refusal.
 1839 | - wire::refuses_resp3 | = | Cannot consume subscription pushes. Unexpected RESP3 in a reply retires the lane.

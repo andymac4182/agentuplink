@@ -54,8 +54,11 @@ Every arm now builds its future through `boxed` in `src/main.rs`: the future is 
 [REDIS-RS-01](../tests/redis-transport-contract/upstream/README.md) pins the
 third-party redis-rs source inventory. The two standalone
 [contract probes](../tests/redis-transport-contract/src/main.rs) use virtual
-time and byte streams. Live checks require dedicated loopback Redis.
-Neither gate selects a catalog client or verifies relay recovery.
+time and byte streams. The [case audit](../tests/redis-transport-contract/upstream/README.md#verify-the-case-mapping)
+compares both clients with that inventory and runs the mapped checks
+using disposable loopback Redis. It requires an explicit module directory
+for the opt-in module tests. These checks cover client contracts only.
+They do not select a catalog client or verify relay recovery.
 
 ## Direct device transport checks
 

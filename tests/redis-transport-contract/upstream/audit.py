@@ -1,0 +1,172 @@
+"""Resolve the reviewed mapping against the exact upstream tree and local test results."""
+import argparse
+from collections import Counter
+import csv
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from inventory import HERE, collect, report, require
+
+MANIFEST = HERE.parent / "Cargo.toml"
+SUPPLEMENT = {"doc", "seed", "harness", "example"}
+PROBES = {
+    "request_cut": range(29), "failed_flush": [29], "reply_cut": range(6),
+    "fragmented": range(29), "abandon_middle": [3], "duplex": [1, 4, 8, 16, 32, 128],
+    "continuous_progress": [500, 900, 1500], "idle_eof": [0], "silent_after_slow_write": [0, 1400],
+}
+PROBE_ROWS = {(name, str(arg)) for name, args in PROBES.items() for arg in args}
+PROBE_NAMES = {"probe/" + name for name in PROBES}
+TEST = re.compile(r"(?:crate/)?[a-z_]\w*(?:::[a-z_]\w*)*")
+
+
+@dataclass(frozen=True)
+class Target:
+    excluded: bool
+    tests: tuple[str, ...]
+
+    @classmethod
+    def parse(cls, value):
+        words = value.split()
+        require(words, "empty target")
+        excluded = words[0] == "-"
+        tests = tuple(words[1:] if excluded else words)
+        require(len(tests) == len(set(tests)), f"duplicate target in {value}")
+        require(all(t in PROBE_NAMES or TEST.fullmatch(t) for t in tests), f"invalid target {value}")
+        return cls(excluded, tests)
+
+    def status(self, verified):
+        if self.excluded:
+            return "excluded"
+        return "passed" if verified else "mapped"
+
+
+def mapping(cases, directory=HERE / "cases"):
+    index = {}
+    for c in cases:
+        path = "afl/parser/in" if c.kind == "seed" else c.path
+        for key in {c.name, str(c.line)} if c.kind != "seed" else {c.name}:
+            index.setdefault((path, key), []).append(c)
+
+    rows = {}
+    for file in sorted(directory.glob("*.cases")):
+        path = None
+        for n, line in enumerate(file.read_text().splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                path = line[1:-1]
+                continue
+            where = f"{file.name}:{n}"
+            fields = [part.strip() for part in line.split("|")]
+            require(len(fields) == 4 and all(fields), where)
+            keys, transport, twin, note = fields
+            require(len(note) >= 12, f"{where} missing scope")
+            left = Target.parse(transport)
+            right = left if twin == "=" else Target.parse(twin)
+            require(not any(t.startswith("crate/") for t in right.tests),
+                    f"{where} transport crate test linked to Twin")
+            for key in keys.split():
+                matches = index.get((path, key), [])
+                require(len(matches) == 1, f"{where} unknown or ambiguous {path}:{key}")
+                case = matches[0]
+                require(case not in rows, f"{where} duplicate {path}:{key}")
+                rows[case] = (left, right, note, where)
+    return rows
+
+
+def cargo(*args):
+    invocation = ["cargo", args[0], "--locked", *args[1:]]
+    print(" ".join(invocation), file=sys.stderr, flush=True)
+    run = subprocess.run(invocation, cwd=HERE.parents[2], stdout=subprocess.PIPE, text=True)
+    print(run.stdout, file=sys.stderr, end="")
+    run.check_returncode()
+    return run.stdout
+
+
+def passed(output):
+    names = re.findall(r"^test (\S+) \.\.\. ok$", output, re.MULTILINE)
+    summaries = re.findall(r"^test result: .*", output, re.MULTILINE)
+    totals = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; "
+                        r"0 measured; 0 filtered out;", output, re.MULTILINE)
+    require(names and len(summaries) == len(totals) and len(names) == sum(map(int, totals)),
+            "missing, ignored, filtered or unreported Rust tests")
+    require(len(names) == len(set(names)), "ambiguous Rust test names")
+    return set(names)
+
+
+def probes(output):
+    lines = list(csv.DictReader(output.splitlines()))
+    require(len(lines) == len(PROBE_ROWS) and {(r["case"], r["parameter"]) for r in lines
+            if r["result"] == "pass"} == PROBE_ROWS, "incomplete baseline probe suite")
+    return PROBE_NAMES.copy()
+
+
+def execute(transport):
+    options = ["--manifest-path", str(MANIFEST)]
+    if transport:
+        options += ["--features", "transport"]
+    baseline = probes(cargo("run", *options))
+    tests = passed(cargo("test", *options, "--features", "upstream", "--test", "upstream",
+                         "--", "--test-threads=2", "--format=pretty"))
+    if transport:
+        existing = passed(cargo("test", "-p", "redis-transport", "--", "--include-ignored",
+                                "--test-threads=2", "--format=pretty"))
+        print(f"transport: {len(existing)} crate checks passed", file=sys.stderr)
+        baseline.update("crate/" + test for test in existing)
+    return tests, baseline
+
+
+def audit(cases, rows, run):
+    missing = [c for c in cases if c not in rows]
+    if missing:
+        for c in missing:
+            print(f"unmapped {c.path}:{c.line} {c.name}", file=sys.stderr)
+        raise ValueError(f"{len(missing)} missing of {len(cases)}")
+    for i, name in enumerate(("transport", "twin")):
+        linked = {test for c in cases for test in rows[c][i].tests}
+        require(not (PROBE_NAMES - linked), f"unmapped {name} probes: {sorted(PROBE_NAMES - linked)}")
+        if run:
+            tests, baseline = execute(i == 0)
+            require(not (linked - tests - baseline), f"missing {name} checks: {sorted(linked - tests - baseline)}")
+            require(not (tests - linked), f"unmapped {name} checks: {sorted(tests - linked)}")
+            print(f"{name}: {len(tests)} adapted tests passed and {len(PROBE_ROWS)} baseline probes passed",
+                  file=sys.stderr)
+    for kind, subset in [("bodies", [c for c in cases if c.kind not in SUPPLEMENT]),
+                         *[(k, [c for c in cases if c.kind == k]) for k in sorted(SUPPLEMENT)],
+                         ("supplement", [c for c in cases if c.kind in SUPPLEMENT]),
+                         ("all", cases)]:
+        categories = Counter(tuple(not field.excluded for field in rows[c][:2]) for c in subset)
+        both = categories[True, True]
+        only_a = categories[True, False]
+        only_b = categories[False, True]
+        status = "passed" if run else "mapped"
+        print(f"{kind}: {len(subset)} rows, both={both} transport-only={only_a} twin-only={only_b} "
+              f"neither={categories[False, False]}, {status}={both+only_a+only_b} "
+              f"transport={both+only_a} twin={both+only_b}", file=sys.stderr)
+
+
+def write(cases, rows, run):
+    writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    writer.writerow(["path", "line", "kind", "name", "variants_or_mode", "ignored",
+                     "transport", "transport_checks", "twin", "twin_checks", "scope", "decision", "source"])
+    for c in cases:
+        left, right, note, where = rows[c]
+        writer.writerow([c.path, c.line, c.kind, c.name, ";".join(c.variants), c.ignored,
+                         left.status(run), " ".join(left.tests), right.status(run), " ".join(right.tests),
+                         note, where, c.url])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkout", type=Path)
+    parser.add_argument("--run", action="store_true", help="require fresh passing local results")
+    args = parser.parse_args()
+    items = collect(args.checkout)
+    report(items)
+    assignments = mapping(items)
+    audit(items, assignments, args.run)
+    write(items, assignments, args.run)

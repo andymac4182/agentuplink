@@ -11,7 +11,7 @@
 1601 | wire::every_chunk_and_mixed_errors wire::error_codes_are_answers wire::nested_error_and_nulls | = | Complete without more input and preserve error positions including nested errors. No RESP3 blob errors.
 1628 1676 | wire::malformed_element_is_terminal | = | Inner and outer bad markers and non-decimal nested integers fail before timeout and retire the lane.
 1651 | wire::aggregate_boundaries probe/fragmented | = | No early completion during byte-at-a-time aggregate delivery.
-1691 | wire::truncated_or_clean_end probe/idle_eof | = | Final complete reply survives close. Repeated subsequent calls are refused.
+1691 | wire::truncated_or_clean_end probe/idle_eof probe/reply_cut | = | Final complete reply survives close. Check every prefix of a short reply and repeated subsequent calls.
 1706 1733 | wire::nested_error_and_nulls wire::every_chunk_and_mixed_errors | = | LOADING remains in the array. Next reply remains readable.
 1758 1783 1797 1809 1821 1834 1847 1859 1892 | - wire::refuses_resp3 | = | RESP3 numeric, map, boolean, blob error, big number, set and push types and their internal limits cannot be decoded. Guards only.
 

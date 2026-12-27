@@ -119,3 +119,49 @@ test. Multiple names require **all** those checks to pass. A leading
 minus excludes the source assertion for that client. Any tests following
 a minus check related boundaries only. The final column explains what
 transfers or why the upstream behavior is outside the client API.
+
+## Verify the case mapping
+
+Use the scratch directory from the inventory step and the module path
+from the local checks. Run these commands at the repository root.
+
+```sh
+M=tests/redis-transport-contract
+python3 -B -m unittest discover -s "$M/upstream" -p 'test_*.py'
+python3 -B "$M/upstream/audit.py" "$D/redis-rs" > "$D/mapping.tsv"
+python3 -B "$M/upstream/audit.py" "$D/redis-rs" --run > "$D/results.tsv"
+```
+
+The first audit resolves every source location, rejects omissions and
+duplicates, and emits one TSV row per source with a permalink and the
+corresponding decision file and line. Only `--run` can award a pass.
+It runs both original probes, both opt-in integration targets and the
+transport crate checks above, all locked. It requires the exact probe
+parameter sets, every named check (even on excluded rows) and a mapping
+for every opt-in test. Filtered, ignored, failed or ambiguous results
+fail the audit. Logs and totals go to stderr. An audit that fails does
+not write a results table.
+
+Each pass means that the checks for **the stated scope** passed for
+that client. The scope is the behavior observable through a local public
+API. A row may cover part of a larger upstream scenario, for example
+the returned error and continued socket use without a typed exception,
+or RESP2 without RESP3. The checks do not execute upstream code or claim
+the entire feature matrix. Many upstream functions repeat scenarios for
+sync, async, typed and runtime variants. They share assertions here.
+Checks attached only to exclusions never earn credit.
+
+| Source | Both | Transport only | Twin only | Neither | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Test bodies | 164 | 215 | 4 | 905 | 1,288 |
+| Rust doc blocks | 45 | 41 | 0 | 81 | 167 |
+| Example programs | 7 | 4 | 0 | 4 | 15 |
+| AFL targets | 2 | 0 | 0 | 0 | 2 |
+| AFL seeds | 11 | 0 | 0 | 13 | 24 |
+| All sources | 229 | 260 | 4 | 1,003 | 1,496 |
+
+For example, a scripted redirect reply checks preservation of the
+server's code. It gives no credit for cluster discovery, slot routing or
+retries. Likewise a rejected subscription checks lane integrity without
+covering message delivery. The source-specific limitations in the TSV
+apply even when another check on the same row passes.
