@@ -126,7 +126,7 @@ fn direct(
     };
     Direct::parse(listen, from, at).map(Some).ok_or_else(|| {
         config_error(
-            "RELAY_CONNECTOR_DIRECT is an address and a port, RELAY_CONNECTOR_DIRECT_FROM near or anywhere, and RELAY_CONNECTOR_DIRECT_AT hosts and ports with commas between",
+            "RELAY_CONNECTOR_DIRECT is ask, or an address and a port, RELAY_CONNECTOR_DIRECT_FROM near or anywhere, and RELAY_CONNECTOR_DIRECT_AT hosts and ports with commas between",
         )
     })
 }

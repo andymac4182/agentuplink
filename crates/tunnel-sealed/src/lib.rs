@@ -37,7 +37,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use direct::Place;
 pub use invite::{Invite, InviteError, is_direct};
-pub use machine::{Ended, Machine};
+pub use machine::{Asked, Ended, Machine};
 pub use store::{Approved, Store};
 
 /// Where a machine takes these connections.
@@ -101,6 +101,10 @@ struct Hello {
     /// The app can unpack bodies ([`packed`]).
     #[serde(default)]
     zstd: bool,
+    /// The app would like to come to the machine itself, and has these
+    /// addresses.  One that cannot be read is no reason to refuse it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    here: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -117,6 +121,10 @@ enum Answer {
         /// Where the machine itself takes connections now ([`Invite::direct`]).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         direct: Vec<String>,
+        /// These were opened because this app asked, and close again.  It is
+        /// to use them now and never keep them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passing: bool,
     },
     Refused {
         why: Refusal,

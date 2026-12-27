@@ -12,6 +12,7 @@ mod forward;
 mod handler;
 mod join;
 mod key;
+mod on_request;
 mod proxy;
 mod sealed;
 
@@ -207,7 +208,8 @@ pub async fn run_directly(
     observer: Arc<dyn Observer>,
     stop: CancellationToken,
 ) -> Result<(), String> {
-    if sealing.direct.is_none() {
+    let listens = |direct: &Direct| direct.listen.is_some();
+    if !sealing.direct.as_ref().is_some_and(listens) {
         return Err("there is no address to listen at".into());
     }
     let sealed = sealed::Sealed::open(sealing, state_dir, observer.clone()).await?;
