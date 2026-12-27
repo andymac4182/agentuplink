@@ -154,7 +154,7 @@ probe also restores redis-rs. The 10 s connect budget leaves PING and INFO
 their own 2 s each. The fleet checker requires the requested sequence and,
 as of `6e7c7bc4`, rejects any logged automatic fallback or failed change.
 The command inventory on Redis 8.10.3 exposed BLMOVEM as blocking. It now
-requires a lease.
+requires a lease. The rerun passed all 65 transport tests including six real Redis cases. Both clients passed 78 contract probes each. The release race suite passed 37 tests.
 
 ### Short matched comparison
 
@@ -184,6 +184,7 @@ Redis URL and `REDIS_TWIN_TEST_ADDRESS` to its host:port. Use a dedicated
 
 ```sh
 cargo fmt --all -- --check
+cargo check --locked --manifest-path crates/redis-transport/measure/Cargo.toml --all-targets
 cargo clippy --locked --all-targets -p redis-transport -p tunnel-catalog -p tunnel-relay -p tunnel-test-harness -- -D warnings
 cargo test --locked -p tunnel-catalog -p redis-transport --no-fail-fast
 cargo test --locked -p tunnel-catalog --test redis_lane_reconnect --test redis_authority_lost_reply --test redis_connection_stage --test redis_catalog --test redis_maintenance_queue -- --ignored --test-threads=2
