@@ -21,7 +21,7 @@ use super::{
 pub type Outcome<T = ()> = Result<T, String>;
 
 const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in each group)] \
-[--rps 0 (in all)] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
+[--rps 0 (in all)] [--answer-bytes 0] [--caller-relay INDEX] [--load-seed N] [--seconds 60 (at least 2)] [--transport websocket|masque|masque-h2] \
 [--placement any|same|fixed|direct (with processes)] [--stop none|term|kill|redis|pause:MILLISECONDS|script (steps on stdin)] [--connect-rate 100] \
 [--processes 0 (that hold the exits; 0 is this one)] [--shares 1,1,1 (of the exits, for each relay)] \
 [--patience 15 (seconds until a caller leaves)] [--samples FILE] [--witness FILE] [--held 0 (exits that connect only by a step)] [--redis-ports 0,0,0 (a way to Redis for each relay)] \
@@ -33,6 +33,9 @@ pub struct Options {
     pub relays: usize,
     pub exits: usize,
     pub rps: usize,
+    pub answer_bytes: usize,
+    pub caller_relay: Option<usize>,
+    pub load_seed: Option<u64>,
     pub seconds: u64,
     pub transport: String,
     pub placement: Placement,
@@ -81,6 +84,15 @@ impl Options {
             shares: shares.collect::<Result<_, _>>()?,
             exits: number(take("--exits", "100"))?,
             rps: number(take("--rps", "0"))?,
+            answer_bytes: number(take("--answer-bytes", "0"))?,
+            caller_relay: Some(take("--caller-relay", ""))
+                .filter(|v| !v.is_empty())
+                .map(number)
+                .transpose()?,
+            load_seed: Some(take("--load-seed", ""))
+                .filter(|v| !v.is_empty())
+                .map(|v| v.parse::<u64>().map_err(|_| USAGE))
+                .transpose()?,
             seconds: number(take("--seconds", "60"))? as u64,
             transport: take("--transport", "websocket"),
             placement: match take("--placement", "any").as_str() {
@@ -109,6 +121,8 @@ impl Options {
         if given.is_empty()
             && options.groups > 0
             && options.relays > 0
+            && options.answer_bytes <= 16 * 1024 * 1024
+            && options.caller_relay.is_none_or(|relay| relay < options.relays)
             && options.shares.len() == options.relays
             && options.redis_ports.len() == options.relays
             // Half of the time comes before the stop, and is divided by.
@@ -424,7 +438,8 @@ pub async fn run() -> Outcome {
 
     let served = Arc::default();
     let witness = Witness::to(&options.witness)?;
-    let origin = load::origin(served, witness.clone(), 0).await?;
+    let padding = load::padding(options.answer_bytes);
+    let origin = load::origin(served, witness.clone(), 0, padding.clone()).await?;
     let mut all_targets = Vec::new();
     let mut all_exits = Vec::new();
     for group in &groups {
@@ -538,12 +553,18 @@ pub async fn run() -> Outcome {
         let group = &groups[index];
         let caller = Caller {
             group: index,
-            relay: (n / options.groups) % options.relays,
+            relay: options
+                .caller_relay
+                .unwrap_or((n / options.groups) % options.relays),
             consumers: group.relays.iter().map(|relay| relay.consumer).collect(),
             targets: all_targets[index].clone(),
             exits: all_exits[index].clone(),
             service: group.service.to_string(),
             token: group.token.clone(),
+            padding: padding.clone(),
+            seed: options
+                .load_seed
+                .map(|seed| seed.wrapping_add((n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))),
             tls: tls.clone(),
             interval: Duration::from_secs_f64(callers as f64 / options.rps as f64),
             start,
@@ -557,6 +578,8 @@ pub async fn run() -> Outcome {
     sleep(Duration::from_secs(3)).await;
     let steady = now();
     let before: Vec<_> = groups.iter().map(Group::cpu).collect();
+    let measure = options.answer_bytes > 0 || options.caller_relay.is_some();
+    let relays_before = measure.then(|| groups[0].relay_usage()).transpose()?;
     let carried_before = carried();
     let half = Duration::from_secs(options.seconds / 2);
     sleep(half).await;
@@ -571,6 +594,7 @@ pub async fn run() -> Outcome {
         })
         .collect();
     let stopped = now();
+    let relays_after = measure.then(|| groups[0].relay_usage()).transpose()?;
     let cores: Vec<Vec<f64>> = groups
         .iter()
         .zip(before)
@@ -723,7 +747,7 @@ pub async fn run() -> Outcome {
         let lines: Vec<_> = samples.iter().map(line).collect();
         std::fs::write(&options.samples, lines.join("\n")).map_err(|error| error.to_string())?;
     }
-    let result = json!({
+    let mut result = json!({
         "before": summary(&samples, steady, stopped, None),
         "after": summary(&samples, stopped, ended, None),
         "after_in_the_first_group": summary(&samples, stopped, ended, Some(0)),
@@ -741,6 +765,31 @@ pub async fn run() -> Outcome {
         "survivors_not_ready_ms": unready_ms,
         "spread": last,
     });
+    if let (Some(before), Some(after)) = (relays_before, relays_after) {
+        // Count all requests offered during the CPU interval, including late
+        // completions. Existing summaries bucket by completion time instead.
+        let mut asked = vec![0_u64; options.relays];
+        let mut latencies = Vec::new();
+        let mut failures = 0_u64;
+        for sample in &samples {
+            if sample.group == 0 && (steady..stopped).contains(&sample.offered_at) {
+                asked[sample.relay] += 1;
+                if sample.status == 200 {
+                    latencies.push(sample.micros);
+                } else {
+                    failures += 1;
+                }
+            }
+        }
+        latencies.sort_unstable();
+        let cpu: Vec<_> = after.iter().zip(&before).map(|(a, b)| a.0 - b.0).collect();
+        let rss = |usage: &[(f64, u64)]| usage.iter().map(|row| row.1).collect::<Vec<_>>();
+        result["before_by_relay"] = json!({
+            "asked": asked, "cpu_seconds": cpu, "rss_kib_start": rss(&before), "rss_kib_end": rss(&after),
+            "answered": latencies.len(), "failed": failures, "p50_ms": part(&latencies, 50),
+            "p95_ms": part(&latencies, 95), "p99_ms": part(&latencies, 99),
+        });
+    }
     say("result", result);
     Ok(())
 }

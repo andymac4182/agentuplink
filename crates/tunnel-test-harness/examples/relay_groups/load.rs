@@ -46,9 +46,32 @@ pub struct Sample {
     pub path: String,
 }
 
+/// Reusable, deterministic binary data. Validate every byte at the caller.
+pub fn padding(bytes: usize) -> Bytes {
+    let mut state = 1_u64;
+    (0..bytes)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .collect()
+}
+
+fn correct(body: &[u8], path: &str, padding: &[u8]) -> bool {
+    let expected = padding.len().saturating_sub(path.len());
+    body.strip_prefix(path.as_bytes()) == Some(&padding[..expected])
+}
+
 /// Answers every request with its own path.  The witness hears of each under
 /// `name`.
-pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outcome<u16> {
+pub async fn origin(
+    served: Arc<AtomicU64>,
+    witness: Witness,
+    name: u64,
+    padding: Bytes,
+) -> Outcome<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| error.to_string())?;
@@ -63,6 +86,7 @@ pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outc
                 continue;
             };
             let _ = stream.set_nodelay(true);
+            let padding = padding.clone();
             let (served, witness) = (served.clone(), witness.clone());
             tokio::spawn(async move {
                 let mut head = Vec::new();
@@ -80,11 +104,21 @@ pub async fn origin(served: Arc<AtomicU64>, witness: Witness, name: u64) -> Outc
                     head.drain(..end + 4);
                     served.fetch_add(1, Relaxed);
                     witness.say(|| json!(["served", path, name]));
-                    let length = path.len();
+                    let length = path.len().max(padding.len());
+                    let kind = if padding.is_empty() {
+                        "text/plain"
+                    } else {
+                        "application/octet-stream"
+                    };
                     let answer = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {length}\r\n\r\n{path}"
+                        "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {length}\r\n\r\n{path}"
                     );
-                    if stream.write_all(answer.as_bytes()).await.is_err() {
+                    if stream.write_all(answer.as_bytes()).await.is_err()
+                        || stream
+                            .write_all(&padding[..length - path.len()])
+                            .await
+                            .is_err()
+                    {
                         return;
                     }
                 }
@@ -134,6 +168,8 @@ pub struct Caller {
     pub exits: Vec<Arc<Exit>>,
     pub service: String,
     pub token: String,
+    pub padding: Bytes,
+    pub seed: Option<u64>,
     pub tls: Arc<rustls::ClientConfig>,
     pub interval: Duration,
     /// How long a request may take before its caller leaves.
@@ -186,7 +222,9 @@ impl Caller {
     /// waits holds a connection, and the next one uses another.
     pub async fn run(self, stop: CancellationToken) {
         let mut number = 0_u64;
-        let seed = uuid::Uuid::new_v4().as_u64_pair().0;
+        let seed = self
+            .seed
+            .unwrap_or_else(|| uuid::Uuid::new_v4().as_u64_pair().0);
         let mut ticks = tokio::time::interval(self.interval);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         sleep(self.interval.mul_f64((seed % 1_000) as f64 / 1_000.0)).await;
@@ -280,7 +318,8 @@ impl Caller {
         let status = answer.status().as_u16();
         let body = answer.into_body().collect().await.ok()?.to_bytes();
         if status == 200 {
-            let status = if body == path { 200 } else { 1 };
+            let whole = correct(&body, path, &self.padding);
+            let status = if whole { 200 } else { 1 };
             return Some((status, String::new()));
         }
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -301,4 +340,24 @@ fn reasons(body: &serde_json::Value) -> Vec<String> {
             .map(|value| value.chars().take(64).collect())
     });
     own.chain(fields.values().flat_map(reasons)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_answer_byte_matters_including_padding() {
+        let path = "/a";
+        let data = padding(1 << 20);
+        let mut body = path.as_bytes().to_vec();
+        assert!(correct(&body, path, &[]));
+        assert!(correct(&body, path, &[0]));
+        body.extend_from_slice(&data[..data.len() - path.len()]);
+        assert!(correct(&body, path, &data));
+        assert!(!correct(&body, "/b", &data));
+        assert!(!correct(&body[1..], path, &data));
+        body[12345] ^= 1;
+        assert!(!correct(&body, path, &data));
+    }
 }

@@ -7,6 +7,10 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 
+[features]
+# Only the private HTTP/3 hop, in both directions. Device links keep one chunk.
+joined-relay-reads = []
+
 [dependencies]
 mesh-transport = { path = "../mesh-transport", features = ["pinned-origin"] }
 mesh-http = { path = "../mesh-http" }

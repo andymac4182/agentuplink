@@ -8,7 +8,7 @@ The unmodified `.cargo_vcs_info.json` records upstream commit
 0.0.12 caches the stream ID but defers a stop while a read is pending.
 The peer driver needs to stop a stream even when the peer sends no more
 data. Retain the stream directly and poll a cancellation-safe borrowed
-`read_chunk` instead. Forward a stop synchronously and only once.
+`read_chunk` by default or `read_chunks` on opted-in links. Forward a stop synchronously and only once.
 Keep the upstream 0-RTT indicator. Recheck idle cancellation, repeated
 cancel and independent-stream progress before dropping this patch.
 
@@ -31,3 +31,15 @@ acknowledged it, and our stream budget counts it for as long as it lives, so a
 slow reader's stream ended instead of waiting.
 `tunnel-masque/src/h3_frames_tests.rs` checks the bytes and that the payload is
 let go.
+
+`Connection::with_joined_reads` lets a read join up to 32 chunks that have
+already arrived, within the most bytes its caller takes at once. Quinn keeps every packet as a chunk of its own, so a large
+body otherwise costs a lock of the connection, a timer and the caller's
+accounting for every 1.4 KB. A read never waits for more than the first
+chunk, and a chunk alone isn't copied. A stream that is no longer read can
+hold those 32 packets outside flow control, where it holds one without the
+option. Only HTTP/3 links between relays built with
+`tunnel-transport/joined-relay-reads` opt in. The adapter splits any excess
+at the requested byte limit and returns the remainder in order before
+reading more. Below 2,400 bytes Quinn splits a single chunk directly.
+Zero disables joining. Stopping the stream discards any retained suffix.

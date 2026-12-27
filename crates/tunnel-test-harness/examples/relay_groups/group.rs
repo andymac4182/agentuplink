@@ -614,6 +614,21 @@ allowed_ports = [{ports}]
         ]
     }
 
+    /// CPU seconds and resident KiB, in relay order. Only used for explicit load tests.
+    pub fn relay_usage(&self) -> Outcome<Vec<(f64, u64)>> {
+        let pids = self
+            .relays
+            .iter()
+            .map(|r| {
+                r.process
+                    .as_ref()
+                    .map(Child::id)
+                    .ok_or_else(|| format!("relay {} has stopped", r.name))
+            })
+            .collect::<Outcome<Vec<_>>>()?;
+        relay_usage(&pids)
+    }
+
     pub fn stop(&mut self) {
         for index in 0..self.relays.len() {
             let _ = self.signal_relay(index, "KILL");
@@ -755,4 +770,47 @@ fn cpu_seconds(process: u32) -> f64 {
     let fields: Vec<_> = stat.rsplit(") ").next().unwrap_or("").split(' ').collect();
     let ticks = |index: usize| fields.get(index).and_then(|it| it.parse::<f64>().ok());
     (ticks(11).unwrap_or(0.0) + ticks(12).unwrap_or(0.0)) / 100.0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn relay_usage(pids: &[u32]) -> Outcome<Vec<(f64, u64)>> {
+    Ok(pids
+        .iter()
+        .map(|&pid| (cpu_seconds(pid), resident(pid) * 1024))
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+fn relay_usage(pids: &[u32]) -> Outcome<Vec<(f64, u64)>> {
+    // Take one snapshot for the whole group. macOS has no /proc.
+    let list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let output = Command::new("/bin/ps")
+        .args(["-p", &list, "-o", "pid=,time=,rss="])
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("could not measure relay processes".to_owned());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    pids.iter()
+        .map(|pid| {
+            text.lines()
+                .find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    if fields.next()?.parse::<u32>().ok()? != *pid {
+                        return None;
+                    }
+                    let seconds = fields.next()?.split(':').try_fold(0.0, |total, part| {
+                        Some(total * 60.0 + part.parse::<f64>().ok()?)
+                    })?;
+                    Some((seconds, fields.next()?.parse().ok()?))
+                })
+                .ok_or_else(|| format!("missing measurements for relay {pid}"))
+        })
+        .collect()
 }
