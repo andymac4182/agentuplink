@@ -265,6 +265,11 @@ impl FreezeHold {
         self.queues.is_empty()
     }
 
+    /// Held OPENs have no live stream yet, but still need this exit.
+    pub(super) fn has_held_opens(&self, scope: &DeviceScope) -> bool {
+        self.queues.contains_key(scope)
+    }
+
     /// The signal for the next time this device can take an OPEN. The pass
     /// after this command fires it at once if that is now.
     pub(super) fn when_ready(&mut self, scope: DeviceScope) -> CancellationToken {

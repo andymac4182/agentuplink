@@ -716,6 +716,16 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub leave_seconds: u64,
 
+    /// How many exits a second this relay may let go to other relays while it
+    /// holds more than a quarter above the average of all relays (task row
+    /// M7-C269).  Only quiet exits go, and none while a relay is away, leaving
+    /// or has just come back.  0, the default, never does.  Set it on every
+    /// relay: one without it does not say how many exits it holds, and then
+    /// none lets any go.  Of no use behind a balancer that keeps each exit on
+    /// one relay.
+    #[serde(default)]
+    pub even_out_per_second: u32,
+
     /// Up to how many connections this relay opens to its peers, and how many
     /// it takes from them (task row M7-C223).  Not set, there is one to each
     /// peer and room for 16.  Set, a relay opens another one to a peer when
@@ -936,6 +946,11 @@ impl ClusterConfig {
         }
         if self.leave_seconds > MAX_LEAVE_SECONDS {
             return Err(ConfigError::Invalid("cluster.leave_seconds must be 0..=30"));
+        }
+        if self.even_out_per_second > MAX_EVEN_OUT_PER_SECOND {
+            return Err(ConfigError::Invalid(
+                "cluster.even_out_per_second must be 0..=300",
+            ));
         }
         if self.tolerated_unreachable_peers >= tunnel_cluster::membership::MAX_AUTHORIZED_NODES {
             return Err(ConfigError::Invalid(
@@ -2768,6 +2783,9 @@ fn default_checkpoint_timeout_seconds() -> u64 {
 
 /// systemd's and Fly's limits on a stop in `deploy/` leave room for this.
 const MAX_LEAVE_SECONDS: u64 = 30;
+
+/// The rate at which exits joined in the largest test of one relay.
+const MAX_EVEN_OUT_PER_SECOND: u32 = 300;
 
 fn default_tolerated_unreachable_peers() -> usize {
     tunnel_cluster::membership::MAX_AUTHORIZED_NODES - 1
@@ -4851,6 +4869,13 @@ profiles = ["http-proxy-v1"]
         let unset = with("").expect("neither");
         assert_eq!(unset.tolerated_unreachable_peers, 31);
         assert_eq!(unset.leave_seconds, 0);
+        assert_eq!(unset.even_out_per_second, 0);
+        assert_eq!(
+            with("even_out_per_second = 300")
+                .expect("maximum")
+                .even_out_per_second,
+            300
+        );
         assert_eq!(
             with("leave_seconds = 30").expect("maximum").leave_seconds,
             30
@@ -4868,6 +4893,7 @@ profiles = ["http-proxy-v1"]
             "peer_links = 513",
             "tolerated_unreachable_peers = 32",
             "leave_seconds = 31",
+            "even_out_per_second = 301",
         ] {
             assert!(with(refused).is_err(), "{refused}");
         }

@@ -34,7 +34,7 @@ use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
 use futures_util::stream::{self, StreamExt};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     time::{Instant as TokioInstant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -69,6 +69,7 @@ use crate::owner_task::OwnerTask;
 use crate::relay_beacon::{PeerBeaconObservation, RelayLiveness};
 use crate::{
     actor::Custody,
+    even_out::{LOAD_HEADER, LOOK, LoadSample, RelayLoad},
     http::{PeerAdmissionBarrier, PeerAdmissionScope},
     membership_runtime::PeerAdmissionCancellation,
     routing::{OwnerRoute, OwnerRouter, OwnerRoutingError, OwnerScope},
@@ -906,6 +907,15 @@ pub struct PeerRuntime {
     stopping: CancellationToken,
     /// This relay lets its exits go and stops soon. It still serves.
     leaving: Arc<AtomicBool>,
+    /// Our last local sample, absent unless rebalancing is enabled.
+    load: watch::Sender<Option<LoadSample>>,
+}
+
+/// Only a successful, authenticated probe ending at empty EOF can
+/// contribute a load sample. Publish both fields in one route-table change.
+struct ProbeAnswer {
+    observed_spki: String,
+    load: Option<LoadSample>,
 }
 
 /// The value of [`PeerRuntime::records`].  A record is held from its first
@@ -1480,6 +1490,7 @@ impl PeerRuntime {
             waiting_places: Arc::new(Semaphore::new(MOVE_WAITING_PLACES)),
             stopping: CancellationToken::new(),
             leaving: Arc::default(),
+            load: watch::Sender::default(),
         }
     }
 
@@ -1830,14 +1841,15 @@ impl PeerRuntime {
             // open, where unreachable peers are tolerated: the wait was for
             // this relay's own room, and a missing beacon must not make a
             // peer that is there an absent one.
-            let waited_for_room = |opening: bool, result: &Result<String, PeerRuntimeError>| {
-                opening
-                    && tolerant
-                    && matches!(
-                        result,
-                        Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
-                    )
-            };
+            let waited_for_room =
+                |opening: bool, result: &Result<ProbeAnswer, PeerRuntimeError>| {
+                    opening
+                        && tolerant
+                        && matches!(
+                            result,
+                            Err(PeerRuntimeError::Transport(PeerTransportError::Timeout))
+                        )
+                };
             let mut full = waited_for_room(opening, &result);
             let presence = match (&result, &self.liveness) {
                 (Err(error), Some(liveness)) if !full && probe_failure_may_be_absence(error) => {
@@ -1870,7 +1882,7 @@ impl PeerRuntime {
         while let Some((target, result, full, presence)) = probes.next().await {
             let beacon = presence.as_ref().map(|presence| presence.state);
             match result {
-                Ok(observed_spki) => {
+                Ok(answer) => {
                     // Record which approved key proved the route, so a later
                     // record that only changes *other* keys of this peer
                     // keeps the proof instead of dropping readiness (M8-C30).
@@ -1878,7 +1890,12 @@ impl PeerRuntime {
                         .route_readiness(target.node_id())
                         .map(|route| route.state);
                     let published = readiness
-                        .record_probe_proven_at(revision, &target, &observed_spki)
+                        .record_probe_with_load_at(
+                            revision,
+                            &target,
+                            &answer.observed_spki,
+                            answer.load,
+                        )
                         .await
                         .map_err(peer_readiness_error)?;
                     if published {
@@ -2077,14 +2094,14 @@ impl PeerRuntime {
             return;
         };
         let probe = self.probe_route_until(target, expires_at, &mut false).await;
-        let Ok(observed_spki) = probe else {
+        let Ok(answer) = probe else {
             return;
         };
         let state = readiness
             .route_readiness(target.node_id())
             .map(|route| route.state);
         let published = readiness
-            .record_probe_proven_at(revision, target, &observed_spki)
+            .record_probe_with_load_at(revision, target, &answer.observed_spki, answer.load)
             .await;
         if published == Ok(true) {
             log_answer_again(state, target);
@@ -2104,7 +2121,9 @@ impl PeerRuntime {
         // cancel unrelated admitted requests on its pooled connection.
         // QUIC closure and explicit identity/pin invalidation still retire
         // unusable connections through their existing lifecycle paths.
-        self.probe_route_until(target, expires_at, &mut false).await
+        self.probe_route_until(target, expires_at, &mut false)
+            .await
+            .map(|answer| answer.observed_spki)
     }
 
     /// Probe one route and return the approved SPKI digest the peer proved.
@@ -2114,7 +2133,7 @@ impl PeerRuntime {
         target: &PeerRouteTarget,
         expires_at: TokioInstant,
         opening: &mut bool,
-    ) -> Result<String, PeerRuntimeError> {
+    ) -> Result<ProbeAnswer, PeerRuntimeError> {
         let address = target
             .peer_endpoint()
             .parse::<SocketAddr>()
@@ -2156,11 +2175,20 @@ impl PeerRuntime {
         if !response.status().is_success() {
             return Err(PeerRuntimeError::RemoteStatus(response.status()));
         }
+        let mut loads = response.headers().get_all(LOAD_HEADER).iter();
+        let load = loads
+            .next()
+            .and_then(RelayLoad::from_header)
+            .filter(|_| loads.next().is_none())
+            .map(|value| (value, std::time::Instant::now()));
         match timeout_at(expires_at, stream.recv_chunk())
             .await
             .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??
         {
-            None => Ok(observed_spki),
+            None => Ok(ProbeAnswer {
+                observed_spki,
+                load,
+            }),
             Some(_) => {
                 // A readiness probe has no application body.  Stop at the
                 // first unexpected chunk rather than draining an unbounded or
@@ -2231,7 +2259,14 @@ impl PeerRuntime {
                 return Err(PeerRuntimeError::Closed);
             }
         }
-        send.send_response(Response::new(())).await?;
+        let mut response = Response::new(());
+        if let Some((load, sampled)) = *self.load.borrow()
+            && sampled.elapsed() <= 2 * LOOK
+            && self.reports_ready()
+        {
+            response.headers_mut().insert(LOAD_HEADER, load.header());
+        }
+        send.send_response(response).await?;
         send.finish().await.map_err(Into::into)
     }
 
@@ -2375,6 +2410,20 @@ impl PeerRuntime {
     /// lets its exits go before it stops (task row M7-C266).
     pub fn begin_leaving(&self) {
         self.leaving.store(true, Ordering::Release);
+    }
+
+    /// Tell the other relays how many exits this one holds, or nothing.
+    pub(crate) fn set_load(&self, load: Option<RelayLoad>) {
+        self.load
+            .send_replace(load.map(|it| (it, std::time::Instant::now())));
+    }
+
+    /// What each other relay that signed membership requires said last, with
+    /// nothing for one that did not answer its last health request.
+    pub(crate) fn peer_loads(&self) -> Option<Vec<Option<LoadSample>>> {
+        let readiness = self.readiness.as_ref()?;
+        let targets = self.required_route_targets()?;
+        Some(readiness.peer_loads(&targets))
     }
 
     /// Resolves once this relay stops.  A request that only waits must not

@@ -272,6 +272,7 @@ allowed_ports = [8443]                           # default [8443]; must contain 
 # max_clock_skew_seconds = 5                     # 0..=5
 # tolerated_unreachable_peers = 31               # 0..=31; with 0, one peer that stops answering stops this one until it is excused
 # leave_seconds = 0                              # 0..=30; time to let the exits go to other relays before a stop
+# even_out_per_second = 0                        # 0..=300 idle exits per second, disabled at zero
 
 # [http_forward]                                 # only if you serve MCP or ACP services (section 10 first)
 # profiles = ["mcp-2025-11-25"]                  # of: mcp-2026-07-28, mcp-2025-11-25, acp-http-v1, computer-v1

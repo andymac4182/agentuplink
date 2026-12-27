@@ -30,6 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::even_out::LoadSample;
 use chrono::{DateTime, Utc};
 use tokio::sync::{mpsc, oneshot, watch};
 use tunnel_cluster::membership::VerifiedMembership;
@@ -352,6 +353,8 @@ struct RequiredRoute {
     /// The approved SPKI digest the last successful probe authenticated, when
     /// the prober reported it.
     proven_spki: Option<String>,
+    /// An optional load from the very same authenticated, empty probe.
+    load: Option<LoadSample>,
     /// Unreachable marks issued against this route.  A failed open raises
     /// it synchronously, before it awaits anything, so the mark stands
     /// however the caller is cancelled and however full the owner's queue
@@ -565,6 +568,7 @@ enum RouteTableChange {
         target: PeerRouteTarget,
         probe: PeerProbeState,
         proven_spki: Option<String>,
+        load: Option<LoadSample>,
     },
     /// One refresh pass found the route's probe unreachable and its relay
     /// liveness beacon absent.  `revision` as for `RecordProbe`.
@@ -668,6 +672,7 @@ impl RouteTable {
                 }
                 route.available_capacity = None;
                 route.proven_spki = None;
+                route.load = None;
             }
         }
         if issued.withdrawals.trust != self.folded.trust {
@@ -686,6 +691,7 @@ impl RouteTable {
                 route.last_probe = None;
                 route.available_capacity = None;
                 route.proven_spki = None;
+                route.load = None;
                 route.clear_absence();
             }
         }
@@ -730,6 +736,7 @@ impl RouteTable {
                 target,
                 probe,
                 proven_spki,
+                load,
             } => {
                 // The outcome and its proof, if any, change together, so no
                 // interleaved unreachable mark or reset can leave an
@@ -763,6 +770,7 @@ impl RouteTable {
                         required.state = probe;
                         required.proven_spki =
                             proven_spki.filter(|_| probe == PeerProbeState::Reachable);
+                        required.load = load.filter(|_| required.proven_spki.is_some());
                         required.last_probe = matches!(
                             probe,
                             PeerProbeState::Reachable | PeerProbeState::CapacityExhausted
@@ -841,6 +849,7 @@ impl RouteTable {
                     // An absent or unreachable route carries no proof, no
                     // successful probe and no capacity.
                     required.proven_spki = None;
+                    required.load = None;
                     required.last_probe = None;
                     required.available_capacity = None;
                     if required.absence_confirmations >= ABSENT_PEER_CONFIRMATIONS {
@@ -870,6 +879,7 @@ impl RouteTable {
                     {
                         required.state = PeerProbeState::Absent;
                         required.proven_spki = None;
+                        required.load = None;
                         required.last_probe = None;
                         required.available_capacity = None;
                         required.absence_confirmations = ABSENT_PEER_CONFIRMATIONS;
@@ -989,6 +999,9 @@ impl RouteTable {
                 previous.is_some_and(|previous| previous.excused_by_departure);
             let beacon_boot = previous.and_then(|previous| previous.beacon_boot.clone());
             next.entry(key).or_insert(RequiredRoute {
+                load: previous
+                    .filter(|route| route.target == target)
+                    .and_then(|route| route.load),
                 target,
                 state: route_state,
                 last_probe,
@@ -1564,6 +1577,7 @@ impl PeerReadiness {
                 target: target.clone(),
                 probe,
                 proven_spki: None,
+                load: None,
             },
             Some(target),
         )
@@ -1585,6 +1599,7 @@ impl PeerReadiness {
                 target: target.clone(),
                 probe,
                 proven_spki: None,
+                load: None,
             },
             Some(target),
         )
@@ -1600,6 +1615,19 @@ impl PeerReadiness {
         target: &PeerRouteTarget,
         observed_spki: &str,
     ) -> Result<bool, PeerReadinessError> {
+        self.record_probe_with_load_at(revision, target, observed_spki, None)
+            .await
+    }
+
+    /// Publish the optional load with the route evidence, behind the same
+    /// revision, pin and withdrawal checks. A discarded probe changes neither.
+    pub(super) async fn record_probe_with_load_at(
+        &self,
+        revision: PeerReadinessRevision,
+        target: &PeerRouteTarget,
+        observed_spki: &str,
+        load: Option<LoadSample>,
+    ) -> Result<bool, PeerReadinessError> {
         if !target
             .approved_spki_sha256()
             .iter()
@@ -1613,6 +1641,7 @@ impl PeerReadiness {
                 target: target.clone(),
                 probe: PeerProbeState::Reachable,
                 proven_spki: Some(observed_spki.to_owned()),
+                load,
             },
             Some(target),
         )
@@ -1676,6 +1705,7 @@ impl PeerReadiness {
                 target: named,
                 probe,
                 proven_spki: None,
+                load: None,
             },
         };
         self.change(change, Some(target)).await
@@ -2086,6 +2116,21 @@ impl PeerReadiness {
         })
     }
 
+    /// One snapshot for the entire decision. Missing, changed or withdrawn
+    /// routes withhold their loads, including those tolerated for admission.
+    pub(super) fn peer_loads(&self, targets: &[PeerRouteTarget]) -> Vec<Option<LoadSample>> {
+        let table = self.current_table();
+        targets
+            .iter()
+            .map(|target| {
+                let route = table.routes.get(&target.key())?;
+                route
+                    .load
+                    .filter(|_| route.target == *target && table.proves(route))
+            })
+            .collect()
+    }
+
     /// Return whether all current bounded peer prerequisites hold.
     #[must_use]
     pub fn is_ready(&self) -> bool {
@@ -2165,6 +2210,53 @@ mod tests {
             "control: ready after a successful probe"
         );
         (readiness, old)
+    }
+
+    #[tokio::test]
+    async fn a_load_is_published_and_invalidated_with_its_exact_route_proof() {
+        let (readiness, route) = ready_with_one_route(true).await;
+        let revision = readiness.current_revision();
+        let sample = (
+            crate::even_out::RelayLoad {
+                held: 14,
+                ready_for: 63,
+            },
+            Instant::now(),
+        );
+        let loads = || readiness.peer_loads(std::slice::from_ref(&route));
+        assert!(
+            readiness
+                .record_probe_with_load_at(revision, &route, "aa", Some(sample))
+                .await
+                .expect("current")
+        );
+        assert_eq!(loads(), [Some(sample)]);
+        let overlap = target_with_pins("relay-a", &["aa", "bb"]);
+        assert_eq!(
+            readiness.peer_loads(std::slice::from_ref(&overlap)),
+            [None],
+            "signed target changed"
+        );
+        readiness
+            .replace_required_routes([overlap.clone()])
+            .await
+            .expect("key added");
+        assert!(
+            readiness.is_ready(),
+            "the approved proof remains valid for routing"
+        );
+        assert_eq!(
+            readiness.peer_loads(&[overlap]),
+            [None],
+            "wait for a fresh count"
+        );
+        assert!(
+            !readiness
+                .record_probe_with_load_at(revision, &route, "aa", Some(sample))
+                .await
+                .expect("stale")
+        );
+        assert_eq!(loads(), [None], "stale probe cannot republish the load");
     }
 
     /// **M8-C30.** A signed record that only *adds* a key to a peer -- a

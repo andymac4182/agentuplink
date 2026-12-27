@@ -778,6 +778,63 @@ async fn real_h3_probe_accepts_authenticated_empty_eof() {
     fixture.shutdown().await;
 }
 
+/// M7-C269: the health answer says how many exits a relay holds while that
+/// relay has it to say, and what it said counts only while it answers.
+#[tokio::test]
+async fn a_relay_tells_its_peers_how_many_exits_it_holds() {
+    let fixture = H3Fixture::new(ProbeMode::Runtime, 2).await;
+    let targets = vec![fixture.target.clone()];
+    fixture.client_provider.set_route_targets(targets.clone());
+    let said = || {
+        let loads = fixture.client_runtime.peer_loads().expect("membership");
+        assert_eq!(loads.len(), 1);
+        loads[0].map(|(load, _)| load)
+    };
+    assert_eq!(said(), None, "not asked yet");
+    fixture.restore_server_cluster_readiness().await;
+    assert!(fixture.server_runtime.reports_ready());
+    let load = crate::even_out::RelayLoad {
+        held: 13_333,
+        ready_for: 60,
+    };
+    for tells in [None, Some(load), None, Some(load)] {
+        fixture.server_runtime.set_load(tells);
+        fixture
+            .client_runtime
+            .refresh_required_routes(targets.clone())
+            .await
+            .expect("the peer answers");
+        assert_eq!(said(), tells);
+    }
+    // A ready sample cannot accompany a probe once /readyz has changed,
+    // even in the brief interval before the next local count.
+    fixture.withdraw_server_cluster_readiness().await;
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("probe while unready");
+    assert_eq!(said(), None, "withdrawn");
+    fixture.restore_server_cluster_readiness().await;
+    fixture.server_runtime.set_load(Some(load));
+    fixture.server_runtime.begin_leaving();
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets.clone())
+        .await
+        .expect("probe while leaving");
+    assert_eq!(said(), None, "leaving");
+    let mode = ProbeMode::Blackhole as u8;
+    fixture.mode.store(mode, Ordering::Release);
+    fixture
+        .client_runtime
+        .refresh_required_routes(targets)
+        .await
+        .expect_err("the peer is silent");
+    assert_eq!(said(), None, "a silent peer says nothing");
+    fixture.shutdown().await;
+}
+
 /// **E1-43.** After a trust change -- signed membership no longer approves
 /// the key a route was proven with -- the relay must not answer ready from
 /// the evidence its next refresh pass is about to discard.  `/readyz` and

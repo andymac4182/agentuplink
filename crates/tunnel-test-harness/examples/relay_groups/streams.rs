@@ -420,7 +420,8 @@ fn spread(mut all: Vec<u64>) -> [u64; 3] {
     [at(50), at(95), at(100)]
 }
 
-/// By kind: how many, what went wrong and in which seconds since `from`.
+/// By kind: how many, what went wrong, in which seconds since `from`, and for
+/// each upload or download cut, when that was and how long it had run.
 pub fn summary(done: &[Done], from: u64, to: u64) -> serde_json::Value {
     let mut kinds: BTreeMap<&str, Vec<&Done>> = BTreeMap::new();
     for one in done.iter().filter(|it| (from..to).contains(&it.at)) {
@@ -429,14 +430,18 @@ pub fn summary(done: &[Done], from: u64, to: u64) -> serde_json::Value {
     let of = |all: &Vec<&Done>| {
         let mut wrong: BTreeMap<&str, usize> = BTreeMap::new();
         let mut seconds: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut cut: Vec<[u64; 2]> = Vec::new();
         for one in all.iter().filter(|it| !it.wrong.is_empty()) {
             *wrong.entry(&one.wrong).or_default() += 1;
             *seconds.entry((one.at - from) / 1_000).or_default() += 1;
+            if one.what.ends_with("load") {
+                cut.push([one.at - from, one.at - one.began]);
+            }
         }
         let well = all.iter().filter(|it| it.wrong.is_empty());
         let took = well.map(|it| it.at - it.began).collect::<Vec<_>>();
         serde_json::json!({"all": all.len(), "well": took.len(), "wrong": wrong,
-            "wrong_in_second": seconds, "ms_p50_p95_max": spread(took)})
+            "wrong_in_second": seconds, "wrong_at_and_took_ms": cut, "ms_p50_p95_max": spread(took)})
     };
     kinds
         .iter()

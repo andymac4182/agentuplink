@@ -197,6 +197,12 @@ survivor. In a separate capacity-limited run, 100 of 3,927 calls failed.
 Size for the largest temporary load and check placement before proceeding.
 These figures do not verify another release or an upgrade in production.
 
+After an update, [idle exit rebalancing](cluster.md#rebalancing-idle-exits-after-an-update)
+can gradually release surplus exits. Set `cluster.even_out_per_second` on
+every member after all binaries support it. The default of zero leaves
+placement to the balancer. Check that reconnects actually move exits before
+increasing this rate. A sticky balancer can send them back to the same relay.
+
 **When the shard is full and a relay crashes**, the lost third comes back while the other
 relays carry their own. One surviving relay's share of that, 13,328 idle machines and
 6,672 that lost theirs, was run on one 4-core computer with everything on it, over HTTP/3:

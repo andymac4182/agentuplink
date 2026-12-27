@@ -67,6 +67,27 @@ request to turn a failed run into a pass. The rolling example does not sample
 survivor readiness. Use the departure gate for that observation. Record the
 exact revision, features, fixtures and outcomes in [the tracker](tasks.md).
 
+### Rebalancing idle exits
+
+For M7-C269, repeat the four-crate tests above and strict Clippy with and
+without the opt-in features. The rate is a separate runtime setting. Check
+`even_out.rs` for release budgets and sticky placement, `actor_leaving.rs`
+for idle eligibility and cancellation, `peer_readiness.rs` for stale or
+replaced proofs, and `peer_runtime_probe_tests.rs` for the real private
+HTTP/3 response before and during withdrawal. Confirm zero by default and
+rejection above 300 in `config.rs`.
+
+With the same loopback binaries, compare a deliberately skewed distribution
+with and without a release limit. Give the exits at least 60 seconds to age.
+Inspect the owner counts, successful reconnects, failed calls and duplicates.
+The balancer can return an exit to its previous relay, so movement alone
+does not prove even placement. Also exercise mixed peers, an unavailable
+member and a sticky balancer before closing the row.
+
+```sh
+"$BIN/examples/relay_groups" --binaries "$BIN" --relays 3 --exits 12 --shares 8,1,1 --rps 4 --seconds 80 --stop none --cluster-settings 'even_out_per_second = 1'
+```
+
 ## Current bootstrap checks
 
 Run these commands from the repository root:

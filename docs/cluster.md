@@ -831,6 +831,37 @@ A probe answered in steps 1 to 3 says what is true, that the process is alive an
 
 **Diagnostics.** `peer_readiness` reports `excused_routes` beside `reachable_routes`, and per-route state by node identifier includes `absent`. Metrics: `tunnel_relay_peer_routes_required`, `tunnel_relay_peer_routes_reachable`, `tunnel_relay_peer_routes_excused`, `tunnel_relay_peer_routes_excused_by_departure`, `tunnel_relay_departures_published_total`, `tunnel_relay_departure_failures_total`, `tunnel_relay_peer_departures_observed_total`, `tunnel_relay_beacon_writes_total`, `tunnel_relay_beacon_write_failures_total` and `tunnel_relay_beacon_read_failures_total`. A failed beacon write is counted and retried on the next period and never changes this relay's readiness. No endpoint, key or peer boot identifier is exposed. Entering and leaving the excused state is logged at `warn` with the peer's node identifier.
 
+## Rebalancing idle exits after an update
+
+`cluster.even_out_per_second` (M7-C269) defaults to zero. Set it to 1–300
+on every relay to let each release up to that many idle exits per second.
+This is separate from the planned shutdown window. An exit reconnects through
+its normal balancer and may land back on the same relay. Leave capacity for
+that outcome and for a full relay loss.
+
+An enabled relay includes its exit count and whole seconds ready in the
+optional `x-agent-tunnel-relay-load` header on the existing authenticated
+private health response. The relay withholds its count while unready or
+leaving and when its local sample is older than two seconds. A peer stores
+the sample only after a successful empty response, with the proof for that
+signed route. A missing or malformed header does not change health probe
+success. Rebalancing pauses unless every other signed relay is reachable,
+every count is at most 12 seconds old, and all relays report at least 30
+seconds ready. A mixed group with a peer that omits this header cannot
+rebalance. An older release may reject an unknown configuration field.
+Upgrade the binaries before setting it.
+
+Above 125% of the group average a relay begins releasing its oldest eligible
+exits, stopping when it measures at most 110% of the average. The count it
+may still release before all peers answer again is bounded by its surplus.
+Exits that leave independently also reduce that budget. Only exits attached
+for at least one minute with an available data carrier, settled ownership
+and no streams, held opens, queued acknowledgements or active rotation are
+eligible. A release uses the existing `LET_GO` control message. The shorter
+reconnect delay requires `tunnel-exit-node/rolling-update`. Repeated returns
+with little net change trigger a one-hour pause (`exits_come_back`).
+Rebalancing cannot recover a cut transfer or resolve an ambiguous side effect.
+
 ## Routing flows and failure behavior
 
 Initial control arrival selects the ingress as owner when no lease exists and it has capacity. A different live owner receives the control connection through the direct peer route and decides whether the reconnect is permitted. The new ingress cannot unilaterally take over an unexpired lease. A redirect to a private peer URL is never returned to the CLI.
