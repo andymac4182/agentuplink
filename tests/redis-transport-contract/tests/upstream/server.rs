@@ -25,3 +25,21 @@ impl Redis {
         open(self.stream().await)
     }
 }
+
+#[tokio::test]
+async fn occupied_port() {
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let conflict = Redis::launch_on(&[], None, held.try_clone().unwrap()).await;
+    assert!(conflict.is_none());
+    held.set_nonblocking(true).unwrap();
+    assert_eq!(
+        held.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let available = Redis::start().await;
+    assert_ne!(available.addr, held.local_addr().unwrap());
+    assert_eq!(
+        super::run(&available.lane().await, "PING").await,
+        super::Simple(b"PONG".to_vec())
+    );
+}

@@ -1,0 +1,57 @@
+# Twin admits XADD, XLEN, XRANGE and leased XREAD. Consumer groups, XINFO,
+# standalone trimming and deletion, claims, XCFGSET and XNACK are unavailable.
+[redis/tests/test_streams.rs]
+43 | - streams::claims::transfer streams::groups::trimmed_pending streams::read | - streams::read | No conversion from option structs. Check explicit blocking, count, claim, group and NOACK forms where supported.
+108 | streams::read | = | Exact IDs and fields in multi-stream XREAD, absent stream omitted, three-pair XRANGE, append with exact cap after 100 entries.
+178 226 | streams::groups::metadata | - runtime::excluded_verbs | Missing stream error detail, first and last fields, last ID, radix counts, group creation, zero consumers and first versus repeated consumer creation.
+282 | streams::groups::deliver | - runtime::excluded_verbs | Group lag 0 then 2, no pending, delivery, ACK and history reread, summary bounds, count and by-consumer pending details with delivery counters.
+429 | streams::add_options | = | Ten auto IDs with cap three. Verify the final three IDs and field values in order.
+450 | streams::add_options | = | NOMKSTREAM absence, exact MAXLEN and MINID boundaries, multi-field append, retained first and last entries. Twin uses EXISTS, XLEN and XRANGE instead of XINFO.
+523 | streams::groups::trimmed_pending | - runtime::excluded_verbs | Read a pending entry after trimming and verify the same ID with null fields.
+579 | streams::claims::auto | - runtime::excluded_verbs | Claim two complete entries and five IDs, verifying start, cursor, fields and idle threshold.
+644 | streams::claims::transfer | - runtime::excluded_verbs | Claim one of ten, observe 9 and 1 for both reassignments, then FORCE and JUSTID all ten.
+732 | streams::claims::last_id | - runtime::excluded_verbs | LASTID cannot rewind the group and can advance it.
+807 | streams::claims::mixed | - runtime::excluded_verbs | Five of ten idle records transferred. Verify IDs, elapsed time, previous deliveries and both pending counts.
+907 | streams::claims::mixed | - runtime::excluded_verbs | Two idle then eight new, ownership, then all 22 with distinct previous-delivery metadata.
+1033 | streams::claims::several | - runtime::excluded_verbs | Claim all five entries in each of three streams. Compare pending by consumer on each.
+1107 | streams::trim_and_delete | - runtime::excluded_verbs | Single deletion, multiple including missing and repeated deletion.
+1127 1213 1299 | streams::retention::on_add | = | KEEPREF, DELREF and ACKED on capped append. Check retained IDs and pending list including a dangling reference. A separate control socket prepares and inspects Twin's pending list.
+1388 1460 1532 | streams::retention::on_trim | - runtime::excluded_verbs | Same three policies with XTRIM. Verify deletion count, length, first entry and every pending ID.
+1604 | streams::retention::delete | - runtime::excluded_verbs | XDELEX with unacknowledged, acknowledged, retained, undelivered, dangling and absent IDs. Verify statuses in order, pending counts, length and malformed ID error.
+1802 | streams::retention::acknowledge_and_delete | - runtime::excluded_verbs | XACKDEL with one and two groups. Pending references, dangling cleanup, ACKED waiting for all groups, exact multi-ID statuses, repeats, missing and invalid IDs.
+2098 2117 | streams::trim_and_delete | - runtime::excluded_verbs | Exact MAXLEN and MINID, including a second smaller cap and a later minimum ID.
+2163 | streams::groups::deliver | - runtime::excluded_verbs | MKSTREAM, destroy, recreate, remove a consumer with two pending messages and destroy again.
+2207 | streams::read | = | Full, lower and upper bounded ranges, count one and exact IDs.
+2233 | streams::read | - runtime::excluded_verbs | Descending range, both bounds, count and order. No Twin XREVRANGE.
+2259 2311 | streams::claims::auto streams::claims::legacy | - runtime::excluded_verbs | Redis 7+ deleted-ID array, returned fields and JUSTID when two pending entries were deleted. Older two-part responses scripted only, no typed invalid_entries flag.
+2388 2470 | streams::idempotency::deduplicate | = | Manual IDMP and content-based IDMPAUTO, changed content, producer isolation, duplicate IDs and lengths. Only transport checks tracking counters.
+2540 | streams::idempotency::combined | = | No creation on miss, trimmed first and last entries, duplicate without extra trim, manual then automatic ID. Pending and tracking counters only on transport.
+2693 | streams::idempotency::settings | - runtime::excluded_verbs | Missing and wrong type, defaults, independent settings preserving the other value and both orders together.
+2779 | streams::idempotency::reset | - runtime::excluded_verbs | Changing either setting invalidates deduplication state and preserves cumulative added and duplicate counts.
+2885 | streams::idempotency::eviction | - runtime::excluded_verbs | Oldest ID evicted under size pressure. Immediate duplicates and expiry via bounded polling of the server's tracked count.
+3081 3103 3122 3159 3199 | streams::nack::modes | - runtime::excluded_verbs | Three negative acknowledgements, empty owner, SILENT decrement, FAIL preservation and FATAL maximum before and after redelivery.
+3235 3384 3439 | streams::nack::priority | - runtime::excluded_verbs | Single priority, two out-of-order negative acknowledgements in FIFO order, then idle and new records with previous-delivery counts.
+3278 3300 3318 3336 3355 | streams::nack::absent_and_repeated | - runtime::excluded_verbs | Zero for unknown ID, only known IDs counted, missing stream or group errors and repeated negative acknowledgement without increment.
+
+[redis/src/commands/streams.rs]
+257 | streams::idempotency::settings | - runtime::excluded_verbs | Duration and maximum size in both orders.
+414 446 | streams::idempotency::deduplicate | = | XADD with manual and automatic idempotency.
+867 | streams::idempotency::combined | - runtime::excluded_verbs | XINFO last ID and producer, tracked and duplicate counters.
+1571 | - streams::nack::modes | - runtime::excluded_verbs | No StreamNackOptions constructor. Explicit FAIL mode is checked on transport.
+1660 | - streams::claims::legacy | - runtime::excluded_verbs | No typed XAUTOCLAIM response arity validation. Preserve a structurally valid one-field array.
+1672 1687 1763 | streams::claims::auto | - runtime::excluded_verbs | Exact empty, complete-entry and ID-only result lists, cursor and deleted IDs.
+1726 1785 | streams::claims::legacy | - runtime::excluded_verbs | Preserve Redis 6 two-element arrays with full entries and JUSTID in a scripted exchange.
+1811 | streams::groups::metadata | - runtime::excluded_verbs | Inspect length and both radix tree fields on a real stream.
+1833 1840 1847 1853 1864 1871 1879 1886 | - streams::add_options | = | No option builder or arity API. Explicit exact, approximate, limited and NOMKSTREAM forms tested. Redis rejects LIMIT with exact MINID even though the builder can serialize it.
+1895 1902 1909 1918 1927 1941 | - streams::idempotency::deduplicate streams::idempotency::combined | = | No typed builder or token-order normalization. Explicit IDMP, IDMPAUTO, trim, reference and creation options tested.
+1965 1975 1985 1998 2011 2024 | - streams::idempotency::settings | - runtime::excluded_verbs | No local config option constructor. Check explicit options and both inclusive bounds against Redis.
+2037 2046 2055 2064 2073 2084 | - streams::idempotency::settings | - runtime::excluded_verbs | No preflight validation by constructor or setter. Check exact server rejection above and below each bound and unchanged configuration.
+
+[redis/src/commands/mod.rs]
+2059 | streams::nack::modes | - runtime::excluded_verbs | Negative acknowledgement with FAIL and multiple IDs.
+2123 | - streams::read | = | Example constructs tuples and a BTreeMap without issuing a command. Guard multi-field records.
+2199 2257 | streams::claims::auto streams::claims::transfer | - runtime::excluded_verbs | Automatic claim and forced claim with explicit retry count.
+2680 | streams::read streams::groups::deliver | streams::read | Count-limited XREAD and, on transport, a group read.
+2821 | streams::idempotency::settings | - runtime::excluded_verbs | Set both idempotency options.
+[redis/examples/streams.rs]
+main | streams::read streams::groups::competing_readers | streams::read | Multi-stream append and read. On transport also verify disjoint delivery to competing consumers and explicit acknowledgements. Deterministic batch replaces random delays.

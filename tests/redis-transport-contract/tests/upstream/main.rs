@@ -22,6 +22,7 @@ mod scripts;
 mod server;
 mod setup;
 mod sorted;
+mod streams;
 mod strings;
 mod transaction;
 mod types;

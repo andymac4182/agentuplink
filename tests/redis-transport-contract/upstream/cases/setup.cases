@@ -78,7 +78,7 @@
 130 | setup::database | = | Build a fresh test context and verify the connection works on two databases.
 [redis-test/src/utils.rs]
 31 46 | - | = | No RedisServerCommand or CommandMultiArgs wrapper around process arguments.
-609 617 625 636 | - | = | No global cluster-bus port ranges or slot allocator. Each fixture reserves one ephemeral loopback port through the OS and checks its own child log.
+609 617 625 636 | - server::occupied_port | = | No global cluster-bus port ranges or slot allocator. Guard a lost OS port reservation and never connect to the competing listener.
 [redis-test/src/version.rs]
 358 363 | - setup::server_info | = | No macro for conditional runtime skips by server or module version. A missing command fails the explicit suite.
 421 431 441 451 461 471 481 491 515 | - | = | No AvailableComponents version constraint engine or conjunctive and disjunctive test prerequisites.

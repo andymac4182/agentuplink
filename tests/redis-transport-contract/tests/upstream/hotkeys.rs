@@ -187,14 +187,9 @@ async fn automatic_stop() {
 async fn selected_slot() {
     // One isolated loopback node, with an independent bus port. No peers,
     // topology discovery, redirects or authority state.
-    let bus = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = bus.local_addr().unwrap().port().to_string();
-    drop(bus);
     let redis = Redis::with(&[
         "--cluster-enabled",
         "yes",
-        "--cluster-port",
-        &port,
         "--cluster-announce-ip",
         "127.0.0.1",
     ])
