@@ -1360,6 +1360,12 @@ pub struct ServeConfig {
     /// `[public]` it is `redis-restart-witness` in `state_dir` by default.
     #[serde(default)]
     pub redis_restart_witness_path: Option<PathBuf>,
+    /// Which connections to Redis `redis-transport` carries in place of
+    /// redis-rs: `"off"`, `"maintenance"` or `"authorization"`.  `serve`
+    /// reads this one key again on `SIGHUP`, if it is in the file at the
+    /// start or there is a `[cluster]` (docs/redis-transport-switch.md).
+    #[serde(default)]
+    pub redis_transport: Option<tunnel_catalog::RedisTransport>,
     /// Task row M6-C24: the address of the private metrics listener, plain
     /// HTTP serving only `GET /metrics` (aggregate, payload-free series).
     /// Absent, no metrics listener is opened.  It has no authentication, so
@@ -1761,6 +1767,12 @@ impl std::fmt::Debug for ServeConfig {
 }
 
 impl ServeConfig {
+    /// What carries the connections to Redis.  Absent, it is redis-rs.
+    #[must_use]
+    pub fn redis_transport(&self) -> tunnel_catalog::RedisTransport {
+        self.redis_transport.unwrap_or_default()
+    }
+
     /// Where the restart token is kept on this machine, if it is (T3C-47).
     #[must_use]
     pub fn redis_restart_witness(&self) -> Option<tunnel_catalog::RestartWitness> {
@@ -4351,6 +4363,27 @@ profiles = ["http-proxy-v1"]
     /// M6-C65: the continuity interval is optional, bounded, and refused
     /// with `[cluster]`, where two relays would each hold only their own
     /// tokens.
+    #[test]
+    fn redis_transport_is_off_unless_named() {
+        use tunnel_catalog::RedisTransport::{Authorization, Maintenance, Off};
+        let without = ServeConfig::parse(valid_toml()).unwrap();
+        assert_eq!(
+            (without.redis_transport, without.redis_transport()),
+            (None, Off)
+        );
+        for (name, which) in [
+            ("off", Off),
+            ("maintenance", Maintenance),
+            ("authorization", Authorization),
+        ] {
+            let text = format!("redis_transport = \"{name}\"\n{}", valid_toml());
+            let config = ServeConfig::parse(&text).unwrap();
+            assert_eq!(config.redis_transport, Some(which));
+        }
+        let wrong = format!("redis_transport = \"on\"\n{}", valid_toml());
+        assert!(ServeConfig::parse(&wrong).is_err());
+    }
+
     #[test]
     fn redis_restart_continuity_is_bounded_and_single_relay_only() {
         let config = ServeConfig::parse(valid_toml()).expect("valid serve configuration");

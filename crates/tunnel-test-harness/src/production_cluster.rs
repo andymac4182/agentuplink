@@ -6518,6 +6518,7 @@ async fn start_relay(
         http_forward: None,
         public: None,
         redis_restart_continuity_seconds: None,
+        redis_transport: None,
         redis_restart_witness_path: None,
         metrics_bind: None,
         listener_max_connections: tunnel_transport::DEFAULT_MAX_CONCURRENT_HANDSHAKES,

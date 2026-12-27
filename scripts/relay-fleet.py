@@ -68,7 +68,7 @@ def arguments():
     parser.add_argument("--restart-seconds", type=int, default=600)
     parser.add_argument("--faults", default="", help="after the calls, one after another, like "
                         "redis-pause:2,redis-flap:60,redis-restart,redis-full:3,redis-cut,relay-pause:5,revoke:20,revoke-many:500,"
-                        "or with --redis-ms, revoke-cut-off:3")
+                        "redis-transport:maintenance, or with --redis-ms, revoke-cut-off:3")
     parser.add_argument("--fault-calls", type=int, default=0,
                         help="calls per second to --few exits of each kind while a fault lasts")
     parser.add_argument("--redis-ms", type=float, default=0,
@@ -427,6 +427,8 @@ class Fleet:
     def fault(self, what):
         """Something goes wrong. How many exits notice, and when are all back?"""
         name, _, amount = what.partition(":")
+        if name == "redis-transport":
+            return self.change_transport(amount)
         amount = float(amount or 1)
         before, counted, started = self.snapshot(), self.counts(), time.monotonic()
         more = {}
@@ -492,6 +494,32 @@ class Fleet:
             more["calls"] = {name: result[name] for name in ("asked", "answered", "failures")}
         self.report("fault", what=what, lost=after["losses"] - counted["losses"], lowest=lowest, target=target,
                     ready=after["ready"], seconds=round(time.monotonic() - started, 1), **more,
+                    **self.compare(before, self.snapshot()))
+
+    def change_transport(self, which):
+        """Change the setting in the running relay, there and back ten times, under calls."""
+        path = self.directory / "relay.toml"
+        original = path.read_text()
+        lines = [line for line in original.splitlines(True) if not line.startswith("redis_transport")]
+        if len(lines) == len(original.splitlines()):
+            raise SystemExit("redis-transport needs --settings 'redis_transport = \"off\"'")
+        before, counted = self.snapshot(), self.counts()
+        words = [word for kind in KINDS for word in (f"--{kind}", counted.get(kind, 0))]
+        calls = subprocess.Popen([str(it) for it in self.program(
+            "call", *words, "--rate", 500, "--up", 256, "--down", 256, "--seconds", self.options.call_seconds,
+            "--callers", self.options.callers)], stdout=subprocess.PIPE, text=True)
+        log = self.logs / "relay.log"
+        since, asked = log.stat().st_size, 0
+        for each in ([which, "off"] * 10 + [which]):
+            time.sleep(self.options.call_seconds / 25)
+            path.write_text(f'redis_transport = "{each}"\n' + "".join(lines))
+            self.relay.send_signal(signal.SIGHUP)
+            asked += 1
+        result = json.loads(calls.communicate()[0])
+        changed = log.read_bytes()[since:].decode(errors="replace").count("Redis transport in use")
+        after = self.counts()
+        self.report("transport", which=which, signals=asked, changed=changed, **result,
+                    lost=after["losses"] - counted["losses"], ready=after["ready"],
                     **self.compare(before, self.snapshot()))
 
     def devices(self, count, which=""):

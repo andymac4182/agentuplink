@@ -32,6 +32,7 @@ use tunnel_relay::{
         RecoveryFenceIdentity, RecoveryProfile, RecoveryWorkflowConfig,
     },
     redis_connection::RedisTlsMaterialPaths,
+    redis_transport,
     startup::{self, ClusterListeners, ClusterRelay},
     threads,
 };
@@ -1046,6 +1047,7 @@ const AUTHORITY_RETRY: Duration = Duration::from_secs(3);
 /// supervisor expects.
 #[cfg(feature = "public")]
 async fn start_when_redis_can_be_used(
+    path: &Path,
     config: &ServeConfig,
     public: &tunnel_public::ServiceConfig,
     oidc: Option<Oidc>,
@@ -1059,7 +1061,7 @@ async fn start_when_redis_can_be_used(
                 if let Some(waiting) = waiting.take() {
                     waiting.end().await;
                 }
-                match start_with(config, oidc.clone(), authority).await {
+                match start_with(path, config, oidc.clone(), authority).await {
                     Ok(serving) => {
                         if said.is_some() {
                             eprintln!("tunnel-relay: Redis can be used; serving");
@@ -1269,15 +1271,83 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     };
     #[cfg(feature = "public")]
     if let Some(public) = &config.public {
-        return start_when_redis_can_be_used(&config, public, oidc).await;
+        return start_when_redis_can_be_used(path, &config, public, oidc).await;
     }
     let authority = open_authority(&config).await?;
-    start_with(&config, oidc, authority).await
+    start_with(path, &config, oidc, authority).await
 }
 
 type Oidc = std::sync::Arc<tunnel_catalog::OidcVerifier>;
 
 async fn start_with(
+    path: &Path,
+    config: &ServeConfig,
+    oidc: Option<Oidc>,
+    authority: Authority,
+) -> Result<Serving, Box<dyn Error>> {
+    let transport = TransportSetting::install(path, config, authority.0.clone())?;
+    if let Some(which) = config.redis_transport {
+        let line = redis_transport::use_configured(&authority.0, which).await;
+        eprintln!("{line}");
+    }
+    let serving = start_listeners(config, oidc, authority).await?;
+    if let Some(transport) = transport {
+        tokio::spawn(transport.follow());
+    }
+    Ok(serving)
+}
+
+/// The operator's `redis_transport`, read again on `SIGHUP` while the relay
+/// serves.  A relay without `[cluster]` that doesn't have the key keeps its
+/// `SIGHUP` disposition.
+struct TransportSetting {
+    #[cfg(unix)]
+    hangup: tokio::signal::unix::Signal,
+    path: PathBuf,
+    catalog: RedisCatalog,
+}
+
+impl TransportSetting {
+    fn install(
+        path: &Path,
+        config: &ServeConfig,
+        catalog: RedisCatalog,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        if config.cluster.is_none() && config.redis_transport.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            #[cfg(unix)]
+            hangup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?,
+            path: path.to_owned(),
+            catalog,
+        }))
+    }
+
+    /// Runs for as long as the process does.
+    async fn follow(mut self) {
+        let mut gone_back = self.catalog.lanes_gone_back();
+        loop {
+            #[cfg(unix)]
+            let asked = self.hangup.recv();
+            #[cfg(not(unix))]
+            let asked = std::future::pending::<Option<()>>();
+            tokio::select! {
+                Some(()) = asked => {
+                    let line = redis_transport::read_again(&self.catalog, &self.path).await;
+                    eprintln!("{line}");
+                }
+                Ok(()) = gone_back.changed() => eprintln!(
+                    "tunnel-relay: an answer from Redis could not be read; {} lane changes so far back to redis-rs, until SIGHUP or a restart",
+                    *gone_back.borrow_and_update()
+                ),
+                else => return,
+            }
+        }
+    }
+}
+
+async fn start_listeners(
     config: &ServeConfig,
     oidc: Option<Oidc>,
     (catalog, continuity): Authority,

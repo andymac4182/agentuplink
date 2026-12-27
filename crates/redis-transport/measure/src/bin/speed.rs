@@ -206,7 +206,9 @@ fn proxy(from: &str, to: &str, delay: Duration) {
     let listener = std::net::TcpListener::bind(from).unwrap();
     for near in listener.incoming() {
         let near = near.unwrap();
-        let far = std::net::TcpStream::connect(to).unwrap();
+        let Ok(far) = std::net::TcpStream::connect(to) else {
+            continue;
+        };
         near.set_nodelay(true).unwrap();
         far.set_nodelay(true).unwrap();
         let (mut near_read, mut far_write) = (near.try_clone().unwrap(), far.try_clone().unwrap());
@@ -241,7 +243,7 @@ async fn main() {
     if let [word, from, to, delay] = arguments.as_slice()
         && word == "proxy"
     {
-        let delay = Duration::from_millis(delay.parse().unwrap());
+        let delay = Duration::from_secs_f64(delay.parse::<f64>().unwrap() / 1_000.0);
         return proxy(from, to, delay);
     }
     let tls = arguments.get(1).map(|path| {

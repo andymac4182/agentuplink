@@ -28,7 +28,7 @@ use tokio_rustls::{
 };
 
 use crate::{
-    error::{Error, Kind, Sent, Stage},
+    error::{Error, Kind, Stage, broken},
     line::Line,
     reply::{ReplyLimits, Value},
     request::{Place, Reply, Request},
@@ -60,6 +60,7 @@ pub struct Fresh<'a> {
     line: &'a mut (dyn Ask + Send),
     deadline: Instant,
     step: Duration,
+    answered: u8,
 }
 
 /// Hides the stream from [`Verify`].
@@ -77,14 +78,16 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Ask for Line<S> {
         request: Request,
         deadline: Instant,
     ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>> {
-        Box::pin(self.run(request, Place::Shared, deadline, Stage::Verify))
+        Box::pin(self.run(request, Place::Shared, deadline, Stage::Verify(0)))
     }
 }
 
 impl Fresh<'_> {
     pub async fn run(&mut self, request: Request) -> Result<Reply, Error> {
         let deadline = self.deadline.min(Instant::now() + self.step);
-        self.line.ask(request, deadline).await
+        let reply = self.line.ask(request, deadline).await?;
+        self.answered = self.answered.saturating_add(1);
+        Ok(reply)
     }
 }
 
@@ -178,10 +181,12 @@ impl<V: Verify, D: Dial> Factory<V, D> {
             line: &mut line,
             deadline,
             step: self.config.step,
+            answered: 0,
         };
         let identity = timeout_at(deadline, self.verify.verify(&mut fresh))
             .await
-            .unwrap_or_else(|_| Err(Error::new(Kind::TimedOut, Stage::Verify, Sent::Unknown)))?;
+            .unwrap_or_else(|_| Err(Error::unanswered(Kind::TimedOut)))
+            .map_err(|error| error.at(Stage::Verify(fresh.answered)))?;
         if !line.is_clean() {
             // The check left an answer behind and said yes all the same.
             return Err(Error::refused("the check did not read its answers"));
@@ -437,14 +442,7 @@ impl Dial for Endpoint {
         let connector = TlsConnector::from(Arc::clone(config));
         match timeout_at(deadline, connector.connect(name.clone(), stream)).await {
             Ok(Ok(stream)) => Ok(Stream::Tls(Box::new(stream))),
-            Ok(Err(error)) => {
-                // What rustls itself says no to comes as invalid data.
-                let kind = match error.kind() {
-                    std::io::ErrorKind::InvalidData => Kind::Tls,
-                    kind => Kind::Io(kind),
-                };
-                Err(Error::unsent(kind, Stage::Tls))
-            }
+            Ok(Err(error)) => Err(Error::unsent(broken(&error), Stage::Tls)),
             Err(_) => Err(Error::unsent(Kind::TimedOut, Stage::Tls)),
         }
     }

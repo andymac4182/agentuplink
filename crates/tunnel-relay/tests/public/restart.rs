@@ -606,3 +606,53 @@ async fn a_relay_that_may_not_write_its_directory_serves_and_can_be_given_anothe
     machine.start_relay();
     machine.until("ok").await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
+async fn redis_transport_switch_survives_restart_and_returns_to_default() {
+    let mut machine = Machine::new().await;
+    machine.start_redis(DURABLE).await;
+    assert!(machine.operate(&["public", "init"], &[]));
+    let path = machine.directory.join("relay.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        format!("redis_transport = \"authorization\"\n{original}"),
+    )
+    .unwrap();
+    machine.start_relay();
+    machine.until("ok").await;
+    let log = machine.directory.join("relay.log");
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("Redis transport in use: authorization")
+    );
+    assert!(machine.add_tenant());
+    a_token_later().await;
+    machine.restart_redis().await;
+    machine.until("ok").await;
+
+    // Removing the key on reload must restore the default on the same process.
+    fs::write(&path, original).unwrap();
+    let id = machine.relay.as_ref().unwrap().id();
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &id.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    tokio::time::timeout(SOON, async {
+        while !fs::read_to_string(&log)
+            .unwrap()
+            .contains("Redis transport in use: off")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("relay did not confirm return to redis-rs");
+    machine.until("ok").await;
+}

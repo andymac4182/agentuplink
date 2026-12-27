@@ -3,6 +3,12 @@
 #[path = "../../../../crates/tunnel-catalog/src/redis/batch.rs"]
 #[allow(dead_code)]
 mod batch;
+#[cfg(test)]
+#[path = "../../../../crates/tunnel-catalog/src/redis/carriers.rs"]
+mod carriers;
+#[allow(dead_code)]
+#[path = "../../../../crates/tunnel-catalog/src/redis/transport.rs"]
+mod transport;
 const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 mod lane {
     pub(super) fn lane_lost(e: &redis::RedisError) -> bool {
