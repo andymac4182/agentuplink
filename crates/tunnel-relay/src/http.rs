@@ -565,6 +565,8 @@ pub(crate) mod fs;
 mod kept_group;
 /// The MASQUE carrier for authenticated device control/data sockets.
 pub(crate) mod masque;
+#[cfg(feature = "pings-together")]
+mod pings_together;
 /// The bounded wait for a slot on a full exit.
 mod waiting;
 mod warm;
@@ -4507,7 +4509,7 @@ enum DeviceControlEvent<E, P> {
 async fn next_device_control_event<S, E, A, F, P>(
     socket: &mut S,
     liveness: &mut ControlLiveness,
-    pings: &mut tokio::time::Interval,
+    pings: &mut PingTicker,
     asked: A,
     outbound: F,
 ) -> DeviceControlEvent<E, P>
@@ -4539,7 +4541,7 @@ fn poll_device_control_event<S, E, P>(
     cx: &mut Context<'_>,
     socket: &mut S,
     liveness: &mut ControlLiveness,
-    pings: &mut tokio::time::Interval,
+    pings: &mut PingTicker,
     gone: Pin<&mut tokio::time::Sleep>,
     asked: impl FnOnce(&mut Context<'_>) -> Poll<()>,
     outbound: impl FnOnce(&mut Context<'_>) -> Poll<P>,
@@ -5422,7 +5424,7 @@ async fn next_peer_control_event<F, P, A, G, O>(
     inbound: F,
     asked: A,
     outbound: G,
-    pings: &mut tokio::time::Interval,
+    pings: &mut PingTicker,
     // Whether the device was asked while something else was written.
     (deadline, owes_ping): (tokio::time::Instant, bool),
 ) -> PeerControlEvent<P, O>
@@ -5448,21 +5450,19 @@ where
 /// stream: the device keepalive interval, or a third of the peer idle bound
 /// when that is shorter, so two consecutive keepalives can be late or lost
 /// before either side's idle bound runs out.
-fn peer_keepalive_ticker(peer_idle_timeout: Duration) -> tokio::time::Interval {
+fn peer_keepalive_ticker(peer_idle_timeout: Duration) -> PingTicker {
     peer_control_ping_ticker(peer_idle_timeout)
 }
 
-fn peer_control_ping_ticker(peer_idle_timeout: Duration) -> tokio::time::Interval {
+fn peer_control_ping_ticker(peer_idle_timeout: Duration) -> PingTicker {
     // Configured peer idle bounds are 1..=60 seconds. Dividing in Duration
     // retains a subsecond cadence at the one-second minimum. The transport
-    // API also accepts smaller positive test bounds; never pass interval_at
-    // a zero period when their division rounds down.
+    // API also accepts smaller positive test bounds. Never use a zero
+    // period when their division rounds down.
     let period = DEVICE_CONTROL_PING_INTERVAL
         .min(peer_idle_timeout / 3)
         .max(Duration::from_nanos(1));
-    let mut pings = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    pings
+    ping_ticker(period, period)
 }
 
 async fn handle_peer_device_data(
@@ -6169,7 +6169,7 @@ struct ControlSocketTask {
     round_trip: Arc<crate::round_trip::RoundTrip>,
     ping_clock: PingClock,
     liveness: ControlLiveness,
-    pings: tokio::time::Interval,
+    pings: PingTicker,
 }
 
 /// What a control socket's task has to deal with next.
@@ -6303,6 +6303,11 @@ async fn write_while_alive<T>(
     }
 }
 
+#[cfg(feature = "pings-together")]
+use pings_together::PingTicker;
+#[cfg(not(feature = "pings-together"))]
+type PingTicker = tokio::time::Interval;
+
 /// The relay's keepalive on one device data socket (task row E1-10): a
 /// WebSocket Ping every [`DEVICE_CONTROL_PING_INTERVAL`], sent by the relay
 /// that holds the socket.
@@ -6315,8 +6320,8 @@ async fn write_while_alive<T>(
 /// the control socket's deadline, which ends the session and both sockets.
 /// Every client already answers a Ping on a data socket; the Pong carries
 /// nothing and is dropped.
-fn data_keepalive_ticker() -> tokio::time::Interval {
-    ping_ticker(DEVICE_CONTROL_PING_INTERVAL)
+fn data_keepalive_ticker() -> PingTicker {
+    ping_ticker(DEVICE_CONTROL_PING_INTERVAL, DEVICE_CONTROL_PING_INTERVAL)
 }
 
 /// The first Ping comes this soon after admission. It arms the device's own
@@ -6326,15 +6331,18 @@ const FIRST_PING: Duration = Duration::from_secs(1);
 
 /// The relay's Ping schedule on one device control socket: the first Ping
 /// soon after admission, and a late tick is delayed rather than burst.
-fn control_ping_ticker() -> tokio::time::Interval {
-    ping_ticker(FIRST_PING)
+fn control_ping_ticker() -> PingTicker {
+    ping_ticker(FIRST_PING, DEVICE_CONTROL_PING_INTERVAL)
 }
 
-fn ping_ticker(first: Duration) -> tokio::time::Interval {
-    let mut pings = tokio::time::interval_at(
-        tokio::time::Instant::now() + first,
-        DEVICE_CONTROL_PING_INTERVAL,
-    );
+#[cfg(feature = "pings-together")]
+fn ping_ticker(first: Duration, period: Duration) -> PingTicker {
+    PingTicker::new(first, period)
+}
+
+#[cfg(not(feature = "pings-together"))]
+fn ping_ticker(first: Duration, period: Duration) -> PingTicker {
+    let mut pings = tokio::time::interval_at(tokio::time::Instant::now() + first, period);
     pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     pings
 }
@@ -6457,7 +6465,7 @@ struct DataSocketTask {
     registration: DataRegistration,
     handle: Arc<RelayHandle>,
     warm: Option<Box<warm::WarmSocket>>,
-    pings: tokio::time::Interval,
+    pings: PingTicker,
     /// Set when a limited write was given up, perhaps half way.
     write_abandoned: bool,
     /// What followed the last batch in the queue. It goes before the queue.
@@ -7757,10 +7765,16 @@ mod tests {
                 .await,
                 DeviceControlEvent::Ping,
             ));
-            assert_eq!(
-                tokio::time::Instant::now(),
-                admitted + super::FIRST_PING + super::DEVICE_CONTROL_PING_INTERVAL * interval,
-            );
+            let due = admitted + super::FIRST_PING + super::DEVICE_CONTROL_PING_INTERVAL * interval;
+            let now = tokio::time::Instant::now();
+            #[cfg(feature = "pings-together")]
+            if interval > 0 {
+                // Rounded deadlines can fall between Tokio's millisecond ticks.
+                assert!(now > due - super::pings_together::ROUND);
+                assert!(now <= due + std::time::Duration::from_millis(1));
+                continue;
+            }
+            assert_eq!(now, due);
         }
         assert!(matches!(
             next_device_control_event(
@@ -7777,6 +7791,25 @@ mod tests {
             tokio::time::Instant::now(),
             admitted + super::DEVICE_CONTROL_IDLE_TIMEOUT,
         );
+    }
+
+    #[cfg(not(feature = "pings-together"))]
+    #[tokio::test(start_paused = true)]
+    async fn default_ping_timers_keep_individual_deadlines_and_delay_late_ticks() {
+        use super::{DEVICE_CONTROL_PING_INTERVAL as PERIOD, data_keepalive_ticker};
+        use tokio::time::{Duration, Instant, advance};
+
+        let due = Instant::now() + PERIOD;
+        let mut first = data_keepalive_ticker();
+        let gap = Duration::from_millis(7);
+        advance(gap).await;
+        let mut second = data_keepalive_ticker();
+        assert_eq!(first.tick().await, due);
+        assert_eq!(second.tick().await, due + gap);
+        advance(PERIOD * 3).await;
+        let resumed = Instant::now();
+        assert_eq!(first.tick().await, due + PERIOD);
+        assert_eq!(first.tick().await, resumed + PERIOD);
     }
 
     #[tokio::test(start_paused = true)]

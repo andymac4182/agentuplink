@@ -84,6 +84,35 @@ through HTTP/2 over TCP. The last gate requires three real five-minute
 rotations on each of the two MASQUE carriers while checking echo responses
 and socket counts. Run the WebSocket M2 suite separately.
 
+## Relay Ping rounds
+
+The optional `tunnel-relay/pings-together` feature groups nearby deadlines
+in 50 ms rounds. The first device control Ping still arms the exit at one
+second. Data and peer timers can start less than one round early. Subsequent
+ticks keep the original period, including a fractional third of the peer
+idle timeout. A late timer emits one event. If another would be due in less
+than half a period, it rejoins a round near one period from now.
+
+Each socket keeps its own timer. There is no shared list of sockets or queue
+of Ping requests. Dropping a socket drops its timer. A full output queue
+cannot consume another socket's turn. A round can still wake many sockets
+at once. Measure scheduling delays and the effect on unrelated calls before
+making a claim about fairness or CPU savings.
+
+```sh
+cargo test --locked -p tunnel-relay --lib default_ping_timers
+cargo test --locked -p tunnel-relay --lib --features pings-together pings_together::
+cargo test --locked -p tunnel-relay --lib --features pings-together forwarded_control_
+cargo test --locked -p tunnel-relay --lib --features pings-together peer_control_
+cargo clippy --locked -p tunnel-relay --all-targets -- -D warnings
+cargo clippy --locked -p tunnel-relay --all-targets --features pings-together -- -D warnings
+```
+
+Repeat the [direct transport checks](#direct-device-transport-checks), M1,
+M2 and [M7](#repeatable-m7-harness-commands) with both relay builds against
+disposable loopback Redis. Include the forwarded idle and cut-path cases.
+The paused-clock checks cover scheduling only.
+
 ## TCP slow-start checks
 
 `tunnel-tcp-start` is the crate behind the opt-in `until-loss` start of long

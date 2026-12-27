@@ -63,6 +63,8 @@ tunnel-public = { path = "../tunnel-public", optional = true }
 x509-parser = "0.18.1"
 
 [features]
+# Align nearby device and peer heartbeat deadlines. No change to the wire.
+pings-together = []
 # Keep one-use data tickets on the owner. Redis still decides admission.
 relay-local-tickets = []
 default = ["public", "t3-connect"]
