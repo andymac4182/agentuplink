@@ -1324,9 +1324,18 @@ impl TransportSetting {
         }))
     }
 
+    // A new watch receiver considers the current value seen. A fallback
+    // during activation or listener startup still needs its first report.
+    fn include_startup_fallbacks(counter: &mut tokio::sync::watch::Receiver<u64>) {
+        if *counter.borrow() != 0 {
+            counter.mark_changed();
+        }
+    }
+
     /// Runs for as long as the process does.
     async fn follow(mut self) {
         let mut gone_back = self.catalog.lanes_gone_back();
+        Self::include_startup_fallbacks(&mut gone_back);
         loop {
             #[cfg(unix)]
             let asked = self.hangup.recv();
@@ -1960,6 +1969,26 @@ mod tests {
     const RSA_2048_MODULUS: &str = "wpzxK4YhVbeIGQkBFuC8Lwc5iX4NpKHeWN6c1zg6xBCJ2oDK-KD_Q19VR-_OeOcQvzeWHPnHM1c6Mg2vrBm-6obc5R4gNQd-CZz9H4QS6SUQ-S2rjWVzCWpx0SWIzS4Uw7_yu_qHsoUWQVBVZIBQ49AUBNLg6pCr-r6dwkxcr67-m5Jjw1-E9-Vq54tgGMzRocZWU79N75jXzLRzDOLbOJex-CrCcek2owQ-Cv5f61-5gacszQjnu8kjt2Zsmnr0PVzNcaBwvbt66qJLAnXLZghu6JmWEGoeGYpG7XjX9S_A8n_9pA58xDnrsxSNnlRTy3LQMUtlDcDCd0jLvBLw3w";
     /// JWK `n` of a throwaway 1024-bit RSA key: too small to approve.
     const RSA_1024_MODULUS: &str = "0bud3ILQKZXasKMJB10Q-QJZ1O9Ru63NITg3Zt2opp9wK5I985oc65LYKTCmIKPkFGNSa7CZyTbUbqyKoaz8E0nGY0ZoZj8G301LpcSbCV3wE9bE_dVjqvdUqapSDIxzsiCFKojsDnDai1YQnxGnMGeQ8yaJhadKAC9QpMFRaxE";
+
+    #[test]
+    fn redis_fallback_before_subscription_is_reported_once() {
+        let (sender, mut quiet) = tokio::sync::watch::channel(0_u64);
+        super::TransportSetting::include_startup_fallbacks(&mut quiet);
+        assert!(!quiet.has_changed().unwrap());
+
+        sender.send_replace(2);
+        let mut reports = sender.subscribe();
+        assert!(!reports.has_changed().unwrap());
+        super::TransportSetting::include_startup_fallbacks(&mut reports);
+        assert!(reports.has_changed().unwrap());
+        assert_eq!(*reports.borrow_and_update(), 2);
+        assert!(!reports.has_changed().unwrap());
+
+        sender.send_replace(3);
+        assert!(reports.has_changed().unwrap());
+        assert_eq!(*reports.borrow_and_update(), 3);
+        assert!(!reports.has_changed().unwrap());
+    }
 
     #[test]
     fn fleet_budget_is_explicit_for_recovery_reads_and_activation() {
