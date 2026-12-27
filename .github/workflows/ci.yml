@@ -292,7 +292,10 @@ jobs:
       - name: Validate example configurations
         run: |
           set -euo pipefail
-          cargo +1.100.1 run --locked -p tunnel-exit-node -- config check --config examples/m1-client.toml
+          # The programs that "Run tests" has just built. `cargo run -p` builds
+          # both again with other features, which took a slow Mac past the
+          # job's limit after every test had passed (run 52007439187).
+          target/debug/tunnel-exit-node config check --config examples/m1-client.toml
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             # The relay refuses to start off Unix (task row M6-C83); the
             # relay examples are validated on the Linux and macOS jobs.
@@ -312,7 +315,7 @@ jobs:
           fi
           for example in "${serving_examples[@]}"; do
             echo "Dry-running serving configuration ${example}"
-            cargo +1.100.1 run --locked -p tunnel-relay -- check-serve-config --config "${example}"
+            target/debug/tunnel-relay check-serve-config --config "${example}"
           done
 
   release-checks:
