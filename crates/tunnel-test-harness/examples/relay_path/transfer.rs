@@ -409,9 +409,12 @@ impl RunningCalls {
 #[derive(Clone, Default)]
 struct Second {
     small_ms: Vec<f64>,
+    attempted: usize,
     downloads: usize,
     failed: Vec<String>,
 }
+
+const LARGE: usize = 5_000_000;
 
 /// Make 50 small calls a second beside `downloads` of 5 MB that follow each
 /// other. A call that fails is noted, and the next one connects again.
@@ -420,53 +423,106 @@ pub async fn mix(
     lasts: Duration,
     downloads: usize,
 ) -> Outcome<Vec<serde_json::Value>> {
-    const LARGE: usize = 5_000_000;
-    let (tell, mut told) = mpsc::unbounded_channel();
-    let began = Instant::now();
+    let caller = Arc::new(caller.clone());
+    mix_with(
+        lasts,
+        downloads,
+        move |previous: Option<Connection>, length| {
+            let caller = caller.clone();
+            async move {
+                let mut open = match previous {
+                    Some(open) => open,
+                    None => caller.connect().await?,
+                };
+                caller.transfer(&mut open, false, length).await?;
+                Ok(open)
+            }
+        },
+    )
+    .await
+}
+
+/// Schedule all workers against one clock. Include connection setup in
+/// each operation. No worker may issue another request after the deadline.
+async fn mix_with<C, F, Fut>(
+    lasts: Duration,
+    downloads: usize,
+    transfer: F,
+) -> Outcome<Vec<serde_json::Value>>
+where
+    C: Send + 'static,
+    F: Fn(Option<C>, usize) -> Fut + Send + Clone + 'static,
+    Fut: Future<Output = Outcome<C>> + Send + 'static,
+{
+    use tokio::time::{Instant as Clock, sleep_until};
+    let (tell, mut told) = mpsc::channel(128);
+    let began = Clock::now();
+    let until = began + lasts;
     let mut tasks = tokio::task::JoinSet::new();
     for number in 0..SMALL_CALLERS + downloads {
-        let (caller, tell) = (caller.clone(), tell.clone());
+        let (transfer, tell) = (transfer.clone(), tell.clone());
         let small = number < SMALL_CALLERS;
         tasks.spawn(async move {
             let mut connection = None;
-            let first = tokio::time::Instant::now() + SMALL_CALL_EVERY * number as u32;
+            let mut next = began + SMALL_CALL_EVERY * number as u32;
             let every = SMALL_CALL_EVERY * SMALL_CALLERS as u32;
-            let mut every = tokio::time::interval_at(first, every);
-            while began.elapsed() < lasts {
-                if small {
-                    every.tick().await;
-                }
-                let at = began.elapsed();
-                let call = async {
-                    let open = match &mut connection {
-                        Some(open) => open,
-                        closed => closed.insert(caller.connect().await?),
-                    };
-                    let length = if small { 100 } else { LARGE };
-                    caller.transfer(open, false, length).await
+            loop {
+                let scheduled = if small {
+                    if next >= until {
+                        break;
+                    }
+                    let scheduled = next;
+                    sleep_until(scheduled).await;
+                    next += every;
+                    scheduled
+                } else {
+                    Clock::now()
                 };
-                let done = within(Duration::from_secs(30), call).await;
-                if done.is_err() {
-                    connection = None;
+                if Clock::now() >= until {
+                    break;
+                }
+                let length = if small { 100 } else { LARGE };
+                let call = transfer(connection.take(), length);
+                let result = within(Duration::from_secs(30), call).await;
+                let ended = began.elapsed();
+                let outcome = result.map(|open| connection = Some(open));
+                let at = scheduled.duration_since(began);
+                if tell.send((at, ended, small, outcome)).await.is_err() {
+                    return;
+                }
+                if connection.is_none() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                let _ = tell.send((at, small, done.map(|done| done.seconds)));
             }
         });
     }
     drop(tell);
-    let mut seconds = vec![Second::default(); lasts.as_secs() as usize + 1];
-    while let Some((at, small, done)) = told.recv().await {
-        let began = (at.as_secs() as usize).min(seconds.len() - 1);
-        match done {
-            Ok(took) if small => seconds[began].small_ms.push(took * 1_000.0),
-            Ok(took) => {
-                // Where it ended, which is what the link did then.
-                let ended = (at.as_secs_f64() + took) as usize;
-                seconds[ended.min(began.max(lasts.as_secs() as usize))].downloads += 1;
+    let periods = lasts.as_nanos().div_ceil(1_000_000_000) as usize;
+    // The final bucket is only for downloads that finished after the run.
+    let mut seconds = vec![Second::default(); periods + 1];
+    let observe = async {
+        while let Some((at, ended, small, outcome)) = told.recv().await {
+            let issued = &mut seconds[at.as_secs() as usize];
+            if small {
+                issued.attempted += 1;
             }
-            Err(error) => seconds[began].failed.push(error),
+            match outcome {
+                Ok(()) if small => issued.small_ms.push((ended - at).as_secs_f64() * 1_000.0),
+                Ok(()) => seconds[(ended.as_secs() as usize).min(periods)].downloads += 1,
+                Err(error) => issued.failed.push(error),
+            }
         }
+        Outcome::Ok(())
+    };
+    let join = async move {
+        while let Some(worker) = tasks.join_next().await {
+            worker.map_err(|error| format!("mix worker failed: {error}"))?;
+        }
+        Outcome::Ok(())
+    };
+    tokio::try_join!(observe, join)?;
+    if seconds[periods].downloads == 0 {
+        seconds.pop();
     }
     Ok(seconds
         .into_iter()
@@ -480,7 +536,12 @@ pub async fn mix(
                     .get(index.min(seen.small_ms.len().saturating_sub(1)));
                 value.map(|ms| (ms * 10.0).round() / 10.0)
             };
+            let window = lasts
+                .saturating_sub(Duration::from_secs(second as u64))
+                .min(Duration::from_secs(1));
+            let scheduled = window.as_nanos().div_ceil(SMALL_CALL_EVERY.as_nanos()) as usize;
             json!({"second": second, "p50": at(0.5), "most": at(1.0), "calls": seen.small_ms.len(),
+                "missed_small": scheduled - seen.attempted, "after_window": second == periods,
                 "mb": seen.downloads * LARGE / 1_000_000, "failed": seen.failed})
         })
         .collect())
@@ -490,4 +551,76 @@ pub async fn within<T>(limit: Duration, work: impl Future<Output = Outcome<T>>) 
     timeout(limit, work)
         .await
         .unwrap_or_else(|_| Err("too slow".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_one_second_mix_starts_exactly_fifty_calls() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let seconds = mix_with(SECOND, 0, move |_: Option<()>, size| {
+            assert_eq!(size, 100);
+            count.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 50);
+        assert_eq!(seconds.len(), 1);
+        assert_eq!(seconds[0]["calls"], 50);
+        assert_eq!(seconds[0]["missed_small"], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_connections_count_in_latency_and_completion_buckets() {
+        let seconds = mix_with(SECOND, 1, |previous: Option<()>, _| async move {
+            assert!(previous.is_none());
+            tokio::time::sleep(Duration::from_millis(1_200)).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(seconds[0]["calls"], SMALL_CALLERS);
+        assert_eq!(seconds[0]["missed_small"], 50 - SMALL_CALLERS);
+        assert!(seconds[0]["p50"].as_f64().unwrap() >= 1_200.0);
+        assert_eq!(seconds[0]["mb"], 0);
+        assert_eq!(seconds[1]["mb"], 5);
+        assert_eq!(seconds[1]["after_window"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_call_charges_reconnection_to_the_next_sample() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seconds = mix_with(SECOND, 0, move |previous: Option<()>, _| {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if attempt == 0 {
+                    return Err("disconnected".to_owned());
+                }
+                if previous.is_none() && attempt >= SMALL_CALLERS {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(seconds[0]["calls"], 49);
+        assert_eq!(seconds[0]["failed"], json!(["disconnected"]));
+        assert!(seconds[0]["most"].as_f64().unwrap() >= 150.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_worker_invalidates_the_mix() {
+        let result = mix_with(SECOND, 0, |_: Option<()>, _| async {
+            panic!("injected worker failure")
+        })
+        .await;
+        assert!(result.unwrap_err().contains("mix worker failed"));
+    }
 }

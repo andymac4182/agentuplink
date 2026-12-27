@@ -2026,6 +2026,157 @@ async fn a_busy_secondary_sends_new_calls_to_the_primary_and_reserves_probe_room
     server.stop().await
 }
 
+/// Give each peer a separate QUIC endpoint, with all nine TCP peers
+/// behind one address. Reverse arrival order so the last HTTP/3 connection
+/// looks like a new address even though that peer already owns HTTP/2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ninth_relay_keeps_its_inbound_first_link_across_carriers() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    let pki = Pki::new();
+    let owner = pki.relay("relay-b");
+    let relays: Vec<_> = (0..9).map(|n| pki.relay(&format!("relay-{n}"))).collect();
+    let limits = PeerTransportLimits::default().spreading_over(16);
+    let server = Server::start_with(
+        at_one_port().await?,
+        &pki,
+        &owner,
+        pins(&relays.iter().collect::<Vec<_>>()),
+        limits.clone(),
+        &[Http2],
+    )?;
+    let dest = PeerDestination::new(server.udp, SERVER_NAME);
+    let mut clients = Vec::new();
+    for leaf in &relays {
+        let (client, identity) = client(&pki, leaf, pins(&[&owner]), limits.clone(), Http3)?;
+        clients
+            .push(client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?);
+    }
+    for (n, client) in clients[..8].iter().enumerate() {
+        client.go_nearby(&dest, approve_relay_b).await?;
+        timeout(PATIENCE, checked_call(client, &dest, Http2, n)).await??;
+    }
+    for client in &clients[..7] {
+        let reply = timeout(PATIENCE, exchange(client, server.udp, "/echo", b"paired")).await??;
+        assert_eq!(reply, b"paired");
+    }
+    assert_eq!(server.stats.snapshot().connections.len(), 15);
+    let eighth = timeout(
+        PATIENCE,
+        exchange(&clients[7], server.udp, "/echo", b"extra"),
+    )
+    .await?;
+    assert!(
+        eighth.is_err(),
+        "an extra connection took the first-link reserve"
+    );
+    let ninth = timeout(
+        PATIENCE,
+        exchange(&clients[8], server.udp, "/echo", b"first"),
+    )
+    .await??;
+    assert_eq!(ninth, b"first");
+    assert_eq!(server.stats.snapshot().connections.len(), 16);
+    for client in clients {
+        timeout(PATIENCE, client.shutdown()).await??;
+    }
+    server.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_dual_carrier_peers_share_four_key_rotation_replacements() -> TestResult {
+    use PeerCarrier::{Http2, Http3};
+    use tunnel_transport::MAX_ROTATION_DRAINING_CONNECTIONS;
+    let pki = Pki::new();
+    let (a, next, b) = (
+        pki.relay("relay-a"),
+        pki.relay("relay-a"),
+        pki.relay("relay-b"),
+    );
+    let limits = PeerTransportLimits {
+        drain_timeout: Duration::from_secs(30),
+        idle_timeout: Duration::from_secs(60),
+        ..PeerTransportLimits::default()
+    };
+    let (client, identity) = client(&pki, &a, pins(&[&b]), limits.clone(), Http3)?;
+    // Even a pool that was observed before attaching the companion must
+    // participate in its budget.
+    let capacity = client.pool_stats().await.max_connection_permits;
+    let client = client.with_nearby(Http2, identity.tcp_client_config(pki.ca.pem().as_bytes())?)?;
+    let mut destinations = Vec::new();
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        let server = Server::start_with(
+            at_one_port().await?,
+            &pki,
+            &b,
+            pins(&[&a, &next]),
+            limits.clone(),
+            &[Http2],
+        )?;
+        let dest = PeerDestination::new(server.udp, SERVER_NAME);
+        let primary = client.connect_for_request(dest.clone()).await?;
+        client.go_nearby(&dest, approve_relay_b).await?;
+        let secondary = client.connect_for_call(dest.clone()).await?;
+        assert_eq!([primary.carrier(), secondary.carrier()], [Http3, Http2]);
+        for connection in [primary, secondary] {
+            let mut stream = connection.open(post("/echo")).await?;
+            timeout(PATIENCE, stream.recv_response()).await??;
+            open.push(stream);
+        }
+        destinations.push((server, dest));
+    }
+    let generation = identity.install(StagedPeerIdentity::from_pem(
+        next.chain.as_bytes(),
+        next.key.as_bytes(),
+        pki.ca.pem().as_bytes(),
+    )?)?;
+    for (index, (_, dest)) in destinations.iter().enumerate() {
+        let primary = client.connect_for_request(dest.clone()).await?;
+        assert_eq!(primary.carrier(), Http3);
+        let result = client.go_nearby(dest, approve_relay_b).await;
+        if index < 2 {
+            result?;
+        } else {
+            assert!(
+                matches!(result, Err(PeerTransportError::Capacity)),
+                "{result:?}"
+            );
+        }
+        assert!(client.draining_connection_count() <= MAX_ROTATION_DRAINING_CONNECTIONS);
+    }
+    assert_eq!(client.draining_connection_count(), 4);
+    assert_eq!(
+        capacity - client.pool_stats().await.available_connection_permits,
+        10
+    );
+    for stream in &mut open {
+        echoes(stream, b"still admitted").await?;
+    }
+    assert_eq!(client.retire_local_generations_before(generation).await, 6);
+    for stream in &mut open {
+        let ended = timeout(PATIENCE, stream.recv_chunk()).await?;
+        assert!(
+            matches!(ended, Err(PeerTransportError::LocalIdentityRetired)),
+            "{ended:?}"
+        );
+    }
+    drop(open);
+    timeout(PATIENCE, async {
+        while client.draining_connection_count() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let dest = &destinations[2].1;
+    client.go_nearby(dest, approve_relay_b).await?;
+    assert_eq!(call_and_stream(&client, dest).await?, [Http2, Http3]);
+    timeout(PATIENCE, client.shutdown()).await??;
+    for (server, _) in destinations {
+        server.stop().await?;
+    }
+    Ok(())
+}
+
 /// Both carriers and every destination share the same outbound budget.
 /// The final eighth must still admit new primaries under saturation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -309,6 +309,10 @@ impl PeerTcpListener {
         self
     }
 
+    pub(super) const fn counts_paths(&self) -> bool {
+        self.count_path
+    }
+
     /// The bound address.
     ///
     /// # Errors
@@ -1202,6 +1206,7 @@ pub(super) async fn serve_connection<P, H>(
     policy: Arc<P>,
     handler: Arc<H>,
     diagnostics_slot: Option<DiagnosticsSlot>,
+    admission: Option<super::nearby::Admission>,
     cancel: CancellationToken,
     mode: PeerShutdownMode,
     planned: PlannedDrainSignal,
@@ -1222,6 +1227,7 @@ where
         .snapshot()
         .verify(&identity)
         .map_err(map_probe_error)?;
+    let _link_admission = super::nearby::admit(admission, identity.role_id()).await?;
     let heard = io.heard.clone();
     let path = io.path.clone();
     let mut builder = h2::server::Builder::new();
@@ -1811,6 +1817,7 @@ mod tests {
             CancellationToken::new(),
             watch::Sender::new(Vec::new()),
             Arc::new(Semaphore::new(2)),
+            Arc::default(),
             choice::Choices::new(&[choice::Dialer::Quic], &limits),
         );
         let primary = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");

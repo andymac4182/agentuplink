@@ -13,13 +13,97 @@ use std::{
     sync::{Arc, Weak, atomic::Ordering},
 };
 
-use tokio::sync::watch;
+use tokio::{
+    sync::{Semaphore, mpsc, oneshot, watch},
+    time::{Instant, timeout_at},
+};
 
 use super::{
     ClientConnection, ConnectionHandleLease, PeerCarrier, PeerClient, PeerConnectionHandle,
     PeerDestination, PeerPoolShared, PeerTransportError, VerifyPinSnapshot, choice::Dialer,
     tcp::TcpDialer,
 };
+
+/// In automatic mode one authenticated relay can arrive from different
+/// endpoints over UDP and TCP. The accept loop owns this table. Pending TLS
+/// handshakes already hold connection permits, so the queue is also bounded
+/// by the configured connection count.
+pub(super) struct Inbound {
+    claims: mpsc::Receiver<Claim>,
+    sender: mpsc::Sender<Claim>,
+    nodes: HashMap<String, Arc<()>>,
+    reserved: usize,
+}
+
+struct Claim {
+    node: String,
+    reply: oneshot::Sender<Option<Arc<()>>>,
+}
+
+pub(super) struct Admission {
+    sender: mpsc::Sender<Claim>,
+    deadline: Instant,
+}
+
+impl Inbound {
+    pub(super) fn new(limits: &super::PeerTransportLimits) -> Self {
+        let (sender, claims) = mpsc::channel(limits.max_connections);
+        Self {
+            claims,
+            sender,
+            nodes: HashMap::new(),
+            reserved: limits.kept_back() - limits.for_successors(),
+        }
+    }
+
+    pub(super) fn admission(&self, deadline: Instant) -> Admission {
+        Admission {
+            sender: self.sender.clone(),
+            deadline,
+        }
+    }
+
+    pub(super) async fn next(owner: &mut Option<Self>, permits: &Semaphore) {
+        let Some(owner) = owner else {
+            return std::future::pending().await;
+        };
+        let Some(Claim { node, reply }) = owner.claims.recv().await else {
+            return;
+        };
+        // The table holds one reference. Each accepted connection holds
+        // another for its lifetime, including when its request streams drain.
+        owner.nodes.retain(|_, links| Arc::strong_count(links) > 1);
+        let extra = owner.nodes.contains_key(&node);
+        let admitted = (!extra || permits.available_permits() >= owner.reserved)
+            .then(|| owner.nodes.entry(node).or_default().clone());
+        let _ = reply.send(admitted);
+    }
+}
+
+/// Called only after the certificate and the active pin have been verified,
+/// before the first request can be admitted on either carrier.
+pub(super) async fn admit(
+    admission: Option<Admission>,
+    node: &str,
+) -> Result<Option<Arc<()>>, PeerTransportError> {
+    let Some(admission) = admission else {
+        return Ok(None);
+    };
+    let (reply, answer) = oneshot::channel();
+    admission
+        .sender
+        .try_send(Claim {
+            node: node.to_owned(),
+            reply,
+        })
+        .map_err(|_| PeerTransportError::Capacity)?;
+    let link = timeout_at(admission.deadline, answer)
+        .await
+        .map_err(|_| PeerTransportError::Timeout)?
+        .map_err(|_| PeerTransportError::Cancelled)?
+        .ok_or(PeerTransportError::Capacity)?;
+    Ok(Some(link))
+}
 
 pub(super) struct Nearby {
     pub(super) client: PeerClient,
@@ -57,6 +141,8 @@ impl PeerClient {
             nearby: None,
             ..self.clone()
         };
+        self.rotation_budget
+            .get_or_init(|| Arc::new(Semaphore::new(self.limits.rotation_budget_size())));
         self.nearby = Some(Arc::new(Nearby {
             client,
             peers: watch::Sender::default(),
@@ -90,6 +176,15 @@ impl PeerClient {
             .as_ref()
             .ok_or(PeerTransportError::InvalidLimits)?;
         let candidate = nearby.client.connect(destination.clone()).await?;
+        // If all replacement permits are occupied, an approved predecessor
+        // may keep serving existing streams. It cannot be a new selection.
+        if self
+            .local_identity
+            .as_ref()
+            .is_some_and(|key| key.generation() > candidate.inner.local_generation)
+        {
+            return Err(PeerTransportError::Capacity);
+        }
         if !check(candidate.clone()).await {
             // A failed health stream does not authorize cancelling earlier
             // calls on a reused connection. Identity failures are handled by

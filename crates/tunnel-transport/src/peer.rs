@@ -393,6 +393,14 @@ impl PeerTransportLimits {
         self.kept_back() / 2
     }
 
+    fn rotation_budget_size(&self) -> usize {
+        if self.spread {
+            self.for_successors().min(MAX_ROTATION_DRAINING_CONNECTIONS)
+        } else {
+            MAX_ROTATION_DRAINING_CONNECTIONS
+        }
+    }
+
     /// Return these limits with a peer given up once it is silent.
     #[must_use]
     pub fn noticing_silence(mut self, silence: PeerSilence) -> Self {
@@ -3044,6 +3052,10 @@ const PERMITS_TO_TRY: usize = 2;
 /// is still approved during the overlap -- instead of tearing it down.
 pub const MAX_ROTATION_DRAINING_CONNECTIONS: usize = 4;
 
+/// Enabled only when a second pool is attached. A primary pool that
+/// already exists sees the same limit as its companion on activation.
+type RotationBudget = Arc<OnceLock<Arc<Semaphore>>>;
+
 /// Commands buffered for a client's pool task.
 ///
 /// The pool task never waits on the network: every command is answered from
@@ -3420,6 +3432,7 @@ struct PeerPool {
     left: Vec<std::sync::Weak<ClientConnection>>,
     /// The client's connection permits.
     permits: Arc<Semaphore>,
+    rotation_budget: RotationBudget,
     /// Which carrier works for each destination. Empty for a client that has
     /// only one.
     choices: choice::Choices,
@@ -3431,11 +3444,13 @@ impl PeerPool {
         cancel: CancellationToken,
         draining_view: watch::Sender<Vec<std::sync::Weak<ClientConnection>>>,
         permits: Arc<Semaphore>,
+        rotation_budget: RotationBudget,
         choices: choice::Choices,
     ) -> Self {
         Self {
             left: Vec::new(),
             permits,
+            rotation_budget,
             choices,
             limits,
             cancel,
@@ -4056,6 +4071,18 @@ impl PeerPool {
             self.publish_draining();
             return false;
         }
+        // A rotation has a single budget across UDP and TCP. The drain
+        // task owns the permit until it has closed the predecessor. A
+        // quiet pool cannot strand a permit after its last request ends.
+        let rotation = if !silent && let Some(budget) = self.rotation_budget.get() {
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                self.publish_draining();
+                return false;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         self.draining.push(DrainingConnection {
             connection: Arc::downgrade(connection),
             local_generation: connection.local_generation,
@@ -4070,6 +4097,7 @@ impl PeerPool {
         let cancel = self.cancel.clone();
         let ended = connection.cancel.clone();
         tokio::spawn(async move {
+            let _rotation = rotation;
             let budget = async {
                 match budget {
                     Some(budget) => tokio::time::sleep(budget).await,
@@ -4205,6 +4233,7 @@ pub struct PeerClient {
     nearby: Option<Arc<nearby::Nearby>>,
     /// Extra connections must leave room for first links in the shared budget.
     secondary: bool,
+    rotation_budget: RotationBudget,
 }
 
 impl PeerClient {
@@ -4239,6 +4268,7 @@ impl PeerClient {
             dialers: Arc::new([choice::Dialer::Quic]),
             nearby: None,
             secondary: false,
+            rotation_budget: Arc::default(),
         })
     }
 
@@ -4273,6 +4303,7 @@ impl PeerClient {
                     self.cancel.clone(),
                     self.state.draining.clone(),
                     self.connections.clone(),
+                    self.rotation_budget.clone(),
                     choice::Choices::new(&self.dialers, &self.limits),
                 ),
             ));
@@ -4322,6 +4353,12 @@ impl PeerClient {
     /// peer identity.  Bounded by [`MAX_ROTATION_DRAINING_CONNECTIONS`].
     #[must_use]
     pub fn draining_connection_count(&self) -> usize {
+        if let Some(budget) = self.rotation_budget.get() {
+            return self
+                .limits
+                .rotation_budget_size()
+                .saturating_sub(budget.available_permits());
+        }
         let draining = |client: &Self| {
             let connections = client.state.draining.borrow();
             let open = connections.iter().filter(|it| it.strong_count() > 0);
@@ -6141,6 +6178,10 @@ where
     // all of its own from one.  An entry has a clone for each connection.
     let mut from_address: std::collections::HashMap<SocketAddr, Arc<()>> =
         std::collections::HashMap::new();
+    // Only participating dual-carrier listeners need the cross-carrier
+    // identity table. Fixed configurations keep address-based admission.
+    let mut inbound = (limits.spread && tcp.as_ref().is_some_and(PeerTcpListener::counts_paths))
+        .then(|| nearby::Inbound::new(&limits));
     let mut tasks = JoinSet::new();
     let child_cancel = cancel.child_token();
     let planned = PlannedDrainSignal::new();
@@ -6184,6 +6225,7 @@ where
                     }
                 }
             }
+            () = nearby::Inbound::next(&mut inbound, &permits) => {}
             incoming = async {
                 tokio::select! {
                     incoming = endpoint.accept() => incoming.map(|incoming| Incoming::Quic(Box::new(incoming))),
@@ -6195,7 +6237,7 @@ where
                     Ok(permit) => permit,
                     Err(_) => continue,
                 };
-                let link = if limits.spread {
+                let link = if limits.spread && inbound.is_none() {
                     from_address.retain(|_, links| Arc::strong_count(links) > 1);
                     let further = from_address.contains_key(&incoming.peer());
                     let others = limits.kept_back() - limits.for_successors();
@@ -6245,6 +6287,7 @@ where
                 };
                 let planned = planned.clone();
                 let handshake_deadline = Instant::now() + limits.handshake_timeout;
+                let admission = inbound.as_ref().map(|owner| owner.admission(handshake_deadline));
                 tasks.spawn(async move {
                     let _permit = permit;
                     let _link = link;
@@ -6272,6 +6315,7 @@ where
                                 policy,
                                 handler,
                                 diagnostics_slot,
+                                admission,
                                 connection_cancel,
                                 mode,
                                 planned,
@@ -6286,6 +6330,7 @@ where
                                 policy,
                                 handler,
                                 diagnostics_slot,
+                                admission,
                                 connection_cancel,
                                 mode,
                                 planned,
@@ -6299,6 +6344,8 @@ where
         }
     }
 
+    // Wake authenticated handshakes still waiting for an admission answer.
+    drop(inbound);
     // A peer that dials now is refused at once, as over QUIC, instead of
     // waiting for an answer until this side has drained.
     drop(tcp);
@@ -6353,6 +6400,7 @@ async fn serve_incoming_connection<P, H>(
     policy: Arc<P>,
     handler: Arc<H>,
     diagnostics_slot: Option<DiagnosticsSlot>,
+    admission: Option<nearby::Admission>,
     cancel: CancellationToken,
     mode: PeerShutdownMode,
     planned: PlannedDrainSignal,
@@ -6368,6 +6416,7 @@ where
         .verify(&identity)
         .map_err(map_probe_error)?;
 
+    let _link_admission = nearby::admit(admission, identity.role_id()).await?;
     let quic = h3_quinn::Connection::new(connection.clone());
     let mut builder = h3::server::builder();
     builder.max_field_section_size(limits.max_header_bytes as u64);
@@ -6917,7 +6966,14 @@ mod tests {
             let (view, _) = watch::channel(Vec::new());
             let stop = CancellationToken::new();
             let permits = Arc::new(Semaphore::new(links));
-            let mut pool = PeerPool::new(limits.clone(), stop, view, permits, choices());
+            let mut pool = PeerPool::new(
+                limits.clone(),
+                stop,
+                view,
+                permits,
+                Arc::default(),
+                choices(),
+            );
             let to = PeerDestination::new("127.0.0.1:1".parse().unwrap(), "peer.test");
             for link in 0..links {
                 // Its dial is out, and as many wait for it as it can carry.
@@ -7154,6 +7210,7 @@ mod tests {
             CancellationToken::new(),
             watch::Sender::new(Vec::new()),
             Arc::new(Semaphore::new(4)),
+            Arc::default(),
             choice::Choices::new(&[choice::Dialer::Quic], &PeerTransportLimits::default()),
         )
     }

@@ -92,7 +92,11 @@ answering, the primary can still prove reachability within the same deadline.
 The next call can use the primary immediately. Only the measurement loop may
 approve a new secondary. It backs off from a minute to 30 minutes after
 repeated failures. Both pools share the outbound connection limit and extra
-connections leave a reserve for first links and replacements.
+connections leave a reserve for first links and replacements. With
+`peer_links` configured, participating listeners count inbound links by the
+authenticated relay node across both protocols. The two outbound pools also
+share one key-rotation budget, at most four simultaneous replacements and
+possibly fewer when the link reserve is smaller.
 
 Rust users can still set `ClusterConfig::peer_transport` to a nonempty
 `Vec<PeerCarrier>`. Use `ClusterConfig::AUTO_PEER_TRANSPORT` for automatic
@@ -334,6 +338,13 @@ body. It explicitly selects an authenticated secondary to compare call costs.
 Testing natural promotion, measured loss and network changes still requires
 the Linux `scripts/path-bench.py` fixture and its dedicated `scripts/path-link.c`
 simulator. The separate mesh benchmark uses `scripts/mesh-link.c`.
+
+A `mix` schedules 50 small calls per second. Latency includes scheduling and
+connection setup. `missed_small` counts scheduled calls that could not begin
+before the deadline. Download throughput uses actual completion times. The
+optional final `after_window` bucket records late downloads separately. A
+worker failure invalidates the run. Run the timing checks with
+`cargo test --locked -p tunnel-test-harness --example relay_path`.
 
 ## How it was measured
 
