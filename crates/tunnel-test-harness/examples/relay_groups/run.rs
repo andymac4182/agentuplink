@@ -132,10 +132,10 @@ impl Options {
                 .filter(|it| !it.is_empty())
                 .map(PathBuf::from),
         };
-        if options.stop == "roll" {
-            if options.exits == 0 || (options.rps == 0 && options.users == 0) {
-                return Err("--stop roll requires exits and positive --rps or --users".to_owned());
-            }
+        if options.stop == "roll"
+            && (options.exits == 0 || (options.rps == 0 && options.users == 0))
+        {
+            return Err("--stop roll requires exits and positive --rps or --users".to_owned());
         }
         if given.is_empty()
             && options.groups > 0
