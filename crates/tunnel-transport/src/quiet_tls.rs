@@ -61,6 +61,30 @@ const RECORD_EXTRA: usize = 64;
 /// The most that may wait for its end. rustls refuses a longer record at its
 /// header, and a handshake message of more than 64 KiB.
 const MAX_UNFINISHED: usize = 0xffff + READ_BYTES;
+/// A transport can keep returning fragments without ever yielding or
+/// completing a record. Share this budget across one read or handshake poll.
+const READS_PER_POLL: usize = 32;
+/// No readiness notification follows Interrupted. Schedule one retry per
+/// turn, then surface the original error instead of self-waking forever.
+const INTERRUPT_RETRIES: u8 = 8;
+
+fn retry_interrupted<T>(
+    cx: &Context<'_>,
+    retries: &mut u8,
+    result: Poll<io::Result<T>>,
+) -> Poll<io::Result<T>> {
+    if matches!(&result, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted)
+        && *retries < INTERRUPT_RETRIES
+    {
+        *retries += 1;
+        cx.waker().wake_by_ref();
+        return Poll::Pending;
+    }
+    // Real readiness waits, progress and errors delivered to the caller all
+    // end this streak. A later explicit retry still owns the unsent suffix.
+    *retries = 0;
+    result
+}
 
 /// Bytes on their way through. Without content it has no memory.
 #[derive(Default)]
@@ -266,6 +290,8 @@ pub struct QuietTlsStream<IO> {
     /// The peer has said that it sends nothing more.
     peer_closed: bool,
     closing: bool,
+    read_interrupts: u8,
+    write_interrupts: u8,
     failed: Option<rustls::Error>,
     send: SendState,
 }
@@ -412,6 +438,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
             sealed: Held::default(),
             peer_closed: false,
             closing: false,
+            read_interrupts: 0,
+            write_interrupts: 0,
             failed: None,
             send: SendState::Idle(None),
         };
@@ -420,21 +448,29 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
     }
 
     fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        loop {
-            let sent = self.poll_send(cx, SendOp::Try)?;
-            if !self.session.is_handshaking() {
-                // The peer has all that it needs. It may not read the tickets
-                // before it has written something itself, so don't wait for them.
-                let _ = Pin::new(&mut self.io).poll_flush(cx)?;
-                return Poll::Ready(Ok(()));
-            }
-            ready!(sent);
-            if self.peer_closed || ready!(self.poll_more(cx, &mut ReadBuf::new(&mut [])))? == 0 {
+        let mut reads = READS_PER_POLL;
+        while self.session.is_handshaking() {
+            ready!(self.poll_send(cx, SendOp::Try))?;
+            if self.peer_closed
+                || ready!(self.poll_more(cx, &mut ReadBuf::new(&mut []), &mut reads))? == 0
+            {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "tls handshake eof",
                 )));
             }
+        }
+
+        // Only optional tickets remain. A real socket wait can be left for
+        // application I/O. Treat the final send and flush as a single attempt:
+        // blocked tickets must not reset a streak of interrupted flushes.
+        let result = match self.poll_io(cx, SendOp::Try) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            _ => Pin::new(&mut self.io).poll_flush(cx),
+        };
+        match retry_interrupted(cx, &mut self.write_interrupts, result) {
+            Poll::Pending if self.write_interrupts == 0 => Poll::Ready(Ok(())),
+            other => other,
         }
     }
 
@@ -443,10 +479,17 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
         &mut self,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
+        reads: &mut usize,
     ) -> Poll<io::Result<usize>> {
+        if *reads == 0 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        *reads -= 1;
         let mut space = [const { MaybeUninit::uninit() }; READ_BYTES];
         let mut read = ReadBuf::uninit(&mut space);
-        ready!(Pin::new(&mut self.io).poll_read(cx, &mut read))?;
+        let result = Pin::new(&mut self.io).poll_read(cx, &mut read);
+        ready!(retry_interrupted(cx, &mut self.read_interrupts, result))?;
         let count = read.filled().len();
         if count == 0 {
             return Poll::Ready(Ok(0));
@@ -465,20 +508,24 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
         let result = digested
             .map_err(invalid)
             .and_then(|(input, used)| self.keep(input, used));
-        // An alert, or the answer to a change of keys. What the socket doesn't
-        // take now goes ahead of the next write.
-        if handshaking {
-            let _ = self.poll_send(cx, SendOp::Try);
-        } else {
-            self.send_beside_reads(cx);
+        // On success the caller drives output once at the top of its loop.
+        // On failure it may never poll again, so try the alert here.
+        if result.is_err() && !self.sealed.is_empty() {
+            let op = if handshaking {
+                SendOp::Try
+            } else {
+                SendOp::Read
+            };
+            let _ = self.poll_send(cx, op);
         }
         Poll::Ready(result.map(|()| count))
     }
 
     fn poll_plain(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
-        self.send_beside_reads(cx);
+        let mut reads = READS_PER_POLL;
         loop {
+            let sent = self.send_beside_reads(cx);
             let fits = self.plain.rest().len().min(buf.remaining());
             if fits > 0 {
                 buf.put_slice(&self.plain.rest()[..fits]);
@@ -492,7 +539,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
             if let Some(error) = &self.failed {
                 return Poll::Ready(Err(invalid(error.clone())));
             }
-            match ready!(self.poll_more(cx, buf)) {
+            ready!(sent)?;
+            match ready!(self.poll_more(cx, buf, &mut reads)) {
                 Ok(0) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -510,10 +558,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
         }
     }
 
-    fn send_beside_reads(&mut self, cx: &mut Context<'_>) {
+    fn send_beside_reads(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         // A read with nothing to send must leave a blocked flush alone.
-        if !self.sealed.is_empty() {
-            let _ = self.poll_send(cx, SendOp::Read);
+        if self.sealed.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        match self.poll_send(cx, SendOp::Read) {
+            // Yield before this read loop can retry an interrupted write.
+            Poll::Pending if self.write_interrupts != 0 => Poll::Pending,
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+                Poll::Ready(Err(error))
+            }
+            // Ordinary backpressure must allow full-duplex reads. Permanent
+            // send failures remain available to the writer.
+            _ => Poll::Ready(Ok(())),
         }
     }
 
@@ -554,23 +612,38 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
             }
             self.send = SendState::Waiting(waiters);
         }
+        let mut other = None;
         if let Poll::Ready(done) = &result {
             if let SendState::Waiting(waiters) = &self.send {
                 // Detach both tasks from any copy of the socket waker. A
                 // writer can finish without waking the reader on inbound data.
                 let reader = waiters.reader.take();
+                let writer = waiters.writer.take();
                 if matches!(op, SendOp::Read) {
-                    waiters.writer.wake();
-                } else {
-                    drop(waiters.writer.take());
+                    other = writer;
                 }
                 self.send = SendState::Idle(reader);
             }
             if let Err(error) = done {
-                // No retry of a partially transmitted TLS record.
-                self.sealed = Held::default();
-                self.send = SendState::Failed(error.kind());
+                if error.kind() != io::ErrorKind::Interrupted {
+                    // A permanent failure must never invite a plaintext retry.
+                    self.sealed = Held::default();
+                    self.send = SendState::Failed(error.kind());
+                } else if !matches!(op, SendOp::Read)
+                    && !self.sealed.is_empty()
+                    && let SendState::Idle(reader) = &mut self.send
+                {
+                    // A writer can disappear before its scheduled retry.
+                    // An interruption registered no socket wake for the reader.
+                    other = reader.take();
+                }
             }
+        }
+        let result = retry_interrupted(cx, &mut self.write_interrupts, result);
+        if let Some(other) = other
+            && (result.is_ready() || !other.will_wake(cx.waker()))
+        {
+            other.wake();
         }
         result
     }
@@ -582,6 +655,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
             self.sealed.take(count);
+            self.write_interrupts = 0;
         }
         match op {
             SendOp::Flush => Pin::new(&mut self.io).poll_flush(cx),

@@ -41,6 +41,10 @@ enum Full {
 struct Wire {
     handshake: DuplexStream,
     reset_when_empty: bool,
+    fragments: std::collections::VecDeque<u8>,
+    read_interrupts: usize,
+    write_interrupts: usize,
+    flush_interrupts: usize,
     room: Option<usize>,
     full: Full,
     waiter: Option<Waker>,
@@ -52,6 +56,10 @@ impl Wire {
         Self {
             handshake,
             reset_when_empty: false,
+            fragments: Default::default(),
+            read_interrupts: 0,
+            write_interrupts: 0,
+            flush_interrupts: 0,
             room: None,
             full: Full::Wait,
             waiter: None,
@@ -70,6 +78,16 @@ impl AsyncRead for Wire {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.read_interrupts > 0 {
+            self.read_interrupts -= 1;
+            return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        }
+        if out.remaining() != 0
+            && let Some(byte) = self.fragments.pop_front()
+        {
+            out.put_slice(&[byte]);
+            return Poll::Ready(Ok(()));
+        }
         match Pin::new(&mut self.handshake).poll_read(cx, out) {
             Poll::Pending if std::mem::take(&mut self.reset_when_empty) => {
                 Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
@@ -85,6 +103,10 @@ impl AsyncWrite for Wire {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.room.unwrap_or_default() == 0 && self.write_interrupts > 0 {
+            self.write_interrupts -= 1;
+            return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        }
         let Some(room) = self.room else {
             return Pin::new(&mut self.handshake).poll_write(cx, data);
         };
@@ -105,6 +127,10 @@ impl AsyncWrite for Wire {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.flush_interrupts > 0 {
+            self.flush_interrupts -= 1;
+            return Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+        }
         if self.room == Some(0) {
             self.waiter = Some(cx.waker().clone());
             return Poll::Pending;
@@ -443,4 +469,238 @@ async fn plaintext_precedes_a_one_shot_connection_reset() {
         pending_read(&mut stream, &mut cx);
         assert_empty(&stream);
     }
+}
+
+#[tokio::test]
+async fn interrupted_after_a_prefix_resumes_once_from_either_half() {
+    for reader_drives in [false, true] {
+        let (mut stream, mut peer, _wire) = by_hand_over(Wire::new).await;
+        let reader = Arc::<Count>::default();
+        let writer = Arc::<Count>::default();
+        let read_waker = Waker::from(reader.clone());
+        let write_waker = Waker::from(writer.clone());
+        let mut read_cx = Context::from_waker(&read_waker);
+        let mut write_cx = Context::from_waker(&write_waker);
+        if !reader_drives {
+            pending_read(&mut stream, &mut read_cx);
+        }
+        stream.io.room = Some(2);
+        stream.io.write_interrupts = usize::from(!reader_drives);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut write_cx, b"once"),
+            Poll::Ready(Ok(4))
+        ));
+        if reader_drives {
+            assert!(Pin::new(&mut stream).poll_flush(&mut write_cx).is_pending());
+            stream.io.write_interrupts = 1;
+            pending_read(&mut stream, &mut read_cx);
+            assert_eq!(writer.calls(), 1, "the blocked writer must also wake");
+        }
+        assert_eq!(reader.calls(), 1);
+        assert_eq!(stream.io.write_interrupts, 0);
+        assert_eq!(stream.sealed.taken, 2);
+        let expected = stream.sealed.bytes.clone();
+        assert_eq!(stream.io.sent, expected[..2]);
+        stream.io.room = Some(1024);
+        // In both cases the writer can disappear before its next poll.
+        pending_read(&mut stream, &mut read_cx);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_flush(&mut write_cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(stream.io.sent, expected);
+        let mut bytes = stream.io.sent.as_slice();
+        peer.read_tls(&mut bytes).expect("one record");
+        assert!(bytes.is_empty());
+        assert_eq!(
+            peer.process_new_packets()
+                .expect("valid")
+                .plaintext_bytes_to_read(),
+            4
+        );
+        let mut text = [0; 4];
+        peer.reader().read_exact(&mut text).expect("whole");
+        assert_eq!(&text, b"once");
+        assert_empty(&stream);
+    }
+}
+
+#[tokio::test]
+async fn persistent_interruptions_are_bounded_and_do_not_poison_the_stream() {
+    // More errors than the retry bound. A synchronous retry loop would
+    // consume the whole script in one poll and fail the call-count checks.
+    // Read the socket, drain a send as the reader, or flush as the writer.
+    for (read, reader_polls) in [(true, true), (false, true), (false, false)] {
+        let (mut stream, mut peer, mut wire) = by_hand_over(Wire::new).await;
+        let task = Arc::<Count>::default();
+        let waker = Waker::from(task.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut storage = [0; 32];
+        let mut out = ReadBuf::new(&mut storage);
+        if read {
+            std::io::Write::write_all(&mut peer.writer(), b"reply").expect("one record");
+            super::give(&mut peer, &mut wire).await;
+            stream.io.read_interrupts = 32;
+        } else {
+            stream.io.room = Some(2);
+            assert!(matches!(
+                Pin::new(&mut stream).poll_write(&mut cx, b"once"),
+                Poll::Ready(Ok(4))
+            ));
+            stream.io.write_interrupts = 32;
+        }
+        let expected = stream.sealed.bytes.clone();
+        let mut reported = false;
+        for attempt in 1..=32 {
+            let before = task.calls();
+            let result = if reader_polls {
+                Pin::new(&mut stream).poll_read(&mut cx, &mut out)
+            } else {
+                Pin::new(&mut stream).poll_flush(&mut cx)
+            };
+            assert_eq!(
+                stream.io.read_interrupts + stream.io.write_interrupts,
+                32 - attempt
+            );
+            assert!(out.filled().is_empty());
+            if !read {
+                assert_eq!(stream.io.sent, expected[..2]);
+                assert_eq!(stream.sealed.rest(), &expected[2..]);
+            }
+            if let Poll::Ready(Err(error)) = result {
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                assert_eq!(attempt, usize::from(super::super::INTERRUPT_RETRIES) + 1);
+                assert_eq!(task.calls(), before);
+                reported = true;
+                break;
+            }
+            assert!(result.is_pending());
+            assert_eq!(task.calls(), before + 1, "one scheduled retry");
+        }
+        assert!(
+            reported,
+            "persistent interruptions cannot self-wake forever"
+        );
+        if read {
+            stream.io.read_interrupts = 0;
+            assert!(matches!(
+                Pin::new(&mut stream).poll_read(&mut cx, &mut out),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(out.filled(), b"reply");
+        } else {
+            stream.io.write_interrupts = 0;
+            stream.io.room = Some(1024);
+            if reader_polls {
+                pending_read(&mut stream, &mut cx);
+                assert_eq!(stream.io.sent, expected);
+            }
+            assert!(matches!(
+                Pin::new(&mut stream).poll_flush(&mut cx),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(stream.io.sent, expected);
+        }
+        assert_empty(&stream);
+    }
+}
+
+#[tokio::test]
+async fn interrupted_flush_and_shutdown_do_not_repeat_output() {
+    for shutdown in [false, true] {
+        let (mut stream, _, _wire) = by_hand_over(Wire::new).await;
+        let task = Arc::<Count>::default();
+        let waker = Waker::from(task.clone());
+        let mut cx = Context::from_waker(&waker);
+        stream.io.room = Some(1024);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, b"once"),
+            Poll::Ready(Ok(4))
+        ));
+        stream.io.flush_interrupts = 1;
+        let mut finish = |stream: &mut QuietTlsStream<Wire>| {
+            if shutdown {
+                Pin::new(stream).poll_shutdown(&mut cx)
+            } else {
+                Pin::new(stream).poll_flush(&mut cx)
+            }
+        };
+        assert!(finish(&mut stream).is_pending());
+        assert_eq!(task.calls(), 1);
+        let sent = stream.io.sent.clone();
+        assert!(matches!(finish(&mut stream), Poll::Ready(Ok(()))));
+        assert_eq!(stream.io.sent, sent);
+        assert_empty(&stream);
+    }
+}
+
+#[tokio::test]
+async fn synchronous_fragments_yield_before_an_entire_record_and_resume() {
+    let (mut stream, mut peer, _wire) = by_hand_over(Wire::new).await;
+    let text = [42; 256];
+    std::io::Write::write_all(&mut peer.writer(), &text).expect("one record");
+    let mut record = Vec::new();
+    while peer.wants_write() {
+        peer.write_tls(&mut record).expect("seal record");
+    }
+    stream.io.fragments = record.into();
+    let task = Arc::<Count>::default();
+    let waker = Waker::from(task.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut storage = [0; 256];
+    let mut out = ReadBuf::new(&mut storage);
+    for turn in 0..32 {
+        let before = task.calls();
+        match Pin::new(&mut stream).poll_read(&mut cx, &mut out) {
+            Poll::Pending => {
+                assert!(out.filled().is_empty());
+                assert_eq!(task.calls(), before + 1);
+            }
+            Poll::Ready(result) => {
+                result.expect("read");
+                assert!(turn > 0, "one poll consumed all the fragments");
+                assert_eq!(out.filled(), text);
+                assert_empty(&stream);
+                return;
+            }
+        }
+    }
+    panic!("fragmented record did not complete");
+}
+
+#[tokio::test]
+async fn interrupted_handshake_io_resumes_and_final_flush_retries_are_bounded() {
+    let (mut stream, _, _wire) = by_hand_over(|io| Wire {
+        read_interrupts: 1,
+        write_interrupts: 1,
+        flush_interrupts: 1,
+        ..Wire::new(io)
+    })
+    .await;
+    assert_eq!(stream.io.read_interrupts, 0);
+    assert_eq!(stream.io.write_interrupts, 0);
+    assert_eq!(stream.io.flush_interrupts, 0);
+    assert_empty(&stream);
+
+    // Model the final handshake poll with optional tickets still waiting
+    // for room. The pending send must not reset the interrupted flush.
+    stream.sealed.bytes.extend_from_slice(b"ticket");
+    stream.io.room = Some(0);
+    stream.io.flush_interrupts = 32;
+    let task = Arc::<Count>::default();
+    let waker = Waker::from(task.clone());
+    let mut cx = Context::from_waker(&waker);
+    for turn in 1..=32 {
+        let result = stream.poll_handshake(&mut cx);
+        assert_eq!(stream.io.flush_interrupts, 32 - turn);
+        assert_eq!(stream.sealed.rest(), b"ticket");
+        if let Poll::Ready(result) = result {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(turn, usize::from(super::super::INTERRUPT_RETRIES) + 1);
+            assert_eq!(task.calls(), turn - 1);
+            return;
+        }
+        assert_eq!(task.calls(), turn);
+    }
+    panic!("final flush kept scheduling itself");
 }

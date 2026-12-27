@@ -106,12 +106,23 @@ exactly once. Separately, put one valid record before a one-shot socket
 reset. The caller must receive all plaintext, including any buffered tail,
 then the reset exactly once.
 
-Run the two regressions first, then all [quiet TLS unit tests](../crates/tunnel-transport/src/quiet_tls_tests.rs).
+For AU-IDLE-05, interrupt a write after two bytes. A flush or a surviving
+reader must send only the remaining ciphertext. The scripts also interrupt
+the underlying read, flush, shutdown and handshake. Require one wake per
+waiting task and a return to the executor between interrupted attempts.
+After eight scheduled retries in one direction without progress, the ninth
+interruption must reach the caller. Retrying the established stream must
+still use the same cursor. A real socket wait or progress resets the count.
+A synchronous source of one-byte fragments must yield after 32 reads in a
+single poll and eventually deliver one intact record.
+
+Run the two original regressions first, then all [quiet TLS unit tests](../crates/tunnel-transport/src/quiet_tls_tests.rs).
 The transport tests need neither Redis nor a relay process. Record results in
 [the idle tracker](tasks.md#idle-connections-on-the-relay).
 
 ```sh
 cargo test --locked -j 1 -p tunnel-transport --lib -- --test-threads=1 parked_reader_drains plaintext_precedes
+cargo test --locked -j 1 -p tunnel-transport --lib quiet_tls::tests::send:: -- --test-threads=1
 cargo test --locked -j 1 -p tunnel-transport --lib quiet_tls:: -- --test-threads=1
 ```
 
