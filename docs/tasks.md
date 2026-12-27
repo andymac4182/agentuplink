@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T12:40:50+10:00
+Last updated: 2026-12-27T13:33:08+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5757,3 +5757,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T12:40:50+10:00 | PERF-07 | peer pool verification | Skip outcome scans when no dial is pending. At 512 parked primary destinations the warm pool poll fell from 10,499 to 3,583 instructions and the actor path from 31,102 to 17,259 in a local six-wave test. Each still used two allocations and 188 requested bytes. The 105 unit and 81 transport integration tests passed. Workspace fmt and strict clippy passed. Of 6,088 executed workspace tests, only the previously reproduced intermittent exit-node direct test strangers_on_the_network_keep_nobody_out failed. 384 ignored. No claim about network throughput. |
 | 2026-12-27T13:10:49+10:00 | E2EE-12 | repaired on Windows | A machine's own port took one connection each 15 ms while a crowd was there: `time_to_ask` slept even when no time was left, until the timer's next tick. Of 20 apps 3 did not get in, in 49 s; now all do, in 2.6 to 3.4 s (4 runs on GitHub's Windows, runs 52043960503 and 52047323920; on a Mac 2.2 to 2.5 s). `direct.rs` did not compile there for want of `base64`, its flood had too little time, and a helper that could not connect waited for ever. One run leaves some 25,000 ports in TIME_WAIT, so a third in a row there finds none. |
 | 2026-12-27T13:12:04+10:00 | PERF-04 | test repaired | On Windows `a_large_paused_then_quiet_response_leaves_room_for_a_sibling` failed in 3 of 12 runs, and again in the fifth of a second series. The delay between the two ends kept packets in a socket of 64 KiB there, and a burst that found no room was lost. With 2 MiB all 30 runs passed (run 52047323920). The product is as it was. |
+| 2026-12-27T13:33:08+10:00 | PERF-04 | local load fixture | Reproduced ten LocalProfileStops errors when the fixture lacked tcp_congestion. The fixture now uses parse_command with the same local settings and transport defaults. All 19 receipt tests passed. Local demo and load checks passed 338 Python cases with one skip and all 164 Node tests. No timing threshold changed. |
