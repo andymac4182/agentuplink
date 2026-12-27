@@ -127,7 +127,7 @@ async fn nested_error_and_nulls() {
 }
 
 // The generated tree is the oracle, including null kind and error positions.
-fn encode(value: &Value, bytes: &mut Vec<u8>) {
+pub(super) fn encode(value: &Value, bytes: &mut Vec<u8>) {
     use std::io::Write;
     match value {
         Simple(s) => {

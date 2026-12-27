@@ -20,6 +20,7 @@ mod setup;
 mod sorted;
 mod strings;
 mod transaction;
+mod types;
 mod wire;
 
 use Value::{Array, Bulk, Integer as Int, NullArray, Simple};
