@@ -1020,3 +1020,29 @@ async fn answer_all(mut stream: DuplexStream) {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn ready_bytes_do_not_beat_an_expired_deadline() {
+    for in_place in [false, true] {
+        let (shared, mut peer) = connect();
+        let first = ask_for(&shared, "GET a", SECOND);
+        peer.expect(&["GET a"]).await;
+        if in_place {
+            peer.say("$8192\r\nx").await;
+            settle().await;
+        }
+        // No yield between making the reply readable and advancing the clock.
+        if in_place {
+            peer.say(&format!("{}\r\n", "x".repeat(8191))).await;
+        } else {
+            peer.say(":1\r\n").await;
+        }
+        tokio::time::advance(SECOND + Duration::from_millis(1)).await;
+        let error = error_of(first).await;
+        assert_eq!((error.timed_out(), error.sent()), (true, Sent::Unknown));
+        let second = ask(&shared, "GET b");
+        peer.expect(&["GET b"]).await;
+        peer.say(":2\r\n").await;
+        assert_eq!(number_of(second).await, 2);
+    }
+}

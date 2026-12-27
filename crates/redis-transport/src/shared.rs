@@ -25,7 +25,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     task::{Context, Poll, ready},
     time::Duration,
@@ -41,7 +41,7 @@ use tokio::{
 };
 
 use crate::{
-    error::{Error, Kind, Sent, Stage, Violation},
+    error::{Error, Kind, Sent, Stage, Violation, broken},
     inbox::Inbox,
     line::unasked,
     reply::{ReplyLimits, Scan, Scanner, Value, Values},
@@ -157,7 +157,7 @@ impl Shared {
                 Stage::Check,
             ));
         }
-        let gone = |sent| Error::new(Kind::Closed, Stage::Queue, sent);
+        let gone = |sent| Error::new(self.room.queue_failure(), Stage::Queue, sent);
         let mut caller = request.close().ok_or_else(|| gone(Sent::No))?;
         let parcel = caller.hand_over(deadline).ok_or_else(|| gone(Sent::No))?;
         let commands = parcel.commands;
@@ -245,6 +245,12 @@ impl Shared {
                 .is_some_and(|silent| silent + self.config.handover >= self.config.silence)
     }
 
+    /// Available before the driver publishes a protocol failure to any caller.
+    #[must_use]
+    pub fn protocol_failed(&self) -> bool {
+        self.room.closed.load(Ordering::Acquire) == Room::PROTOCOL
+    }
+
     /// Wait until the connection has ended, for whatever reason.
     pub async fn ended(&self) {
         self.mailbox.closed().await;
@@ -253,7 +259,7 @@ impl Shared {
     /// Take no more commands, from any clone, and end the connection when all
     /// it has taken are answered.  At the deadline it ends at once.
     pub async fn drain(&self, deadline: Instant) -> Result<(), Error> {
-        self.room.close();
+        self.room.close(false);
         let end = Request::end().and_then(|mut caller| {
             let parcel = caller.hand_over(deadline)?;
             Some((caller, parcel))
@@ -307,7 +313,7 @@ impl std::fmt::Debug for Shared {
 /// none wait in line, and only they use what has a lock inside.
 struct Room {
     taken: Taken,
-    closed: AtomicBool,
+    closed: AtomicU8,
     line: Semaphore,
     freed: Notify,
     left: Left,
@@ -320,7 +326,7 @@ impl Room {
     fn new(config: SharedConfig) -> Self {
         Self {
             taken: Taken::new(config.queue_commands, config.queue_bytes),
-            closed: AtomicBool::new(false),
+            closed: AtomicU8::new(0),
             line: Semaphore::new(1),
             freed: Notify::new(),
             left: Left::new(),
@@ -333,8 +339,8 @@ impl Room {
         if !self.taken.fits(commands, bytes) {
             return Err(Error::unsent(Kind::TooLarge, Stage::Check));
         }
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::unsent(Kind::Closed, Stage::Queue));
+        if self.closed.load(Ordering::Acquire) != 0 {
+            return Err(Error::unsent(self.queue_failure(), Stage::Queue));
         }
         let share = Taken::share(commands, bytes);
         if self.taken.enter(share) {
@@ -358,8 +364,8 @@ impl Room {
             let _turn = self.line.acquire().await;
             loop {
                 let freed = self.freed.notified();
-                if self.closed.load(Ordering::Acquire) {
-                    return Err(Error::unsent(Kind::Closed, Stage::Queue));
+                if self.closed.load(Ordering::Acquire) != 0 {
+                    return Err(Error::unsent(self.queue_failure(), Stage::Queue));
                 }
                 if self.taken.enter_from_line(share) {
                     return Ok(());
@@ -378,8 +384,24 @@ impl Room {
         }
     }
 
-    fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+    // The lane distinguishes silence from a disconnect, even for callers
+    // waiting for admission. Publish the cause before waking those callers.
+    const CLOSED: u8 = 1;
+    const SILENT: u8 = 2;
+    const PROTOCOL: u8 = 3;
+
+    fn queue_failure(&self) -> Kind {
+        match self.closed.load(Ordering::Acquire) {
+            Self::SILENT => Kind::TimedOut,
+            _ => Kind::Closed,
+        }
+    }
+
+    fn close(&self, silent: bool) {
+        let cause = if silent { Self::SILENT } else { Self::CLOSED };
+        let _ = self
+            .closed
+            .compare_exchange(0, cause, Ordering::Release, Ordering::Relaxed);
         self.line.close();
         self.freed.notify_one();
     }
@@ -796,6 +818,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
         Poll::Ready(answered.map(|()| (count, room)).map_err(Kind::Protocol))
     }
 
+    // A ready read can win the poll against an already due timer. Consume
+    // the bytes for alignment but never confirm an expired operation.
+    fn deliver(parcel: Box<Parcel>) {
+        let outcome = if Instant::now() >= parcel.deadline {
+            Err(Error::unanswered(Kind::TimedOut))
+        } else {
+            Ok(())
+        };
+        parcel.go_back(outcome);
+    }
+
     /// Give each caller its part of what has come.
     fn answer(&mut self, mut rest: &[u8]) -> Result<(), Violation> {
         let mut completed = None;
@@ -825,7 +858,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             let last = owed.left == 0;
             let now = *completed.get_or_insert_with(Instant::now);
             if last && let Some(parcel) = self.settle(now) {
-                parcel.go_back(Ok(()));
+                Self::deliver(parcel);
             }
         }
         self.progress(completed);
@@ -851,7 +884,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                 self.progress(completed);
                 let others = self.answer(&parcel.bytes[at..]);
                 parcel.bytes.truncate(at);
-                parcel.go_back(Ok(()));
+                Self::deliver(parcel);
                 return others;
             }
         }
@@ -969,7 +1002,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
     /// while a caller is between its place in the mailbox and its parcel in
     /// it, or that parcel would lie there and the caller wait for ever.
     fn end(&mut self, ended: &Result<(), Kind>, context: &mut Context<'_>) -> Poll<()> {
-        self.room.close();
+        if matches!(ended, Err(Kind::Protocol(_))) {
+            self.room.closed.store(Room::PROTOCOL, Ordering::Release);
+        }
+        self.room.close(matches!(ended, Err(Kind::TimedOut)));
         self.mailbox.close();
         let why = ended.clone().err().unwrap_or(Kind::Closed);
         for owed in self.owed.drain(..) {
@@ -978,7 +1014,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             }
         }
         for parcel in self.waiting.drain(..) {
-            parcel.go_back(Err(Error::unsent(Kind::Closed, Stage::Queue)));
+            parcel.go_back(Err(Error::unsent(self.room.queue_failure(), Stage::Queue)));
         }
         while let Some(mail) = ready!(poll_last(&mut self.mailbox, context)) {
             let Some(parcel) = mail else {
@@ -987,7 +1023,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
             if parcel.commands == 0 {
                 self.drained.push_back(parcel);
             } else {
-                parcel.go_back(Err(Error::unsent(Kind::Closed, Stage::Queue)));
+                parcel.go_back(Err(Error::unsent(self.room.queue_failure(), Stage::Queue)));
             }
         }
         for end in self.drained.drain(..) {
@@ -1019,13 +1055,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for Driver<S> {
 /// as anybody has a sender.
 fn poll_last<T>(mailbox: &mut UnboundedReceiver<T>, context: &mut Context<'_>) -> Poll<Option<T>> {
     mailbox.poll_recv(context)
-}
-
-pub(crate) fn broken(error: &std::io::Error) -> Kind {
-    match error.kind() {
-        std::io::ErrorKind::UnexpectedEof => Kind::Closed,
-        kind => Kind::Io(kind),
-    }
 }
 
 #[cfg(test)]

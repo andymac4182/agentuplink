@@ -18,3 +18,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 
 [profile.release]
 debug = "line-tables-only"
+
+[dev-dependencies]
+# The catalog batcher tests imported by today.rs use a paused clock.
+tokio = { version = "=1.54.2", features = ["test-util"] }
