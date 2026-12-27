@@ -1,7 +1,10 @@
 //! What one app may have open at the service, by the relay's way.
 
 use super::*;
-use crate::share::{OF_ALL, OF_ONE_APP};
+use crate::share::{FEW_FILES, of_all, of_one_app};
+
+const OF_ALL: usize = of_all(FEW_FILES);
+const OF_ONE_APP: usize = of_one_app(FEW_FILES);
 
 /// `GET /endless` has an answer that begins and never ends.
 async fn endless(mut socket: TcpStream, seen: Seen) -> io::Result<()> {
@@ -95,6 +98,24 @@ async fn all_apps_together_have_a_bound() {
     assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
     held.clear();
     assert_eq!(get(&mut last, "/").await.status(), StatusCode::OK);
+}
+
+/// Many slow answers at once are nothing wrong, where the system allows it.
+#[tokio::test]
+async fn an_app_has_more_where_the_program_may_open_more_files() {
+    assert_eq!((OF_ONE_APP, OF_ALL), (48, 96));
+    let mut home = Home::with(endless).await;
+    let store = home.store.clone();
+    let machine = Machine::open(store, home.machine.origin(), |_| {}).unwrap();
+    home.machine = Arc::new(machine.with_files(Some(8192)));
+    home.machine.at(HOST).await.unwrap();
+    let (_, mut app) = let_in(&home).await;
+    let mut held = Vec::new();
+    for _ in 0..240 {
+        held.push(get(&mut app, "/endless").await);
+    }
+    assert!(held.iter().all(|it| it.status() == StatusCode::OK));
+    assert_eq!(get(&mut app, "/").await.status(), StatusCode::OK);
 }
 
 /// Requests that come all at once wait for each other, and all are answered.

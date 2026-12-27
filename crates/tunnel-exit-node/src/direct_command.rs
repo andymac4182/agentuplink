@@ -12,6 +12,7 @@ use crate::{
     CliError,
     connector_command::{config_error, stop_on_signal},
     join_command::{self, Terminal},
+    open_files,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -69,6 +70,7 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         only: true,
         direct: Some(action.direct),
     };
+    open_files::ask_for_more();
     let stop = CancellationToken::new();
     tokio::spawn(stop_on_signal(stop.clone()));
     run_directly(sealing, &directory, Arc::new(terminal), stop)

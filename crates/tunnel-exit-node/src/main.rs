@@ -15,6 +15,7 @@ mod direct_command;
 mod doctor;
 mod forward_command;
 mod join_command;
+mod open_files;
 
 use serde::Serialize;
 use tunnel_exit_node::{

@@ -19,6 +19,7 @@ use url::Url;
 use crate::{
     CliError, allow_command,
     connector_command::{config_error, sealed_mode, stop_on_signal, text, variable},
+    open_files,
 };
 
 const SAVED: &str = "address.json";
@@ -434,6 +435,9 @@ pub(crate) async fn execute(action: Action) -> Result<(), CliError> {
         proxy,
         allow_file: Some(allow_command::file()?),
     };
+    if options.sealing.is_some() {
+        open_files::ask_for_more();
+    }
     run(options, Arc::new(terminal), stop)
         .await
         .map_err(config_error)

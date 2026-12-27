@@ -109,7 +109,7 @@ impl Sealed {
             only: sealing.only,
         });
         Ok(Self {
-            machine: Arc::new(machine),
+            machine: Arc::new(machine.with_files(files())),
             only: sealing.only,
             direct: sealing.direct,
             hostname: watch::Sender::new(String::new()),
@@ -192,6 +192,18 @@ impl Sealed {
             .await
             .map(|(origin, _)| *origin)
     }
+}
+
+/// How many files this program may have open.  `None` where the system sets no
+/// limit, as on Windows.
+#[cfg(unix)]
+fn files() -> Option<u64> {
+    rustix::process::getrlimit(rustix::process::Resource::Nofile).current
+}
+
+#[cfg(not(unix))]
+const fn files() -> Option<u64> {
+    None
 }
 
 /// Whether a request of its own asks for a sealed connection.
