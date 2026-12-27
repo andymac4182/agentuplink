@@ -82,10 +82,18 @@ The new integration target is disabled by default. Run it using a current
 `redis-server` on PATH. The [fixture](../tests/upstream/server.rs) starts a
 fresh instance for each live test, bound to 127.0.0.1 with persistence off.
 It never takes a Redis URL. Scripted replies use in-memory duplex streams
-and virtual Tokio time.
+and virtual Tokio time. Use Redis 8.10.3 with TLS, plus the matching
+RedisBloom, RedisJSON and Search modules on the transport path. The
+[fixture](../tests/upstream/server.rs) takes an absolute directory
+containing trusted `redisbloom.so`, `rejson.so` and `redisearch.so` from
+the local installation. Set the example path below to your install.
+Only tests that need a module load it. A missing required module fails
+that run. There are no downloads. For the selected-slot check, a single
+isolated node binds a second loopback port for its bus. It has no peers.
 
 ```sh
 M=tests/redis-transport-contract/Cargo.toml
+export REDIS_CONTRACT_MODULES=/opt/homebrew/lib/redis/modules
 cargo test --locked --manifest-path "$M" --test upstream --features upstream
 cargo test --locked --manifest-path "$M" --test upstream --features upstream,transport
 cargo test --locked -p redis-transport -- --include-ignored --test-threads=2

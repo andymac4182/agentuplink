@@ -7,6 +7,8 @@ mod adapter;
 
 #[cfg(feature = "transport")]
 mod acl;
+#[cfg(feature = "transport")]
+mod bloom;
 mod collections;
 #[cfg(feature = "transport")]
 mod fields;

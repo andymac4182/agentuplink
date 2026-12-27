@@ -33,7 +33,7 @@ async fn forms() {
 
 // Compare the owned query with a retained reply after consuming another
 // complete frame. This also catches an incorrect advance through nested values.
-async fn compare(want: Value) -> Value {
+pub(super) async fn compare(want: Value) -> Value {
     let mut data = Vec::new();
     wire::encode(&want, &mut data);
     let (io, mut peer) = duplex(1024);

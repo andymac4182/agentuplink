@@ -15,6 +15,34 @@ impl Redis {
         Self::launch(options, None).await
     }
 
+    /// Only load explicitly selected modules from a user-designated trusted
+    /// install. Never discover or download a library from the current checkout.
+    #[cfg(feature = "transport")]
+    pub async fn modules(names: &[&str]) -> Self {
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("REDIS_CONTRACT_MODULES")
+                .expect("set REDIS_CONTRACT_MODULES to the trusted local Redis module directory"),
+        );
+        assert!(
+            directory.is_absolute(),
+            "expected an absolute Redis module directory"
+        );
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| {
+                assert!(matches!(*name, "redisbloom" | "rejson" | "redisearch"));
+                let file = directory.join(format!("{name}.so"));
+                assert!(file.is_file(), "missing required Redis module {name}");
+                file
+            })
+            .collect();
+        let options: Vec<_> = files
+            .iter()
+            .flat_map(|file| ["--loadmodule", file.to_str().unwrap()])
+            .collect();
+        Self::with(&options).await
+    }
+
     pub async fn stream(&self) -> TcpStream {
         let stream = TcpStream::connect(self.addr).await.unwrap();
         stream.set_nodelay(true).unwrap();
