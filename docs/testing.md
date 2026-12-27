@@ -66,6 +66,17 @@ These Rust checks await execution. They do not replace the
 [headless trial](../scripts/t3-connect/browser-trial.md), the full public and
 workspace suites, strict Clippy or the real-socket acceptance gates.
 
+The following preparation checks need no Docker calls or browser launch.
+The Node tests cover the isolated fixture connections, a held connector,
+single-request and transient error detection, diagnostic filtering and
+label-scoped disposal against a simulated inventory. The preflight exits 2
+for missing local inputs. It performs no installs.
+
+```sh
+node --test scripts/t3-connect/trial-*.test.mjs
+node scripts/t3-connect/browser-trial.mjs --check
+```
+
 ### The harness's main-thread stack
 
 `tunnel-test-harness` dispatches about eighty commands from one `match` in an `async fn main`. In an unoptimised build every future an `async` body creates gets a slot in that body's stack frame whether or not its arm runs, so the frame of `main` was the sum of every scenario future. Measured on macOS arm64 (debug profile, debug info off), read from the function prologue: 6388 KiB of the 8160 KiB main-thread stack. The deepest gate, `verify-m2-faults`, which runs the client's `connect` in process, needed between 8320 and 8448 KiB and aborted with `thread 'main' has overflowed its stack` (3 of 3 runs) from the commit that added the eightieth-odd arm; it was not recursion (38 frames, each function once) and not the client (its whole chain is about 0.4 MiB, and the largest frame in the debug `tunnel-exit-node` binary is 116 KiB).
