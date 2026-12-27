@@ -1325,6 +1325,31 @@ The [HTTP bridge test](../crates/tunnel-http-bridge/tests/body_zstd.rs)
 checks the proxy's record kinds separately. These checks need no Redis or
 deployed relay. Track execution in [E2EE-FLOW](tasks.md#end-to-end-encryption).
 
+#### Optional sealed reuse and progress probe
+
+Run the [ignored loopback probe](../crates/tunnel-sealed/src/tests/flow/probe.rs)
+separately when local timing runs are appropriate.
+
+```sh
+cargo test --locked -p tunnel-sealed --lib tests::flow::probe::reuse_and_sibling_progress -- --ignored --exact --nocapture --test-threads=1
+```
+
+After enrollment, each of three pairs measures a small POST through its
+complete reply. `cold_us` includes opening a fresh sealed connection.
+`warm_us` uses that same connection for the second POST. The local HTTP/1
+service closes its socket after every response in both cases.
+
+A separate session keeps an inner WebSocket open during a POST and its
+reply. Each body contains 18 MiB plus 17 bytes. In each direction the probe
+times a small HTTP exchange and a WebSocket ping/pong while the reader is
+paused, then again after the producer advances during the first 8 MiB of
+reading. The reader waits for both siblings before draining the remaining
+bytes. The probe checks byte order and EOF and reports the upload peak.
+
+The whole probe has a 30-second timeout. Use the microsecond observations
+only from a completed, passing run. There is no speed threshold or claim
+about deployed latency.
+
 ### Physical versus logical queue occupancy
 
 A session's logical admission count (`queue_messages`, which is pending

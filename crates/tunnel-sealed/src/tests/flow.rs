@@ -17,6 +17,8 @@ use tokio_util::io::StreamReader;
 
 use super::*;
 
+mod probe;
+
 const MIB: usize = 1 << 20;
 const WINDOW: usize = 8 * MIB;
 const PIECE: usize = 32 * 1024;
@@ -139,14 +141,24 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut read = StreamReader::new(body.map_err(io::Error::other).into_data_stream());
+    check_range(&mut read, 0..LENGTH).await;
+}
+
+async fn check_range(
+    read: &mut (impl tokio::io::AsyncRead + Unpin),
+    offsets: std::ops::Range<usize>,
+) {
+    let last = offsets.end == LENGTH;
     let mut received = vec![0; PIECE];
-    for at in (0..LENGTH).step_by(PIECE) {
+    for at in offsets.step_by(PIECE) {
         let expected = piece(at);
         let next = &mut received[..expected.len()];
         read.read_exact(next).await.unwrap();
         assert!(next == expected.as_ref(), "wrong bytes at offset {at}");
     }
-    assert_eq!(read.read(&mut received).await.unwrap(), 0, "extra bytes");
+    if last {
+        assert_eq!(read.read(&mut received).await.unwrap(), 0, "extra bytes");
+    }
 }
 
 type Reply = oneshot::Sender<Response<Body>>;
@@ -511,43 +523,49 @@ async fn check_frame(from: &mut impl link::Io, to: &mut impl link::Io, frame: &[
     assert!(got == frame);
 }
 
+type Socket = TokioIo<hyper::upgrade::Upgraded>;
+
+async fn inner_websocket(session: &mut Session) -> (Socket, Socket) {
+    let mut request = app::websocket(&format!("https://{HOST}/live")).unwrap();
+    let extension = "permessage-deflate; client_no_context_takeover; server_no_context_takeover";
+    request
+        .headers_mut()
+        .insert(header::SEC_WEBSOCKET_EXTENSIONS, extension.parse().unwrap());
+    let (mut request, reply, answer) = session.start(request).await;
+    assert_eq!(
+        request.headers()[header::SEC_WEBSOCKET_EXTENSIONS],
+        extension
+    );
+    let accept = derive_accept_key(request.headers()[header::SEC_WEBSOCKET_KEY].as_bytes());
+    let service = hyper::upgrade::on(&mut request);
+    reply
+        .send(
+            Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header(header::SEC_WEBSOCKET_ACCEPT, accept)
+                .header(header::SEC_WEBSOCKET_EXTENSIONS, extension)
+                .body(app::empty())
+                .unwrap(),
+        )
+        .unwrap();
+    let mut answer = answer.await.unwrap().unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        answer.headers()[header::SEC_WEBSOCKET_EXTENSIONS],
+        extension
+    );
+    let app = TokioIo::new(hyper::upgrade::on(&mut answer).await.unwrap());
+    let service = TokioIo::new(service.await.unwrap());
+    (app, service)
+}
+
 #[tokio::test]
 async fn an_inner_websocket_keeps_its_own_deflate_frames() {
     timeout(LIMIT, async {
         let mut session = Session::open(16).await;
-        let mut request = app::websocket(&format!("https://{HOST}/live")).unwrap();
-        let extension =
-            "permessage-deflate; client_no_context_takeover; server_no_context_takeover";
-        request
-            .headers_mut()
-            .insert(header::SEC_WEBSOCKET_EXTENSIONS, extension.parse().unwrap());
-        let (mut request, reply, answer) = session.start(request).await;
-        assert_eq!(
-            request.headers()[header::SEC_WEBSOCKET_EXTENSIONS],
-            extension
-        );
-        let accept = derive_accept_key(request.headers()[header::SEC_WEBSOCKET_KEY].as_bytes());
-        let service = hyper::upgrade::on(&mut request);
-        reply
-            .send(
-                Response::builder()
-                    .status(StatusCode::SWITCHING_PROTOCOLS)
-                    .header(header::CONNECTION, "upgrade")
-                    .header(header::UPGRADE, "websocket")
-                    .header(header::SEC_WEBSOCKET_ACCEPT, accept)
-                    .header(header::SEC_WEBSOCKET_EXTENSIONS, extension)
-                    .body(app::empty())
-                    .unwrap(),
-            )
-            .unwrap();
-        let mut answer = answer.await.unwrap().unwrap();
-        assert_eq!(answer.status(), StatusCode::OK);
-        assert_eq!(
-            answer.headers()[header::SEC_WEBSOCKET_EXTENSIONS],
-            extension
-        );
-        let mut app = TokioIo::new(hyper::upgrade::on(&mut answer).await.unwrap());
-        let mut service = TokioIo::new(service.await.unwrap());
+        let (mut app, mut service) = inner_websocket(&mut session).await;
 
         // Raw DEFLATE of "loopback " eight times, with the sync-flush tail
         // omitted. FIN + RSV1 + text, masked only in the app's direction.
