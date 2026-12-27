@@ -38,6 +38,7 @@ enum Case {
     Dropped(bool),
     CancelledData(bool),
     OwnedChunks,
+    RetainedCharge,
 }
 
 fn endpoints(
@@ -540,6 +541,63 @@ async fn owned_chunks(
     Ok(())
 }
 
+async fn retained_charge(client: &PeerClient, link: &PeerConnectionHandle) -> TestResult {
+    async fn available(client: &PeerClient) -> usize {
+        let stats = client.pool_stats().await;
+        assert_eq!(stats.pooled_connections.len(), 1);
+        stats.pooled_connections[0].available_stream_permits
+    }
+
+    let limit = available(client).await;
+    for send_first in [false, true] {
+        let mut stream = link.open(post("echo")).await?;
+        stream.send_chunk(Bytes::from_static(b"x")).await?;
+        stream.finish().await?;
+        assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
+        let (send, mut recv) = stream.split();
+        let held = recv
+            .recv_owned_chunk_until(Instant::now() + Duration::from_secs(5))
+            .await?
+            .ok_or("missing echoed byte")?;
+        assert_eq!(held.as_ref(), b"x");
+        assert!(recv.recv_chunk().await?.is_none());
+        assert_eq!(available(client).await, limit - 1);
+        if send_first {
+            drop(send);
+            assert_eq!(available(client).await, limit - 1);
+            drop(recv);
+        } else {
+            drop(recv);
+            assert_eq!(available(client).await, limit - 1);
+            drop(send);
+        }
+        assert_eq!(available(client).await, limit);
+        assert_eq!(link.body_bytes_charged(), 1);
+        exchange(link, b"still usable").await?;
+        assert_eq!(available(client).await, limit);
+        assert_eq!(link.body_bytes_charged(), 1);
+        if send_first {
+            let shared = held.into_shared();
+            let copy = shared.clone();
+            drop(shared);
+            assert_eq!(link.body_bytes_charged(), 1);
+            assert_eq!(copy.as_ref(), b"x");
+            drop(copy);
+        } else {
+            let transferred = held.into_bytes();
+            assert_eq!(link.body_bytes_charged(), 0);
+            assert_eq!(transferred.as_ref(), b"x");
+        }
+        assert_eq!(link.body_bytes_charged(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_frames_do_not_hold_stream_admission_after_both_halves_drop() -> TestResult {
+    run(Case::RetainedCharge).await
+}
+
 async fn run(case: Case) -> TestResult {
     let mut limits = PeerTransportLimits::default();
     assert_eq!(limits.max_streams_per_connection, UNREAD + 1);
@@ -613,6 +671,7 @@ async fn run(case: Case) -> TestResult {
         let link = client.connect(destination).await?;
         match case {
             Case::Timing(rtt) => measure(&link, rtt).await,
+            Case::RetainedCharge => retained_charge(&client, &link).await,
             Case::OwnedChunks => {
                 let result = owned_chunks(&link, &mut accepted).await;
                 finished.cancel();

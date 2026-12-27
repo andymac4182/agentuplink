@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T13:33:33+10:00
+Last updated: 2026-12-27T13:44:16+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5760,3 +5760,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T13:33:08+10:00 | PERF-04 | local load fixture | Reproduced ten LocalProfileStops errors when the fixture lacked tcp_congestion. The fixture now uses parse_command with the same local settings and transport defaults. All 19 receipt tests passed. Local demo and load checks passed 338 Python cases with one skip and all 164 Node tests. No timing threshold changed. |
 | 2026-12-27T13:33:32+10:00 | PERF-01 | stream admission | Share one byte budget and stream admission between both directions. Releasing the second half returns one place even if a chunk is retained. The chunk still counts against connection credit. Focused Rust suites passed 150 tests, including concurrent closes, cancellation and retained data. Isolated pair construction fell from 2 allocations and 88 bytes to 1 and 64 on this host. A standalone budget gains 8 bytes. Rerun workspace and peer stress after integration. |
 | 2026-12-27T13:33:33+10:00 | PERF-07 | benchmark receive | Hand the benchmark an owned chunk at the point where each carrier transfers accounting. Preserve split stream cancellation and verify byte identity, empty data, EOF and simultaneous reservations. All 13 mesh_bench tests passed. The dedicated 4 KiB single-consumer fixture saved one allocation per frame. |
+| 2026-12-27T13:44:16+10:00 | PERF-04 | retained frame | The new loopback case holds a byte through a second exchange and both stream half-drop orders. The byte charge survives until final transfer or last shared clone, and both stream places return. Passed on the real HTTP/3 peer client. |
