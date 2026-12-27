@@ -42,9 +42,12 @@ pub struct Plan {
     pub directory: PathBuf,
     pub devices: Vec<Uuid>,
     pub per_second: f64,
+    #[serde(default)]
     pub websockets: bool,
     /// Tokens of machines with T3 Code, after the devices.
+    #[serde(default)]
     pub machines: Vec<String>,
+    #[serde(default)]
     pub public_ca: PathBuf,
 }
 
