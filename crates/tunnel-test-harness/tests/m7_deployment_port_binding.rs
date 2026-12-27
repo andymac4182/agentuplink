@@ -280,7 +280,10 @@ async fn run_collision_process(fixture: &mut ConfiguredFixture) -> Result<()> {
     assert_addr_in_use_bind_failure(status, joined_status, &diagnostic)?;
     // The process got as far as the peer endpoint bind and no further.
     let after = relay_presence(fixture).await?;
-    if after.beacon.is_some() || after.departed.as_deref() != tunnel_relay::relay_beacon::ROLLING_UPDATE.then_some(PREVIOUS_BOOT) {
+    if after.beacon.is_some()
+        || after.departed.as_deref()
+            != tunnel_relay::relay_beacon::ROLLING_UPDATE.then_some(PREVIOUS_BOOT)
+    {
         return Err(HarnessError::Process(format!(
             "a start that was refused changed what the authority says of its node: {after:?}"
         )));

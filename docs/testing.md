@@ -14,6 +14,31 @@ open. See
 
 Read [the protocol plan](protocol.md) for authoritative connection and rotation rules, [runtime.md](runtime.md) for mTLS/CLI behavior, [cluster.md](cluster.md) for peer trust and ownership, [the filesystem API](filesystem-api.md) and [adapters](filesystem-adapters.md) for filesystem contracts, and [acp.md](acp.md) for agent HTTP transport. [The integrations plan](integrations.md) also covers computer use. Every implementation milestone must update this document to identify which checks actually run and link to their test code or CI job.
 
+## Rolling relay updates
+
+M7-C261 and M7-C262 are opt-in. Build a default relay and authority first,
+retain both executables in a separate directory, then build the replacement
+relay with `cargo build --locked -p tunnel-relay --features rolling-update`.
+Run the same four crates with and without the feature flags below. The
+membership tests check that default builds still refuse equal versions on
+restart. The opt-in tests also cover immediate reopen after digest writes.
+The deployment tests require a disposable loopback Redis primary and a
+`TUNNEL_RELAY_BIN` built in the same mode as the harness.
+
+```sh
+cargo test --locked -p tunnel-catalog -p tunnel-cluster -p tunnel-relay -p tunnel-test-harness --features tunnel-relay/rolling-update,tunnel-test-harness/fleet
+cargo test --locked -p tunnel-catalog --test redis_cluster -- --ignored --test-threads=1
+cargo test --locked -p tunnel-test-harness --features fleet,tunnel-relay/rolling-update --test m7_deployment_port_binding -- --ignored --test-threads=1
+cargo run --locked -p tunnel-test-harness --features fleet,tunnel-relay/rolling-update --example relay_groups -- --first-binaries "$FIRST" --binaries "$BIN" --relays 3 --exits 6 --rps 12 --seconds 6 --between 2 --stop roll
+```
+
+Set `TUNNEL_CATALOG_REDIS_URL` and `TEST_REDIS_URL` to the fixture URL.
+`FIRST` points to the retained programs and `BIN` to the replacement build.
+The example creates its own TLS Redis. Check per-relay traffic, restart
+retries and failed requests even if every relay regains readiness. The first
+upgrade from a default build has no saved digests. Repeat with the opt-in
+programs in both directories to exercise a warm restart.
+
 ## Current bootstrap checks
 
 Run these commands from the repository root:
