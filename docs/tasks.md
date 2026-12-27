@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T18:08:28+10:00
+Last updated: 2026-12-27T18:21:45+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5787,3 +5787,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T17:34:32+10:00 | PERF-08 | Use a fixed full-length cache tail | The 16-byte suffix loop preserves the original byte order and digest for all key lengths. Table-only tests, full cache tests and strict mesh-cache lint passed. Four mirrored release samples per arm at widths four and eight saved about 35 instructions per ordinary hit or miss and 71 per replacement. The short key control changed by at most one instruction. Both arms had zero steady-state allocations. Discarded the extra per-slot hint experiment because it consumed 8 KiB and slowed common hits. |
 | 2026-12-27T17:48:13+10:00 | PERF-08 | Borrow one cooperative cache transport | Added an opt-in single-peer read helper retaining the caller’s absolute deadline. A clean miss, a stalled request and cancellation report no fault. Factory, poll and drop failures are isolated under unwind. Both cache packages passed 64 checks, strict Clippy and API doc checks. Paired local consumer runs cut the isolated remote path from three allocations and 560 bytes to one and 112 bytes. Multiple peers still use the hedged task path. Consumer pin update and workspace verification remain open. |
 | 2026-12-27T18:08:28+10:00 | PERF-04 | Reuse the active MASQUE carrier during a blocked send | The local data socket now passes its existing Arc through queued sends and interleaved reads. A matched fixture with one mailbox slot reproduced two ownership failures before the change and passed three controls after it. All 14 relay MASQUE library tests passed, along with formatting and strict library lint. WebSocket fallback and forwarded routing are unchanged. No end-to-end throughput claim. |
+| 2026-12-27T18:21:45+10:00 | PERF-04 | Reject stale peer stream grants before dispatch | Four regressions failed before the fix, covering a terminal transport end racing a grant, an expired free place, expiry while queued with another waiter, and an expired sender poll. All four passed after the fix. The two transport suites passed 310 tests with 6 ignored. The 3 opt-in peer liveness cases passed separately for latency, packet impairment and 512 links. Formatting and focused strict Clippy passed. Workspace verification, networking acceptance and independent re-review remain open. |

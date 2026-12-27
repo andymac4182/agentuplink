@@ -1045,11 +1045,22 @@ async fn with_checkout_deadline<F, T>(
 where
     F: Future<Output = T>,
 {
-    tokio::select! {
-        _ = cancel.cancelled() => Err(PeerTransportError::Cancelled),
-        result = timeout_at(deadline, future) => {
-            result.map_err(|_| PeerTransportError::Timeout)
+    // A timer may become ready alongside the sender, or only on the
+    // next timer tick. Check the absolute cutoff before every poll that
+    // could dispatch a request. A completed send must keep its result.
+    let mut future = std::pin::pin!(future);
+    let guarded = std::future::poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            std::task::Poll::Ready(Err(PeerTransportError::Timeout))
+        } else {
+            future.as_mut().poll(cx).map(Ok)
         }
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(PeerTransportError::Cancelled),
+        result = guarded => result,
+        _ = sleep_until(deadline) => Err(PeerTransportError::Timeout),
     }
 }
 
@@ -2196,12 +2207,19 @@ fn publish_client_connection_event(
 fn after_stream_wait(
     phase: ClientConnectionPhase,
     cancel: &CancellationToken,
+    transport_closed: impl FnOnce() -> bool,
     result: Result<OwnedSemaphorePermit, PeerTransportError>,
 ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
     if matches!(phase, ClientConnectionPhase::Closed { .. }) || cancel.is_cancelled() {
         Err(PeerTransportError::Cancelled)
     } else if phase.remote_goaway() && matches!(result, Ok(_) | Err(PeerTransportError::Capacity)) {
         Err(PeerTransportError::GoAway)
+    } else if result.is_ok() && transport_closed() {
+        // TCP driver exit and QUIC connection loss are independent of
+        // local cancellation. Dropping the grant returns just this place.
+        Err(PeerTransportError::Quic(
+            "peer connection is closed".to_owned(),
+        ))
     } else {
         result
     }
@@ -2492,7 +2510,12 @@ impl ClientConnection {
         )
         .await;
         if queued {
-            return after_stream_wait(self.phase(), &self.cancel, result);
+            return after_stream_wait(
+                self.phase(),
+                &self.cancel,
+                || self.connection.is_closed(),
+                result,
+            );
         }
         let permit = result?;
         // The initial token check already ran in this poll. Recheck only
@@ -8152,6 +8175,97 @@ mod tests {
         assert_eq!(planned.draining_deadline(), Some(deadline));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn checkout_race_deadline_returns_a_queued_grant_to_the_next_waiter() {
+        let places = Arc::new(Semaphore::new(1));
+        let held = places.clone().try_acquire_owned().unwrap();
+        let end = Instant::now() + Duration::from_secs(1);
+        let checkout = |deadline| {
+            mesh_transport::flow::acquire_stream_before(
+                &places,
+                deadline,
+                std::future::pending,
+                || PeerTransportError::Capacity,
+            )
+        };
+        let mut first = std::pin::pin!(checkout(end));
+        let mut next = std::pin::pin!(checkout(end + Duration::from_secs(1)));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        // The semaphore assigns the place before the first task runs again.
+        // The deadline is absolute, even if a timer and a grant are both ready.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        drop(held);
+        assert!(matches!(first.await, Err(PeerTransportError::Capacity)));
+        let next = next.await.unwrap();
+        assert_eq!(places.available_permits(), 0);
+        drop(next);
+        assert_eq!(places.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn checkout_race_expired_dispatch_does_not_poll_the_sender_again() {
+        let cancel = CancellationToken::new();
+        let end = Instant::now() + Duration::from_secs(1);
+        let polls = std::cell::Cell::new(0);
+        let dispatch = std::future::poll_fn(|_| {
+            polls.set(polls.get() + 1);
+            if polls.get() == 1 {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        });
+        let mut task = std::pin::pin!(with_checkout_deadline(&cancel, end, dispatch));
+        assert!(futures_util::poll!(&mut task).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(task.await, Err(PeerTransportError::Timeout)));
+        assert_eq!(polls.get(), 1);
+        let expired = with_checkout_deadline(&cancel, end, async {
+            panic!("dispatched after expiration");
+        });
+        assert!(matches!(expired.await, Err(PeerTransportError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn checkout_race_terminal_close_between_stop_and_grant_returns_one_place() {
+        let places = Arc::new(Semaphore::new(2));
+        let live = places.clone().try_acquire_owned().unwrap();
+        let returning = places.clone().try_acquire_owned().unwrap();
+        let local = CancellationToken::new();
+        let ended = CancellationToken::new();
+        let grant = mesh_transport::flow::acquire_stream_before(
+            &places,
+            Instant::now() + Duration::from_secs(5),
+            || async {
+                // The TCP driver signals its own end independently of local
+                // cancellation. Inject that end just after the pending poll.
+                let mut stopped = std::pin::pin!(ended.cancelled());
+                assert!(futures_util::poll!(&mut stopped).is_pending());
+                ended.cancel();
+                drop(returning);
+                std::future::pending::<PeerTransportError>().await
+            },
+            || PeerTransportError::Capacity,
+        )
+        .await;
+        assert!(grant.is_ok());
+        assert_eq!(places.available_permits(), 0);
+        assert!(ended.is_cancelled() && !local.is_cancelled());
+        assert!(matches!(
+            after_stream_wait(
+                ClientConnectionPhase::Live,
+                &local,
+                || ended.is_cancelled(),
+                grant
+            ),
+            Err(PeerTransportError::Quic(_))
+        ));
+        assert_eq!(places.available_permits(), 1);
+        drop(live);
+        assert_eq!(places.available_permits(), 2);
+    }
+
     #[tokio::test]
     async fn a_goaway_between_stop_and_grant_returns_only_the_queued_permit() {
         let permits = Arc::new(Semaphore::new(2));
@@ -8176,17 +8290,17 @@ mod tests {
         assert_eq!(permits.available_permits(), 0);
         let phase = published.current();
         assert!(matches!(
-            after_stream_wait(phase, &local, grant),
+            after_stream_wait(phase, &local, || true, grant),
             Err(PeerTransportError::GoAway)
         ));
         assert_eq!(permits.available_permits(), 1);
         assert!(matches!(
-            after_stream_wait(phase, &local, Err(PeerTransportError::Capacity)),
+            after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
             Err(PeerTransportError::GoAway)
         ));
         local.cancel();
         assert!(matches!(
-            after_stream_wait(phase, &local, Err(PeerTransportError::Capacity)),
+            after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
             Err(PeerTransportError::Cancelled)
         ));
         drop(held);
@@ -8229,12 +8343,12 @@ mod tests {
             let phase = published.current();
             assert_eq!(phase.remote_goaway(), concurrent_goaway);
             assert!(matches!(
-                after_stream_wait(phase, &local, grant),
+                after_stream_wait(phase, &local, || true, grant),
                 Err(PeerTransportError::Cancelled)
             ));
             assert_eq!(permits.available_permits(), 1);
             assert!(matches!(
-                after_stream_wait(phase, &local, Err(PeerTransportError::Capacity)),
+                after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
                 Err(PeerTransportError::Cancelled)
             ));
             drop(held);
@@ -8252,7 +8366,7 @@ mod tests {
                     remote_goaway,
                 };
                 assert!(matches!(
-                    after_stream_wait(phase, &local, Err(PeerTransportError::Capacity)),
+                    after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
                     Err(PeerTransportError::Cancelled)
                 ));
             }

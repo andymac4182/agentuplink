@@ -124,6 +124,9 @@ impl PeerWindows {
 /// grant needs no timer or close listener. Only a queued checkout calls
 /// `on_wait`. Its future must report local cancellation and terminal
 /// transport closure. Either takes priority over a simultaneous grant.
+/// The caller must also recheck terminal state after a queued grant, as
+/// the transport can stop between the two polls. A grant at or beyond
+/// the deadline is returned to the semaphore, even on the immediate path.
 /// `capacity` supplies the caller's error for an exhausted deadline or
 /// a closed semaphore. The semaphore belongs to the drain as well as to
 /// checkouts, so a dead connection must not close it to wake this wait.
@@ -138,10 +141,19 @@ where
 {
     use std::{future::poll_fn, pin::pin, task::Poll};
 
+    // timeout_at polls the inner future first. If both are ready when a
+    // waiter resumes, never let the expired place escape to dispatch.
+    let admit = |place| {
+        if tokio::time::Instant::now() >= deadline {
+            Err(capacity())
+        } else {
+            Ok(place)
+        }
+    };
     let mut permit = pin!(permits.clone().acquire_owned());
     let first = poll_fn(|cx| Poll::Ready(permit.as_mut().poll(cx))).await;
     if let Poll::Ready(result) = first {
-        return result.map_err(|_| capacity());
+        return admit(result.map_err(|_| capacity())?);
     }
 
     let mut stop = pin!(on_wait());
@@ -151,7 +163,7 @@ where
             return Poll::Ready(Err(error));
         }
         match checkout.as_mut().poll(cx) {
-            Poll::Ready(Ok(Ok(place))) => Poll::Ready(Ok(place)),
+            Poll::Ready(Ok(Ok(place))) => Poll::Ready(admit(place)),
             Poll::Ready(_) => Poll::Ready(Err(capacity())),
             Poll::Pending => Poll::Pending,
         }
@@ -243,7 +255,7 @@ mod lease_tests {
         let mut cx = Context::from_waker(Waker::noop());
         let mut ready = pin!(acquire_stream_before(
             &places,
-            tokio::time::Instant::now(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
             || -> std::future::Pending<()> { panic!("queued an immediate grant") },
             || (),
         ));
@@ -252,6 +264,28 @@ mod lease_tests {
         };
         assert_eq!(places.available_permits(), 0);
         drop(permit);
+        assert_eq!(places.available_permits(), 1);
+    }
+
+    #[test]
+    fn checkout_race_expired_free_permit_never_reaches_the_caller() {
+        use std::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+        let places = Arc::new(Semaphore::new(1));
+        let mut cx = Context::from_waker(Waker::noop());
+        // A free place does not need a Tokio timer, including on expiry.
+        let mut expired = pin!(acquire_stream_before(
+            &places,
+            tokio::time::Instant::now(),
+            || -> std::future::Pending<()> { panic!("no listener needed") },
+            || (),
+        ));
+        assert!(matches!(
+            expired.as_mut().poll(&mut cx),
+            Poll::Ready(Err(()))
+        ));
         assert_eq!(places.available_permits(), 1);
     }
 
