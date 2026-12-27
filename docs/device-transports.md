@@ -327,6 +327,22 @@ follow_network = true
 * **Not tested yet:** a real laptop between Wi-Fi and a phone, macOS, Windows, and
   a cluster of relays. [The check for a Mac](network-change-check.md) is ready.
 
+### Keep less memory for quiet exits
+
+A TLS connection over TCP keeps a read buffer of 4 KiB from its first byte on, so
+8 KiB for each exit over WebSocket or HTTP/2, however quiet it is. With this
+setting the relay keeps none while nothing moves:
+
+```toml
+# relay.toml, top level
+device_quiet_tls = true
+```
+
+It is off by default. All cryptography and every check stay in rustls. Busy exits
+cost the same processor time in five rounds of 100 KB and of 1 MB each way.
+HTTP/3 has no such buffer, and the listener for T3 Connect doesn't use the setting.
+[Memory for an exit](relay-capacity.md#memory-for-an-exit) has the numbers.
+
 ### Change how TCP connections start
 
 WebSocket and HTTP/2 MASQUE run on TCP. Their opt-in for long links is

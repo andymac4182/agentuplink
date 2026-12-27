@@ -121,6 +121,26 @@ could is not known until the exits run elsewhere (M6-C884). The
 mix the machine moved memory to disk, and small calls to all 20,000 fell to 719
 in the slowest second.
 
+#### Up to which rate this machine holds
+
+20,000 exits of the second mix, 256 bytes each way, six seconds at each rate, on
+one machine with 4 cores that also runs the exits, the callers and Redis. Each
+cell is calls answered, then p50 and p99 in milliseconds.
+
+| Calls a second, spread over all exits | `2a979a55` | `111a15e4` | `b67f9fe4` | `b67f9fe4` again |
+| ---: | --- | --- | --- | --- |
+| 250 | all, 5 and 23 | all, 6 and 31 | all, 6 and 24 | all, 6 and 34 |
+| 500 | all, 8 and 48 | all, 14 and 66 | all, 7 and 45 | all, 9 and 95 |
+| 750 | all, 28 and 106 | all, 18 and 142 | all, 22 and 133 | all, 20 and 89 |
+| 1,000 | 60%, 665 and 1,079 | 72%, 666 and 2,161 | 71%, 628 and 2,298 | all, 1,026 and 1,688 |
+
+The numbers up to 750 say something about the relay. Those at 1,000 are the
+machine's: its four cores were full, the relay had 1.4 to 1.5 of them, and calls
+that waited for a core filled the 128 places for calls. Every version does the
+same there. `scripts/relay-fleet.py` reports the cores in use on the whole
+machine and how long the relay's threads waited for one, so a full machine
+shows in the result.
+
 ### How fast Redis has to save
 
 Redis saves its log to disk before it answers (`appendfsync always`), and a
@@ -229,7 +249,28 @@ Calls that woke all of them within five seconds were all answered. When the
 relay was killed, all came back: after 6 s over WebSocket and HTTP/2, and 31 s
 over the other two, where main at `caf26bc4` took as long.
 
-Where the memory went, for each exit (KiB of heap):
+Later the same night, resident memory from 500 and from 3,500 quiet exits of each
+kind, with new exits, on December 27:
+
+| Transport | At `46381a96` (KiB) | Smaller queues and tasks (KiB) | With `device_quiet_tls` (KiB) |
+| --- | ---: | ---: | ---: |
+| WebSocket | 51 | 41 | 33 |
+| T3 Connect | not measured | 31 | 32, its listener has no such setting |
+| HTTP/2 | not measured | 134 | 127 |
+| HTTP/3 | not measured | 81 | has no such buffers |
+
+20,000 exits of the second mix took 1,484, 1,312 and 1,271 MiB, and 9,500 over
+WebSocket alone 502 MiB at `46381a96` and 343 with the setting. No exit was lost,
+and all 750 calls a second were answered in each run, half of them within 6 ms.
+
+What changed: an exit no longer sends the certificate of its own root, which the
+relay has anyway, 11 KiB for the two connections of a WebSocket or HTTP/2 exit.
+Queues between the relay's tasks hold one pointer for each message. The task of
+a socket on which nothing has moved for half a second to a second holds only its wait.
+[`device_quiet_tls`](device-transports.md#keep-less-memory-for-quiet-exits) is off
+by default.
+
+Where the memory went at the first measurement, for each exit (KiB of heap):
 
 | What | WebSocket | T3 Connect | HTTP/2 | HTTP/3 | Now |
 | --- | ---: | ---: | ---: | ---: | --- |
