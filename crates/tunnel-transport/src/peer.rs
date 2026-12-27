@@ -249,6 +249,7 @@ impl PeerTransportLimits {
             || self.max_connection_body_bytes == 0
             || self.max_connections == 0
             || self.max_streams_per_connection == 0
+            || (self.spread && self.max_streams_per_connection == 1)
             || self.max_destinations == 0
             || self.max_header_bytes == 0
             || self.stream_window_bytes == 0
@@ -358,6 +359,9 @@ impl PeerTransportLimits {
     /// two for as long as it is open.  One connection has too few for the
     /// devices of a large relay.  Every connection keeps the bounds it was
     /// agreed with, so `links` bounds what all of them can hold.
+    ///
+    /// Spreading requires at least two streams per connection. One
+    /// stays available for a probe even when requests fill the others.
     #[must_use]
     pub fn spreading_over(mut self, links: usize) -> Self {
         self.max_connections = links;
@@ -3127,6 +3131,13 @@ impl std::task::Wake for DialChanged {
 }
 
 impl DialSlot {
+    fn waiting(&self) -> usize {
+        match self {
+            Self::Dialing { waiters, .. } => waiters.len() + 1,
+            Self::Idle => 0,
+        }
+    }
+
     fn refresh_full_dial(&mut self, room: usize) {
         let Self::Dialing {
             waiters, changed, ..
@@ -3224,6 +3235,61 @@ enum Served {
     TurnAbandoned,
 }
 
+/// One owned slot per destination. Only secondary links can be retired
+/// by another peer's checkout. Keep them separate so a busy peer does
+/// not force every checkout to scan every primary.
+#[derive(Default)]
+struct DialDirectory {
+    primary: HashMap<PeerDestination, DialSlot>,
+    secondary: HashMap<PeerDestination, DialSlot>,
+    /// If both classes keep completing, alternate which is observed first.
+    secondary_first: bool,
+}
+
+impl DialDirectory {
+    fn table_mut(&mut self, link: usize) -> &mut HashMap<PeerDestination, DialSlot> {
+        if link == 0 {
+            &mut self.primary
+        } else {
+            &mut self.secondary
+        }
+    }
+
+    fn get(&self, key: &PeerDestination) -> Option<&DialSlot> {
+        if key.link == 0 {
+            self.primary.get(key)
+        } else {
+            self.secondary.get(key)
+        }
+    }
+
+    fn get_mut(&mut self, key: &PeerDestination) -> Option<&mut DialSlot> {
+        self.table_mut(key.link).get_mut(key)
+    }
+
+    fn insert(&mut self, key: PeerDestination, slot: DialSlot) -> Option<DialSlot> {
+        self.table_mut(key.link).insert(key, slot)
+    }
+
+    fn remove(&mut self, key: &PeerDestination) -> Option<DialSlot> {
+        self.table_mut(key.link).remove(key)
+    }
+
+    fn len(&self) -> usize {
+        self.primary.len() + self.secondary.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.primary.is_empty() && self.secondary.is_empty()
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &DialSlot> {
+        self.primary.values().chain(self.secondary.values())
+    }
+}
+
 /// Everything a client's pool task owns.
 struct PeerPool {
     limits: PeerTransportLimits,
@@ -3232,7 +3298,7 @@ struct PeerPool {
     /// One usable connection per destination.
     connections: HashMap<PeerDestination, Arc<ClientConnection>>,
     /// One slot per admitted destination; see [`DialSlot`].
-    dials: HashMap<PeerDestination, DialSlot>,
+    dials: DialDirectory,
     /// Only Dialing slots have an outcome to poll. The actor owns every
     /// transition, including a cancelled turn immediately granted again.
     active_dials: usize,
@@ -3270,7 +3336,7 @@ impl PeerPool {
             limits,
             cancel,
             connections: HashMap::new(),
-            dials: HashMap::new(),
+            dials: DialDirectory::default(),
             active_dials: 0,
             draining: Vec::new(),
             draining_view,
@@ -3352,24 +3418,19 @@ impl PeerPool {
     /// Admit one checkout: answer it now when its destination has no dial in
     /// flight, queue it behind the turn that is, or refuse a destination
     /// beyond the pool bound.
-    fn checkout(&mut self, destination: PeerDestination, spread: bool, waiter: CheckoutWaiter) {
+    fn checkout(&mut self, mut destination: PeerDestination, spread: bool, waiter: CheckoutWaiter) {
         if self.limits.spread
             && let Some(identity) = &waiter.local_identity
         {
             self.drain_superseded_links(identity.generation());
         }
-        let destination = if spread {
-            self.prepare_links(&destination);
-            match self.link_with_room(&destination) {
-                Some(link) => destination.on_link(link),
-                None => {
-                    let _ = waiter.reply.send(Err(PeerTransportError::Capacity));
-                    return;
-                }
-            }
-        } else {
-            destination
-        };
+        if spread {
+            let Some(link) = self.choose_link(&mut destination) else {
+                let _ = waiter.reply.send(Err(PeerTransportError::Capacity));
+                return;
+            };
+            destination = destination.on_link(link);
+        }
         let existing = match self.dials.get_mut(&destination) {
             Some(DialSlot::Dialing {
                 waiters, changed, ..
@@ -3454,20 +3515,55 @@ impl PeerPool {
             - (self.limits.max_streams_per_connection / 16).max(1)
     }
 
+    fn choose_link(&mut self, destination: &mut PeerDestination) -> Option<usize> {
+        if self.dials.secondary.is_empty() && destination.link == 0 {
+            // Without secondary links, nothing else can need retirement
+            // or match this destination. The probe always uses link zero,
+            // even when it is silent. A new primary still pays admission.
+            let room = self.link_capacity();
+            let Some(slot) = self.dials.get_mut(destination) else {
+                return Some(0);
+            };
+            slot.refresh_full_dial(room);
+            let waiting = slot.waiting();
+            if waiting + self.carried(destination) < room {
+                return Some(0);
+            }
+            return self.can_add_secondary().then_some(1);
+        }
+        // The incoming key is owned by checkout. Borrow its name for
+        // the primary lookup, then restore the requested link before
+        // checking silence. A previous secondary may be requested again.
+        let requested = std::mem::take(&mut destination.link);
+        let waiting = self.prepare_links(destination);
+        destination.link = requested;
+        let allow_silent = self.link_is_silent(destination);
+        destination.link = 0;
+        let selected = self.select_prepared(destination, waiting, allow_silent);
+        destination.link = requested;
+        selected
+    }
+
     /// Retire ended secondary links and verify any apparently full dials
     /// for this peer before charging another link to the pool.
-    fn prepare_links(&mut self, requested: &PeerDestination) {
+    /// Return the primary's queued demand after refreshing it. Only this
+    /// actor changes the queue. The stream and handle counts stay live.
+    fn prepare_links(&mut self, requested: &PeerDestination) -> Option<usize> {
         let room = self.link_capacity();
+        debug_assert_eq!(requested.link, 0);
+        let waiting = self.dials.primary.get_mut(requested).map(|slot| {
+            slot.refresh_full_dial(room);
+            slot.waiting()
+        });
         let connections = &mut self.connections;
-        self.dials.retain(|destination, slot| {
+        self.dials.secondary.retain(|destination, slot| {
             if matches!(slot, DialSlot::Dialing { .. })
                 && destination.address == requested.address
                 && destination.server_name == requested.server_name
             {
                 slot.refresh_full_dial(room);
             }
-            let ended = destination.link > 0
-                && matches!(slot, DialSlot::Idle)
+            let ended = matches!(slot, DialSlot::Idle)
                 && connections
                     .get(destination)
                     .is_none_or(|it| it.connection.is_closed());
@@ -3476,52 +3572,110 @@ impl PeerPool {
             }
             !ended
         });
+        waiting
+    }
+
+    fn link_is_silent(&self, destination: &PeerDestination) -> bool {
+        self.connections
+            .get(destination)
+            .is_some_and(|it| it.is_silent())
+    }
+
+    #[cfg(test)]
+    fn link_with_room(&self, destination: &PeerDestination) -> Option<usize> {
+        let primary = self.dials.primary.get(destination).map(DialSlot::waiting);
+        self.select_prepared(destination, primary, self.link_is_silent(destination))
     }
 
     /// The first link to a destination that has room for one more request, or
     /// the number of a new one.  `None` when there can be none.
-    fn link_with_room(&self, destination: &PeerDestination) -> Option<usize> {
+    fn select_prepared(
+        &self,
+        destination: &PeerDestination,
+        primary: Option<usize>,
+        allow_silent: bool,
+    ) -> Option<usize> {
+        const INLINE_LINKS: usize = 2048;
         // On every link some streams stay free: on the first for the probe,
         // and on the others for what `Self::used` can't see yet.
         let room = self.link_capacity();
-        let same = |other: &PeerDestination| {
-            #[cfg(test)]
-            steps::count(1, 0);
-            other.address == destination.address && other.server_name == destination.server_name
+        // A usable primary always wins. Read live credits now, after
+        // the requested link's silence check, without looking up its
+        // dial slot again or scanning for a better secondary.
+        if let Some(waiting) = primary
+            && waiting + self.carried(destination) < room
+            && (allow_silent || !self.link_is_silent(destination))
+        {
+            return Some(0);
+        }
+        let links = || {
+            self.dials.secondary.iter().filter(|(other, _)| {
+                #[cfg(test)]
+                steps::count(1, 0);
+                other.address == destination.address && other.server_name == destination.server_name
+            })
         };
-        let links = || self.dials.keys().filter(|it| same(it));
-        // While the first one is silent, the peer is, and the request hears
-        // so at once. Once that has been replaced, so are the others.
-        let silent = |it: &PeerDestination| {
-            let connection = self.connections.get(it);
-            connection.is_some_and(|connection| connection.is_silent())
-        };
-        let all = silent(destination);
-        // Only what would be the answer is looked at closely.
-        let with_room = links().fold(None, |first, it| {
-            let sooner = first.is_none_or(|first| it.link < first);
-            if sooner && self.used(it) < room && (all || !silent(it)) {
-                Some(it.link)
-            } else {
-                first
+        // The first 2,048 links fit in 256 bytes. Only a full bitmap
+        // can require another scan to find a free link.
+        let mut occupied = [0_u64; INLINE_LINKS / 64];
+        occupied[0] = 1;
+        let mut count = 0;
+        let mut first = None;
+        for (link, slot) in links() {
+            if first.is_some_and(|earlier| earlier < link.link) {
+                continue;
             }
-        });
-        if with_room.is_some() {
-            return with_room;
+            #[cfg(test)]
+            steps::count(0, 1);
+            let waiting = slot.waiting();
+            if waiting < room
+                && waiting + self.carried(link) < room
+                && (allow_silent || !self.link_is_silent(link))
+            {
+                if link.link == 1 {
+                    return Some(1);
+                }
+                first = Some(link.link);
+                continue;
+            }
+            count += 1;
+            if let Some(word) = occupied.get_mut(link.link / 64) {
+                *word |= 1_u64 << (link.link % 64);
+            }
         }
-        // The last eighth is for first links and for replaced ones.
-        let most = self.limits.max_connections - self.limits.kept_back();
-        let further = self.dials.len() < most && self.permits_taken() < self.limits.max_connections;
-        if !further {
-            return links().all(|it| it.link > 0).then_some(0);
+        if first.is_some() {
+            return first;
         }
-        let mut taken = vec![false; links().count() + 1];
-        for link in links() {
+        if primary.is_none() {
+            return Some(0);
+        }
+        if !self.can_add_secondary() {
+            return None;
+        }
+        for (index, word) in occupied.into_iter().enumerate() {
+            if word != u64::MAX {
+                return Some(index * 64 + word.trailing_ones() as usize);
+            }
+        }
+        if count < INLINE_LINKS {
+            return Some(INLINE_LINKS);
+        }
+        // The first gap cannot exceed the number of links. Sparse
+        // high link numbers never determine the size of this table.
+        let mut taken = vec![false; count + 2];
+        taken[0] = true;
+        for (link, _) in links() {
             if let Some(taken) = taken.get_mut(link.link) {
                 *taken = true;
             }
         }
         taken.iter().position(|taken| !taken)
+    }
+
+    fn can_add_secondary(&self) -> bool {
+        // The last eighth is for first links and for replaced ones.
+        let most = self.limits.max_connections - self.limits.kept_back();
+        self.dials.len() < most && self.permits_taken() < self.limits.max_connections
     }
 
     /// The connections there are, are being dialed, or are draining.
@@ -3539,16 +3693,16 @@ impl PeerPool {
     fn used(&self, link: &PeerDestination) -> usize {
         #[cfg(test)]
         steps::count(0, 1);
-        let waiting = match self.dials.get(link) {
-            Some(DialSlot::Dialing { waiters, .. }) => waiters.len() + 1,
-            Some(DialSlot::Idle) | None => 0,
-        };
-        let carried = self.connections.get(link).map_or(0, |connection| {
+        let waiting = self.dials.get(link).map_or(0, DialSlot::waiting);
+        waiting + self.carried(link)
+    }
+
+    fn carried(&self, link: &PeerDestination) -> usize {
+        self.connections.get(link).map_or(0, |connection| {
             let free = connection.stream_permits.available_permits();
             let handed_out = connection.handles.load(Ordering::Acquire);
             self.limits.max_streams_per_connection - free + handed_out
-        });
-        waiting + carried
+        })
     }
 
     /// A dial turn ended: pool what it dialed, then answer the waiters.
@@ -3878,10 +4032,18 @@ impl PeerPool {
             if self.active_dials == 0 {
                 return std::task::Poll::Pending;
             }
-            for (destination, slot) in &mut self.dials {
+            let primaries = self.dials.primary.iter_mut();
+            let secondaries = self.dials.secondary.iter_mut();
+            let (first, second) = if self.dials.secondary_first {
+                (secondaries, primaries)
+            } else {
+                (primaries, secondaries)
+            };
+            for (destination, slot) in first.chain(second) {
                 if let DialSlot::Dialing { outcome, .. } = slot
                     && let std::task::Poll::Ready(result) = Pin::new(outcome).poll(context)
                 {
+                    self.dials.secondary_first = destination.link == 0;
                     return std::task::Poll::Ready((destination.clone(), result.ok()));
                 }
             }
@@ -4115,7 +4277,7 @@ impl PeerClient {
         if !self.limits.spread {
             return false;
         }
-        let destination = destination.clone();
+        let destination = destination.clone().on_link(0);
         self.ask_pool(|reply| PoolCommand::Get { destination, reply })
             .await
             .flatten()
@@ -6617,6 +6779,24 @@ mod tests {
     }
 
     #[test]
+    fn spreading_needs_room_for_both_requests_and_the_probe() {
+        let one = PeerTransportLimits {
+            max_streams_per_connection: 1,
+            ..PeerTransportLimits::default()
+        };
+        assert!(one.validate().is_ok());
+        for links in [1, 8] {
+            let mut spread = one.clone().spreading_over(links);
+            assert!(matches!(
+                spread.validate(),
+                Err(PeerTransportError::InvalidLimits)
+            ));
+            spread.max_streams_per_connection = 2;
+            assert!(spread.validate().is_ok());
+        }
+    }
+
+    #[test]
     fn limits_are_explicit_and_bounded() {
         let defaults = PeerTransportLimits::default();
         assert!(defaults.validate().is_ok());
@@ -6834,6 +7014,175 @@ mod tests {
                 .count(),
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn dial_pool_reuses_cancelled_holes_beyond_an_inline_bitmap() {
+        const GAPS: &[usize] = &[
+            0, 1, 31, 63, 64, 65, 127, 447, 448, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049,
+        ];
+        let mut pool = dial_pool(4096);
+        pool.limits.max_connections = 4096;
+        pool.limits.max_streams_per_connection = 2;
+        let base = PeerDestination::new("127.0.0.1:32".parse().unwrap(), "peer.test");
+        let mut requested = base.clone().on_link(usize::MAX);
+        let original = requested.clone();
+        let name = requested.server_name.as_ptr();
+        let mut owners = Vec::new();
+        for index in 0..=2050 {
+            if GAPS.contains(&index) {
+                assert_eq!(pool.choose_link(&mut requested), Some(index));
+            }
+            let key = base.clone().on_link(index);
+            owners.push(granted_turn(&mut checkout(&mut pool, &key)));
+            assert!(owners[index].is_some());
+        }
+        // Very high link numbers must not choose the size of a temporary table.
+        let _sparse = granted_turn(&mut checkout(&mut pool, &requested)).unwrap();
+        // Other peers may be using exactly the link numbers we retire.
+        let same_address = PeerDestination::new(base.address, "other.test").on_link(2048);
+        let same_name =
+            PeerDestination::new("127.0.0.1:33".parse().unwrap(), "peer.test").on_link(2049);
+        let _other_name = granted_turn(&mut checkout(&mut pool, &same_address)).unwrap();
+        let _other_address = granted_turn(&mut checkout(&mut pool, &same_name)).unwrap();
+        for &gap in GAPS {
+            drop(owners[gap].take().unwrap());
+            observe_ended_turn(&mut pool).await;
+            assert_eq!(pool.choose_link(&mut requested), Some(gap));
+            assert_eq!(requested, original);
+            assert_eq!(requested.server_name.as_ptr(), name);
+            pool.limits.max_connections = pool.dials.len();
+            assert_eq!(pool.choose_link(&mut requested), (gap == 0).then_some(0));
+            pool.limits.max_connections = 4096;
+            let key = base.clone().on_link(gap);
+            owners[gap] = Some(granted_turn(&mut checkout(&mut pool, &key)).unwrap());
+            assert_active_dials(&pool, owners.len() + 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_pool_ready_primary_and_secondary_regrants_take_turns() {
+        const DEPTH: usize = 12;
+        let mut pool = dial_pool(2);
+        let dst = PeerDestination::new("127.0.0.1:25".parse().unwrap(), "peer.test");
+        let mut owners = Vec::new();
+        let mut lines = [
+            std::collections::VecDeque::new(),
+            std::collections::VecDeque::new(),
+        ];
+        for (index, line) in lines.iter_mut().enumerate() {
+            let to = dst.clone().on_link(index);
+            owners.push(granted_turn(&mut checkout(&mut pool, &to)).unwrap());
+            for _ in 0..DEPTH {
+                line.push_back(checkout(&mut pool, &to));
+            }
+        }
+        // Every regrant is abandoned immediately, so both classes always
+        // have a ready completion until the final pair is processed.
+        drop(owners);
+        let mut last = None;
+        for _ in 0..2 * (DEPTH + 1) {
+            let (to, outcome) = timeout(Duration::from_secs(5), pool.turn_ended())
+                .await
+                .unwrap();
+            assert!(outcome.is_none());
+            let link = to.link;
+            assert_ne!(last, Some(link), "another ready link class was skipped");
+            last = Some(link);
+            pool.finish_turn(to, outcome);
+            if let Some(mut follower) = lines[link].pop_front() {
+                drop(granted_turn(&mut follower).expect("wrong waiter advanced"));
+            }
+        }
+        assert!(lines.iter().all(|line| line.is_empty()));
+        assert!(pool.dials.is_empty());
+        assert_active_dials(&pool, 0);
+    }
+
+    #[tokio::test]
+    async fn dial_pool_nonzero_uses_the_refreshed_primary_count() {
+        let mut pool = dial_pool(8);
+        pool.limits.max_connections = 8;
+        pool.limits.max_streams_per_connection = 8;
+        let key = PeerDestination::new("127.0.0.1:31".parse().unwrap(), "peer.test");
+        let mut secondary = key.clone().on_link(1);
+        let owner = granted_turn(&mut checkout(&mut pool, &key)).unwrap();
+        let mut line = (0..6)
+            .map(|_| checkout(&mut pool, &key))
+            .collect::<Vec<_>>();
+        assert_eq!(pool.choose_link(&mut secondary), Some(1));
+        drop(line.remove(2));
+        assert_eq!(pool.choose_link(&mut secondary), Some(0));
+        assert_eq!(secondary.link, 1);
+        drop(line);
+        drop(owner);
+        observe_ended_turn(&mut pool).await;
+        assert!(pool.dials.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dial_pool_nonzero_lookup_preserves_input_and_skips_other_primaries() {
+        let mut pool = dial_pool(256);
+        for port in 1..=128 {
+            let key = PeerDestination::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                "peer.test",
+            );
+            pool.dials.insert(key, DialSlot::Idle);
+        }
+        for port in [1, 127, 129] {
+            let mut requested = PeerDestination::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                "peer.test",
+            )
+            .on_link(13);
+            let original = requested.clone();
+            let name = requested.server_name.as_ptr();
+            steps::take();
+            assert_eq!(pool.choose_link(&mut requested), Some(0));
+            let (comparisons, _) = steps::take();
+            assert_eq!(comparisons, 0);
+            assert_eq!(requested, original);
+            assert_eq!(requested.server_name.as_ptr(), name);
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_pool_scans_secondary_links_without_losing_pending_turns() {
+        let mut pool = dial_pool(16);
+        pool.limits.max_streams_per_connection = 8;
+        pool.limits.max_connections = 16;
+        let mut primary = PeerDestination::new("127.0.0.1:14".parse().unwrap(), "peer.test");
+        let mut extra = primary.clone().on_link(1);
+        let mut unrelated = PeerDestination::new("127.0.0.1:15".parse().unwrap(), "other.test");
+        let stale = unrelated.clone().on_link(2);
+        let active = unrelated.clone().on_link(3);
+        pool.dials.insert(primary.clone(), DialSlot::Idle);
+        pool.dials.insert(extra.clone(), DialSlot::Idle);
+        pool.dials.insert(stale.clone(), DialSlot::Idle);
+        let owner = granted_turn(&mut checkout(&mut pool, &active)).unwrap();
+        let mut follower = checkout(&mut pool, &active);
+        assert_eq!(pool.dials.len(), 4);
+        assert_eq!(pool.choose_link(&mut primary), Some(0));
+        assert!(pool.dials.get(&extra).is_none());
+        assert!(pool.dials.get(&stale).is_none());
+        assert_eq!(pool.dials.len(), 2);
+        assert_eq!(pool.used(&active), 2);
+        // A nonzero requested link must still see the actual primary,
+        // and a missing primary must leave its surviving sibling usable.
+        assert_eq!(pool.choose_link(&mut extra), Some(0));
+        assert_eq!(pool.choose_link(&mut unrelated), Some(3));
+        drop(owner);
+        observe_ended_turn(&mut pool).await;
+        assert_eq!(pool.dials.secondary.len(), 1);
+        assert_eq!(pool.used(&active), 1);
+        let turn = granted_turn(&mut follower).expect("secondary waiter");
+        drop(turn);
+        observe_ended_turn(&mut pool).await;
+        assert!(pool.dials.secondary.is_empty());
+        assert_eq!(pool.dials.len(), 1);
+        assert_eq!(pool.choose_link(&mut unrelated), Some(0));
+        assert_active_dials(&pool, 0);
     }
 
     #[tokio::test]

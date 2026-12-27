@@ -1442,6 +1442,42 @@ fn small_links(links: usize) -> PeerTransportLimits {
     .spreading_over(links)
 }
 
+/// A request handle remembers its exact link. Peer readiness follows the
+/// primary even if that handle came from a different connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_secondary_handle_checks_readiness_on_the_first_link() -> TestResult {
+    let pki = FixturePki::new();
+    let client_leaf = pki.issue_peer("ready-client");
+    let server_leaf = pki.issue_peer("ready-server");
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 2,
+        ..small_links(2)
+    };
+    let server = Server::start(&pki, &server_leaf, &client_leaf, &limits);
+    let client = client(&pki, &client_leaf, &server_leaf, &limits);
+    let primary = PeerDestination::new(server.address, SERVER_NAME);
+    let (_, first) = hold(&client, &primary, QUIET_PATH).await?;
+    let (secondary, other) = hold(&client, &primary, QUIET_PATH).await?;
+    assert_ne!(primary, secondary);
+    assert!(client.first_link_answers(&secondary).await);
+
+    drop(first);
+    client.close_peer(&primary).await?;
+    assert!(client.pool_stats_for(&secondary).await.is_some());
+    assert!(client.pool_stats_for(&primary).await.is_none());
+    let without_primary = client.first_link_answers(&secondary).await;
+
+    drop(other);
+    client.close_peer(&secondary).await?;
+    echo("primary only", client.connect(primary.clone()).await?).await?;
+    assert!(client.pool_stats_for(&secondary).await.is_none());
+    assert!(client.first_link_answers(&primary).await);
+    let without_secondary = client.first_link_answers(&secondary).await;
+    let _ = client.shutdown().await;
+    assert_eq!((without_primary, without_secondary), (false, true));
+    Ok(())
+}
+
 /// M7-C223: the relays that ask for more and more links leave room for the
 /// first one of every other relay, and what is refused is told at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

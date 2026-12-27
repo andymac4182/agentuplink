@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-27T14:11:02+10:00
+Last updated: 2026-12-27T14:14:23+10:00
 Last updated: 2026-12-27T07:48:37+10:00
 Last updated: 2026-12-27T07:35:23+10:00
 
@@ -5763,3 +5763,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-27T13:44:16+10:00 | PERF-04 | retained frame | The new loopback case holds a byte through a second exchange and both stream half-drop orders. The byte charge survives until final transfer or last shared clone, and both stream places return. Passed on the real HTTP/3 peer client. |
 | 2026-12-27T14:05:32+10:00 | PERF-06 | display reads | Codex changed only T3 activity display to one pipelined HVALS per environment, consuming arrays in place. Trimming still reads the field names with HGETALL and compares original raw values. Five focused cases, three live Redis cases and T3 Clippy passed on macOS. The isolated eight-environment × 256-row request and decode fixture used 1,471,760 vs 2,064,288 requested heap bytes and 19.58M vs 24.49M instructions. Display no longer fetches or validates unused field names. |
 | 2026-12-27T14:11:02+10:00 | PERF-04 | body framing | Codex reproduced premature EOF after an empty HTTP/3 DATA frame with delayed bytes, a long burst and a real loopback upload. Request and response reads now skip empty DATA inside the existing 64-step decoder budget. Header and control frame readers retain their original sequence checks. All 269 isolated h3 tests passed including the new bidirectional exchange, plus warm and distant peer probes with simulated RTTs from 0 to 200 ms. |
+| 2026-12-27T14:14:23+10:00 | PERF-04 | link selection | Codex split primary and secondary dial slots, alternated completion polling, reused owned destination names and found the lowest free link with a 2,048-bit stack bitmap. A full 2,048-link selector took 24.08 vs 36.75 µs against the 512-bit candidate, with no heap allocations. One ready secondary took 67.9 vs 63.7 ns. Wider sparse pools keep the bounded fallback. Includes cancellation, name and address isolation, and retirement cases. |
+| 2026-12-27T14:14:23+10:00 | PERF-04 | readiness | A secondary handle now probes link zero for first-link readiness. Spreading rejects a one-stream budget because it reserves probe room. Ordinary one-stream connections remain valid. Focused peer tests, including retained chunks, carriers, liveness, stalls and the benchmark, passed 192 cases with 5 manual cases skipped. The two delayed echo probes passed separately. |
