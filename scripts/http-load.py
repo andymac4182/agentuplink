@@ -769,6 +769,8 @@ def delayed_tunnel(layout, rtt_ms, transport="websocket"):
 @contextmanager
 def delayed_catalog(layout, rtt_ms):
     """Delay the relay's TLS connections only. Keep probes and INFO direct."""
+    path = layout.root / "relay/relay.toml"
+    demo.prepare._write(path, path.read_text() + "\n[rotation]\ninterval_seconds = 36\nhandshake_timeout_seconds = 8\noverlap_seconds = 20\n", 0o600)
     if not rtt_ms:
         yield
         return

@@ -26,7 +26,7 @@ ONE_WAY_MS = {"direct": 0, "close": 1}  # Every other link has 100.
 CALLER_MODES = ("far", "close")
 SUITES = (*SMOKE_LINKS, "post", "concurrency", "tcp", "tcp-limits", "wide", "edge", "rotate",
           "wide-rotate", "access", "loss", "h3", "h3-rotate", "far", "far-bulk", "far-cold",
-          "far-rotate", "zstd", "zstd-smoke")
+          "far-rotate", "far-turn", "zstd", "zstd-smoke")
 SOURCES = (
     "scripts/http-load.py", "scripts/http-load.cjs", "scripts/http-load-metrics.cjs",
     "scripts/http-load-report.cjs", "scripts/http-load-origin.cjs", "scripts/http-load-demo.cjs",
@@ -181,6 +181,9 @@ def plan(suite: str) -> list[tuple[str, list[Trial]]]:
         if suite == "far-rotate":
             args = SMALL + calls("medium", 512, 335, 128, 1050, 8) + RAMP + ["--require-rotation"]
             return [("far", series(suite, TRANSPORTS[:2], args))]
+        if suite == "far-turn":
+            args = SMALL + calls("medium", 512, 45, 128, 1050, 8) + RAMP
+            return [("far", series(suite, TRANSPORTS[:1], args))]
         if suite == "far-cold":
             # Full load from the first second, on connections that have not
             # ramped up yet.
