@@ -272,60 +272,8 @@ async fn an_apps_requests_go_to_the_manager_with_who_asks() {
     std::fs::remove_file(file).expect("remove");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn a_cloud_machine_link_is_visible_before_its_first_open_can_succeed() {
-    for wait in [false, true] {
-        let (manager, address) = Manager::start().await;
-        manager.answers(StatusCode::NO_CONTENT, Value::Null);
-        let file = secret();
-        let extra = if wait { "wait_for_ready = true" } else { "" };
-        let deployment = Deployment::with_machine_settings(&file, Some(address), extra).await;
-        deployment.add("home", ADMINS).await;
-        let home = deployment.tenant("home");
-        let session = home.session("ann").await;
-        let account = home.account(&session).await;
-        let app = App::sign_in(&home, &session, "t3-web", WEB_SCOPES).await;
-        let host = Host::start(&home.relay_url).await;
-        let pass = machine_pass(SECRET, &home.relay_url, &account, MACHINE, 60);
-        let asked = ask(&home, &host, &pass).await.ok();
-        assert_eq!(manager.next().await.body["environmentId"], ENVIRONMENT_ID);
-        assert_eq!(environments(&home, &session).await, 0);
-        let linked = finish(&home, &host, &asked).await;
-        assert_eq!(environments(&home, &session).await, 1);
-        assert_eq!(app.status(&home).await["endpointFailure"], "tunnel_down");
-
-        let path = format!("/v1/environments/{ENVIRONMENT_ID}/connect");
-        let open = || app.call(&home, "POST", &path, json!({}));
-        if !wait {
-            // Reproduce step 6 deterministically by withholding the connector.
-            let error = open().await.refused(502);
-            assert_eq!(error["_tag"], "RelayEnvironmentEndpointUnavailableError");
-            assert_eq!(error["reason"], "endpoint_request_failed");
-            assert_eq!(error["endpointFailure"], "tunnel_down");
-        }
-        assert_eq!(*host.calls.borrow(), (0, 0));
-        let start = async {
-            let connector = crate::links::connector(&home, &linked);
-            connector.ready().await;
-            connector
-        };
-        let (result, connector) = if wait {
-            // One client request, concurrent with startup. The unit test
-            // controls the exact offline -> online sequence on a paused clock.
-            tokio::join!(biased; open(), start)
-        } else {
-            let connector = start.await;
-            (open().await, connector)
-        };
-        assert_eq!(result.ok()["credential"], "minted");
-        assert_eq!(*host.calls.borrow(), (u32::from(wait), 1));
-        connector.stop().await;
-        host.stop();
-        deployment.stop().await;
-        std::fs::remove_file(file).expect("remove");
-    }
-}
+#[path = "first_open.rs"]
+mod first_open;
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]

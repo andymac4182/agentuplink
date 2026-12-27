@@ -51,17 +51,44 @@ a missing tunnel, an unreachable origin, then a signed health success at
 the boundary of the polling code. They also cover time consumed before
 readiness, a response tied with the deadline, an overdue wakeup, expired
 access, cancellation, invalid answers and a bounded wait. The
-[socket test](../crates/tunnel-relay/tests/public/machines.rs)
-holds the connector back until both lists show the machine, checks the default
-502 response and counts health and mint calls on the host with the option off
-and on. It uses a synthetic host. Run it against a dedicated disposable
-loopback Redis only, with `TUNNEL_CATALOG_REDIS_URL` set to that instance.
+[socket tests](../crates/tunnel-relay/tests/public/first_open.rs) exercise a
+cold device without first visiting its status or endpoint. The default case
+requires a 502 before starting the connector. With readiness enabled, a local
+trace subscriber must see the first offline probe before the test registers a
+new port on the same device and starts its connector. After a successful
+connect, a synthetic WebSocket host requires the credential from that response.
+It checks the subject of each probe and mint and counts both operations.
+
+Separate tests hold the health reply until the test has transferred the link,
+signed out the account or removed the calling device. Each requires zero
+mints. A delayed successful reply allows one mint. An interrupted response
+body after issuance must fail that request without another mint. The
+WebSocket check uses a synthetic host contract. Only the pinned browser
+trial can check the fork's own retries and authorization sequence.
+
+Use a dedicated disposable loopback Redis only, with
+`TUNNEL_CATALOG_REDIS_URL` set to that instance. Leave
+`T3_CONNECT_TEST_DEVICE_RETURN` unset on this branch alone.
 
 ```sh
 cargo test --locked -p tunnel-public --lib waiting_for_a_cloud_machine_is_opt_in
 cargo test --locked -p t3-connect --lib environment::tests
-cargo test --locked -p tunnel-relay --test public -- --ignored --exact machines::a_cloud_machine_link_is_visible_before_its_first_open_can_succeed
-T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored --exact machines::a_cloud_machine_link_is_visible_before_its_first_open_can_succeed
+cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
+T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
+```
+
+On a combined build with item 7, run the two commands above and the two below.
+The first-Open test switches machine readiness off and on in each mode. The
+additional runs set `[public.http_forward] device_return_seconds = 1` and
+advance the test relay's clock past startup before adding the tenant. Thus an
+unknown machine cannot rely on the relay's grace period. A return hint must
+not replace signed health or reset the five-second cutoff. The separate
+two-relay test with delayed data attachment is still required for remote
+ownership. This branch does not implement device return.
+
+```sh
+T3_CONNECT_TEST_DEVICE_RETURN=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
+T3_CONNECT_TEST_DEVICE_RETURN=1 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored machines::first_open::
 ```
 
 These Rust checks await execution. They do not replace the

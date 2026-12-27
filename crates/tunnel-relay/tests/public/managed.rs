@@ -29,12 +29,12 @@ impl Deployment {
         tokens.collect()
     }
 
-    async fn device_token(&self, label: &str, name: &str) -> String {
+    pub(super) async fn device_token(&self, label: &str, name: &str) -> String {
         self.device_tokens(label, &[name]).await.remove(0)
     }
 }
 
-async fn enroll(tenant: &Tenant<'_>, session: &str, key: &Dpop, token: &str) -> Answer {
+pub(super) async fn enroll(tenant: &Tenant<'_>, session: &str, key: &Dpop, token: &str) -> Answer {
     let url = format!("{}{PATH}", tenant.relay_url);
     let request = Request::post(PATH)
         .header("authorization", format!("Bearer {session}"))

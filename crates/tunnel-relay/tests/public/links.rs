@@ -70,7 +70,16 @@ pub struct App {
 
 impl App {
     pub async fn sign_in(tenant: &Tenant<'_>, session: &str, client: &str, scope: &str) -> Self {
-        let key = Dpop::new();
+        Self::sign_in_with(tenant, session, client, scope, Dpop::new()).await
+    }
+
+    pub(super) async fn sign_in_with(
+        tenant: &Tenant<'_>,
+        session: &str,
+        client: &str,
+        scope: &str,
+        key: Dpop,
+    ) -> Self {
         let answer = Self::exchange(tenant, session, client, scope, &key).await;
         let answer = answer.ok();
         assert_eq!(answer["token_type"], "DPoP");
