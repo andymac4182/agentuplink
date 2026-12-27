@@ -6,6 +6,7 @@ use std::{
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use aws_lc_rs::{
@@ -24,7 +25,10 @@ use rustls::{
     crypto::WebPkiSupportedAlgorithms,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    sync::watch,
+};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tunnel_connector::TICKET_HEADER;
@@ -43,6 +47,11 @@ pub type Body = BoxBody<Bytes, io::Error>;
 
 /// A TLS record and its head fit twice.
 const COPY: usize = 34 * 1024;
+
+/// A link that dies without a word, as when a phone changes networks, is only
+/// seen by asking.
+const PING_INTERVAL: Duration = Duration::from_secs(15);
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// An app's own key.
 pub struct AppKey(EcdsaKeyPair);
@@ -166,9 +175,50 @@ impl ServerCertVerifier for Known {
 pub struct Connection {
     pub http: SendRequest<Body>,
     answered: Arc<OnceLock<Answer>>,
+    progress: watch::Receiver<Progress>,
+}
+
+/// How far the machine has come with its first bytes.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Progress {
+    Opening,
+    LetIn,
+    /// It has also said that it takes WebSockets.
+    Whole,
 }
 
 impl Connection {
+    #[must_use]
+    pub fn is_let_in(&self) -> bool {
+        matches!(self.answered.get(), Some(Answer::Welcome { .. }))
+    }
+
+    /// Wait until the machine lets the app in.  Requests need not wait.
+    ///
+    /// # Errors
+    /// A connection that ended first ([`Self::refusal`] says if the machine
+    /// refused).
+    pub async fn welcomed(&self) -> io::Result<()> {
+        self.reached(Progress::LetIn).await
+    }
+
+    /// Wait until a [`websocket`] can be asked for.
+    ///
+    /// # Errors
+    /// As [`Self::welcomed`].
+    pub async fn takes_websockets(&self) -> io::Result<()> {
+        self.reached(Progress::Whole).await
+    }
+
+    async fn reached(&self, wanted: Progress) -> io::Result<()> {
+        let mut progress = self.progress.clone();
+        let there = progress.wait_for(|now| *now >= wanted).await;
+        there.map(drop).map_err(|_| match self.refusal() {
+            Some(_) => io::ErrorKind::PermissionDenied.into(),
+            None => io::ErrorKind::UnexpectedEof.into(),
+        })
+    }
+
     /// Why the machine let the app no further, once a request failed for it.
     #[must_use]
     pub fn refusal(&self) -> Option<Refusal> {
@@ -375,16 +425,45 @@ pub(crate) async fn connect_with<S: Io + 'static>(
         .map_err(io::Error::other)?;
     write_frame(&mut tls, &hello(&exported)?).await?;
     let answered = Arc::new(OnceLock::new());
-    let (http, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-        .timer(TokioTimer::new())
+    let mut http = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    http.timer(TokioTimer::new())
         .initial_stream_window_size(8 << 20)
         .initial_connection_window_size(16 << 20)
-        .max_frame_size(LARGE_FRAME)
+        .max_frame_size(LARGE_FRAME);
+    if cfg!(feature = "client-keepalive") {
+        http.keep_alive_interval(PING_INTERVAL)
+            .keep_alive_timeout(PING_TIMEOUT)
+            .keep_alive_while_idle(true);
+    }
+    let (http, connection) = http
         .handshake(TokioIo::new(Welcomed::new(tls, answered.clone())))
         .await
         .map_err(io::Error::other)?;
-    tokio::spawn(connection);
-    Ok(Connection { http, answered })
+    let (tell, progress) = watch::channel(Progress::Opening);
+    let said = answered.clone();
+    tokio::spawn(async move {
+        let mut connection = std::pin::pin!(connection);
+        std::future::poll_fn(|cx| {
+            let ended = connection.as_mut().poll(cx);
+            let now = match said.get() {
+                Some(Answer::Welcome { .. })
+                    if connection.is_extended_connect_protocol_enabled() =>
+                {
+                    Progress::Whole
+                }
+                Some(Answer::Welcome { .. }) => Progress::LetIn,
+                _ => Progress::Opening,
+            };
+            tell.send_if_modified(|was| std::mem::replace(was, now.max(*was)) < now);
+            ended
+        })
+        .await
+    });
+    Ok(Connection {
+        http,
+        answered,
+        progress,
+    })
 }
 
 /// A request without a body.

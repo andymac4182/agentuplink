@@ -48,6 +48,8 @@ members = [
     "crates/tunnel-relay",
     "crates/tunnel-rush",
     "crates/tunnel-sealed",
+    "crates/tunnel-sealed-app",
+    "crates/tunnel-sealed-ffi",
     "crates/tunnel-tcp-start",
     "crates/tunnel-test-harness",
     "crates/tunnel-transport",

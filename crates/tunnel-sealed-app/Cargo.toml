@@ -1,0 +1,38 @@
+[package]
+name = "tunnel-sealed-app"
+description = "The app's end of sealed connections, behind an address on the app's own device"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs = "1.20.0"
+base64 = "0.23.1"
+bytes = "1.12.2"
+futures-util = { version = "0.3.34", features = ["std"] }
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tunnel-sealed = { path = "../tunnel-sealed" }
+webpki-roots = "1.0.12"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+futures-util = { version = "0.3.34", features = ["sink", "std"] }
+rcgen.workspace = true
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "test-util"] }
+tunnel-connector = { path = "../tunnel-connector" }
+
+[lints]
+workspace = true
