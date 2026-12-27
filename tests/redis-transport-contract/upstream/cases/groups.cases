@@ -1,0 +1,55 @@
+[redis/tests/test_basic.rs]
+96 181 | strings::ordered_keys binary_round_trip | = | Separate byte and numeric fields, exact reads and MGET order.
+201 | strings::copy_and_type | - | TYPE for absent, string, list, set, sorted set and hash. Twin has no TYPE.
+293 616 1438 | strings::ordered_keys | = | Integer increment, distinct bare and argument PING replies and single and multi-key UNLINK counts.
+302 | - strings::increments | - | No IncrexOptions serializer. Exercise the flags directly only on transport.
+326 459 | strings::increments | - | INCREX value and actual increment for integer and float paths, saturation, rejected changes, expiry and ENX. Twin lacks INCREX.
+572 | strings::increments | - | Match four full error lines as well as codes. Twin cannot issue INCREX.
+627 4107 | strings::copy_and_type | - | GETDEL and COPY with absent source, occupied target and REPLACE. Neither command is on Twin's list.
+642 4135 | strings::expiration | - | GETEX expiry and persistence, exact EXAT and PXAT timestamps. Twin lacks GETEX and expiry-time reads.
+1495 3313 3376 | strings::ordered_keys | = | One, many and missing reads. Keep nil slots and order instead of converting to Option or a default.
+1657 1739 | group::ordered_updates | = | Two writes followed by MGET and a PING-only group. Keep all acknowledgements.
+1680 1771 | transaction::read_only | = | Two loopback processes. READONLY at each attempted write, EXECABORT, unchanged data and usable connection.
+1720 | group::middle_failure | = | WRONGTYPE at index one. Raw slots expose the position without a formatted aggregate exception.
+1747 | transaction::watched_pair | = | EXEC returns the values written in that same transaction via MGET.
+1808 1846 | group::reuse | = | Rebuild from retained commands, then clear. Detect a stale write by deleting the first key between executions.
+1884 1892 | - group::reuse | = | Neither client exposes pipeline builder length or emptiness. Verify resulting reply cardinality independently.
+1901 1935 | transaction::conflict | = | Explicit WATCH, conflict, abort, reread and commit to 43. No automatic transaction closure.
+2392 | strings::ordered_keys transaction::watched_pair | = | Scalar SET and GET plus two ordered reads in EXEC. No high-level integer coercion.
+2415 | strings::ordered_keys | - strings::ordered_keys | MSET followed by ordered MGET. Twin can only issue the read half and individual writes.
+3399 3494 3553 3664 3728 | strings::conditional_set | = | GET returns the previous value. Compare match, mismatch and absent behavior for IFEQ, IFNE, IFDEQ and IFDNE.
+3413 3449 | - strings::conditional_set | = | No SetOptions builder or flag replacement rules. Exercise conditional SET on real keys separately.
+3619 | strings::digest_and_conditional_delete | - | DIGEST missing, four leading zeroes, empty and binary values, conflicting type. Twin has no DIGEST.
+3797 | strings::digest_and_conditional_delete | - | DELEX match, miss, absent and wrong type for each predicate. No Twin DELEX.
+3887 4097 | - strings::atomic_mset strings::copy_and_type | - | No MSetOptions or CopyOptions flag serializer. Only transport can send these commands.
+3927 3973 4027 | strings::atomic_mset | - | All-or-nothing NX and XX including mixed presence. Verify both keys before and after each expiry and KEEPTTL. Twin has no MSETEX.
+5915 | transaction::watched_pair | = | Positive CLIENT ID stable on the lease.
+
+[redis/tests/test_async.rs]
+60 | strings::ordered_keys binary_round_trip | = | Async writes and two-key MGET, including byte arguments.
+419 2367 | transaction::watched_pair | = | Atomic writes, ordered GET and MGET, and a subsequent commit after a competing write clears the prior watch.
+463 | transaction::read_only | = | READONLY on both writes, successful queue responses between them and EXECABORT.
+576 1283 1333 | group::middle_failure | = | Preserve ordinal, error code and neighboring successes. Reuse after WRONGTYPE. Twin uses a set in place of an unsupported list.
+621 | group::ordered_updates | = | Exactly two empty ZRANGE arrays in one group on a shared connection.
+632 | group::concurrent_pairs | = | 100 cloned handles each set two distinct keys and observe their own pair.
+638 | transaction::competing_transactions | = | 100 atomic updates to the same keys. Five competing exclusive connections each reuse one lease for 20 commits.
+1927 | transaction::errors_inside_exec | = | Two NOSCRIPT replies inside EXEC and a successful SMEMBERS afterward.
+2390 | transaction::conflict | = | Force a watch conflict via another socket. Caller starts a fresh transaction only after a null EXEC.
+2436 2463 | - transaction::unwatch | = | Neither client has a closure-based transaction retry policy for None or errors. Check explicit cleanup on a lease.
+
+[redis/src/pipeline.rs]
+72 216 233 | group::ordered_updates group::reuse | = | Read back ordered data after one or two writes with every acknowledgement retained.
+111 | transaction::watched_pair | = | Two GET replies in one EXEC.
+151 705 716 | group::middle_failure group::crossslot_error | = | Preserve both successes and failures, including indices one and three and a CROSSSLOT. No ignore flag.
+695 | - group::ordered_updates | = | No filtering of ignored slots. Clients preserve the entire reply sequence.
+744 764 786 806 842 | - group::ordered_updates transaction::watched_pair | = | No ReplyHint, automatic tuple grouping, array length substitution or unknown hint fallback.
+820 831 | - wire::nested_error_and_nulls transaction::errors_inside_exec | = | No deferred error extraction or hint suppression. Check unmodified nested errors separately.
+
+[redis-test/src/lib.rs]
+1029 1050 1160 | strings::ordered_keys | = | Execute both numeric and text SET and GET pairs against Redis. Mock queue extension and consumption tracking have no client API.
+1079 1099 | - wire::packed_arguments | = | No MockCmd expectation queue, mismatch or exhaustion exception. Capture the real request bytes separately.
+1118 | group::ordered_updates | = | Two GETs return their values in order.
+1136 | transaction::watched_pair | = | Read both values in a single atomic block.
+
+[redis/tests/test_digest_utils.rs]
+10 18 26 35 44 50 58 | - strings::digest_and_conditional_delete | - strings::conditional_set | Neither client implements local digest calculation or formatting. Transport checks server results and both accept opaque conditional operands.

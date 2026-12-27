@@ -63,7 +63,10 @@ macros, attributes, documentation and fixtures before any update.
 
 ## Attribution
 
-Local tests use independent fixtures, commands and expected results. The
+Local tests use independently written scenarios. The four-zero input in
+[the DIGEST check](../tests/upstream/strings.rs) comes from the pinned
+[Redis test vector](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/tests/test_basic.rs#L3619).
+The expected server replies were recorded separately with redis-cli. The
 upstream tests informed the scenarios. The upstream root and both crate
 license links resolve to the same [BSD-3-Clause notice](LICENSE.redis-rs).
 The asynchronous cluster directory has a separate [MIT notice](LICENSE.cluster).

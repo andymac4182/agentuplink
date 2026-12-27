@@ -5,7 +5,10 @@
 #[path = "../../src/adapter.rs"]
 mod adapter;
 
+mod group;
 mod server;
+mod strings;
+mod transaction;
 mod wire;
 
 use Value::{Array, Bulk, Integer as Int, NullArray, Simple};
@@ -55,12 +58,10 @@ async fn check(lane: &Lane, steps: &[(&str, Value)]) {
 async fn binary_round_trip() {
     let redis = Redis::start().await;
     let lane = redis.lane().await;
-    let key = b"\0key \xFE\r\n".to_vec();
+    let key = b"\0key \xFE\r\n";
     for value in [vec![], b"\0x\r\n-ERR \xff".to_vec(), (0u8..=255).collect()] {
-        let set = [b"SET".to_vec(), key.clone(), value.clone()];
-        assert_eq!(lane.query_before(&set, end()).await, Ok(ok()));
-        let get = [b"GET".to_vec(), key.clone()];
-        assert_eq!(lane.query_before(&get, end()).await, Ok(bulk(value)));
+        assert_eq!(raw(&lane, &[b"SET", key, &value]).await, Ok(ok()));
+        assert_eq!(raw(&lane, &[b"GET", key]).await, Ok(bulk(value)));
     }
     check(
         &lane,
@@ -109,4 +110,63 @@ async fn pipeline(lane: &Lane, commands: &[Vec<Vec<u8>>]) -> Result<Vec<Value>, 
         .await
         .map_err(failure)?;
     Ok(result.values().map(adapter::owned).collect())
+}
+
+async fn run(lane: &Lane, line: &str) -> Value {
+    command(lane, line).await.unwrap()
+}
+
+async fn group(lane: &Lane, commands: &[&str]) -> Vec<Value> {
+    let requests: Vec<_> = commands.iter().map(|s| args(s)).collect();
+    pipeline(lane, &requests).await.unwrap()
+}
+
+async fn raw(lane: &Lane, fields: &[&[u8]]) -> Result<Value, Error> {
+    let owned: Vec<_> = fields.iter().map(|b| b.to_vec()).collect();
+    lane.query_before(&owned, end()).await
+}
+
+async fn expect_error(lane: &Lane, line: &str, code: &str) {
+    assert_eq!(command(lane, line).await, Err(Error::Server(code.into())));
+}
+
+fn list(values: &[&str]) -> Value {
+    Array(values.iter().map(bulk).collect())
+}
+
+#[cfg(feature = "transport")]
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
+#[cfg(feature = "transport")]
+async fn eventually(lane: &Lane, line: &str, want: Value) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let got = run(lane, line).await;
+            if got == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+    })
+    .await
+    .expect("Redis state did not converge");
+}
+
+#[cfg(feature = "transport")]
+async fn error_line(lane: &Lane, line: &str, want: &str) {
+    let Err(error) = lane.0.run(request(&[args(line)]), end()).await else {
+        panic!("expected a Redis error");
+    };
+    assert_eq!(error.sent(), transport::Sent::Answered);
+    let server = error.server().unwrap();
+    assert_eq!(server.code(), want.split(' ').next());
+    assert!(
+        server.line().text() == want.as_bytes(),
+        "unexpected Redis error detail"
+    );
 }
