@@ -33,7 +33,7 @@ use tunnel_catalog::PublicAddress;
 use tunnel_public::{edge::mark_request, tunnels::TunnelError};
 use uuid::Uuid;
 
-use crate::{app::App, records::Environment};
+use crate::{api::Client, app::App, records::Environment};
 
 const HEALTH_PATH: &str = "/api/t3-connect/health";
 const MINT_PATH: &str = "/api/t3-connect/mint-credential";
@@ -169,21 +169,105 @@ fn answer<T: DeserializeOwned>(
     .map_err(|_| ApiError::EndpointResponseInvalid)
 }
 
+/// A link is visible before the host starts its connector. Only retry the
+/// side-effect-free, signed health exchange, never a request to mint. Leave
+/// time for the latter inside the existing eight-second answer budget.
+async fn wait_for_machine(
+    mut health: impl AsyncFnMut() -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    const PERIOD: Duration = Duration::from_millis(250);
+    let wait = async {
+        let mut checks = tokio::time::interval_at(tokio::time::Instant::now() + PERIOD, PERIOD);
+        checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut result = health().await;
+        for attempt in 1..20 {
+            let Err(ApiError::EndpointRequestFailed {
+                failure:
+                    failure @ (EndpointFailure::TunnelDown | EndpointFailure::OriginUnreachable),
+                status: None,
+            }) = result
+            else {
+                break;
+            };
+            tracing::debug!(attempt, ?failure, "t3-connect: waiting for machine health");
+            checks.tick().await;
+            result = health().await;
+        }
+        result
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap_or(Err(ApiError::EndpointTimedOut))
+}
+
 /// Have an environment mint a credential that only the client's key can use.
 pub(crate) async fn connect(
     app: &App,
-    user_id: &str,
+    client: &Client,
     environment_id: &str,
     device_id: Option<String>,
-    thumbprint: &str,
 ) -> Result<ConnectResponse, ApiError> {
-    let managed = managed(app, user_id, environment_id).await?;
-    let address = managed
+    let target = managed(app, &client.user_id, environment_id).await?;
+    let address = target
         .address
         .as_ref()
         .ok_or(ApiError::ConnectNotAuthorized(
             ConnectReason::ManagedEndpointAllocationNotReady,
         ))?;
+    let check = target.environment.machine.is_some()
+        && app.settings.machines.is_some()
+        && app
+            .service
+            .config
+            .machines
+            .as_ref()
+            .is_some_and(|options| options.wait_for_ready);
+    let mint = mint(app, &target, address, client, environment_id, device_id);
+    if !check {
+        return mint.await;
+    }
+
+    let open =
+        async {
+            wait_for_machine(async || {
+                health(app, &target, address, environment_id)
+                    .await
+                    .map(drop)
+            })
+            .await?;
+            // An unlink, replacement or revocation during startup must not
+            // authorize a different target, even if it has the same name.
+            let current = managed(app, &client.user_id, environment_id).await?;
+            // Registering the service can change its local port on the same device.
+            if current.address.as_ref().is_none_or(|now| {
+                now.device_id != address.device_id || now.account != client.user_id
+            }) || current.environment.public_key != target.environment.public_key
+                || current.environment.machine != target.environment.machine
+                || current.environment.linked_at != target.environment.linked_at
+            {
+                return Err(ApiError::ConnectNotAuthorized(
+                    ConnectReason::ManagedEndpointMismatch,
+                ));
+            }
+            client.check_access(app).await?;
+            client.check_expiry()?;
+            mint.await
+        };
+    tokio::time::timeout(ANSWER_TIMEOUT, open)
+        .await
+        .unwrap_or(Err(ApiError::EndpointTimedOut))
+}
+
+async fn mint(
+    app: &App,
+    managed: &Managed,
+    address: &PublicAddress,
+    client: &Client,
+    environment_id: &str,
+    device_id: Option<String>,
+) -> Result<ConnectResponse, ApiError> {
+    let user_id = client.user_id.as_str();
+    let thumbprint = client.thumbprint.as_str();
     let now = Utc::now();
     let nonce = Uuid::new_v4().to_string();
     let proof = app
@@ -211,7 +295,7 @@ pub(crate) async fn connect(
     let response: MintResponse = call(app, address, MINT_PATH, proof).await?;
     let signed: MintResponseProof = answer(
         app,
-        &managed,
+        managed,
         environment_id,
         MINT_RESPONSE_TYP,
         &response.proof,
@@ -229,7 +313,7 @@ pub(crate) async fn connect(
     }
     Ok(ConnectResponse {
         environment_id: environment_id.to_owned(),
-        endpoint: managed.environment.endpoint,
+        endpoint: managed.environment.endpoint.clone(),
         credential: response.credential.into_string(),
         expires_at: response.expires_at.into_string(),
     })
@@ -244,7 +328,6 @@ pub(crate) async fn status(
     trace_id: &str,
 ) -> Result<StatusResponse, ApiError> {
     let managed = managed(app, user_id, environment_id).await?;
-    let now = Utc::now();
     let offline = |error: &str, failure, status, reason| StatusResponse {
         environment_id: environment_id.to_owned(),
         endpoint: managed.environment.endpoint.clone(),
@@ -265,6 +348,50 @@ pub(crate) async fn status(
             Some("tunnel_released"),
         ));
     };
+    let response: HealthResponse = match health(app, &managed, address, environment_id).await {
+        Ok(response) => response,
+        Err(ApiError::EndpointTimedOut) => {
+            return Ok(offline(
+                "The environment did not answer in time.",
+                Some(EndpointFailure::Timeout),
+                None,
+                None,
+            ));
+        }
+        Err(ApiError::EndpointRequestFailed { failure, status }) => {
+            let error = match failure {
+                EndpointFailure::TunnelDown => "The environment is not connected.",
+                EndpointFailure::OriginUnreachable => {
+                    "The environment's connector is up, but T3 Code does not answer."
+                }
+                _ => "The environment answered unexpectedly.",
+            };
+            return Ok(offline(error, Some(failure), status, None));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(StatusResponse {
+        environment_id: environment_id.to_owned(),
+        endpoint: managed.environment.endpoint,
+        status: "online",
+        checked_at: response.checked_at.into_string(),
+        descriptor: Some(response.descriptor.raw),
+        error: None,
+        endpoint_failure: None,
+        endpoint_status: None,
+        offline_reason: None,
+        trace_id: None,
+    })
+}
+
+/// Only an authenticated answer from this host establishes readiness.
+async fn health(
+    app: &App,
+    managed: &Managed,
+    address: &PublicAddress,
+    environment_id: &str,
+) -> Result<HealthResponse, ApiError> {
+    let now = Utc::now();
     let nonce = Uuid::new_v4().to_string();
     let proof = app
         .mint
@@ -283,30 +410,10 @@ pub(crate) async fn status(
             },
         )
         .map_err(|_| ApiError::Internal)?;
-    let response: HealthResponse = match call(app, address, HEALTH_PATH, proof).await {
-        Ok(response) => response,
-        Err(CallError::TimedOut) => {
-            return Ok(offline(
-                "The environment did not answer in time.",
-                Some(EndpointFailure::Timeout),
-                None,
-                None,
-            ));
-        }
-        Err(CallError::Failed { failure, status }) => {
-            let error = match failure {
-                EndpointFailure::TunnelDown => "The environment is not connected.",
-                EndpointFailure::OriginUnreachable => {
-                    "The environment's connector is up, but T3 Code does not answer."
-                }
-                _ => "The environment answered unexpectedly.",
-            };
-            return Ok(offline(error, Some(failure), status, None));
-        }
-    };
+    let response: HealthResponse = call(app, address, HEALTH_PATH, proof).await?;
     let signed: HealthResponseProof = answer(
         app,
-        &managed,
+        managed,
         environment_id,
         HEALTH_RESPONSE_TYP,
         &response.proof,
@@ -327,16 +434,70 @@ pub(crate) async fn status(
     {
         return Err(ApiError::EndpointResponseInvalid);
     }
-    Ok(StatusResponse {
-        environment_id: environment_id.to_owned(),
-        endpoint: managed.environment.endpoint,
-        status: "online",
-        checked_at: response.checked_at.into_string(),
-        descriptor: Some(response.descriptor.raw),
-        error: None,
-        endpoint_failure: None,
-        endpoint_status: None,
-        offline_reason: None,
-        trace_id: None,
-    })
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offline(failure: EndpointFailure) -> ApiError {
+        ApiError::EndpointRequestFailed {
+            failure,
+            status: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cloud_machine_can_be_linked_before_its_tunnel_and_origin_answer() {
+        let mut replies = [
+            Err(offline(EndpointFailure::TunnelDown)),
+            Err(offline(EndpointFailure::OriginUnreachable)),
+            Ok(()),
+        ]
+        .into_iter();
+        wait_for_machine(async || replies.next().expect("no check after online"))
+            .await
+            .expect("the first open can proceed");
+        assert_eq!(replies.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_cloud_machine_or_a_definitive_failure_never_waits() {
+        for reply in [
+            Ok(()),
+            Err(ApiError::EndpointResponseInvalid),
+            Err(ApiError::EndpointRequestFailed {
+                failure: EndpointFailure::InvalidResponse,
+                status: Some(503),
+            }),
+            Err(ApiError::EndpointTimedOut),
+            Err(ApiError::Store),
+        ] {
+            let start = tokio::time::Instant::now();
+            let mut once = Some(reply);
+            assert_eq!(
+                wait_for_machine(async || once.take().expect("one check")).await,
+                reply
+            );
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_cloud_machine_is_bounded_even_when_the_host_never_answers() {
+        let mut calls = 0;
+        let down = offline(EndpointFailure::TunnelDown);
+        let result = wait_for_machine(async || {
+            calls += 1;
+            Err(down)
+        })
+        .await;
+        assert_eq!(result, Err(down));
+        assert_eq!(calls, 20);
+        let start = tokio::time::Instant::now();
+        let result = wait_for_machine(std::future::pending).await;
+        assert_eq!(result, Err(ApiError::EndpointTimedOut));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+    }
 }

@@ -120,6 +120,29 @@ person's list. It tries for a day.
 Whoever has the secret can add a machine to any account of the relay. Keep it as you keep
 the relay's own keys.
 
+### Opening a machine during startup
+
+The manager gets the environment ID when the relay accepts the machine's pass.
+The account list shows the link a little later. The machine still has to start
+its connector and serve T3 Code. An immediate Open can therefore find the link
+and get `environment_endpoint_unavailable` on the first credential request.
+
+To check readiness on an individual relay, set `wait_for_ready = true` under
+`[public.machines]` in its local configuration. The setting defaults to false.
+It applies to cloud machine links of tenants with `[machines]` only. Each such
+connect asks the linked host for a signed health response first. Only a tunnel
+that is down or an unreachable origin permits another health check. The relay
+checks immediately, then at most 19 more times at 250 ms intervals within five
+seconds. An invalid answer, a timeout or an HTTP error ends the check. No
+descriptor is returned to the caller.
+
+Before asking for one credential, the relay checks that the link, device and
+client access still hold. A port change on that device is allowed. Health and
+mint share the existing eight-second answer budget. If the host goes away
+after it answered, the mint can still fail and is never replayed. See the
+[focused checks](testing.md#cloud-machine-first-open) and the
+[browser trial](../scripts/t3-connect/browser-trial.md).
+
 ## Its repository
 
 A machine fetches the repository it was asked for into `/workspace`, once, switches to the

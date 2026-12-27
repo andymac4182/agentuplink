@@ -135,11 +135,34 @@ impl FromRequestParts<Arc<App>> for User {
 /// A client that proved it holds the key its access token is bound to.
 pub(crate) struct Client {
     pub(crate) user_id: String,
-    thumbprint: String,
+    pub(crate) thumbprint: String,
+    client_id: String,
+    issued_at: i64,
+    expires_at: i64,
     scopes: Vec<String>,
 }
 
 impl Client {
+    /// Check the mutable parts of admission again after waiting for a machine.
+    /// The proof was spent at admission and must never be presented twice.
+    pub(crate) async fn check_access(&self, app: &App) -> Result<(), ApiError> {
+        if !app
+            .identity
+            .is_allowed_since(&self.user_id, self.issued_at)
+            .await?
+        {
+            return Err(ApiError::Auth(AuthReason::NotAuthorized));
+        }
+        require_managed(app, &self.client_id, &self.thumbprint).await
+    }
+
+    pub(crate) fn check_expiry(&self) -> Result<(), ApiError> {
+        if Utc::now().timestamp() >= self.expires_at {
+            return Err(ApiError::Auth(AuthReason::InvalidBearer));
+        }
+        Ok(())
+    }
+
     pub(crate) fn require(&self, scope: &str) -> Result<(), ApiError> {
         if self.scopes.iter().any(|granted| granted == scope) {
             Ok(())
@@ -169,19 +192,16 @@ impl FromRequestParts<Arc<App>> for Client {
             Some((&claims.cnf.jkt, token)),
         )
         .await?;
-        // The token was allowed when it was issued; the operator may have
-        // put the user out since.
-        let allowed = app.identity.is_allowed_since(&claims.sub, claims.iat).await;
-        if !allowed.map_err(ApiError::from)? {
-            return Err(ApiError::Auth(AuthReason::NotAuthorized).into());
-        }
-        // Asked every time: the operator may have removed the device since.
-        require_managed(app, &claims.client_id, &verified.thumbprint).await?;
-        Ok(Self {
+        let client = Self {
             user_id: claims.sub,
             thumbprint: verified.thumbprint,
+            client_id: claims.client_id,
+            issued_at: claims.iat,
+            expires_at: claims.exp,
             scopes: claims.scope.split(' ').map(str::to_owned).collect(),
-        })
+        };
+        client.check_access(app).await?;
+        Ok(client)
     }
 }
 
@@ -755,10 +775,9 @@ async fn connect(
     Ok(Json(
         environment::connect(
             &app,
-            &client.user_id,
+            &client,
             &environment_id,
             request.device_id.map(String::from),
-            &client.thumbprint,
         )
         .await?,
     ))

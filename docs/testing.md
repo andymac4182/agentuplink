@@ -43,6 +43,29 @@ Configuration tests must preserve these defaults and reject invalid values:
 
 **A logged result counts only if it names the run that wrote it (M6-C16).** Concurrent agents in one session share a scratchpad directory, so a generic name such as `bundle.log` or `verify.log` can hold another worker's older output, in the right format, at the path the reader expects. Write each run's output to a new, unique name -- a nonce of label, UTC time and process id -- and put the nonce and the commit (`head=`) inside the file, as the first and last lines. Before quoting a figure from a file, check that its nonce and head are the run you started; a file that cannot be attributed is unmeasured. Scripts that choose their own output location do the same: the `m6-*-verify.sh` scripts use `mktemp -d`, `m7-local-source-parity-build.sh` makes a new `run-*` directory, and `m7-gates-parallel.sh` makes `gates-<label>-<UTC>-<pid>` with a `run.txt` stamp (`scripts/test_scratch_log_names.py` fails if two runs with one label share a directory).
 
+### Cloud machine first Open
+
+[T3C-61-BROWSER](tasks.md) tracks the [opt-in readiness check](cloud-machines.md#opening-a-machine-during-startup).
+The [paused clock tests](../crates/t3-connect/src/environment.rs) script
+a missing tunnel, an unreachable origin, then a signed health success at
+the boundary of the polling code. They also cover a ready host, invalid
+answers and a bounded wait. The [socket test](../crates/tunnel-relay/tests/public/machines.rs)
+holds the connector back until both lists show the machine, checks the default
+502 response and counts health and mint calls on the host with the option off
+and on. It uses a synthetic host. Run it against a dedicated disposable
+loopback Redis only, with `TUNNEL_CATALOG_REDIS_URL` set to that instance.
+
+```sh
+cargo test --locked -p tunnel-public --lib waiting_for_a_cloud_machine_is_opt_in
+cargo test --locked -p t3-connect --lib environment::tests
+cargo test --locked -p tunnel-relay --test public -- --ignored --exact machines::a_cloud_machine_link_is_visible_before_its_first_open_can_succeed
+T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored --exact machines::a_cloud_machine_link_is_visible_before_its_first_open_can_succeed
+```
+
+These Rust checks await execution. They do not replace the
+[headless trial](../scripts/t3-connect/browser-trial.md), the full public and
+workspace suites, strict Clippy or the real-socket acceptance gates.
+
 ### The harness's main-thread stack
 
 `tunnel-test-harness` dispatches about eighty commands from one `match` in an `async fn main`. In an unoptimised build every future an `async` body creates gets a slot in that body's stack frame whether or not its arm runs, so the frame of `main` was the sum of every scenario future. Measured on macOS arm64 (debug profile, debug info off), read from the function prologue: 6388 KiB of the 8160 KiB main-thread stack. The deepest gate, `verify-m2-faults`, which runs the client's `connect` in process, needed between 8320 and 8448 KiB and aborted with `thread 'main' has overflowed its stack` (3 of 3 runs) from the commit that added the eightieth-odd arm; it was not recursion (38 frames, each function once) and not the client (its whole chain is about 0.4 MiB, and the largest frame in the debug `tunnel-exit-node` binary is 116 KiB).

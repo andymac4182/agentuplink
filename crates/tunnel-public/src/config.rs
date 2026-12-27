@@ -129,6 +129,10 @@ pub struct Machines {
     /// network, because the secret goes there in the clear.  Without it a
     /// machine can join, and no app can ask for one.
     pub manager: Option<SocketAddr>,
+    /// Check that T3 Code answers through the tunnel before asking a cloud
+    /// machine for a credential. This is local to the relay.
+    #[serde(default)]
+    pub wait_for_ready: bool,
 }
 
 impl Machines {
@@ -426,6 +430,18 @@ mod tests {
             "domain = \"t3.example.com\"\nstate_dir = \"/s\"\n{extra}"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn waiting_for_a_cloud_machine_is_opt_in() {
+        let table = "[machines]\nsecret_file = '/s/machines'";
+        assert!(!config(table).machines.unwrap().wait_for_ready);
+        assert!(
+            config(&format!("{table}\nwait_for_ready = true"))
+                .machines
+                .unwrap()
+                .wait_for_ready
+        );
     }
 
     #[test]

@@ -227,10 +227,19 @@ impl Deployment {
 
     /// With a machine manager, and no tenant.
     pub async fn with_machines(secret: &std::path::Path, manager: Option<SocketAddr>) -> Self {
+        Self::with_machine_settings(secret, manager, "").await
+    }
+
+    pub async fn with_machine_settings(
+        secret: &std::path::Path,
+        manager: Option<SocketAddr>,
+        extra: &str,
+    ) -> Self {
         let mut table = format!("[public.machines]\nsecret_file = \"{}\"", secret.display());
         if let Some(manager) = manager {
             table += &format!("\nmanager = \"{manager}\"");
         }
+        table += &format!("\n{extra}");
         Self::build(DOMAIN, "", &table, false).await
     }
 
@@ -812,6 +821,8 @@ pub struct Host {
     pub port: u16,
     /// Hook ids in the order they arrived.
     pub hooks: watch::Sender<Vec<String>>,
+    /// Health and mint requests that reached this host, independent of other tests.
+    pub calls: watch::Receiver<(u32, u32)>,
     relay_url: String,
     task: tokio::task::JoinHandle<()>,
 }
@@ -821,6 +832,7 @@ struct HostState {
     key: Arc<SigningKey>,
     relay_url: String,
     hooks: watch::Sender<Vec<String>>,
+    calls: watch::Sender<(u32, u32)>,
 }
 
 impl Host {
@@ -833,8 +845,10 @@ impl Host {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("address").port();
         let hooks = watch::Sender::new(Vec::new());
+        let (counts, calls) = watch::channel((0, 0));
         let state = HostState {
             hooks: hooks.clone(),
+            calls: counts,
             key: key.clone(),
             relay_url: relay_url.to_owned(),
         };
@@ -856,6 +870,7 @@ impl Host {
             key,
             port,
             hooks,
+            calls,
             relay_url: relay_url.to_owned(),
             task,
         }
@@ -949,6 +964,7 @@ fn answer(state: &HostState, typ: &str, mut claims: Value, exp: i64) -> String {
 }
 
 async fn health(State(state): State<HostState>, body: Bytes) -> Json<Value> {
+    state.calls.send_modify(|(health, _)| *health += 1);
     let request = relay_claims(&state, &body, HEALTH_REQUEST_TYP);
     let checked_at = iso(Utc::now());
     let proof = answer(
@@ -963,6 +979,7 @@ async fn health(State(state): State<HostState>, body: Bytes) -> Json<Value> {
 }
 
 async fn mint(State(state): State<HostState>, body: Bytes) -> Json<Value> {
+    state.calls.send_modify(|(_, mint)| *mint += 1);
     let request = relay_claims(&state, &body, MINT_REQUEST_TYP);
     let expires_at = Utc::now() + chrono::Duration::minutes(5);
     let thumbprint = &request["clientProofKeyThumbprint"];
