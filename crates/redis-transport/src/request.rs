@@ -535,9 +535,9 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
             .any(|word| next.eq_ignore_ascii_case(word.as_bytes()))
     };
     match &*short {
-        b"BLMOVE" | b"BLMPOP" | b"BLPOP" | b"BRPOP" | b"BRPOPLPUSH" | b"BZMPOP" | b"BZPOPMAX"
-        | b"BZPOPMIN" | b"DISCARD" | b"EXEC" | b"MULTI" | b"UNWATCH" | b"WAIT" | b"WAITAOF"
-        | b"WATCH" => Place::Leased,
+        b"BLMOVE" | b"BLMOVEM" | b"BLMPOP" | b"BLPOP" | b"BRPOP" | b"BRPOPLPUSH" | b"BZMPOP"
+        | b"BZPOPMAX" | b"BZPOPMIN" | b"DISCARD" | b"EXEC" | b"MULTI" | b"UNWATCH" | b"WAIT"
+        | b"WAITAOF" | b"WATCH" => Place::Leased,
         b"XREAD" | b"XREADGROUP" => {
             let blocks = arguments
                 .take_while(|argument| !argument.eq_ignore_ascii_case(b"STREAMS"))
@@ -699,6 +699,7 @@ mod tests {
         for (words, expected) in [
             (&["get", "k"][..], Place::Shared),
             (&["EXEC"], Place::Leased),
+            (&["blMoveM"], Place::Leased),
             (&["mulTI"], Place::Leased),
             (&["monitor"], Place::Refused),
             (&["discard"], Place::Leased),

@@ -147,6 +147,10 @@ async def far_away(port, target, seconds):
 
 
 def check_transport_changes(log, requested):
+    if "lane changes so far back to redis-rs" in log:
+        raise SystemExit("Redis transport fell back during measurement")
+    if "is not in use on every lane" in log or "Redis transport unchanged" in log:
+        raise SystemExit("Redis transport change failed during measurement")
     prefix = "Redis transport in use: "
     confirmed = [line.partition(prefix)[2].strip() for line in log.splitlines() if prefix in line]
     if confirmed != requested:
