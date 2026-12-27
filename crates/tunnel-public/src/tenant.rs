@@ -107,6 +107,18 @@ pub enum Reserved {
 }
 
 impl Tenant {
+    /// An adapter waiting to open a stream must stop when this tenant is
+    /// replaced or closed, even if the device later comes back.
+    pub async fn streams_ended(&self) {
+        self.streams.cancelled().await;
+    }
+
+    /// Check again at the point of forwarding a request after a wait.
+    #[must_use]
+    pub fn streams_are_closed(&self) -> bool {
+        self.streams.is_cancelled()
+    }
+
     /// The host, and the port if clients need one, of an address.
     #[must_use]
     pub fn public_host(&self, name: &str) -> String {

@@ -4,14 +4,14 @@
 //! it, and this server trusts an answer because the key the environment was
 //! linked with signed it.  The tunnel in between is trusted with neither.
 
-use std::time::Duration;
+use std::{future::poll_fn, time::Duration};
 
 use crate::contract::{
     claims::{
         Confirmation, HealthRequest, HealthResponseProof, MintRequest, MintResponseProof,
         SCOPE_CONNECT, SCOPE_STATUS, environment_principal,
     },
-    error::{ApiError, ConnectReason},
+    error::{ApiError, AuthReason, ConnectReason},
     jwt::{
         Expected, HEALTH_REQUEST_TYP, HEALTH_RESPONSE_TYP, MAX_TOKEN_AGE_SECONDS, MINT_REQUEST_TYP,
         MINT_RESPONSE_TYP, PublicKey, verify,
@@ -29,6 +29,7 @@ use http::{Request, header};
 use http_body_util::{BodyExt, Limited};
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use tokio::time::Instant;
 use tunnel_catalog::PublicAddress;
 use tunnel_public::{edge::mark_request, tunnels::TunnelError};
 use uuid::Uuid;
@@ -42,6 +43,83 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ANSWER: usize = 256 * 1024;
 const REQUEST_MINUTES: i64 = 2;
 const CHECKED_AT_TOLERANCE_SECONDS: i64 = 60;
+
+/// One clock for every pre-mint wait on a connect. The API starts it
+/// before admitting the caller. Leave the last three seconds for checking
+/// access again, signing and getting the single mint reply.
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectBudget {
+    ready_by: Instant,
+    answer_by: Instant,
+}
+
+impl ConnectBudget {
+    pub(crate) fn until(answer_by: Instant) -> Self {
+        Self {
+            ready_by: answer_by - Duration::from_secs(3),
+            answer_by,
+        }
+    }
+}
+
+fn check_time(by: Instant) -> Result<(), ApiError> {
+    if Instant::now() >= by {
+        return Err(ApiError::EndpointTimedOut);
+    }
+    Ok(())
+}
+
+/// Tokio's timeout polls its inner future first. Do not resume work on an
+/// overdue wakeup or accept a result that crossed the boundary in one poll.
+async fn before<T>(
+    by: Instant,
+    work: impl Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    let mut work = std::pin::pin!(work);
+    let timely = poll_fn(|cx| {
+        check_time(by)?;
+        let result = work.as_mut().poll(cx);
+        check_time(by)?;
+        result
+    });
+    tokio::time::timeout_at(by, timely)
+        .await
+        .unwrap_or(Err(ApiError::EndpointTimedOut))
+}
+
+/// Ordinary connects and /status retain the original per-call timeout.
+#[derive(Clone, Copy)]
+enum Dispatch {
+    Immediate,
+    Probe(Instant),
+    Mint { by: Instant, expires_at: i64 },
+}
+
+impl Dispatch {
+    fn check(self, app: &App) -> Result<(), ApiError> {
+        if matches!(self, Self::Immediate) {
+            return Ok(());
+        }
+        self.check_at(app.streams_are_closed(), Utc::now().timestamp())
+    }
+
+    fn check_at(self, closed: bool, now: i64) -> Result<(), ApiError> {
+        let by = match self {
+            Self::Immediate => return Ok(()),
+            Self::Probe(by) | Self::Mint { by, .. } => by,
+        };
+        if closed {
+            return Err(ApiError::EndpointTimedOut);
+        }
+        check_time(by)?;
+        if let Self::Mint { expires_at, .. } = self
+            && now >= expires_at
+        {
+            return Err(ApiError::Auth(AuthReason::InvalidBearer));
+        }
+        Ok(())
+    }
+}
 
 /// A linked environment whose traffic this server carries.
 struct Managed {
@@ -113,7 +191,8 @@ async fn call<T: DeserializeOwned>(
     address: &PublicAddress,
     path: &str,
     proof: String,
-) -> Result<T, CallError> {
+    dispatch: Dispatch,
+) -> Result<T, ApiError> {
     let send = async {
         let mut request = Request::post(path)
             .header(header::HOST, app.public_host(&address.name))
@@ -126,11 +205,18 @@ async fn call<T: DeserializeOwned>(
             request.headers_mut(),
             &address.device_id.simple().to_string(),
         );
-        let response = app.edge.send(address.device_id, request).await?;
+        // Signing and building a request can also consume the remaining
+        // time. This is the last check before handing it to the edge.
+        dispatch.check(app)?;
+        let response = app
+            .edge
+            .send(address.device_id, request)
+            .await
+            .map_err(CallError::from)?;
         let status = response.status().as_u16();
         let failed = |failure, status| CallError::Failed { failure, status };
         if !response.status().is_success() {
-            return Err(failed(EndpointFailure::InvalidResponse, Some(status)));
+            return Err(failed(EndpointFailure::InvalidResponse, Some(status)).into());
         }
         let body: Bytes = Limited::new(response.into_body(), MAX_ANSWER)
             .collect()
@@ -138,11 +224,15 @@ async fn call<T: DeserializeOwned>(
             .map_err(|_| failed(EndpointFailure::InvalidResponse, Some(status)))?
             .to_bytes();
         serde_json::from_slice(&body)
-            .map_err(|_| failed(EndpointFailure::InvalidResponse, Some(status)))
+            .map_err(|_| ApiError::from(failed(EndpointFailure::InvalidResponse, Some(status))))
     };
-    tokio::time::timeout(ANSWER_TIMEOUT, send)
-        .await
-        .unwrap_or(Err(CallError::TimedOut))
+    match dispatch {
+        Dispatch::Immediate => tokio::time::timeout(ANSWER_TIMEOUT, send)
+            .await
+            .unwrap_or(Err(ApiError::EndpointTimedOut)),
+        // The enclosing connect owns both absolute deadlines.
+        Dispatch::Probe(_) | Dispatch::Mint { .. } => send.await,
+    }
 }
 
 fn answer<T: DeserializeOwned>(
@@ -173,11 +263,12 @@ fn answer<T: DeserializeOwned>(
 /// side-effect-free, signed health exchange, never a request to mint. Leave
 /// time for the latter inside the existing eight-second answer budget.
 async fn wait_for_machine(
+    ready_by: Instant,
     mut health: impl AsyncFnMut() -> Result<(), ApiError>,
 ) -> Result<(), ApiError> {
     const PERIOD: Duration = Duration::from_millis(250);
     let wait = async {
-        let mut checks = tokio::time::interval_at(tokio::time::Instant::now() + PERIOD, PERIOD);
+        let mut checks = tokio::time::interval_at(Instant::now() + PERIOD, PERIOD);
         checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut result = health().await;
         for attempt in 1..20 {
@@ -191,19 +282,19 @@ async fn wait_for_machine(
             };
             tracing::debug!(attempt, ?failure, "t3-connect: waiting for machine health");
             checks.tick().await;
+            check_time(ready_by)?;
             result = health().await;
         }
         result
     };
-    tokio::time::timeout(Duration::from_secs(5), wait)
-        .await
-        .unwrap_or(Err(ApiError::EndpointTimedOut))
+    before(ready_by, wait).await
 }
 
 /// Have an environment mint a credential that only the client's key can use.
 pub(crate) async fn connect(
     app: &App,
     client: &Client,
+    budget: ConnectBudget,
     environment_id: &str,
     device_id: Option<String>,
 ) -> Result<ConnectResponse, ApiError> {
@@ -223,7 +314,16 @@ pub(crate) async fn connect(
             .as_ref()
             .is_some_and(|options| options.wait_for_ready);
     if !check {
-        return mint(app, &target, address, client, environment_id, device_id).await;
+        return mint(
+            app,
+            &target,
+            address,
+            client,
+            environment_id,
+            device_id,
+            Dispatch::Immediate,
+        )
+        .await;
     }
 
     let open = async {
@@ -231,10 +331,18 @@ pub(crate) async fn connect(
         if address.account != client.user_id {
             return Err(mismatch);
         }
-        wait_for_machine(async || {
-            health(app, &target, address, &client.user_id, environment_id)
-                .await
-                .map(drop)
+        let probe = Dispatch::Probe(budget.ready_by);
+        wait_for_machine(budget.ready_by, async || {
+            health(
+                app,
+                &target,
+                address,
+                &client.user_id,
+                environment_id,
+                probe,
+            )
+            .await
+            .map(drop)
         })
         .await?;
         // Registering the service can change its local port on the same device.
@@ -251,12 +359,26 @@ pub(crate) async fn connect(
             return Err(mismatch);
         }
         client.check_access(app).await?;
-        client.check_expiry()?;
-        mint(app, &current, now, client, environment_id, device_id).await
-    };
-    tokio::time::timeout(ANSWER_TIMEOUT, open)
+        let dispatch = Dispatch::Mint {
+            by: budget.answer_by,
+            expires_at: client.expires_at,
+        };
+        mint(
+            app,
+            &current,
+            now,
+            client,
+            environment_id,
+            device_id,
+            dispatch,
+        )
         .await
-        .unwrap_or(Err(ApiError::EndpointTimedOut))
+    };
+    tokio::select! {
+        biased;
+        () = app.streams_ended() => Err(ApiError::EndpointTimedOut),
+        result = before(budget.answer_by, open) => result,
+    }
 }
 
 async fn mint(
@@ -266,7 +388,9 @@ async fn mint(
     client: &Client,
     environment_id: &str,
     device_id: Option<String>,
+    dispatch: Dispatch,
 ) -> Result<ConnectResponse, ApiError> {
+    dispatch.check(app)?;
     let user_id = client.user_id.as_str();
     let thumbprint = client.thumbprint.as_str();
     let now = Utc::now();
@@ -293,7 +417,7 @@ async fn mint(
             },
         )
         .map_err(|_| ApiError::Internal)?;
-    let response: MintResponse = call(app, address, MINT_PATH, proof).await?;
+    let response: MintResponse = call(app, address, MINT_PATH, proof, dispatch).await?;
     let signed: MintResponseProof = answer(
         app,
         managed,
@@ -349,7 +473,16 @@ pub(crate) async fn status(
             Some("tunnel_released"),
         ));
     };
-    let response = match health(app, &managed, address, user_id, environment_id).await {
+    let response = match health(
+        app,
+        &managed,
+        address,
+        user_id,
+        environment_id,
+        Dispatch::Immediate,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(ApiError::EndpointTimedOut) => {
             return Ok(offline(
@@ -392,7 +525,9 @@ async fn health(
     address: &PublicAddress,
     user_id: &str,
     environment_id: &str,
+    dispatch: Dispatch,
 ) -> Result<HealthResponse, ApiError> {
+    dispatch.check(app)?;
     let now = Utc::now();
     let nonce = Uuid::new_v4().to_string();
     let proof = app
@@ -412,7 +547,7 @@ async fn health(
             },
         )
         .map_err(|_| ApiError::Internal)?;
-    let response: HealthResponse = call(app, address, HEALTH_PATH, proof).await?;
+    let response: HealthResponse = call(app, address, HEALTH_PATH, proof, dispatch).await?;
     let signed: HealthResponseProof = answer(
         app,
         managed,
@@ -443,6 +578,10 @@ async fn health(
 mod tests {
     use super::*;
 
+    fn budget() -> ConnectBudget {
+        ConnectBudget::until(Instant::now() + ANSWER_TIMEOUT)
+    }
+
     fn offline(failure: EndpointFailure) -> ApiError {
         ApiError::EndpointRequestFailed {
             failure,
@@ -458,9 +597,11 @@ mod tests {
             Ok(()),
         ]
         .into_iter();
-        wait_for_machine(async || replies.next().expect("no check after online"))
-            .await
-            .expect("the first open can proceed");
+        wait_for_machine(budget().ready_by, async || {
+            replies.next().expect("no check after online")
+        })
+        .await
+        .expect("the first open can proceed");
         assert_eq!(replies.len(), 0);
     }
 
@@ -479,7 +620,7 @@ mod tests {
             let start = tokio::time::Instant::now();
             let mut once = Some(reply);
             assert_eq!(
-                wait_for_machine(async || once.take().expect("one check")).await,
+                wait_for_machine(budget().ready_by, async || once.take().expect("one check")).await,
                 reply
             );
             assert_eq!(start.elapsed(), Duration::ZERO);
@@ -490,7 +631,7 @@ mod tests {
     async fn waiting_for_a_cloud_machine_is_bounded_even_when_the_host_never_answers() {
         let mut calls = 0;
         let down = offline(EndpointFailure::TunnelDown);
-        let result = wait_for_machine(async || {
+        let result = wait_for_machine(budget().ready_by, async || {
             calls += 1;
             Err(down)
         })
@@ -498,8 +639,99 @@ mod tests {
         assert_eq!(result, Err(down));
         assert_eq!(calls, 20);
         let start = tokio::time::Instant::now();
-        let result = wait_for_machine(std::future::pending).await;
+        let result = wait_for_machine(budget().ready_by, std::future::pending).await;
         assert_eq!(result, Err(ApiError::EndpointTimedOut));
         assert_eq!(start.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_and_earlier_waits_cannot_restart_the_readiness_clock() {
+        let started = Instant::now();
+        let budget = budget();
+        tokio::time::advance(Duration::from_millis(4900)).await;
+        let mut calls = 0;
+        let result = wait_for_machine(budget.ready_by, async || {
+            calls += 1;
+            Err(offline(EndpointFailure::TunnelDown))
+        })
+        .await;
+        assert_eq!(result, Err(ApiError::EndpointTimedOut));
+        assert_eq!(calls, 1);
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        let late = wait_for_machine(budget.ready_by, async || {
+            calls += 1;
+            Ok(())
+        })
+        .await;
+        assert_eq!(late, Err(ApiError::EndpointTimedOut));
+        assert_eq!(calls, 1, "no late probe");
+        assert_eq!(budget.answer_by - Instant::now(), Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_answer_loses_a_tie_with_its_deadline() {
+        let budget = budget();
+        let result = wait_for_machine(budget.ready_by, async || {
+            tokio::time::sleep_until(budget.ready_by).await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, Err(ApiError::EndpointTimedOut));
+        let result = before(budget.answer_by, async {
+            tokio::time::sleep_until(budget.answer_by).await;
+            Ok("late mint reply")
+        })
+        .await;
+        assert_eq!(result, Err(ApiError::EndpointTimedOut));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_executor_does_not_resume_an_overdue_dispatch() {
+        let budget = budget();
+        let dispatched = std::cell::Cell::new(false);
+        let work = async {
+            tokio::task::yield_now().await;
+            dispatched.set(true);
+            Ok(())
+        };
+        let mut open = std::pin::pin!(before(budget.answer_by, work));
+        tokio::select! {
+            biased;
+            _ = &mut open => panic!("expected a pending request"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::advance(ANSWER_TIMEOUT + Duration::from_secs(1)).await;
+        assert_eq!(open.await, Err(ApiError::EndpointTimedOut));
+        assert!(!dispatched.get());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_or_cancellation_after_readiness_prevents_mint() {
+        let budget = budget();
+        let dispatch = Dispatch::Mint {
+            by: budget.answer_by,
+            expires_at: 101,
+        };
+        dispatch.check_at(false, 100).expect("admitted");
+        wait_for_machine(budget.ready_by, async || {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(())
+        })
+        .await
+        .expect("ready");
+        assert_eq!(
+            dispatch.check_at(false, 101),
+            Err(ApiError::Auth(AuthReason::InvalidBearer))
+        );
+        assert_eq!(
+            dispatch.check_at(true, 100),
+            Err(ApiError::EndpointTimedOut)
+        );
+        tokio::time::advance(Duration::from_secs(7)).await;
+        assert_eq!(
+            dispatch.check_at(false, 100),
+            Err(ApiError::EndpointTimedOut)
+        );
+        assert_eq!(Dispatch::Immediate.check_at(false, 101), Ok(()));
     }
 }

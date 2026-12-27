@@ -132,14 +132,22 @@ To check readiness on an individual relay, set `wait_for_ready = true` under
 It applies to cloud machine links of tenants with `[machines]` only. Each such
 connect asks the linked host for a signed health response first. Only a tunnel
 that is down or an unreachable origin permits another health check. The relay
-checks immediately, then at most 19 more times at 250 ms intervals within five
-seconds. An invalid answer, a timeout or an HTTP error ends the check. No
-descriptor is returned to the caller.
+checks immediately, then at most 19 more times at 250 ms intervals. An invalid
+answer, a timeout, cancellation or an HTTP error ends the check. No descriptor
+is returned to the caller.
 
 Before asking for one credential, the relay checks that the link, device and
-client access still hold. A port change on that device is allowed. Health and
-mint share the existing eight-second answer budget. If the host goes away
-after it answered, the mint can still fail and is never replayed. See the
+client access still hold. A port change on that device is allowed. The clock
+starts at API entry, including admission, body reading and the initial lookup.
+All readiness work must finish before five seconds. The relay reserves the
+next three seconds for checking access, signing and getting the mint reply.
+The API has a ninth second to return its answer. A reply at a cutoff is late.
+Ordinary connects and status retain their per-call timeouts.
+
+If the host goes away after it answered, the mint can still fail. The relay
+does not replay it. A lost reply leaves issuance uncertain, and the app can
+start another connect. The opt-in path adds a signed round trip and access
+checks even for a healthy machine. See the
 [focused checks](testing.md#cloud-machine-first-open) and the
 [browser trial](../scripts/t3-connect/browser-trial.md).
 

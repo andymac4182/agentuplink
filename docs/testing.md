@@ -48,8 +48,10 @@ Configuration tests must preserve these defaults and reject invalid values:
 [T3C-61-BROWSER](tasks.md) tracks the [opt-in readiness check](cloud-machines.md#opening-a-machine-during-startup).
 The [paused clock tests](../crates/t3-connect/src/environment.rs) script
 a missing tunnel, an unreachable origin, then a signed health success at
-the boundary of the polling code. They also cover a ready host, invalid
-answers and a bounded wait. The [socket test](../crates/tunnel-relay/tests/public/machines.rs)
+the boundary of the polling code. They also cover time consumed before
+readiness, a response tied with the deadline, an overdue wakeup, expired
+access, cancellation, invalid answers and a bounded wait. The
+[socket test](../crates/tunnel-relay/tests/public/machines.rs)
 holds the connector back until both lists show the machine, checks the default
 502 response and counts health and mint calls on the host with the option off
 and on. It uses a synthetic host. Run it against a dedicated disposable
